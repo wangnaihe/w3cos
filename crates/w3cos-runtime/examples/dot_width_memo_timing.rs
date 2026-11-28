@@ -20,11 +20,12 @@ fn setup(w: &str,b: &str,c: &str) -> [u32;3] {
     let body=dom::body_id();
     dom::set_style_property(body,"margin","0px");
     let sc=div(body,"div","sc",&[("width","720px"),("height","320px"),("overflow","hidden")]);
-    let a=div(sc,"div","a",&[("width",w),("height","5400px"),("font-family","sans-serif"),("font-size","16px"),("line-height","20px")]);
+    let a=div(sc,"div","a",&[("width",w),("display","flex"),("flex-direction","row"),("flex-wrap","wrap")]);
     for i in 0..80 {
-        let p=div(a,"p",&format!("p{i}"),&[("margin","0px"),("padding","0px")]);
-        let text=dom::create_text_node("A line of ordinary text in a project overview wraps when the reading pane gets narrower in an editing session.");
-        dom::append_child(p,text);
+        div(a,"div",&format!("p{i}"),&[
+            ("width","160px"),("height","32px"),("flex-basis","160px"),
+            ("flex-shrink","0"),("flex-grow","0"),("margin","0px"),("padding","0px"),
+        ]);
     }
     let b=div(sc,"div","b",&[("width","500px"),("height",b)]);
     let c=div(sc,"div","c",&[("width","500px"),("height",c)]);
@@ -40,7 +41,7 @@ fn rect(id: &str,k: &str) -> u64 {
 fn observe() -> [u64;8] {
     [rect("a","width"),rect("b","height"),rect("c","height"),rect("tail","y"),
      node("sc").get_property("scrollHeight").to_number().to_bits(),
-     rect("p0","height"),rect("p39","y"),rect("p79","y")]
+     rect("a","height"),rect("p39","y"),rect("p79","y")]
 }
 fn fresh(w: &'static str,b: &'static str,c: &'static str) -> [u64;8] {
     std::thread::spawn(move||{ setup(w,b,c); observe() }).join().expect("fresh oracle")
@@ -76,7 +77,9 @@ fn main() {
     let warm=6;
     let wide=fresh("640px","100px","100px");
     let narrow=fresh("360px","100px","100px");
-    assert_ne!(wide[7],narrow[7],"actual paragraph wrapping");
+    // Four cards per row at 640px, two at 360px. No font metrics involved.
+    assert_eq!([f64::from_bits(wide[5]),f64::from_bits(narrow[5])],[640.0,1280.0],"actual card wrap");
+    assert_eq!(f64::from_bits(narrow[7])-f64::from_bits(wide[7]),640.0);
     let mut samples=vec![vec![];4];
     if trial=="width" {
         let [a,_,_]=setup("640px","100px","100px");
@@ -124,6 +127,6 @@ fn main() {
             }
         }
     }
-    println!("{}",serde_json::json!({"trial":trial,"guard":flag,"nomemo":nomemo,"width_control_wraps":true,
+    println!("{}",serde_json::json!({"trial":trial,"guard":flag,"nomemo":nomemo,"width_control_wraps":true,"fixture":"80-flex-wrap-cards","wide_narrow_height":[640,1280],
         "counts":samples.iter().map(Vec::len).collect::<Vec<_>>(),"ns_wall50_wall95_cpu50_cpu95":samples.iter().filter(|x|!x.is_empty()).map(|x|stats(x)).collect::<Vec<_>>()}));
 }
