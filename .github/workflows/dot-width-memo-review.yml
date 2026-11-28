@@ -1,0 +1,83 @@
+name: Verify tracked width memo repair
+
+on:
+  push:
+    branches: [dot/width-memo-fix-review-20261128]
+    paths:
+      - '.github/workflows/dot-width-memo-review.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    name: Native runtime (${{ matrix.source }}, LayoutNG=${{ matrix.ng }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        source: [base, candidate]
+        ng: ['1', '0']
+    env:
+      MODE: ${{ matrix.ng }}
+      SOURCE: ${{ matrix.source }}
+      BASE_REV: 3dd00a81fbdd559adab1719541b2ff8f22db778e
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      W3COS_LAYOUT_NG_VERIFY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - name: Pin and verify exact changes
+        id: revision
+        run: |
+          git rev-parse HEAD
+          git diff --check "$BASE_REV" HEAD
+          git diff --exit-code "$BASE_REV" HEAD -- . ':!crates/w3cos-runtime/src/incremental_layout.rs' ':!crates/w3cos-runtime/tests/width_memo_regression.rs' ':!.github/workflows/dot-width-memo-review.yml'
+          git diff --name-only "$BASE_REV" HEAD
+          if [ "$SOURCE" = 'base' ]; then
+            git checkout --detach "$BASE_REV"
+          fi
+          git rev-parse HEAD
+      - name: Install native CPU build dependencies
+        id: native
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+          mkdir -p "$RUNNER_TEMP/review-evidence"
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/review-evidence/"
+          sha256sum Cargo.lock
+      - name: Run tracked direct and positive legacy route regressions
+        if: ${{ matrix.source == 'candidate' && steps.native.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$MODE" = '0' ]; then
+            W3COS_LAYOUT_NG=0 W3COS_SUBTREE_RELAYOUT=0 cargo test --locked -p w3cos-runtime --no-default-features --features cpu-render,image-png,image-jpeg,image-webp,image-gif,image-bmp,image-ico --test width_memo_regression -- --test-threads=1 \
+              2>&1 | tee "$RUNNER_TEMP/review-evidence/targeted.log"
+            W3COS_LAYOUT_NG=0 cargo test --locked -p w3cos-runtime --no-default-features --features cpu-render,image-png,image-jpeg,image-webp,image-gif,image-bmp,image-ico --test width_memo_regression fixed_width_height_mutation -- --test-threads=1 \
+              2>&1 | tee "$RUNNER_TEMP/review-evidence/direct-default-subtree.log"
+          else
+            W3COS_LAYOUT_NG=1 cargo test --locked -p w3cos-runtime --no-default-features --features cpu-render,image-png,image-jpeg,image-webp,image-gif,image-bmp,image-ico --test width_memo_regression fixed_width_height_mutation -- --test-threads=1 \
+              2>&1 | tee "$RUNNER_TEMP/review-evidence/targeted.log"
+          fi
+      - name: Run broad native runtime library suites
+        if: ${{ !cancelled() && steps.native.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          W3COS_LAYOUT_NG="$MODE" cargo test --locked -p w3cos-runtime --no-default-features --features cpu-render,image-png,image-jpeg,image-webp,image-gif,image-bmp,image-ico --lib \
+            2>&1 | tee "$RUNNER_TEMP/review-evidence/runtime-lib.log"
+      - name: Publish exact suite results
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: width-memo-review-${{ matrix.source }}-ng${{ matrix.ng }}
+          path: ${{ runner.temp }}/review-evidence
+          if-no-files-found: ignore
