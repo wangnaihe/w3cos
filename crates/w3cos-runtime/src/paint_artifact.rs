@@ -652,7 +652,7 @@ struct AppendRecord {
 /// With `W3COS_PAINT_CULL_SUBTREES` it also carries what Blink keeps as a
 /// subtree's visual overflow: the vertical extent of its boxes relative to
 /// its first box, so a span that only moved is culled with one test.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct CullSpan {
     pub(crate) start: u32,
     pub(crate) end: u32,
@@ -1519,6 +1519,88 @@ pub(crate) fn append_reuse_stats() -> (u64, u64, u64) {
     APPEND_REUSE_STATS.with(std::cell::Cell::get)
 }
 
+/// `W3COS_PAINT_ARTIFACT_INPLACE` (off by default, `=1` turns it on,
+/// `=verify` also builds the usual way and compares): with append reuse,
+/// the build takes the storage of the artifact from two frames back (the
+/// one the retained artifact replaced) instead of allocating, and keeps its
+/// output in place where last frame copied it unchanged and this frame
+/// copies it again (Blink's PaintController keeps the previous artifact's
+/// storage and takes cached subsequences instead of re-recording them).
+/// Last frame's artifact stays untouched for the paint diff.
+pub(crate) fn paint_artifact_inplace_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_ARTIFACT_INPLACE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_PAINT_ARTIFACT_INPLACE")
+            .ok()
+            .as_deref()
+        {
+            Some("1" | "true") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_ARTIFACT_INPLACE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// The artifact two frames back, kept for its storage
+    /// (`W3COS_PAINT_ARTIFACT_INPLACE`).
+    static RECYCLED_ARTIFACT: std::cell::RefCell<Option<PaintArtifact>> =
+        const { std::cell::RefCell::new(None) };
+    /// (builds that took recycled storage, of which with a kept prefix,
+    /// prefix boxes kept in place, verify mismatches).
+    static PAINT_ARTIFACT_INPLACE_STATS: std::cell::Cell<(u64, u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+}
+
+/// Keeps an artifact the retained frame no longer needs for the next
+/// build's storage (only with `W3COS_PAINT_ARTIFACT_INPLACE`).
+pub(crate) fn recycle_artifact(artifact: PaintArtifact) {
+    if paint_artifact_inplace_mode() != 0 && paint_append_reuse_enabled() {
+        RECYCLED_ARTIFACT.with(|slot| *slot.borrow_mut() = Some(artifact));
+    }
+}
+
+/// Drops the kept storage (the retained frame was invalidated).
+pub(crate) fn clear_recycled_artifact() {
+    RECYCLED_ARTIFACT.with(|slot| slot.borrow_mut().take());
+}
+
+#[cfg(test)]
+pub(crate) fn paint_artifact_inplace_stats() -> (u64, u64, u64, u64) {
+    PAINT_ARTIFACT_INPLACE_STATS.with(std::cell::Cell::get)
+}
+
+/// Recycled storage for one build (`W3COS_PAINT_ARTIFACT_INPLACE`).
+struct RecycledAppend {
+    memo: AppendMemo,
+    unchanged: Vec<bool>,
+    runs: Vec<[u32; 4]>,
+    cull_spans: Vec<CullSpan>,
+    volatile: Vec<u32>,
+    /// The append-ordered outputs, taken at the first aligned run.
+    pending: Option<PendingAppend>,
+}
+
+/// The recycled append-ordered outputs until the build's first aligned run
+/// (see [`PaintArtifact::graft_pending`]).
+struct PendingAppend {
+    properties: PropertyTrees,
+    display_items: Vec<DisplayItem>,
+    chunks: Vec<PaintChunk>,
+    levels: Vec<PaintOrderLevel>,
+    marks: Vec<AppendMark>,
+}
+
 /// Per-build ancestor lookups for `append_node`, filled in preorder.
 struct AppendMemo {
     /// Nearest ancestor-or-self that is a fixed box with `z-index: auto`.
@@ -1544,17 +1626,46 @@ const ANCESTOR_PHASE_NONE: u8 = 0;
 
 impl AppendMemo {
     fn new(nodes: &[PaintNode]) -> Self {
-        let len = nodes.len();
-        Self {
-            fixed_owner: vec![None; len],
-            context_owner: vec![None; len],
-            split_owner: nodes
-                .iter()
-                .map(|node| split_positioned_inline_owner(node).is_some())
-                .collect(),
-            owns_context: vec![false; len],
-            stacking: vec![false; len],
-            ancestor_phase: vec![ANCESTOR_PHASE_NONE; len],
+        Self::new_in(nodes, None)
+    }
+
+    /// [`AppendMemo::new`], on `recycled`'s storage when given (its first
+    /// `.1` entries are kept: they hold this build's values already).
+    fn new_in(nodes: &[PaintNode], recycled: Option<(AppendMemo, usize)>) -> Self {
+        let split_owner = nodes
+            .iter()
+            .map(|node| split_positioned_inline_owner(node).is_some())
+            .collect();
+        Self::with_split_owner(nodes.len(), split_owner, recycled)
+    }
+
+    fn with_split_owner(
+        len: usize,
+        split_owner: Vec<bool>,
+        recycled: Option<(AppendMemo, usize)>,
+    ) -> Self {
+        match recycled {
+            Some((mut memo, kept)) => {
+                fn reset<T: Clone>(values: &mut Vec<T>, kept: usize, len: usize, fill: T) {
+                    values.truncate(kept.min(len));
+                    values.resize(len, fill);
+                }
+                reset(&mut memo.fixed_owner, kept, len, None);
+                reset(&mut memo.context_owner, kept, len, None);
+                reset(&mut memo.owns_context, kept, len, false);
+                reset(&mut memo.stacking, kept, len, false);
+                reset(&mut memo.ancestor_phase, kept, len, ANCESTOR_PHASE_NONE);
+                memo.split_owner = split_owner;
+                memo
+            }
+            None => Self {
+                fixed_owner: vec![None; len],
+                context_owner: vec![None; len],
+                split_owner,
+                owns_context: vec![false; len],
+                stacking: vec![false; len],
+                ancestor_phase: vec![ANCESTOR_PHASE_NONE; len],
+            },
         }
     }
 
@@ -1568,6 +1679,7 @@ impl AppendMemo {
         nodes: &[PaintNode],
         previous: &AppendMemo,
         touched: Option<&crate::incremental_layout::PaintChanges>,
+        recycled: Option<(AppendMemo, usize)>,
     ) -> Self {
         let mode = paint_split_owner_reuse_mode();
         let len = nodes.len();
@@ -1577,7 +1689,7 @@ impl AppendMemo {
                 && previous.split_owner.len() == len
                 && touched.segments.iter().all(|&(_, offset)| offset == 0)
         }) else {
-            return Self::new(nodes);
+            return Self::new_in(nodes, recycled);
         };
         let mut split_owner = previous.split_owner.clone();
         for &(start, end) in &touched.changed {
@@ -1603,14 +1715,7 @@ impl AppendMemo {
                 split_owner = full;
             }
         }
-        Self {
-            fixed_owner: vec![None; len],
-            context_owner: vec![None; len],
-            split_owner,
-            owns_context: vec![false; len],
-            stacking: vec![false; len],
-            ancestor_phase: vec![ANCESTOR_PHASE_NONE; len],
-        }
+        Self::with_split_owner(len, split_owner, recycled)
     }
 }
 
@@ -5068,6 +5173,10 @@ impl PaintArtifact {
                 stats.set((frames + 1, clean + plan.clean_count as u64));
             });
         }
+        // `W3COS_PAINT_ARTIFACT_INPLACE`: the append pass sizes the per-node
+        // outputs (on recycled storage when it can).
+        let deferred = paint_append_reuse_enabled() && paint_artifact_inplace_mode() != 0;
+        let per_node = if deferred { 0 } else { nodes.len() };
         let mut artifact = Self {
             cull_band: PAINT_CULL_BAND.with(std::cell::Cell::get),
             logical_paint_ordinals,
@@ -5075,12 +5184,12 @@ impl PaintArtifact {
             feature_presence: features,
             body_index,
             rect_by_index,
-            node_properties: vec![PaintProperties::default(); nodes.len()],
-            self_clip: vec![0; nodes.len()],
-            z_order: vec![0; nodes.len()],
-            paint_order: PaintOrderKeys::with_len(nodes.len()),
-            sticky_owner: vec![None; nodes.len()],
-            viewport_attached_by_index: vec![false; nodes.len()],
+            node_properties: vec![PaintProperties::default(); per_node],
+            self_clip: vec![0; per_node],
+            z_order: vec![0; per_node],
+            paint_order: PaintOrderKeys::with_len(per_node),
+            sticky_owner: vec![None; per_node],
+            viewport_attached_by_index: vec![false; per_node],
             nodes,
             canvas_background,
             canvas_background_style,
@@ -5180,6 +5289,7 @@ impl PaintArtifact {
         if persistent_nodes_mode() == 3
             && let Some(previous) = previous
         {
+            artifact.ensure_append_buffers();
             persistent_nodes_probe(&artifact, previous, source_len);
         }
         if paint_append_reuse_enabled() {
@@ -5293,6 +5403,74 @@ impl PaintArtifact {
         marks: &mut Vec<AppendMark>,
         runs: &mut Vec<[u32; 4]>,
         cull_spans: &mut Vec<CullSpan>,
+        pending: &mut Option<PendingAppend>,
+    ) -> usize {
+        let end = self.aligned_run_end(start, previous, record, same);
+        if end == start {
+            return start;
+        }
+        // `W3COS_PAINT_ARTIFACT_INPLACE`: at the first run, the recycled
+        // storage takes over; boxes `[start, kept)` may be in place already.
+        let mut kept = start;
+        if pending.is_some() {
+            let keep = record
+                .runs
+                .iter()
+                .find(|run| (run[0] as usize) <= start && start < run[1] as usize)
+                .map(|run| (run[1] as usize).min(end))
+                .filter(|&upto| upto > start);
+            let at = |index: usize| {
+                record.marks.get(index).copied().unwrap_or(AppendMark {
+                    transforms: previous.properties.transforms.len() as u32,
+                    clips: previous.properties.clips.len() as u32,
+                    effects: previous.properties.effects.len() as u32,
+                    scrolls: previous.properties.scrolls.len() as u32,
+                    self_scroll: 0,
+                    items: previous.display_items.len() as u32,
+                    chunks: previous.chunks.len() as u32,
+                    levels: previous.paint_order.levels.len() as u32,
+                })
+            };
+            let keep_ok = keep.is_some_and(|upto| {
+                pending.as_ref().is_some_and(|old| {
+                    let stop = at(upto);
+                    old.marks.len() >= upto
+                        && marks.len() == start
+                        && old.display_items.len() >= stop.items as usize
+                        && old.chunks.len() >= stop.chunks as usize
+                        && old.levels.len() >= stop.levels as usize
+                        && old.properties.transforms.len() >= stop.transforms as usize
+                        && old.properties.clips.len() >= stop.clips as usize
+                        && old.properties.effects.len() >= stop.effects as usize
+                        && old.properties.scrolls.len() >= stop.scrolls as usize
+                })
+            });
+            match keep.filter(|_| keep_ok) {
+                Some(upto) => {
+                    self.graft_pending(pending, marks, Some((start, upto, at(upto))));
+                    kept = upto;
+                    PAINT_ARTIFACT_INPLACE_STATS.with(|stats| {
+                        let (a, b, c, m) = stats.get();
+                        stats.set((a, b + 1, c + (upto - start) as u64, m));
+                    });
+                }
+                None => self.graft_pending(pending, marks, None),
+            }
+        }
+        self.copy_aligned_run_output(
+            start, kept, end, previous, record, same, unchanged, memo, marks, runs, cull_spans,
+        );
+        end
+    }
+
+    /// The end of the aligned run `copy_aligned_run` would copy from
+    /// `start` (`start` when there is none).
+    fn aligned_run_end(
+        &self,
+        start: usize,
+        previous: &PaintArtifact,
+        record: &AppendRecord,
+        same: &[bool],
     ) -> usize {
         let len = self.nodes.len();
         let mark = self.mark();
@@ -5355,6 +5533,27 @@ impl PaintArtifact {
         if end - start < 8 {
             return start;
         }
+        end
+    }
+
+    /// Copies the output of the aligned run `[start, end)`; boxes `[start,
+    /// kept)` (and the append-ordered output before `mid`, last frame's mark
+    /// at `kept`) are in place already.
+    #[allow(clippy::too_many_arguments)]
+    fn copy_aligned_run_output(
+        &mut self,
+        start: usize,
+        kept: usize,
+        end: usize,
+        previous: &PaintArtifact,
+        record: &AppendRecord,
+        same: &mut [bool],
+        unchanged: &mut [bool],
+        memo: &mut AppendMemo,
+        marks: &mut Vec<AppendMark>,
+        runs: &mut Vec<[u32; 4]>,
+        cull_spans: &mut Vec<CullSpan>,
+    ) {
         let stop = record.marks.get(end).copied().unwrap_or(AppendMark {
             transforms: previous.properties.transforms.len() as u32,
             clips: previous.properties.clips.len() as u32,
@@ -5365,7 +5564,14 @@ impl PaintArtifact {
             chunks: previous.chunks.len() as u32,
             levels: previous.paint_order.levels.len() as u32,
         });
+        let old = record.marks[start];
         runs.push([start as u32, end as u32, old.items, stop.items]);
+        // Copying starts at `kept` (`start` unless the prefix is in place).
+        let old = if kept == start {
+            old
+        } else {
+            record.marks.get(kept).copied().unwrap_or(stop)
+        };
         // Last frame's culled spans in the run hold again: same indices,
         // same output (and so no item, no property node).
         let old_spans = &record.cull_spans;
@@ -5396,7 +5602,7 @@ impl PaintArtifact {
         self.paint_order
             .levels
             .extend_from_slice(&previous.paint_order.levels[range(old.levels, stop.levels)]);
-        let nodes = start..end;
+        let nodes = kept..end;
         self.paint_order.spans[nodes.clone()]
             .copy_from_slice(&previous.paint_order.spans[nodes.clone()]);
         self.node_properties[nodes.clone()]
@@ -5412,10 +5618,9 @@ impl PaintArtifact {
         memo.owns_context[nodes.clone()].copy_from_slice(&old_memo.owns_context[nodes.clone()]);
         memo.stacking[nodes.clone()].copy_from_slice(&old_memo.stacking[nodes.clone()]);
         memo.ancestor_phase[nodes.clone()].copy_from_slice(&old_memo.ancestor_phase[nodes.clone()]);
-        marks.extend_from_slice(&record.marks[nodes.clone()]);
-        same[nodes.clone()].fill(true);
-        unchanged[nodes].fill(true);
-        end
+        marks.extend_from_slice(&record.marks[nodes]);
+        same[start..end].fill(true);
+        unchanged[start..end].fill(true);
     }
 
     /// `W3COS_PAINT_CULL_RUNS`: copies the previous build's output for the
@@ -5881,13 +6086,218 @@ impl PaintArtifact {
                         && !previous.column_fragments.iter().any(|c| !c.is_empty())
                 });
         }
-        self.append_all_reusing_with(previous);
+        let inplace = paint_artifact_inplace_mode() != 0;
+        if !inplace {
+            self.ensure_append_buffers();
+        }
+        self.append_all_reusing_with(previous, inplace);
         self.touched = None;
         self.touched_gaps = false;
     }
 
+    /// Sizes the per-node append outputs for a fresh build (they start
+    /// empty with `W3COS_PAINT_ARTIFACT_INPLACE`).
+    fn ensure_append_buffers(&mut self) {
+        let len = self.nodes.len();
+        if self.node_properties.len() != len {
+            self.node_properties = vec![PaintProperties::default(); len];
+        }
+        if self.self_clip.len() != len {
+            self.self_clip = vec![0; len];
+        }
+        if self.z_order.len() != len {
+            self.z_order = vec![0; len];
+        }
+        if self.paint_order.spans.len() != len {
+            self.paint_order = PaintOrderKeys::with_len(len);
+        }
+        if self.sticky_owner.len() != len {
+            self.sticky_owner = vec![None; len];
+        }
+        if self.viewport_attached_by_index.len() != len {
+            self.viewport_attached_by_index = vec![false; len];
+        }
+    }
+
+    /// Everything the append pass produced equals `other`'s (tests of
+    /// `W3COS_PAINT_ARTIFACT_INPLACE`).
+    #[cfg(test)]
+    fn inplace_output_eq(&self, other: &PaintArtifact) -> bool {
+        let records = match (
+            self.append_record.as_deref(),
+            other.append_record.as_deref(),
+        ) {
+            (Some(a), Some(b)) => {
+                a.marks == b.marks
+                    && a.base == b.base
+                    && a.unchanged == b.unchanged
+                    && a.runs == b.runs
+                    && a.cull_spans == b.cull_spans
+                    && a.memo.fixed_owner == b.memo.fixed_owner
+                    && a.memo.context_owner == b.memo.context_owner
+                    && a.memo.split_owner == b.memo.split_owner
+                    && a.memo.owns_context == b.memo.owns_context
+                    && a.memo.stacking == b.memo.stacking
+                    && a.memo.ancestor_phase == b.memo.ancestor_phase
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        records
+            && self.append_output_eq(other)
+            && self.volatile_nodes == other.volatile_nodes
+            && self.paint_classes.get() == other.paint_classes.get()
+    }
+
+    /// `W3COS_PAINT_ARTIFACT_INPLACE`: takes the artifact from two frames
+    /// back (`old`) as this build's storage. Every per-node output is written
+    /// for every box by exactly one of the append paths, so the per-node
+    /// vectors are taken as they are. The append-ordered outputs wait for
+    /// the first aligned run (see [`PaintArtifact::graft_pending`]); when
+    /// `previous` was not built against `old` they are taken at once,
+    /// emptied to this build's starting state.
+    fn adopt_recycled(
+        &mut self,
+        base: Option<(&PaintArtifact, &AppendRecord)>,
+    ) -> Option<RecycledAppend> {
+        let len = self.nodes.len();
+        let mut old = RECYCLED_ARTIFACT.with(|slot| slot.borrow_mut().take())?;
+        let record = std::sync::Arc::try_unwrap(old.append_record.take()?).ok()?;
+        let chained = base.is_some_and(|(_, last)| {
+            old.serial != 0
+                && last.base == old.serial
+                && old.node_properties.len() == len
+                && old.paint_order.spans.len() == len
+                && record.marks.len() == len
+                && record.memo.fixed_owner.len() == len
+        });
+        old.node_properties.resize(len, PaintProperties::default());
+        old.self_clip.resize(len, 0);
+        old.z_order.resize(len, 0);
+        old.paint_order.spans.resize(len, (0, 0));
+        old.sticky_owner.resize(len, None);
+        old.viewport_attached_by_index.resize(len, false);
+        self.node_properties = old.node_properties;
+        self.self_clip = old.self_clip;
+        self.z_order = old.z_order;
+        self.sticky_owner = old.sticky_owner;
+        self.viewport_attached_by_index = old.viewport_attached_by_index;
+        let AppendRecord {
+            marks,
+            memo,
+            mut unchanged,
+            mut runs,
+            mut cull_spans,
+            ..
+        } = record;
+        unchanged.clear();
+        unchanged.resize(len, false);
+        runs.clear();
+        cull_spans.clear();
+        let mut volatile = old.volatile_nodes.take().unwrap_or_default();
+        volatile.clear();
+        let mut pending = Some(PendingAppend {
+            properties: old.properties,
+            display_items: old.display_items,
+            chunks: old.chunks,
+            levels: old.paint_order.levels,
+            marks,
+        });
+        self.paint_order.spans = old.paint_order.spans;
+        if !chained {
+            let mut marks = Vec::new();
+            self.graft_pending(&mut pending, &mut marks, None);
+        }
+        PAINT_ARTIFACT_INPLACE_STATS.with(|stats| {
+            let (a, b, c, m) = stats.get();
+            stats.set((a + 1, b, c, m));
+        });
+        Some(RecycledAppend {
+            memo,
+            unchanged,
+            runs,
+            cull_spans,
+            volatile,
+            pending,
+        })
+    }
+
+    /// Moves this build's append-ordered outputs so far onto the recycled
+    /// storage. With `keep = Some((at, end, stop))` the recycled outputs
+    /// hold last frame's output for boxes `at..end` already (last frame
+    /// copied them unchanged from the recycled build at the same offsets)
+    /// and this build is about to copy them again: the storage keeps them
+    /// up to `stop` (last frame's mark at `end`) and only what this build
+    /// wrote before them is copied over.
+    fn graft_pending(
+        &mut self,
+        pending: &mut Option<PendingAppend>,
+        marks: &mut Vec<AppendMark>,
+        keep: Option<(usize, usize, AppendMark)>,
+    ) {
+        let Some(mut old) = pending.take() else {
+            return;
+        };
+        fn graft<T: Clone>(mine: &mut Vec<T>, mut old: Vec<T>, stop: Option<u32>) {
+            match stop {
+                Some(stop) if old.len() >= stop as usize && stop as usize >= mine.len() => {
+                    old[..mine.len()].clone_from_slice(mine);
+                    old.truncate(stop as usize);
+                }
+                _ => {
+                    old.clear();
+                    old.extend_from_slice(mine);
+                }
+            }
+            *mine = old;
+        }
+        let stop = keep.map(|(_, _, stop)| stop);
+        graft(
+            &mut self.properties.transforms,
+            old.properties.transforms,
+            stop.map(|at| at.transforms),
+        );
+        graft(
+            &mut self.properties.clips,
+            old.properties.clips,
+            stop.map(|at| at.clips),
+        );
+        graft(
+            &mut self.properties.effects,
+            old.properties.effects,
+            stop.map(|at| at.effects),
+        );
+        graft(
+            &mut self.properties.scrolls,
+            old.properties.scrolls,
+            stop.map(|at| at.scrolls),
+        );
+        graft(
+            &mut self.display_items,
+            old.display_items,
+            stop.map(|at| at.items),
+        );
+        graft(&mut self.chunks, old.chunks, stop.map(|at| at.chunks));
+        graft(
+            &mut self.paint_order.levels,
+            old.levels,
+            stop.map(|at| at.levels),
+        );
+        match keep {
+            Some((at, end, _)) if old.marks.len() >= end && marks.len() == at => {
+                old.marks[..at].copy_from_slice(marks);
+                old.marks.truncate(end);
+            }
+            _ => {
+                old.marks.clear();
+                old.marks.extend_from_slice(marks);
+            }
+        }
+        *marks = old.marks;
+    }
+
     #[inline(always)]
-    fn append_all_reusing_with(&mut self, previous: Option<&PaintArtifact>) {
+    fn append_all_reusing_with(&mut self, previous: Option<&PaintArtifact>, inplace: bool) {
         let len = self.nodes.len();
         let base = previous.and_then(|previous| {
             let record = previous.append_record.as_deref()?;
@@ -5899,38 +6309,83 @@ impl PaintArtifact {
             .then_some((previous, record))
         });
         let verify = base.is_some() && paint_append_reuse_verify();
-        let fresh = verify.then(|| {
-            w3cos_dom::verify_hit!("W3COS_PAINT_ARTIFACT_SPLICE");
+        // `W3COS_PAINT_ARTIFACT_INPLACE=verify`: the full build's output,
+        // memo and marks, to compare a build on recycled storage with.
+        let inplace_verify = inplace && paint_artifact_inplace_mode() == 2;
+        let fresh = (verify || inplace_verify).then(|| {
+            if verify {
+                w3cos_dom::verify_hit!("W3COS_PAINT_ARTIFACT_SPLICE");
+            }
             let mut fresh = self.clone();
+            fresh.ensure_append_buffers();
             let mut memo = AppendMemo::new(&fresh.nodes);
+            let mut marks = Vec::with_capacity(if inplace_verify { len } else { 0 });
             for index in 0..len {
-                fresh.append_node(index, &mut memo);
+                let mut mark = fresh.mark();
+                mark.self_scroll = fresh.append_node_with_scroll(index, &mut memo) as u32;
+                if inplace_verify {
+                    marks.push(mark);
+                }
             }
-            fresh
+            (fresh, memo, marks)
         });
-        let mut memo = match base {
-            Some((_, record)) => {
-                AppendMemo::new_reusing(&self.nodes, &record.memo, self.touched.as_ref())
-            }
-            None => AppendMemo::new(&self.nodes),
+        let splice = artifact_splice_enabled();
+        // `W3COS_PAINT_ARTIFACT_INPLACE`: recycled storage, maybe with the
+        // first aligned run's prefix already in place.
+        let recycled = if inplace {
+            self.adopt_recycled(base)
+        } else {
+            None
         };
-        let mut marks = Vec::with_capacity(len);
+        let inplace_verify = inplace_verify && recycled.is_some();
+        let kept_before = PAINT_ARTIFACT_INPLACE_STATS.with(std::cell::Cell::get).2;
+        if recycled.is_none() {
+            self.ensure_append_buffers();
+        }
+        let (mut unchanged, mut runs, mut cull_spans, mut volatile, recycled_memo, mut pending) =
+            match recycled {
+                Some(recycled) => (
+                    recycled.unchanged,
+                    recycled.runs,
+                    recycled.cull_spans,
+                    recycled.volatile,
+                    Some((recycled.memo, len)),
+                    recycled.pending,
+                ),
+                None => (
+                    vec![false; len],
+                    Vec::new(),
+                    Vec::<CullSpan>::new(),
+                    Vec::new(),
+                    None,
+                    None,
+                ),
+            };
+        let mut marks = if pending.is_some() {
+            Vec::new()
+        } else {
+            Vec::with_capacity(len)
+        };
+        let mut memo = match base {
+            Some((_, record)) => AppendMemo::new_reusing(
+                &self.nodes,
+                &record.memo,
+                self.touched.as_ref(),
+                recycled_memo,
+            ),
+            None => AppendMemo::new_in(&self.nodes, recycled_memo),
+        };
         // Per node: its inputs (other than the rect) and its output equal
         // last frame's, so a descendant reading them may be copied.
         let mut same = vec![false; len];
-        let mut unchanged = vec![false; len];
-        let mut runs = Vec::new();
-        let mut cull_spans: Vec<CullSpan> = Vec::new();
         let (mut copied, mut appended, mut run_copied) = (0u64, 0u64, 0u64);
         let mut cull_copied = 0u64;
-        let splice = artifact_splice_enabled();
         let cull_runs = self.cull_band.is_some() && paint_cull_runs_enabled();
         // Volatile boxes, for the sparse paint diff: a copied run takes the
         // previous build's entries in its range (same inputs, same answer).
         let record_volatile = crate::retained_layers::paint_diff_sparse_mode() != 0;
         let previous_volatile = base.and_then(|(previous, _)| previous.volatile_nodes.as_deref());
         let mut volatile_ok = record_volatile && (base.is_none() || previous_volatile.is_some());
-        let mut volatile = Vec::new();
         let mut url_memo = UrlMemo::default();
         let mut span_cursor = CullSpanCursor::default();
         // Every copied node keeps last frame's key at its index; an appended
@@ -5949,6 +6404,7 @@ impl PaintArtifact {
                     &mut marks,
                     &mut runs,
                     &mut cull_spans,
+                    &mut pending,
                 );
                 if end > index {
                     if volatile_ok && let Some(old) = previous_volatile {
@@ -6029,6 +6485,40 @@ impl PaintArtifact {
                 PAINT_CULL_SUBTREE_STATS.with(std::cell::Cell::get)
             );
         }
+        let fresh = match fresh {
+            Some((fresh, fresh_memo, fresh_marks)) if inplace_verify => {
+                w3cos_dom::verify_hit!(
+                    "W3COS_PAINT_ARTIFACT_INPLACE",
+                    overridden!(PAINT_ARTIFACT_INPLACE_OVERRIDE),
+                );
+                let kept = PAINT_ARTIFACT_INPLACE_STATS.with(std::cell::Cell::get).2 - kept_before;
+                if self.append_output_eq(&fresh)
+                    && marks == fresh_marks
+                    && memo.fixed_owner == fresh_memo.fixed_owner
+                    && memo.context_owner == fresh_memo.context_owner
+                    && memo.owns_context == fresh_memo.owns_context
+                    && memo.stacking == fresh_memo.stacking
+                    && memo.ancestor_phase == fresh_memo.ancestor_phase
+                {
+                    // Coverage line for the multi-frame check (verify only).
+                    eprintln!("[paint-artifact-inplace-verify] same kept {kept} of {len}");
+                    verify.then_some(fresh)
+                } else {
+                    eprintln!(
+                        "[paint-artifact-inplace-verify] mismatch: {len} nodes, kept {kept}; using the full build"
+                    );
+                    PAINT_ARTIFACT_INPLACE_STATS.with(|stats| {
+                        let (a, b, c, m) = stats.get();
+                        stats.set((a, b, c, m + 1));
+                    });
+                    *self = fresh;
+                    self.serial = next_artifact_serial();
+                    return;
+                }
+            }
+            Some((fresh, _, _)) => verify.then_some(fresh),
+            None => None,
+        };
         if let Some(fresh) = fresh
             && !self.append_output_eq(&fresh)
         {
@@ -9223,6 +9713,114 @@ mod tests {
         APPEND_REUSE_OVERRIDE.with(|flag| flag.set(Some(false)));
         let fresh = PaintArtifact::build(nodes("last, and longer still"), &layouts(40.0), 3);
         assert!(third.append_output_eq(&fresh));
+        ARTIFACT_SPLICE_OVERRIDE.with(|flag| flag.set(None));
+        APPEND_REUSE_OVERRIDE.with(|flag| flag.set(None));
+    }
+
+    #[test]
+    fn artifact_inplace_keeps_the_prefix_and_matches_the_usual_build() {
+        ARTIFACT_SPLICE_OVERRIDE.with(|flag| flag.set(Some(true)));
+        APPEND_REUSE_OVERRIDE.with(|flag| flag.set(Some(true)));
+        let mut plain = Style::default();
+        plain.display = Display::Block;
+        let mut clipped = plain.clone();
+        clipped.overflow_x = Some(Overflow::Hidden);
+        clipped.overflow_y = Some(Overflow::Hidden);
+        let node = |kind: ComponentKind, style: &Style, parent: Option<usize>| PaintNode {
+            kind,
+            style: style.clone().into(),
+            parent,
+            sticky_counter_signal: None,
+        };
+        let text = |content: &str| ComponentKind::Text {
+            content: content.into(),
+        };
+        let rect = |y: f32, height: f32| LayoutRect {
+            x: 0.0,
+            y,
+            width: 200.0,
+            height,
+        };
+        let blocks = 12;
+        let nodes = |last: &str| {
+            let mut nodes = vec![node(ComponentKind::Root, &clipped, None)];
+            for index in 0..blocks {
+                nodes.push(node(ComponentKind::Root, &plain, Some(0)));
+                nodes.push(node(
+                    text(&format!("block {index}")),
+                    &plain,
+                    Some(2 * index + 1),
+                ));
+            }
+            nodes.push(node(ComponentKind::Root, &clipped, Some(0)));
+            nodes.push(node(text(last), &plain, Some(2 * blocks + 1)));
+            nodes
+        };
+        let layouts = |grow: f32| {
+            let mut layouts = vec![(rect(0.0, 20.0 * blocks as f32 + 20.0 + grow), 0)];
+            for index in 0..blocks {
+                let y = 20.0 * index as f32;
+                layouts.push((rect(y, 20.0), 2 * index + 1));
+                layouts.push((rect(y, 20.0), 2 * index + 2));
+            }
+            let y = 20.0 * blocks as f32;
+            layouts.push((rect(y, 20.0 + grow), 2 * blocks + 1));
+            layouts.push((rect(y, 20.0 + grow), 2 * blocks + 2));
+            layouts
+        };
+        let build = |step: usize, previous: Option<&PaintArtifact>, mode: u8| {
+            PAINT_ARTIFACT_INPLACE_OVERRIDE.with(|flag| flag.set(Some(mode)));
+            let artifact = PaintArtifact::build_reusing(
+                nodes(&"more ".repeat(step + 1)),
+                &layouts(20.0 * step as f32),
+                step as u64 + 1,
+                None,
+                None,
+                previous,
+            );
+            PAINT_ARTIFACT_INPLACE_OVERRIDE.with(|flag| flag.set(None));
+            artifact
+        };
+        let recycle = |artifact: PaintArtifact| {
+            PAINT_ARTIFACT_INPLACE_OVERRIDE.with(|flag| flag.set(Some(1)));
+            recycle_artifact(artifact);
+            PAINT_ARTIFACT_INPLACE_OVERRIDE.with(|flag| flag.set(None));
+        };
+        clear_recycled_artifact();
+        let before = paint_artifact_inplace_stats();
+        let mut older = build(0, None, 0);
+        let mut last = build(1, Some(&older), 0);
+        for step in 2..6 {
+            let usual = build(step, Some(&last), 0);
+            recycle(older);
+            let inplace = build(step, Some(&last), 1);
+            assert!(
+                inplace.inplace_output_eq(&usual),
+                "step {step}: the in-place build differs from the usual one"
+            );
+            older = last;
+            last = inplace;
+        }
+        let after = paint_artifact_inplace_stats();
+        assert_eq!(after.0 - before.0, 4, "every build took recycled storage");
+        assert_eq!(after.1 - before.1, 4, "every build kept a prefix in place");
+        assert!(
+            after.2 - before.2 >= 4 * 2 * blocks as u64,
+            "the unchanged blocks stay in place"
+        );
+        // A broken chain (storage from an unrelated build) keeps nothing in
+        // place and still matches.
+        recycle(build(0, None, 0));
+        let usual = build(7, Some(&last), 0);
+        let inplace = build(7, Some(&last), 1);
+        assert!(inplace.inplace_output_eq(&usual));
+        let broken = paint_artifact_inplace_stats();
+        assert_eq!((broken.0 - after.0, broken.1 - after.1), (1, 0));
+        // Verify mode builds both ways and finds no mismatch.
+        recycle(older);
+        let _ = build(7, Some(&last), 2);
+        assert_eq!(paint_artifact_inplace_stats().3, before.3);
+        clear_recycled_artifact();
         ARTIFACT_SPLICE_OVERRIDE.with(|flag| flag.set(None));
         APPEND_REUSE_OVERRIDE.with(|flag| flag.set(None));
     }

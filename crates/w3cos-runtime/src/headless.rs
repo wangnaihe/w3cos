@@ -195,6 +195,7 @@ thread_local! {
 
 pub(crate) fn invalidate_retained_frame() {
     RETAINED_PAINT.with(|slot| *slot.borrow_mut() = None);
+    crate::paint_artifact::clear_recycled_artifact();
     #[cfg(feature = "skia")]
     HEADLESS_SKIA_CURRENT.with(|current| current.set(false));
 }
@@ -853,20 +854,24 @@ fn finish_headless_frame(
         })
     });
     if let Some(replaced) = replaced {
+        let mut old_artifact = replaced.artifact;
+        let old_nodes = std::mem::take(&mut old_artifact.nodes);
         if splice_mode != 0 {
-            let trimmed = replaced.artifact.persist_trimmed.clone();
-            RECYCLED_NODE_VEC.with(|slot| *slot.borrow_mut() = replaced.artifact.nodes);
+            let trimmed = old_artifact.persist_trimmed.clone();
+            RECYCLED_NODE_VEC.with(|slot| *slot.borrow_mut() = old_nodes);
             RECYCLED_NODES.with(|slot| *slot.borrow_mut() = (Vec::new(), trimmed));
         } else if inplace {
-            let trimmed = replaced.artifact.persist_trimmed.clone();
+            let trimmed = old_artifact.persist_trimmed.clone();
             recycled_nodes.clear();
-            recycled_nodes.extend(replaced.artifact.nodes.into_iter().map(Some));
+            recycled_nodes.extend(old_nodes.into_iter().map(Some));
             RECYCLED_NODES.with(|slot| *slot.borrow_mut() = (recycled_nodes, trimmed));
         } else {
             recycled.clear();
-            recycled.extend(replaced.artifact.nodes.into_iter().map(|node| node.kind));
+            recycled.extend(old_nodes.into_iter().map(|node| node.kind));
             RECYCLED_KINDS.with(|kinds| *kinds.borrow_mut() = recycled);
         }
+        // `W3COS_PAINT_ARTIFACT_INPLACE`: its storage serves the next build.
+        crate::paint_artifact::recycle_artifact(old_artifact);
         if keep_mode != 0
             && let Some(changed) = frame_changed
         {
