@@ -20,7 +20,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 9
+          fetch-depth: 11
       - name: Install baseline dependencies
         run: |
           git rev-parse HEAD
@@ -152,6 +152,7 @@ jobs:
                       raise SystemExit(f"{round_id} {name}: {p.returncode}")
                   result=json.loads(p.stdout.strip().splitlines()[-1])
                   assert result["trial"]==trial and result["width_control_wraps"]
+                  assert result["fixture"]=="80-flex-wrap-cards" and result["wide_narrow_height"]==[640,1280]
                   assert result["counts"]==([48,0,0,0] if trial=="width" else [24]*4)
                   rec=dict(round=round_id,arm=name,**result)
                   print(json.dumps(rec),flush=True)
@@ -161,6 +162,6 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: width-memo-deferred-timing
+          name: width-memo-card-reflow-timing
           path: ${{ runner.temp }}/width-memo-evidence
           if-no-files-found: ignore
