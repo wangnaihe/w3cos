@@ -364,7 +364,27 @@ fn patch_and_compute(
         }
         styles.push((id.as_u32(), style));
     }
-    let memo_hit = single_px_width(&styles).and_then(|(node, bits)| {
+    let memo_key = single_px_width(&styles).and_then(|key| {
+        let old = previous.as_ref()?;
+        let new = &styles[0].1;
+        if old.width == new.width {
+            return None;
+        }
+        let mut only_width = old.clone();
+        only_width.width = new.width;
+        (only_width == *new).then_some(key)
+    });
+    // These memos contain document-wide boxes and client fragments, not
+    // just the resized host. Keep only snapshots for the same host's width
+    // variants; any other geometry edit can invalidate all of them.
+    if !paint_only {
+        if let Some((node, _)) = memo_key {
+            cache.width_memos.retain(|memo| memo.node == node);
+        } else {
+            cache.width_memos.clear();
+        }
+    }
+    let memo_hit = memo_key.and_then(|(node, bits)| {
         let viewport_w_bits = viewport_w.to_bits();
         let viewport_h_bits = viewport_h.to_bits();
         cache
@@ -392,6 +412,25 @@ fn patch_and_compute(
         return true;
     }
     if let Some((rects, client_rects)) = memo_hit {
+        // A memo restores the public geometry without solving. Synchronize
+        // the live legacy tree too, so a later retained edit does not use
+        // the old width. A mismatched or unavailable tree is rebuilt lazily.
+        let patched = cache.engine.tree_valid()
+            && !cache.node_ids_stale
+            && cache.viewport_w_bits == viewport_w.to_bits()
+            && cache.viewport_h_bits == viewport_h.to_bits()
+            && cache
+                .node_ids
+                .iter()
+                .position(|id| *id == styles[0].0)
+                .is_some_and(|position| {
+                    cache
+                        .engine
+                        .patch_style(position, &styles[0].1, viewport_w, viewport_h)
+                });
+        if !patched {
+            cache.engine.invalidate();
+        }
         restore_rects(&rects);
         restore_client_rects(client_rects);
         cache.viewport_w_bits = viewport_w.to_bits();
@@ -459,7 +498,7 @@ fn patch_and_compute(
     note_flush("retained", flat.len() as u32, 0);
     cache.viewport_w_bits = viewport_w.to_bits();
     cache.viewport_h_bits = viewport_h.to_bits();
-    if let Some((node, bits)) = single_px_width(&styles) {
+    if let Some((node, bits)) = memo_key {
         remember_width(cache, node, bits, viewport_w, viewport_h, snaps);
     }
     true
