@@ -1519,7 +1519,7 @@ pub(crate) fn append_reuse_stats() -> (u64, u64, u64) {
     APPEND_REUSE_STATS.with(std::cell::Cell::get)
 }
 
-/// `W3COS_PAINT_ARTIFACT_INPLACE` (off by default, `=1` turns it on,
+/// `W3COS_PAINT_ARTIFACT_INPLACE` (on by default, `=0` turns it off,
 /// `=verify` also builds the usual way and compares): with append reuse,
 /// the build takes the storage of the artifact from two frames back (the
 /// one the retained artifact replaced) instead of allocating, and keeps its
@@ -1538,9 +1538,9 @@ pub(crate) fn paint_artifact_inplace_mode() -> u8 {
             .ok()
             .as_deref()
         {
-            Some("1" | "true") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         }
     })
 }
