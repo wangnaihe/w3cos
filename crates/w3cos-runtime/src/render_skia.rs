@@ -702,7 +702,7 @@ thread_local! {
     pub(crate) static PAINT_SUBSEQ_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
-/// `W3COS_PAINT_SUBSEQUENCES=1` (off by default): a layer re-recorded for a
+/// `W3COS_PAINT_SUBSEQUENCES` (on by default, `=0` off): a layer re-recorded for a
 /// contiguous span of invalidated clients keeps the recordings of the clean
 /// clients before and after it ([`LayerSubsequences`]). `=verify` also
 /// records the layer whole and compares the pixels over its visible rect.
@@ -714,9 +714,9 @@ pub(crate) fn paint_subsequences_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_PAINT_SUBSEQUENCES").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
