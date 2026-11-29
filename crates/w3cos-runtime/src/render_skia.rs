@@ -9540,7 +9540,7 @@ fn wrap_estimate_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("W3COS_WRAP_ESTIMATE").is_none_or(|v| v != "0"))
 }
 
-/// `W3COS_PAINT_WORD_WIDTH=1|verify` (off by default): `measure_skia_text_advance`
+/// `W3COS_PAINT_WORD_WIDTH` (on by default, `=0` off): `measure_skia_text_advance`
 /// sums cached advances of space-separated tokens instead of shaping the
 /// whole unique, growing candidate string (Blink's Font WidthCache stores
 /// measured advances so a later measure does not reshape; this is that idea
@@ -9556,9 +9556,9 @@ pub(crate) fn paint_word_width_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_PAINT_WORD_WIDTH").ok().as_deref() {
-            Some("1" | "true" | "on") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
