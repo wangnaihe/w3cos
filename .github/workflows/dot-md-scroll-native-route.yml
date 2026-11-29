@@ -1,0 +1,160 @@
+name: Markdown native scrollHeight route trace
+on:
+  push:
+    branches: [dot/md-scroll-native-route-20261129]
+    paths: ['.github/workflows/dot-md-scroll-native-route.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  semantics:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 48
+    env:
+      CARGO_INCREMENTAL: '0'
+      W3COS_LAYOUT_NG: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - name: Install native prerequisites
+        run: |
+          mkdir -p "$RUNNER_TEMP/md-evidence"
+          git diff --exit-code 3dd00a81fbdd559adab1719541b2ff8f22db778e HEAD -- . ':!.github/workflows/dot-md-scroll-native-route.yml' ':!.github/workflows/dot-md-stream-profile.yml' ':!.github/workflows/dot-md-prefix-semantics.yml' ':!tools/perf-native-browser/run.py' ':!tools/perf-native-browser/check_runner_cleanup.py'
+          git rev-parse HEAD 3dd00a81fbdd559adab1719541b2ff8f22db778e | tee "$RUNNER_TEMP/md-evidence/revisions.txt"
+          lscpu > "$RUNNER_TEMP/md-evidence/cpu.txt"
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev python3-venv
+          rustup toolchain install --no-self-update
+          rustc --version | tee "$RUNNER_TEMP/md-evidence/rustc.txt"
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/md-evidence/native-input.Cargo.lock"
+          sha256sum Cargo.lock | tee "$RUNNER_TEMP/md-evidence/lock.sha256"
+      - name: Build and trace exactly the public getter, without browser timings
+        shell: bash
+        run: |
+          python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/md-evidence/diagnostic.log"
+          import collections, hashlib, json, os, re, runpy, subprocess
+          from pathlib import Path
+
+          repo = Path.cwd()
+          root = Path(os.environ["RUNNER_TEMP"])
+          out = root / "md-evidence"
+          runner = runpy.run_path("tools/perf-native-browser/run.py")
+          runner["self_check"]()
+          fixture = out / "markdown-route.ts"
+          file = repo / "crates/w3cos-runtime/src/incremental_layout.rs"
+          source = file.read_text()
+          old = "fn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {\n"
+          new = "/// Temporary diagnostic for the standalone Markdown scroll fixture.\npub(crate) mod md_scroll_trace {\n    use std::{cell::Cell, sync::OnceLock, time::Instant};\n    thread_local! {\n        static ACTIVE: Cell<u32> = const { Cell::new(0) };\n        static SERIAL: Cell<u32> = const { Cell::new(0) };\n    }\n    static ENABLED: OnceLock<bool> = OnceLock::new();\n\n    pub(crate) struct Getter {\n        id: u32,\n        previous: u32,\n        started: Instant,\n    }\n\n    impl Drop for Getter {\n        fn drop(&mut self) {\n            eprintln!(\"[md-trace] {} time getter_total {}\", self.id, self.started.elapsed().as_nanos());\n            ACTIVE.with(|slot| slot.set(self.previous));\n        }\n    }\n\n    pub(crate) fn begin(node: u32) -> Option<Getter> {\n        if !*ENABLED.get_or_init(|| std::env::var_os(\"W3COS_MD_SCROLL_TRACE\").is_some()) {\n            return None;\n        }\n        let id = SERIAL.with(|slot| {\n            let id = slot.get() + 1;\n            slot.set(id);\n            id\n        });\n        let previous = ACTIVE.with(|slot| slot.replace(id));\n        event(\"getter_begin\", node, u32::from(crate::dom::is_document_dirty()), 0);\n        Some(Getter { id, previous, started: Instant::now() })\n    }\n\n    pub(crate) fn event(label: &str, a: u32, b: u32, c: u32) {\n        let id = ACTIVE.with(Cell::get);\n        if id != 0 {\n            eprintln!(\"[md-trace] {id} event {label} {a} {b} {c}\");\n        }\n    }\n\n    pub(crate) fn measure<T>(label: &str, f: impl FnOnce() -> T) -> T {\n        let id = ACTIVE.with(Cell::get);\n        if id == 0 {\n            return f();\n        }\n        let start = Instant::now();\n        let out = f();\n        eprintln!(\"[md-trace] {id} time {label} {}\", start.elapsed().as_nanos());\n        out\n    }\n}\n\nfn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {\n    md_scroll_trace::event(kind, solved_nodes, shifted_nodes, 0);\n"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          old = "pub fn flush() -> bool {\n"
+          new = "pub fn flush() -> bool {\n    let ok = md_scroll_trace::measure(\"flush_total\", flush_inner);\n    md_scroll_trace::event(\"flush_finish\", u32::from(ok), 0, 0);\n    ok\n}\n\nfn flush_inner() -> bool {\n"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          old = "    if crate::definite_layout::try_apply() {\n"
+          new = "    if md_scroll_trace::measure(\"definite_probe\", crate::definite_layout::try_apply) {\n        md_scroll_trace::event(\"definite\", 0, 0, 0);\n"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          old = "fn rebuild(\n    slot: &mut Option<Cache>,\n    layout_gen: u64,\n    structure: u64,\n    cascade: u64,\n    viewport_w: f32,\n    viewport_h: f32,\n    drain_epoch: u32,\n) -> bool {\n    let mut component = crate::dom::to_component_tree();\n    let mut flat = pre_flatten(&component);\n    let mut engine = LayoutEngine::new();\n    configure_engine(&mut engine, &component);\n    let Ok(mut results) = engine.compute(&component, &flat, viewport_w, viewport_h) else {\n        return false;\n    };\n    if sync_column_scroll_marker_counts(&flat, &results.layout_cache, (viewport_w, viewport_h)) {\n        // Column count is a layout-time fact. Rebuild markers before\n        // publishing geometry so scrollWidth / scrollLeft clamp see\n        // overflow columns (CSS Overflow 5 / CSS Multicol).\n        component = crate::dom::to_component_tree();\n        flat = pre_flatten(&component);\n        engine = LayoutEngine::new();\n        configure_engine(&mut engine, &component);\n        let Ok(second) = engine.compute(&component, &flat, viewport_w, viewport_h) else {\n            return false;\n        };\n        results = second;\n    }\n    let node_ids = flat\n        .iter()\n        .map(|info| match info.on_click {\n            EventAction::NativeHost { id, .. } => *id as u32,\n            _ => u32::MAX,\n        })\n        .collect::<Vec<_>>();\n    let snaps = write_rects(&flat, &results.layout_cache, &results.text_fragments);\n    let width_memos = memos_for_tree(&component, layout_gen, viewport_w, viewport_h, snaps);\n    let splice_ok = splice::tree_is_spliceable(&component);\n    let skip_projections = can_skip_projections(&component);\n    let measure_text = needs_text_metric(&component);\n    drop(flat);\n    *slot = Some(Cache {\n        drain_epoch,\n        sheet_generation: w3cos_dom::stylesheet::generation(),\n        splice_ok,\n        skip_projections,\n        measure_text,\n        node_ids_stale: false,\n        component,\n        engine,\n        structure: layout_gen,\n        source_structure: structure,\n        cascade,\n        node_ids,\n        width_memos,\n        viewport_w_bits: viewport_w.to_bits(),\n        viewport_h_bits: viewport_h.to_bits(),\n    });\n    true\n}\n"
+          new = "fn rebuild(\n    slot: &mut Option<Cache>,\n    layout_gen: u64,\n    structure: u64,\n    cascade: u64,\n    viewport_w: f32,\n    viewport_h: f32,\n    drain_epoch: u32,\n) -> bool {\n    use md_scroll_trace::{event, measure};\n    let mut component = measure(\"rebuild_lowering\", crate::dom::to_component_tree);\n    let mut flat = measure(\"rebuild_flatten\", || pre_flatten(&component));\n    let mut engine = measure(\"rebuild_configure\", || {\n        let mut engine = LayoutEngine::new();\n        configure_engine(&mut engine, &component);\n        engine\n    });\n    let Ok(mut results) = measure(\"rebuild_compute\", || engine.compute(&component, &flat, viewport_w, viewport_h)) else {\n        return false;\n    };\n    if measure(\"rebuild_markers\", || sync_column_scroll_marker_counts(&flat, &results.layout_cache, (viewport_w, viewport_h))) {\n        event(\"rebuild_second_solve\", 0, 0, 0);\n        // Column count is a layout-time fact. Rebuild markers before\n        // publishing geometry so scrollWidth / scrollLeft clamp see\n        // overflow columns (CSS Overflow 5 / CSS Multicol).\n        component = measure(\"rebuild_lowering\", crate::dom::to_component_tree);\n        flat = measure(\"rebuild_flatten\", || pre_flatten(&component));\n        engine = measure(\"rebuild_configure\", || {\n            let mut engine = LayoutEngine::new();\n            configure_engine(&mut engine, &component);\n            engine\n        });\n        let Ok(second) = measure(\"rebuild_compute\", || engine.compute(&component, &flat, viewport_w, viewport_h)) else {\n            return false;\n        };\n        results = second;\n    }\n    let node_ids = measure(\"rebuild_node_ids\", || flat\n        .iter()\n        .map(|info| match info.on_click {\n            EventAction::NativeHost { id, .. } => *id as u32,\n            _ => u32::MAX,\n        })\n        .collect::<Vec<_>>());\n    let snaps = measure(\"rebuild_publication\", || write_rects(&flat, &results.layout_cache, &results.text_fragments));\n    let hosts = snaps.len();\n    let width_memos = measure(\"rebuild_memo_seed\", || memos_for_tree(&component, layout_gen, viewport_w, viewport_h, snaps));\n    let fragment_owners = CLIENT_RECTS.with(|values| values.borrow().len());\n    event(\"rebuild_snapshot\", width_memos.len() as u32, hosts as u32, fragment_owners as u32);\n    let (splice_ok, skip_projections, measure_text) = measure(\"rebuild_eligibility\", || (splice::tree_is_spliceable(&component), can_skip_projections(&component), needs_text_metric(&component)));\n    drop(flat);\n    *slot = Some(Cache {\n        drain_epoch,\n        sheet_generation: w3cos_dom::stylesheet::generation(),\n        splice_ok,\n        skip_projections,\n        measure_text,\n        node_ids_stale: false,\n        component,\n        engine,\n        structure: layout_gen,\n        source_structure: structure,\n        cascade,\n        node_ids,\n        width_memos,\n        viewport_w_bits: viewport_w.to_bits(),\n        viewport_h_bits: viewport_h.to_bits(),\n    });\n    true\n}\n"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          file.write_text(source)
+          file = repo / "crates/w3cos-runtime/src/jsdom.rs"
+          source = file.read_text()
+          old = "fn forced_scroll_size(node: u32) -> (f64, f64) {\n    // scrollWidth/scrollHeight flush pending style and layout like every\n    // other geometry getter. Without this an appended child was invisible to\n    // scrollHeight (and to the scrollTop clamp) until something else flushed.\n    if dom::is_document_dirty() {\n        let _ = crate::incremental_layout::flush();\n    }\n    let read = || {\n        dom::with_document(|document| {\n            let element = Element::new(NodeId::from_u32(node));\n            (\n                document.geometry_epoch(),\n                element.scroll_width(document) as f64,\n                element.scroll_height(document) as f64,\n            )\n        })\n    };\n    let epoch_now = dom::with_document(|document| document.geometry_epoch());\n    if let Some(hit) = SCROLL_SIZES.with(|cache| {\n        cache\n            .borrow()\n            .iter()\n            .find(|entry| entry.node == node && entry.epoch == epoch_now)\n            .map(|entry| entry.size)\n    }) {\n        return hit;\n    }\n    let mut live = read();\n    if live.1 == 0.0 && live.2 == 0.0 && crate::incremental_layout::flush() {\n        // A layout pass before the first paint publishes the scrollport.\n        live = read();\n    }\n    SCROLL_SIZES.with(|cache| {\n        let mut cache = cache.borrow_mut();\n        if let Some(entry) = cache.iter_mut().find(|entry| entry.node == node) {\n            *entry = ScrollSizeEntry {\n                node,\n                epoch: live.0,\n                size: (live.1, live.2),\n            };\n        } else {\n            if cache.len() == 8 {\n                cache.remove(0);\n            }\n            cache.push(ScrollSizeEntry {\n                node,\n                epoch: live.0,\n                size: (live.1, live.2),\n            });\n        }\n    });\n    (live.1, live.2)\n}\n"
+          new = "fn forced_scroll_size(node: u32) -> (f64, f64) {\n    // scrollWidth/scrollHeight flush pending style and layout like every\n    // other geometry getter. Without this an appended child was invisible to\n    // scrollHeight (and to the scrollTop clamp) until something else flushed.\n    use crate::incremental_layout::md_scroll_trace::{event, measure};\n    if dom::is_document_dirty() {\n        let _ = crate::incremental_layout::flush();\n    }\n    let read = || {\n        dom::with_document(|document| {\n            let element = Element::new(NodeId::from_u32(node));\n            (\n                document.geometry_epoch(),\n                element.scroll_width(document) as f64,\n                element.scroll_height(document) as f64,\n            )\n        })\n    };\n    let epoch_now = dom::with_document(|document| document.geometry_epoch());\n    if let Some(hit) = SCROLL_SIZES.with(|cache| {\n        cache\n            .borrow()\n            .iter()\n            .find(|entry| entry.node == node && entry.epoch == epoch_now)\n            .map(|entry| entry.size)\n    }) {\n        event(\"extent_hit\", 0, 0, 0);\n        return hit;\n    }\n    event(\"extent_miss\", 0, 0, 0);\n    let mut live = measure(\"extent_live\", read);\n    if live.1 == 0.0 && live.2 == 0.0 && crate::incremental_layout::flush() {\n        // A layout pass before the first paint publishes the scrollport.\n        live = measure(\"extent_live\", read);\n    }\n    SCROLL_SIZES.with(|cache| {\n        let mut cache = cache.borrow_mut();\n        if let Some(entry) = cache.iter_mut().find(|entry| entry.node == node) {\n            *entry = ScrollSizeEntry {\n                node,\n                epoch: live.0,\n                size: (live.1, live.2),\n            };\n        } else {\n            if cache.len() == 8 {\n                cache.remove(0);\n            }\n            cache.push(ScrollSizeEntry {\n                node,\n                epoch: live.0,\n                size: (live.1, live.2),\n            });\n        }\n    });\n    (live.1, live.2)\n}\n"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          old = "        \"scrollHeight\" => {\n            let (_, top, _, bottom) = used_border_insets(node);\n            let client = (forced_bounding_rect(node).height - top - bottom).max(0.0) as f64;\n            let (extent, border_box) = (\n                forced_scroll_size(node).1,\n                forced_bounding_rect(node).height,\n            );\n            Value::Number(if extent > border_box as f64 {\n                (extent - top as f64).max(client)\n            } else {\n                client\n            })\n        }"
+          new = "        \"scrollHeight\" => {\n            use crate::incremental_layout::md_scroll_trace::{begin, measure};\n            let _trace_getter = begin(node);\n            let (_, top, _, bottom) = measure(\"border\", || used_border_insets(node));\n            let client = (measure(\"first_bounds\", || forced_bounding_rect(node).height) - top - bottom).max(0.0) as f64;\n            let (extent, border_box) = (\n                measure(\"scroll_size\", || forced_scroll_size(node).1),\n                measure(\"last_bounds\", || forced_bounding_rect(node).height),\n            );\n            Value::Number(if extent > border_box as f64 {\n                (extent - top as f64).max(client)\n            } else {\n                client\n            })\n        }"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          file.write_text(source)
+          file = repo / "tools/perf-native-browser/workloads.ts"
+          source = file.read_text()
+          old = "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99));\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var samples = [];\n    var scrollSum = 0;\n    var heightSum = 0;\n    var t0 = now();\n    for (var t = 0; t < tokens.length; t++) {\n        var c0 = now();\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        chat.scrollTop = chat.scrollHeight;\n        scrollSum += chat.scrollTop;\n        samples.push(now() - c0);\n    }\n    var elapsed = now() - t0;\n    heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    var stats = sortedStats(samples);\n    emit({\n        workload: \"md-stream-\" + strategy,\n        elapsed_ms: elapsed,\n        chunk_p50_ms: stats.p50,\n        chunk_p95_ms: stats.p95,\n        chunk_max_ms: stats.max,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum\n    });\n}\n"
+          new = "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    check(chat.scrollHeight === warm, \"history clean scroll height\");\n    var tokens = mdReplyTokens(makeRng(99)).slice(0, 32);\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var samples = [];\n    var scrollSum = 0;\n    var heightSum = 0;\n    var t0 = now();\n    for (var t = 0; t < tokens.length; t++) {\n        var c0 = now();\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        chat.scrollTop = chat.scrollHeight;\n        scrollSum += chat.scrollTop;\n        samples.push(now() - c0);\n    }\n    var elapsed = now() - t0;\n    heightSum = chat.scrollHeight;\n    check(chat.scrollHeight === heightSum, \"final clean scroll height\");\n    check(scrollSum > 0, \"md auto-scroll\");\n    var stats = sortedStats(samples);\n    emit({\n        workload: \"md-stream-\" + strategy,\n        elapsed_ms: elapsed,\n        chunk_p50_ms: stats.p50,\n        chunk_p95_ms: stats.p95,\n        chunk_max_ms: stats.max,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum\n    });\n}\n"
+          assert source.count(old) == 1, (str(file), old[:160])
+          source = source.replace(old, new)
+          fixture.write_text(source)
+          (out / "instrumentation.diff").write_text(subprocess.check_output(["git", "diff", "--", "crates/w3cos-runtime"], text=True))
+          print("fixture_sha256", hashlib.sha256(fixture.read_bytes()).hexdigest())
+          jobs = min(4, os.cpu_count() or 2)
+          subprocess.run(["cargo", "build", "--locked", "--release", "-p", "w3cos-cli", "-j", str(jobs)], check=True)
+          build = root / "md-trace-build"
+          binary = build / "markdown-route"
+          runner["compile_native"](repo, repo / "target" / "release" / "w3cos", jobs, build,
+                                   runner["PROFILE_SETTINGS"]["speed"], binary, build / "target", fixture)
+          (out / "native-binary.json").write_text(json.dumps(runner["binary_identity"](binary), indent=2))
+
+          def summarize(getters, ids):
+              phase = collections.Counter()
+              events = collections.Counter()
+              snapshots = []
+              dirty, flushes = 0, 0
+              for serial in ids:
+                  timestamps, tags = getters[serial]
+                  assert len(timestamps["getter_total"]) == 1 and len(tags["getter_begin"]) == 1
+                  dirty += tags["getter_begin"][0][1]
+                  flushes += len(timestamps["flush_total"])
+                  assert len(timestamps["flush_total"]) == len(tags.get("flush_finish", ()))
+                  assert all(x[0] == 1 for x in tags.get("flush_finish", ()))
+                  for phase_name, values in timestamps.items():
+                      phase[phase_name] += sum(values)
+                  for event_name, values in tags.items():
+                      events[event_name] += len(values)
+                  snapshots.extend(tags.get("rebuild_snapshot", ()))
+              return {"calls": len(ids), "dirty": dirty, "flush_calls": flushes,
+                      "phase_ms": {k: v / 1000000 for k, v in phase.items()},
+                      "events": dict(events), "rebuild_snapshot_seeds_hosts_fragment_owners": sorted(set(snapshots))}
+
+          entire = {}
+          for strategy, checksum in (("append", 1474049), ("rerender", 670962076)):
+              env = os.environ.copy()
+              env.update(W3COS_JS_CONSOLE="1", W3COS_HEADLESS_PUMP="1", W3COS_MD_SCROLL_TRACE="1",
+                         W3COS_PERF_WORKLOAD="md-stream-" + strategy, W3COS_VIEWPORT_W="1024", W3COS_VIEWPORT_H="768")
+              for key in ("W3COS_AOT_WINDOW", "W3COS_PERF_SCALE", "W3COS_PERF_SEED"):
+                  env.pop(key, None)
+              raw = out / f"{strategy}-native.log"
+              with raw.open("w") as log:
+                  result = subprocess.run([str(binary)], env=env, stdout=log, stderr=subprocess.STDOUT, timeout=150)
+              log = raw.read_text()
+              parsed, getters = None, {}
+              for line in log.splitlines():
+                  receipt = runner["parse_result_line"](line)
+                  if receipt is not None:
+                      parsed = receipt
+                  m = re.search(r"\[md-trace\] (\d+) (time|event) ([a-zA-Z0-9_-]+) ([\d ]+)$", line)
+                  if m:
+                      serial, kind, label, values = m.groups()
+                      times, events = getters.setdefault(int(serial), (collections.defaultdict(list), collections.defaultdict(list)))
+                      numbers = tuple(map(int, values.split()))
+                      if kind == "time":
+                          times[label].append(numbers[0])
+                      else:
+                          events[label].append(numbers)
+              assert result.returncode == 0 and "W3COS_HEADLESS_ERROR" not in log, log[-2500:]
+              assert parsed and parsed["status"] == "ok" and parsed["chunks"] == 32 and parsed["count"] == 201 and parsed["checksum"] == checksum, parsed
+              assert sorted(getters) == list(range(1, 37)), sorted(getters)
+              assert len({tags["getter_begin"][0][0] for _, tags in getters.values()}) == 1
+              groups = {"history_first": [1], "history_clean": [2],
+                        "stream": list(range(3, 35)), "final_reads": [35, 36]}
+              grouped = {k: summarize(getters, ids) for k, ids in groups.items()}
+              entire[strategy] = {"workload_receipt": parsed, "diagnostic": grouped}
+              print("route_trace", strategy, json.dumps(entire[strategy], sort_keys=True))
+              (out / "route-receipt.json").write_text(json.dumps(entire, indent=2))
+          assert all(case["diagnostic"]["history_clean"]["flush_calls"] == 0 for case in entire.values()), "warm no-edit control flushed"
+          print("Native diagnostic complete. Inclusive nested stamps are not independent timings.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: markdown-native-scroll-route
+          path: ${{ runner.temp }}/md-evidence/
+          retention-days: 7
