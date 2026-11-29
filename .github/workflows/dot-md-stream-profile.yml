@@ -1,0 +1,146 @@
+name: Markdown short-stream attribution
+on:
+  push:
+    branches: [dot/browser-bench-harness-20261129]
+    paths: ['.github/workflows/dot-md-stream-profile.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  semantics:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 48
+    env:
+      CARGO_INCREMENTAL: '0'
+      W3COS_LAYOUT_NG: '1'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 5
+      - name: Install native prerequisites and pinned Chromium
+        run: |
+          mkdir -p "$RUNNER_TEMP/md-evidence"
+          git diff --exit-code 3dd00a81fbdd559adab1719541b2ff8f22db778e HEAD -- . ':!.github/workflows/dot-md-stream-profile.yml' ':!.github/workflows/dot-md-prefix-semantics.yml' ':!tools/perf-native-browser/run.py' ':!tools/perf-native-browser/check_runner_cleanup.py'
+          git rev-parse HEAD 3dd00a81fbdd559adab1719541b2ff8f22db778e | tee "$RUNNER_TEMP/md-evidence/revisions.txt"
+          lscpu > "$RUNNER_TEMP/md-evidence/cpu.txt"
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev python3-venv
+          rustup toolchain install --no-self-update
+          rustc --version | tee "$RUNNER_TEMP/md-evidence/rustc.txt"
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/md-evidence/native-input.Cargo.lock"
+          sha256sum Cargo.lock | tee "$RUNNER_TEMP/md-evidence/lock.sha256"
+          python3 -m venv "$RUNNER_TEMP/md-python"
+          "$RUNNER_TEMP/md-python/bin/python" -m pip install playwright==1.51.0
+          "$RUNNER_TEMP/md-python/bin/python" -m playwright install --with-deps chromium
+      - name: Compare short-stream time and separately attribute hot phases
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/md-python/bin/python" - <<'PY' 2>&1 | tee "$RUNNER_TEMP/md-evidence/profile.log"
+          import hashlib, json, math, os, runpy, subprocess, sys
+          from pathlib import Path
+          from playwright.sync_api import sync_playwright
+
+          repo = Path.cwd()
+          root = Path(os.environ["RUNNER_TEMP"])
+          out = root / "md-evidence"
+          runner = runpy.run_path("tools/perf-native-browser/run.py")
+          runner["self_check"]()
+          subprocess.run([sys.executable, "tools/perf-native-browser/check_runner_cleanup.py"], check=True)
+          source = (repo / "tools/perf-native-browser/workloads.ts").read_text()
+          assert hashlib.sha256(source.encode()).hexdigest() == "007ba3368c22cf2413641061fc9c4ff2af329103c317a8ec039988606f5868eb"
+          old_body = "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99));\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var samples = [];\n    var scrollSum = 0;\n    var heightSum = 0;\n    var t0 = now();\n    for (var t = 0; t < tokens.length; t++) {\n        var c0 = now();\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        chat.scrollTop = chat.scrollHeight;\n        scrollSum += chat.scrollTop;\n        samples.push(now() - c0);\n    }\n    var elapsed = now() - t0;\n    heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    var stats = sortedStats(samples);\n    emit({\n        workload: \"md-stream-\" + strategy,\n        elapsed_ms: elapsed,\n        chunk_p50_ms: stats.p50,\n        chunk_p95_ms: stats.p95,\n        chunk_max_ms: stats.max,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum\n    });\n}\n"
+          old_dispatch = "    else if (workload === \"md-stream-append\") runMdStream(\"append\");\n    else if (workload === \"md-stream-rerender\") runMdStream(\"rerender\");"
+          assert source.count(old_body) == source.count(old_dispatch) == 1
+          derived = source.replace(old_body, "function runMdStream(strategy, diagnose) {\n    var historyStart = now();\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var historyBuilt = now();\n    var warm = chat.scrollHeight;\n    var historyLaidOut = now();\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99)).slice(0, 32);\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var scrollSum = 0;\n    var mutateMs = 0;\n    var extentMs = 0;\n    var setMs = 0;\n    var getMs = 0;\n    var t0 = now();\n    for (var t = 0; t < tokens.length; t++) {\n        var c0 = diagnose ? now() : 0;\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        if (diagnose) {\n            var c1 = now();\n            var extent = chat.scrollHeight;\n            var c2 = now();\n            chat.scrollTop = extent;\n            var c3 = now();\n            scrollSum += chat.scrollTop;\n            var c4 = now();\n            mutateMs += c1 - c0;\n            extentMs += c2 - c1;\n            setMs += c3 - c2;\n            getMs += c4 - c3;\n        } else {\n            chat.scrollTop = chat.scrollHeight;\n            scrollSum += chat.scrollTop;\n        }\n    }\n    var elapsed = now() - t0;\n    var heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    emit({\n        workload: \"md-stream-\" + strategy,\n        elapsed_ms: elapsed,\n        diagnostic: diagnose,\n        history_dom_ms: historyBuilt - historyStart,\n        history_first_extent_ms: historyLaidOut - historyBuilt,\n        phase_mutation_ms: diagnose ? mutateMs : null,\n        phase_extent_ms: diagnose ? extentMs : null,\n        phase_scroll_set_ms: diagnose ? setMs : null,\n        phase_scroll_get_ms: diagnose ? getMs : null,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum\n    });\n}\n").replace(old_dispatch, "    else if (workload === \"md-stream-append\") runMdStream(\"append\", false);\n    else if (workload === \"md-stream-rerender\") runMdStream(\"rerender\", false);\n    else if (workload === \"md-stream-append-diag\") runMdStream(\"append\", true);\n    else if (workload === \"md-stream-rerender-diag\") runMdStream(\"rerender\", true);")
+          fixture = out / "markdown-profile.ts"
+          fixture.write_text(derived)
+          print("fixture_sha256", hashlib.sha256(fixture.read_bytes()).hexdigest())
+
+          jobs = min(4, os.cpu_count() or 2)
+          subprocess.run(["cargo", "build", "--locked", "--release", "-p", "w3cos-cli", "-j", str(jobs)], check=True)
+          build = root / "md-build"
+          binary = build / "markdown-profile"
+          runner["compile_native"](repo, repo / "target" / "release" / "w3cos", jobs, build,
+                                   runner["PROFILE_SETTINGS"]["speed"], binary, build / "target", fixture)
+          (out / "native-binary.json").write_text(json.dumps(runner["binary_identity"](binary), indent=2))
+
+          def run_chromium(pw, workload, label):
+              with pw.chromium.launch(executable_path=pw.chromium.executable_path, headless=True,
+                                      chromium_sandbox=True, args=runner["CHROME_ARGS"]) as browser:
+                  page = browser.new_page(viewport={"width": 1024, "height": 768}, device_scale_factor=1)
+                  page.on("pageerror", lambda error: print("Browser script error:", error))
+                  with page.expect_console_message(lambda m: "W3COS_PERF_RESULT" in m.text, timeout=60_000) as reply:
+                      page.goto(f"http://127.0.0.1:{server.port}/?workload={workload}", wait_until="commit")
+                  receipt = runner["parse_result_line"](reply.value.text)
+                  clock = page.evaluate("""() => {
+                    let prev = performance.now(), min = Infinity, changes = 0;
+                    for (let i = 0; i < 2000000 && changes < 40; i++) {
+                      const t = performance.now();
+                      if (t > prev) { min = Math.min(min, t - prev); prev = t; changes++; }
+                    }
+                    return Number.isFinite(min) ? min : null;
+                  }""")
+                  (out / f"{label}-chromium.json").write_text(json.dumps(
+                      {"receipt": receipt, "clock_min_positive_ms": clock, "browser_version": browser.version}, indent=2))
+                  print("chromium", label, "version", browser.version, "clock_ms", clock, receipt)
+                  return receipt
+
+          def run_native(workload, label):
+              raw = runner["run_native"](binary, workload, 125)
+              (out / f"{label}-native.json").write_text(json.dumps(raw, indent=2))
+              if raw.get("status") != "ok":
+                  raise ValueError(raw.get("tail") or raw.get("lines", [])[-10:])
+              print("native", label, raw.get("result"))
+              return raw.get("result")
+
+          all_runs = {}
+          issues = []
+          server = runner["WorkloadServer"](derived)
+          server.start()
+          try:
+              with sync_playwright() as pw:
+                  for strategy in ("append", "rerender"):
+                      rows = []
+                      for index, diagnostic, order in (
+                          (1, False, ("native", "chromium")),
+                          (2, False, ("chromium", "native")),
+                          (3, True, ("native", "chromium")),
+                      ):
+                          label = f"{strategy}-{index}"
+                          workload = "md-stream-" + strategy + ("-diag" if diagnostic else "")
+                          row = {}
+                          for engine in order:
+                              try:
+                                  result = run_native(workload, label) if engine == "native" else run_chromium(pw, workload, label)
+                                  assert result and result["status"] == "ok" and result["chunks"] == 32 and result["count"] == 201
+                                  assert result["workload"] == "md-stream-" + strategy and result["diagnostic"] is diagnostic
+                                  assert math.isfinite(result["elapsed_ms"]) and result["elapsed_ms"] > 0
+                                  assert result["layout_height"] > 0
+                                  assert result["viewport"] == {"width": 1024, "height": 768, "dpr": 1}
+                                  for phase in ("phase_mutation_ms", "phase_extent_ms", "phase_scroll_set_ms", "phase_scroll_get_ms"):
+                                      assert (math.isfinite(result[phase]) and result[phase] >= 0) if diagnostic else result[phase] is None
+                                  row[engine] = result
+                              except Exception as error:
+                                  issues.append([label, engine, str(error)])
+                          rows.append(row)
+                      all_runs[strategy] = rows
+                      signatures = {(v["checksum"], v["count"], v["chunks"]) for row in rows for v in row.values()}
+                      if len(signatures) != 1:
+                          issues.append([strategy, "inconsistent DOM signatures", sorted(signatures)])
+          finally:
+              server.close()
+              (out / "profile-receipt.json").write_text(json.dumps({"runs": all_runs, "issues": issues}, indent=2))
+          if issues:
+              raise SystemExit(f"Probe incomplete: {issues}")
+          print("Probe complete: baseline wall and diagnostic phase sums are distinct; not a paint or full-stream benchmark.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: markdown-short-stream-profile
+          path: ${{ runner.temp }}/md-evidence/
+          retention-days: 7
