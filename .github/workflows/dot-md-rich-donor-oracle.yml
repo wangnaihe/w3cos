@@ -1,0 +1,185 @@
+name: Rich Markdown donor layout parity
+on:
+  push:
+    branches: [dot/md-rich-donor-oracle-20261129]
+    paths: ['.github/workflows/dot-md-rich-donor-oracle.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  rich-native:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 46
+    env:
+      CARGO_INCREMENTAL: '0'
+      W3COS_LAYOUT_NG: '0'
+      W3COS_LAYOUT_NG_VERIFY: '0'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rich-evidence"
+          git diff --exit-code 42c0b702f084b170f60bd3693ef51848d9d8a54b HEAD -- . ':!.github/workflows/dot-md-rich-donor-oracle.yml'
+          git rev-parse HEAD 42c0b702f084b170f60bd3693ef51848d9d8a54b > "$RUNNER_TEMP/rich-evidence/revisions.txt"
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+          rustc --version
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/rich-evidence/native-input.Cargo.lock"
+          sha256sum Cargo.lock
+      - name: Compare donor local updates against a true fresh rich history
+        shell: bash
+        run: |
+          python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/rich-evidence/audit.log"
+          import ast, collections, hashlib, json, math, os, re, runpy, subprocess
+          from pathlib import Path
+
+          repo = Path.cwd()
+          root = Path(os.environ["RUNNER_TEMP"])
+          out = root / "rich-evidence"
+          fixture = out / "markdown-rich-oracle.ts"
+          runner = runpy.run_path("tools/perf-native-browser/run.py")
+          path = repo / "crates/w3cos-runtime/src/incremental_layout.rs"
+          source = path.read_text()
+          old = "fn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "pub(crate) mod md_rich_audit {\n    use std::{cell::Cell, sync::OnceLock};\n    thread_local! {\n        static NEXT: Cell<u32> = const { Cell::new(0) };\n        static SERIAL: Cell<u32> = const { Cell::new(0) };\n    }\n    static FORCE: OnceLock<bool> = OnceLock::new();\n\n    pub(super) fn force_fresh() -> bool {\n        *FORCE.get_or_init(|| std::env::var_os(\"W3COS_MD_FORCE_FRESH\").is_some())\n    }\n\n    pub(crate) struct Getter(u32);\n\n    pub(crate) fn begin() -> Getter {\n        let id = NEXT.with(|n| {\n            let id = n.get() + 1;\n            n.set(id);\n            id\n        });\n        SERIAL.with(|n| n.set(id));\n        eprintln!(\"[md-audit] {id} begin\");\n        Getter(id)\n    }\n\n    impl Drop for Getter {\n        fn drop(&mut self) {\n            let id = self.0;\n            if matches!(id, 1 | 2 | 9 | 17 | 25 | 26) {\n                let mut owners = super::client_rect_snapshot()\n                    .into_iter()\n                    .map(|(owner, rects)| (owner, rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect::<Vec<_>>()))\n                    .collect::<Vec<_>>();\n                owners.sort_unstable_by_key(|pair| pair.0);\n                eprintln!(\"[md-owners] {id} {owners:?}\");\n            }\n            eprintln!(\"[md-audit] {id} end\");\n            SERIAL.with(|n| n.set(0));\n        }\n    }\n\n    pub(super) fn route(kind: &str, solved: u32, shifted: u32) {\n        let id = SERIAL.with(Cell::get);\n        if id > 0 {\n            eprintln!(\"[md-route] {id} {kind} {solved} {shifted}\");\n        }\n    }\n}\n\nfn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {\n    md_rich_audit::route(kind, solved_nodes, shifted_nodes);\n")
+          old = "pub fn flush() -> bool {\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "pub fn flush() -> bool {\n    let force_fresh = md_rich_audit::force_fresh();\n    if force_fresh {\n        CACHE.with(|slot| *slot.borrow_mut() = None);\n    }\n")
+          old = "    if crate::definite_layout::try_apply() {"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "    if !force_fresh && crate::definite_layout::try_apply() {")
+          path.write_text(source)
+          path = repo / "crates/w3cos-runtime/src/jsdom.rs"
+          source = path.read_text()
+          old = "        \"scrollHeight\" => {\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "        \"scrollHeight\" => {\n            let _audit = crate::incremental_layout::md_rich_audit::begin();\n")
+          path.write_text(source)
+          path = repo / "tools/perf-native-browser/workloads.ts"
+          source = path.read_text()
+          old = "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99));\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var samples = [];\n    var scrollSum = 0;\n    var heightSum = 0;\n    var t0 = now();\n    for (var t = 0; t < tokens.length; t++) {\n        var c0 = now();\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        chat.scrollTop = chat.scrollHeight;\n        scrollSum += chat.scrollTop;\n        samples.push(now() - c0);\n    }\n    var elapsed = now() - t0;\n    heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    var stats = sortedStats(samples);\n    emit({\n        workload: \"md-stream-\" + strategy,\n        elapsed_ms: elapsed,\n        chunk_p50_ms: stats.p50,\n        chunk_p95_ms: stats.p95,\n        chunk_max_ms: stats.max,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum\n    });\n}\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99)).slice(0, 25);\n    var refs = [];\n    var probeIndices = [0, 1, 2, 3, 50, 99, 149, 198, 199];\n    for (var k = 0; k < probeIndices.length; k++) {\n        var message = chat.childNodes[probeIndices[k]];\n        refs.push(message);\n        var anchors = message.querySelectorAll(\"a\");\n        if (anchors.length) refs.push(anchors[0]);\n        var code = message.querySelectorAll(\"code\");\n        if (code.length) refs.push(code[0]);\n    }\n    check(refs.length > 10, \"historic DOMRect probes\");\n    function sampleRects(target) {\n        var rs = target.getClientRects();\n        var out = [];\n        for (var i = 0; i < rs.length; i++) out.push([rs[i].x, rs[i].y, rs[i].width, rs[i].height]);\n        return out;\n    }\n    var rectSnapshots = [];\n    var scrollTrajectory = [];\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var scrollSum = 0;\n    var heightSum = 0;\n    for (var t = 0; t < tokens.length; t++) {\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        var extent = chat.scrollHeight;\n        chat.scrollTop = extent;\n        var bottom = chat.scrollTop;\n        check(Math.abs(bottom - Math.max(0, extent - chat.clientHeight)) <= 1, \"immediate scroll bottom\");\n        scrollTrajectory.push([extent, bottom]);\n        if (t === 0 || t === 7 || t === 15 || t === 23 || t === 24) {\n            var snapshot = [];\n            for (var r = 0; r < refs.length; r++) snapshot.push(sampleRects(refs[r]));\n            snapshot.push(sampleRects(reply));\n            for (var c = 0; c < reply.childNodes.length; c++) snapshot.push(sampleRects(reply.childNodes[c]));\n            rectSnapshots.push(snapshot);\n        }\n        scrollSum += bottom;\n    }\n    heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    emit({\n        workload: \"md-stream-\" + strategy,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum,\n        history_height: warm,\n        scroll_trajectory: scrollTrajectory,\n        public_ordered_rects: rectSnapshots\n    });\n}\n")
+          fixture.write_text(source)
+          (out / "instrumentation.diff").write_text(subprocess.check_output(["git", "diff", "--", "crates/w3cos-runtime"], text=True))
+          print("fixture_sha256", hashlib.sha256(fixture.read_bytes()).hexdigest())
+          jobs = min(4, os.cpu_count() or 2)
+          subprocess.run(["cargo", "build", "--locked", "--release", "-p", "w3cos-cli", "-j", str(jobs)], check=True)
+          build = root / "rich-build"
+          binary = build / "markdown-rich-oracle"
+          runner["compile_native"](repo, repo / "target" / "release" / "w3cos", jobs, build,
+                                   runner["PROFILE_SETTINGS"]["speed"], binary, build / "target", fixture)
+          (out / "native-binary.json").write_text(json.dumps(runner["binary_identity"](binary), indent=2))
+
+          def sample(strategy, fresh):
+              label = strategy + ("-fresh" if fresh else "-local")
+              env = os.environ.copy()
+              env.update(W3COS_JS_CONSOLE="1", W3COS_HEADLESS_PUMP="1", W3COS_PERF_WORKLOAD="md-stream-" + strategy,
+                         W3COS_VIEWPORT_W="1024", W3COS_VIEWPORT_H="768", W3COS_SPLICE_DEBUG="1")
+              for key in ("W3COS_AOT_WINDOW", "W3COS_PERF_SCALE", "W3COS_PERF_SEED", "W3COS_SUBTREE_RELAYOUT", "W3COS_MD_FORCE_FRESH"):
+                  env.pop(key, None)
+              if fresh:
+                  env["W3COS_MD_FORCE_FRESH"] = "1"
+              path = out / f"{label}.log"
+              with path.open("w") as f:
+                  p = subprocess.run([str(binary)], env=env, stdout=f, stderr=subprocess.STDOUT, timeout=150)
+              owners, routes, begin, end = {}, collections.defaultdict(list), [], []
+              receipt, errors, debug = None, [], collections.Counter()
+              for line in path.read_text().splitlines():
+                  found = runner["parse_result_line"](line)
+                  if found is not None:
+                      receipt = found
+                  m = re.search(r"\[md-owners\] (\d+) (.+)$", line)
+                  if m:
+                      owners[int(m[1])] = dict(ast.literal_eval(m[2]))
+                  m = re.search(r"\[md-route\] (\d+) ([\w-]+) (\d+) (\d+)$", line)
+                  if m:
+                      routes[int(m[1])].append((m[2], int(m[3]), int(m[4])))
+                  m = re.search(r"\[md-audit\] (\d+) (begin|end)$", line)
+                  if m:
+                      (begin if m[2] == "begin" else end).append(int(m[1]))
+                  if "W3COS_HEADLESS_ERROR" in line:
+                      errors.append(line[:500])
+                  if "[splice] " in line:
+                      debug[line.split("[splice] ", 1)[1]] += 1
+              summary = {"label": label, "exit": p.returncode, "errors": errors,
+                         "receipt_meta": ({k: v for k, v in receipt.items() if k != "public_ordered_rects"} if receipt else None),
+                         "stream_routes": {i: routes.get(i, []) for i in range(2, 27)},
+                         "owners_at_samples": {i: len(keymap) for i, keymap in owners.items()},
+                         "multi_fragment_at_samples": {i: sum(len(v) > 1 for v in keymap.values()) for i, keymap in owners.items()},
+                         "debug_top": debug.most_common(5), "begin": begin, "end": end}
+              print("rich_route", json.dumps(summary, sort_keys=True))
+              return summary, owners, receipt, routes
+
+          def rect_difference(x, y):
+              if not isinstance(x, list) or not isinstance(y, list) or len(x) != len(y):
+                  return True
+              if not x:
+                  return False
+              if isinstance(x[0], list) and isinstance(y[0], list):
+                  return any(rect_difference(a, b) for a, b in zip(x, y))
+              if not isinstance(x[0], (int, float)) or not isinstance(y[0], (int, float)):
+                  return True
+              return any(not math.isfinite(a) or not math.isfinite(b) or abs(a - b) > 0.05 for a, b in zip(x, y))
+
+          final, errors = {}, []
+          for strategy in ("append", "rerender"):
+              ls, lm, l, lr = sample(strategy, False)
+              fs, fm, f, fr = sample(strategy, True)
+              result = final[strategy] = {"local": ls, "fresh": fs, "issues": []}
+              issues = result["issues"]
+              want = list(range(1, 28))
+              for s in (ls, fs):
+                  if s["exit"] or s["errors"] or s["begin"] != want or s["end"] != want:
+                      issues.append([s["label"], "execution or getter receipt incomplete"])
+              fresh_ids = [i for i in range(2, 27) if len(fr[i]) == 1 and fr[i][0][0] == "rebuild"]
+              local_ids = [i for i in range(2, 27) if any(event[0] == "splice" and event[1] > 0 for event in lr[i])]
+              result["fresh_rebuild_ids"], result["positive_local_ids"] = fresh_ids, local_ids
+              if len(fresh_ids) != 25 or not local_ids:
+                  issues.append(["required route not reached", len(fresh_ids), len(local_ids)])
+              keys = ("checksum", "count", "chunks", "layout_height", "history_height", "scroll_trajectory")
+              good = all(r and r.get("status") == "ok" and r.get("count") == 201 and r.get("chunks") == 25 for r in (l, f))
+              if not good:
+                  issues.append("missing successful 25-chunk JS result")
+              else:
+                  if tuple(l[k] for k in keys) != tuple(f[k] for k in keys):
+                      issues.append("DOM structure, scroll trajectory or height differs")
+                  lp, fp = l["public_ordered_rects"], f["public_ordered_rects"]
+                  if len(lp) != 5 or not lp[0] or not lp[0][0] or rect_difference(lp, fp):
+                      issues.append("public getClientRects list differs or not covered")
+              if sorted(lm) != [1, 2, 9, 17, 25, 26] or sorted(lm) != sorted(fm):
+                  issues.append("missing ordered owner-map samples")
+              else:
+                  owner_diff = {}
+                  for step in sorted(lm):
+                      a, b = lm[step], fm[step]
+                      keys_l, keys_f = set(a), set(b)
+                      bad = [owner for owner in sorted(keys_l & keys_f) if rect_difference(a[owner], b[owner])]
+                      if not a or not b or not any(len(v) > 1 for v in b.values()) or keys_l != keys_f or bad:
+                          owner_diff[step] = {"owners_local": len(a), "owners_fresh": len(b),
+                                              "missing": len(keys_f - keys_l), "extra": len(keys_l - keys_f),
+                                              "mismatched": len(bad), "first_owner": bad[0] if bad else None}
+                  if owner_diff:
+                      issues.append(["ordered owner-map differences", owner_diff])
+              errors.extend([strategy, issue] for issue in issues)
+              print("rich_comparison", strategy, json.dumps({"fresh_rebuild_ids": fresh_ids, "positive_local_ids": local_ids, "issues": issues}))
+              (out / "durable-receipt.json").write_text(json.dumps(final, indent=2))
+          if errors:
+              raise SystemExit(f"Rich donor correctness not qualified: {errors}")
+          print("Rich donor qualified on exact legacy fixture. Not a timing, main, or desktop result.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: markdown-rich-donor-parity
+          path: ${{ runner.temp }}/rich-evidence/
+          retention-days: 7
