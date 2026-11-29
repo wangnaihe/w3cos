@@ -97,6 +97,9 @@ pub(crate) enum IntegrityLevel {
     Frozen,
 }
 
+/// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
+const AUX_HAS_GETTER: u8 = 1;
+
 /// A JavaScript-like dynamic object with string-keyed properties,
 /// prototype chain, and optional Proxy handler for trap interception.
 ///
@@ -105,9 +108,6 @@ pub(crate) enum IntegrityLevel {
 ///
 /// `call_slot` makes the object callable (like a JS class or function
 /// object): `Value::call` on an object with a call slot invokes it.
-/// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
-const AUX_HAS_GETTER: u8 = 1;
-
 pub struct JsObject {
     /// Own string-keyed data properties. Empty is heap-free; ≤4 stay inline.
     pub(crate) properties: PropertyMap,
