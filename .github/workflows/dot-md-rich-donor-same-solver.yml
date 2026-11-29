@@ -1,0 +1,223 @@
+name: Rich Markdown local solver causal control
+on:
+  push:
+    branches: [dot/md-rich-donor-same-solver-20261129]
+    paths: ['.github/workflows/dot-md-rich-donor-same-solver.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  rich-native:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 46
+    env:
+      CARGO_INCREMENTAL: '0'
+      W3COS_LAYOUT_NG: '1'
+      W3COS_LAYOUT_NG_VERIFY: '0'
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 4
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/rich-evidence"
+          git diff --exit-code 42c0b702f084b170f60bd3693ef51848d9d8a54b HEAD -- . ':!.github/workflows/dot-md-rich-donor-same-solver.yml' ':!.github/workflows/dot-md-rich-donor-default.yml' ':!.github/workflows/dot-md-rich-donor-oracle.yml'
+          git rev-parse HEAD 42c0b702f084b170f60bd3693ef51848d9d8a54b > "$RUNNER_TEMP/rich-evidence/revisions.txt"
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+          rustc --version
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/rich-evidence/native-input.Cargo.lock"
+          sha256sum Cargo.lock
+      - name: Compare donor local updates against a true fresh rich history
+        shell: bash
+        run: |
+          python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/rich-evidence/audit.log"
+          import ast, collections, hashlib, json, math, os, re, runpy, subprocess
+          from pathlib import Path
+
+          repo = Path.cwd()
+          root = Path(os.environ["RUNNER_TEMP"])
+          out = root / "rich-evidence"
+          fixture = out / "markdown-rich-oracle.ts"
+          runner = runpy.run_path("tools/perf-native-browser/run.py")
+          path = repo / "crates/w3cos-runtime/src/incremental_layout.rs"
+          source = path.read_text()
+          old = "fn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "pub(crate) mod md_rich_audit {\n    use std::{cell::Cell, sync::OnceLock};\n    thread_local! {\n        static NEXT: Cell<u32> = const { Cell::new(0) };\n        static SERIAL: Cell<u32> = const { Cell::new(0) };\n    }\n    static FORCE: OnceLock<bool> = OnceLock::new();\n\n    pub(super) fn force_fresh() -> bool {\n        *FORCE.get_or_init(|| std::env::var_os(\"W3COS_MD_FORCE_FRESH\").is_some())\n    }\n\n    pub(crate) struct Getter(u32);\n\n    pub(crate) fn begin() -> Getter {\n        let id = NEXT.with(|n| {\n            let id = n.get() + 1;\n            n.set(id);\n            id\n        });\n        SERIAL.with(|n| n.set(id));\n        eprintln!(\"[md-audit] {id} begin\");\n        Getter(id)\n    }\n\n    impl Drop for Getter {\n        fn drop(&mut self) {\n            let id = self.0;\n            if matches!(id, 1 | 2 | 8 | 9 | 17 | 23 | 25 | 26) {\n                let mut owners = super::client_rect_snapshot()\n                    .into_iter()\n                    .map(|(owner, rects)| (owner, rects.iter().map(|r| [r.x, r.y, r.width, r.height]).collect::<Vec<_>>()))\n                    .collect::<Vec<_>>();\n                owners.sort_unstable_by_key(|pair| pair.0);\n                eprintln!(\"[md-owners] {id} {owners:?}\");\n            }\n            eprintln!(\"[md-audit] {id} end\");\n            SERIAL.with(|n| n.set(0));\n        }\n    }\n\n    pub(crate) fn route(kind: &str, solved: u32, shifted: u32) {\n        let id = SERIAL.with(Cell::get);\n        if id > 0 {\n            eprintln!(\"[md-route] {id} {kind} {solved} {shifted}\");\n        }\n    }\n}\n\nfn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {\n    md_rich_audit::route(kind, solved_nodes, shifted_nodes);\n")
+          old = "pub fn flush() -> bool {\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "pub fn flush() -> bool {\n    let force_fresh = md_rich_audit::force_fresh();\n    if force_fresh {\n        CACHE.with(|slot| *slot.borrow_mut() = None);\n    }\n")
+          old = "    if crate::definite_layout::try_apply() {"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "    if !force_fresh && crate::definite_layout::try_apply() {")
+          path.write_text(source)
+          path = repo / "crates/w3cos-runtime/src/jsdom.rs"
+          source = path.read_text()
+          old = "        \"scrollHeight\" => {\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "        \"scrollHeight\" => {\n            let _audit = crate::incremental_layout::md_rich_audit::begin();\n")
+          path.write_text(source)
+          path = repo / "tools/perf-native-browser/workloads.ts"
+          source = path.read_text()
+          old = "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99));\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var samples = [];\n    var scrollSum = 0;\n    var heightSum = 0;\n    var t0 = now();\n    for (var t = 0; t < tokens.length; t++) {\n        var c0 = now();\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        chat.scrollTop = chat.scrollHeight;\n        scrollSum += chat.scrollTop;\n        samples.push(now() - c0);\n    }\n    var elapsed = now() - t0;\n    heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    var stats = sortedStats(samples);\n    emit({\n        workload: \"md-stream-\" + strategy,\n        elapsed_ms: elapsed,\n        chunk_p50_ms: stats.p50,\n        chunk_p95_ms: stats.p95,\n        chunk_max_ms: stats.max,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum\n    });\n}\n"
+          assert source.count(old) == 1, (str(path), old[:120])
+          source = source.replace(old, "function runMdStream(strategy) {\n    var setup = mdSetup(MD_HISTORY, 7);\n    var chat = setup.chat;\n    var warm = chat.scrollHeight;\n    check(warm > 0, \"md history layout\");\n    var tokens = mdReplyTokens(makeRng(99)).slice(0, 25);\n    var refs = [];\n    var probeIndices = [0, 1, 2, 3, 50, 99, 149, 198, 199];\n    for (var k = 0; k < probeIndices.length; k++) {\n        var message = chat.childNodes[probeIndices[k]];\n        refs.push(message);\n        var anchors = message.querySelectorAll(\"a\");\n        if (anchors.length) refs.push(anchors[0]);\n        var code = message.querySelectorAll(\"code\");\n        if (code.length) refs.push(code[0]);\n    }\n    check(refs.length > 10, \"historic DOMRect probes\");\n    function sampleRects(target) {\n        var rs = target.getClientRects();\n        var out = [];\n        for (var i = 0; i < rs.length; i++) out.push([rs[i].x, rs[i].y, rs[i].width, rs[i].height]);\n        return out;\n    }\n    var rectSnapshots = [];\n    var scrollTrajectory = [];\n    var clampErrors = 0;\n    var reply = document.createElement(\"div\");\n    reply.className = \"msg\";\n    chat.appendChild(reply);\n    var source = \"\";\n    var blockStart = 0;       // offset in source where the open block starts\n    var tail = null;          // text node receiving appended characters (append strategy)\n    var tailBlock = null;     // element rendered from source.slice(blockStart)\n    var inCode = false;\n    var scrollSum = 0;\n    var heightSum = 0;\n    for (var t = 0; t < tokens.length; t++) {\n        var token = tokens[t];\n        source = source + token;\n        if (strategy === \"append\") {\n            // Append characters to the open block; finish a line at \"\\n\".\n            var parts = token.split(\"\\n\");\n            var off = source.length - token.length;\n            for (var p = 0; p < parts.length; p++) {\n                if (p > 0) {\n                    // Line break: close the open line and re-render it with full markdown.\n                    var lineEnd = off;\n                    off = off + 1;\n                    var finished = source.slice(blockStart, lineEnd);\n                    if (mdStartsWith(finished, \"```\")) inCode = !inCode;\n                    if (tailBlock) reply.removeChild(tailBlock);\n                    var holder = document.createElement(\"div\");\n                    if (inCode && !mdStartsWith(finished, \"```\")) {\n                        holder.className = \"code-line\";\n                        mdHighlight(holder, finished);\n                    } else {\n                        mdRender(holder, finished);\n                    }\n                    reply.appendChild(holder);\n                    blockStart = off;\n                    tailBlock = null;\n                    tail = null;\n                }\n                var piece = parts[p];\n                off = off + piece.length;\n                if (piece.length) {\n                    if (!tail) {\n                        tailBlock = document.createElement(\"p\");\n                        tail = document.createTextNode(\"\");\n                        tailBlock.appendChild(tail);\n                        reply.appendChild(tailBlock);\n                    }\n                    tail.appendData(piece);\n                }\n            }\n        } else {\n            // Re-render the last block (from the last blank line / newline) on every chunk.\n            var nl = source.lastIndexOf(\"\\n\");\n            var start = nl < 0 ? 0 : nl + 1;\n            if (start !== blockStart) {\n                // A line finished: freeze it as rendered output.\n                var done = source.slice(blockStart, start - 1);\n                if (mdStartsWith(done, \"```\")) inCode = !inCode;\n                if (tailBlock) reply.removeChild(tailBlock);\n                var frozen = document.createElement(\"div\");\n                if (inCode && !mdStartsWith(done, \"```\")) { frozen.className = \"code-line\"; mdHighlight(frozen, done); }\n                else mdRender(frozen, done);\n                reply.appendChild(frozen);\n                blockStart = start;\n                tailBlock = null;\n            }\n            if (tailBlock) reply.removeChild(tailBlock);\n            tailBlock = document.createElement(\"div\");\n            var open = source.slice(blockStart);\n            if (inCode) { tailBlock.className = \"code-line\"; mdHighlight(tailBlock, open); }\n            else mdRender(tailBlock, open);\n            reply.appendChild(tailBlock);\n        }\n        var extent = chat.scrollHeight;\n        chat.scrollTop = extent;\n        var bottom = chat.scrollTop;\n        if (!(Math.abs(bottom - Math.max(0, extent - chat.clientHeight)) <= 1)) clampErrors++;\n        scrollTrajectory.push([extent, bottom]);\n        if (t === 0 || t === 6 || t === 7 || t === 15 || t === 21 || t === 23 || t === 24) {\n            var snapshot = [];\n            for (var r = 0; r < refs.length; r++) snapshot.push(sampleRects(refs[r]));\n            snapshot.push(sampleRects(reply));\n            for (var c = 0; c < reply.childNodes.length; c++) snapshot.push(sampleRects(reply.childNodes[c]));\n            rectSnapshots.push(snapshot);\n        }\n        scrollSum += bottom;\n    }\n    heightSum = chat.scrollHeight;\n    check(scrollSum > 0, \"md auto-scroll\");\n    emit({\n        workload: \"md-stream-\" + strategy,\n        chunks: tokens.length,\n        count: chat.childNodes.length,\n        checksum: fold(fold(mdTree(0, reply), source.length), setup.blocks),\n        layout_height: heightSum,\n        history_height: warm,\n        scroll_trajectory: scrollTrajectory,\n        clamp_errors: clampErrors,\n        public_ordered_rects: rectSnapshots\n    });\n}\n")
+          fixture.write_text(source)
+          path = repo / "crates/w3cos-runtime/src/layout.rs"
+          source = path.read_text()
+          old = "    pub fn compute(\n        &mut self,\n        root: &Component,\n        flat: &[FlatNodeInfo],\n        viewport_w: f32,\n        viewport_h: f32,\n    ) -> Result<LayoutResults> {\n        match crate::layout_ng::mode() {\n            crate::layout_ng::Mode::Off => self.compute_legacy(root, flat, viewport_w, viewport_h),\n            crate::layout_ng::Mode::On => {\n                match crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h) {\n                    Some((layout_cache, text_fragments)) => {\n                        // The legacy Taffy tree no longer matches this output.\n                        self.tree_valid = false;\n                        let (scrollable_nodes, clip_only_nodes, scroll_ancestor) =\n                            scroll_containers_from_layout(\n                                &layout_cache,\n                                flat,\n                                Some((viewport_w, viewport_h)),\n                            );\n                        Ok(LayoutResults {\n                            layout_cache,\n                            scrollable_nodes,\n                            clip_only_nodes,\n                            scroll_ancestor,\n                            text_fragments,\n                        })\n                    }\n                    None => self.compute_legacy(root, flat, viewport_w, viewport_h),\n                }\n            }\n            crate::layout_ng::Mode::Verify => {\n                let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;\n                if let Some((ng, _)) =\n                    crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h)\n                {\n                    crate::layout_ng::verify(flat, &legacy.layout_cache, &ng);\n                }\n                Ok(legacy)\n            }\n        }\n    }\n"
+          assert source.count(old) == 1, str(path)
+          path.write_text(source.replace(old, "    pub fn compute(\n        &mut self,\n        root: &Component,\n        flat: &[FlatNodeInfo],\n        viewport_w: f32,\n        viewport_h: f32,\n    ) -> Result<LayoutResults> {\n        match crate::layout_ng::mode() {\n            crate::layout_ng::Mode::Off => self.compute_legacy(root, flat, viewport_w, viewport_h),\n            crate::layout_ng::Mode::On => {\n                match crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h) {\n                    Some((layout_cache, text_fragments)) => {\n                        // The legacy Taffy tree no longer matches this output.\n                        self.tree_valid = false;\n                        let (scrollable_nodes, clip_only_nodes, scroll_ancestor) =\n                            scroll_containers_from_layout(\n                                &layout_cache,\n                                flat,\n                                Some((viewport_w, viewport_h)),\n                            );\n                        crate::incremental_layout::md_rich_audit::route(\"whole_ng_return\", layout_cache.len() as u32, text_fragments.len() as u32);\n                        Ok(LayoutResults {\n                            layout_cache,\n                            scrollable_nodes,\n                            clip_only_nodes,\n                            scroll_ancestor,\n                            text_fragments,\n                        })\n                    }\n                    None => {\n                        let result = self.compute_legacy(root, flat, viewport_w, viewport_h);\n                        if result.is_ok() {\n                            crate::incremental_layout::md_rich_audit::route(\"whole_legacy_fallback\", flat.len() as u32, self.last_compute_layout_passes.into());\n                        }\n                        result\n                    }\n                }\n            }\n            crate::layout_ng::Mode::Verify => {\n                let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;\n                if let Some((ng, _)) =\n                    crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h)\n                {\n                    crate::layout_ng::verify(flat, &legacy.layout_cache, &ng);\n                }\n                Ok(legacy)\n            }\n        }\n    }\n"))
+          lowered = path.read_text()
+          assert lowered.count("    fn compute_legacy(") == 1
+          path.write_text(lowered.replace("    fn compute_legacy(", "    pub(crate) fn compute_legacy("))
+          path = repo / "crates/w3cos-runtime/src/incremental_layout_splice.rs"
+          source = path.read_text()
+          old = "fn solve_with_client_rects(\n    wrapper: &Component,\n    skip_projections: bool,\n    measure_text: bool,\n    viewport_w: f32,\n    viewport_h: f32,\n    client_rects: bool,\n) -> Option<(\n    Vec<(u32, crate::layout::LayoutRect)>,\n    crate::layout::LayoutRect,\n    ClientRectMap,\n)> {\n    let flat = pre_flatten(wrapper);\n    // `LayoutEngine::compute` publishes legacy rects when LayoutNG bails.\n    // A subtree that bails would then store a legacy line count beside a\n    // full NG layout, and followers keep the short y. Under Mode::On, refuse\n    // that result so the flush rebuilds with the same engine as `full_rects`.\n    if crate::layout_ng::mode() == crate::layout_ng::Mode::On {\n        let (layout_cache, texts) =\n            crate::layout_ng::layout_tree_with_text(wrapper, &flat, viewport_w, viewport_h)?;\n        let published = if client_rects {\n            super::client_rects_for(&flat, &layout_cache, &texts)\n        } else {\n            ClientRectMap::new()\n        };\n        return host_rects(&flat, &layout_cache).map(|(rects, own)| (rects, own, published));\n    }\n    let mut engine = LayoutEngine::new();\n    // Projections repair floats, tables, inline-block and RTL boxes. A\n    // subtree with none of them gets nothing from them even when the rest\n    // of the document needs them (checked by W3COS_SPLICE_VERIFY).\n    engine.set_skip_projections(skip_projections || can_skip_projections(wrapper));\n    engine.set_measure_text(measure_text);\n    let results = engine\n        .compute(wrapper, &flat, viewport_w, viewport_h)\n        .ok()?;\n    let published = if client_rects {\n        super::client_rects_for(&flat, &results.layout_cache, &results.text_fragments)\n    } else {\n        ClientRectMap::new()\n    };\n    host_rects(&flat, &results.layout_cache).map(|(rects, own)| (rects, own, published))\n}\n"
+          assert source.count(old) == 1, str(path)
+          path.write_text(source.replace(old, "fn solve_with_client_rects(\n    wrapper: &Component,\n    skip_projections: bool,\n    measure_text: bool,\n    viewport_w: f32,\n    viewport_h: f32,\n    client_rects: bool,\n) -> Option<(\n    Vec<(u32, crate::layout::LayoutRect)>,\n    crate::layout::LayoutRect,\n    ClientRectMap,\n)> {\n    let flat = pre_flatten(wrapper);\n    // `LayoutEngine::compute` publishes legacy rects when LayoutNG bails.\n    // A subtree that bails would then store a legacy line count beside a\n    // full NG layout, and followers keep the short y. Under Mode::On, refuse\n    // that result so the flush rebuilds with the same engine as `full_rects`.\n    let local_legacy = std::env::var_os(\"W3COS_MD_LOCAL_LEGACY\").is_some();\n    if !local_legacy && crate::layout_ng::mode() == crate::layout_ng::Mode::On {\n        let Some((layout_cache, texts)) = crate::layout_ng::layout_tree_with_text(wrapper, &flat, viewport_w, viewport_h) else {\n            crate::incremental_layout::md_rich_audit::route(\"local_ng_reject\", flat.len() as u32, 0);\n            return None;\n        };\n        let published = if client_rects {\n            super::client_rects_for(&flat, &layout_cache, &texts)\n        } else {\n            ClientRectMap::new()\n        };\n        let out = host_rects(&flat, &layout_cache).map(|(rects, own)| (rects, own, published));\n        if out.is_some() {\n            crate::incremental_layout::md_rich_audit::route(\"local_ng_return\", flat.len() as u32, texts.len() as u32);\n        }\n        return out;\n    }\n    let mut engine = LayoutEngine::new();\n    // Projections repair floats, tables, inline-block and RTL boxes. A\n    // subtree with none of them gets nothing from them even when the rest\n    // of the document needs them (checked by W3COS_SPLICE_VERIFY).\n    engine.set_skip_projections(skip_projections || can_skip_projections(wrapper));\n    engine.set_measure_text(measure_text);\n    let results = if local_legacy {\n        engine.compute_legacy(wrapper, &flat, viewport_w, viewport_h).ok()?\n    } else {\n        engine.compute(wrapper, &flat, viewport_w, viewport_h).ok()?\n    };\n    let published = if client_rects {\n        super::client_rects_for(&flat, &results.layout_cache, &results.text_fragments)\n    } else {\n        ClientRectMap::new()\n    };\n    let out = host_rects(&flat, &results.layout_cache).map(|(rects, own)| (rects, own, published));\n    if local_legacy && out.is_some() {\n        super::md_rich_audit::route(\"local_legacy_return\", flat.len() as u32, 0);\n    }\n    out\n}\n"))
+          (out / "instrumentation.diff").write_text(subprocess.check_output(["git", "diff", "--", "crates/w3cos-runtime"], text=True))
+          print("fixture_sha256", hashlib.sha256(fixture.read_bytes()).hexdigest())
+          jobs = min(4, os.cpu_count() or 2)
+          subprocess.run(["cargo", "build", "--locked", "--release", "-p", "w3cos-cli", "-j", str(jobs)], check=True)
+          build = root / "rich-build"
+          binary = build / "markdown-rich-oracle"
+          runner["compile_native"](repo, repo / "target" / "release" / "w3cos", jobs, build,
+                                   runner["PROFILE_SETTINGS"]["speed"], binary, build / "target", fixture)
+          (out / "native-binary.json").write_text(json.dumps(runner["binary_identity"](binary), indent=2))
+
+          def sample(strategy, arm):
+              label = strategy + "-" + arm
+              env = os.environ.copy()
+              env.update(W3COS_JS_CONSOLE="1", W3COS_HEADLESS_PUMP="1", W3COS_PERF_WORKLOAD="md-stream-" + strategy,
+                         W3COS_VIEWPORT_W="1024", W3COS_VIEWPORT_H="768", W3COS_SPLICE_DEBUG="1")
+              for key in ("W3COS_AOT_WINDOW", "W3COS_PERF_SCALE", "W3COS_PERF_SEED", "W3COS_SUBTREE_RELAYOUT", "W3COS_MD_FORCE_FRESH", "W3COS_MD_LOCAL_LEGACY"):
+                  env.pop(key, None)
+              if arm == "fresh":
+                  env["W3COS_MD_FORCE_FRESH"] = "1"
+              if arm == "same":
+                  env["W3COS_MD_LOCAL_LEGACY"] = "1"
+              path = out / f"{label}.log"
+              with path.open("w") as f:
+                  p = subprocess.run([str(binary)], env=env, stdout=f, stderr=subprocess.STDOUT, timeout=150)
+              owners, routes, begin, end = {}, collections.defaultdict(list), [], []
+              receipt, errors, debug = None, [], collections.Counter()
+              for line in path.read_text().splitlines():
+                  found = runner["parse_result_line"](line)
+                  if found is not None:
+                      receipt = found
+                  m = re.search(r"\[md-owners\] (\d+) (.+)$", line)
+                  if m:
+                      owners[int(m[1])] = dict(ast.literal_eval(m[2]))
+                  m = re.search(r"\[md-route\] (\d+) ([\w-]+) (\d+) (\d+)$", line)
+                  if m:
+                      routes[int(m[1])].append((m[2], int(m[3]), int(m[4])))
+                  m = re.search(r"\[md-audit\] (\d+) (begin|end)$", line)
+                  if m:
+                      (begin if m[2] == "begin" else end).append(int(m[1]))
+                  if "W3COS_HEADLESS_ERROR" in line:
+                      errors.append(line[:500])
+                  if "[splice] " in line:
+                      debug[line.split("[splice] ", 1)[1]] += 1
+              summary = {"label": label, "exit": p.returncode, "errors": errors,
+                         "receipt_meta": ({k: v for k, v in receipt.items() if k != "public_ordered_rects"} if receipt else None),
+                         "history_route": routes.get(1, []),
+                         "stream_routes": {i: routes.get(i, []) for i in range(2, 27)},
+                         "owners_at_samples": {i: len(keymap) for i, keymap in owners.items()},
+                         "multi_fragment_at_samples": {i: sum(len(v) > 1 for v in keymap.values()) for i, keymap in owners.items()},
+                         "debug_top": debug.most_common(5), "begin": begin, "end": end}
+              print("rich_route", json.dumps(summary, sort_keys=True))
+              return summary, owners, receipt, routes
+
+          def rect_difference(x, y):
+              if not isinstance(x, list) or not isinstance(y, list) or len(x) != len(y):
+                  return True
+              if not x:
+                  return False
+              if isinstance(x[0], list) and isinstance(y[0], list):
+                  return any(rect_difference(a, b) for a, b in zip(x, y))
+              if not isinstance(x[0], (int, float)) or not isinstance(y[0], (int, float)):
+                  return True
+              return any(not math.isfinite(a) or not math.isfinite(b) or abs(a - b) > 0.05 for a, b in zip(x, y))
+
+          def map_summary(left, right):
+              wanted = [1, 2, 8, 9, 17, 23, 25, 26]
+              if sorted(left) != wanted or sorted(right) != wanted:
+                  return {"missing_samples": [sorted(left), sorted(right)]}
+              diff = {}
+              for step in wanted:
+                  a, b = left[step], right[step]
+                  ka, kb = set(a), set(b)
+                  bad = [k for k in sorted(ka & kb) if rect_difference(a[k], b[k])]
+                  if not a or not b or not any(len(v) > 1 for v in b.values()) or ka != kb or bad:
+                      diff[step] = {"counts": [len(a), len(b)], "missing": len(kb - ka), "extra": len(ka - kb),
+                                    "mismatched": len(bad), "first": bad[0] if bad else None}
+              return diff
+
+          fresh_events = {"whole_legacy_fallback", "rebuild"}
+          arm_events = {"mixed": {"local_ng_return", "splice"}, "same": {"local_legacy_return", "splice"}, "fresh": fresh_events}
+
+          def check_route(summary, routes, arm):
+              want = list(range(1, 28))
+              return (
+                  summary["exit"] == 0 and not summary["errors"] and summary["begin"] == want and summary["end"] == want
+                  and set(event[0] for event in routes[1]) == fresh_events
+                  and all(len(routes[i]) == 2 and set(e[0] for e in routes[i]) == arm_events[arm]
+                          and all(e[1] > 0 for e in routes[i]) for i in range(2, 27))
+              )
+
+          final, errors = {}, []
+          for strategy in ("append", "rerender"):
+              by_arm = {arm: sample(strategy, arm) for arm in ("mixed", "same", "fresh")}
+              fs, fm, fresh, fr = by_arm["fresh"]
+              problems = []
+              comparisons = {}
+              for arm, (s, owners, receipt, routes) in by_arm.items():
+                  if not check_route(s, routes, arm):
+                      problems.append([arm, "true solver/rebuild route not fully proven"])
+                  if not receipt or receipt.get("status") != "ok" or receipt.get("count") != 201 or receipt.get("chunks") != 25:
+                      problems.append([arm, "successful 25-chunk receipt missing"])
+                  elif receipt.get("clamp_errors", -1) != 0:
+                      problems.append([arm, "clamp failed versus own extent"])
+              if not problems:
+                  for arm in ("mixed", "same"):
+                      _, owners, r, _ = by_arm[arm]
+                      fields = ("checksum", "count", "chunks", "layout_height", "history_height")
+                      other = [k for k in fields if r[k] != fresh[k]]
+                      delta = [[i+1, a[0]-b[0], a[1]-b[1]] for i, (a,b) in enumerate(zip(r["scroll_trajectory"], fresh["scroll_trajectory"])) if a != b]
+                      if len(r["scroll_trajectory"]) != 25 or len(fresh["scroll_trajectory"]) != 25:
+                          problems.append([arm, "incomplete per-chunk scroll trajectory"])
+                      lp, fp = r["public_ordered_rects"], fresh["public_ordered_rects"]
+                      if not (len(lp) == len(fp) == 7 and lp[0] and lp[0][0] and fp[0] and fp[0][0]):
+                          problems.append([arm, "public rect audit not covered"])
+                      differing_public = [step for step, a, b in zip([1,7,8,16,22,24,25], lp, fp) if rect_difference(a,b)]
+                      maps = map_summary(owners, fm)
+                      comparisons[arm] = {"different_record_fields": other, "scroll_chunk_height_bottom_deltas": delta,
+                                          "public_diff_chunks": differing_public, "owner_map_differences": maps,
+                                          "chunk7_tail_bins": {"local": lp[1][-2:] if len(lp)>1 else [],
+                                                               "fresh": fp[1][-2:] if len(fp)>1 else []}}
+                      if arm == "same" and (other or delta or differing_public or maps):
+                          problems.append([arm, "same-solver geometry still differs"])
+                      if arm == "mixed" and (not delta or delta[0][0] != 7 or delta[0][1] != -20 or other):
+                          problems.append([arm, "prior mixed regression did not reproduce"])
+              errors.extend([strategy, e] for e in problems)
+              final[strategy] = {"arms": {arm: row[0] for arm, row in by_arm.items()}, "comparisons": comparisons, "issues": problems}
+              print("same_solver_comparison", strategy, json.dumps({"comparisons": comparisons, "issues": problems}))
+              (out / "durable-receipt.json").write_text(json.dumps(final, indent=2))
+          if errors:
+              raise SystemExit(f"Causal parity not qualified: {errors}")
+          print("Local legacy matches true fresh on this exact donor fixture. No production guard, main or timing claim.")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: markdown-rich-donor-same-solver
+          path: ${{ runner.temp }}/rich-evidence/
+          retention-days: 7
