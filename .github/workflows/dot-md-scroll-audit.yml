@@ -19,10 +19,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 3
       - name: Install native prerequisites and pinned Chromium
         run: |
           mkdir -p "$RUNNER_TEMP/md-evidence"
-          git rev-parse HEAD HEAD^ | tee "$RUNNER_TEMP/md-evidence/revisions.txt"
+          git diff --exit-code 3dd00a81fbdd559adab1719541b2ff8f22db778e HEAD -- . ':!.github/workflows/dot-md-scroll-audit.yml'
+          git rev-parse HEAD 3dd00a81fbdd559adab1719541b2ff8f22db778e | tee "$RUNNER_TEMP/md-evidence/revisions.txt"
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev python3-venv
           rustup toolchain install --no-self-update
@@ -31,7 +33,7 @@ jobs:
           cp Cargo.lock "$RUNNER_TEMP/md-evidence/native-input.Cargo.lock"
           sha256sum Cargo.lock | tee "$RUNNER_TEMP/md-evidence/lock.sha256"
           python3 -m venv "$RUNNER_TEMP/md-python"
-          "$RUNNER_TEMP/md-python/bin/python" -m pip install playwright==1.51.1
+          "$RUNNER_TEMP/md-python/bin/python" -m pip install playwright==1.51.0
           "$RUNNER_TEMP/md-python/bin/python" -m playwright install --with-deps chromium
       - name: Compare immediate scroll readings on identical audit bytes (no timings)
         shell: bash
