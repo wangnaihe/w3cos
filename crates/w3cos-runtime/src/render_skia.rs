@@ -660,6 +660,272 @@ pub struct RetainedSkiaCache {
     last_composite: Option<u64>,
     /// Text clients' cached drawings (`W3COS_NODE_PAINT_REUSE`).
     node_pictures: NodePictures,
+    /// Per picture, its paint-order subsequences (`W3COS_PAINT_SUBSEQUENCES`).
+    subsequences: Vec<Option<LayerSubsequences>>,
+}
+
+/// A layer recorded as three paint-order subsequences around the clients a
+/// paint invalidation touched (`W3COS_PAINT_SUBSEQUENCES`): the clean
+/// clients before them, the invalidated span, and the clean clients after
+/// it. When the next re-record of the layer invalidates the same span, the
+/// clean subsequences keep their recordings (the after one under the offset
+/// its clients all moved by) and only the span records again, as Blink's
+/// PaintController reuses a clean client's cached subsequence.
+struct LayerSubsequences {
+    bounds: [u32; 4],
+    cull: Option<[u32; 4]>,
+    glyph_clip: Option<[u32; 4]>,
+    scale: u32,
+    /// (client, rect bits) of the nodes before and after the span, where
+    /// they sit now.
+    before: Vec<(usize, [u32; 4])>,
+    after: Vec<(usize, [u32; 4])>,
+    before_picture: Picture,
+    before_decisions: Vec<GlyphClipDecision>,
+    after_picture: Picture,
+    after_decisions: Vec<GlyphClipDecision>,
+    /// Device offset from the after recording to where its clients sit now.
+    after_offset: (f32, f32),
+}
+
+/// A layer with fewer nodes re-records whole.
+const PAINT_SUBSEQ_MIN_NODES: usize = 64;
+
+thread_local! {
+    /// (layers re-recorded keeping both clean subsequences, layers split
+    /// afresh, verify mismatches).
+    pub(crate) static PAINT_SUBSEQ_STATS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_SUBSEQ_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_PAINT_SUBSEQUENCES=1` (off by default): a layer re-recorded for a
+/// contiguous span of invalidated clients keeps the recordings of the clean
+/// clients before and after it ([`LayerSubsequences`]). `=verify` also
+/// records the layer whole and compares the pixels over its visible rect.
+pub(crate) fn paint_subsequences_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_SUBSEQ_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_SUBSEQUENCES").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+fn sk_rect_bits(rect: Rect) -> [u32; 4] {
+    [
+        rect.left.to_bits(),
+        rect.top.to_bits(),
+        rect.right.to_bits(),
+        rect.bottom.to_bits(),
+    ]
+}
+
+fn layout_rect_bits(rect: &LayoutRect) -> [u32; 4] {
+    [
+        rect.x.to_bits(),
+        rect.y.to_bits(),
+        rect.width.to_bits(),
+        rect.height.to_bits(),
+    ]
+}
+
+type LayerNode<'a> = (usize, LayoutRect, &'a ComponentKind, &'a Style);
+
+/// Records `layer_nodes` as [`LayerSubsequences`], keeping `prev`'s clean
+/// recordings when they still hold; `None` when the layer should record
+/// whole (no single small invalidated span). Returns the layer picture, its
+/// glyph clip decisions, the subsequences and whether both clean ones were
+/// kept.
+#[allow(clippy::too_many_arguments)]
+fn record_layer_subsequences(
+    prev: Option<LayerSubsequences>,
+    layer_nodes: &[LayerNode<'_>],
+    dirty: &[bool],
+    bounds: Rect,
+    cull: Option<Rect>,
+    glyph_clip: Option<Rect>,
+    scale_factor: f32,
+    typeface: &Typeface,
+    frame: &ReplayFrame<'_>,
+    artifact: &PaintArtifact,
+) -> Option<(Picture, Vec<GlyphClipDecision>, LayerSubsequences, bool)> {
+    if layer_nodes.len() < PAINT_SUBSEQ_MIN_NODES {
+        return None;
+    }
+    let is_dirty = |client: usize| dirty.get(client).copied().unwrap_or(true);
+    let first = layer_nodes.iter().position(|node| is_dirty(node.0))?;
+    let last = layer_nodes.iter().rposition(|node| is_dirty(node.0))?;
+    if (last + 1 - first) * 4 > layer_nodes.len() {
+        return None;
+    }
+    let (before, span, after) = (
+        &layer_nodes[..first],
+        &layer_nodes[first..=last],
+        &layer_nodes[last + 1..],
+    );
+    let record = |nodes: &[LayerNode<'_>]| -> Option<(Picture, Vec<GlyphClipDecision>)> {
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(bounds, false);
+        let scope = GlyphClipRecordingScope::new(glyph_clip);
+        paint_display_list(
+            canvas,
+            typeface,
+            ReplayFrame {
+                nodes,
+                metrics_font: frame.metrics_font,
+                scroll_info: &[],
+                text_input_values: frame.text_input_values,
+                focused_index: frame.focused_index,
+                background: w3cos_std::color::Color::TRANSPARENT,
+                artifact: Some(artifact),
+                retained: None,
+                compositor_overrides: None,
+                scale_factor,
+            },
+            false,
+        );
+        let decisions = scope.finish();
+        recorder
+            .finish_recording_as_picture(None)
+            .map(|picture| (picture, decisions))
+    };
+    let keys = |nodes: &[LayerNode<'_>]| -> Vec<(usize, [u32; 4])> {
+        nodes
+            .iter()
+            .map(|node| (node.0, layout_rect_bits(&node.1)))
+            .collect()
+    };
+    let (bounds_key, cull_key, clip_key) = (
+        sk_rect_bits(bounds),
+        cull.map(sk_rect_bits),
+        glyph_clip.map(sk_rect_bits),
+    );
+    // The clean recordings hold when the layer records over the same rects,
+    // the clients before the span are the same at the same rects, and the
+    // clients after it are the same, all moved by one offset.
+    let kept = prev.and_then(|prev| {
+        // A layer that grew (its streaming client added a line) still
+        // records every clean client unculled: they all sit within the old
+        // bounds, inside the new ones.
+        let old = prev.bounds.map(f32::from_bits);
+        let grown = bounds.left <= old[0]
+            && bounds.top <= old[1]
+            && bounds.right >= old[2]
+            && bounds.bottom >= old[3];
+        if !grown
+            || prev.cull != cull_key
+            || prev.glyph_clip != clip_key
+            || prev.scale != scale_factor.to_bits()
+            || prev.before.len() != before.len()
+            || prev.after.len() != after.len()
+        {
+            return None;
+        }
+        let before_same = prev
+            .before
+            .iter()
+            .zip(before)
+            .all(|(old, node)| old.0 == node.0 && old.1 == layout_rect_bits(&node.1));
+        if !before_same {
+            return None;
+        }
+        let mut delta: Option<(u32, u32)> = None;
+        for (old, node) in prev.after.iter().zip(after) {
+            if old.0 != node.0
+                || old.1[2] != node.1.width.to_bits()
+                || old.1[3] != node.1.height.to_bits()
+            {
+                return None;
+            }
+            let moved = (
+                (node.1.x - f32::from_bits(old.1[0])).to_bits(),
+                (node.1.y - f32::from_bits(old.1[1])).to_bits(),
+            );
+            match delta {
+                None => delta = Some(moved),
+                Some(seen) if seen == moved => {}
+                Some(_) => return None,
+            }
+            // Exactly where the offset puts it.
+            if (f32::from_bits(old.1[0]) + f32::from_bits(moved.0)).to_bits() != node.1.x.to_bits()
+                || (f32::from_bits(old.1[1]) + f32::from_bits(moved.1)).to_bits()
+                    != node.1.y.to_bits()
+            {
+                return None;
+            }
+        }
+        let (dx, dy) = delta.map_or((0.0, 0.0), |(x, y)| (f32::from_bits(x), f32::from_bits(y)));
+        let offset = (
+            prev.after_offset.0 + dx * scale_factor,
+            prev.after_offset.1 + dy * scale_factor,
+        );
+        Some((prev, offset))
+    });
+    let reused = kept.is_some();
+    let (before_picture, before_decisions, after_picture, after_decisions, after_offset) =
+        match kept {
+            Some((prev, offset)) => (
+                prev.before_picture,
+                prev.before_decisions,
+                prev.after_picture,
+                prev.after_decisions,
+                offset,
+            ),
+            None => {
+                let (bp, bd) = record(before)?;
+                let (ap, ad) = record(after)?;
+                (bp, bd, ap, ad, (0.0, 0.0))
+            }
+        };
+    let (span_picture, span_decisions) = record(span)?;
+    let mut parent = PictureRecorder::new();
+    let canvas = parent.begin_recording(bounds, false);
+    canvas.draw_picture(&before_picture, None, None);
+    canvas.draw_picture(&span_picture, None, None);
+    canvas.save();
+    canvas.translate(after_offset);
+    canvas.draw_picture(&after_picture, None, None);
+    canvas.restore();
+    let picture = parent.finish_recording_as_picture(None)?;
+    let mut decisions =
+        Vec::with_capacity(before_decisions.len() + span_decisions.len() + after_decisions.len());
+    decisions.extend(before_decisions.iter().map(|d| GlyphClipDecision {
+        ink: d.ink,
+        visible: d.visible,
+    }));
+    decisions.extend(span_decisions);
+    decisions.extend(after_decisions.iter().map(|d| GlyphClipDecision {
+        ink: d.ink.with_offset(after_offset),
+        visible: d.visible,
+    }));
+    Some((
+        picture,
+        decisions,
+        LayerSubsequences {
+            bounds: bounds_key,
+            cull: cull_key,
+            glyph_clip: clip_key,
+            scale: scale_factor.to_bits(),
+            before: keys(before),
+            after: keys(after),
+            before_picture,
+            before_decisions,
+            after_picture,
+            after_decisions,
+            after_offset,
+        },
+        reused,
+    ))
 }
 
 fn shift_rect(rect: Option<Rect>, by: (f32, f32)) -> Option<Rect> {
@@ -1880,6 +2146,7 @@ impl RetainedSkiaCache {
     pub fn invalidate_recordings(&mut self) {
         self.tree.invalidate_recordings();
         self.node_pictures.clear();
+        self.subsequences.clear();
     }
 
     #[cfg(test)]
@@ -3454,6 +3721,13 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
             index
         });
         let mut offsets = Vec::with_capacity(cache.tree.layers.len());
+        let subseq_mode = paint_subsequences_mode();
+        let mut prev_subseqs = std::mem::take(&mut cache.subsequences);
+        let mut subseqs: Vec<Option<LayerSubsequences>> = if subseq_mode != 0 {
+            (0..cache.tree.layers.len()).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
         for (layer_index, layer) in cache.tree.layers.iter().enumerate() {
             offsets.push(if keep[layer_index] {
                 new_offsets[layer_index]
@@ -3464,6 +3738,9 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
                 pictures.push(cache.pictures[layer_index].clone());
                 glyph_clip_decisions.push(cache.glyph_clip_decisions[layer_index].clone());
                 cull_rects.push(cache.cull_rects[layer_index]);
+                if subseq_mode != 0 {
+                    subseqs[layer_index] = prev_subseqs.get_mut(layer_index).and_then(Option::take);
+                }
                 continue;
             }
             let mut layer_nodes = std::mem::take(&mut nodes_by_layer[layer_index]);
@@ -3471,13 +3748,45 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
                 index.cull_layer(&mut layer_nodes, glyph_clips[layer_index], scale_factor)
             });
             cull_rects.push(cull);
-            let mut recorder = PictureRecorder::new();
             let bounds = Rect::new(
                 layer.bounds.x * scale_factor - 64.0,
                 layer.bounds.y * scale_factor - 64.0,
                 (layer.bounds.x + layer.bounds.width) * scale_factor + 64.0,
                 (layer.bounds.y + layer.bounds.height) * scale_factor + 64.0,
             );
+            let mut split: Option<(Picture, Vec<GlyphClipDecision>)> = None;
+            if subseq_mode != 0
+                && !node_reuse
+                && partial.is_some()
+                && let Some(dirty) = invalidation.as_deref()
+            {
+                let prev = prev_subseqs.get_mut(layer_index).and_then(Option::take);
+                if let Some((picture, decisions, recorded, reused)) = record_layer_subsequences(
+                    prev,
+                    &layer_nodes,
+                    dirty,
+                    bounds,
+                    cull,
+                    glyph_clips[layer_index],
+                    scale_factor,
+                    typeface,
+                    &frame,
+                    artifact,
+                ) {
+                    PAINT_SUBSEQ_STATS.with(|stats| {
+                        let (r, n, m) = stats.get();
+                        stats.set(if reused { (r + 1, n, m) } else { (r, n + 1, m) });
+                    });
+                    subseqs[layer_index] = Some(recorded);
+                    if subseq_mode == 1 {
+                        pictures.push(picture);
+                        glyph_clip_decisions.push(decisions);
+                        continue;
+                    }
+                    split = Some((picture, decisions));
+                }
+            }
+            let mut recorder = PictureRecorder::new();
             let recording = recorder.begin_recording(bounds, false);
             let glyph_clip = GlyphClipRecordingScope::new(glyph_clips[layer_index]);
             if node_reuse {
@@ -3513,6 +3822,25 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
             }
             let decisions = glyph_clip.finish();
             if let Some(picture) = recorder.finish_recording_as_picture(None) {
+                if let Some((split_picture, _)) = split.take() {
+                    w3cos_dom::verify_hit!("W3COS_PAINT_SUBSEQUENCES");
+                    let region = {
+                        let mut region = cull.unwrap_or(bounds);
+                        let visible = glyph_clips[layer_index].unwrap_or(bounds);
+                        region.intersect(visible).then_some(region)
+                    };
+                    let same = region.is_none_or(|region| {
+                        pictures_match(&split_picture, (0.0, 0.0), &picture, region)
+                    });
+                    if !same {
+                        eprintln!("[paint-subsequences-verify] mismatch: layer {layer_index}");
+                        PAINT_SUBSEQ_STATS.with(|stats| {
+                            let (r, n, m) = stats.get();
+                            stats.set((r, n, m + 1));
+                        });
+                        subseqs[layer_index] = None;
+                    }
+                }
                 pictures.push(picture);
                 glyph_clip_decisions.push(decisions);
             }
@@ -3524,6 +3852,7 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
                 cache.node_pictures.entries.len()
             );
         }
+        cache.subsequences = subseqs;
         cache.pictures = pictures;
         cache.glyph_clip_decisions = glyph_clip_decisions;
         cache.cull_rects = cull_rects;
@@ -3549,6 +3878,41 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
         return;
     }
     paint_display_list(canvas, typeface, frame, true);
+}
+
+/// Whether `a` drawn at `offset` and `b` paint the same pixels over `area`
+/// (device px, capped to 2048x2048).
+fn pictures_match(kept: &Picture, offset: (f32, f32), fresh: &Picture, area: Rect) -> bool {
+    let area = skia_safe::IRect::from_ltrb(
+        area.left.floor() as i32,
+        area.top.floor() as i32,
+        area.right.ceil() as i32,
+        area.bottom.ceil() as i32,
+    );
+    let width = area.width().clamp(1, 2048);
+    let height = area.height().clamp(1, 2048);
+    let raster = |draw: &dyn Fn(&Canvas)| {
+        let mut surface = skia_safe::surfaces::raster_n32_premul((width, height))?;
+        let canvas = surface.canvas();
+        canvas.clear(skia_safe::Color::TRANSPARENT);
+        canvas.translate((-area.left as f32, -area.top as f32));
+        draw(canvas);
+        let info = ImageInfo::new_n32_premul((width, height), None);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        surface
+            .read_pixels(&info, &mut pixels, width as usize * 4, (0, 0))
+            .then_some(pixels)
+    };
+    let kept_pixels = raster(&|canvas| {
+        canvas.save();
+        canvas.translate(offset);
+        canvas.draw_picture(kept, None, None);
+        canvas.restore();
+    });
+    let fresh_pixels = raster(&|canvas| {
+        canvas.draw_picture(fresh, None, None);
+    });
+    kept_pixels.is_some() && kept_pixels == fresh_pixels
 }
 
 fn layer_scrollport_clips(

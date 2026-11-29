@@ -2473,6 +2473,92 @@ mod tests {
     }
 
     #[test]
+    fn paint_subsequences_match_frames_painted_from_scratch() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        invalidate_retained_frame();
+        let body = crate::dom::body_id();
+        // A fixed-size log, so only its lines (not the log) change.
+        let log = crate::dom::create_element("div");
+        crate::dom::set_style_property(log, "height", "4000px");
+        crate::dom::append_child(body, log);
+        let mut texts = Vec::new();
+        for index in 0..120 {
+            let line = crate::dom::create_element("p");
+            crate::dom::set_style_property(line, "margin", "0");
+            let text = crate::dom::create_text_node(&format!("line {index}"));
+            crate::dom::append_child(line, text);
+            crate::dom::append_child(log, line);
+            texts.push(text);
+        }
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::render_skia::PAINT_SUBSEQ_OVERRIDE.with(|value| value.set(None));
+            }
+        }
+        let _off = Off;
+        // A same-size edit, a wrap that moves every later line, and back.
+        let edits: [(usize, &str); 4] = [
+            (15, "line 15 edited"),
+            (
+                15,
+                "line 15 now says a much longer hello that wraps twice over",
+            ),
+            (16, "line 16 edited"),
+            (15, "line 15"),
+        ];
+        let reset = |texts: &[u32]| {
+            for (index, text) in texts.iter().enumerate() {
+                crate::dom::set_text_content(*text, &format!("line {index}"));
+            }
+        };
+        for mode in [2u8, 1] {
+            crate::render_skia::PAINT_SUBSEQ_OVERRIDE.with(|value| value.set(Some(mode)));
+            let (frames, (kept, split, mismatched)) = with_stable_fonts(|| {
+                with_layer_reuse(true, || {
+                    invalidate_retained_frame();
+                    reset(&texts);
+                    let before = crate::render_skia::PAINT_SUBSEQ_STATS.with(Cell::get);
+                    render_document_rgba(160, 480).expect("first frame");
+                    let mut frames = Vec::new();
+                    for (line, text) in edits {
+                        crate::dom::set_text_content(texts[line], text);
+                        frames.push(render_document_rgba(160, 480).expect("edited frame").rgba);
+                    }
+                    let after = crate::render_skia::PAINT_SUBSEQ_STATS.with(Cell::get);
+                    (
+                        frames,
+                        (after.0 - before.0, after.1 - before.1, after.2 - before.2),
+                    )
+                })
+            });
+            assert!(
+                kept + split > 0,
+                "mode {mode}: an edited layer must re-record in subsequences"
+            );
+            assert_eq!(
+                mismatched, 0,
+                "mode {mode}: a subsequence recording differs"
+            );
+            crate::render_skia::PAINT_SUBSEQ_OVERRIDE.with(|value| value.set(Some(0)));
+            reset(&texts);
+            for (step, (line, text)) in edits.into_iter().enumerate() {
+                crate::dom::set_text_content(texts[line], text);
+                let fresh = with_layer_reuse(false, || {
+                    crate::incremental_layout::invalidate();
+                    invalidate_retained_frame();
+                    render_document_rgba(160, 480).expect("fresh frame")
+                });
+                assert!(
+                    frames[step] == fresh.rgba,
+                    "mode {mode} step {step}: a frame recorded in subsequences differs"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn paint_scroll_plan_kept_across_splices_matches_a_built_plan() {
         struct Off;
         impl Drop for Off {
