@@ -2495,9 +2495,15 @@ mod tests {
         impl Drop for Off {
             fn drop(&mut self) {
                 crate::render_skia::PAINT_SUBSEQ_OVERRIDE.with(|value| value.set(None));
+                crate::render_skia::NODE_PAINT_REUSE_OVERRIDE.with(|value| value.set(None));
+                crate::retained_layers::PAINT_NARROW_ROOTS_OVERRIDE.with(|value| value.set(None));
             }
         }
         let _off = Off;
+        // Subsequences need a narrow invalidation (a changed line, not its
+        // containing blocks) and record only without per-node reuse.
+        crate::render_skia::NODE_PAINT_REUSE_OVERRIDE.with(|value| value.set(Some(0)));
+        crate::retained_layers::PAINT_NARROW_ROOTS_OVERRIDE.with(|value| value.set(Some(true)));
         // A same-size edit, a wrap that moves every later line, and back.
         let edits: [(usize, &str); 4] = [
             (15, "line 15 edited"),
