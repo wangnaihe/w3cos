@@ -105,6 +105,9 @@ pub(crate) enum IntegrityLevel {
 ///
 /// `call_slot` makes the object callable (like a JS class or function
 /// object): `Value::call` on an object with a call slot invokes it.
+/// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
+const AUX_HAS_GETTER: u8 = 1;
+
 pub struct JsObject {
     /// Own string-keyed data properties. Empty is heap-free; ≤4 stay inline.
     pub(crate) properties: PropertyMap,
@@ -112,7 +115,6 @@ pub struct JsObject {
     /// Boxed: a handler is 13 trap slots (~112B) that almost no object has,
     /// and every page-arena object slot paid for it inline.
     pub(crate) proxy_handler: Option<Box<ProxyHandler>>,
-    has_getter_properties: bool,
     pub(crate) call_slot: Option<Rc<FunctionData>>,
     /// Lazily boxed rare class / private / enumerability fields. `None` on
     /// ordinary empty objects.
@@ -126,13 +128,29 @@ impl JsObject {
         &self.heap_allocation
     }
 
+    /// Kept in the heap ticket's spare byte so `JsObject` has no padding
+    /// word for a lone flag.
+    #[inline]
+    fn has_getter_properties(&self) -> bool {
+        self.heap_allocation.aux() & AUX_HAS_GETTER != 0
+    }
+
+    #[inline]
+    fn set_has_getter_properties(&self, value: bool) {
+        let aux = self.heap_allocation.aux();
+        self.heap_allocation.set_aux(if value {
+            aux | AUX_HAS_GETTER
+        } else {
+            aux & !AUX_HAS_GETTER
+        });
+    }
+
     pub fn new() -> Self {
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         Self {
             properties: PropertyMap::new(),
             prototype: None,
             proxy_handler: None,
-            has_getter_properties: false,
             call_slot: None,
             rare: None,
             heap_allocation,
@@ -156,11 +174,11 @@ impl JsObject {
             properties,
             prototype: None,
             proxy_handler: None,
-            has_getter_properties,
             call_slot: None,
             rare: None,
             heap_allocation,
         };
+        object.set_has_getter_properties(has_getter_properties);
         object.refresh_heap_accounting();
         object
     }
@@ -179,11 +197,11 @@ impl JsObject {
             properties,
             prototype: None,
             proxy_handler: Some(Box::new(handler)),
-            has_getter_properties,
             call_slot: None,
             rare: None,
             heap_allocation,
         };
+        object.set_has_getter_properties(has_getter_properties);
         object.refresh_heap_accounting();
         object
     }
@@ -220,11 +238,11 @@ impl JsObject {
             properties,
             prototype: None,
             proxy_handler: None,
-            has_getter_properties,
             call_slot: Some(call),
             rare: None,
             heap_allocation,
         };
+        object.set_has_getter_properties(has_getter_properties);
         object.refresh_heap_accounting();
         object
     }
@@ -301,7 +319,7 @@ impl JsObject {
 
     /// Read an own getter without invoking it or traversing the prototype.
     pub fn own_getter(&self, key: &str) -> Option<Value> {
-        if !self.has_getter_properties {
+        if !self.has_getter_properties() {
             return None;
         }
         let mut buf = [0u8; 96];
@@ -389,7 +407,7 @@ impl JsObject {
 
     pub fn set_direct(&mut self, key: &str, value: Value) {
         if key.starts_with("__w3cos_getter_") {
-            self.has_getter_properties = true;
+            self.set_has_getter_properties(true);
         }
         if self.properties.insert_str(key, value).is_none() {
             self.refresh_heap_accounting();
@@ -443,13 +461,15 @@ impl JsObject {
             return false;
         }
         self.properties = template.properties.clone();
-        self.has_getter_properties |= template.has_getter_properties;
+        if template.has_getter_properties() {
+            self.set_has_getter_properties(true);
+        }
         self.refresh_heap_accounting();
         true
     }
 
     pub fn may_have_getter_properties(&self) -> bool {
-        self.has_getter_properties
+        self.has_getter_properties()
             || self.prototype.as_ref().is_some_and(|prototype| {
                 prototype.is_live() && prototype.borrow().may_have_getter_properties()
             })
@@ -509,9 +529,10 @@ impl JsObject {
                 .remove(format!("__w3cos_setter_{key}").as_str())
                 .is_some();
             if getter {
-                self.has_getter_properties = self
+                let has_getter = self
                     .properties
                     .any_key(|key| key.as_str().starts_with("__w3cos_getter_"));
+                self.set_has_getter_properties(has_getter);
             }
             removed |= getter || setter;
         }
@@ -521,9 +542,10 @@ impl JsObject {
             }
         }
         if removed && key.starts_with("__w3cos_getter_") {
-            self.has_getter_properties = self
+            let has_getter = self
                 .properties
                 .any_key(|key| key.as_str().starts_with("__w3cos_getter_"));
+            self.set_has_getter_properties(has_getter);
         }
         if removed {
             self.refresh_heap_accounting();
@@ -638,7 +660,7 @@ impl JsObject {
                     JsString::intern(&format!("__w3cos_getter_{key}")),
                     getter.clone(),
                 );
-                self.has_getter_properties = true;
+                self.set_has_getter_properties(true);
             }
             if let Some(setter) = desc.properties.get("set") {
                 self.properties.remove(key);
@@ -819,11 +841,11 @@ impl JsObject {
             properties: self.properties.clone(),
             prototype: self.prototype.clone(),
             proxy_handler: None,
-            has_getter_properties: self.has_getter_properties,
             call_slot: self.call_slot.clone(),
             rare,
             heap_allocation,
         };
+        clone.set_has_getter_properties(self.has_getter_properties());
         clone.refresh_heap_accounting();
         Value::Object(Rc::new(RefCell::new(clone)))
     }
@@ -1006,17 +1028,19 @@ mod tests {
 
         // Rare class/private/enumerability state and the proxy handler (13
         // fat trap pointers) are boxed, so ordinary objects stay small (was
-        // 472 / RefCell 480 inline, then 296 / 304 with an inline handler).
+        // 472 / RefCell 480 inline, then 296 / 304 with an inline handler,
+        // then 88 / 96 before the heap ticket dropped its owner `Rc` and the
+        // getter flag moved into the ticket's spare byte).
         // PropertyMap stays as-is.
         assert_eq!(
             std::mem::size_of::<JsObject>(),
-            88,
-            "boxed rare fields and proxy handler should keep JsObject at 88B (was 296)"
+            72,
+            "boxed rare fields, proxy handler and a 16B heap ticket should keep JsObject at 72B (was 296)"
         );
         assert_eq!(
             std::mem::size_of::<RefCell<JsObject>>(),
-            96,
-            "RefCell<JsObject> should be 96B for denser page-arena slabs (was 304)"
+            80,
+            "RefCell<JsObject> should be 80B for denser page-arena slabs (was 304)"
         );
         assert!(
             empty.rare.is_none(),

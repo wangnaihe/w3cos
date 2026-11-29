@@ -1454,8 +1454,8 @@ mod tests {
         let fn_slots = SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk();
         let obj_slots = SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk();
         assert_eq!(
-            obj_slots, 42,
-            "boxed rare fields and proxy handler densify the RefCell<JsObject> slab (was 13 at 304B, 8 at 480B)"
+            obj_slots, 51,
+            "boxed rare fields, proxy handler and the 16B heap ticket densify the RefCell<JsObject> slab (was 42 at 96B, 13 at 304B, 8 at 480B)"
         );
         let n = fn_slots.min(obj_slots).min(16);
         assert!(n >= 8);
