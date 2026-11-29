@@ -1,10 +1,13 @@
 #![allow(clippy::collapsible_if)]
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashMap;
 
 use crate::fxhash::{FxBuildHasher, FxHashMap};
+use std::rc::Rc;
+
+type FastMap<K, V> = FxHashMap<K, V>;
+type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
 use crate::heap::{HeapAllocation, HeapKind};
 use crate::js_string::JsString;
@@ -70,11 +73,11 @@ pub(crate) struct RareObjectData {
     /// Usually one brand per class in the instance's chain, so a short
     /// vector instead of a `HashSet` (no hasher state, no bucket table).
     pub(crate) private_brands: BrandSet,
-    pub(crate) private_elements: FxHashMap<(u64, String), PrivateElement>,
+    pub(crate) private_elements: FastMap<(u64, String), PrivateElement>,
     /// Own keys that are not enumerable. Ordinary data properties default to
     /// enumerable; `Object.defineProperty` can clear the flag so `for-in` and
     /// `CopyDataProperties` skip them, matching ECMAScript.
-    non_enumerable: HashSet<String, FxBuildHasher>,
+    non_enumerable: FastSet<String>,
 }
 
 /// A JavaScript-like dynamic object with string-keyed properties,
@@ -653,7 +656,7 @@ impl JsObject {
                 pending_class_initializers: Vec::new(),
                 class_brand: rare.class_brand,
                 private_brands: BrandSet::default(),
-                private_elements: FxHashMap::default(),
+                private_elements: FastMap::default(),
                 non_enumerable: rare.non_enumerable.clone(),
             })
         });
