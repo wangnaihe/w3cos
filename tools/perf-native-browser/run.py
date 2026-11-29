@@ -21,6 +21,7 @@ import platform
 import shutil
 import statistics
 import subprocess
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -718,23 +719,25 @@ def run_browser(playwright, server, workload, timeout_ms):
         headless=True,
         args=CHROME_ARGS,
     )
+    stop = threading.Event()
+    sampler = None
     try:
         context = browser.new_context(viewport={"width": VIEWPORT["width"], "height": VIEWPORT["height"]}, device_scale_factor=1)
         page = context.new_page()
         roots = chrome_roots()
         before_rss, before_cpu, _ = tree_rss_cpu(roots)
         peak = before_rss
-        stop = False
 
         def sample():
             nonlocal peak
-            while not stop:
+            while not stop.is_set():
                 rss, _, _ = tree_rss_cpu(chrome_roots())
                 peak = max(peak, rss)
-                time.sleep(0.02)
+                stop.wait(0.02)
 
-        sampler = threading.Thread(target=sample)
-        sampler.start()
+        thread = threading.Thread(target=sample, name="w3cos-browser-rss")
+        thread.start()
+        sampler = thread
         token = "W3COS_FIRST_CONTENT" if workload == "startup" else "W3COS_PERF_RESULT"
         url = f"http://127.0.0.1:{server.port}/?workload={workload}"
         with page.expect_console_message(lambda message: token in message.text, timeout=timeout_ms) as info:
@@ -744,20 +747,23 @@ def run_browser(playwright, server, workload, timeout_ms):
         _, after_cpu, _ = tree_rss_cpu(chrome_roots())
         time.sleep(0.25)
         steady, _, _ = tree_rss_cpu(chrome_roots())
-        stop = True
-        sampler.join(2)
-        return {
-            "status": "ok",
-            "cold_ms": cold_ms,
-            "peak_rss_kb": peak,
-            "steady_rss_kb": steady,
-            "cpu_ms": cpu_ms(max(0, after_cpu - before_cpu)),
-            "result": parse_result_line(message),
-            "content": message if "W3COS_FIRST_CONTENT" in message else "",
-            "message": message,
-        }
     finally:
-        browser.close()
+        stop.set()
+        try:
+            if sampler is not None:
+                sampler.join()
+        finally:
+            browser.close()
+    return {
+        "status": "ok",
+        "cold_ms": cold_ms,
+        "peak_rss_kb": peak,
+        "steady_rss_kb": steady,
+        "cpu_ms": cpu_ms(max(0, after_cpu - before_cpu)),
+        "result": parse_result_line(message),
+        "content": message if "W3COS_FIRST_CONTENT" in message else "",
+        "message": message,
+    }
 
 
 def sample_values(result, key="elapsed_ms"):
@@ -1048,22 +1054,20 @@ def self_check():
     assert PROFILE_SETTINGS["speed-native"]["noted_only"] is True
     assert PROFILE_SETTINGS["speed-native"]["target_cpu"] == "native"
     assert all(old.count("\n") == 0 for old, _new in PGO_TRAIN_SUBSTITUTIONS)
-    sample = "var DOM_NODES = 1000;\nvar cards = 40;\n(k * 17)\n(frameIndex * 17)\n"
-    for old, _new in (
-        ("var DOM_NODES = 1000;", "var DOM_NODES = 500;"),
-        ("var cards = 40;", "var cards = 20;"),
-    ("var MD_HISTORY = 200;", "var MD_HISTORY = 100;"),
-    ("var MD_LONG_HISTORY = 2000;", "var MD_LONG_HISTORY = 1000;"),
-    ("var MD_TOKENS = 5000;", "var MD_TOKENS = 2500;"),
-    ("var OPS_LIST = 1000;", "var OPS_LIST = 500;"),
-    ("var CSS_NODES = 2000;", "var CSS_NODES = 1000;"),
-    ("var ANIM_NODES = 500;", "var ANIM_NODES = 250;"),
-    ("var EVT_LISTENERS = 10000;", "var EVT_LISTENERS = 5000;"),
-    ("var EVT_DISPATCHES = 100000;", "var EVT_DISPATCHES = 50000;"),
-        ("(k * 17)", "(k * 13)"),
-        ("(frameIndex * 17)", "(frameIndex * 13)"),
-    ):
-        assert sample.count(old) == 1
+    repo = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(prefix="w3cos-pgo-self-check-") as tmp:
+        output = Path(tmp) / "training.ts"
+        source = (repo / "tools" / "perf-native-browser" / "workloads.ts").read_text()
+        training_fixture(repo, output)
+        training_source = output.read_text()
+        for original, expected in (
+            ("var MD_HISTORY = 200;", "var MD_HISTORY = 100;"),
+            ("var MD_LONG_HISTORY = 2000;", "var MD_LONG_HISTORY = 1000;"),
+            ("var MD_TOKENS = 5000;", "var MD_TOKENS = 2500;"),
+            ("(frameIndex * 17)", "(frameIndex * 13)"),
+        ):
+            assert source.count(original) == 1 and original not in training_source
+            assert training_source.count(expected) == source.count(expected) + 1
     env = apply_profile_env({}, PROFILE_SETTINGS["max"], rustflags="-Cprofile-use=/tmp/merged.profdata")
     assert env["CARGO_PROFILE_RELEASE_PANIC"] == "unwind"
     assert env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] == "3"
