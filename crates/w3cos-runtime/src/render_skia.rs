@@ -2556,11 +2556,11 @@ fn visible_resize(rect: LayoutRect, style: &Style) -> bool {
         && has_css_resize_indicator(style)
 }
 
-/// `W3COS_PAINT_RESIZE_PRESENCE=1|verify` (off by default): the frame's
+/// `W3COS_PAINT_RESIZE_PRESENCE` (on by default, `=0` off): the frame's
 /// resize sample effects are empty without a scan of every box when the
 /// build's feature superset (`W3COS_PAINT_FEATURE_SKIP`) has no box with a
 /// `resize` value, as Blink keeps resizers in the scrollable areas it
-/// tracks rather than finding them per frame. `verify` also scans and
+/// tracks rather than finding them per frame. `=verify` also scans and
 /// compares.
 pub(crate) fn paint_resize_presence_mode() -> u8 {
     #[cfg(test)]
@@ -2570,9 +2570,9 @@ pub(crate) fn paint_resize_presence_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_PAINT_RESIZE_PRESENCE").ok().as_deref() {
-            Some("1") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
