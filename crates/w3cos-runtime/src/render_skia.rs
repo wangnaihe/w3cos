@@ -9540,7 +9540,144 @@ fn wrap_estimate_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("W3COS_WRAP_ESTIMATE").is_none_or(|v| v != "0"))
 }
 
-fn measure_skia_text_advance(text: &str, typeface: &Typeface, style: &Style) -> f32 {
+/// `W3COS_PAINT_WORD_WIDTH=1|verify` (off by default): `measure_skia_text_advance`
+/// sums cached advances of space-separated tokens instead of shaping the
+/// whole unique, growing candidate string (Blink's Font WidthCache stores
+/// measured advances so a later measure does not reshape; this is that idea
+/// at word granularity, not the exact-string typography cache
+/// `W3COS_PAINT_TEXT_ADVANCE` already tried, and not wrap-result reuse keyed
+/// on width). `=verify` also shapes the whole string and compares (and
+/// returns that width).
+pub(crate) fn paint_word_width_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_WORD_WIDTH_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_WORD_WIDTH").ok().as_deref() {
+            Some("1" | "true" | "on") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_WORD_WIDTH_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// `(token hits, token misses, summed candidates, verify mismatches)`.
+    pub(crate) static PAINT_WORD_WIDTH_STATS: std::cell::Cell<(u64, u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+    static PAINT_WORD_WIDTH_CACHE: std::cell::RefCell<PaintWordWidthCache> =
+        const { std::cell::RefCell::new(PaintWordWidthCache::new()) };
+}
+
+const PAINT_WORD_WIDTH_CACHE_CAPACITY: usize = 4096;
+
+struct PaintWordWidthCache {
+    entries: w3cos_std::fxhash::FxHashMap<(u64, u32), w3cos_std::fxhash::FxHashMap<String, f32>>,
+    count: usize,
+}
+
+impl PaintWordWidthCache {
+    const fn new() -> Self {
+        Self {
+            entries: w3cos_std::fxhash::FxHashMap::with_hasher(
+                w3cos_std::fxhash::FxBuildHasher::new(),
+            ),
+            count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.count = 0;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_paint_word_width_for_test() {
+    PAINT_WORD_WIDTH_STATS.with(|stats| stats.set((0, 0, 0, 0)));
+    PAINT_WORD_WIDTH_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn paint_word_width_style_key(typeface: &Typeface, style: &Style) -> (u64, u32) {
+    use std::hash::{Hash, Hasher};
+    let mut typography = w3cos_std::fxhash::FxHasher::default();
+    style.font_family.hash(&mut typography);
+    style.font_weight.hash(&mut typography);
+    (style.font_style as u8).hash(&mut typography);
+    (style.font_variant as u8).hash(&mut typography);
+    style.font_kerning.hash(&mut typography);
+    style.font_feature_kern.hash(&mut typography);
+    style.font_size.to_bits().hash(&mut typography);
+    style.letter_spacing.to_bits().hash(&mut typography);
+    style.word_spacing.to_bits().hash(&mut typography);
+    (style.text_transform as u8).hash(&mut typography);
+    (style.direction as u8).hash(&mut typography);
+    (style.unicode_bidi as u8).hash(&mut typography);
+    (style.writing_mode as u8).hash(&mut typography);
+    (style.white_space as u8).hash(&mut typography);
+    w3cos_std::inline_text::metadata_cache_key(style).hash(&mut typography);
+    for key in [
+        w3cos_dom::css_style::TAB_SIZE_PROPERTY,
+        "--w3cos-internal-text-language",
+        "--w3cos-internal-text-transform-continues-word",
+    ] {
+        style
+            .custom_properties
+            .as_ref()
+            .and_then(|properties| properties.get(key))
+            .hash(&mut typography);
+    }
+    (typography.finish(), typeface.unique_id())
+}
+
+fn paint_word_width_tokens(text: &str) -> Option<Vec<&str>> {
+    if !text.contains(' ') {
+        return None;
+    }
+    if text
+        .bytes()
+        .any(|byte| matches!(byte, b'\t' | b'\n' | b'\r'))
+    {
+        return None;
+    }
+    if text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+    }) {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with(' ') {
+            let len = rest.bytes().take_while(|&byte| byte == b' ').count();
+            tokens.push(&rest[..len]);
+            rest = &rest[len..];
+        } else if let Some(len) = rest.find(' ') {
+            tokens.push(&rest[..len]);
+            rest = &rest[len..];
+        } else {
+            tokens.push(rest);
+            rest = "";
+        }
+    }
+    (tokens.len() >= 2).then_some(tokens)
+}
+
+/// The official body of [`measure_skia_text_advance`]. Inlined so the
+/// default-off path does not pay an extracted helper.
+#[inline(always)]
+fn measure_skia_text_advance_full(text: &str, typeface: &Typeface, style: &Style) -> f32 {
     if let Some((_, advance)) = positioned_tab_runs(text, typeface, style) {
         return advance;
     }
@@ -9557,6 +9694,76 @@ fn measure_skia_text_advance(text: &str, typeface: &Typeface, style: &Style) -> 
             .sum();
     }
     font_stack_advance_with_boundaries(render_text.as_ref(), typeface, style, &bidi_boundaries)
+}
+
+fn try_paint_word_width_advance(text: &str, typeface: &Typeface, style: &Style) -> Option<f32> {
+    if style.letter_spacing != 0.0
+        || style_uses_ahem(style)
+        || style.direction != w3cos_std::style::TextDirection::Ltr
+    {
+        return None;
+    }
+    let tokens = paint_word_width_tokens(text)?;
+    let key = paint_word_width_style_key(typeface, style);
+    let mut sum = 0.0f64;
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+    for token in &tokens {
+        let cached = PAINT_WORD_WIDTH_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .entries
+                .get(&key)
+                .and_then(|inner| inner.get(*token).copied())
+        });
+        if let Some(advance) = cached {
+            hits += 1;
+            sum += f64::from(advance);
+            continue;
+        }
+        let advance = measure_skia_text_advance_full(token, typeface, style);
+        PAINT_WORD_WIDTH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.count >= PAINT_WORD_WIDTH_CACHE_CAPACITY {
+                cache.clear();
+            }
+            let inner = cache.entries.entry(key).or_default();
+            if inner.insert((*token).to_owned(), advance).is_none() {
+                cache.count += 1;
+            }
+        });
+        misses += 1;
+        sum += f64::from(advance);
+    }
+    PAINT_WORD_WIDTH_STATS.with(|stats| {
+        let (h, m, s, bad) = stats.get();
+        stats.set((h + hits, m + misses, s + 1, bad));
+    });
+    Some(sum as f32)
+}
+
+fn measure_skia_text_advance(text: &str, typeface: &Typeface, style: &Style) -> f32 {
+    let mode = paint_word_width_mode();
+    if mode != 0
+        && let Some(sum) = try_paint_word_width_advance(text, typeface, style)
+    {
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_PAINT_WORD_WIDTH");
+            let fresh = measure_skia_text_advance_full(text, typeface, style);
+            if (fresh - sum).abs() > 0.001 {
+                eprintln!(
+                    "[paint-word-width-verify] mismatch: sum {sum} fresh {fresh} text {text:?}"
+                );
+                PAINT_WORD_WIDTH_STATS.with(|stats| {
+                    let (h, m, s, bad) = stats.get();
+                    stats.set((h, m, s, bad + 1));
+                });
+                return fresh;
+            }
+        }
+        return sum;
+    }
+    measure_skia_text_advance_full(text, typeface, style)
 }
 
 /// Position preserved tabs before glyph shaping. A tab is a shift, not a
@@ -18060,6 +18267,92 @@ mod tests {
                 height: 4.0,
             }
         );
+    }
+
+    /// `W3COS_PAINT_WORD_WIDTH`: summing cached space-separated tokens matches
+    /// a whole-string measure, a longer prefix extension hits those tokens,
+    /// verify finds no mismatches, and the default-off path stays inert.
+    #[test]
+    fn word_width_sums_tokens_and_hits_on_a_prefix_extension() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(None));
+                reset_paint_word_width_for_test();
+            }
+        }
+        let _off = Off;
+        let typeface = crate::font_face::pinned_font_mgr()
+            .new_from_data(TEST_FONT, None)
+            .expect("Skia test typeface");
+        let style = Style {
+            font_family: Some("TestSans".to_string()),
+            font_size: 16.0,
+            ..Style::default()
+        };
+        let phrase = "the cat sat on the mat";
+        let longer = "the cat sat on the mat again today";
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(0)));
+        reset_paint_word_width_for_test();
+        let off = measure_skia_text_advance(phrase, &typeface, &style);
+        let (hits, misses, sums, mismatches) = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert_eq!(
+            (hits, misses, sums, mismatches),
+            (0, 0, 0, 0),
+            "default-off must not take the word-width cache"
+        );
+
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(1)));
+        reset_paint_word_width_for_test();
+        let first = measure_skia_text_advance(phrase, &typeface, &style);
+        assert!(
+            (first - off).abs() <= 0.001,
+            "the first word-width sum must match the official measure: {first} vs {off}"
+        );
+        let after_first = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert!(after_first.2 >= 1, "the phrase must be summed from tokens");
+        assert!(
+            after_first.1 >= 2,
+            "the first phrase must miss at least two tokens"
+        );
+
+        let second = measure_skia_text_advance(longer, &typeface, &style);
+        let after_second = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert!(
+            after_second.0 > after_first.0,
+            "a prefix extension must hit already-measured tokens"
+        );
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(0)));
+        let full_longer = measure_skia_text_advance(longer, &typeface, &style);
+        assert!(
+            (second - full_longer).abs() <= 0.001,
+            "the extended sum must match the official measure: {second} vs {full_longer}"
+        );
+
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(2)));
+        reset_paint_word_width_for_test();
+        let verified = measure_skia_text_advance(longer, &typeface, &style);
+        let (_, _, _, mismatches) = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert_eq!(
+            mismatches, 0,
+            "verify must match the official whole-string measure"
+        );
+        assert!((verified - full_longer).abs() <= 0.001);
+
+        // letter-spacing is not split (the last-character spacing would
+        // differ at each token); the official path must still be used.
+        let letter_spaced = Style {
+            letter_spacing: 2.0,
+            ..style.clone()
+        };
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(1)));
+        reset_paint_word_width_for_test();
+        let spaced_on = measure_skia_text_advance(phrase, &typeface, &letter_spaced);
+        let sums = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get).2;
+        assert_eq!(sums, 0, "letter-spacing must not take the word split");
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(0)));
+        let spaced_off = measure_skia_text_advance(phrase, &typeface, &letter_spaced);
+        assert!((spaced_on - spaced_off).abs() <= 0.001);
     }
 
     #[test]
