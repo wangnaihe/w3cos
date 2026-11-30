@@ -178,6 +178,7 @@ fn encode_pseudo(out: &mut Vec<u8>, pseudo: &PseudoClass) {
         PseudoClass::FocusWithin => (24, None),
         PseudoClass::Is(value) => (25, Some(value.as_str())),
         PseudoClass::Where(value) => (26, Some(value.as_str())),
+        PseudoClass::TargetCurrent => (27, None),
     };
     out.push(kind);
     if let Some(argument) = argument {
@@ -214,6 +215,7 @@ fn decode_pseudo(decoder: &mut Decoder<'_>) -> Option<PseudoClass> {
         24 => PseudoClass::FocusWithin,
         25 => PseudoClass::Is(decoder.string()?),
         26 => PseudoClass::Where(decoder.string()?),
+        27 => PseudoClass::TargetCurrent,
         _ => return None,
     })
 }
