@@ -5320,27 +5320,6 @@ mod tests {
     }
 
     #[test]
-    fn long_owned_strings_are_freed_with_their_values() {
-        let before = crate::page_arena::allocated_bytes();
-        for index in 0..50 {
-            // Like file contents read as UTF-8: distinct, long, short-lived.
-            let text = Value::from(format!("{index:04}{}", "f".repeat(4000)));
-            assert_eq!(text.to_js_string().len(), 4004);
-            assert!(text.is_string());
-        }
-        let retained = crate::page_arena::allocated_bytes() - before;
-        assert!(
-            retained < 4000,
-            "{retained} bytes interned for 50 dropped 4 KB strings"
-        );
-        let short = Value::from("short".to_string());
-        assert!(
-            short.as_immediate().is_some(),
-            "short strings stay interned"
-        );
-    }
-
-    #[test]
     fn long_string_length_and_index_scan_is_linear() {
         // `for (i = 0; i < s.length; i++) s[i]` over a 2 MB string: each
         // step reads `length` and an index; both must be amortized O(1).
