@@ -579,6 +579,8 @@ pub const DOCUMENT_ELEMENT_MARKER: &str = "--w3cos-internal-document-element";
 /// Set on a block whose first line is styled by `::first-line`.
 pub const FIRST_LINE_STYLE_MARKER: &str = "--w3cos-internal-first-line-style";
 pub const FIRST_LETTER_STYLE_MARKER: &str = "--w3cos-internal-first-letter-style";
+/// Carried by a box in the top layer (see [`Document::set_top_layer`]).
+pub const TOP_LAYER_MARKER: &str = "--w3cos-internal-top-layer";
 /// Private component metadata used to re-associate the physical boxes emitted
 /// for one split inline with its source DOM element after the boxless
 /// `display: contents` carrier is dissolved (main #325; consumed by the
@@ -718,6 +720,9 @@ pub struct Document {
     global_seq: u64,
     focused_node: Option<NodeId>,
     focus_visible: bool,
+    /// Active `<a href="#...">` markers of `scroll-target-group` containers
+    /// (`:target-current`), sorted. Re-chosen after every layout.
+    target_current: Vec<NodeId>,
     computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
     /// Generated-content declarations per (node, ::before/::after), valid for
     /// the node's style revision and the stylesheet generation, like
@@ -773,6 +778,8 @@ pub struct Document {
     custom_properties_intern: RefCell<Vec<w3cos_std::style::CustomProperties>>,
     /// Intern length at which unreferenced entries are dropped.
     shared_style_intern_prune_at: Cell<usize>,
+    /// Elements rendered in the top layer (open popovers), in order.
+    top_layer: Vec<NodeId>,
 }
 
 #[path = "document/component_patch.rs"]
@@ -1056,6 +1063,7 @@ impl Document {
             mutation_clock: 0,
             global_seq: 0,
             focused_node: None,
+            target_current: Vec::new(),
             focus_visible: false,
             computed_style_cache: RefCell::new(HashMap::new()),
             pseudo_declaration_cache: RefCell::new(HashMap::new()),
@@ -1098,6 +1106,7 @@ impl Document {
             shared_style_intern_inserts: Cell::new(0),
             custom_properties_intern: RefCell::new(Vec::new()),
             shared_style_intern_prune_at: Cell::new(SHARED_STYLE_INTERN_MIN_PRUNE),
+            top_layer: Vec::new(),
         };
 
         let root_id = doc.alloc_node(DomNode {
@@ -1307,6 +1316,27 @@ impl Document {
         self.html_document = html_document;
         self.global_seq += 1;
         self.mark_dirty(NodeId::ROOT);
+    }
+
+    /// Add or remove an element from the top layer (an open popover). Its
+    /// UA style becomes `position: fixed` and it carries
+    /// [`TOP_LAYER_MARKER`] so layout uses the initial containing block as
+    /// its static-position rectangle (CSS Position 3).
+    pub fn set_top_layer(&mut self, id: NodeId, open: bool) {
+        let present = self.top_layer.contains(&id);
+        if present == open {
+            return;
+        }
+        if open {
+            self.top_layer.push(id);
+        } else {
+            self.top_layer.retain(|node| *node != id);
+        }
+        self.mark_inline_style_dirty(id);
+    }
+
+    pub fn in_top_layer(&self, id: NodeId) -> bool {
+        !self.top_layer.is_empty() && self.top_layer.contains(&id)
     }
 
     pub fn set_quirks_mode(&mut self, quirks_mode: bool) {
@@ -3061,6 +3091,244 @@ impl Document {
         Some(chain)
     }
 
+    pub fn is_target_current(&self, id: NodeId) -> bool {
+        self.target_current
+            .binary_search_by_key(&id.0, |n| n.0)
+            .is_ok()
+    }
+
+    pub fn has_target_current(&self) -> bool {
+        !self.target_current.is_empty()
+    }
+
+    /// CSS Overflow 5 §3.1.8 (Blink `ScrollMarkerGroupData`): after layout,
+    /// choose the active `<a href="#id">` scroll marker of every
+    /// `scroll-target-group: auto` container. `rect` reads this pass's border
+    /// boxes. Returns true when the `:target-current` set changed; the
+    /// affected anchors are restyled and the caller relays out.
+    pub fn update_target_current(
+        &mut self,
+        groups: &[NodeId],
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+        viewport_height: f32,
+    ) -> bool {
+        let mut current: Vec<NodeId> = groups
+            .iter()
+            .filter_map(|&group| self.choose_target_current(group, groups, rect, viewport_height))
+            .collect();
+        current.sort_unstable_by_key(|id| id.0);
+        current.dedup();
+        if current == self.target_current {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.target_current, current);
+        for id in previous.into_iter().chain(self.target_current.clone()) {
+            if self.nodes.get(id.0 as usize).is_some_and(Option::is_some) {
+                self.invalidate_style_subtree(id);
+                self.record_layout_dirty(id);
+            }
+        }
+        true
+    }
+
+    /// First laid-out element with `id` (the id index may still map a
+    /// detached element, e.g. after `cloneNode` + remove + prepend).
+    fn scroll_target_by_id(
+        &self,
+        id: &str,
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+    ) -> Option<NodeId> {
+        if let Some(element) = self.get_element_by_id(id)
+            && rect(element.id).is_some()
+        {
+            return Some(element.id);
+        }
+        let mut stack = vec![NodeId::ROOT];
+        while let Some(node_id) = stack.pop() {
+            let node = self.get_node(node_id);
+            if node.node_type == NodeType::Element
+                && rect(node_id).is_some()
+                && node
+                    .attributes
+                    .iter()
+                    .any(|(name, value)| *name == Atom::ID && value.as_str() == id)
+            {
+                return Some(node_id);
+            }
+            let mut children = self.children_ids(node_id);
+            children.reverse();
+            stack.extend(children);
+        }
+        None
+    }
+
+    /// Nearest ancestor scroll container; `None` is the viewport.
+    fn scroll_target_scroller(&self, id: NodeId) -> Option<NodeId> {
+        let mut current = self.get_node(id).parent;
+        while let Some(parent) = current {
+            let node = self.get_node(parent);
+            if node.node_type != NodeType::Element
+                || matches!(node.tag.as_str().as_str(), "html" | "body")
+            {
+                return None;
+            }
+            let style = self.computed_style_for(parent);
+            let scrolls = |axis: Option<w3cos_std::style::Overflow>| {
+                axis.unwrap_or(style.overflow) != w3cos_std::style::Overflow::Visible
+            };
+            if scrolls(style.overflow_x) || scrolls(style.overflow_y) {
+                return Some(parent);
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    fn choose_target_current(
+        &self,
+        group: NodeId,
+        groups: &[NodeId],
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+        viewport_height: f32,
+    ) -> Option<NodeId> {
+        // Markers in tree order whose nearest group container is `group`.
+        let mut markers = Vec::new();
+        let mut stack = self.children_ids(group);
+        stack.reverse();
+        while let Some(id) = stack.pop() {
+            let node = self.get_node(id);
+            if node.node_type != NodeType::Element || groups.contains(&id) {
+                continue;
+            }
+            if node.tag.as_str() == "a"
+                && let Some(target) = node
+                    .attributes
+                    .iter()
+                    .find(|(name, _)| name.as_str().eq_ignore_ascii_case("href"))
+                    .and_then(|(_, href)| href.trim().strip_prefix('#'))
+                    .filter(|fragment| !fragment.is_empty())
+                    .and_then(|fragment| self.scroll_target_by_id(fragment, rect))
+            {
+                markers.push((id, target, self.scroll_target_scroller(target)));
+            }
+            let mut children = self.children_ids(id);
+            children.reverse();
+            stack.extend(children);
+        }
+        let chain = |mut scroller: Option<NodeId>| {
+            let mut chain = vec![scroller];
+            while let Some(id) = scroller {
+                scroller = self.scroll_target_scroller(id);
+                chain.push(scroller);
+            }
+            chain
+        };
+        let mut scroller = markers.first()?.2;
+        for marker in &markers[1..] {
+            let other = chain(marker.2);
+            scroller = chain(scroller)
+                .into_iter()
+                .find(|candidate| other.contains(candidate))
+                .flatten();
+        }
+        loop {
+            // (measured box, marker) — a nested scroller stands in for its
+            // targets until it is chosen.
+            let mut candidates = Vec::new();
+            for &(marker, target, target_scroller) in &markers {
+                if target_scroller == scroller {
+                    candidates.push((target, Some(marker)));
+                } else if let Some(nested) = target_scroller
+                    && self.scroll_target_scroller(nested) == scroller
+                {
+                    candidates.push((nested, None));
+                }
+            }
+            if candidates.is_empty() {
+                return None;
+            }
+            let chosen = self.choose_scroll_candidate(scroller, &candidates, rect, viewport_height);
+            match candidates[chosen] {
+                (_, Some(marker)) => return Some(marker),
+                (nested, None) => scroller = Some(nested),
+            }
+        }
+    }
+
+    /// Blink `ScrollMarkerChooser` along the block (y) axis.
+    fn choose_scroll_candidate(
+        &self,
+        scroller: Option<NodeId>,
+        candidates: &[(NodeId, Option<NodeId>)],
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+        viewport_height: f32,
+    ) -> usize {
+        let root = scroller.unwrap_or(NodeId::ROOT);
+        let (origin, port, mut extent) = match scroller {
+            Some(id) => {
+                let r = rect(id).unwrap_or_default();
+                (r.y, r.height, r.height)
+            }
+            None => (0.0, viewport_height, viewport_height),
+        };
+        let mut stack = self.children_ids(root);
+        while let Some(id) = stack.pop() {
+            if let Some(r) = rect(id) {
+                extent = extent.max(r.y + r.height - origin);
+            }
+            stack.extend(self.children_ids(id));
+        }
+        let range = (extent - port).max(0.0);
+        if range <= 0.0 {
+            return candidates.len() - 1;
+        }
+        let scroll = match scroller {
+            Some(id) => self.get_scroll(id).1,
+            None => self
+                .children_ids(NodeId::ROOT)
+                .into_iter()
+                .find(|&id| self.get_node(id).node_type == NodeType::Element)
+                .map_or(0.0, |html| self.get_scroll(html).1),
+        }
+        .clamp(0.0, range);
+        let mut positions: Vec<f32> = candidates
+            .iter()
+            .map(|&(id, _)| (rect(id).unwrap_or_default().y - origin).clamp(0.0, range))
+            .collect();
+        let distribute = (port / 8.0).min(range / 2.0);
+        let min = positions.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = positions.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let after_start = range - distribute;
+        for position in &mut positions {
+            if *position < distribute && distribute > min {
+                *position = (*position - min) / (distribute - min) * distribute;
+            } else if *position > after_start && max > after_start {
+                *position =
+                    (*position - after_start) / (max - after_start) * distribute + after_start;
+            }
+        }
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| positions[a].total_cmp(&positions[b]));
+        let mut before = order[0];
+        let mut after: Option<usize> = None;
+        for &index in &order[1..] {
+            let position = positions[index];
+            if position <= scroll {
+                if position > positions[before] {
+                    before = index;
+                }
+            } else if position < scroll + port / 2.0
+                && after.is_none_or(|best| position < positions[best])
+            {
+                after = Some(index);
+            }
+        }
+        match after {
+            Some(after) if positions[after] - scroll < scroll - positions[before] => after,
+            _ => before,
+        }
+    }
+
     pub fn is_focused(&self, id: NodeId) -> bool {
         self.focused_node == Some(id)
     }
@@ -3663,6 +3931,27 @@ impl Document {
             merged.set_property("color", "#0000ee");
             merged.set_property("text-decoration", "underline");
         }
+        // `[popover]:popover-open` UA rule (HTML §15.3.x, Blink html.css):
+        // below user and author declarations.
+        let top_layer = node.node_type == NodeType::Element
+            && self.in_top_layer(id)
+            && node.get_attribute("popover").is_some();
+        if top_layer {
+            for (property, value) in [
+                ("position", "fixed"),
+                ("inset", "0"),
+                ("margin", "auto"),
+                ("width", "fit-content"),
+                ("height", "fit-content"),
+                ("overflow", "auto"),
+                ("border", "solid"),
+                ("padding", "0.25em"),
+                ("background-color", "white"),
+                ("color", "black"),
+            ] {
+                merged.set_property(property, value);
+            }
+        }
         // The legacy HTML `text` presentational hint participates before
         // author declarations and supplies the body's inherited color. CSS2
         // generated-content tests still exercise this behavior for XHTML
@@ -4039,6 +4328,12 @@ impl Document {
                 .custom_properties
                 .get_or_insert_with(Default::default)
                 .insert(user_agent::BUTTON_PROPERTY.into(), "1".into());
+        }
+        if top_layer {
+            style
+                .custom_properties
+                .get_or_insert_with(Default::default)
+                .insert(TOP_LAYER_MARKER.into(), "1".into());
         }
 
         if let Some(parent) = inherited {
