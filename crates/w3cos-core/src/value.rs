@@ -1848,7 +1848,10 @@ pub struct FunctionData {
     props: RefCell<PropertyMap>,
     /// `Object.defineProperty(fn, key, { get, set })` accessors (rare: boxed
     /// so ordinary functions pay one pointer).
-    accessors: RefCell<Option<Box<HashMap<String, (Value, Value)>>>>,
+    /// A `Cell` (taken and put back around each access) rather than a
+    /// `RefCell`: no JS runs while the map is out, and it keeps the slot one
+    /// word instead of two.
+    accessors: std::cell::Cell<Option<Box<HashMap<String, (Value, Value)>>>>,
     allocation: HeapAllocation,
 }
 
@@ -1930,7 +1933,7 @@ impl FunctionData {
         Self {
             body,
             props: RefCell::new(props),
-            accessors: RefCell::new(None),
+            accessors: std::cell::Cell::new(None),
             allocation,
         }
     }
@@ -1938,35 +1941,37 @@ impl FunctionData {
     /// The `(getter, setter)` pair of an accessor property (each may be
     /// `Undefined`).
     pub fn accessor(&self, key: &str) -> Option<(Value, Value)> {
-        self.accessors
-            .borrow()
+        let accessors = self.accessors.take();
+        let pair = accessors
             .as_ref()
-            .and_then(|accessors| accessors.get(key).cloned())
+            .and_then(|accessors| accessors.get(key).cloned());
+        self.accessors.set(accessors);
+        pair
     }
 
     /// Install (or update one side of) an accessor property, replacing a
     /// data property of the same name.
     pub fn define_accessor(&self, key: &str, getter: Option<Value>, setter: Option<Value>) {
         self.delete_property(key);
-        let mut accessors = self.accessors.borrow_mut();
-        let accessors = accessors.get_or_insert_with(Default::default);
+        let mut accessors = self.accessors.take().unwrap_or_default();
         let entry = accessors
             .entry(key.to_string())
             .or_insert((Value::Undefined, Value::Undefined));
-        if let Some(getter) = getter {
-            entry.0 = getter;
-        }
-        if let Some(setter) = setter {
-            entry.1 = setter;
-        }
+        let old_getter = getter.map(|getter| std::mem::replace(&mut entry.0, getter));
+        let old_setter = setter.map(|setter| std::mem::replace(&mut entry.1, setter));
+        self.accessors.set(Some(accessors));
+        // Replaced values drop after the map is back in place.
+        drop((old_getter, old_setter));
     }
 
     /// Drop an accessor property (a data definition replaces it).
     pub fn remove_accessor(&self, key: &str) -> bool {
-        self.accessors
-            .borrow_mut()
+        let mut accessors = self.accessors.take();
+        let removed = accessors
             .as_mut()
-            .is_some_and(|accessors| accessors.remove(key).is_some())
+            .and_then(|accessors| accessors.remove(key));
+        self.accessors.set(accessors);
+        removed.is_some()
     }
 
     pub fn call(&self, this: Value, args: Vec<Value>) -> Value {
@@ -2683,7 +2688,7 @@ impl Value {
             // authoritative; a Proxy must not run an additional target getter.
             let proxy_get = {
                 let object = o.borrow();
-                object.proxy_handler.as_ref().and_then(|handler| {
+                object.proxy_handler().and_then(|handler| {
                     handler.get.as_ref().map(|trap| {
                         (
                             Rc::clone(trap),
@@ -2872,8 +2877,7 @@ impl Value {
                 let setter = {
                     let object = o.borrow();
                     if object
-                        .proxy_handler
-                        .as_ref()
+                        .proxy_handler()
                         .is_some_and(|handler| handler.live_target)
                     {
                         // The setter slot is an own data property. Reading it
@@ -2890,7 +2894,7 @@ impl Value {
             }
             let proxy_set = {
                 let object = o.borrow();
-                object.proxy_handler.as_ref().and_then(|handler| {
+                object.proxy_handler().and_then(|handler| {
                     handler.set.as_ref().map(|trap| {
                         (
                             Rc::clone(trap),
@@ -3017,7 +3021,7 @@ impl Value {
         let (shape, proto_shape, slot) = ic.load()?;
         self.ic_object_cell(|cell| {
             let object = cell.try_borrow().ok()?;
-            if object.proxy_handler.is_some() {
+            if object.proxy_handler().is_some() {
                 return None;
             }
             let value = if proto_shape == 0 {
@@ -3041,7 +3045,7 @@ impl Value {
     fn ic_fill_get(&self, key: &str, ic: &crate::ic::PropIc) {
         let _ = self.ic_object_cell(|cell| {
             let object = cell.try_borrow().ok()?;
-            if object.proxy_handler.is_some() {
+            if object.proxy_handler().is_some() {
                 return None;
             }
             if let Some((shape, slot)) = object.properties.shaped_slot(key) {
@@ -3106,7 +3110,7 @@ impl Value {
         let mut value = Some(value);
         let old = self.ic_object_cell(|cell| {
             let mut object = cell.try_borrow_mut().ok()?;
-            if object.proxy_handler.is_some() {
+            if object.proxy_handler().is_some() {
                 return None;
             }
             let target = object.properties.slot_mut_if_shape(shape, slot)?;
@@ -3125,7 +3129,7 @@ impl Value {
     fn ic_fill_set(&self, key: &str, ic: &crate::ic::PropIc) {
         let _ = self.ic_object_cell(|cell| {
             let object = cell.try_borrow().ok()?;
-            if object.proxy_handler.is_some() {
+            if object.proxy_handler().is_some() {
                 return None;
             }
             let (shape, slot) = object.properties.shaped_slot(key)?;
@@ -3260,7 +3264,7 @@ impl Value {
     /// so the trap can read them without re-entering.
     pub fn proxied_object(entries: &[(&str, Value)], handler: crate::proxy::ProxyHandler) -> Self {
         let mut object = crate::JsObject::new();
-        object.proxy_handler = Some(Box::new(handler));
+        object.set_proxy_handler(handler);
         for (key, value) in entries {
             object.set_direct(key, value.clone());
         }
@@ -3275,7 +3279,7 @@ impl Value {
         handler: crate::proxy::ProxyHandler,
     ) -> Self {
         let mut object = crate::JsObject::new();
-        object.proxy_handler = Some(Box::new(handler));
+        object.set_proxy_handler(handler);
         for (key, value) in entries {
             object.set_direct(key, value.clone());
         }
@@ -5593,6 +5597,29 @@ fn string_replace_all(input: &str, search: &str, replacement: &Value) -> String 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_accessors_round_trip_and_release_replaced_values() {
+        let getter_payload = Rc::new(RefCell::new(ArrayStorage::new(Vec::new())));
+        let function = FunctionData::new(|_, _| Value::Undefined);
+        assert!(function.accessor("x").is_none());
+        assert!(!function.remove_accessor("x"));
+        function.define_accessor("x", Some(Value::Array(Rc::clone(&getter_payload))), None);
+        assert_eq!(Rc::strong_count(&getter_payload), 2);
+        let (getter, setter) = function.accessor("x").expect("accessor");
+        assert!(matches!(getter, Value::Array(_)));
+        assert!(matches!(setter, Value::Imm(_)));
+        drop(getter);
+        // Replacing the getter releases the old one; the setter side is kept.
+        function.define_accessor("x", Some(Value::Number(1.0)), Some(Value::Number(2.0)));
+        assert_eq!(Rc::strong_count(&getter_payload), 1);
+        function.define_accessor("x", None, Some(Value::Number(3.0)));
+        let (getter, setter) = function.accessor("x").expect("accessor");
+        assert_eq!(getter.to_number(), 1.0);
+        assert_eq!(setter.to_number(), 3.0);
+        assert!(function.remove_accessor("x"));
+        assert!(function.accessor("x").is_none());
+    }
 
     #[test]
     fn array_callbacks_honor_this_arg_and_tolerate_mutation() {

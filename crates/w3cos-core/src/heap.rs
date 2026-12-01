@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum HeapKind {
     Object,
     Array,
@@ -51,6 +52,8 @@ impl HeapSnapshot {
 
 #[derive(Default)]
 struct HeapCounters {
+    /// Slot in the owner table while allocations name it (0 = none).
+    slot: u16,
     live_bytes: usize,
     peak_live_bytes: usize,
     live_by_kind: [usize; 3],
@@ -145,32 +148,157 @@ impl Drop for HeapScope {
     }
 }
 
-/// Lifetime ticket embedded in a Core heap allocation.
-pub(crate) struct HeapAllocation {
-    kind: HeapKind,
-    /// Low/high halves of the 48-bit weak-identity id (0 = never watched).
-    /// Split so the id packs into the padding next to `kind` and every heap
-    /// payload stays the same size.
-    watch_lo: std::cell::Cell<u32>,
-    watch_hi: std::cell::Cell<u16>,
-    bytes: std::cell::Cell<usize>,
-    owner: Option<Rc<RefCell<HeapCounters>>>,
+/// Thread-local table of the accounting owners that still have live
+/// allocations, so a [`HeapAllocation`] names its owner with a `u16` slot
+/// instead of carrying an `Rc` (which made every Core heap payload 8 bytes
+/// larger). Slot 0 means "no owner".
+struct OwnerSlot {
+    counters: Option<Rc<RefCell<HeapCounters>>>,
+    /// Live allocations naming this slot.
+    refs: u32,
 }
+
+thread_local! {
+    static OWNERS: RefCell<Vec<OwnerSlot>> = const { RefCell::new(Vec::new()) };
+    /// Free slot numbers (never 0).
+    static FREE_OWNER_SLOTS: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Slot for the current owner (registering it on first use), with one
+/// more reference taken. `0` when there is no owner or the table is full.
+fn acquire_owner_slot(owner: &Rc<RefCell<HeapCounters>>) -> u16 {
+    let existing = owner.borrow().slot;
+    OWNERS
+        .try_with(|owners| {
+            let mut owners = owners.borrow_mut();
+            if owners.is_empty() {
+                // Slot 0 is reserved for "no owner".
+                owners.push(OwnerSlot {
+                    counters: None,
+                    refs: 0,
+                });
+            }
+            if existing != 0 {
+                owners[existing as usize].refs += 1;
+                return existing;
+            }
+            let slot = FREE_OWNER_SLOTS
+                .try_with(|free| free.borrow_mut().pop())
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    let next = owners.len();
+                    (next <= u16::MAX as usize).then(|| {
+                        owners.push(OwnerSlot {
+                            counters: None,
+                            refs: 0,
+                        });
+                        next as u16
+                    })
+                });
+            let Some(slot) = slot else {
+                return 0;
+            };
+            owners[slot as usize] = OwnerSlot {
+                counters: Some(Rc::clone(owner)),
+                refs: 1,
+            };
+            owner.borrow_mut().slot = slot;
+            slot
+        })
+        .unwrap_or(0)
+}
+
+/// Run `f` on the counters of owner slot `slot` (no-op for 0).
+fn with_owner_slot(slot: u16, f: impl FnOnce(&mut HeapCounters)) {
+    if slot == 0 {
+        return;
+    }
+    let _ = OWNERS.try_with(|owners| {
+        let owners = owners.borrow();
+        if let Some(counters) = owners.get(slot as usize).and_then(|s| s.counters.as_ref()) {
+            f(&mut counters.borrow_mut());
+        }
+    });
+}
+
+/// Drop one reference to owner slot `slot`; frees the slot at zero.
+fn release_owner_slot(slot: u16) {
+    if slot == 0 {
+        return;
+    }
+    let released = OWNERS
+        .try_with(|owners| {
+            let mut owners = owners.borrow_mut();
+            let entry = owners.get_mut(slot as usize)?;
+            entry.refs = entry.refs.saturating_sub(1);
+            if entry.refs > 0 {
+                return None;
+            }
+            entry.counters.take()
+        })
+        .ok()
+        .flatten();
+    if let Some(counters) = released {
+        counters.borrow_mut().slot = 0;
+        let _ = FREE_OWNER_SLOTS.try_with(|free| free.borrow_mut().push(slot));
+        // `counters` drops here, outside the table borrow.
+    }
+}
+
+/// Byte counts above this are clamped (48-bit storage).
+const MAX_TRACKED_BYTES: usize = (1 << 48) - 1;
+
+/// Lifetime ticket embedded in a Core heap allocation.
+///
+/// 16 bytes and 4-aligned: the 48-bit weak-identity id, the 48-bit byte
+/// estimate, the owner slot, the kind and one spare byte the payload may use
+/// for its own flags ([`Self::aux`]).
+pub(crate) struct HeapAllocation {
+    /// Low/high halves of the 48-bit weak-identity id (0 = never watched).
+    watch_lo: std::cell::Cell<u32>,
+    bytes_lo: std::cell::Cell<u32>,
+    watch_hi: std::cell::Cell<u16>,
+    bytes_hi: std::cell::Cell<u16>,
+    owner: u16,
+    kind: HeapKind,
+    aux: std::cell::Cell<u8>,
+}
+
+const _: () = assert!(std::mem::size_of::<HeapAllocation>() == 16);
 
 impl HeapAllocation {
     pub(crate) fn new(kind: HeapKind, bytes: usize) -> Self {
-        let owner = CURRENT_OWNER.with(|current| current.borrow().clone());
+        let bytes = bytes.min(MAX_TRACKED_BYTES);
+        let owner =
+            CURRENT_OWNER.with(|current| current.borrow().as_ref().map_or(0, acquire_owner_slot));
         GLOBAL_HEAP.with(|heap| heap.borrow_mut().allocate(kind, bytes));
-        if let Some(owner) = &owner {
-            owner.borrow_mut().allocate(kind, bytes);
-        }
+        with_owner_slot(owner, |counters| counters.allocate(kind, bytes));
         Self {
-            kind,
             watch_lo: std::cell::Cell::new(0),
+            bytes_lo: std::cell::Cell::new(bytes as u32),
             watch_hi: std::cell::Cell::new(0),
-            bytes: std::cell::Cell::new(bytes),
+            bytes_hi: std::cell::Cell::new((bytes >> 32) as u16),
             owner,
+            kind,
+            aux: std::cell::Cell::new(0),
         }
+    }
+
+    #[inline]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes_lo.get() as usize | ((self.bytes_hi.get() as usize) << 32)
+    }
+
+    /// Spare byte for the payload's own flags (starts at 0).
+    #[inline]
+    pub(crate) fn aux(&self) -> u8 {
+        self.aux.get()
+    }
+
+    #[inline]
+    pub(crate) fn set_aux(&self, value: u8) {
+        self.aux.set(value);
     }
 
     /// Stable weak identity already assigned to this allocation, if any.
@@ -196,14 +324,15 @@ impl HeapAllocation {
     }
 
     pub(crate) fn set_bytes(&self, new_bytes: usize) {
-        let old_bytes = self.bytes.replace(new_bytes);
+        let new_bytes = new_bytes.min(MAX_TRACKED_BYTES);
+        let old_bytes = self.bytes();
         if old_bytes == new_bytes {
             return;
         }
+        self.bytes_lo.set(new_bytes as u32);
+        self.bytes_hi.set((new_bytes >> 32) as u16);
         GLOBAL_HEAP.with(|heap| heap.borrow_mut().resize(old_bytes, new_bytes));
-        if let Some(owner) = &self.owner {
-            owner.borrow_mut().resize(old_bytes, new_bytes);
-        }
+        with_owner_slot(self.owner, |counters| counters.resize(old_bytes, new_bytes));
     }
 }
 
@@ -213,11 +342,10 @@ impl Drop for HeapAllocation {
             // Only records the id: never runs JS or touches weak tables here.
             crate::weak::note_death(id);
         }
-        let bytes = self.bytes.get();
+        let bytes = self.bytes();
         let _ = GLOBAL_HEAP.try_with(|heap| heap.borrow_mut().deallocate(self.kind, bytes));
-        if let Some(owner) = &self.owner {
-            owner.borrow_mut().deallocate(self.kind, bytes);
-        }
+        with_owner_slot(self.owner, |counters| counters.deallocate(self.kind, bytes));
+        release_owner_slot(self.owner);
     }
 }
 
@@ -283,5 +411,44 @@ mod tests {
             owner.snapshot().live_allocations(),
             owner_before.live_allocations()
         );
+    }
+
+    #[test]
+    fn owner_slots_are_released_with_the_last_allocation_and_reused() {
+        crate::page_arena::reset();
+        let first = HeapOwner::new();
+        let second = HeapOwner::new();
+        let a = {
+            let _scope = first.enter();
+            Value::array(vec![Value::Number(1.0)])
+        };
+        let first_slot = first.0.borrow().slot;
+        assert_ne!(first_slot, 0, "an owner with live allocations holds a slot");
+        let b = {
+            let _scope = second.enter();
+            Value::array(vec![Value::Number(2.0)])
+        };
+        assert_ne!(second.0.borrow().slot, first_slot);
+        assert_eq!(first.snapshot().live_arrays, 1);
+        assert_eq!(second.snapshot().live_arrays, 1);
+        // Dropping the only handle frees the slot payload immediately
+        // (strict refcounting), which releases the owner slot.
+        drop(a);
+        assert_eq!(first.snapshot().live_arrays, 0);
+        assert_eq!(first.0.borrow().slot, 0, "the last drop frees the slot");
+        // A freed slot is handed to the next owner that needs one, and the
+        // old owner re-registers cleanly.
+        let c = {
+            let _scope = first.enter();
+            Value::array(vec![Value::Number(3.0)])
+        };
+        assert_ne!(first.0.borrow().slot, 0);
+        assert_eq!(first.snapshot().live_arrays, 1);
+        assert_eq!(second.snapshot().live_arrays, 1);
+        drop((b, c));
+        crate::page_arena::reset();
+        assert_eq!(first.snapshot().live_arrays, 0);
+        assert_eq!(second.snapshot().live_arrays, 0);
+        assert_eq!(std::mem::size_of::<HeapAllocation>(), 16);
     }
 }

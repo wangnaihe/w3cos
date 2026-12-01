@@ -169,9 +169,9 @@ thread_local! {
 /// zero and stay until `reset`, which drops every initialized slot.
 ///
 /// Measured 64-bit classes:
-/// - `RefCell<JsObject>` = 96 → 42 slots / 4K chunk (boxed rare fields + proxy handler)
+/// - `RefCell<JsObject>` = 64 → 64 slots / 4K chunk (rare record holds proxy + call slot)
 /// - `RefCell<ArrayStorage>` = 56 → 73 slots / 4K chunk
-/// - `FunctionData` = 64 → 64 slots / 4K chunk (compact PropertyMap)
+/// - `FunctionData` = 64 → 64 slots / 4K chunk (compact PropertyMap, `Cell` accessors)
 struct SizeClassSlab<T> {
     kind: SlotKind,
     chunks: Vec<Box<[UnsafeCell<MaybeUninit<T>>]>>,
@@ -1454,8 +1454,8 @@ mod tests {
         let fn_slots = SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk();
         let obj_slots = SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk();
         assert_eq!(
-            obj_slots, 42,
-            "boxed rare fields and proxy handler densify the RefCell<JsObject> slab (was 13 at 304B, 8 at 480B)"
+            obj_slots, 64,
+            "the rare record (with proxy + call slot) and the 16B heap ticket densify the RefCell<JsObject> slab (was 51 at 80B, 42 at 96B, 13 at 304B, 8 at 480B)"
         );
         let n = fn_slots.min(obj_slots).min(16);
         assert!(n >= 8);
