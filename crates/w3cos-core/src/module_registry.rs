@@ -81,6 +81,22 @@ impl BindingCell {
     }
 }
 
+/// Per-thread ESM state of one AOT-compiled module: exported values, live
+/// binding cells and once-flags, keyed by static names.
+///
+/// Generated code keeps one `OnceCell<Box<EsmModuleState>>` thread local per
+/// module and boxes this on first use. Static TLS is copied into every thread
+/// at spawn (glibc zero-fills the whole block), so three inline maps per
+/// module (~290 bytes over ~6.8K Code-OSS modules, ~2M per thread) were paid
+/// even by threads that never run the module. Now an untouched module costs
+/// one TLS word per thread.
+#[derive(Default)]
+pub struct EsmModuleState {
+    pub values: RefCell<crate::fast_hash::FastMap<&'static str, Value>>,
+    pub bindings: RefCell<crate::fast_hash::FastMap<&'static str, BindingCell>>,
+    pub flags: RefCell<crate::fast_hash::FastSet<&'static str>>,
+}
+
 #[derive(Clone)]
 pub struct ExportBinding {
     getter: Value,
@@ -541,6 +557,42 @@ pub fn import_meta(specifier: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esm_module_state_is_one_tls_word_until_first_use() {
+        // Generated modules hold `OnceCell<Box<EsmModuleState>>` per thread:
+        // untouched modules must cost a pointer, not three inline maps.
+        assert_eq!(
+            std::mem::size_of::<std::cell::OnceCell<Box<EsmModuleState>>>(),
+            std::mem::size_of::<usize>()
+        );
+        std::thread_local! {
+            static STATE: std::cell::OnceCell<Box<EsmModuleState>> =
+                const { std::cell::OnceCell::new() };
+        }
+        let value = Value::Number(7.0);
+        STATE.with(|state| {
+            assert!(state.get().is_none());
+            let module = state.get_or_init(Default::default);
+            module.values.borrow_mut().insert("x", value.clone());
+            module
+                .bindings
+                .borrow_mut()
+                .insert("b", BindingCell::initialized(Value::Number(1.0)));
+            assert!(module.flags.borrow_mut().insert("m:init"));
+        });
+        // A second access sees the same boxed state.
+        STATE.with(|state| {
+            let module = state.get().expect("initialized");
+            assert_eq!(module.values.borrow().get("x").unwrap().to_number(), 7.0);
+            assert!(module.bindings.borrow()["b"].is_initialized());
+            assert!(module.flags.borrow().contains("m:init"));
+        });
+        // Another thread starts empty.
+        std::thread::spawn(|| STATE.with(|state| assert!(state.get().is_none())))
+            .join()
+            .unwrap();
+    }
 
     #[test]
     fn relative_specifiers_resolve_against_the_referrer() {
