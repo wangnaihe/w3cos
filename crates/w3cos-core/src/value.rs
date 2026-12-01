@@ -2371,7 +2371,7 @@ impl Value {
             // authoritative; a Proxy must not run an additional target getter.
             let proxy_get = {
                 let object = o.borrow();
-                object.proxy_handler.as_ref().and_then(|handler| {
+                object.proxy_handler().and_then(|handler| {
                     handler.get.as_ref().map(|trap| {
                         (
                             Rc::clone(trap),
@@ -2513,8 +2513,7 @@ impl Value {
             // Building it allocated a descriptor object per [[Set]].
             let trapped_descriptor = o
                 .borrow()
-                .proxy_handler
-                .as_ref()
+                .proxy_handler()
                 .is_some_and(|handler| handler.get_own_property_descriptor.is_some());
             if trapped_descriptor {
                 let descriptor = o.borrow().get_own_property_descriptor(key);
@@ -2531,8 +2530,7 @@ impl Value {
                 let setter = {
                     let object = o.borrow();
                     if object
-                        .proxy_handler
-                        .as_ref()
+                        .proxy_handler()
                         .is_some_and(|handler| handler.live_target)
                     {
                         // The setter slot is an own data property. Reading it
@@ -2549,7 +2547,7 @@ impl Value {
             }
             let proxy_set = {
                 let object = o.borrow();
-                object.proxy_handler.as_ref().and_then(|handler| {
+                object.proxy_handler().and_then(|handler| {
                     handler.set.as_ref().map(|trap| {
                         (
                             Rc::clone(trap),
@@ -2749,7 +2747,7 @@ impl Value {
     /// so the trap can read them without re-entering.
     pub fn proxied_object(entries: &[(&str, Value)], handler: crate::proxy::ProxyHandler) -> Self {
         let mut object = crate::JsObject::new();
-        object.proxy_handler = Some(Box::new(handler));
+        object.set_proxy_handler(handler);
         for (key, value) in entries {
             object.set_direct(key, value.clone());
         }
@@ -2765,7 +2763,7 @@ impl Value {
         handler: crate::proxy::ProxyHandler,
     ) -> Self {
         let mut object = crate::JsObject::new();
-        object.proxy_handler = Some(Box::new(handler));
+        object.set_proxy_handler(handler);
         for (key, value) in entries {
             object.set_direct(key, value.clone());
         }
