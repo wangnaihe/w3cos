@@ -70,7 +70,8 @@ pub(crate) struct RareObjectData {
     pub(crate) construct_replacement: Option<Value>,
     /// Opaque class brands and private elements are intentionally kept out of
     /// `properties`, so proxy traps and reflection cannot observe them.
-    pub(crate) class_brand: Option<u64>,
+    /// Brand ids start at 1, so `NonZeroU64` keeps this one word.
+    pub(crate) class_brand: Option<std::num::NonZeroU64>,
     /// Usually one brand per class in the instance's chain, so a short
     /// vector instead of a `HashSet` (no hasher state, no bucket table).
     pub(crate) private_brands: BrandSet,
@@ -85,6 +86,12 @@ pub(crate) struct RareObjectData {
     /// `deepFreeze` rely on `isFrozen` to terminate on cycles). Writes are
     /// not yet enforced.
     pub(crate) integrity: IntegrityLevel,
+    /// Proxy trap table (`new Proxy`). Almost no object has one, so it lives
+    /// here instead of costing every page-arena object slot a word.
+    pub(crate) proxy_handler: Option<Box<ProxyHandler>>,
+    /// Makes the object callable (a JS class / constructor): `Value::call`
+    /// on an object with a call slot invokes it. Rare, like the proxy.
+    pub(crate) call_slot: Option<Rc<FunctionData>>,
 }
 
 /// ECMAScript object integrity, ordered weakest to strongest.
@@ -103,21 +110,17 @@ const AUX_HAS_GETTER: u8 = 1;
 /// A JavaScript-like dynamic object with string-keyed properties,
 /// prototype chain, and optional Proxy handler for trap interception.
 ///
-/// When `proxy_handler` is `Some`, property operations are routed through
-/// the corresponding trap. When `None`, direct property-map access is used.
+/// When it has a proxy handler, property operations are routed through
+/// the corresponding trap. Otherwise direct property-map access is used.
 ///
-/// `call_slot` makes the object callable (like a JS class or function
+/// A call slot makes the object callable (like a JS class or function
 /// object): `Value::call` on an object with a call slot invokes it.
 pub struct JsObject {
     /// Own string-keyed data properties. Empty is heap-free; ≤4 stay inline.
     pub(crate) properties: PropertyMap,
     pub(crate) prototype: Option<JsObjectRef>,
-    /// Boxed: a handler is 13 trap slots (~112B) that almost no object has,
-    /// and every page-arena object slot paid for it inline.
-    pub(crate) proxy_handler: Option<Box<ProxyHandler>>,
-    pub(crate) call_slot: Option<Rc<FunctionData>>,
-    /// Lazily boxed rare class / private / enumerability fields. `None` on
-    /// ordinary empty objects.
+    /// Lazily boxed rare state: class / private / enumerability fields, the
+    /// proxy handler and the call slot. `None` on ordinary objects.
     pub(crate) rare: Option<Box<RareObjectData>>,
     heap_allocation: HeapAllocation,
 }
@@ -150,8 +153,6 @@ impl JsObject {
         Self {
             properties: PropertyMap::new(),
             prototype: None,
-            proxy_handler: None,
-            call_slot: None,
             rare: None,
             heap_allocation,
         }
@@ -173,8 +174,6 @@ impl JsObject {
         let object = Self {
             properties,
             prototype: None,
-            proxy_handler: None,
-            call_slot: None,
             rare: None,
             heap_allocation,
         };
@@ -196,9 +195,10 @@ impl JsObject {
         let object = Self {
             properties,
             prototype: None,
-            proxy_handler: Some(Box::new(handler)),
-            call_slot: None,
-            rare: None,
+            rare: Some(Box::new(RareObjectData {
+                proxy_handler: Some(Box::new(handler)),
+                ..RareObjectData::default()
+            })),
             heap_allocation,
         };
         object.set_has_getter_properties(has_getter_properties);
@@ -237,9 +237,10 @@ impl JsObject {
         let object = Self {
             properties,
             prototype: None,
-            proxy_handler: None,
-            call_slot: Some(call),
-            rare: None,
+            rare: Some(Box::new(RareObjectData {
+                call_slot: Some(call),
+                ..RareObjectData::default()
+            })),
             heap_allocation,
         };
         object.set_has_getter_properties(has_getter_properties);
@@ -249,7 +250,18 @@ impl JsObject {
 
     /// The call slot, if this object is callable.
     pub fn call_slot(&self) -> Option<&Rc<FunctionData>> {
-        self.call_slot.as_ref()
+        self.rare.as_ref()?.call_slot.as_ref()
+    }
+
+    /// The proxy handler, if this object is a proxy.
+    #[inline]
+    pub(crate) fn proxy_handler(&self) -> Option<&ProxyHandler> {
+        self.rare.as_ref()?.proxy_handler.as_deref()
+    }
+
+    /// Install a proxy handler (`new Proxy` / host proxy wrappers).
+    pub(crate) fn set_proxy_handler(&mut self, handler: ProxyHandler) {
+        self.ensure_rare().proxy_handler = Some(Box::new(handler));
     }
 
     /// Allocate rare class / private / enumerability state on first use.
@@ -308,7 +320,7 @@ impl JsObject {
 
     /// `[[Get]]` — routes through `handler.get` if present.
     pub fn get(&self, key: &str, receiver: &Value) -> Value {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.get {
                 let target = self.target_value();
                 return trap(&target, key, receiver);
@@ -341,8 +353,7 @@ impl JsObject {
 
     /// Read-only test used before delegating a prototype lookup to user code.
     pub fn has_get_trap(&self) -> bool {
-        self.proxy_handler
-            .as_ref()
+        self.proxy_handler()
             .is_some_and(|handler| handler.get.is_some())
     }
 
@@ -395,7 +406,7 @@ impl JsObject {
 
     /// `[[Set]]` — routes through `handler.set` if present.
     pub fn set(&mut self, key: &str, value: Value, receiver: &Value) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.set {
                 let target = self.target_value();
                 return trap(&target, key, value, receiver);
@@ -419,7 +430,7 @@ impl JsObject {
     /// or its prototype chain. `false` is exact, so the caller may skip the
     /// setter lookup.
     pub(crate) fn chain_may_have_setter(&self) -> bool {
-        if self.proxy_handler.is_some() || self.properties.may_have_marker_key() {
+        if self.proxy_handler().is_some() || self.properties.may_have_marker_key() {
             return true;
         }
         match &self.prototype {
@@ -434,8 +445,7 @@ impl JsObject {
     /// report one; only then is a descriptor materialized.
     pub(crate) fn own_property_non_writable(&self, key: &str) -> bool {
         let trapped = self
-            .proxy_handler
-            .as_ref()
+            .proxy_handler()
             .is_some_and(|handler| handler.get_own_property_descriptor.is_some());
         if !trapped {
             return false;
@@ -457,7 +467,7 @@ impl JsObject {
     /// order, of a template object. Returns false (and changes nothing)
     /// when `self` already has own properties or is a proxy.
     pub fn copy_properties_from(&mut self, template: &JsObject) -> bool {
-        if !self.properties.is_empty() || self.proxy_handler.is_some() {
+        if !self.properties.is_empty() || self.proxy_handler().is_some() {
             return false;
         }
         self.properties = template.properties.clone();
@@ -477,7 +487,7 @@ impl JsObject {
 
     /// `[[Has]]` — the `in` operator.
     pub fn has(&self, key: &str) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.has {
                 let target = self.target_value();
                 return trap(&target, key);
@@ -509,7 +519,7 @@ impl JsObject {
 
     /// `[[Delete]]` — the `delete` operator.
     pub fn delete(&mut self, key: &str) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.delete_property {
                 let target = self.target_value();
                 return trap(&target, key);
@@ -555,7 +565,7 @@ impl JsObject {
 
     /// `[[OwnKeys]]` — `Object.keys()` / `Reflect.ownKeys()`.
     pub fn own_keys(&self) -> Value {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.own_keys {
                 let target = self.target_value();
                 return trap(&target);
@@ -590,7 +600,7 @@ impl JsObject {
 
     /// `[[GetOwnPropertyDescriptor]]`.
     pub fn get_own_property_descriptor(&self, key: &str) -> Value {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.get_own_property_descriptor {
                 let target = self.target_value();
                 return trap(&target, key);
@@ -637,7 +647,7 @@ impl JsObject {
 
     /// `[[DefineProperty]]`.
     pub fn define_property(&mut self, key: &str, descriptor: &Value) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.define_property {
                 let target = self.target_value();
                 return trap(&target, key, descriptor);
@@ -689,8 +699,7 @@ impl JsObject {
     /// code use this instead of [`Self::get_prototype_of`].
     pub fn untrapped_prototype(&self) -> Option<Value> {
         if self
-            .proxy_handler
-            .as_ref()
+            .proxy_handler()
             .is_some_and(|handler| handler.get_prototype_of.is_some())
         {
             return None;
@@ -703,7 +712,7 @@ impl JsObject {
 
     /// `[[GetPrototypeOf]]`.
     pub fn get_prototype_of(&self) -> Value {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.get_prototype_of {
                 let target = self.target_value();
                 return trap(&target);
@@ -717,7 +726,7 @@ impl JsObject {
 
     /// `[[SetPrototypeOf]]`.
     pub fn set_prototype_of(&mut self, proto: &Value) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.set_prototype_of {
                 let target = self.target_value();
                 return trap(&target, proto);
@@ -742,7 +751,7 @@ impl JsObject {
 
     /// `[[IsExtensible]]`.
     pub fn is_extensible(&self) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.is_extensible {
                 let target = self.target_value();
                 return trap(&target);
@@ -753,7 +762,7 @@ impl JsObject {
 
     /// `[[PreventExtensions]]`.
     pub fn prevent_extensions(&self) -> bool {
-        if let Some(ref handler) = self.proxy_handler {
+        if let Some(handler) = self.proxy_handler() {
             if let Some(ref trap) = handler.prevent_extensions {
                 let target = self.target_value();
                 return trap(&target);
@@ -780,7 +789,7 @@ impl JsObject {
     }
 
     pub fn is_proxy(&self) -> bool {
-        self.proxy_handler.is_some()
+        self.proxy_handler().is_some()
     }
 
     pub(crate) fn refresh_heap_accounting(&self) {
@@ -835,13 +844,13 @@ impl JsObject {
                 private_elements: FastMap::default(),
                 non_enumerable: rare.non_enumerable.clone(),
                 integrity: rare.integrity,
+                proxy_handler: None,
+                call_slot: rare.call_slot.clone(),
             })
         });
         let clone = Self {
             properties: self.properties.clone(),
             prototype: self.prototype.clone(),
-            proxy_handler: None,
-            call_slot: self.call_slot.clone(),
             rare,
             heap_allocation,
         };
@@ -1026,21 +1035,22 @@ mod tests {
         assert_eq!(small.get_direct("a").to_number(), 1.0);
         assert!(small.get_direct("e").is_undefined());
 
-        // Rare class/private/enumerability state and the proxy handler (13
-        // fat trap pointers) are boxed, so ordinary objects stay small (was
-        // 472 / RefCell 480 inline, then 296 / 304 with an inline handler,
-        // then 88 / 96 before the heap ticket dropped its owner `Rc` and the
-        // getter flag moved into the ticket's spare byte).
+        // Rare class/private/enumerability state, the proxy handler (13 fat
+        // trap pointers) and the call slot share one lazily boxed rare record,
+        // so ordinary objects stay small (was 472 / RefCell 480 inline, then
+        // 296 / 304 with an inline handler, 88 / 96 with an inline proxy box,
+        // call slot, owner `Rc` and getter flag, then 72 / 80 once the heap
+        // ticket dropped its owner `Rc` and took the getter flag).
         // PropertyMap stays as-is.
         assert_eq!(
             std::mem::size_of::<JsObject>(),
-            72,
-            "boxed rare fields, proxy handler and a 16B heap ticket should keep JsObject at 72B (was 296)"
+            56,
+            "rare record + 16B heap ticket should keep JsObject at 56B (was 296)"
         );
         assert_eq!(
             std::mem::size_of::<RefCell<JsObject>>(),
-            80,
-            "RefCell<JsObject> should be 80B for denser page-arena slabs (was 304)"
+            64,
+            "RefCell<JsObject> should be 64B: 64 slots per 4K page-arena chunk (was 304)"
         );
         assert!(
             empty.rare.is_none(),
@@ -1062,6 +1072,61 @@ mod tests {
         }
         assert_eq!(brands.len(), 12);
         assert!(brands.contains(&19));
+    }
+
+    #[test]
+    fn slot_payloads_fill_64_byte_page_arena_classes() {
+        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 64);
+        assert_eq!(std::mem::size_of::<crate::value::FunctionData>(), 64);
+        assert!(std::mem::size_of::<RefCell<crate::value::ArrayStorage>>() <= 56);
+    }
+
+    #[test]
+    fn proxy_and_call_slot_live_in_the_rare_record() {
+        let plain = JsObject::new();
+        assert!(plain.rare.is_none());
+        assert!(!plain.is_proxy());
+        assert!(plain.call_slot().is_none());
+
+        let proxy = JsObject::with_proxy(HashMap::new(), crate::proxy::ProxyHandler::default());
+        assert!(proxy.is_proxy());
+        assert!(proxy.call_slot().is_none());
+        let rare = proxy
+            .rare
+            .as_ref()
+            .expect("proxy allocates the rare record");
+        assert!(rare.non_enumerable.is_empty() && rare.class_brand.is_none());
+        // The rare record is charged to the object's accounting.
+        assert!(
+            proxy.heap_allocation().bytes()
+                >= std::mem::size_of::<JsObject>() + std::mem::size_of::<RareObjectData>()
+        );
+
+        let call = Rc::new(FunctionData::new(|_, _| Value::Number(7.0)));
+        let mut callable = JsObject::with_call_slot(HashMap::new(), Rc::clone(&call));
+        assert!(!callable.is_proxy());
+        assert!(
+            callable
+                .call_slot()
+                .is_some_and(|slot| Rc::ptr_eq(slot, &call))
+        );
+        // Later rare state keeps the call slot.
+        callable.mark_non_enumerable("hidden");
+        assert!(callable.call_slot().is_some());
+        // A trap target snapshot keeps the call slot but never the handler.
+        let mut both = JsObject::with_call_slot(HashMap::new(), Rc::clone(&call));
+        both.set_proxy_handler(crate::proxy::ProxyHandler::default());
+        assert!(both.is_proxy());
+        let target_value = both.target_value();
+        {
+            let target = target_value.as_object().expect("object target");
+            assert!(!target.borrow().is_proxy());
+            assert!(target.borrow().call_slot().is_some());
+        }
+        drop(both);
+        drop(callable);
+        drop(target_value);
+        assert_eq!(Rc::strong_count(&call), 1);
     }
 
     #[test]
@@ -1154,7 +1219,7 @@ impl JsObject {
         if let Some(prototype) = &self.prototype {
             out.push(("[[Prototype]]".to_string(), prototype.leak_target()));
         }
-        if let Some(call) = &self.call_slot {
+        if let Some(call) = self.call_slot() {
             out.push((
                 "[[Call]]".to_string(),
                 crate::leak_detector::LeakTarget::HostFunction(
@@ -1189,7 +1254,7 @@ impl JsObject {
                 }
             }
         }
-        self.proxy_handler.is_some()
+        self.proxy_handler().is_some()
     }
 
     pub(crate) fn leak_keys(&self, limit: usize) -> (Vec<String>, usize) {
