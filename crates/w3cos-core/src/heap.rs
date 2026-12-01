@@ -284,7 +284,7 @@ impl HeapAllocation {
     }
 
     #[inline]
-    fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.bytes_lo.get() as usize | ((self.bytes_hi.get() as usize) << 32)
     }
 
