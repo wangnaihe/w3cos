@@ -1,0 +1,51 @@
+name: Verify shared table row-cell index source
+on:
+  push:
+    branches: [dot/table-row-cell-index-source-ci-20261201]
+    paths: ['.github/workflows/dot-table-row-cell-index-source-check.yml']
+permissions:
+  contents: read
+jobs:
+  clean-source:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 48
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 12
+      - name: Verify source ancestry and exact scope
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/source-evidence"
+          git diff --exit-code 8113524d90caf2de8be598bce5863ae4895add45 HEAD -- . ':!.github/workflows/dot-table-row-cell-index-source-check.yml'
+          test "$(git rev-parse '8113524d90caf2de8be598bce5863ae4895add45^')" = "2d66290b3d8e01929d826578a3fe920230bd3028"
+          test "$(git diff --name-only 2d66290b3d8e01929d826578a3fe920230bd3028 8113524d90caf2de8be598bce5863ae4895add45)" = "crates/w3cos-runtime/src/paint_artifact.rs"
+          git diff 2d66290b3d8e01929d826578a3fe920230bd3028 8113524d90caf2de8be598bce5863ae4895add45 --stat
+          git diff 2d66290b3d8e01929d826578a3fe920230bd3028 8113524d90caf2de8be598bce5863ae4895add45 > "$RUNNER_TEMP/source-evidence/source.diff"
+      - name: Install native build prerequisites
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+      - name: Run paint artifact and table paint tests on clean indexed source
+        shell: bash
+        run: |
+          set -o pipefail
+          rustfmt --edition 2024 --config skip_children=true --emit stdout crates/w3cos-runtime/src/paint_artifact.rs >/dev/null
+          export W3COS_LAYOUT_NG=1
+          cargo test --locked --release -p w3cos-runtime --lib --features cpu-render -j 4 paint_artifact::tests -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/source-evidence/paint-artifact.log"
+          grep -q 'collapsed_row_cell_index_preserves_direct_parent_and_paint_order ... ok' "$RUNNER_TEMP/source-evidence/paint-artifact.log"
+          cargo test --locked --release -p w3cos-runtime --lib --features cpu-render -j 4 table_paint::tests -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/source-evidence/table-paint.log"
+          grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/source-evidence/table-paint.log"
+          printf 'table_row_cell_source_qualified %s\n' "8113524d90caf2de8be598bce5863ae4895add45"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: table-row-cell-index-source
+          path: ${{ runner.temp }}/source-evidence
+          retention-days: 7
