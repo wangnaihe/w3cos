@@ -1,0 +1,136 @@
+name: Validate source-only square marker on the live DOM
+on:
+  push:
+    branches: [dot/layout-ng-square-source-20261202]
+    paths: ['.github/workflows/dot-layout-ng-square-dom-20261202.yml']
+permissions:
+  contents: read
+jobs:
+  strict-dom:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      W3COS_LAYOUT_NG: '1'
+      W3COS_LAYOUT_NG_VERIFY: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - name: Check exact production source and prepare harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/square-evidence"
+          git diff --exit-code 0ccd05627a034ebcc4d97c769aa43c7e85a02530 HEAD -- . ':!.github/workflows/dot-layout-ng-square*.yml'
+          git rev-parse HEAD 0ccd05627a034ebcc4d97c769aa43c7e85a02530 > "$RUNNER_TEMP/square-evidence/revisions.txt"
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev python3-pil
+          rustup toolchain install --no-self-update
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path("crates/w3cos-runtime/src/layout.rs")
+          s=p.read_text()
+          a="fn compute_legacy("
+          assert s.count(a)==1
+          e=s.index("{",s.index(a))+1
+          s=s[:e]+'\n        if std::env::var_os("W3COS_TEST_STRICT_SQUARE").is_some() { panic!("strict square fell into Legacy"); }\n'+s[e:]
+          a="                        // The legacy Taffy tree no longer matches this output."
+          assert s.count(a)==1
+          s=s.replace(a,'                        if std::env::var_os("W3COS_TEST_STRICT_SQUARE").is_some() { eprintln!("[square-source-ng] actual NG return"); }\n'+a)
+          p.write_text(s)
+          p=Path("crates/w3cos-runtime/src/layout_ng/mod.rs")
+          with p.open("a") as f:
+              f.write(r'''
+          #[cfg(all(test, feature = "cpu-render"))]
+          #[test]
+          fn source_square_strict_live_dom() {
+              let _font = inline_tests::AhemGuard::new();
+              let output = std::path::PathBuf::from(std::env::var_os("W3COS_SQUARE_EVIDENCE").unwrap());
+              for (width, height) in [(112, 16), (36, 32)] {
+                  crate::dom::reset_document();
+                  let body = crate::dom::body_id();
+                  crate::dom::set_style_property(body, "margin", "0");
+                  crate::dom::set_style_property(body, "background", "#ffffff");
+                  let item = crate::dom::create_element("div");
+                  for (name, value) in [
+                      ("display", "list-item"),
+                      ("list-style-position", "outside"),
+                      ("list-style-type", "square"),
+                      ("margin", "24px 0 0 48px"),
+                      ("background", "#ffffff"),
+                      ("color", "#b40a60"),
+                      ("font", "16px/1 Ahem"),
+                  ] {
+                      crate::dom::set_style_property(item, name, value);
+                  }
+                  crate::dom::set_style_property(item, "width", &format!("{width}px"));
+                  crate::dom::append_child(item, crate::dom::create_text_node("XX XX"));
+                  crate::dom::append_child(body, item);
+                  let frame = crate::headless::render_document_rgba_cpu(1024, 768)
+                      .expect("CPU frame with strict NG");
+                  assert_eq!(frame.rgba.len(), 1024 * 768 * 4);
+                  std::fs::write(output.join(format!("native-{width}.rgba")), frame.rgba).unwrap();
+                  crate::incremental_layout::with_paint_layout(1024.0, 768.0, |root, results| {
+                      let flat = crate::layout::pre_flatten(root);
+                      let owner = flat.iter().position(|node| node.style.custom_properties.as_ref()
+                          .is_some_and(|props| props.contains_key("--w3cos-internal-list-item"))).unwrap();
+                      let r = results.layout_cache.iter().find(|(_, i)| *i == owner).unwrap().0;
+                      assert_eq!([r.x, r.y, r.width, r.height], [48.0, 24.0, width as f32, height as f32]);
+                      std::fs::write(output.join(format!("native-{width}.json")),
+                          format!("[{},{},{},{}]", r.x, r.y, r.width, r.height)).unwrap();
+                      Ok(())
+                  }).unwrap();
+              }
+          }
+          ''')
+          PY
+          git diff -- crates/w3cos-runtime > "$RUNNER_TEMP/square-evidence/test-instrumentation.diff"
+      - name: Render the strict native DOM fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          export W3COS_TEST_STRICT_SQUARE=1 W3COS_SQUARE_EVIDENCE="$RUNNER_TEMP/square-evidence"
+          cargo test --locked -p w3cos-runtime --features cpu-render --lib source_square_strict_live_dom -- --nocapture 2>&1 | tee "$W3COS_SQUARE_EVIDENCE/native.log"
+          test "$(grep -cF '[square-source-ng] actual NG return' "$W3COS_SQUARE_EVIDENCE/native.log")" -ge 2
+      - name: Verify live-DOM marker corridor with an isolated Chrome session
+        shell: bash
+        run: |
+          /usr/bin/python3 - <<'PY'
+          import base64, os, json, html as h, re, shutil, subprocess
+          from pathlib import Path
+          from PIL import Image
+          root=Path(os.environ["RUNNER_TEMP"])
+          out=root/"square-evidence"
+          font=base64.b64encode(Path("crates/w3cos-runtime/src/layout_ng/testdata/Ahem.ttf").read_bytes()).decode()
+          chrome=shutil.which("google-chrome") or shutil.which("chromium")
+          assert chrome
+          switches=[chrome,"--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--window-size=1024,768","--force-device-scale-factor=1","--virtual-time-budget=3000"]
+          proof={}
+          for w in (112,36):
+              p=root/f"square-{w}.html"
+              p.write_text('<!doctype html><style>@font-face{font-family:Ahem;src:url(data:font/ttf;base64,'+font+')}body{margin:0;background:#fff}#item{display:list-item;list-style-position:outside;list-style-type:square;margin:24px 0 0 48px;background:#fff;color:#b40a60;font:16px/1 Ahem;width:'+str(w)+'px}</style><div id=item>XX XX</div><script>document.fonts.ready.then(()=>{const r=item.getBoundingClientRect();document.body.dataset.proof=JSON.stringify([[...document.fonts][0].status,r.x,r.y,r.width,r.height]);})</script>')
+              d=subprocess.check_output(switches+['--user-data-dir='+str(root/f"chrome-dom-{w}"),"--dump-dom",p.as_uri()],text=True,stderr=subprocess.DEVNULL,timeout=45)
+              cr=json.loads(h.unescape(re.search(r'data-proof="([^"]+)"',d)[1]))
+              assert cr[0]=="loaded",cr
+              png=out/f"chrome-{w}.png"
+              subprocess.run(switches+['--user-data-dir='+str(root/f"chrome-shot-{w}"),"--screenshot="+str(png),p.as_uri()],stderr=subprocess.DEVNULL,check=True,timeout=45)
+              n=Image.frombytes('RGBA',(1024,768),(out/f"native-{w}.rgba").read_bytes())
+              b=Image.open(png).convert('RGBA')
+              corridor=(0,24,48,40)
+              a,b=n.crop(corridor).tobytes(),b.crop(corridor).tobytes()
+              r=json.loads((out/f"native-{w}.json").read_text())
+              proof[str(w)]=dict(native=r,chrome=cr[1:],rect_equal=r==cr[1:],marker_pixels_equal=a==b,marked=sum(a[k:k+4]==bytes((180,10,96,255)) for k in range(0,len(a),4)))
+              n.crop((0,18,170,65)).save(out/f"native-{w}-crop.png")
+              (out/f"native-{w}.rgba").unlink()
+          (out/"strict-square-chromium.json").write_text(json.dumps(proof,indent=2))
+          print("source_square_chromium",json.dumps(proof))
+          assert all(x["rect_equal"] and x["marker_pixels_equal"] and x["marked"]==16 for x in proof.values()),proof
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: source-square-dom-evidence
+          path: ${{ runner.temp }}/square-evidence/
+          retention-days: 7
