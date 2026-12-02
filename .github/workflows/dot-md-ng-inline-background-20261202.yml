@@ -414,6 +414,7 @@ jobs:
                       .and_then(|p| p.get(KEY)) else { continue; };
                   let parent = node.parent?;
                   let style = node.style;
+                  eprintln!("[inline-bg-shape] index={index} group={group} display={:?} parent={:?} in_ifc={} position={:?} text={} a={} border={}", style.display, flat[parent].style.display, inline::in_inline_container(flat, index), style.position, matches!(node.kind, ComponentKind::Text { .. }), style.background.a, style.border_width);
                   if !(group.starts_with("leaf:") || group.starts_with("host:"))
                       || node.subtree_end != index + 1
                       || !matches!(node.kind, ComponentKind::Text { content } if !content.is_empty())
@@ -428,7 +429,7 @@ jobs:
                   s.custom_properties.as_mut()?.remove(KEY);
                   edits.push((index, s));
               }
-              if edits.is_empty() { return None; }
+              if edits.is_empty() { return layout_tree_with_text_impl(root, flat, w, h); }
               // Original grouped paint metadata remains on the paint tree.
               let patched=run_in_patched(flat,&edits);
               let (rects,fragments)=layout_tree_with_text_impl(root, &patched, w, h)?;
@@ -459,7 +460,7 @@ jobs:
               var wrap=workload.endsWith("-wrap");
               item.style.cssText=item.style.cssText+(wrap ? ";width:36px" : "");
               var span=document.createElement("span");
-              span.style.cssText="background:#21c36b";
+              span.style.cssText="background:#21c36b;padding:0 2px";
               span.appendChild(document.createTextNode("XX XX"));
               item.appendChild(span);
               document.body.appendChild(item);
@@ -570,7 +571,7 @@ jobs:
           def chrome_case(label,kind,wrap):
               html=root/(label+".html")
               override=";list-style-type:"+kind+(";width:36px" if wrap else "")
-              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}#item{'+css+override+'}</style><div id="item"><span style="background:#21c36b">XX XX</span></div><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
+              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}#item{'+css+override+'}</style><div id="item"><span style="background:#21c36b;padding:0 2px">XX XX</span></div><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
               png=out/(label+"-chrome.png")
               dom=subprocess.check_output(common+["--user-data-dir="+str(root/(label+"-dom")),"--dump-dom",html.as_uri()],stderr=subprocess.DEVNULL,text=True,timeout=45)
               match=re.search(r'data-proof="([^"]+)"',dom)
@@ -623,7 +624,7 @@ jobs:
               marker_ok=ng_complete and covered and c["marker"]==browser["marker"]
               bg_ok=ng_complete and bool(browser["marker"]["target"]) and c["marker"]["target"]==browser["marker"]["target"]
               status=dict(ng_complete=ng_complete,chrome_rect_same=rect_ok,chrome_marker_pixels_same=marker_ok,
-                          stock_rejected=b["blocked"]>0 and b["ng"]==0,
+                          stock_rejected=b["blocked"]>0 and b["ng"]==0 and any("inline-background-group" in reason for reason in b["reasons"]),
                           background_mask_same=bg_ok,
                           chrome_background_ink=len(browser["marker"]["target"]),
                           candidate_background_ink=len(c.get("marker",{}).get("target",[])),
@@ -634,7 +635,10 @@ jobs:
                           legacy_frame_same=ng_complete and a.get("sha256")==c.get("sha256"))
               verified[label]=status
               (out/(label+".json")).write_text(json.dumps(dict(legacy=a,stock=b,candidate=c,chrome=browser,status=status),indent=2))
-              print("ng_outside_symbol_case",label,json.dumps(status))
+              print("inline_background_case",label,json.dumps(status))
+              for which, trial in (("stock-strict",b),("candidate-strict",c)):
+                  raw=(out/(label+"-"+which+".log")).read_text()
+                  print("inline_background_receipt",label,which,json.dumps(dict(reasons=trial["reasons"],blocked=trial["blocked"],ng=trial["ng"],shapes=[l for l in raw.splitlines() if l.startswith("[inline-bg-shape]")][:12])))
           (out/"ng-outside-symbol-matrix.json").write_text(json.dumps(verified,indent=2))
           assert all(s["ng_complete"] and s["chrome_rect_same"] and s["background_mask_same"] and s["stock_rejected"] for s in verified.values()),verified
           PY
