@@ -90,11 +90,41 @@ impl BindingCell {
 /// module (~290 bytes over ~6.8K Code-OSS modules, ~2M per thread) were paid
 /// even by threads that never run the module. Now an untouched module costs
 /// one TLS word per thread.
+///
+/// The page-epoch-tagged capture maps of the module's direct (typed/boxed)
+/// entries live here too, keyed by the address of a per-function `static`
+/// marker byte, instead of one `thread_local!` per function (~15.6K in
+/// Code-OSS, ~0.85M of static TLS per thread).
 #[derive(Default)]
 pub struct EsmModuleState {
     pub values: RefCell<crate::fast_hash::FastMap<&'static str, Value>>,
     pub bindings: RefCell<crate::fast_hash::FastMap<&'static str, BindingCell>>,
     pub flags: RefCell<crate::fast_hash::FastSet<&'static str>>,
+    direct_captures: RefCell<crate::fast_hash::FastMap<usize, (u32, Rc<crate::AotCaptureMap>)>>,
+}
+
+impl EsmModuleState {
+    /// Capture map cached for the direct entry `slot` during page `epoch`.
+    pub fn direct_captures(&self, slot: usize, epoch: u32) -> Option<Rc<crate::AotCaptureMap>> {
+        self.direct_captures
+            .borrow()
+            .get(&slot)
+            .filter(|(cached, _)| *cached == epoch)
+            .map(|(_, captures)| Rc::clone(captures))
+    }
+
+    /// Cache `captures` for `slot` in `epoch`; returns the retired map so the
+    /// caller drops it outside the borrow.
+    pub fn set_direct_captures(
+        &self,
+        slot: usize,
+        epoch: u32,
+        captures: Rc<crate::AotCaptureMap>,
+    ) -> Option<(u32, Rc<crate::AotCaptureMap>)> {
+        self.direct_captures
+            .borrow_mut()
+            .insert(slot, (epoch, captures))
+    }
 }
 
 #[derive(Clone)]
@@ -557,6 +587,29 @@ pub fn import_meta(specifier: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_captures_are_per_slot_and_per_epoch() {
+        static A: u8 = 0;
+        static B: u8 = 0;
+        let a = std::ptr::addr_of!(A) as usize;
+        let b = std::ptr::addr_of!(B) as usize;
+        assert_ne!(a, b);
+        let state = EsmModuleState::default();
+        assert!(state.direct_captures(a, 1).is_none());
+        let first = Rc::new(crate::AotCaptureMap::default());
+        assert!(state.set_direct_captures(a, 1, Rc::clone(&first)).is_none());
+        assert!(Rc::ptr_eq(&state.direct_captures(a, 1).unwrap(), &first));
+        assert!(state.direct_captures(b, 1).is_none());
+        // A new page epoch invalidates the cached map; replacing it hands the
+        // retired one back to the caller.
+        assert!(state.direct_captures(a, 2).is_none());
+        let second = Rc::new(crate::AotCaptureMap::default());
+        let retired = state.set_direct_captures(a, 2, Rc::clone(&second)).unwrap();
+        assert_eq!(retired.0, 1);
+        assert!(Rc::ptr_eq(&retired.1, &first));
+        assert!(Rc::ptr_eq(&state.direct_captures(a, 2).unwrap(), &second));
+    }
 
     #[test]
     fn esm_module_state_is_one_tls_word_until_first_use() {

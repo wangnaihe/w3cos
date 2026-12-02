@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use fancy_regex::Regex;
 
@@ -665,13 +666,34 @@ fn translate_javascript_escapes(source: &str) -> String {
     output
 }
 
-thread_local! {
-    static REGEX_CACHE: RefCell<HashMap<(String, String), Option<Rc<Regex>>>> =
-        RefCell::new(HashMap::new());
-}
+/// Compiled programs keyed by `(source, flags)`, shared by every JS thread.
+///
+/// A compiled `Regex` is immutable and `Send + Sync`, and its per-search
+/// scratch space comes from the regex crate's own thread-aware pool, so one
+/// program can serve all threads. A per-thread cache compiled (and kept
+/// resident) the same vs/base patterns once on each of Code-OSS's JS
+/// threads. `lastIndex` and other per-object state live on the JS RegExp
+/// object, not here.
+static REGEX_CACHE: LazyLock<Mutex<RegexCache>> = LazyLock::new(Default::default);
 
-/// Compiled-regex cache entries kept per thread before the cache is reset.
-const REGEX_CACHE_LIMIT: usize = 4096;
+type RegexCache = HashMap<(String, String), Option<Arc<Regex>>>;
+
+/// Compiled-regex cache entries kept process-wide before the cache is reset.
+const REGEX_CACHE_LIMIT: usize = 8192;
+
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    shareable::<Regex>();
+};
+
+fn regex_cache() -> MutexGuard<'static, RegexCache> {
+    // A JS exception unwinding through a caller never leaves the map
+    // half-updated (every critical section is a single get or insert), so a
+    // poisoned lock is still consistent.
+    REGEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Compile `source`/`flags`, reusing the program from an earlier call.
 ///
@@ -679,20 +701,19 @@ const REGEX_CACHE_LIMIT: usize = 4096;
 /// case-insensitive pattern costs milliseconds (far more in debug builds), so
 /// recompiling per call turned regex-heavy startup code into a multi-minute
 /// stall. `Regex` is immutable, so sharing it is safe; failures are cached too.
-fn build_regex(source: &str, flags: &str) -> Option<Rc<Regex>> {
+/// The compile runs outside the lock; when two threads race on a new pattern
+/// the first insert wins and both get that program.
+fn build_regex(source: &str, flags: &str) -> Option<Arc<Regex>> {
     let key = (source.to_string(), flags.to_string());
-    if let Some(hit) = REGEX_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+    if let Some(hit) = regex_cache().get(&key).cloned() {
         return hit;
     }
-    let built = build_regex_uncached(source, flags).map(Rc::new);
-    REGEX_CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.len() >= REGEX_CACHE_LIMIT {
-            cache.clear();
-        }
-        cache.insert(key, built.clone());
-    });
-    built
+    let built = build_regex_uncached(source, flags).map(Arc::new);
+    let mut cache = regex_cache();
+    if cache.len() >= REGEX_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.entry(key).or_insert(built).clone()
 }
 
 /// Translate a JavaScript `source`/`flags` pair into fancy-regex syntax.
@@ -850,11 +871,7 @@ mod tests {
     }
 
     fn compiled(source: &str, flags: &str) -> bool {
-        REGEX_CACHE.with(|cache| {
-            cache
-                .borrow()
-                .contains_key(&(source.to_string(), flags.to_string()))
-        })
+        regex_cache().contains_key(&(source.to_string(), flags.to_string()))
     }
 
     #[test]
@@ -909,12 +926,31 @@ mod tests {
     fn repeated_builds_share_one_compiled_program() {
         let first = build_regex(r"(?:\p{L}+)\s*(\d+)", "iu").unwrap();
         let second = build_regex(r"(?:\p{L}+)\s*(\d+)", "iu").unwrap();
-        assert!(Rc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &second));
         let other_flags = build_regex(r"(?:\p{L}+)\s*(\d+)", "u").unwrap();
-        assert!(!Rc::ptr_eq(&first, &other_flags));
+        assert!(!Arc::ptr_eq(&first, &other_flags));
         // Invalid patterns stay invalid on every call.
         assert!(build_regex("(", "").is_none());
         assert!(build_regex("(", "").is_none());
+    }
+
+    #[test]
+    fn threads_share_one_compiled_program() {
+        let source = r"shared-across-threads-(\d+)";
+        let here = build_regex(source, "i").unwrap();
+        let there = std::thread::spawn(move || {
+            let program = build_regex(source, "i").unwrap();
+            let found = program
+                .captures("SHARED-across-threads-7")
+                .ok()
+                .flatten()
+                .and_then(|captures| captures.get(1).map(|m| m.as_str().to_string()));
+            (Arc::as_ptr(&program) as usize, found)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(there.0, Arc::as_ptr(&here) as usize);
+        assert_eq!(there.1.as_deref(), Some("7"));
     }
 
     #[test]
