@@ -211,16 +211,16 @@ class RuntimeBenchTests(unittest.TestCase):
         )
 
     def test_runner_baseline_matches_green_aot_port_and_rejects_drift(self):
-        # ubuntu-latest aot-port sync of #499, tree identical to d7fb89d9.
-        # Run 46790531567 job 143151530671, W3COS_LAYOUT_NG=0 lane.
-        # Host text metrics moved relative to run 46754204779 on that tree.
+        # ubuntu-latest legacy lane on this sync's Rust tree 86a6dfc1.
+        # Run 46800415243 job 143185116534, W3COS_LAYOUT_NG=0. Text height
+        # 377.60004; the 243.20001 tuple pinned by #502 did not recur.
         self.assertEqual(
             gate.RUNNER_LEGACY_BASELINE_CHECKSUMS,
             (
-                (("style_layout", "layout_checksum"), 18293299821412),
-                (("startup", "child", "layout_checksum"), 31626760300),
-                (("startup", "child", "checksum"), 148987570),
-                (("paint_scroll", "checksum"), 1786487407),
+                (("style_layout", "layout_checksum"), 18321946508132),
+                (("startup", "child", "layout_checksum"), 31632136300),
+                (("startup", "child", "checksum"), 153009029),
+                (("paint_scroll", "checksum"), 1818919221),
             ),
         )
         self.assertNotEqual(
@@ -229,12 +229,12 @@ class RuntimeBenchTests(unittest.TestCase):
         )
         report = synthetic_report()
         report["layout_ng"] = "off"
-        report["style_layout"]["layout_checksum"] = 18293299821412
+        report["style_layout"]["layout_checksum"] = 18321946508132
         report["startup"] = {
             "wall_us": 10,
-            "child": {"layout_checksum": 31626760300, "checksum": 148987570},
+            "child": {"layout_checksum": 31632136300, "checksum": 153009029},
         }
-        report["paint_scroll"]["checksum"] = 1786487407
+        report["paint_scroll"]["checksum"] = 1818919221
         report["paint_scroll"]["checksum_frames"] = 3
         gate.validate_report(report)
         gate.expect_runner_legacy_baseline(report)
@@ -249,10 +249,10 @@ class RuntimeBenchTests(unittest.TestCase):
         with self.assertRaises(gate.InvalidReport):
             gate.expect_runner_legacy_baseline(box)
         for path, replacement in (
-            (("style_layout", "layout_checksum"), 18293299821413),
-            (("startup", "child", "layout_checksum"), 31626760301),
-            (("startup", "child", "checksum"), 148987571),
-            (("paint_scroll", "checksum"), 1786487408),
+            (("style_layout", "layout_checksum"), 18321946508133),
+            (("startup", "child", "layout_checksum"), 31632136301),
+            (("startup", "child", "checksum"), 153009030),
+            (("paint_scroll", "checksum"), 1818919222),
         ):
             drifted = json.loads(json.dumps(report))
             cursor = drifted
@@ -278,9 +278,9 @@ class RuntimeBenchTests(unittest.TestCase):
             drifted["style_layout"]["layout_checksum"] = 1
             drifted["startup"] = {
                 "wall_us": 10,
-                "child": {"layout_checksum": 31626760300, "checksum": 148987570},
+                "child": {"layout_checksum": 31632136300, "checksum": 153009029},
             }
-            drifted["paint_scroll"]["checksum"] = 1786487407
+            drifted["paint_scroll"]["checksum"] = 1818919221
             drifted["paint_scroll"]["checksum_frames"] = 3
             path.write_text(json.dumps(drifted))
             missing = subprocess.run(
