@@ -28,7 +28,7 @@ jobs:
           git diff --exit-code b1805d5fb93e7fef8d7822b42b453a3d83bea654 HEAD -- . ':!.github/workflows/dot-md-ng-outside-symbols-20261202.yml'
           git rev-parse HEAD b1805d5fb93e7fef8d7822b42b453a3d83bea654 > "$RUNNER_TEMP/rich-evidence/revisions.txt"
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev python3-pil
           rustup toolchain install --no-self-update
           rustc --version
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
@@ -37,7 +37,7 @@ jobs:
       - name: Compare rich candidate with independently rebuilt frames
         shell: bash
         run: |
-          python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/rich-evidence/audit.log"
+          /usr/bin/python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/rich-evidence/audit.log"
           import ast, collections, hashlib, json, math, os, re, resource, runpy, statistics, subprocess, time
           from pathlib import Path
 
@@ -550,6 +550,44 @@ jobs:
                     changed_frames=len(set(pixels.values())),end_offset=traj[-1][1],checksum=row["checksum"])))
               return receipt
 
+          # An independent browser verdict is required where Legacy and NG disagree.
+          import base64, shutil
+          from PIL import Image
+          chrome = shutil.which("google-chrome") or shutil.which("chromium")
+          assert chrome, "no hosted Chromium browser"
+          font_bytes=(repo/"crates/w3cos-runtime/src/layout_ng/testdata/Ahem.ttf").read_bytes()
+          css=re.search(r'item.style.cssText="([^"]+)";',fixture.read_text())[1]
+          html=root/"ng-square-reference.html"
+          html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}#item{'+css+'}</style><div id="item">XX XX</div><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
+          version=subprocess.check_output([chrome,"--version"],text=True).strip()
+          png=out/"chrome-square-reference.png"
+          common=[chrome,"--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--window-size=1024,768","--force-device-scale-factor=1","--virtual-time-budget=3000"]
+          dom=subprocess.check_output(common+["--user-data-dir="+str(root/"chrome-proof-dom"),"--dump-dom",html.as_uri()],stderr=subprocess.DEVNULL,text=True,timeout=45)
+          import html as html_module
+          (out/"chrome-square-reference-dom.txt").write_text(dom.split("<body",1)[1].split(">",1)[0])
+          match=re.search(r'data-proof="([^"]+)"',dom)
+          assert match, dom[-1000:]
+          proof=json.loads(html_module.unescape(match[1]))
+          assert proof[0]=="loaded",proof
+          subprocess.run(common+["--user-data-dir="+str(root/"chrome-proof-png"),"--screenshot="+str(png),html.as_uri()],stderr=subprocess.DEVNULL,check=True,timeout=45)
+          img=Image.open(png).convert("RGBA")
+          assert img.size==(1024,768),img.size
+
+          def witness(pixel):
+              colors=collections.Counter()
+              xy=[]
+              for y in range(24,48):
+                  for x in range(48):
+                      p=tuple(pixel(x,y))
+                      if p!=(255,255,255,255):
+                          colors[','.join(map(str,p))]+=1
+                          xy.append((x,y))
+              box=None if not xy else [min(x for x,y in xy),min(y for x,y in xy),max(x for x,y in xy),max(y for x,y in xy)]
+              return dict(bounds=box,total=len(xy),colors=dict(colors),points=xy)
+          browser=dict(version=version,rect=proof[1:],font_sha256=hashlib.sha256(font_bytes).hexdigest(),marker=witness(lambda x,y:img.getpixel((x,y))))
+          (out/"chrome-square-reference.json").write_text(json.dumps(browser,indent=2))
+          print("isolated_chromium_square",json.dumps({**browser, "marker":{k:v for k,v in browser["marker"].items() if k!="points"}}))
+
           def execute(label,mode,symbols,strict):
               e=env.copy()
               e.update(W3COS_PERF_WORKLOAD="md-ng-list-symbol",W3COS_LAYOUT_NG=mode,W3COS_LAYOUT_NG_TRACE="1")
@@ -572,19 +610,26 @@ jobs:
               if len(dumps)==1:
                   frame=dumps[0].read_bytes()
                   assert len(frame)==1024*768*4
-                  target=bytes([180,10,96,255])
-                  points=[(x,y) for y in range(64) for x in range(48) if frame[(y*1024+x)*4:(y*1024+x+1)*4]==target]
-                  result.update(sha256=hashlib.sha256(frame).hexdigest(),marker=points)
+                  result.update(sha256=hashlib.sha256(frame).hexdigest(),marker=witness(lambda x,y:frame[(y*1024+x)*4:(y*1024+x+1)*4]))
+                  Image.frombytes("RGBA",(1024,768),frame).crop((0,0,170,70)).save(out/(label+"-crop.png"))
               return result
           a=execute("list-legacy","0",False,False)
           b=execute("list-stock-strict","1",False,True)
           c=execute("list-candidate-strict","1",True,True)
-          (out/"ng-outside-symbols.json").write_text(json.dumps(dict(legacy=a,stock=b,candidate=c),indent=2))
-          assert a["exit"]==0 and a["marker"] and b["blocked"]>0,(a,b)
-          assert c["exit"]==0 and c["ng"]>0 and c["placed"]>0 and c["blocked"]==0,c
-          assert c["marker"]==a["marker"] and a["receipts"] and c["receipts"],(a,c)
-          assert all(r["receipts"][-1]["status"]=="ok" for r in (a,c)) and a["receipts"][-1]["rect"]==c["receipts"][-1]["rect"],(a,c)
-          print("ng_outside_symbol_pass",json.dumps(dict(marker_pixels=len(c["marker"]),full_frame_same=c["sha256"]==a["sha256"],ng=c["ng"])))
+          assert a["exit"]==0 and a["marker"] and b["blocked"]>0 and b["ng"]==0,(a,b)
+          assert a["receipts"][-1]["status"]=="ok",a
+          ng_complete=bool(c["exit"]==0 and c["ng"]>0 and c["placed"]>0 and c["blocked"]==0
+                           and c["receipts"] and c["receipts"][-1]["status"]=="ok")
+          rect_ok=ng_complete and c["receipts"][-1]["rect"]==browser["rect"]
+          marker_ok=ng_complete and browser["marker"]["total"]>0 and c["marker"]["points"]==browser["marker"]["points"]
+          status=dict(ng_complete=ng_complete,chrome_rect_same=rect_ok,chrome_marker_mask_same=marker_ok,
+                      legacy_frame_same=ng_complete and c.get("sha256")==a.get("sha256"),
+                      candidate_marker_bounds=c.get("marker",{}).get("bounds"),chrome_marker_bounds=browser["marker"]["bounds"],
+                      legacy_marker_bounds=a["marker"]["bounds"],candidate_rect=c["receipts"][-1].get("rect") if c["receipts"] else None,
+                      chrome_rect=browser["rect"],legacy_rect=a["receipts"][-1]["rect"])
+          (out/"ng-outside-symbols.json").write_text(json.dumps(dict(legacy=a,stock=b,candidate=c,chrome=browser,status=status),indent=2))
+          print("ng_outside_symbol_oracle",json.dumps(status))
+          assert ng_complete and rect_ok and marker_ok,status
           PY
       - uses: actions/upload-artifact@v4
         if: always()
