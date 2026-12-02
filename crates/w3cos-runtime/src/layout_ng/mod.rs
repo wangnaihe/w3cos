@@ -356,6 +356,130 @@ pub(crate) fn layout_tree_with_text(
     viewport_h: f32,
 ) -> Option<(Vec<(LayoutRect, usize)>, Vec<TextFragment>)> {
     let _ = root;
+    let squares = outside_square_markers(flat);
+    if squares.is_empty() {
+        return layout_tree_inner(flat, viewport_w, viewport_h);
+    }
+
+    // Synthetic markers are out of flow: solve the owner's real first line
+    // without the marker, then publish ink at the original flat index.
+    let mut edits = Vec::with_capacity(squares.len() * 2);
+    for &(owner, marker) in &squares {
+        let mut owner_style = flat[owner].style.clone();
+        owner_style
+            .custom_properties
+            .as_mut()?
+            .remove("--w3cos-internal-list-item");
+        let mut marker_style = flat[marker].style.clone();
+        marker_style.display = w3cos_std::style::Display::None;
+        edits.extend([(owner, owner_style), (marker, marker_style)]);
+    }
+    let patched = run_in_patched(flat, &edits);
+    let (mut rects, text) = layout_tree_inner(&patched, viewport_w, viewport_h)?;
+    let mut slots = vec![None; flat.len()];
+    for (slot, &(_, index)) in rects.iter().enumerate() {
+        slots[index] = Some(slot);
+    }
+    for &(owner, marker) in &squares {
+        if slots[owner].is_none() || slots[marker].is_some() {
+            return None;
+        }
+        slots[marker] = Some(rects.len());
+        rects.push((
+            LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            marker,
+        ));
+    }
+    crate::list_marker::project(&mut rects, flat, viewport_w, viewport_h);
+    squares
+        .iter()
+        .all(|&(_, marker)| {
+            slots[marker].is_some_and(|slot| {
+                let r = rects[slot].0;
+                r.width > 0.0 && r.height > 0.0
+            })
+        })
+        .then_some((rects, text))
+}
+
+fn outside_square_markers(flat: &[FlatNodeInfo]) -> Vec<(usize, usize)> {
+    use w3cos_std::style::{Dimension, Display, Float, Position, TextDirection};
+
+    let mut squares = Vec::new();
+    for (index, marker) in flat.iter().enumerate() {
+        let kind = marker
+            .style
+            .custom_properties
+            .as_ref()
+            .and_then(|props| props.get("--w3cos-internal-outside-list-marker"));
+        let Some(kind) = kind else { continue };
+        // Do not partially opt in a mixed or more complicated marker tree.
+        let Some(parent) = marker.parent else {
+            return Vec::new();
+        };
+        let owner = &flat[parent];
+        if kind != "square"
+            || marker.style.display != Display::Block
+            || marker.style.position != Position::Absolute
+            || !matches!(marker.kind, ComponentKind::Box)
+            || !matches!(marker.style.width, Dimension::Px(0.0))
+            || !matches!(marker.style.height, Dimension::Px(0.0))
+            || marker.subtree_end != index + 1
+            || index != parent + 1
+            || owner.style.display != Display::Block
+            || owner.style.position != Position::Static
+            || owner.subtree_end != index + 2
+            || !owner.style.custom_properties.as_ref().is_some_and(|props| {
+                props.contains_key("--w3cos-internal-list-item")
+            })
+        {
+            return Vec::new();
+        }
+        let Some(text) = flat.get(index + 1) else {
+            return Vec::new();
+        };
+        if text.parent != Some(parent)
+            || text.subtree_end != index + 2
+            || text.style.display != Display::Inline
+            || text.style.position != Position::Static
+            || !matches!(text.kind, ComponentKind::Text { content }
+                if !content.trim().is_empty()
+                    && !content.contains(['\u{200b}', '\u{2028}', '\u{2029}']))
+        {
+            return Vec::new();
+        }
+        let mut ancestor = owner.parent;
+        while let Some(i) = ancestor {
+            let node = &flat[i];
+            if node.style.display != Display::Block || node.style.position != Position::Static {
+                return Vec::new();
+            }
+            ancestor = node.parent;
+        }
+        squares.push((parent, index));
+    }
+    if !squares.is_empty()
+        && flat.iter().any(|node| {
+            node.style.float != Float::None
+                || node.style.column_count.is_some()
+                || node.style.direction != TextDirection::Ltr
+        })
+    {
+        return Vec::new();
+    }
+    squares
+}
+
+fn layout_tree_inner(
+    flat: &[FlatNodeInfo],
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Option<(Vec<(LayoutRect, usize)>, Vec<TextFragment>)> {
     // A generated `::before`/`::after` with `content: ""` is lowered to an
     // empty text leaf that keeps the pseudo-element's own display. A
     // block-level or atomic one is an empty box here, as in the box tree.
@@ -881,3 +1005,77 @@ pub(crate) fn verify(
 mod inline_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod outside_square_tests {
+    use super::*;
+    use crate::layout::pre_flatten;
+    use w3cos_std::style::{CustomProperties, Dimension, Display, Position, Spacing, Style};
+
+    fn tree(width: f32, kind: &str, text: &str) -> Component {
+        let style = Style {
+            display: Display::Block,
+            font_family: Some("Ahem".into()),
+            font_size: 16.0,
+            line_height: 1.0,
+            ..Style::default()
+        };
+        let mut owner = style.clone();
+        owner.width = Dimension::Px(width);
+        owner.margin.top = Spacing::Px(24.0);
+        owner.margin.left = Spacing::Px(48.0);
+        owner.custom_properties = Some(CustomProperties::from_iter([(
+            "--w3cos-internal-list-item".into(),
+            "1".into(),
+        )]));
+        let mut marker = style.clone();
+        marker.position = Position::Absolute;
+        marker.width = Dimension::Px(0.0);
+        marker.height = Dimension::Px(0.0);
+        marker.custom_properties = Some(CustomProperties::from_iter([(
+            "--w3cos-internal-outside-list-marker".into(),
+            kind.into(),
+        )]));
+        let content = Component::text(
+            text,
+            Style {
+                display: Display::Inline,
+                ..style.clone()
+            },
+        );
+        Component::boxed(
+            style,
+            vec![Component::boxed(
+                owner,
+                vec![Component::boxed(marker, vec![]), content],
+            )],
+        )
+    }
+
+    #[test]
+    fn outside_square_matches_chromium_marker_and_wrapping() {
+        let _ahem = super::inline_tests::AhemGuard::new();
+        for (width, height) in [(112.0, 16.0), (36.0, 32.0)] {
+            let root = tree(width, "square", "XX XX");
+            let flat = pre_flatten(&root);
+            let (boxes, _) = layout_tree_with_text(&root, &flat, 1024.0, 768.0)
+                .expect("ordinary square marker supported in NG");
+            let rect = |at| {
+                let r = boxes.iter().find(|&&(_, index)| index == at).unwrap().0;
+                (r.x, r.y, r.width, r.height)
+            };
+            assert_eq!(rect(1), (48.0, 24.0, width, height));
+            assert_eq!(rect(2), (33.0, 31.0, 4.0, 4.0));
+        }
+    }
+
+    #[test]
+    fn outside_square_keeps_other_shapes_on_fallback() {
+        for (kind, text) in [("circle", "XX"), ("disc", "XX"), ("square", "")] {
+            let root = tree(112.0, kind, text);
+            let flat = pre_flatten(&root);
+            assert!(outside_square_markers(&flat).is_empty());
+            assert!(layout_tree_with_text(&root, &flat, 1024.0, 768.0).is_none());
+        }
+    }
+}
