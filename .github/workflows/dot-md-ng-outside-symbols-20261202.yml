@@ -1,4 +1,4 @@
-name: Pilot real LayoutNG support for ordinary outside list symbols
+name: Pilot real LayoutNG support for outside decimal numbering
 on:
   push:
     branches: [dot/md-ng-outside-symbols-20261202]
@@ -399,7 +399,7 @@ jobs:
               w: f32,
               h: f32,
           ) -> Option<(Vec<(LayoutRect, usize)>, Vec<TextFragment>)> {
-              use w3cos_std::style::{Dimension, Display, Float, Position};
+              use w3cos_std::style::{Display, Float, Position};
               if std::env::var_os("W3COS_TEST_NG_OUTSIDE_SYMBOLS").is_none() {
                   return layout_tree_with_text_impl(root, flat, w, h);
               }
@@ -414,12 +414,14 @@ jobs:
                       .and_then(|p| p.get("--w3cos-internal-outside-list-marker")) else { continue; };
                   let Some(parent) = mark.parent else { continue; };
                   let owner = &flat[parent];
-                  if !matches!(kind, "disc" | "circle" | "square")
-                      || mark.style.display != Display::Block
+                  let ComponentKind::Text { content } = mark.kind else { continue; };
+                  let Some(ordinal) = content.strip_suffix(". ") else { continue; };
+                  if kind != "decimal"
+                      || ordinal.is_empty() || ordinal.len() > 4
+                      || !ordinal.bytes().all(|c| c.is_ascii_digit())
+                      || mark.style.display != Display::Inline
                       || mark.style.position != Position::Absolute
-                      || !matches!(mark.kind, ComponentKind::Box)
-                      || !matches!(mark.style.width, Dimension::Px(0.0))
-                      || !matches!(mark.style.height, Dimension::Px(0.0))
+                      || mark.style.white_space != w3cos_std::style::WhiteSpace::Pre
                       || mark.subtree_end != i + 1 || i != parent + 1
                       || owner.style.display != Display::Block || owner.style.position != Position::Static
                       || owner.subtree_end != i + 2 || flat[i+1].parent != Some(parent)
@@ -441,17 +443,20 @@ jobs:
                   let mut marker_style=mark.style.clone();
                   marker_style.display=Display::None;
                   replacements.extend([(parent,owner_style),(i,marker_style)]);
-                  symbols.push((parent,i));
+                  let width = inline::max_content_width(content, mark.style);
+                  let height = crate::layout::inline_font_height(mark.style);
+                  if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) { return None; }
+                  symbols.push((parent,i,width,height));
               }
               if symbols.is_empty() { return layout_tree_with_text_impl(root, flat, w, h); }
               let patched=run_in_patched(flat,&replacements);
               let (mut rects,text)=layout_tree_with_text_impl(root, &patched, w, h)?;
-              for &(owner,mark) in &symbols {
+              for &(owner,mark,width,height) in &symbols {
                   if !rects.iter().any(|&(_,i)|i==owner) || rects.iter().any(|&(_,i)|i==mark) { return None; }
-                  rects.push((LayoutRect { x:0.0,y:0.0,width:0.0,height:0.0 },mark));
+                  rects.push((LayoutRect { x:0.0,y:0.0,width,height },mark));
               }
               crate::list_marker::project(&mut rects,flat,w,h);
-              if !symbols.iter().all(|&(_,m)|rects.iter().any(|&(r,i)|i==m && r.width>0.0 && r.height>0.0)) {
+              if !symbols.iter().all(|&(_,m,_,_)|rects.iter().any(|&(r,i)|i==m && r.width>0.0 && r.height>0.0)) {
                   return None;
               }
               eprintln!("[ng-outside-symbols] placed {}",symbols.len());
@@ -460,6 +465,11 @@ jobs:
 
           fn layout_tree_with_text_impl('''
           path.write_text(source.replace(a,impl_text))
+          inline=repo/"crates/w3cos-runtime/src/layout_ng/inline.rs"
+          code=inline.read_text()
+          a_width="fn max_content_width("
+          assert code.count(a_width)==1
+          inline.write_text(code.replace(a_width,"pub(super) "+a_width))
           source=fixture.read_text()
           a='    else if (workload === "md-ng-only-control") runNgOnlyControl();'
           assert source.count(a)==1
@@ -470,15 +480,19 @@ jobs:
               resetPage();
               check(window.__w3cosMdAnonFont(),"Ahem font available");
               document.body.style.cssText="margin:0;background:#ffffff";
-              var item=document.createElement("div");
-              item.style.cssText="display:list-item;list-style-position:outside;list-style-type:square;margin:24px 0 0 48px;width:112px;background:#ffffff;color:#b40a60;font:16px/1 w3cosrawanon";
+              var item=document.createElement("li");
+              var ol=document.createElement("ol");
+              ol.style.cssText="margin:0;padding:0";
+              item.style.cssText="display:list-item;list-style-position:outside;list-style-type:decimal;margin:24px 0 0 80px;width:112px;background:#ffffff;color:#b40a60;font:16px/1 w3cosrawanon";
               var style=workload.split("-")[4];
               var wrap=workload.endsWith("-wrap");
               item.style.cssText=item.style.cssText+";list-style-type:"+style+(wrap ? ";width:36px" : "");
+              ol.setAttribute("start",wrap ? "12" : "1");
               item.appendChild(document.createTextNode("XX XX"));
-              document.body.appendChild(item);
+              ol.appendChild(item);
+              document.body.appendChild(ol);
               var r=item.getBoundingClientRect();
-              check(r.x===48 && r.width===(wrap ? 36 : 112),"list item geometry");
+              check(r.x===80 && r.width===(wrap ? 36 : 112),"list item geometry");
               check(window.__w3cosMdCpuFrame(0)===1024*768*4,"real list symbol RGBA");
               emit({workload:workload, rect:[r.x,r.y,r.width,r.height]});
           }
@@ -584,7 +598,7 @@ jobs:
           def chrome_case(label,kind,wrap):
               html=root/(label+".html")
               override=";list-style-type:"+kind+(";width:36px" if wrap else "")
-              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}#item{'+css+override+'}</style><div id="item">XX XX</div><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
+              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}ol{margin:0;padding:0}#item{'+css+override+'}</style><ol start="'+('12' if wrap else '1')+'"><li id="item">XX XX</li></ol><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
               png=out/(label+"-chrome.png")
               dom=subprocess.check_output(common+["--user-data-dir="+str(root/(label+"-dom")),"--dump-dom",html.as_uri()],stderr=subprocess.DEVNULL,text=True,timeout=45)
               match=re.search(r'data-proof="([^"]+)"',dom)
@@ -623,7 +637,7 @@ jobs:
               return result
 
           verified={}
-          for kind,wrap in (("square",False),("square",True),("disc",False),("circle",False)):
+          for kind,wrap in (("decimal",False),("decimal",True)):
               label=kind+("-wrap" if wrap else "-one")
               workload="md-ng-list-symbol-"+label
               browser=chrome_case(label,kind,wrap)
@@ -637,6 +651,7 @@ jobs:
               marker_ok=ng_complete and covered and c["marker"]==browser["marker"]
               status=dict(ng_complete=ng_complete,chrome_rect_same=rect_ok,chrome_marker_pixels_same=marker_ok,
                           stock_rejected=b["blocked"]>0 and b["ng"]==0,
+                          chrome_marker_mask_same=ng_complete and covered and c["marker"]["all_ink"]==browser["marker"]["all_ink"],
                           candidate_rect=c["receipts"][-1].get("rect") if c["receipts"] else None,
                           chrome_rect=browser["rect"], chrome_marker_ink=len(browser["marker"]["all_ink"]),
                           candidate_marker_ink=len(c.get("marker",{}).get("all_ink",[])),
@@ -651,6 +666,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: markdown-ng-outside-symbols
+          name: markdown-ng-outside-decimal
           path: ${{ runner.temp }}/rich-evidence/
           retention-days: 7
