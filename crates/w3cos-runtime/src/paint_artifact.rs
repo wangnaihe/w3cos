@@ -859,7 +859,39 @@ fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
     }
 }
 
+/// Direct cells by row, in flattened paint order. Border projection changes
+/// styles but not the display or parent used by this index.
+#[derive(Default)]
+struct TableRowCells(std::collections::HashMap<usize, Vec<usize>>);
+
+impl TableRowCells {
+    fn new(nodes: &[PaintNode]) -> Self {
+        let mut rows = Self::default();
+        for (index, node) in nodes.iter().enumerate() {
+            if node.style.display == Display::TableCell
+                && let Some(row) = node.parent
+            {
+                rows.0.entry(row).or_default().push(index);
+            }
+        }
+        rows
+    }
+
+    fn get(&self, row: usize) -> &[usize] {
+        self.0.get(&row).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
 fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
+    let row_cells = TableRowCells::new(nodes);
+    resolve_collapsed_cell_border_conflicts_with_index(nodes, &row_cells);
+}
+
+fn resolve_collapsed_cell_border_conflicts_with_index(
+    nodes: &mut [PaintNode],
+    row_cells: &TableRowCells,
+) {
     use w3cos_std::style::TextDirection;
 
     fn edge(style: &Style, side: usize) -> (f32, Color) {
@@ -956,16 +988,6 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         .filter(|(_, node)| node.style.display == Display::TableRow && node.style.border_collapse)
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
-    fn row_cells(nodes: &[PaintNode], row: usize) -> Vec<usize> {
-        nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                node.parent == Some(row) && node.style.display == Display::TableCell
-            })
-            .map(|(index, _)| index)
-            .collect::<Vec<_>>()
-    }
 
     fn nearest_table(nodes: &[PaintNode], index: usize) -> Option<usize> {
         let mut parent = nodes[index].parent;
@@ -1038,20 +1060,20 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         let populated_rows = part_rows
             .iter()
             .copied()
-            .filter(|row| !row_cells(nodes, *row).is_empty())
+            .filter(|row| !row_cells.get(*row).is_empty())
             .collect::<Vec<_>>();
         let Some(first) = populated_rows.first().copied() else {
             continue;
         };
         let last = populated_rows.last().copied().unwrap_or(first);
         let mut boundary_cells = [
-            row_cells(nodes, first),
+            row_cells.get(first).to_vec(),
             Vec::new(),
-            row_cells(nodes, last),
+            row_cells.get(last).to_vec(),
             Vec::new(),
         ];
         for row in populated_rows {
-            let cells = row_cells(nodes, row);
+            let cells = row_cells.get(row);
             if let Some(first) = cells.first() {
                 boundary_cells[3].push(*first);
             }
@@ -1105,7 +1127,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
             boundary_cells = std::array::from_fn(|_| Vec::new());
             for row in &part_rows {
                 let mut column = 0usize;
-                for cell in row_cells(nodes, *row) {
+                for &cell in row_cells.get(*row) {
                     let next = column + span(&nodes[cell].style);
                     if column < end && next > start {
                         if *row == first {
@@ -1194,7 +1216,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
                 })
                 .collect::<Vec<_>>()
         } else {
-            row_cells(nodes, *row)
+            row_cells.get(*row)
                 .windows(2)
                 .map(|pair| (pair[0], pair[1], 1, 1))
                 .collect()
@@ -1276,17 +1298,20 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         };
         let last_row = boundary_rows.last().copied().unwrap_or(first_row);
         let mut boundary_cells = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        boundary_cells[0] = row_cells(nodes, first_row)
-            .into_iter()
+        boundary_cells[0] = row_cells.get(first_row)
+            .iter()
+            .copied()
             .filter(|cell| nodes[*cell].style.visibility != Visibility::Collapse)
             .collect();
-        boundary_cells[2] = row_cells(nodes, last_row)
-            .into_iter()
+        boundary_cells[2] = row_cells.get(last_row)
+            .iter()
+            .copied()
             .filter(|cell| nodes[*cell].style.visibility != Visibility::Collapse)
             .collect();
         for row in boundary_rows {
-            let cells = row_cells(nodes, *row)
-                .into_iter()
+            let cells = row_cells.get(*row)
+                .iter()
+                .copied()
                 .filter(|cell| nodes[*cell].style.visibility != Visibility::Collapse)
                 .collect::<Vec<_>>();
             if let Some(first) = cells.first() {
@@ -1340,8 +1365,9 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         }
         let ranges = |row| {
             let mut column = 0usize;
-            row_cells(nodes, row)
-                .into_iter()
+            row_cells.get(row)
+                .iter()
+                .copied()
                 .map(|cell| {
                     let span = nodes[cell]
                         .style
@@ -1623,17 +1649,8 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
 fn extend_collapsed_borders_across_empty_rows(
     nodes: &mut [PaintNode],
     rect_by_index: &[Option<LayoutRect>],
+    row_cells: &TableRowCells,
 ) {
-    fn row_cells(nodes: &[PaintNode], row: usize) -> Vec<usize> {
-        nodes
-            .iter()
-            .enumerate()
-            .filter(|(_, node)| {
-                node.parent == Some(row) && node.style.display == Display::TableCell
-            })
-            .map(|(index, _)| index)
-            .collect()
-    }
     let rows = nodes
         .iter()
         .enumerate()
@@ -1641,9 +1658,9 @@ fn extend_collapsed_borders_across_empty_rows(
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     for rows in rows.windows(3) {
-        let top_cells = row_cells(nodes, rows[0]);
-        let empty_cells = row_cells(nodes, rows[1]);
-        let bottom_cells = row_cells(nodes, rows[2]);
+        let top_cells = row_cells.get(rows[0]);
+        let empty_cells = row_cells.get(rows[1]);
+        let bottom_cells = row_cells.get(rows[2]);
         if top_cells.is_empty() || !empty_cells.is_empty() || bottom_cells.is_empty() {
             continue;
         }
@@ -1654,7 +1671,7 @@ fn extend_collapsed_borders_across_empty_rows(
         if extension == 0.0 {
             continue;
         }
-        for cell in top_cells {
+        for &cell in top_cells {
             let bottom_width = nodes[cell]
                 .style
                 .border_bottom_width
@@ -2693,9 +2710,10 @@ impl PaintArtifact {
         suppress_improper_nested_table_part_backgrounds(&mut nodes);
         suppress_hidden_empty_cell_paint(&mut nodes);
         project_collapsed_table_tracks_to_cells(&mut nodes);
-        resolve_collapsed_cell_border_conflicts(&mut nodes);
+        let row_cells = TableRowCells::new(&nodes);
+        resolve_collapsed_cell_border_conflicts_with_index(&mut nodes, &row_cells);
         annotate_collapsed_border_joints(&mut nodes, &rect_by_index);
-        extend_collapsed_borders_across_empty_rows(&mut nodes, &rect_by_index);
+        extend_collapsed_borders_across_empty_rows(&mut nodes, &rect_by_index, &row_cells);
         annotate_separated_table_background_fragments(&mut nodes, &rect_by_index);
         media_controls::append(&mut nodes, &mut rect_by_index);
         let mut artifact = Self {
@@ -4132,6 +4150,32 @@ mod tests {
         suppress_hidden_empty_cell_paint(&mut nodes);
         assert_eq!(nodes[0].style.background, Color::TRANSPARENT);
         assert_eq!(nodes[0].style.border_width, 0.0);
+    }
+
+    #[test]
+    fn collapsed_row_cell_index_preserves_direct_parent_and_paint_order() {
+        let node = |display, parent| PaintNode {
+            kind: ComponentKind::Box,
+            style: Style {
+                display,
+                ..Style::default()
+            },
+            parent,
+            sticky_counter_signal: None,
+        };
+        let nodes = [
+            node(Display::TableRow, None),
+            node(Display::TableCell, Some(0)),
+            node(Display::TableRow, Some(1)),
+            node(Display::TableCell, Some(2)),
+            node(Display::Block, Some(0)),
+            node(Display::TableCell, Some(0)),
+            node(Display::TableCell, None),
+        ];
+        let row_cells = TableRowCells::new(&nodes);
+        assert_eq!(row_cells.get(0), &[1, 5]);
+        assert_eq!(row_cells.get(2), &[3]);
+        assert!(row_cells.get(4).is_empty());
     }
 
     #[test]
