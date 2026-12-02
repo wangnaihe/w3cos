@@ -81,6 +81,28 @@ impl BindingCell {
     }
 }
 
+/// Per-thread ESM state of one AOT-compiled module: exported values, live
+/// binding cells, once-flags (keyed by static names) and the per-site value,
+/// capture and binding caches.
+///
+/// Generated code keeps one `OnceCell<Box<EsmModuleState>>` thread local per
+/// module and boxes this on first use. Static TLS is copied and zero-filled
+/// into every thread at spawn, so four inline registries per module were
+/// paid on every thread, whether or not the thread ever ran the module. Now
+/// an untouched module costs one TLS word per thread.
+#[derive(Default)]
+pub struct EsmModuleState {
+    pub values: RefCell<HashMap<&'static str, Value, crate::FxBuildHasher>>,
+    pub bindings: RefCell<HashMap<&'static str, BindingCell, crate::FxBuildHasher>>,
+    pub flags: RefCell<std::collections::HashSet<&'static str, crate::FxBuildHasher>>,
+    #[allow(clippy::type_complexity)]
+    pub site_cache: RefCell<(
+        Vec<Option<Value>>,
+        Vec<Option<Rc<crate::AotCaptureMap>>>,
+        Vec<Option<BindingCell>>,
+    )>,
+}
+
 #[derive(Clone)]
 pub struct ExportBinding {
     getter: Value,
@@ -426,6 +448,47 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esm_module_state_is_one_tls_word_until_first_use() {
+        // Generated modules hold `OnceCell<Box<EsmModuleState>>` per thread:
+        // untouched modules must cost a pointer, not four inline registries.
+        assert_eq!(
+            std::mem::size_of::<std::cell::OnceCell<Box<EsmModuleState>>>(),
+            std::mem::size_of::<usize>()
+        );
+        std::thread_local! {
+            static STATE: std::cell::OnceCell<Box<EsmModuleState>> =
+                const { std::cell::OnceCell::new() };
+        }
+        STATE.with(|state| {
+            assert!(state.get().is_none());
+            let module = state.get_or_init(Default::default);
+            module.values.borrow_mut().insert("x", Value::Number(7.0));
+            module
+                .bindings
+                .borrow_mut()
+                .insert("b", BindingCell::initialized(Value::Number(1.0)));
+            assert!(module.flags.borrow_mut().insert("m:init"));
+            module
+                .site_cache
+                .borrow_mut()
+                .0
+                .push(Some(Value::Number(2.0)));
+        });
+        // A second access sees the same boxed state.
+        STATE.with(|state| {
+            let module = state.get().expect("initialized");
+            assert_eq!(module.values.borrow().get("x").unwrap().to_number(), 7.0);
+            assert!(module.bindings.borrow()["b"].is_initialized());
+            assert!(module.flags.borrow().contains("m:init"));
+            assert_eq!(module.site_cache.borrow().0.len(), 1);
+        });
+        // Another thread starts empty.
+        std::thread::spawn(|| STATE.with(|state| assert!(state.get().is_none())))
+            .join()
+            .unwrap();
+    }
     use std::cell::{Cell, RefCell};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
