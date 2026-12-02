@@ -23,8 +23,11 @@ jobs:
           rustup toolchain install --no-self-update
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
       - name: Check square marker geometry and fallback
-        run: cargo test --locked -p w3cos-runtime --lib outside_square -- --nocapture
+        run: |
+          cargo test --locked -p w3cos-runtime --lib outside_square -- --nocapture
       - name: Check LayoutNG regressions
-        run: cargo test --locked -p w3cos-runtime --lib layout_ng::
+        run: |
+          cargo test --locked -p w3cos-runtime --lib layout_ng::
       - name: Check shared marker projection regressions
-        run: cargo test --locked -p w3cos-runtime --lib list_marker::
+        run: |
+          cargo test --locked -p w3cos-runtime --lib list_marker::
