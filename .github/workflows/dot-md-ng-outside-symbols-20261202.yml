@@ -446,6 +446,7 @@ jobs:
                   let width = inline::max_content_width(content, mark.style);
                   let height = crate::layout::inline_font_height(mark.style);
                   if !(width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0) { return None; }
+                  eprintln!("[ng-decimal-ordinal] digits={ordinal} width={width} height={height}");
                   symbols.push((parent,i,width,height));
               }
               if symbols.is_empty() { return layout_tree_with_text_impl(root, flat, w, h); }
@@ -487,7 +488,7 @@ jobs:
               var style=workload.split("-")[4];
               var wrap=workload.endsWith("-wrap");
               item.style.cssText=item.style.cssText+";list-style-type:"+style+(wrap ? ";width:36px" : "");
-              ol.setAttribute("start",wrap ? "12" : "1");
+              if (wrap) ol.style.cssText=ol.style.cssText+";counter-reset:list-item 11";
               item.appendChild(document.createTextNode("XX XX"));
               ol.appendChild(item);
               document.body.appendChild(ol);
@@ -598,7 +599,7 @@ jobs:
           def chrome_case(label,kind,wrap):
               html=root/(label+".html")
               override=";list-style-type:"+kind+(";width:36px" if wrap else "")
-              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}ol{margin:0;padding:0}#item{'+css+override+'}</style><ol start="'+('12' if wrap else '1')+'"><li id="item">XX XX</li></ol><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
+              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}ol{margin:0;padding:0}#item{'+css+override+'}</style><ol style="'+('counter-reset:list-item 11' if wrap else '')+'"><li id="item">XX XX</li></ol><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
               png=out/(label+"-chrome.png")
               dom=subprocess.check_output(common+["--user-data-dir="+str(root/(label+"-dom")),"--dump-dom",html.as_uri()],stderr=subprocess.DEVNULL,text=True,timeout=45)
               match=re.search(r'data-proof="([^"]+)"',dom)
@@ -625,8 +626,9 @@ jobs:
               raw=f.read_text()
               receipts=[x for line in raw.splitlines() if (x:=runner["parse_result_line"](line))]
               reasons=[l for l in raw.splitlines() if l.startswith("[layout-ng] fallback")]
+              ordinals=re.findall(r"\[ng-decimal-ordinal\] digits=(\d+)",raw)
               dumps=list(dest.glob("*.rgba"))
-              result=dict(exit=proc.returncode,receipts=receipts,reasons=reasons,placed=raw.count("[ng-outside-symbols] placed"),
+              result=dict(exit=proc.returncode,receipts=receipts,reasons=reasons,ordinals=ordinals,placed=raw.count("[ng-outside-symbols] placed"),
                           blocked=raw.count("[ng-only] blocked legacy solve"),
                           ng=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)))
               if len(dumps)==1 and receipts and receipts[-1].get("rect"):
@@ -651,6 +653,8 @@ jobs:
               marker_ok=ng_complete and covered and c["marker"]==browser["marker"]
               status=dict(ng_complete=ng_complete,chrome_rect_same=rect_ok,chrome_marker_pixels_same=marker_ok,
                           stock_rejected=b["blocked"]>0 and b["ng"]==0,
+                          ordinal_correct=set(c["ordinals"])==({"12"} if wrap else {"1"}),
+                          legacy_marker_ink=len(a.get("marker",{}).get("all_ink",[])),
                           chrome_marker_mask_same=ng_complete and covered and c["marker"]["all_ink"]==browser["marker"]["all_ink"],
                           candidate_rect=c["receipts"][-1].get("rect") if c["receipts"] else None,
                           chrome_rect=browser["rect"], chrome_marker_ink=len(browser["marker"]["all_ink"]),
@@ -661,7 +665,7 @@ jobs:
               (out/(label+".json")).write_text(json.dumps(dict(legacy=a,stock=b,candidate=c,chrome=browser,status=status),indent=2))
               print("ng_outside_symbol_case",label,json.dumps(status))
           (out/"ng-outside-symbol-matrix.json").write_text(json.dumps(verified,indent=2))
-          assert all(s["ng_complete"] and s["chrome_rect_same"] and s["chrome_marker_pixels_same"] and s["stock_rejected"] for s in verified.values()),verified
+          assert all(s["ng_complete"] and s["chrome_rect_same"] and s["chrome_marker_mask_same"] and s["ordinal_correct"] and s["stock_rejected"] for s in verified.values()),verified
           PY
       - uses: actions/upload-artifact@v4
         if: always()
