@@ -419,10 +419,15 @@ jobs:
                       || node.subtree_end != index + 1
                       || !matches!(node.kind, ComponentKind::Text { content } if !content.is_empty())
                       || style.display != Display::Inline || style.position != Position::Static
-                      || style.background.a == 0 || style.background_image.is_some()
-                      || style.border_width != 0.0 || style.border_styles.iter().any(Option::is_some)
+                      || style.background.a == 0
+                      || style.background_image.as_deref().is_some_and(|v| !v.eq_ignore_ascii_case("none"))
+                      || style.border_width != 0.0
+                      || [style.border_top_width, style.border_right_width, style.border_bottom_width, style.border_left_width]
+                          .into_iter().flatten().any(|v| v != 0.0)
+                      || style.border_styles.iter().flatten().any(|s| s.is_visible())
                       || flat[parent].style.display != Display::Block
                       || !inline::in_inline_container(flat, index) {
+                      eprintln!("[inline-bg-shape] rejected index={index} image={:?} borders={:?} widths={:?}", style.background_image, style.border_styles, [style.border_top_width,style.border_right_width,style.border_bottom_width,style.border_left_width]);
                       return None;
                   }
                   let mut s = style.clone();
@@ -432,7 +437,10 @@ jobs:
               if edits.is_empty() { return layout_tree_with_text_impl(root, flat, w, h); }
               // Original grouped paint metadata remains on the paint tree.
               let patched=run_in_patched(flat,&edits);
-              let (rects,fragments)=layout_tree_with_text_impl(root, &patched, w, h)?;
+              let Some((rects,fragments))=layout_tree_with_text_impl(root, &patched, w, h) else {
+                  eprintln!("[inline-bg-shape] inner NG rejected {} edited rows", edits.len());
+                  return None;
+              };
               for (index, _) in &edits {
                   let mut pieces=fragments.iter().filter(|f| f.index == *index);
                   if let Some(first)=pieces.next() {
