@@ -254,15 +254,19 @@ jobs:
           anchor="    if local_legacy && out.is_some() {\n"
           assert source.count(anchor)==1
           source=source.replace(anchor,anchor+"        audit_scoped_raw_paint(&flat, &results, viewport_w, viewport_h);\n")
-          anchor=") -> bool {\n    if !cache.splice_ok"
-          assert source.count(anchor)==1, anchor
-          source=source.replace(anchor,") -> bool {\n    if std::env::var_os(\"W3COS_MD_RAW_PAINT_PROBE\").is_some() { RAW_PLACEMENT.with(|v| *v.borrow_mut() = None); }\n    if !cache.splice_ok")
+          start=source.index("pub(super) fn try_splice(")
+          stop=source.index("fn text_metric_for_fresh",start)
+          scoped_commit=source[start:stop]
+          anchor=") -> bool {\n    if !cache.splice_owners_ok"
+          assert scoped_commit.count(anchor)==1, anchor
+          scoped_commit=scoped_commit.replace(anchor,") -> bool {\n    if std::env::var_os(\"W3COS_MD_RAW_PAINT_PROBE\").is_some() { RAW_PLACEMENT.with(|v| *v.borrow_mut() = None); }\n    if !cache.splice_owners_ok")
           anchor="        for id in shifted {\n            let id = NodeId::from_u32(id);"
-          assert source.count(anchor)==1, anchor
-          source=source.replace(anchor,"        for &id in &shifted {\n            let id = NodeId::from_u32(id);")
-          anchor="    });\n    cache.skip_projections = skip_projections;"
-          assert source.count(anchor)==1, anchor
-          source=source.replace(anchor,"        if std::env::var_os(\"W3COS_MD_RAW_PAINT_PROBE\").is_some() {\n            audit_raw_placement(dx, dy, &shifted, |id| {\n                let r = document.get_layout_rect(NodeId::from_u32(id));\n                [r.x, r.y, r.width, r.height]\n            });\n        }\n    });\n    cache.skip_projections = skip_projections;")
+          assert scoped_commit.count(anchor)==1, anchor
+          scoped_commit=scoped_commit.replace(anchor,"        for &id in &shifted {\n            let id = NodeId::from_u32(id);")
+          anchor="    });\n    if touches_owners {"
+          assert scoped_commit.count(anchor)==1, anchor
+          scoped_commit=scoped_commit.replace(anchor,"        if std::env::var_os(\"W3COS_MD_RAW_PAINT_PROBE\").is_some() {\n            audit_raw_placement(dx, dy, &shifted, |id| {\n                let r = document.get_layout_rect(NodeId::from_u32(id));\n                [r.x, r.y, r.width, r.height]\n            });\n        }\n    });\n    if touches_owners {")
+          source=source[:start]+scoped_commit+source[stop:]
           path.write_text(source)
           source = fixture.read_text()
           anchor="mdReplyTokens(makeRng(99)).slice(0, visible ? 4 : 25)"
