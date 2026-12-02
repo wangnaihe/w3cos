@@ -2619,7 +2619,7 @@ fn style_local_root_for(component: &Component, id: u32, own_width: bool) -> u32 
     style_local_root_at(component, id, own_width, path)
 }
 
-/// `W3COS_STYLE_ROOT_PATH=1|verify` (off by default): the class-toggle
+/// `W3COS_STYLE_ROOT_PATH` (on by default, `=0` off, `=verify`): the class-toggle
 /// relayout root climbs from the element's known style path (Blink walks
 /// the parent chain from the restyled object) instead of searching the
 /// whole box tree for it; `verify` searches anyway and compares the root.
@@ -2630,9 +2630,9 @@ fn style_root_path_mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("W3COS_STYLE_ROOT_PATH").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("verify") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
