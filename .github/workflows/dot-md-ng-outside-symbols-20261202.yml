@@ -474,8 +474,7 @@ jobs:
               item.style.cssText="display:list-item;list-style-position:outside;list-style-type:square;margin:24px 0 0 48px;width:112px;background:#ffffff;color:#b40a60;font:16px/1 w3cosrawanon";
               var style=workload.split("-")[4];
               var wrap=workload.endsWith("-wrap");
-              item.style.listStyleType=style;
-              if (wrap) item.style.width="36px";
+              item.style.cssText=item.style.cssText+";list-style-type:"+style+(wrap ? ";width:36px" : "");
               item.appendChild(document.createTextNode("XX XX"));
               document.body.appendChild(item);
               var r=item.getBoundingClientRect();
@@ -595,7 +594,7 @@ jobs:
               subprocess.run(common+["--user-data-dir="+str(root/(label+"-png")),"--screenshot="+str(png),html.as_uri()],stderr=subprocess.DEVNULL,check=True,timeout=45)
               img=Image.open(png).convert("RGBA")
               assert img.size==(1024,768),img.size
-              return dict(version=version,rect=proof[1:],font_sha256=hashlib.sha256(font_bytes).hexdigest(),marker=witness(img.getpixel,proof[1:]))
+              return dict(version=version,rect=proof[1:],font_sha256=hashlib.sha256(font_bytes).hexdigest(),marker=witness(lambda x,y: img.getpixel((x,y)),proof[1:]))
 
           def execute(label,workload,mode,symbols,strict):
               e=env.copy()
