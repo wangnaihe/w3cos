@@ -2838,9 +2838,11 @@ fn emit_w3ir_sync_symbol(
         let bundled = &symbol.bundled_name;
         // Capture accessors are page-local. Share one lazily refreshed map
         // between typed and boxed direct entries without freezing their live
-        // values.
+        // values. The map lives in the module's boxed ESM state, keyed by the
+        // address of a per-function marker static: a `thread_local!` per
+        // function cost every thread its static TLS even if it never ran it.
         output.push_str(&format!(
-            "    std::thread_local! {{ static __W3COS_DIRECT_CAPTURES_{bundled}: std::cell::RefCell<Option<(u32, std::rc::Rc<w3cos_core::AotCaptureMap>)>> = const {{ std::cell::RefCell::new(None) }}; }}\n    #[allow(dead_code, non_snake_case)]\n    fn {bundled}_direct_captures() -> std::rc::Rc<w3cos_core::AotCaptureMap> {{\n        let __w3cos_epoch = w3cos_core::page_arena::page_epoch();\n        let __w3cos_cached = __W3COS_DIRECT_CAPTURES_{bundled}.with(|cell| cell.borrow().as_ref().filter(|(epoch, _)| *epoch == __w3cos_epoch).map(|(_, captures)| std::rc::Rc::clone(captures)));\n        match __w3cos_cached {{ Some(captures) => captures, None => {{ let captures = std::rc::Rc::new({captures}); let retired = __W3COS_DIRECT_CAPTURES_{bundled}.with(|cell| cell.replace(Some((__w3cos_epoch, std::rc::Rc::clone(&captures))))); drop(retired); captures }} }}\n    }}\n"
+            "    #[allow(non_upper_case_globals)]\n    static __W3COS_DIRECT_SLOT_{bundled}: u8 = 0;\n    #[allow(dead_code, non_snake_case)]\n    fn {bundled}_direct_captures() -> std::rc::Rc<w3cos_core::AotCaptureMap> {{\n        let __w3cos_epoch = w3cos_core::page_arena::page_epoch();\n        let __w3cos_slot = std::ptr::addr_of!(__W3COS_DIRECT_SLOT_{bundled}) as usize;\n        let __w3cos_cached = __w3cos_esm_state(|state| state.direct_captures(__w3cos_slot, __w3cos_epoch));\n        match __w3cos_cached {{ Some(captures) => captures, None => {{ let captures = std::rc::Rc::new({captures}); let retired = __w3cos_esm_state(|state| state.set_direct_captures(__w3cos_slot, __w3cos_epoch, std::rc::Rc::clone(&captures))); drop(retired); captures }} }}\n    }}\n"
         ));
     }
     if let Some(arity) = typed_arity {
