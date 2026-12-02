@@ -55,16 +55,18 @@ LEGACY_LAYOUT_NG_OFF_CHECKSUMS = (
 )
 
 # Same four fields, measured on GitHub ubuntu-latest rather than the box.
-# aot-port residual after syncing main #431-#433 (PR #435 head 989f5753):
-# run 42543927882 job 128924728693, explicit W3COS_LAYOUT_NG=0 lane. Differs
-# from main's 7f1c12dc runner tuple because aot-port carries additional
-# layout/runtime surface; keep the box LEGACY_LAYOUT_NG_OFF_CHECKSUMS tuple
-# unchanged. They are not a substitute for the box tuple above.
+# The aot-port tree d7fb89d9 (this sync; identical to #498) matched the
+# previous tuple on run 46754204779 job 143025196502 (2026-12-01). The next
+# ubuntu-latest image moved host text metrics on that same tree: legacy
+# incremental text height 377.60004 -> 243.20001. Run 46790531567 job
+# 143151530671 (2026-12-02, explicit W3COS_LAYOUT_NG=0) recorded the tuple
+# below. The box LEGACY_LAYOUT_NG_OFF_CHECKSUMS tuple stays unchanged.
+# These runner numbers are not a substitute for that box tuple.
 RUNNER_LEGACY_BASELINE_CHECKSUMS = (
-    (("style_layout", "layout_checksum"), 18321946508132),
-    (("startup", "child", "layout_checksum"), 31632136300),
-    (("startup", "child", "checksum"), 153009029),
-    (("paint_scroll", "checksum"), 1818919221),
+    (("style_layout", "layout_checksum"), 18293299821412),
+    (("startup", "child", "layout_checksum"), 31626760300),
+    (("startup", "child", "checksum"), 148987570),
+    (("paint_scroll", "checksum"), 1786487407),
 )
 
 
