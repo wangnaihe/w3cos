@@ -463,21 +463,25 @@ jobs:
           source=fixture.read_text()
           a='    else if (workload === "md-ng-only-control") runNgOnlyControl();'
           assert source.count(a)==1
-          source=source.replace(a,a+'\n    else if (workload === "md-ng-list-symbol") runNgListSymbol();')
+          source=source.replace(a,a+'\n    else if (workload.startsWith("md-ng-list-symbol-")) runNgListSymbol(workload);')
           a='function runNgOnlyControl() {'
           assert source.count(a)==1
-          source=source.replace(a,'''function runNgListSymbol() {
+          source=source.replace(a,'''function runNgListSymbol(workload) {
               resetPage();
               check(window.__w3cosMdAnonFont(),"Ahem font available");
               document.body.style.cssText="margin:0;background:#ffffff";
               var item=document.createElement("div");
               item.style.cssText="display:list-item;list-style-position:outside;list-style-type:square;margin:24px 0 0 48px;width:112px;background:#ffffff;color:#b40a60;font:16px/1 w3cosrawanon";
+              var style=workload.split("-")[4];
+              var wrap=workload.endsWith("-wrap");
+              item.style.listStyleType=style;
+              if (wrap) item.style.width="36px";
               item.appendChild(document.createTextNode("XX XX"));
               document.body.appendChild(item);
               var r=item.getBoundingClientRect();
-              check(r.x===48 && r.width===112,"list item geometry");
+              check(r.x===48 && r.width===(wrap ? 36 : 112),"list item geometry");
               check(window.__w3cosMdCpuFrame(0)===1024*768*4,"real list symbol RGBA");
-              emit({workload:"md-ng-list-symbol", rect:[r.x,r.y,r.width,r.height]});
+              emit({workload:workload, rect:[r.x,r.y,r.width,r.height]});
           }
           '''+a)
           fixture.write_text(source)
@@ -557,40 +561,45 @@ jobs:
           assert chrome, "no hosted Chromium browser"
           font_bytes=(repo/"crates/w3cos-runtime/src/layout_ng/testdata/Ahem.ttf").read_bytes()
           css=re.search(r'item.style.cssText="([^"]+)";',fixture.read_text())[1]
-          html=root/"ng-square-reference.html"
-          html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}#item{'+css+'}</style><div id="item">XX XX</div><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
           version=subprocess.check_output([chrome,"--version"],text=True).strip()
-          png=out/"chrome-square-reference.png"
           common=[chrome,"--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--window-size=1024,768","--force-device-scale-factor=1","--virtual-time-budget=3000"]
-          dom=subprocess.check_output(common+["--user-data-dir="+str(root/"chrome-proof-dom"),"--dump-dom",html.as_uri()],stderr=subprocess.DEVNULL,text=True,timeout=45)
           import html as html_module
-          (out/"chrome-square-reference-dom.txt").write_text(dom.split("<body",1)[1].split(">",1)[0])
-          match=re.search(r'data-proof="([^"]+)"',dom)
-          assert match, dom[-1000:]
-          proof=json.loads(html_module.unescape(match[1]))
-          assert proof[0]=="loaded",proof
-          subprocess.run(common+["--user-data-dir="+str(root/"chrome-proof-png"),"--screenshot="+str(png),html.as_uri()],stderr=subprocess.DEVNULL,check=True,timeout=45)
-          img=Image.open(png).convert("RGBA")
-          assert img.size==(1024,768),img.size
 
-          def witness(pixel):
+          def witness(pixel, rect):
+              # Read only the expected first-line marker corridor. The native
+              # canvas outside the body is dark, unlike a Chrome screenshot.
+              # Compare exact color plus full shape against separately emitted
+              # background pixels within the corridor; no background whitening.
               colors=collections.Counter()
-              xy=[]
-              for y in range(24,48):
-                  for x in range(48):
+              target=[]
+              all_ink=[]
+              for y in range(int(rect[1]),int(rect[1])+16):
+                  for x in range(int(rect[0])):
                       p=tuple(pixel(x,y))
                       if p!=(255,255,255,255):
                           colors[','.join(map(str,p))]+=1
-                          xy.append((x,y))
-              box=None if not xy else [min(x for x,y in xy),min(y for x,y in xy),max(x for x,y in xy),max(y for x,y in xy)]
-              return dict(bounds=box,total=len(xy),colors=dict(colors),points=xy)
-          browser=dict(version=version,rect=proof[1:],font_sha256=hashlib.sha256(font_bytes).hexdigest(),marker=witness(lambda x,y:img.getpixel((x,y))))
-          (out/"chrome-square-reference.json").write_text(json.dumps(browser,indent=2))
-          print("isolated_chromium_square",json.dumps({**browser, "marker":{k:v for k,v in browser["marker"].items() if k!="points"}}))
+                          all_ink.append((x,y))
+                      if p==(180,10,96,255): target.append((x,y))
+              return dict(target=target,all_ink=all_ink,colors=dict(colors))
 
-          def execute(label,mode,symbols,strict):
+          def chrome_case(label,kind,wrap):
+              html=root/(label+".html")
+              override=";list-style-type:"+kind+(";width:36px" if wrap else "")
+              html.write_text('<!doctype html><meta charset=utf-8><style>@font-face{font-family:w3cosrawanon;src:url(data:font/ttf;base64,'+base64.b64encode(font_bytes).decode()+')}body{margin:0;background:#ffffff}#item{'+css+override+'}</style><div id="item">XX XX</div><script>document.fonts.ready.then(()=>{const item=document.getElementById("item"), r=item.getBoundingClientRect(), face=[...document.fonts][0]; document.body.dataset.proof=JSON.stringify([face.status,r.x,r.y,r.width,r.height]);})</'+'script>')
+              png=out/(label+"-chrome.png")
+              dom=subprocess.check_output(common+["--user-data-dir="+str(root/(label+"-dom")),"--dump-dom",html.as_uri()],stderr=subprocess.DEVNULL,text=True,timeout=45)
+              match=re.search(r'data-proof="([^"]+)"',dom)
+              assert match,dom[-1000:]
+              proof=json.loads(html_module.unescape(match[1]))
+              assert proof[0]=="loaded",proof
+              subprocess.run(common+["--user-data-dir="+str(root/(label+"-png")),"--screenshot="+str(png),html.as_uri()],stderr=subprocess.DEVNULL,check=True,timeout=45)
+              img=Image.open(png).convert("RGBA")
+              assert img.size==(1024,768),img.size
+              return dict(version=version,rect=proof[1:],font_sha256=hashlib.sha256(font_bytes).hexdigest(),marker=witness(img.getpixel,proof[1:]))
+
+          def execute(label,workload,mode,symbols,strict):
               e=env.copy()
-              e.update(W3COS_PERF_WORKLOAD="md-ng-list-symbol",W3COS_LAYOUT_NG=mode,W3COS_LAYOUT_NG_TRACE="1")
+              e.update(W3COS_PERF_WORKLOAD=workload,W3COS_LAYOUT_NG=mode,W3COS_LAYOUT_NG_TRACE="1")
               e.pop("W3COS_MD_RAW_PAINT_PROBE",None)
               dest=root/label
               dest.mkdir()
@@ -607,29 +616,38 @@ jobs:
               result=dict(exit=proc.returncode,receipts=receipts,reasons=reasons,placed=raw.count("[ng-outside-symbols] placed"),
                           blocked=raw.count("[ng-only] blocked legacy solve"),
                           ng=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)))
-              if len(dumps)==1:
+              if len(dumps)==1 and receipts and receipts[-1].get("rect"):
                   frame=dumps[0].read_bytes()
                   assert len(frame)==1024*768*4
-                  result.update(sha256=hashlib.sha256(frame).hexdigest(),marker=witness(lambda x,y:frame[(y*1024+x)*4:(y*1024+x+1)*4]))
+                  result.update(sha256=hashlib.sha256(frame).hexdigest(),marker=witness(lambda x,y:frame[(y*1024+x)*4:(y*1024+x+1)*4],receipts[-1]["rect"]))
                   Image.frombytes("RGBA",(1024,768),frame).crop((0,0,170,70)).save(out/(label+"-crop.png"))
               return result
-          a=execute("list-legacy","0",False,False)
-          b=execute("list-stock-strict","1",False,True)
-          c=execute("list-candidate-strict","1",True,True)
-          assert a["exit"]==0 and a["marker"] and b["blocked"]>0 and b["ng"]==0,(a,b)
-          assert a["receipts"][-1]["status"]=="ok",a
-          ng_complete=bool(c["exit"]==0 and c["ng"]>0 and c["placed"]>0 and c["blocked"]==0
-                           and c["receipts"] and c["receipts"][-1]["status"]=="ok")
-          rect_ok=ng_complete and c["receipts"][-1]["rect"]==browser["rect"]
-          marker_ok=ng_complete and browser["marker"]["total"]>0 and c["marker"]["points"]==browser["marker"]["points"]
-          status=dict(ng_complete=ng_complete,chrome_rect_same=rect_ok,chrome_marker_mask_same=marker_ok,
-                      legacy_frame_same=ng_complete and c.get("sha256")==a.get("sha256"),
-                      candidate_marker_bounds=c.get("marker",{}).get("bounds"),chrome_marker_bounds=browser["marker"]["bounds"],
-                      legacy_marker_bounds=a["marker"]["bounds"],candidate_rect=c["receipts"][-1].get("rect") if c["receipts"] else None,
-                      chrome_rect=browser["rect"],legacy_rect=a["receipts"][-1]["rect"])
-          (out/"ng-outside-symbols.json").write_text(json.dumps(dict(legacy=a,stock=b,candidate=c,chrome=browser,status=status),indent=2))
-          print("ng_outside_symbol_oracle",json.dumps(status))
-          assert ng_complete and rect_ok and marker_ok,status
+
+          verified={}
+          for kind,wrap in (("square",False),("square",True),("disc",False),("circle",False)):
+              label=kind+("-wrap" if wrap else "-one")
+              workload="md-ng-list-symbol-"+label
+              browser=chrome_case(label,kind,wrap)
+              a=execute(label+"-legacy",workload,"0",False,False)
+              b=execute(label+"-stock-strict",workload,"1",False,True)
+              c=execute(label+"-candidate-strict",workload,"1",True,True)
+              ng_complete=bool(c["exit"]==0 and c["ng"]>0 and c["placed"]>0 and c["blocked"]==0
+                               and c["receipts"] and c["receipts"][-1]["status"]=="ok")
+              rect_ok=ng_complete and c["receipts"][-1]["rect"]==browser["rect"]
+              covered=bool(browser["marker"]["all_ink"])
+              marker_ok=ng_complete and covered and c["marker"]==browser["marker"]
+              status=dict(ng_complete=ng_complete,chrome_rect_same=rect_ok,chrome_marker_pixels_same=marker_ok,
+                          stock_rejected=b["blocked"]>0 and b["ng"]==0,
+                          candidate_rect=c["receipts"][-1].get("rect") if c["receipts"] else None,
+                          chrome_rect=browser["rect"], chrome_marker_ink=len(browser["marker"]["all_ink"]),
+                          candidate_marker_ink=len(c.get("marker",{}).get("all_ink",[])),
+                          legacy_rect=a["receipts"][-1].get("rect") if a["receipts"] else None,
+                          legacy_frame_same=ng_complete and a.get("sha256")==c.get("sha256"))
+              verified[label]=status
+              (out/(label+".json")).write_text(json.dumps(dict(legacy=a,stock=b,candidate=c,chrome=browser,status=status),indent=2))
+              print("ng_outside_symbol_case",label,json.dumps(status))
+          (out/"ng-outside-symbol-matrix.json").write_text(json.dumps(verified,indent=2))
+          assert all(s["ng_complete"] and s["chrome_rect_same"] and s["chrome_marker_pixels_same"] and s["stock_rejected"] for s in verified.values()),verified
           PY
       - uses: actions/upload-artifact@v4
         if: always()
