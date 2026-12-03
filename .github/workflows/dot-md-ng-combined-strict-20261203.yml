@@ -663,7 +663,7 @@ jobs:
 
           env.update(W3COS_LAYOUT_NG_TRACE="1",W3COS_TEST_REQUIRE_LAYOUT_NG="1",W3COS_MD_HISTORY_SIZE="200")
           env.pop("W3COS_MD_RAW_PAINT_PROBE",None)
-          def strict(label,workload,combined=False):
+          def strict(label,workload,combined=False,fresh=False,legacy=False):
               e=env.copy()
               e["W3COS_PERF_WORKLOAD"]=workload
               frames=root/("frames-"+label)
@@ -671,6 +671,12 @@ jobs:
               e["W3COS_MD_FRAME_DIR"]=str(frames)
               e["W3COS_MD_POST_SCROLL_CAPTURE"]="1"
               if combined: e["W3COS_TEST_RICH_NG_COMBINED"]="1"
+              if fresh:
+                  e["W3COS_MD_FORCE_FRESH"]="1"
+                  e.pop("W3COS_MD_PAINT_REPLAY",None)
+              if legacy:
+                  e["W3COS_LAYOUT_NG"]="0"
+                  e.pop("W3COS_TEST_REQUIRE_LAYOUT_NG",None)
               f=out/(label+".log")
               with f.open("w") as p:
                   proc=subprocess.run([str(binary)],env=e,stdout=p,stderr=subprocess.STDOUT,timeout=450)
@@ -679,20 +685,57 @@ jobs:
               reasons=sorted(set(l for l in raw.splitlines() if l.startswith("[layout-ng] fallback")))
               blocks=[l for l in raw.splitlines() if l.startswith("[ng-only] blocked legacy solve")]
               shape=list(dict.fromkeys(l for l in raw.splitlines() if l.startswith("[combo]")))
-              hashes={p.stem:hashlib.sha256(p.read_bytes()).hexdigest() for p in frames.glob("*.rgba")}
+              images={}
+              for p in frames.glob("*.rgba"):
+                  data=p.read_bytes()
+                  assert len(data)==1024*768*4,(label,p.stat().st_size)
+                  i=int(p.stem)
+                  assert i not in images,(label,i)
+                  images[i]=data
+              hashes={i:hashlib.sha256(data).hexdigest() for i,data in images.items()}
+              visible={}
+              for i,data in images.items():
+                  if i<100 or i-100 not in images: continue
+                  before=images[i-100]
+                  rows=[y for y in range(768) if before[y*4096:(y+1)*4096]!=data[y*4096:(y+1)*4096]]
+                  visible[i-100]=dict(count=len(rows),first=min(rows,default=None),last=max(rows,default=None))
               return dict(exit=proc.returncode,receipts=receipts,fallback_reasons=reasons,blocked=len(blocks),shapes=shape,frames=hashes,
-                          ng_returns=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)))
+                          ng_returns=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)),visible=visible,
+                          legacy_returns=len(re.findall(r"\[md-route\] \d+ whole_legacy_return \d+ \d+",raw)))
+          workload="md-frame-timed-append-geometry-first"
           control=strict("strict-simple","md-ng-only-control")
-          stock=strict("strict-rich","md-frame-timed-append-geometry-first")
-          combo=strict("combined-rich","md-frame-timed-append-geometry-first",True)
-          (out/"ng-combined-strict.json").write_text(json.dumps(dict(control=control,stock=stock,combo=combo),indent=2))
+          stock=strict("strict-rich",workload)
+          retained=strict("combined-retained",workload,True)
+          rebuilt=strict("combined-rebuilt",workload,True,True)
+          legacy=strict("independent-legacy",workload,False,True,True)
+          cases=dict(control=control,stock=stock,retained=retained,rebuilt=rebuilt,legacy=legacy)
+          def receipt(case):
+              matches=[r for r in case["receipts"] if r.get("status")=="ok" and r.get("chunks")==25]
+              return matches[0] if len(matches)==1 else {}
           def summary(x):
-              return dict(exit=x["exit"],reasons=x["fallback_reasons"],blocked=x["blocked"],shapes=x["shapes"][:32],ng=x["ng_returns"],frames=len(x["frames"]),
-                          result=[dict(status=r.get("status"),error=r.get("error"),chunks=r.get("chunks"),clamp=r.get("clamp_errors")) for r in x["receipts"]])
-          print("ng_combined_strict_summary",json.dumps({k:summary(v) for k,v in (("control",control),("stock",stock),("combo",combo))}))
-          assert control["ng_returns"]>0 and control["blocked"]==0 and stock["blocked"]>0, (control,stock)
-          assert combo["shapes"],"combined experimental route did not run"
-          assert combo["blocked"]==0 and combo["ng_returns"]>0 and len(combo["frames"])>=26 and any(r["status"]=="ok" and r.get("chunks")==25 and r.get("clamp_errors")==0 for r in combo["receipts"]),summary(combo)
+              r=receipt(x)
+              moves=[i for i,(a,b) in enumerate(zip(r.get("before_setter",[]),r.get("scroll_trajectory",[])),1) if a!=b[1]]
+              expected=set(range(26))|{i+100 for i in moves}
+              visible=x["visible"]
+              valid=bool(r) and len(r["before_setter"])==len(r["scroll_trajectory"])==25 and r["clamp_errors"]==0 and r["post_scroll_indices"]==moves and set(x["frames"])==expected and r["stream_frames"]==25+len(moves)
+              return dict(exit=x["exit"],reasons=x["fallback_reasons"],blocked=x["blocked"],shapes=x["shapes"][:16],ng=x["ng_returns"],frames=len(x["frames"]),movement=moves,valid=valid,visible=visible,
+                          result=[dict(status=r.get("status"),error=r.get("error")) for r in x["receipts"]])
+          comparable=("checksum","before_setter","before_scroll","scroll_trajectory","post_scroll_indices","history_height","clamp_errors")
+          findings={k:summary(v) for k,v in cases.items()}
+          for name,a,b in (("retained_vs_rebuilt",retained,rebuilt),("rebuilt_vs_legacy",rebuilt,legacy)):
+              ar,br=receipt(a),receipt(b)
+              findings[name]=dict(
+                  differences=[k for k in comparable if ar.get(k)!=br.get(k)],
+                  common_equal=[i for i,h in a["frames"].items() if b["frames"].get(i)==h],
+                  common_different=[i for i,h in a["frames"].items() if i in b["frames"] and b["frames"][i]!=h],
+                  only_a=sorted(set(a["frames"])-set(b["frames"])),only_b=sorted(set(b["frames"])-set(a["frames"])))
+          (out/"ng-combined-parity.json").write_text(json.dumps(dict(cases=cases,findings=findings),indent=2))
+          print("ng_combined_parity_summary",json.dumps(findings))
+          assert control["ng_returns"]>0 and control["blocked"]==0 and stock["blocked"]>0
+          assert all(findings[k]["valid"] and not findings[k]["blocked"] and findings[k]["ng"]>0 for k in ("retained","rebuilt")),findings
+          assert findings["legacy"]["valid"] and legacy["ng_returns"]==0,findings
+          parity=findings["retained_vs_rebuilt"]
+          assert not any(parity[k] for k in ("differences","common_different","only_a","only_b")),parity
           PY
       - uses: actions/upload-artifact@v4
         if: always()
