@@ -183,7 +183,12 @@ impl ExportBinding {
 
 #[derive(Clone)]
 struct ModuleRecord {
-    exports: HashMap<String, ExportBinding>,
+    exports: RefCell<HashMap<String, ExportBinding>>,
+    /// Builds `exports` on first use. Generated modules register their
+    /// export table lazily: most records are only ever reached through
+    /// static Rust paths, so the per-export getter/setter functions would
+    /// otherwise be allocated once per module per thread for nothing.
+    deferred_exports: Cell<Option<fn() -> HashMap<String, ExportBinding>>>,
     evaluator: Option<Value>,
     namespace: RefCell<Option<Value>>,
     native: bool,
@@ -197,6 +202,15 @@ enum EvaluationState {
     Evaluating,
     Evaluated,
     Failed,
+}
+
+impl ModuleRecord {
+    fn exports(&self) -> std::cell::Ref<'_, HashMap<String, ExportBinding>> {
+        if let Some(build) = self.deferred_exports.take() {
+            *self.exports.borrow_mut() = build();
+        }
+        self.exports.borrow()
+    }
 }
 
 thread_local! {
@@ -249,18 +263,46 @@ pub fn register_runtime(
     register_with_kind(specifier, exports, evaluator, false);
 }
 
+/// Like [`register`], but the export table is built by `exports` the first
+/// time the record's exports are read (`export`, `export_names`,
+/// `namespace`).
+pub fn register_deferred(
+    specifier: impl Into<String>,
+    exports: fn() -> HashMap<String, ExportBinding>,
+    evaluator: Option<Value>,
+) {
+    insert_record(
+        specifier.into(),
+        HashMap::new(),
+        Some(exports),
+        evaluator,
+        true,
+    );
+}
+
 fn register_with_kind(
     specifier: impl Into<String>,
     exports: HashMap<String, ExportBinding>,
     evaluator: Option<Value>,
     native: bool,
 ) {
-    let specifier = canonical_specifier(&specifier.into());
+    insert_record(specifier.into(), exports, None, evaluator, native);
+}
+
+fn insert_record(
+    specifier: String,
+    exports: HashMap<String, ExportBinding>,
+    deferred_exports: Option<fn() -> HashMap<String, ExportBinding>>,
+    evaluator: Option<Value>,
+    native: bool,
+) {
+    let specifier = canonical_specifier(&specifier);
     MODULES.with(|modules| {
         modules.borrow_mut().insert(
             specifier,
             ModuleRecord {
-                exports,
+                exports: RefCell::new(exports),
+                deferred_exports: Cell::new(deferred_exports),
                 evaluator,
                 namespace: RefCell::new(None),
                 native,
@@ -307,8 +349,7 @@ pub fn export(specifier: &str, name: &str) -> Option<ExportBinding> {
         modules
             .borrow()
             .get(&specifier)
-            .and_then(|record| record.exports.get(name))
-            .cloned()
+            .and_then(|record| record.exports().get(name).cloned())
     })
 }
 
@@ -320,7 +361,7 @@ pub fn export_names(specifier: &str, include_default: bool) -> Vec<String> {
             return Vec::new();
         };
         let mut names = record
-            .exports
+            .exports()
             .keys()
             .filter(|name| include_default || name.as_str() != "default")
             .cloned()
@@ -339,10 +380,13 @@ pub fn namespace(specifier: &str) -> Option<Value> {
             return Some(namespace);
         }
         let namespace = Value::object(HashMap::new());
-        let mut exports: Vec<_> = record.exports.iter().collect();
+        let mut exports: Vec<_> = record
+            .exports()
+            .iter()
+            .map(|(name, binding)| (name.clone(), binding.clone()))
+            .collect();
         exports.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (name, binding) in exports {
-            let binding = binding.clone();
             namespace.set_property(
                 &format!("__w3cos_getter_{name}"),
                 Value::function(move |_, _| binding.read()),
@@ -755,6 +799,53 @@ mod tests {
         unregister("https://cdn.example.test/assets/counter.js");
         assert!(!contains("https://cdn.example.test/assets/counter.js"));
         assert!(!contains("app:///counter.js"));
+        clear();
+    }
+
+    #[test]
+    fn deferred_exports_are_built_once_on_first_read() {
+        thread_local! {
+            static BUILDS: Cell<u32> = const { Cell::new(0) };
+        }
+        fn build() -> HashMap<String, ExportBinding> {
+            BUILDS.with(|builds| builds.set(builds.get() + 1));
+            HashMap::from([
+                (
+                    "b".into(),
+                    ExportBinding::new(
+                        Value::function(|_, _| Value::Number(2.0)),
+                        Value::Undefined,
+                    ),
+                ),
+                (
+                    "a".into(),
+                    ExportBinding::new(
+                        Value::function(|_, _| Value::Number(1.0)),
+                        Value::Undefined,
+                    ),
+                ),
+            ])
+        }
+        clear();
+        register_deferred("app:///lazy.js", build, None);
+        assert!(contains("app:///lazy.js"));
+        assert!(contains_native("app:///lazy.js"));
+        evaluate("app:///lazy.js").unwrap();
+        assert_eq!(
+            BUILDS.with(Cell::get),
+            0,
+            "registration and evaluation stay lazy"
+        );
+        assert_eq!(export_names("app:///lazy.js", true), ["a", "b"]);
+        assert_eq!(
+            export("app:///lazy.js", "b").unwrap().read(),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            namespace("app:///lazy.js").unwrap().get_property("a"),
+            Value::Number(1.0)
+        );
+        assert_eq!(BUILDS.with(Cell::get), 1);
         clear();
     }
 
