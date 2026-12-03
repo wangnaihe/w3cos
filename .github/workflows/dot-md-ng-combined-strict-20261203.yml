@@ -1,4 +1,4 @@
-name: Trace admission of the guarded LayoutNG space candidate
+name: Verify the full shared-font stream with guarded LayoutNG spaces
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -457,7 +457,7 @@ jobs:
           assert source.count(a)==1
           source=source.replace(a,a+'\n    else if (workload === "md-history-font-oracle") runMdStream("append", true, "history-font-oracle");')
           assert source.count('frameOrder === "history-oracle"')==1
-          source=source.replace('frameOrder === "history-oracle"','frameOrder === "history-oracle" || sameFont')
+          source=source.replace('frameOrder === "history-oracle"','frameOrder === "history-oracle" || frameOrder === "history-font-oracle"')
           assert source.count('if(k<4) inspect')==1
           source=source.replace('if(k<4) inspect','if(k<4 || k===60 || k===61) inspect')
           assert source.count('container_style:styleOf(chat)')==1
@@ -504,6 +504,12 @@ jobs:
           a='    else if (workload === "md-history-oracle") runMdStream("append", true, "history-oracle");'
           assert source.count(a)==1
           source=source.replace(a,a+'\n    else if (workload.startsWith("md-line-") || workload.startsWith("md-space-")) runMdStream("append", true, "history-oracle");')
+          a='    else if (workload === "md-frame-timed-append-geometry-first") runMdStream("append", true, "geometry-first");'
+          assert source.count(a)==1
+          source=source.replace(a,a+'\n    else if (workload === "md-rich-stream-ahem") runMdStream("append", true, "geometry-first");')
+          a='        frame_order: frameOrder || "none",'
+          assert source.count(a)==1
+          source=source.replace(a,a+'\n        bundled_history_font: sameFont,')
           fixture.write_text(source)
           ng=repo/"crates/w3cos-runtime/src/layout_ng/mod.rs"
           source=ng.read_text()
@@ -749,11 +755,6 @@ jobs:
                               let word=if allow_trailing { tail.strip_suffix(' ').unwrap_or(tail) } else { tail };
                               !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric())
                           });
-                          eprintln!("[ng-space-gate] cols={} avail={} pres={} reorder={} fragments={} floats={} dir_ltr={} normal_container={} normal_word={} static_word={} one_space={} trailing_space={} tail_alpha={} terminal_ascii_punct={} tail_px={:?}",
-                              line_width(&items,&current), available, preserve, reorder, fragments, floats.is_some(), container.direction==TextDirection::Ltr,
-                              container.white_space==WhiteSpace::Normal,word_style.white_space==WhiteSpace::Normal,word_style.position==Position::Static,
-                              text.starts_with(' ') && !text[1..].starts_with(' '),item.ends_space,tail.is_some(),text.as_bytes().last().is_some_and(u8::is_ascii_punctuation),
-                              text.strip_prefix(' ').map(|w| max_content_width(w,word_style)));
                           if !preserve && !reorder && !fragments && floats.is_none()
                               && container.direction == TextDirection::Ltr
                               && container.white_space == WhiteSpace::Normal && word_style.white_space == WhiteSpace::Normal
@@ -859,7 +860,7 @@ jobs:
               e=env.copy()
               e["W3COS_PERF_WORKLOAD"]=workload
               e["W3COS_TEST_NATIVE_FONT_IDENTITY"]="1"
-              if label.startswith(("fixed-","fixed2-")): e["W3COS_TEST_NG_SPACE_FIX"]="2" if label.startswith("fixed2-") else "1"
+              if label.startswith("fixed2-"): e["W3COS_TEST_NG_SPACE_FIX"]="2"
               else: e.pop("W3COS_TEST_NG_SPACE_FIX",None)
               frames=root/("frames-"+label)
               frames.mkdir()
@@ -895,161 +896,48 @@ jobs:
                   rows=[y for y in range(768) if before[y*4096:(y+1)*4096]!=data[y*4096:(y+1)*4096]]
                   visible[i-100]=dict(count=len(rows),first=min(rows,default=None),last=max(rows,default=None))
               return dict(exit=proc.returncode,receipts=receipts,fallback_reasons=reasons,blocked=len(blocks),shapes=shape,frames=hashes,
+                          space_fix_hits=sum(l.startswith("[ng-space-fix]") for l in raw.splitlines()),
                           ng_returns=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)),visible=visible,
                           legacy_returns=len(re.findall(r"\[md-route\] \d+ whole_legacy_return \d+ \d+",raw)))
-          summary={}
-          env["W3COS_TEST_NG_SPACE_TRACE"]="1"
-          def checked(variant,label):
-              tag=variant+"-"+label
-              native=strict(tag,"md-space-"+label,variant!="legacy",True,variant=="legacy")
-              raw=(out/(tag+".log")).read_text()
-              trail=[l for l in raw.splitlines() if l.startswith(("[ng-space]","[ng-space-fix]","[ng-space-gate]"))]
-              ok=(native["exit"]==0 and native["blocked"]==0 and native["legacy_returns"]==0 and
-                  native["ng_returns"]>0 and len(native["receipts"])==1 and set(native["frames"])=={0})
-              return dict(ok=ok,native=native,trace=trail[:20],fixed_hits=sum(l.startswith("[ng-space-fix]") for l in trail))
-          for label in ("0-1-all-ahem","1-2-1-base","1-2-1-ahem","1-2-all-ahem","0-200-all-base","0-200-all-ahem"):
-              cases={v:checked(v,label) for v in ("stock","fixed","fixed2")}
-              summary[label]=cases
-              (out/"ng-space-candidate.json").write_text(json.dumps(summary,indent=2))
-              print("ng_space_candidate",label,json.dumps({k:{**{q:v[q] for q in ("ok","fixed_hits")},"returns":v["native"]["ng_returns"],"blocked":v["native"]["blocked"],"reasons":v["native"]["fallback_reasons"],"frames":v["native"]["frames"],"trace":v["trace"][:2]} for k,v in cases.items()}))
-          for label in ("0-1-all-ahem","1-2-1-base","0-200-all-base"):
-              stock=summary[label]["stock"]
-              for v in ("fixed","fixed2"):
-                  fixed=summary[label][v]
-                  assert stock["ok"] and fixed["ok"] and fixed["fixed_hits"]==0,(label,stock,fixed)
-                  assert stock["native"]["frames"]==fixed["native"]["frames"],label
-          witness=summary["1-2-1-ahem"]
-          assert witness["stock"]["native"]["blocked"]>0 and witness["stock"]["native"]["ng_returns"]==0
-          assert any(":leading-space" in q for q in witness["stock"]["native"]["fallback_reasons"])
-          browserh=root/"rich-chrome-harness.mjs"
-          browserh.write_text(r'''
-          import fs from "node:fs/promises";
-          import { spawn } from "node:child_process";
-          import path from "node:path";
-          const [exe,profile,fixture,out,flavor,fontPath,workload] = process.argv.slice(2);
-          const chrome=spawn(exe,["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--no-first-run","--disable-background-networking","--hide-scrollbars","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:"ignore"});
-          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-          let socket;
-          try {
-            let port;
-            for(let i=0;i<200&&!port;i++){
-              try{port=(await fs.readFile(path.join(profile,"DevToolsActivePort"),"utf8")).split("\n")[0]}catch{}
-              if(!port) await sleep(50);
-            }
-            if(!port) throw Error("isolated Chrome did not start");
-            const targets=await (await fetch("http://127.0.0.1:"+port+"/json/list")).json();
-            const page=targets.find(t=>t.type==="page");
-            if(!page) throw Error("fresh Chrome has no page");
-            socket=new WebSocket(page.webSocketDebuggerUrl);
-            await new Promise((yes,no)=>{socket.addEventListener("open",yes,{once:true});socket.addEventListener("error",no,{once:true});});
-            let next=0;
-            const pending=new Map(), shots=[], results=[];
-            const cdp=(method,params={})=>new Promise((ok,bad)=>{let id=++next;pending.set(id,{ok,bad});socket.send(JSON.stringify({id,method,params}));});
-            socket.addEventListener("message",e=>{
-              const m=JSON.parse(e.data);
-              if(m.id) {
-                const p=pending.get(m.id);
-                if(!p) return;
-                pending.delete(m.id);
-                if(m.error) p.bad(Error(JSON.stringify(m.error))); else p.ok(m.result);
-                return;
-              }
-              if(m.method==="Runtime.consoleAPICalled"){
-                const t=m.params.args[0]?.value;
-                if(typeof t==="string" && t.startsWith("W3COS_PERF_RESULT ")) results.push(JSON.parse(t.slice(18)));
-                return;
-              }
-              if(m.method==="Runtime.bindingCalled" && m.params.name==="__mdScreenshot"){
-                const index=Number(m.params.payload);
-                void (async()=>{
-                  try {
-                    if(!Number.isInteger(index)||shots.includes(index)) throw Error("invalid screenshot index "+index);
-                    const shot=await cdp("Page.captureScreenshot",{format:"png",fromSurface:true,captureBeyondViewport:false});
-                    await fs.writeFile(path.join(out,String(index)+".png"),Buffer.from(shot.data,"base64"));
-                    shots.push(index);
-                    await cdp("Runtime.evaluate",{expression:"window.__mdAck("+index+",true)"});
-                  } catch(e) {
-                    await cdp("Runtime.evaluate",{expression:"window.__mdAck("+index+",false,"+JSON.stringify(String(e))+")"});
-                  }
-                })();
-              }
-            });
-            await cdp("Runtime.enable");
-            await cdp("Page.enable");
-            await cdp("Emulation.setDeviceMetricsOverride",{width:1024,height:768,deviceScaleFactor:1,mobile:false});
-            await cdp("Runtime.addBinding",{name:"__mdScreenshot"});
-            const bootstrap="\nconst waiters=new Map();\nwindow.__mdAck=(i,ok,error)=>{const p=waiters.get(i); if(p){ waiters.delete(i); ok?p.resolve(1024*768*4):p.reject(Error(error)); }};\nwindow.__w3cosMdHistoryCount=()=>200;\nwindow.__w3cosMdPostScrollCapture=()=>true;\nwindow.__w3cosMdLocalPaintHits=()=>0;\nwindow.__w3cosMdCpuFrame=async i=>{\n  await new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)));\n  return new Promise((resolve,reject)=>{waiters.set(i,{resolve,reject});window.__mdScreenshot(String(i));});\n};\n";
-            let source=await fs.readFile(fixture,"utf8");
-            const tail=source.lastIndexOf('try {\n    var workload = globalThis.W3COS_PERF_WORKLOAD;');
-            if(tail<0) throw Error("native dispatcher anchor missing");
-            source=source.slice(0,tail).replace(/^export \{\};/m,"");
-            function once(from,to) {
-              if(source.split(from).length!==2) throw Error("anchor not unique "+from);
-              source=source.replace(from,to);
-            }
-            once("function runMdStream(strategy, timing, frameOrder) {","async function runMdStream(strategy, timing, frameOrder) {");
-            once("    function capture(index) {","    async function capture(index) {");
-            once("check(window.__w3cosMdCpuFrame(index) ===","check(await window.__w3cosMdCpuFrame(index) ===");
-            source=source.replace(/(?<!function )\bcapture\((?:0|t \+ 1|t \+ 101|t\+101)\);/g,x=>"await "+x);
-            if((source.match(/await capture\(/g)||[]).length!==6) throw Error("incorrect async patch capture sites");
-            let init="";
-            const order="history-oracle";
-            init="globalThis.W3COS_PERF_WORKLOAD="+JSON.stringify(workload)+";";
-            if(flavor==="ahem"){
-              const bytes=(await fs.readFile(fontPath)).toString("base64");
-              init+="const face=new FontFace('w3cosrawanon','url(data:font/ttf;base64,"+bytes+")'); document.fonts.add(await face.load()); window.__w3cosMdAnonFont=()=>face.status==='loaded';";
-            }
-            const result=await cdp("Runtime.evaluate",{expression:"(async()=>{"+bootstrap+"\n"+init+"\n"+source+"\nawait runMdStream('append',true,"+JSON.stringify(order)+"); return {done:true,font:getComputedStyle(document.getElementById('chat')).font};})()",awaitPromise:true,returnByValue:true,timeout:90000});
-            if(result.exceptionDetails||!result.result.value?.done) throw Error(JSON.stringify(result));
-            if(results.length!==1||results[0].status!=="ok") throw Error("missing unique shared workload receipt "+JSON.stringify(results));
-            const version=await cdp("Browser.getVersion");
-            const fonts={};
-            try {
-              await cdp("DOM.enable");
-              await cdp("CSS.enable");
-              const {root}=await cdp("DOM.getDocument");
-              for (const s of ["#chat .msg:first-child h2","#chat .msg:first-child p","#chat .msg:first-child li","#chat .msg:nth-child(3) pre"]) {
-                const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:s});
-                if(nodeId) fonts[s]=(await cdp("CSS.getPlatformFontsForNode",{nodeId})).fonts;
-              }
-            } catch(e) { fonts.diagnostic=String(e); }
-            await fs.writeFile(path.join(out,"chrome.json"),JSON.stringify({version,receipt:results[0],shots,font:result.result.value.font,platform_fonts:fonts},null,2));
-          } finally {
-            socket?.close();
-            chrome.kill("SIGTERM");
-          }
-          
-          ''')
-          import shutil
-          chrome=shutil.which("google-chrome") or shutil.which("chromium")
-          assert chrome
-          font=repo/"crates/w3cos-runtime/src/layout_ng/testdata/Ahem.ttf"
-          for label in ("1-2-1-ahem","1-2-all-ahem"):
-              browser_dir=root/("space-chrome-"+label)
-              browser_dir.mkdir()
-              subprocess.run(["node",str(browserh),chrome,str(root/("space-isolated-profile-"+label)),str(fixture),str(browser_dir),"ahem",str(font),"md-space-"+label],check=True,timeout=120)
-              chrome_case=json.loads((browser_dir/"chrome.json").read_text())
-              assert chrome_case["shots"]==[0] and chrome_case["receipt"]["count"]==1
-              fixed=summary[label]["fixed2"]
-              legacy=checked("legacy",label)
-              assert legacy["native"]["exit"]==0 and legacy["native"]["ng_returns"]==0 and len(legacy["native"]["receipts"])==1 and set(legacy["native"]["frames"])=={0}
-              def shape(row):
-                  return dict(size=row["client_port"],history=row["history_height"],dom=row["history_checksum"],
-                              nodes=[[a,b,c] for a,b,c,*_ in row["details"]])
-              shape_chrome=shape(chrome_case["receipt"])
-              shape_legacy=shape(legacy["native"]["receipts"][0])
-              assert shape_legacy["dom"]==shape_chrome["dom"] and shape_legacy["size"]==shape_chrome["size"]
-              shape_ng=shape(fixed["native"]["receipts"][0]) if fixed["ok"] else None
-              if shape_ng:
-                  assert shape_chrome["dom"]==shape_ng["dom"] and shape_chrome["size"]==shape_ng["size"]
-              summary[label]["chrome_harness"]=chrome_case
-              summary[label]["legacy"]=legacy
-              print("ng_space_chrome",label,json.dumps(dict(ng=shape_ng,legacy=shape_legacy,chrome=shape_chrome)))
-              (out/"ng-space-candidate.json").write_text(json.dumps(summary,indent=2))
-          for k in ("fixed","fixed2"):
-              fixed=witness[k]
-              assert any(x.startswith("[ng-space-gate]") for x in fixed["trace"]),"candidate not invoked at diagnostic guard"
-              print("ng_space_admission_summary",k,json.dumps(dict(ok=fixed["ok"],hits=fixed["fixed_hits"],trace=fixed["trace"][:4])))
+          control=strict("strict-simple","md-ng-only-control")
+          stock=strict("stock-ahem","md-rich-stream-ahem",True)
+          default=strict("default-retained","md-frame-timed-append-geometry-first",True)
+          retained=strict("fixed2-retained","md-rich-stream-ahem",True)
+          rebuilt=strict("fixed2-rebuilt","md-rich-stream-ahem",True,True)
+          legacy=strict("independent-legacy","md-rich-stream-ahem",False,True,True)
+          cases=dict(control=control,stock=stock,default=default,retained=retained,rebuilt=rebuilt,legacy=legacy)
+          def receipt(case):
+              matches=[r for r in case["receipts"] if r.get("status")=="ok" and r.get("chunks")==25]
+              return matches[0] if len(matches)==1 else {}
+          def summary(x):
+              r=receipt(x)
+              moves=[i for i,(a,b) in enumerate(zip(r.get("before_setter",[]),r.get("scroll_trajectory",[])),1) if a!=b[1]]
+              expected=set(range(26))|{i+100 for i in moves}
+              visible=x["visible"]
+              valid=bool(r) and len(r["before_setter"])==len(r["scroll_trajectory"])==25 and r["clamp_errors"]==0 and r["post_scroll_indices"]==moves and set(x["frames"])==expected and r["stream_frames"]==25+len(moves)
+              return dict(exit=x["exit"],reasons=x["fallback_reasons"],blocked=x["blocked"],shapes=x["shapes"][:16],ng=x["ng_returns"],frames=len(x["frames"]),movement=moves,valid=valid,visible=visible,
+                          result=[dict(status=r.get("status"),error=r.get("error")) for r in x["receipts"]])
+          comparable=("checksum","before_setter","before_scroll","scroll_trajectory","post_scroll_indices","history_height","clamp_errors")
+          findings={k:summary(v) for k,v in cases.items()}
+          for name,a,b in (("retained_vs_rebuilt",retained,rebuilt),("rebuilt_vs_legacy",rebuilt,legacy)):
+              ar,br=receipt(a),receipt(b)
+              findings[name]=dict(
+                  differences=[k for k in comparable if ar.get(k)!=br.get(k)],
+                  common_equal=[i for i,h in a["frames"].items() if b["frames"].get(i)==h],
+                  common_different=[i for i,h in a["frames"].items() if i in b["frames"] and b["frames"][i]!=h],
+                  only_a=sorted(set(a["frames"])-set(b["frames"])),only_b=sorted(set(b["frames"])-set(a["frames"])))
+          (out/"ng-shared-font-stream-parity.json").write_text(json.dumps(dict(cases=cases,findings=findings),indent=2))
+          print("ng_combined_parity_summary",json.dumps(findings))
+          assert control["ng_returns"]>0 and control["blocked"]==0 and stock["blocked"]>0 and not stock["frames"]
+          assert any(":leading-space" in line for line in stock["fallback_reasons"])
+          assert all(findings[k]["valid"] and not findings[k]["blocked"] and findings[k]["ng"]>0 and not cases[k]["legacy_returns"] for k in ("default","retained","rebuilt")),findings
+          assert all(cases[k]["space_fix_hits"]>0 and receipt(cases[k])["bundled_history_font"] is True for k in ("retained","rebuilt")),findings
+          assert default["space_fix_hits"]==0 and receipt(default)["bundled_history_font"] is False
+          assert findings["legacy"]["valid"] and legacy["ng_returns"]==0 and receipt(legacy)["bundled_history_font"] is True,findings
+          assert any(v["count"]>0 for v in retained["visible"].values()),"no render difference observed after actual scroll"
+          print("rich_ng_shared_font_strict",json.dumps(dict(cases={name:dict(ng=case["ng_returns"],legacy=case["legacy_returns"],blocked=case["blocked"],space_fix_hits=case["space_fix_hits"],frames=len(case["frames"]),clamp=receipt(case).get("clamp_errors")) for name,case in cases.items()})))
+          parity=findings["retained_vs_rebuilt"]
+          assert not any(parity[k] for k in ("differences","common_different","only_a","only_b")),parity
           PY
       - uses: actions/upload-artifact@v4
         if: always()
