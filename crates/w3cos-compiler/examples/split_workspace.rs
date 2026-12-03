@@ -27,8 +27,8 @@ use std::path::PathBuf;
 use w3cos_compiler::esm_codegen::try_generate_split_with_bodies_and_stylesheet;
 use w3cos_compiler::esm_resolver::{EsmBundle, EsmResolver};
 use w3cos_compiler::split_profile::{
-    HotModules, RELAX_SUPPORTED, RELAX_WRAPPER_PATH, allocator_dependency, allocator_main_prelude,
-    allocator_profile, relax_cargo_config, relax_rustc_wrapper,
+    HotModules, RELAX_SUPPORTED, RELAX_WRAPPER_PATH, allocator_dependency, allocator_main_init,
+    allocator_main_prelude, allocator_profile, relax_cargo_config, relax_rustc_wrapper,
 };
 
 fn main() {
@@ -195,9 +195,10 @@ fn main() {
     std::fs::write(
         out.join("src/main.rs"),
         format!(
-            "{}{}mod esm_bundle;\nfn main() {{ let v = esm_bundle::run_entry(); println!(\"run_entry -> {{:?}}\", v.to_js_string()); }}\n",
+            "{}{}mod esm_bundle;\nfn main() {{ {}let v = esm_bundle::run_entry(); println!(\"run_entry -> {{:?}}\", v.to_js_string()); }}\n",
             allocator_main_prelude(mimalloc),
-            if dylib { "extern crate w3cos_base;\n" } else { "" }
+            if dylib { "extern crate w3cos_base;\n" } else { "" },
+            allocator_main_init(mimalloc)
         ),
     )
     .unwrap();
