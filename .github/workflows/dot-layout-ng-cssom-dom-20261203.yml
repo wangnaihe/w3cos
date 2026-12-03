@@ -1,4 +1,4 @@
-name: Compare authored CSSOM geometry with isolated Chromium
+name: Trace nested authored CSSOM owner placement
 on:
   push:
     branches: [dot/layout-ng-cssom-source-20261203]
@@ -18,7 +18,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 5
+          fetch-depth: 8
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -593,6 +593,15 @@ jobs:
           substitute(inc,a,'''        if positioned && inherited_text_owners[index].is_empty()
                   && std::env::var_os("W3COS_TEST_CSSOM_REFERENCE").is_none()
               {''')
+          a="        if !ng_lines.is_empty() {"
+          substitute(inc,a,'''        if content == "wxyz" {
+                  let physical=(rect.x,rect.y,rect.width,rect.height);
+                  let parent=(line_box.x,line_box.y,line_box.width,line_box.height);
+                  let owners=w3cos_std::inline_text::cssom_owner_ranges(content,info.style);
+                  let inherited=&inherited_text_owners[index];
+                  eprintln!("[cssom-integration] nested-owner index={index} positioned={positioned} font={physical:?} parent={parent:?} ranges={} explicit={owners:?} inherited={inherited:?}",ng_lines.len());
+              }
+          '''+a)
           a="                published.entry(*owner).or_default().push(physical);"
           substitute(inc,a,'''                eprintln!("[cssom-integration] positioned owner={owner} rect=({},{},{},{})",rect.x,rect.y,rect.width,rect.height);
           '''+a)
@@ -658,7 +667,7 @@ jobs:
                   return s;
               }
               if (scenario!=="paragraph") span("abcde","#dd1111");
-              if(scenario==="wide-known" || scenario==="inset-spaced" || scenario==="nested-spaced"){
+              if(scenario==="wide-known" || scenario==="inset-spaced" || scenario==="nested-spaced" || scenario==="nested-multi-child"){
                   par.style.color="#008000";
                   par.appendChild(document.createTextNode(" ab "));
               }
@@ -675,6 +684,13 @@ jobs:
                   inner.style.cssText="font-weight:400;color:#2222dd";
                   inner.textContent="wxyz";
                   blue.appendChild(inner);
+                  if(scenario==="nested-multi-child"){
+                      blue.appendChild(document.createTextNode(" x "));
+                      var end=document.createElement("em");
+                      end.style.cssText="font-style:normal;color:#222266";
+                      end.textContent="yz";
+                      blue.appendChild(end);
+                  }
               }
               outer.appendChild(par);
               document.body.appendChild(outer);
@@ -683,7 +699,15 @@ jobs:
                   var list=blue.getClientRects();
                   var rects=[];
                   for(var i=0;i<list.length;i++)rects.push(read(list[i]));
-                  return {box:read(blue.getBoundingClientRect()),rects:rects,paragraph:read(par.getBoundingClientRect())};
+                  var innerRect=null;
+                  if(scenario.indexOf("nested")===0){
+                      var inner=blue.firstChild;
+                      var parts=inner.getClientRects();
+                      var innerRects=[];
+                      for(var j=0;j<parts.length;j++)innerRects.push(read(parts[j]));
+                      innerRect={box:read(inner.getBoundingClientRect()),rects:innerRects};
+                  }
+                  return {box:read(blue.getBoundingClientRect()),rects:rects,paragraph:read(par.getBoundingClientRect()),inner:innerRect};
               }
               if (window.__cssomEvidenceFrame(0)!==320*240*4) throw Error("frame0");
               var initial=snap();
@@ -727,6 +751,7 @@ jobs:
               result.update(ng=log.count("[cssom-integration] ng-return"),legacy=log.count("[cssom-integration] legacy-return"),
                             hits=log.count("[cssom-integration] positioned"),shift=log.count("[cssom-integration] retained-inset-shift"),
                             reasons=sorted(set(re.findall(r"\[layout-ng\] fallback[^\n]+",log))),
+                            owners=sorted(set(re.findall(r"\[cssom-integration\] nested-owner[^\n]+",log))),
                             frames={f.stem:hashlib.sha256(f.read_bytes()).hexdigest() for f in folder.glob("*.rgba")})
               assert len(result["frames"])==(2 if scenario.startswith("inset") else 1)
               return result
@@ -743,7 +768,7 @@ jobs:
                   (evidence/(scenario+"-chrome-"+str(attempt)+".log")).write_text(p.stdout+"\n"+p.stderr)
               raise RuntimeError("isolated Chromium did not finish synthetic scenario "+scenario)
           cases={}
-          for scenario in ("wide","wide-known","forced","forced-spaced","nested","nested-spaced","paragraph","inset","inset-spaced"):
+          for scenario in ("wide","wide-known","forced","forced-spaced","nested","nested-spaced","nested-multi-child","paragraph","inset","inset-spaced"):
               case={}
               for mode, func in (("reference",lambda:authored("reference",scenario)),("candidate",lambda:authored("candidate",scenario)),("chrome",lambda:browser(scenario))):
                   try:
