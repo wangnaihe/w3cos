@@ -356,6 +356,105 @@ pub(crate) fn layout_tree_with_text(
     viewport_h: f32,
 ) -> Option<(Vec<(LayoutRect, usize)>, Vec<TextFragment>)> {
     let _ = root;
+    let backgrounds = inline_background_layout_styles(flat)?;
+    if backgrounds.is_empty() {
+        return layout_tree_inner(flat, viewport_w, viewport_h);
+    }
+    // Layout doesn't consume this paint-order group. Keep the group on
+    // the original component tree and only omit it from the layout view.
+    let patched = run_in_patched(flat, &backgrounds);
+    let (rects, fragments) = layout_tree_inner(&patched, viewport_w, viewport_h)?;
+    let mut line = vec![None; flat.len()];
+    for fragment in &fragments {
+        let index = fragment.index;
+        if inline_background_group(&flat[index]).is_none() {
+            continue;
+        }
+        let y = fragment.rect.y;
+        if line[index].is_some_and(|previous| previous != y) {
+            // Paint still uses the union rectangle of each lowered leaf.
+            // Never let that rectangle stand in for more than one line.
+            return None;
+        }
+        line[index] = Some(y);
+    }
+    Some((rects, fragments))
+}
+
+const INLINE_BACKGROUND_GROUP: &str = "--w3cos-internal-inline-background-group";
+
+fn inline_background_group<'a>(node: &FlatNodeInfo<'a>) -> Option<&'a str> {
+    node.style.custom_properties.as_ref()?.get(INLINE_BACKGROUND_GROUP)
+}
+
+fn inline_background_layout_styles(
+    flat: &[FlatNodeInfo],
+) -> Option<Vec<(usize, w3cos_std::style::Style)>> {
+    use w3cos_std::style::{Display, Float, Position, TextDirection};
+
+    let mut styles = Vec::new();
+    for (index, node) in flat.iter().enumerate() {
+        let Some(group) = inline_background_group(node) else {
+            continue;
+        };
+        let parent = node.parent?;
+        let style = node.style;
+        if !group.starts_with("leaf:")
+            || node.subtree_end != index + 1
+            || !matches!(node.kind, ComponentKind::Text { content } if !content.is_empty())
+            || style.display != Display::Inline
+            || style.position != Position::Static
+            || style.background.a != 255
+            || style.background_image.as_deref().is_some_and(|value| {
+                !value.eq_ignore_ascii_case("none")
+            })
+            || style.border_width != 0.0
+            || [
+                style.border_top_width,
+                style.border_right_width,
+                style.border_bottom_width,
+                style.border_left_width,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|width| width != 0.0)
+            || style.border_styles.iter().flatten().any(|border| border.is_visible())
+            || style.border_radius != 0.0
+            || [
+                style.border_top_left_radius,
+                style.border_top_right_radius,
+                style.border_bottom_left_radius,
+                style.border_bottom_right_radius,
+            ]
+            .into_iter()
+            .flatten()
+            .any(|radius| radius != 0.0)
+            || flat[parent].style.display != Display::Block
+            || !inline::in_inline_container(flat, index)
+        {
+            return None;
+        }
+        let mut layout_style = style.clone();
+        layout_style.custom_properties.as_mut()?.remove(INLINE_BACKGROUND_GROUP);
+        styles.push((index, layout_style));
+    }
+    if !styles.is_empty()
+        && flat.iter().any(|node| {
+            node.style.float != Float::None
+                || node.style.column_count.is_some()
+                || node.style.direction != TextDirection::Ltr
+        })
+    {
+        return None;
+    }
+    Some(styles)
+}
+
+fn layout_tree_inner(
+    flat: &[FlatNodeInfo],
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Option<(Vec<(LayoutRect, usize)>, Vec<TextFragment>)> {
     // A generated `::before`/`::after` with `content: ""` is lowered to an
     // empty text leaf that keeps the pseudo-element's own display. A
     // block-level or atomic one is an empty box here, as in the box tree.
@@ -881,3 +980,44 @@ pub(crate) fn verify(
 mod inline_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod grouped_inline_background_tests {
+    use super::*;
+    use crate::layout::pre_flatten;
+
+    #[test]
+    fn lowered_inline_background_has_chromium_single_and_wrapped_geometry() {
+        let _font = super::inline_tests::AhemGuard::new();
+        for (width, height) in [(112, 16), (36, 32)] {
+            let mut doc = w3cos_dom::Document::new();
+            let body = doc.body();
+            body.style_mut(&mut doc).set_property("margin", "0");
+            let host = doc.create_element("div");
+            for (name, value) in [
+                ("display", "block"),
+                ("margin", "24px 0 0 48px"),
+                ("font", "16px/1 Ahem"),
+                ("background", "#ffffff"),
+                ("color", "#b40a60"),
+            ] {
+                host.style_mut(&mut doc).set_property(name, value);
+            }
+            host.style_mut(&mut doc).set_property("width", &format!("{width}px"));
+            let painted = doc.create_element("span");
+            painted.style_mut(&mut doc).set_property("background", "#21c36b");
+            painted.style_mut(&mut doc).set_property("padding", "0 2px");
+            let text = doc.create_text_node("XX XX");
+            painted.append_child(&mut doc, text);
+            host.append_child(&mut doc, painted);
+            body.append_child(&mut doc, host);
+            let root = doc.to_component_tree();
+            let flat = pre_flatten(&root);
+            assert_eq!(flat.iter().filter(|n| inline_background_group(n).is_some()).count(), 3);
+            assert!(layout_tree_inner(&flat, 1024.0, 768.0).is_none());
+            let (rects, _) = layout_tree_with_text(&root, &flat, 1024.0, 768.0).unwrap();
+            assert!(rects.iter().any(|(r, _)| [r.x, r.y, r.width, r.height]
+                == [48.0, 24.0, width as f32, height as f32]));
+        }
+    }
+}
