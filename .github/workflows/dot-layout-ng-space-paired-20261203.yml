@@ -1,0 +1,76 @@
+name: Pair standalone layout patch against exact baseline
+on:
+  push:
+    branches: [dot/layout-ng-space-source-20261203]
+    paths: ['.github/workflows/dot-layout-ng-space-paired-20261203.yml']
+permissions:
+  contents: read
+jobs:
+  paired-cpu:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 6
+      - name: Set up identical inputs and isolated checkouts
+        shell: bash
+        run: |
+          git diff --exit-code 345d17f94e15785adc8859f682542fcbfdd4d4b5 HEAD -- crates Cargo.toml ':(glob)**/Cargo.toml' .cargo rust-toolchain.toml rust-toolchain
+          test "$(git rev-parse 345d17f94e15785adc8859f682542fcbfdd4d4b5^)" = b1805d5fb93e7fef8d7822b42b453a3d83bea654
+          mkdir -p "$RUNNER_TEMP/paired-evidence"
+          git rev-parse HEAD 345d17f94e15785adc8859f682542fcbfdd4d4b5 b1805d5fb93e7fef8d7822b42b453a3d83bea654 > "$RUNNER_TEMP/paired-evidence/revisions.txt"
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+          git worktree add --detach "$RUNNER_TEMP/space-baseline" b1805d5fb93e7fef8d7822b42b453a3d83bea654
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+          cp Cargo.lock "$RUNNER_TEMP/space-baseline/Cargo.lock"
+          sha256sum Cargo.lock "$RUNNER_TEMP/space-baseline/Cargo.lock" > "$RUNNER_TEMP/paired-evidence/cargo-lock.sha256"
+      - name: Run and compare candidate and baseline on the same runner
+        shell: bash
+        run: |
+          evidence="$RUNNER_TEMP/paired-evidence"
+          export EVIDENCE="$evidence"
+          for mode in baseline candidate; do
+            tree="$GITHUB_WORKSPACE"
+            if [ "$mode" = baseline ]; then tree="$RUNNER_TEMP/space-baseline"; fi
+            export CARGO_TARGET_DIR="$RUNNER_TEMP/paired-target-$mode"
+            status=0
+            (cd "$tree" && cargo test --locked --no-default-features --features cpu-render -p w3cos-runtime --lib layout_ng:: -- --test-threads=1) > "$evidence/$mode.log" 2>&1 || status=$?
+            echo "$status" > "$evidence/$mode.exit"
+            tail -45 "$evidence/$mode.log"
+          done
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          root=Path(os.environ["EVIDENCE"])
+          out={}
+          for mode in ("baseline","candidate"):
+              log=(root/(mode+".log")).read_text()
+              summary=re.findall(r"^test result: .*? (\d+) passed; (\d+) failed;",log,re.M)
+              assert len(summary)==1,(mode,summary)
+              rows={k:v for k,v in re.findall(r"^test (\S+) \.\.\. (ok|FAILED|ignored)",log,re.M)}
+              # With one thread, a panic can insert its details before the FAILED token if the harness changes formatting.
+              failures=sorted(k for k,v in rows.items() if v=="FAILED")
+              assert len(failures)==int(summary[0][1]),(mode,len(failures),summary)
+              out[mode]={"failed":failures,"passed":int(summary[0][0]),"tests":rows}
+          old=set(out["baseline"]["failed"])
+          new=set(out["candidate"]["failed"])
+          out["new_failures"]=sorted(new-old)
+          out["fixed_failures"]=sorted(old-new)
+          out["missing_tests"]=sorted(set(out["baseline"]["tests"])-set(out["candidate"]["tests"]))
+          out["new_tests"]={k:v for k,v in out["candidate"]["tests"].items() if k not in out["baseline"]["tests"]}
+          (root/"comparison.json").write_text(json.dumps(out,indent=2))
+          print("PAIRED_BASELINE_CANDIDATE",json.dumps({k:v for k,v in out.items() if k not in ("baseline","candidate")}),"counts",[(m,out[m]["passed"],len(out[m]["failed"])) for m in ("baseline","candidate")])
+          assert not out["new_failures"] and not out["missing_tests"]
+          assert len(out["new_tests"])==2 and set(out["new_tests"].values())=={"ok"}
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: layoutng-paired-baseline-evidence
+          path: ${{ runner.temp }}/paired-evidence/
