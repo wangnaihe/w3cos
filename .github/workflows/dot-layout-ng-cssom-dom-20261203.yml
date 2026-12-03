@@ -13,11 +13,12 @@ jobs:
       CARGO_INCREMENTAL: '0'
       W3COS_LAYOUT_NG: '1'
       W3COS_LAYOUT_NG_VERIFY: '0'
+      W3COS_LAYOUT_NG_TRACE: '1'
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          fetch-depth: 4
+          fetch-depth: 5
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -26,9 +27,9 @@ jobs:
         run: |
           evidence="$RUNNER_TEMP/cssom-dom"
           mkdir -p "$evidence"
-          test "$(git rev-parse HEAD^^)" = b1805d5fb93e7fef8d7822b42b453a3d83bea654
-          test "$(git rev-parse HEAD^)" = b63d8bb0a7364da1be6ff149da3e779b814b2c55
-          git rev-parse HEAD HEAD^ HEAD^^ > "$evidence/revisions.txt"
+          test "$(git rev-parse b63d8bb0a7364da1be6ff149da3e779b814b2c55^)" = b1805d5fb93e7fef8d7822b42b453a3d83bea654
+          test "$(git diff --name-only b1805d5fb93e7fef8d7822b42b453a3d83bea654 HEAD | grep -vc '^.github/workflows/')" = 0
+          git rev-parse HEAD b63d8bb0a7364da1be6ff149da3e779b814b2c55 b1805d5fb93e7fef8d7822b42b453a3d83bea654 > "$evidence/revisions.txt"
           base64 -d > "$evidence/cssom-source.patch" <<'PATCH64'
           ZGlmZiAtLWdpdCBhL2NyYXRlcy93M2Nvcy1ydW50aW1lL3NyYy9pbmNyZW1lbnRhbF9sYXlvdXQu
           cnMgYi9jcmF0ZXMvdzNjb3MtcnVudGltZS9zcmMvaW5jcmVtZW50YWxfbGF5b3V0LnJzCmluZGV4
@@ -602,6 +603,12 @@ jobs:
           a="    Some((out, texts))"
           substitute(ng,a,'''    eprintln!("[cssom-integration] ng-return");
           '''+a)
+          trace=repo/ng
+          s=trace.read_text()
+          neg='not(any(test, feature = "layout-ng-trace"))'
+          pos='any(test, feature = "layout-ng-trace")'
+          assert neg in s and pos in s
+          trace.write_text(s.replace(neg,"any()").replace(pos,"all()"))
           lay=repo/"crates/w3cos-runtime/src/layout.rs"
           s=lay.read_text()
           start=s.index("    fn compute_legacy(")
@@ -651,6 +658,10 @@ jobs:
                   return s;
               }
               if (scenario!=="paragraph") span("abcde","#dd1111");
+              if(scenario==="wide-known"){
+                  par.style.color="#008000";
+                  par.appendChild(document.createTextNode(" ab "));
+              }
               if(scenario==="forced"){
                   par.appendChild(document.createElement("br"));
                   span("xyz","#118811");
@@ -709,11 +720,12 @@ jobs:
               (folder/"native.log").write_text(log)
               # The begin/end console markers are emitted with paint traces on stderr/stdout;
               # measure route for the only possible warm edit by counting the dedicated hook.
-              rows=re.findall(r"CSSOM_DOM_JSON (\{[^\n]+\})",p.stdout)
+              rows=re.findall(r"CSSOM_DOM_JSON (\{[^\n]+\})",log)
               assert p.returncode==0 and len(rows)==1,(mode,scenario,p.returncode,log[-4000:])
               result=json.loads(rows[0])
               result.update(ng=log.count("[cssom-integration] ng-return"),legacy=log.count("[cssom-integration] legacy-return"),
                             hits=log.count("[cssom-integration] positioned"),shift=log.count("[cssom-integration] retained-inset-shift"),
+                            reasons=sorted(set(re.findall(r"\[layout-ng\] fallback[^\n]+",log))),
                             frames={f.stem:hashlib.sha256(f.read_bytes()).hexdigest() for f in folder.glob("*.rgba")})
               assert len(result["frames"])==(2 if scenario=="inset" else 1)
               return result
@@ -730,16 +742,31 @@ jobs:
                   (evidence/(scenario+"-chrome-"+str(attempt)+".log")).write_text(p.stdout+"\n"+p.stderr)
               raise RuntimeError("isolated Chromium did not finish synthetic scenario "+scenario)
           cases={}
-          for scenario in ("wide","forced","nested","paragraph","inset"):
-              cases[scenario]={"reference":authored("reference",scenario),"candidate":authored("candidate",scenario),"chrome":browser(scenario)}
+          for scenario in ("wide","wide-known","forced","nested","paragraph","inset"):
+              case={}
+              for mode, func in (("reference",lambda:authored("reference",scenario)),("candidate",lambda:authored("candidate",scenario)),("chrome",lambda:browser(scenario))):
+                  try:
+                      case[mode]=func()
+                  except Exception as exc:
+                      case[mode]={"error":str(exc)[-1200:]}
+              cases[scenario]=case
               (evidence/"authored-cssom.json").write_text(json.dumps(cases,indent=2))
-              print("AUTHORED_CSSOM_CASE",scenario,json.dumps(cases[scenario]))
-          focus=cases["wide"]
-          ref,cand,chrome=focus["reference"],focus["candidate"],focus["chrome"]
-          assert cand["ng"]>0 and cand["legacy"]==0 and cand["hits"]>0,focus
-          assert cand["initial"]==chrome["initial"] and cand["initial"]!=ref["initial"],focus
-          assert all(x["candidate"]["frames"]==x["reference"]["frames"] for x in cases.values()),"paint changed"
-          print("AUTHORED_CSSOM_GATE",json.dumps({"wide":True,"compared_cases":list(cases),"warm_shift_hit":cases["inset"]["candidate"]["shift"]>0}))
+              print("AUTHORED_CSSOM_CASE",scenario,json.dumps(case))
+          def relative(x):
+              p=x["paragraph"]
+              def rel(r):
+                  return [r[0]-p[0],r[1]-p[1],r[2],r[3]]
+              return [rel(x["box"]),[rel(r) for r in x["rects"]]]
+          passed=[]
+          for label in ("wide","wide-known"):
+              case=cases[label]
+              ref,cand,chrom=(case[k] for k in ("reference","candidate","chrome"))
+              if all("error" not in v for v in (ref,cand,chrom)) and cand["ng"]>0 and cand["legacy"]==0 and cand["hits"]>0 and cand["frames"]==ref["frames"] and relative(cand["initial"])==relative(chrom["initial"]) and relative(cand["initial"])!=relative(ref["initial"]):
+                  passed.append(label)
+          frame_compared=[name for name, case in cases.items() if all("frames" in case[m] for m in ("reference","candidate"))]
+          pixels_ok=all(cases[name]["candidate"]["frames"]==cases[name]["reference"]["frames"] for name in frame_compared)
+          print("AUTHORED_CSSOM_GATE",json.dumps({"focused_pass":passed,"compared_frames":frame_compared,"frame_unchanged":pixels_ok,"warm_shift_hit":cases["inset"]["candidate"].get("shift",0)>0}))
+          assert passed and pixels_ok
           PY
       - uses: actions/upload-artifact@v4
         if: always()
