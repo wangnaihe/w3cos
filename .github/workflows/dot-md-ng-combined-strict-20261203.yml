@@ -1,4 +1,4 @@
-name: Control the font when isolating rich history wrapping
+name: Compare selected history paragraphs with and without a shared font
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -462,6 +462,30 @@ jobs:
           source=source.replace('if(k<4) inspect','if(k<4 || k===60 || k===61) inspect')
           assert source.count('container_style:styleOf(chat)')==1
           source=source.replace('container_style:styleOf(chat)','container_style:styleOf(chat),same_font:sameFont')
+          a='    var chat = setup.chat;\n    var firstStart = now();'
+          assert source.count(a)==1
+          source=source.replace(a,r'''    var chat = setup.chat;
+              var lineProbe = /^md-line-(\d+)-(\d+)-(base|ahem)$/.exec(globalThis.W3COS_PERF_WORKLOAD);
+              if (lineProbe) {
+                  var keep=chat.childNodes[Number(lineProbe[1])];
+                  check(!!keep,"specified seeded message exists");
+                  var discard=[];
+                  for(var c=chat.firstChild;c;c=c.nextSibling) if(c!==keep) discard.push(c);
+                  for(var i=0;i<discard.length;i++) chat.removeChild(discard[i]);
+                  discard=[];
+                  for(var c=keep.firstChild;c;c=c.nextSibling) if(c.nodeType!==1 || c.tagName!=="P") discard.push(c);
+                  for(var i=0;i<discard.length;i++) keep.removeChild(discard[i]);
+                  chat.style.width=lineProbe[2]+"px";
+              }
+              var firstStart = now();''')
+          assert source.count('var sameFont = frameOrder === "history-font-oracle";')==1
+          source=source.replace('var sameFont = frameOrder === "history-font-oracle";','var sameFont = frameOrder === "history-font-oracle" || /-ahem$/.test(globalThis.W3COS_PERF_WORKLOAD);')
+          source=source.replace('if (!visible) for (var i=0; i<samples.length; i++) {','if (!visible && !lineProbe) for (var i=0; i<samples.length; i++) {')
+          source=source.replace('check(k===200,"all seeded history messages");','check(k===(lineProbe ? 1 : 200),"shared seeded history");')
+          source=source.replace('same_font:sameFont','same_font:sameFont,line_probe:lineProbe ? [Number(lineProbe[1]),Number(lineProbe[2])] : []')
+          a='    else if (workload === "md-history-oracle") runMdStream("append", true, "history-oracle");'
+          assert source.count(a)==1
+          source=source.replace(a,a+'\n    else if (workload.startsWith("md-line-")) runMdStream("append", true, "history-oracle");')
           fixture.write_text(source)
           ng=repo/"crates/w3cos-runtime/src/layout_ng/mod.rs"
           source=ng.read_text()
@@ -471,6 +495,13 @@ jobs:
               root: &Component, flat: &[FlatNodeInfo], w: f32, h: f32,
           ) -> Option<(Vec<(LayoutRect, usize)>, Vec<TextFragment>)> {
               use w3cos_std::style::{Dimension, Display, Float, Position, TextDirection, WhiteSpace};
+              if std::env::var_os("W3COS_TEST_NATIVE_FONT_IDENTITY").is_some() {
+                  static FONT_RECEIPT: std::sync::Once = std::sync::Once::new();
+                  FONT_RECEIPT.call_once(|| {
+                      let f=crate::font_face::host_ui_font();
+                      eprintln!("[native-host-font] family={:?} index={}",f.family,f.index);
+                  });
+              }
               if std::env::var_os("W3COS_TEST_RICH_NG_COMBINED").is_none() {
                   return layout_tree_inner(root, flat, w, h);
               }
@@ -742,6 +773,7 @@ jobs:
           def strict(label,workload,combined=False,fresh=False,legacy=False):
               e=env.copy()
               e["W3COS_PERF_WORKLOAD"]=workload
+              e["W3COS_TEST_NATIVE_FONT_IDENTITY"]="1"
               frames=root/("frames-"+label)
               frames.mkdir()
               e["W3COS_MD_FRAME_DIR"]=str(frames)
@@ -779,21 +811,19 @@ jobs:
                           ng_returns=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)),visible=visible,
                           legacy_returns=len(re.findall(r"\[md-route\] \d+ whole_legacy_return \d+ \d+",raw)))
           cases={}
-          for flavor,workload in (("default","md-history-oracle"),("same-font","md-history-font-oracle")):
-              native=strict("ng-"+flavor,workload,True,True)
-              legacy=strict("legacy-"+flavor,workload,False,True,True)
-              cases[flavor]=dict(ng=native,legacy=legacy)
-          (out/"ng-history-w3-engine-receipts.json").write_text(json.dumps(cases,indent=2))
-          for pair in cases.values():
-              native,legacy=pair["ng"],pair["legacy"]
-              assert len(native["receipts"])==1 and native["receipts"][0]["status"]=="ok" and not native["blocked"] and native["ng_returns"]>0,[r.get("error") for r in native["receipts"]]
-              assert len(legacy["receipts"])==1 and legacy["receipts"][0]["status"]=="ok" and legacy["ng_returns"]==0,[r.get("error") for r in legacy["receipts"]]
+          for msg,width,flavor in [(0,760,"base"),(60,760,"base"),(0,760,"ahem"),(0,900,"ahem"),(0,1200,"ahem"),(0,1800,"ahem"),(60,760,"ahem"),(60,1200,"ahem")]:
+              label=f"{msg}-{width}-{flavor}"
+              workload="md-line-"+label
+              native=strict("ng-"+label,workload,True,True)
+              legacy=strict("legacy-"+label,workload,False,True,True)
+              cases[label]=dict(ng=native,legacy=legacy,flavor=flavor,msg=msg,width=width)
+          (out/"ng-line-native-receipts.json").write_text(json.dumps(cases,indent=2))
           browserh=root/"rich-chrome-harness.mjs"
           browserh.write_text(r'''
           import fs from "node:fs/promises";
           import { spawn } from "node:child_process";
           import path from "node:path";
-          const [exe,profile,fixture,out,flavor,fontPath] = process.argv.slice(2);
+          const [exe,profile,fixture,out,flavor,fontPath,workload] = process.argv.slice(2);
           const chrome=spawn(exe,["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--no-first-run","--disable-background-networking","--hide-scrollbars","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:"ignore"});
           const sleep=ms=>new Promise(r=>setTimeout(r,ms));
           let socket;
@@ -860,10 +890,11 @@ jobs:
             source=source.replace(/(?<!function )\bcapture\((?:0|t \+ 1|t \+ 101|t\+101)\);/g,x=>"await "+x);
             if((source.match(/await capture\(/g)||[]).length!==6) throw Error("incorrect async patch capture sites");
             let init="";
-            const order=flavor==="same-font"?"history-font-oracle":"history-oracle";
-            if(flavor==="same-font"){
+            const order="history-oracle";
+            init="globalThis.W3COS_PERF_WORKLOAD="+JSON.stringify(workload)+";";
+            if(flavor==="ahem"){
               const bytes=(await fs.readFile(fontPath)).toString("base64");
-              init="const face=new FontFace('w3cosrawanon','url(data:font/ttf;base64,"+bytes+")'); document.fonts.add(await face.load()); window.__w3cosMdAnonFont=()=>face.status==='loaded';";
+              init+="const face=new FontFace('w3cosrawanon','url(data:font/ttf;base64,"+bytes+")'); document.fonts.add(await face.load()); window.__w3cosMdAnonFont=()=>face.status==='loaded';";
             }
             const result=await cdp("Runtime.evaluate",{expression:"(async()=>{"+bootstrap+"\n"+init+"\n"+source+"\nawait runMdStream('append',true,"+JSON.stringify(order)+"); return {done:true,font:getComputedStyle(document.getElementById('chat')).font};})()",awaitPromise:true,returnByValue:true,timeout:90000});
             if(result.exceptionDetails||!result.result.value?.done) throw Error(JSON.stringify(result));
@@ -893,31 +924,34 @@ jobs:
           font=repo/"crates/w3cos-runtime/src/layout_ng/testdata/Ahem.ttf"
           result={}
           full={}
-          for flavor,pair in cases.items():
-              browser_dir=root/("rich-chrome-"+flavor)
+          host_identity=[]
+          for f in out.glob("ng-*.log"):
+              host_identity.extend(l for l in f.read_text().splitlines() if l.startswith("[native-host-font]"))
+          assert host_identity
+          for label,pair in cases.items():
+              browser_dir=root/("rich-chrome-"+label)
               browser_dir.mkdir()
-              subprocess.run(["node",str(browserh),chrome,str(root/("isolated-profile-"+flavor)),str(fixture),str(browser_dir),flavor,str(font)],check=True,timeout=120)
+              subprocess.run(["node",str(browserh),chrome,str(root/("isolated-profile-"+label)),str(fixture),str(browser_dir),pair["flavor"],str(font),"md-line-"+label],check=True,timeout=120)
               br=json.loads((browser_dir/"chrome.json").read_text())
+              single=br["receipt"]
               native,legacy=pair["ng"],pair["legacy"]
-              nr,lr,cr=native["receipts"][0],legacy["receipts"][0],br["receipt"]
-              assert all(r["count"]==200 and len(r["boxes"])==200 and r["same_font"]==(flavor=="same-font") for r in (nr,lr,cr))
-              assert br["shots"]==[0] and set(native["frames"])=={0} and set(legacy["frames"])=={0}
-              with Image.open(browser_dir/"0.png") as image:
-                  assert image.size==(1024,768),image.size
-              shutil.copyfile(browser_dir/"0.png",out/("chrome-"+flavor+".png"))
-              def diff(a,b):
-                  width_and_height=[(x[0],x[2][2:],y[2][2:]) for x,y in zip(a["boxes"],b["boxes"],strict=True) if x[2][2:]!=y[2][2:]]
-                  am={x[0]:x for x in a["details"]}
-                  bm={x[0]:x for x in b["details"]}
-                  samples={key:[am.get(key),bm.get(key)] for key in ("0.1","0.3","60","60.0","60.1","60.2","60.3","61") if key in am or key in bm}
-                  return dict(differing_size_count=len(width_and_height),first_sizes=width_and_height[:8],selected=samples)
-              heights=[r["history_height"] for r in (nr,lr,cr)]
-              result[flavor]=dict(history_height=heights,client_port=[r["client_port"] for r in (nr,lr,cr)],checksums=[r["history_checksum"] for r in (nr,lr,cr)],
-                                  markup=diff(nr,cr),legacy=diff(nr,lr),font=br["platform_fonts"],font_css=[r["container_style"] for r in(nr,lr,cr)])
-              full[flavor]=dict(ng=native,legacy=legacy,chrome=br)
-          (out/"ng-history-font-control.json").write_text(json.dumps(dict(summary=result,runs=full,bundled_font_sha256=hashlib.sha256(font.read_bytes()).hexdigest()),indent=2))
-          print("ng_history_font_control",json.dumps(result))
-          assert len({c for v in result.values() for c in v["checksums"]})==1
+              def shape(r):
+                  assert r["status"]=="ok" and r["line_probe"]==[pair["msg"],pair["width"]],r
+                  return dict(checksum=r["history_checksum"],heights=[x[2][3] for x in r["details"] if x[1]=="P"],port=r["client_port"],details=r["details"][:2])
+              assert len(legacy["receipts"])==1 and set(legacy["frames"])=={0} and legacy["ng_returns"]==0
+              assert br["shots"]==[0]
+              legacy_shape,chrome_shape=shape(legacy["receipts"][0]),shape(single)
+              assert legacy_shape["checksum"]==chrome_shape["checksum"]
+              ng_shape=None
+              if not native["blocked"]:
+                  assert len(native["receipts"])==1 and set(native["frames"])=={0} and native["ng_returns"]>0
+                  ng_shape=shape(native["receipts"][0])
+                  assert ng_shape["checksum"]==chrome_shape["checksum"]
+              result[label]=dict(ng=ng_shape,legacy=legacy_shape,chrome=chrome_shape,reasons=native["fallback_reasons"],blocked=native["blocked"],font=br["platform_fonts"])
+              full[label]=dict(ng=native,legacy=legacy,chrome=br)
+          (out/"ng-line-font-sweep.json").write_text(json.dumps(dict(summary=result,runs=full,host_identity=sorted(set(host_identity)),bundled_font_sha256=hashlib.sha256(font.read_bytes()).hexdigest()),indent=2))
+          concise={k:dict(heights=[v[a]["heights"] if v[a] else None for a in ("ng","legacy","chrome")],reasons=v["reasons"],ports=[v[a]["port"] if v[a] else None for a in ("ng","legacy","chrome")]) for k,v in result.items()}
+          print("ng_line_font_sweep",json.dumps(dict(cases=concise,host_identity=sorted(set(host_identity)))))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
