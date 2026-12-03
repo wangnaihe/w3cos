@@ -196,11 +196,44 @@ pub fn allocator_dependency(mimalloc: bool) -> &'static str {
     if mimalloc { MIMALLOC_DEPENDENCY } else { "" }
 }
 
-/// The statement for the top of the split executable's `main.rs` that forces
-/// the linker to keep mimalloc's object code, or nothing.
+/// Top of the split executable's `main.rs` when mimalloc is linked: keeps
+/// mimalloc's object code and defines [`MIMALLOC_TUNE_FN`].
+///
+/// The tuning makes mimalloc return freed memory to the OS at once instead of
+/// after its default delay (10 ms for segments, 10 x 10 ms for arena spans),
+/// and purge a worker thread's pages when the thread exits. In the Code-OSS
+/// boot freed spans otherwise stay resident long enough to set the peak:
+/// 6 interleaved pairs measured peak rss_anon 749.0 -> 717.5 MiB (median,
+/// every pair lower) for about 1 s of extra system time per 200 s run.
+/// Option ids are those of mimalloc v2 (`mimalloc.h` in libmimalloc-sys
+/// =0.1.49, `features = ["v2"]`): `mi_option_abandoned_page_purge` = 12,
+/// `mi_option_purge_delay` = 15. An explicit `MIMALLOC_*` environment
+/// variable still wins, so the defaults can be compared at runtime.
+pub const MIMALLOC_MAIN_PRELUDE: &str = "use libmimalloc_sys as _;
+unsafe extern \"C\" {
+    fn mi_option_set(option: i32, value: std::ffi::c_long);
+}
+fn w3cos_tune_allocator() {
+    for (option, var, value) in [(15, \"MIMALLOC_PURGE_DELAY\", 0), (12, \"MIMALLOC_ABANDONED_PAGE_PURGE\", 1)] {
+        if std::env::var_os(var).is_none() {
+            unsafe { mi_option_set(option, value) };
+        }
+    }
+}
+";
+
+/// Name of the function [`MIMALLOC_MAIN_PRELUDE`] defines; `main` calls it first.
+pub const MIMALLOC_TUNE_FN: &str = "w3cos_tune_allocator";
+
+/// The prelude for the top of the split executable's `main.rs`, or nothing.
 pub fn allocator_main_prelude(mimalloc: bool) -> &'static str {
+    if mimalloc { MIMALLOC_MAIN_PRELUDE } else { "" }
+}
+
+/// The first statement of the split executable's `main`, or nothing.
+pub fn allocator_main_init(mimalloc: bool) -> &'static str {
     if mimalloc {
-        "use libmimalloc_sys as _;\n"
+        "w3cos_tune_allocator(); "
     } else {
         ""
     }
@@ -325,7 +358,24 @@ mod tests {
         assert!(dep.contains("\"override\""), "must export malloc/free");
         assert!(dep.contains("=0.1.49"), "version is pinned");
         assert!(dep.ends_with('\n'));
-        assert_eq!(allocator_main_prelude(true), "use libmimalloc_sys as _;\n");
+        let prelude = allocator_main_prelude(true);
+        assert!(prelude.starts_with("use libmimalloc_sys as _;\n"));
+        assert_eq!(allocator_main_init(false), "");
+        assert_eq!(allocator_main_init(true), format!("{MIMALLOC_TUNE_FN}(); "));
+        assert!(prelude.contains(&format!("fn {MIMALLOC_TUNE_FN}()")));
+    }
+
+    #[test]
+    fn mimalloc_tuning_purges_promptly_and_yields_to_env() {
+        let prelude = allocator_main_prelude(true);
+        // mimalloc v2 option ids: abandoned_page_purge = 12, purge_delay = 15.
+        assert!(prelude.contains("(15, \"MIMALLOC_PURGE_DELAY\", 0)"));
+        assert!(prelude.contains("(12, \"MIMALLOC_ABANDONED_PAGE_PURGE\", 1)"));
+        assert!(prelude.contains("std::env::var_os(var).is_none()"));
+        assert!(
+            MIMALLOC_DEPENDENCY.contains("\"v2\""),
+            "option ids are v2's"
+        );
     }
 
     use super::*;
