@@ -1,4 +1,4 @@
-name: Compare the completed rich Markdown stream with Chromium
+name: Locate rich Markdown history layout differences by DOM box
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -403,6 +403,47 @@ jobs:
           tag="        history_height: warm,"
           assert source.count(tag)==1
           source=source.replace(tag,tag+'\n        history_probes: historyProbes,\n        client_port: clientPort,')
+          branch='    if (frameOrder) {\n        if (!visible) chat.scrollTop = warm;'
+          assert source.count(branch)==1
+          source=source.replace(branch,r'''
+              if (frameOrder === "history-oracle") {
+                  check(chat.scrollTop===0,"unscrolled history");
+                  var boxes=[], details=[];
+                  function styleOf(el) {
+                      var s=window.getComputedStyle(el);
+                      return [s.display,s.fontFamily,s.fontSize,s.lineHeight,s.marginTop,s.marginBottom,s.paddingTop,s.paddingBottom,s.whiteSpace,s.borderBottomWidth];
+                  }
+                  function rectOf(el) {
+                      var r=el.getBoundingClientRect();
+                      return [r.x-containerRect.x,r.y-containerRect.y,r.width,r.height];
+                  }
+                  function inspect(el, path, depth) {
+                      if (details.length>=950 || depth>6 || el.nodeType!==1) return;
+                      var children=0;
+                      for(var kid=el.firstChild;kid;kid=kid.nextSibling) children++;
+                      details.push([path,el.tagName,rectOf(el),styleOf(el),children]);
+                      var slot=0;
+                      for(var k=el.firstChild;k;k=k.nextSibling){
+                          if(k.nodeType===1) inspect(k,path+"."+slot,depth+1);
+                          slot++;
+                      }
+                  }
+                  var k=0;
+                  for(var el=chat.firstChild;el;el=el.nextSibling) {
+                      boxes.push([k,el.tagName,rectOf(el)]);
+                      if(k<4) inspect(el,String(k),0);
+                      k++;
+                  }
+                  check(k===200,"all seeded history messages");
+                  var historyHash=mdTree(0,chat);
+                  capture(0);
+                  emit({workload:"history-oracle",count:k,history_checksum:historyHash,history_height:warm,client_port:clientPort,boxes:boxes,details:details,container_style:styleOf(chat)});
+                  return;
+              }
+          '''+branch)
+          old_dispatch='    else if (workload === "md-frame-timed-append-geometry-first") runMdStream("append", true, "geometry-first");'
+          assert source.count(old_dispatch)==1
+          source=source.replace(old_dispatch,old_dispatch+'\n    else if (workload === "md-history-oracle") runMdStream("append", true, "history-oracle");')
           fixture.write_text(source)
           ng=repo/"crates/w3cos-runtime/src/layout_ng/mod.rs"
           source=ng.read_text()
@@ -719,10 +760,12 @@ jobs:
               return dict(exit=proc.returncode,receipts=receipts,fallback_reasons=reasons,blocked=len(blocks),shapes=shape,frames=hashes,
                           ng_returns=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)),visible=visible,
                           legacy_returns=len(re.findall(r"\[md-route\] \d+ whole_legacy_return \d+ \d+",raw)))
-          workload="md-frame-timed-append-geometry-first"
-          native=strict("combined-retained",workload,True)
-          (out/"ng-native-chrome-nativeside.json").write_text(json.dumps(native,indent=2))
-          assert len(native["receipts"])==1 and native["receipts"][0]["status"]=="ok" and not native["blocked"] and native["ng_returns"]>0,native
+          workload="md-history-oracle"
+          native=strict("combined-history-rebuilt",workload,True,True)
+          legacy=strict("legacy-history-rebuilt",workload,False,True,True)
+          (out/"ng-history-w3-engine-receipts.json").write_text(json.dumps(dict(ng=native,legacy=legacy),indent=2))
+          assert len(native["receipts"])==1 and native["receipts"][0]["status"]=="ok" and not native["blocked"] and native["ng_returns"]>0,[r.get("error") for r in native["receipts"]]
+          assert len(legacy["receipts"])==1 and legacy["receipts"][0]["status"]=="ok" and legacy["ng_returns"]==0,[r.get("error") for r in legacy["receipts"]]
           browserh=root/"rich-chrome-harness.mjs"
           browserh.write_text(r'''
           import fs from "node:fs/promises";
@@ -793,12 +836,22 @@ jobs:
             once("    function capture(index) {","    async function capture(index) {");
             once("check(window.__w3cosMdCpuFrame(index) ===","check(await window.__w3cosMdCpuFrame(index) ===");
             source=source.replace(/(?<!function )\bcapture\((?:0|t \+ 1|t \+ 101|t\+101)\);/g,x=>"await "+x);
-            if((source.match(/await capture\(/g)||[]).length!==5) throw Error("incorrect async patch capture sites");
-            const result=await cdp("Runtime.evaluate",{expression:"(async()=>{"+bootstrap+"\n"+source+"\nawait runMdStream('append',true,'geometry-first'); return {done:true,font:getComputedStyle(document.getElementById('chat')).font};})()",awaitPromise:true,returnByValue:true,timeout:90000});
+            if((source.match(/await capture\(/g)||[]).length!==6) throw Error("incorrect async patch capture sites");
+            const result=await cdp("Runtime.evaluate",{expression:"(async()=>{"+bootstrap+"\n"+source+"\nawait runMdStream('append',true,'history-oracle'); return {done:true,font:getComputedStyle(document.getElementById('chat')).font};})()",awaitPromise:true,returnByValue:true,timeout:90000});
             if(result.exceptionDetails||!result.result.value?.done) throw Error(JSON.stringify(result));
             if(results.length!==1||results[0].status!=="ok") throw Error("missing unique shared workload receipt "+JSON.stringify(results));
             const version=await cdp("Browser.getVersion");
-            await fs.writeFile(path.join(out,"chrome.json"),JSON.stringify({version,receipt:results[0],shots,font:result.result.value.font},null,2));
+            const fonts={};
+            try {
+              await cdp("DOM.enable");
+              await cdp("CSS.enable");
+              const {root}=await cdp("DOM.getDocument");
+              for (const s of ["#chat .msg:first-child h2","#chat .msg:first-child p","#chat .msg:first-child li","#chat .msg:nth-child(3) pre"]) {
+                const {nodeId}=await cdp("DOM.querySelector",{nodeId:root.nodeId,selector:s});
+                if(nodeId) fonts[s]=(await cdp("CSS.getPlatformFontsForNode",{nodeId})).fonts;
+              }
+            } catch(e) { fonts.diagnostic=String(e); }
+            await fs.writeFile(path.join(out,"chrome.json"),JSON.stringify({version,receipt:results[0],shots,font:result.result.value.font,platform_fonts:fonts},null,2));
           } finally {
             socket?.close();
             chrome.kill("SIGTERM");
@@ -813,32 +866,31 @@ jobs:
           browser_dir.mkdir()
           subprocess.run(["node",str(browserh),chrome,str(root/"isolated-chrome-profile"),str(fixture),str(browser_dir)],check=True,timeout=120)
           br=json.loads((browser_dir/"chrome.json").read_text())
-          def receipt_movement(receipt):
-              assert receipt["chunks"]==25 and receipt["count"]==201 and receipt["clamp_errors"]==0,receipt
-              assert len(receipt["before_setter"])==len(receipt["scroll_trajectory"])==25,receipt
-              mov=[i for i,(a,b) in enumerate(zip(receipt["before_setter"],receipt["scroll_trajectory"],strict=True),1) if a!=b[1]]
-              assert receipt["post_scroll_indices"]==mov,receipt
-              return mov
-          nr,cr=native["receipts"][0],br["receipt"]
-          nmove,cmove=receipt_movement(nr),receipt_movement(cr)
-          assert set(native["frames"])==set(range(26))|{i+100 for i in nmove}
-          assert len(br["shots"])==len(set(br["shots"])) and set(br["shots"])==set(range(26))|{i+100 for i in cmove}
-          chrome_frames={}
-          for i in br["shots"]:
-              p=browser_dir/f"{i}.png"
-              with Image.open(p) as img:
-                  assert img.size==(1024,768),img.size
-                  chrome_frames[i]=hashlib.sha256(img.convert("RGBA").tobytes()).hexdigest()
-              if i in {0,1,15,24,25}|{i+100 for i in cmove}:
-                  shutil.copyfile(p,out/("chrome-"+p.name))
-          same=[i for i,h in native["frames"].items() if chrome_frames.get(i)==h]
-          delta=[(a[0],a[1],b[1],a[2],b[2]) for a,b in zip(nr["history_probes"],cr["history_probes"],strict=True)]
-          summary=dict(chrome_version=br["version"],native_frames=len(native["frames"]),chrome_frames=len(chrome_frames),same_frames=same,native_moves=nmove,chrome_moves=cmove,
-                       checksum=[nr["checksum"],cr["checksum"]],client_port=[nr["client_port"],cr["client_port"]],
-                       history_height=[nr["history_height"],cr["history_height"]],last_scroll=[nr["scroll_trajectory"][-1],cr["scroll_trajectory"][-1]],history_probes=delta)
-          (out/"ng-rich-chromium.json").write_text(json.dumps(dict(summary=summary,native=native,chrome=br,chrome_frames=chrome_frames),indent=2))
-          print("ng_rich_chromium_receipt",json.dumps(summary))
-          assert nr["checksum"]==cr["checksum"],"shared structural checksum changed"
+          nr,lr,cr=native["receipts"][0],legacy["receipts"][0],br["receipt"]
+          assert all(r["count"]==200 and len(r["boxes"])==200 and r["workload"]=="history-oracle" for r in (nr,lr,cr))
+          assert br["shots"]==[0] and set(native["frames"])=={0} and set(legacy["frames"])=={0}
+          with Image.open(browser_dir/"0.png") as image:
+              assert image.size==(1024,768),image.size
+          shutil.copyfile(browser_dir/"0.png",out/"chrome-history.png")
+          def diffs(a,b):
+              boxes=[]
+              for i,(left,right) in enumerate(zip(a["boxes"],b["boxes"],strict=True)):
+                  assert left[:2]==right[:2],(left,right)
+                  la,ra=left[2],right[2]
+                  gap=lambda rows,r:rows[i+1][2][1]-r[1]-r[3] if i+1<len(rows) else None
+                  lg,rg=gap(a["boxes"],la),gap(b["boxes"],ra)
+                  if la!=ra or lg!=rg: boxes.append([i,la,ra,lg,rg])
+              ab={x[0]:x[1:] for x in a["details"]}
+              bb={x[0]:x[1:] for x in b["details"]}
+              children=[(p,x,bb[p]) for p,x in ab.items() if p in bb and (x[0]!=bb[p][0] or x[1]!=bb[p][1])]
+              return dict(total=len(boxes),first=boxes[:8],first_children=children[:18],only_a=sorted(set(ab)-set(bb)),only_b=sorted(set(bb)-set(ab)))
+          summary=dict(history_height=[r["history_height"] for r in (nr,lr,cr)],client_port=[r["client_port"] for r in (nr,lr,cr)],
+                       history_checksum=[r["history_checksum"] for r in (nr,lr,cr)],ng_vs_legacy=diffs(nr,lr),ng_vs_chrome=diffs(nr,cr),legacy_vs_chrome=diffs(lr,cr),
+                       chrome_platform_fonts=br["platform_fonts"])
+          (out/"ng-history-triage.json").write_text(json.dumps(dict(summary=summary,ng=native,legacy=legacy,chrome=br),indent=2))
+          minimal={k:dict(total=v["total"],first=v["first"][:4],first_children=[(p,x[0],x[1],y[1]) for p,x,y in v["first_children"][:10]]) if isinstance(v,dict) and "first_children" in v else v for k,v in summary.items()}
+          print("ng_history_triage_summary",json.dumps(minimal))
+          assert len(set(summary["history_checksum"]))==1,"seeded history DOM/text checksums differ"
           PY
       - uses: actions/upload-artifact@v4
         if: always()
