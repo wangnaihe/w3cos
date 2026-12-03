@@ -1,4 +1,4 @@
-name: Test combined LayoutNG coverage on full rich Markdown
+name: Compare the completed rich Markdown stream with Chromium
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -21,6 +21,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 12
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
       - name: Install native build prerequisites
         shell: bash
         run: |
@@ -28,7 +31,7 @@ jobs:
           git diff --exit-code b1805d5fb93e7fef8d7822b42b453a3d83bea654 HEAD -- . ':!.github/workflows/dot-md-ng-combined-strict-20261203.yml'
           git rev-parse HEAD b1805d5fb93e7fef8d7822b42b453a3d83bea654 > "$RUNNER_TEMP/rich-evidence/revisions.txt"
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev python3-pil
           rustup toolchain install --no-self-update
           rustc --version
           if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
@@ -37,7 +40,7 @@ jobs:
       - name: Compare rich candidate with independently rebuilt frames
         shell: bash
         run: |
-          python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/rich-evidence/audit.log"
+          /usr/bin/python3 - <<'PY' 2>&1 | tee "$RUNNER_TEMP/rich-evidence/audit.log"
           import ast, collections, hashlib, json, math, os, re, resource, runpy, statistics, subprocess, time
           from pathlib import Path
 
@@ -386,6 +389,20 @@ jobs:
               emit({workload:"md-ng-only-control",height:r.height,width:r.width});
           }
           '''+anchor)
+          start="    var firstMs = now() - firstStart;"
+          assert source.count(start)==1
+          source=source.replace(start,start+'''
+              var historyProbes = [];
+              var containerRect = chat.getBoundingClientRect();
+              var clientPort = [chat.clientWidth, chat.clientHeight];
+              var samples = [0, 1, 2, 3, 24, 49, 99, 149, 198, 199];
+              if (!visible) for (var i=0; i<samples.length; i++) {
+                  var mr=chat.childNodes[samples[i]].getBoundingClientRect();
+                  historyProbes.push([samples[i],mr.y-containerRect.y+chat.scrollTop,mr.height]);
+              }''')
+          tag="        history_height: warm,"
+          assert source.count(tag)==1
+          source=source.replace(tag,tag+'\n        history_probes: historyProbes,\n        client_port: clientPort,')
           fixture.write_text(source)
           ng=repo/"crates/w3cos-runtime/src/layout_ng/mod.rs"
           source=ng.read_text()
@@ -703,39 +720,125 @@ jobs:
                           ng_returns=len(re.findall(r"\[md-route\] \d+ whole_ng_return \d+ \d+",raw)),visible=visible,
                           legacy_returns=len(re.findall(r"\[md-route\] \d+ whole_legacy_return \d+ \d+",raw)))
           workload="md-frame-timed-append-geometry-first"
-          control=strict("strict-simple","md-ng-only-control")
-          stock=strict("strict-rich",workload)
-          retained=strict("combined-retained",workload,True)
-          rebuilt=strict("combined-rebuilt",workload,True,True)
-          legacy=strict("independent-legacy",workload,False,True,True)
-          cases=dict(control=control,stock=stock,retained=retained,rebuilt=rebuilt,legacy=legacy)
-          def receipt(case):
-              matches=[r for r in case["receipts"] if r.get("status")=="ok" and r.get("chunks")==25]
-              return matches[0] if len(matches)==1 else {}
-          def summary(x):
-              r=receipt(x)
-              moves=[i for i,(a,b) in enumerate(zip(r.get("before_setter",[]),r.get("scroll_trajectory",[])),1) if a!=b[1]]
-              expected=set(range(26))|{i+100 for i in moves}
-              visible=x["visible"]
-              valid=bool(r) and len(r["before_setter"])==len(r["scroll_trajectory"])==25 and r["clamp_errors"]==0 and r["post_scroll_indices"]==moves and set(x["frames"])==expected and r["stream_frames"]==25+len(moves)
-              return dict(exit=x["exit"],reasons=x["fallback_reasons"],blocked=x["blocked"],shapes=x["shapes"][:16],ng=x["ng_returns"],frames=len(x["frames"]),movement=moves,valid=valid,visible=visible,
-                          result=[dict(status=r.get("status"),error=r.get("error")) for r in x["receipts"]])
-          comparable=("checksum","before_setter","before_scroll","scroll_trajectory","post_scroll_indices","history_height","clamp_errors")
-          findings={k:summary(v) for k,v in cases.items()}
-          for name,a,b in (("retained_vs_rebuilt",retained,rebuilt),("rebuilt_vs_legacy",rebuilt,legacy)):
-              ar,br=receipt(a),receipt(b)
-              findings[name]=dict(
-                  differences=[k for k in comparable if ar.get(k)!=br.get(k)],
-                  common_equal=[i for i,h in a["frames"].items() if b["frames"].get(i)==h],
-                  common_different=[i for i,h in a["frames"].items() if i in b["frames"] and b["frames"][i]!=h],
-                  only_a=sorted(set(a["frames"])-set(b["frames"])),only_b=sorted(set(b["frames"])-set(a["frames"])))
-          (out/"ng-combined-parity.json").write_text(json.dumps(dict(cases=cases,findings=findings),indent=2))
-          print("ng_combined_parity_summary",json.dumps(findings))
-          assert control["ng_returns"]>0 and control["blocked"]==0 and stock["blocked"]>0
-          assert all(findings[k]["valid"] and not findings[k]["blocked"] and findings[k]["ng"]>0 for k in ("retained","rebuilt")),findings
-          assert findings["legacy"]["valid"] and legacy["ng_returns"]==0,findings
-          parity=findings["retained_vs_rebuilt"]
-          assert not any(parity[k] for k in ("differences","common_different","only_a","only_b")),parity
+          native=strict("combined-retained",workload,True)
+          (out/"ng-native-chrome-nativeside.json").write_text(json.dumps(native,indent=2))
+          assert len(native["receipts"])==1 and native["receipts"][0]["status"]=="ok" and not native["blocked"] and native["ng_returns"]>0,native
+          browserh=root/"rich-chrome-harness.mjs"
+          browserh.write_text(r'''
+          import fs from "node:fs/promises";
+          import { spawn } from "node:child_process";
+          import path from "node:path";
+          const [exe,profile,fixture,out] = process.argv.slice(2);
+          const chrome=spawn(exe,["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--no-first-run","--disable-background-networking","--hide-scrollbars","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:"ignore"});
+          const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+          let socket;
+          try {
+            let port;
+            for(let i=0;i<200&&!port;i++){
+              try{port=(await fs.readFile(path.join(profile,"DevToolsActivePort"),"utf8")).split("\n")[0]}catch{}
+              if(!port) await sleep(50);
+            }
+            if(!port) throw Error("isolated Chrome did not start");
+            const targets=await (await fetch("http://127.0.0.1:"+port+"/json/list")).json();
+            const page=targets.find(t=>t.type==="page");
+            if(!page) throw Error("fresh Chrome has no page");
+            socket=new WebSocket(page.webSocketDebuggerUrl);
+            await new Promise((yes,no)=>{socket.addEventListener("open",yes,{once:true});socket.addEventListener("error",no,{once:true});});
+            let next=0;
+            const pending=new Map(), shots=[], results=[];
+            const cdp=(method,params={})=>new Promise((ok,bad)=>{let id=++next;pending.set(id,{ok,bad});socket.send(JSON.stringify({id,method,params}));});
+            socket.addEventListener("message",e=>{
+              const m=JSON.parse(e.data);
+              if(m.id) {
+                const p=pending.get(m.id);
+                if(!p) return;
+                pending.delete(m.id);
+                if(m.error) p.bad(Error(JSON.stringify(m.error))); else p.ok(m.result);
+                return;
+              }
+              if(m.method==="Runtime.consoleAPICalled"){
+                const t=m.params.args[0]?.value;
+                if(typeof t==="string" && t.startsWith("W3COS_PERF_RESULT ")) results.push(JSON.parse(t.slice(18)));
+                return;
+              }
+              if(m.method==="Runtime.bindingCalled" && m.params.name==="__mdScreenshot"){
+                const index=Number(m.params.payload);
+                void (async()=>{
+                  try {
+                    if(!Number.isInteger(index)||shots.includes(index)) throw Error("invalid screenshot index "+index);
+                    const shot=await cdp("Page.captureScreenshot",{format:"png",fromSurface:true,captureBeyondViewport:false});
+                    await fs.writeFile(path.join(out,String(index)+".png"),Buffer.from(shot.data,"base64"));
+                    shots.push(index);
+                    await cdp("Runtime.evaluate",{expression:"window.__mdAck("+index+",true)"});
+                  } catch(e) {
+                    await cdp("Runtime.evaluate",{expression:"window.__mdAck("+index+",false,"+JSON.stringify(String(e))+")"});
+                  }
+                })();
+              }
+            });
+            await cdp("Runtime.enable");
+            await cdp("Page.enable");
+            await cdp("Emulation.setDeviceMetricsOverride",{width:1024,height:768,deviceScaleFactor:1,mobile:false});
+            await cdp("Runtime.addBinding",{name:"__mdScreenshot"});
+            const bootstrap="\nconst waiters=new Map();\nwindow.__mdAck=(i,ok,error)=>{const p=waiters.get(i); if(p){ waiters.delete(i); ok?p.resolve(1024*768*4):p.reject(Error(error)); }};\nwindow.__w3cosMdHistoryCount=()=>200;\nwindow.__w3cosMdPostScrollCapture=()=>true;\nwindow.__w3cosMdLocalPaintHits=()=>0;\nwindow.__w3cosMdCpuFrame=async i=>{\n  await new Promise(ok=>requestAnimationFrame(()=>requestAnimationFrame(ok)));\n  return new Promise((resolve,reject)=>{waiters.set(i,{resolve,reject});window.__mdScreenshot(String(i));});\n};\n";
+            let source=await fs.readFile(fixture,"utf8");
+            const tail=source.lastIndexOf('try {\n    var workload = globalThis.W3COS_PERF_WORKLOAD;');
+            if(tail<0) throw Error("native dispatcher anchor missing");
+            source=source.slice(0,tail).replace(/^export \{\};/m,"");
+            function once(from,to) {
+              if(source.split(from).length!==2) throw Error("anchor not unique "+from);
+              source=source.replace(from,to);
+            }
+            once("function runMdStream(strategy, timing, frameOrder) {","async function runMdStream(strategy, timing, frameOrder) {");
+            once("    function capture(index) {","    async function capture(index) {");
+            once("check(window.__w3cosMdCpuFrame(index) ===","check(await window.__w3cosMdCpuFrame(index) ===");
+            source=source.replace(/(?<!function )\bcapture\((?:0|t \+ 1|t \+ 101|t\+101)\);/g,x=>"await "+x);
+            if((source.match(/await capture\(/g)||[]).length!==5) throw Error("incorrect async patch capture sites");
+            const result=await cdp("Runtime.evaluate",{expression:"(async()=>{"+bootstrap+"\n"+source+"\nawait runMdStream('append',true,'geometry-first'); return {done:true,font:getComputedStyle(document.getElementById('chat')).font};})()",awaitPromise:true,returnByValue:true,timeout:90000});
+            if(result.exceptionDetails||!result.result.value?.done) throw Error(JSON.stringify(result));
+            if(results.length!==1||results[0].status!=="ok") throw Error("missing unique shared workload receipt "+JSON.stringify(results));
+            const version=await cdp("Browser.getVersion");
+            await fs.writeFile(path.join(out,"chrome.json"),JSON.stringify({version,receipt:results[0],shots,font:result.result.value.font},null,2));
+          } finally {
+            socket?.close();
+            chrome.kill("SIGTERM");
+          }
+          
+          ''')
+          import shutil
+          from PIL import Image
+          chrome=shutil.which("google-chrome") or shutil.which("chromium")
+          assert chrome
+          browser_dir=root/"rich-chrome-frames"
+          browser_dir.mkdir()
+          subprocess.run(["node",str(browserh),chrome,str(root/"isolated-chrome-profile"),str(fixture),str(browser_dir)],check=True,timeout=120)
+          br=json.loads((browser_dir/"chrome.json").read_text())
+          def receipt_movement(receipt):
+              assert receipt["chunks"]==25 and receipt["count"]==201 and receipt["clamp_errors"]==0,receipt
+              assert len(receipt["before_setter"])==len(receipt["scroll_trajectory"])==25,receipt
+              mov=[i for i,(a,b) in enumerate(zip(receipt["before_setter"],receipt["scroll_trajectory"],strict=True),1) if a!=b[1]]
+              assert receipt["post_scroll_indices"]==mov,receipt
+              return mov
+          nr,cr=native["receipts"][0],br["receipt"]
+          nmove,cmove=receipt_movement(nr),receipt_movement(cr)
+          assert set(native["frames"])==set(range(26))|{i+100 for i in nmove}
+          assert len(br["shots"])==len(set(br["shots"])) and set(br["shots"])==set(range(26))|{i+100 for i in cmove}
+          chrome_frames={}
+          for i in br["shots"]:
+              p=browser_dir/f"{i}.png"
+              with Image.open(p) as img:
+                  assert img.size==(1024,768),img.size
+                  chrome_frames[i]=hashlib.sha256(img.convert("RGBA").tobytes()).hexdigest()
+              if i in {0,1,15,24,25}|{i+100 for i in cmove}:
+                  shutil.copyfile(p,out/("chrome-"+p.name))
+          same=[i for i,h in native["frames"].items() if chrome_frames.get(i)==h]
+          delta=[(a[0],a[1],b[1],a[2],b[2]) for a,b in zip(nr["history_probes"],cr["history_probes"],strict=True)]
+          summary=dict(chrome_version=br["version"],native_frames=len(native["frames"]),chrome_frames=len(chrome_frames),same_frames=same,native_moves=nmove,chrome_moves=cmove,
+                       checksum=[nr["checksum"],cr["checksum"]],client_port=[nr["client_port"],cr["client_port"]],
+                       history_height=[nr["history_height"],cr["history_height"]],last_scroll=[nr["scroll_trajectory"][-1],cr["scroll_trajectory"][-1]],history_probes=delta)
+          (out/"ng-rich-chromium.json").write_text(json.dumps(dict(summary=summary,native=native,chrome=br,chrome_frames=chrome_frames),indent=2))
+          print("ng_rich_chromium_receipt",json.dumps(summary))
+          assert nr["checksum"]==cr["checksum"],"shared structural checksum changed"
           PY
       - uses: actions/upload-artifact@v4
         if: always()
