@@ -1,0 +1,93 @@
+name: Verify standalone LayoutNG line-edge space patch
+on:
+  push:
+    branches: [dot/layout-ng-space-source-20261203]
+    paths: ['.github/workflows/dot-layout-ng-space-source-20261203.yml']
+permissions:
+  contents: read
+
+jobs:
+  cpu-layout:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Prerequisites and source scope
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/space-test"
+          git rev-parse HEAD HEAD^ HEAD^^ > "$RUNNER_TEMP/space-test/revisions.txt"
+          test "$(git rev-parse HEAD^^)" = b1805d5fb93e7fef8d7822b42b453a3d83bea654
+          test "$(git diff --name-only HEAD^^ HEAD^ | sort | tr '\n' ' ')" = "crates/w3cos-runtime/src/layout_ng/inline.rs crates/w3cos-runtime/src/layout_ng/inline_tests.rs "
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+      - name: Run scoped and existing LayoutNG tests
+        shell: bash
+        run: |
+          cargo test --locked --no-default-features --features cpu-render -p w3cos-runtime --lib normal_line_edge_space -- --nocapture 2>&1 | tee "$RUNNER_TEMP/space-test/targeted.log"
+          cargo test --locked --no-default-features --features cpu-render -p w3cos-runtime --lib layout_ng:: 2>&1 | tee "$RUNNER_TEMP/space-test/layout-ng.log"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: line-edge-space-layout-evidence
+          path: ${{ runner.temp }}/space-test/
+
+  wpt-layout:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: '0'
+      W3COS_LAYOUT_NG: '1'
+      W3COS_LAYOUT_NG_TRACE: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 3
+      - name: Prepare pinned WPT and baseline tree
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/space-wpt"
+          git rev-parse HEAD HEAD^ HEAD^^ > "$RUNNER_TEMP/space-wpt/revisions.txt"
+          test "$(git rev-parse HEAD^^)" = b1805d5fb93e7fef8d7822b42b453a3d83bea654
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev mesa-vulkan-drivers libvulkan1
+          rustup toolchain install --no-self-update
+          git worktree add --detach "$RUNNER_TEMP/baseline-w3cos" b1805d5fb93e7fef8d7822b42b453a3d83bea654
+          git init "$RUNNER_TEMP/wpt"
+          git -C "$RUNNER_TEMP/wpt" remote add origin https://github.com/web-platform-tests/wpt
+          git -C "$RUNNER_TEMP/wpt" sparse-checkout init --cone
+          git -C "$RUNNER_TEMP/wpt" sparse-checkout set resources fonts css/css-text/white-space
+          git -C "$RUNNER_TEMP/wpt" fetch --depth=1 origin fa5393bb9f5f7d41cc16d1aeede1809ccd378ac0
+          git -C "$RUNNER_TEMP/wpt" checkout --detach FETCH_HEAD
+          printf '%s\n' '{"schema_version":1,"upstream":"https://github.com/web-platform-tests/wpt","revision":"fa5393bb9f5f7d41cc16d1aeede1809ccd378ac0","viewport":{"width":800,"height":600},"tests":[{"path":"css/css-text/white-space/line-edge-white-space-collapse-001.html","kind":"reftest","reference":"css/css-text/white-space/reference/line-edge-white-space-collapse-001-ref.html","relation":"match"},{"path":"css/css-text/white-space/line-edge-white-space-collapse-002.html","kind":"reftest","reference":"css/css-text/white-space/reference/line-edge-white-space-collapse-002-ref.html","relation":"match"}]}' > "$RUNNER_TEMP/space-wpt/suite.json"
+      - name: Preserve independent candidate and baseline WPT results
+        shell: bash
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/w3cos-wpt-target"
+          evidence="$RUNNER_TEMP/space-wpt"
+          set +e
+          for mode in candidate baseline; do
+            checkout="$GITHUB_WORKSPACE"
+            if [ "$mode" = "baseline" ]; then checkout="$RUNNER_TEMP/baseline-w3cos"; fi
+            (
+              cd "$checkout" && cargo run --locked --profile wpt -p w3cos-wpt-runner -- --wpt-root "$RUNNER_TEMP/wpt" --suite "$evidence/suite.json" --artifacts "$evidence/$mode"
+            ) > "$evidence/$mode.log" 2>&1
+            status=$?
+            printf '%s\n' "$status" > "$evidence/$mode.exit"
+            echo "space_source_wpt $mode exit=$status"
+            tail -20 "$evidence/$mode.log"
+          done
+          set -e
+          test "$(cat "$evidence/candidate.exit")" = 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: line-edge-space-wpt-evidence
+          path: ${{ runner.temp }}/space-wpt/
