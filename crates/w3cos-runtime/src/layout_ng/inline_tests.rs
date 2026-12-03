@@ -3084,3 +3084,66 @@ fn text_align_last_justify_without_opportunities_starts_the_line() {
     assert_eq!(inline::line_align_offset(&style, 50.0, true), 50.0);
     assert_eq!(inline::line_align_offset(&style, 50.0, false), 0.0);
 }
+
+
+#[test]
+fn normal_line_edge_space_keeps_only_the_visible_advance() {
+    let _ahem = AhemGuard::new();
+    for (width, paragraph_height, fragment_width, next_x, next_dy) in [
+        (72.0, 24.0, 30.0, 30.0, 0.0),
+        (65.0, 36.0, 20.0, 0.0, 12.0),
+    ] {
+        let root = leading_and_trailing_space_fixture(width, WhiteSpace::Normal);
+        let flat = pre_flatten(&root);
+        let (rects, texts) =
+            layout_tree_with_text(&root, &flat, 800.0, 600.0).expect("plain CSS space wraps in NG");
+        let lookup = |index| rects.iter().find(|(_, i)| *i == index).expect("layout box").0;
+        let para = lookup(0);
+        let next = lookup(3);
+        let word = texts.iter().find(|f| f.index == 2).expect("moved word fragment");
+        assert_eq!((word.start, word.end, word.text.as_str()), (1, 4, "ab "));
+        assert_eq!(para.height, paragraph_height, "width {width}");
+        assert_eq!(word.rect.x - para.x, 0.0, "width {width}");
+        assert_eq!(word.rect.width, fragment_width, "width {width}");
+        assert_eq!(next.x - para.x, next_x, "width {width}");
+        assert_eq!(next.y - word.rect.y, next_dy, "width {width}");
+    }
+}
+
+#[test]
+fn normal_line_edge_space_keeps_existing_nonwrap_and_preserve_paths() {
+    let _ahem = AhemGuard::new();
+    let root = leading_and_trailing_space_fixture(160.0, WhiteSpace::Normal);
+    let flat = pre_flatten(&root);
+    let (rects, texts) = layout_tree_with_text(&root, &flat, 800.0, 600.0).expect("wide IFC");
+    assert_eq!(rects.iter().find(|(_, i)| *i == 0).unwrap().0.height, 12.0);
+    assert!(!texts.iter().any(|f| f.index == 2 && f.start == 1));
+    let root = leading_and_trailing_space_fixture(72.0, WhiteSpace::PreWrap);
+    let flat = pre_flatten(&root);
+    assert!(layout_tree_with_text(&root, &flat, 800.0, 600.0).is_none());
+}
+
+fn leading_and_trailing_space_fixture(width: f32, white_space: WhiteSpace) -> Component {
+    let mut block = Style {
+        display: Display::Block,
+        width: Dimension::Px(width),
+        white_space,
+        ..Style::default()
+    };
+    font(&mut block, 10.0, LineHeight::Px(12.0));
+    block
+        .custom_properties
+        .get_or_insert_with(Default::default)
+        .insert(inline::IFC_MARKER.into(), "1".into());
+    let mut item = Style {
+        display: Display::Inline,
+        white_space,
+        ..Style::default()
+    };
+    font(&mut item, 10.0, LineHeight::Px(12.0));
+    let items = ["abcde", " ab ", "wxyz"]
+        .into_iter()
+        .map(|text| Component::text(text, item.clone()))
+        .collect();
+    Component::boxed(block, items)
+}

@@ -1987,6 +1987,50 @@ fn item_text<'a>(flat: &'a [FlatNodeInfo], item: &InlineItem) -> &'a str {
     }
 }
 
+/// Restrict the retry to a plain normal-whitespace word with no positioned,
+/// decorated or aligned edges that would have to follow the original space.
+fn retry_after_collapsible_space(
+    flat: &[FlatNodeInfo],
+    item: &InlineItem,
+    available: f32,
+) -> Option<InlineItem> {
+    let style = flat[item.index].style;
+    if style.white_space != WhiteSpace::Normal
+        || style.position != Position::Static
+        || !zero_edges(style)
+        || item.atomic.is_some()
+        || item.forced
+        || item.internal_break
+        || item.aligned.is_some()
+        || item.range.is_some()
+        || item.box_start != 0.0
+        || item.box_end != 0.0
+        || item.hang_last != 0.0
+    {
+        return None;
+    }
+    let text = item_text(flat, item);
+    let tail = text.strip_prefix(' ')?;
+    let word = tail.strip_suffix(' ').unwrap_or(tail);
+    if word.is_empty() || !word.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let width = max_content_width(tail, style);
+    if width > available + EPSILON {
+        return None;
+    }
+    let mut remainder = item.clone();
+    remainder.range = Some((1, text.len()));
+    remainder.raw = width;
+    remainder.raw_hang = if item.ends_space {
+        hang_advance(tail, width, style)
+    } else {
+        width
+    };
+    remainder.starts_space = false;
+    Some(remainder)
+}
+
 /// Cumulative character advances of `text`, plus the horizontal padding
 /// `max_content_width` adds. `None` when that width is not the snapped sum
 /// of per-character advances (a tab, Skia shaping, or a named family).
@@ -3305,7 +3349,23 @@ fn layout_lines(
             continue;
         }
         if item.starts_space && !item.whitespace_only {
-            // The opportunity lies after this item's leading space.
+            // The opportunity lies after this item's leading space. End the
+            // current line there, then retry the original word without that
+            // collapsed space. An optional trailing space still contributes
+            // when another item fits on the next line, and hangs at its end.
+            if !preserve
+                && !reorder
+                && !fragments
+                && floats.is_none()
+                && container.direction == TextDirection::Ltr
+                && container.white_space == WhiteSpace::Normal
+                && line_width(&items, &current) <= available + EPSILON
+                && let Some(remainder) = retry_after_collapsible_space(flat, item, available)
+            {
+                items[i] = remainder;
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
             return super::bail("leading-space");
         }
         // NGLineBreaker::HandleOverflow walks the line's items backwards and
