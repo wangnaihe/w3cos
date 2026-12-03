@@ -465,24 +465,26 @@ jobs:
           a='    var chat = setup.chat;\n    var firstStart = now();'
           assert source.count(a)==1
           source=source.replace(a,r'''    var chat = setup.chat;
-              var lineProbe = /^md-line-(\d+)-(\d+)-(base|ahem)$/.exec(globalThis.W3COS_PERF_WORKLOAD);
+              var key = globalThis.W3COS_PERF_WORKLOAD;
+              var lineProbe = key.startsWith("md-line-") ? key.slice(8).split("-") : null;
               if (lineProbe) {
-                  var keep=chat.childNodes[Number(lineProbe[1])];
+                  var keep=chat.childNodes[+lineProbe[0]];
                   check(!!keep,"specified seeded message exists");
                   var discard=[];
                   for(var c=chat.firstChild;c;c=c.nextSibling) if(c!==keep) discard.push(c);
                   for(var i=0;i<discard.length;i++) chat.removeChild(discard[i]);
                   discard=[];
-                  for(var c=keep.firstChild;c;c=c.nextSibling) if(c.nodeType!==1 || c.tagName!=="P") discard.push(c);
+                  for(var c=keep.firstChild;c;c=c.nextSibling) if(c.nodeType!==1 || c.tagName.toUpperCase()!=="P") discard.push(c);
                   for(var i=0;i<discard.length;i++) keep.removeChild(discard[i]);
-                  chat.style.width=lineProbe[2]+"px";
+                  check(!!keep.firstChild,"reduced source retains an actual paragraph");
+                  chat.style.width=lineProbe[1]+"px";
               }
               var firstStart = now();''')
           assert source.count('var sameFont = frameOrder === "history-font-oracle";')==1
-          source=source.replace('var sameFont = frameOrder === "history-font-oracle";','var sameFont = frameOrder === "history-font-oracle" || /-ahem$/.test(globalThis.W3COS_PERF_WORKLOAD);')
+          source=source.replace('var sameFont = frameOrder === "history-font-oracle";','var sameFont = frameOrder === "history-font-oracle" || globalThis.W3COS_PERF_WORKLOAD.endsWith("-ahem");')
           source=source.replace('if (!visible) for (var i=0; i<samples.length; i++) {','if (!visible && !lineProbe) for (var i=0; i<samples.length; i++) {')
           source=source.replace('check(k===200,"all seeded history messages");','check(k===(lineProbe ? 1 : 200),"shared seeded history");')
-          source=source.replace('same_font:sameFont','same_font:sameFont,line_probe:lineProbe ? [Number(lineProbe[1]),Number(lineProbe[2])] : []')
+          source=source.replace('same_font:sameFont','same_font:sameFont,line_probe:lineProbe ? [+lineProbe[0],+lineProbe[1]] : []')
           a='    else if (workload === "md-history-oracle") runMdStream("append", true, "history-oracle");'
           assert source.count(a)==1
           source=source.replace(a,a+'\n    else if (workload.startsWith("md-line-")) runMdStream("append", true, "history-oracle");')
@@ -937,17 +939,21 @@ jobs:
               native,legacy=pair["ng"],pair["legacy"]
               def shape(r):
                   assert r["status"]=="ok" and r["line_probe"]==[pair["msg"],pair["width"]],r
-                  return dict(checksum=r["history_checksum"],heights=[x[2][3] for x in r["details"] if x[1]=="P"],port=r["client_port"],details=r["details"][:2])
+                  heights=[x[2][3] for x in r["details"] if x[1].upper()=="P"]
+                  assert heights and all(h>0 for h in heights),(label,r)
+                  return dict(checksum=r["history_checksum"],heights=heights,port=r["client_port"],details=r["details"][:2])
               assert len(legacy["receipts"])==1 and set(legacy["frames"])=={0} and legacy["ng_returns"]==0
               assert br["shots"]==[0]
               legacy_shape,chrome_shape=shape(legacy["receipts"][0]),shape(single)
               assert legacy_shape["checksum"]==chrome_shape["checksum"]
+              equal_width=legacy_shape["port"][0]==chrome_shape["port"][0]
+              if not equal_width: print("line_width_mismatch",label,legacy_shape["port"],chrome_shape["port"])
               ng_shape=None
               if not native["blocked"]:
                   assert len(native["receipts"])==1 and set(native["frames"])=={0} and native["ng_returns"]>0
                   ng_shape=shape(native["receipts"][0])
                   assert ng_shape["checksum"]==chrome_shape["checksum"]
-              result[label]=dict(ng=ng_shape,legacy=legacy_shape,chrome=chrome_shape,reasons=native["fallback_reasons"],blocked=native["blocked"],font=br["platform_fonts"])
+              result[label]=dict(ng=ng_shape,legacy=legacy_shape,chrome=chrome_shape,reasons=native["fallback_reasons"],blocked=native["blocked"],font=br["platform_fonts"],same_width=equal_width and (ng_shape is None or ng_shape["port"][0]==chrome_shape["port"][0]))
               full[label]=dict(ng=native,legacy=legacy,chrome=br)
           (out/"ng-line-font-sweep.json").write_text(json.dumps(dict(summary=result,runs=full,host_identity=sorted(set(host_identity)),bundled_font_sha256=hashlib.sha256(font.read_bytes()).hexdigest()),indent=2))
           concise={k:dict(heights=[v[a]["heights"] if v[a] else None for a in ("ng","legacy","chrome")],reasons=v["reasons"],ports=[v[a]["port"] if v[a] else None for a in ("ng","legacy","chrome")]) for k,v in result.items()}
