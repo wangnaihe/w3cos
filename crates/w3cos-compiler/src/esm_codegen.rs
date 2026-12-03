@@ -2222,8 +2222,12 @@ fn emit_shared_module_registration(
     } else {
         format!("{{ {namespace}__init(); w3cos_core::Value::Undefined }}")
     };
+    // The export table (one getter/setter function per export) is built on
+    // first registry read: most records are only reached through static
+    // Rust paths, and every thread (Node workers re-run the entry) would
+    // otherwise allocate all of them up front.
     format!(
-        "\n    /// Register this native module in the shared AOT/W3VM live-binding ABI.\n    pub fn {namespace}__register_shared_module() {{\n        {namespace}__instantiate_bindings();\n        let mut exports = ::std::collections::HashMap::new();\n{entries}        w3cos_core::module_registry::register({specifier:?}, exports, Some(w3cos_core::Value::function(move |_, _| {evaluator})));\n    }}\n"
+        "\n    /// Register this native module in the shared AOT/W3VM live-binding ABI.\n    pub fn {namespace}__register_shared_module() {{\n        {namespace}__instantiate_bindings();\n        w3cos_core::module_registry::register_deferred({specifier:?}, {namespace}__shared_exports, Some(w3cos_core::Value::function(move |_, _| {evaluator})));\n    }}\n\n    #[allow(unused_mut)]\n    fn {namespace}__shared_exports() -> ::std::collections::HashMap<String, w3cos_core::module_registry::ExportBinding> {{\n        let mut exports = ::std::collections::HashMap::new();\n{entries}        exports\n    }}\n"
     )
 }
 
