@@ -1,0 +1,33 @@
+name: Regress the source-only LayoutNG inline background candidate
+on:
+  push:
+    branches: [dot/layout-ng-inline-background-source-20261203]
+    paths: ['.github/workflows/dot-layout-ng-inline-background-source-20261203.yml']
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Check exact source and install build dependencies
+        run: |
+          git diff --exit-code b2c0ec78e1f322fb4654ed31d8c9f0e331c8b952 HEAD -- . ':!.github/workflows/dot-layout-ng-inline-background-source-20261203.yml'
+          git rev-parse HEAD b2c0ec78e1f322fb4654ed31d8c9f0e331c8b952
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libx11-dev libxss-dev pkg-config libclang-dev cmake g++ libasound2-dev libdbus-1-dev libudev-dev libsqlite3-dev
+          rustup toolchain install --no-self-update
+          if [ ! -f Cargo.lock ]; then cargo generate-lockfile; fi
+      - name: Check DOM-lowered inline background geometry
+        run: |
+          cargo test --locked -p w3cos-runtime --lib grouped_inline_background_tests -- --nocapture
+      - name: Check LayoutNG regressions
+        run: |
+          cargo test --locked -p w3cos-runtime --lib layout_ng::
+      - name: Check first-line and inline background DOM regressions
+        run: |
+          cargo test --locked -p w3cos-dom --lib background
