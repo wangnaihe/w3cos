@@ -8,7 +8,7 @@
 //!     [--segment-mb 8] [--dylib] [--mimalloc] \
 //!     [--hot-modules hot.txt]                 # module path suffixes, one per line
 //!     [--hot-from-stacks stacks.txt --hot-fraction 0.8 --hot-write hot.txt]
-//!     [--hot-opt-level 1] [--hot-profile dev]
+//!     [--hot-opt-level 1] [--hot-profile dev] [--no-relax]
 //! ```
 //!
 //! The hot list names modules, not segments, so it survives regeneration.
@@ -16,6 +16,9 @@
 //! `--mimalloc` links mimalloc (MIT) into the executable as the process-wide
 //! `malloc`; see `split_profile::MIMALLOC_DEPENDENCY` for why that is the
 //! allocator arrangement that is safe for a dylib split.
+//! On x86-64 Linux the workspace gets a `.cargo/config.toml` whose rustc
+//! wrapper builds this repository's crates with relaxable GOT relocations;
+//! see `split_profile::relax_rustc_wrapper`. `--no-relax` leaves it out.
 //! `--hot-from-stacks` ranks modules from symbolized samples (see
 //! `scripts/symbolize-prof-stacks.py`); the stacks must come from a build of
 //! the *same* generation, because they name modules by `mN` namespace.
@@ -24,7 +27,8 @@ use std::path::PathBuf;
 use w3cos_compiler::esm_codegen::try_generate_split_with_bodies_and_stylesheet;
 use w3cos_compiler::esm_resolver::{EsmBundle, EsmResolver};
 use w3cos_compiler::split_profile::{
-    HotModules, allocator_dependency, allocator_main_prelude, allocator_profile,
+    HotModules, RELAX_SUPPORTED, RELAX_WRAPPER_PATH, allocator_dependency, allocator_main_prelude,
+    allocator_profile, relax_cargo_config, relax_rustc_wrapper,
 };
 
 fn main() {
@@ -32,7 +36,7 @@ fn main() {
     let mut opts = std::collections::HashMap::<String, String>::new();
     while let Some(arg) = args.next() {
         let key = arg.trim_start_matches("--").to_string();
-        if key == "dylib" || key == "mimalloc" {
+        if key == "dylib" || key == "mimalloc" || key == "no-relax" {
             opts.insert(key, String::new());
         } else {
             opts.insert(
@@ -49,6 +53,7 @@ fn main() {
         opt("segment-mb").map_or(8, |v| v.parse().expect("--segment-mb")) * 1_000_000;
     let dylib = opts.contains_key("dylib");
     let mimalloc = opts.contains_key("mimalloc");
+    let relax = RELAX_SUPPORTED && !opts.contains_key("no-relax");
     let opt_level: u8 = opt("hot-opt-level").map_or(1, |v| v.parse().expect("--hot-opt-level"));
     let profile = opt("hot-profile").unwrap_or_else(|| "dev".into());
 
@@ -169,6 +174,23 @@ fn main() {
         ),
     )
     .unwrap();
+    if relax {
+        std::fs::create_dir_all(out.join(".cargo")).unwrap();
+        std::fs::write(out.join(".cargo/config.toml"), relax_cargo_config()).unwrap();
+        let wrapper = out.join(RELAX_WRAPPER_PATH);
+        let out_abs = out.canonicalize().expect("--out");
+        std::fs::write(
+            &wrapper,
+            relax_rustc_wrapper(&workspace.canonicalize().unwrap(), &out_abs),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        println!("relaxable GOT relocations: {}", wrapper.display());
+    }
     std::fs::write(out.join("src/esm_bundle.rs"), &split.root).unwrap();
     std::fs::write(
         out.join("src/main.rs"),
