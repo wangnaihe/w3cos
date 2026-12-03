@@ -469,7 +469,18 @@ jobs:
               }
               eprintln!("[combo] boxes={} bg={bg} markers={seen} decimal={decimal} symbols={disc} rejected={rejected}",flat.len());
               if edits.is_empty() { return layout_tree_inner(root, flat, w, h); }
+              // run_in_patched consumes its override stream in preorder.
+              // Merge the independent edit lists before handing them over.
+              edits.sort_unstable_by_key(|(index, _)| *index);
+              if edits.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                  eprintln!("[combo] duplicate layout edit");
+                  return None;
+              }
               let patched=run_in_patched(flat,&edits);
+              if !edits.iter().all(|(index, style)| std::ptr::eq(patched[*index].style,style)) {
+                  eprintln!("[combo] edited layout view lost a replacement");
+                  return None;
+              }
               let Some((mut rects,fragments)) = layout_tree_inner(root,&patched,w,h) else {
                   eprintln!("[combo] inner rejected after applying admitted shapes");
                   return None;
