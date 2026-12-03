@@ -1,4 +1,4 @@
-name: Trace LayoutNG physical and public inline span geometry
+name: Prove CSSOM-only reuse of positioned inline leaf
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -813,6 +813,41 @@ jobs:
                       '''
           inline_source=inline_source.replace(a,candidate+a)
           path.write_text(inline_source)
+          # Scratch provenance only: the sentinel is intercepted in flatten, never reaches paint.
+          a="                        (_, range, ..) => range,"
+          source=path.read_text()
+          assert source.count(a)==1
+          source=source.replace(a,'''                        (None, None, false, ComponentKind::Text { content })
+                              if std::env::var_os("W3COS_TEST_CSSOM_WHOLE").is_some()
+                                  && content == "wxyz" && zero_edges(flat[item.index].style) =>
+                          {
+                              Some((usize::MAX, content.len()))
+                          }
+          '''+a)
+          path.write_text(source)
+          source=ng.read_text()
+          a="fn layout_flat_with_text("
+          assert source.count(a)==1
+          source=source.replace(a,'''thread_local! {
+              static CSSOM_WHOLE_WITNESS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+          }
+          pub(crate) fn cssom_whole_witness(index: usize) -> bool {
+              std::env::var_os("W3COS_TEST_CSSOM_WHOLE").is_some()
+                  && CSSOM_WHOLE_WITNESS.with(|v| v.borrow().contains(&index))
+          }
+          '''+a)
+          a="    let reason = if flat.is_empty() {"
+          assert source.count(a)==1
+          source=source.replace(a,'''    CSSOM_WHOLE_WITNESS.with(|v| v.borrow_mut().clear());
+          '''+a)
+          a="    if let Some((start, end)) = fragment.text_range.or(whole) {"
+          assert source.count(a)==1
+          source=source.replace(a,'''    let cssom_whole = fragment.text_range.is_some_and(|(start, _)| start == usize::MAX);
+              if cssom_whole {
+                  CSSOM_WHOLE_WITNESS.with(|v| v.borrow_mut().push(fragment.index));
+              }
+          '''+a.replace(".or(whole)",".filter(|_| !cssom_whole).or(whole)"))
+          ng.write_text(source)
           cssom_path=repo/"crates/w3cos-runtime/src/incremental_layout.rs"
           cssom_src=cssom_path.read_text()
           a="        if !ng_lines.is_empty() {"
@@ -824,6 +859,23 @@ jobs:
               let inherited=&inherited_text_owners[index];
               eprintln!("[ng-span-origin] leaf={leaf:?} parent={parent:?} ranges={} explicit={owner_ranges:?} inherited={inherited:?}",ng_lines.len());
           }
+          '''+a)
+          cssom_src=cssom_src.replace(a,'''        if ng_lines.is_empty() && content == "wxyz"
+                  && crate::layout_ng::cssom_whole_witness(index)
+                  && inherited_text_owners[index].is_empty()
+              {
+                  let owners=w3cos_std::inline_text::cssom_owner_ranges(content, info.style);
+                  if let [(owner, 0, end)] = owners.as_slice() {
+                      if *end == content.len() {
+                          owners_with_inline_fragments.insert(*owner);
+                          published.entry(*owner).or_default().push(physical);
+                          first_fragment_is_block.entry(*owner).or_insert(false);
+                          last_fragment_is_block.insert(*owner, false);
+                          eprintln!("[ng-span-publish] x={} y={} w={} h={}",rect.x,rect.y,rect.width,rect.height);
+                          continue;
+                      }
+                  }
+              }
           '''+a)
           cssom_path.write_text(cssom_src)
           (out / "instrumentation.diff").write_text(subprocess.check_output(["git", "diff", "--", "crates/w3cos-runtime"], text=True))
@@ -904,6 +956,9 @@ jobs:
               e["W3COS_TEST_NG_SPACE_FRAGMENT"]="1"
               if label.startswith(("fixed-","fixed2-")): e["W3COS_TEST_NG_SPACE_FIX"]="2" if label.startswith("fixed2-") else "1"
               else: e.pop("W3COS_TEST_NG_SPACE_FIX",None)
+              if label.startswith("cssom-"):
+                  e["W3COS_TEST_NG_SPACE_FIX"]="2"
+                  e["W3COS_TEST_CSSOM_WHOLE"]="1"
               frames=root/("frames-"+label)
               frames.mkdir()
               e["W3COS_MD_FRAME_DIR"]=str(frames)
@@ -951,7 +1006,8 @@ jobs:
                   native["ng_returns"]>0 and len(native["receipts"])==1 and set(native["frames"])=={0})
               return dict(ok=ok,native=native,trace=trail[:20],fixed_hits=sum(l.startswith("[ng-space-fix]") for l in trail))
           for label in ("1-2-1-ahem","0-1-share-ahem","0-1-wrap-ahem","0-1-wide-ahem","0-1-pre-ahem"):
-              cases={v:checked(v,label) for v in ("stock","fixed","fixed2")}
+              variants=("stock","fixed","fixed2") + (("cssom",) if label.startswith("0-1-") else ())
+              cases={v:checked(v,label) for v in variants}
               summary[label]=cases
               (out/"ng-space-candidate.json").write_text(json.dumps(summary,indent=2))
               print("ng_space_candidate",label,json.dumps({k:{**{q:v[q] for q in ("ok","fixed_hits")},"returns":v["native"]["ng_returns"],"blocked":v["native"]["blocked"],"reasons":v["native"]["fallback_reasons"],"frames":v["native"]["frames"],"trace":v["trace"][:2]} for k,v in cases.items()}))
@@ -1090,7 +1146,7 @@ jobs:
                   log=(out/(name+"-"+label+".log")).read_text()
                   frags=sorted(set(l for l in log.splitlines() if l.startswith("[ng-space-fragment]")))
                   origins=sorted(set(l for l in log.splitlines() if l.startswith("[ng-span-origin]")))
-                  one=dict(ok=case["ok"],hits=case["fixed_hits"],ng=r["ng_returns"],legacy=r["legacy_returns"],blocked=r["blocked"],reasons=r["fallback_reasons"],frags=frags,origins=origins)
+                  one=dict(ok=case["ok"],hits=case["fixed_hits"],ng=r["ng_returns"],legacy=r["legacy_returns"],blocked=r["blocked"],reasons=r["fallback_reasons"],frags=frags,origins=origins,raw_frames=r["frames"],published=sorted(set(l for l in log.splitlines() if l.startswith("[ng-span-publish]"))))
                   if case["ok"]:
                       receipt=r["receipts"][0]
                       p=row_geometry(receipt)
@@ -1121,7 +1177,7 @@ jobs:
               base["chrome"]=dict(rect=p,dom=chrom["receipt"]["history_checksum"],
                                  masks=masks(Image.open(browser_dir/"0.png"),p),ranges=chrom["ranges"],
                                  spans=[x[:3] for x in chrom["receipt"]["details"] if x[1]=="SPAN"])
-              for k in ("stock","fixed","fixed2"):
+              for k in (name for name in base if name!="chrome"):
                   entry=base[k]
                   if entry["ok"]:
                       assert entry["dom"]==chrom["receipt"]["history_checksum"],(label,k,entry["dom"],chrom["receipt"]["history_checksum"])
@@ -1149,6 +1205,20 @@ jobs:
           assert results["1-2-1-ahem"]["fixed2"]["ok"] and results["1-2-1-ahem"]["fixed2"]["hits"]>0
           for key in ("0-1-wide-ahem","0-1-pre-ahem"):
               assert results[key]["fixed2"]["hits"]==0,results[key]
+          spans={}
+          for short in ("share","wrap","wide"):
+              key="0-1-"+short+"-ahem"
+              q=results[key]
+              css=q["cssom"]
+              old=q["fixed2"]
+              def blue(v):
+                  return next(s[2] for s in v["spans"] if s[0]=="0.0.2")
+              spans[short]=[blue(old),blue(css),blue(q["chrome"])]
+              assert css["ok"] and css["legacy"]==0 and css["published"],(key,css)
+              assert blue(css)==blue(q["chrome"]) and blue(old)!=blue(css),(key,spans[short])
+              assert old["raw_frames"]==css["raw_frames"],(key,"paint changed")
+          assert not results["0-1-pre-ahem"]["cssom"]["published"]
+          print("ng_cssom_whole_acceptance",json.dumps(spans))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
