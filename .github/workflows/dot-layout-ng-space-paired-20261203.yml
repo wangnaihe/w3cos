@@ -40,7 +40,7 @@ jobs:
             if [ "$mode" = baseline ]; then tree="$RUNNER_TEMP/space-baseline"; fi
             export CARGO_TARGET_DIR="$RUNNER_TEMP/paired-target-$mode"
             status=0
-            (cd "$tree" && cargo test --locked --no-default-features --features cpu-render -p w3cos-runtime --lib layout_ng:: -- --test-threads=1) > "$evidence/$mode.log" 2>&1 || status=$?
+            (cd "$tree" && cargo test --locked --no-default-features --features cpu-render,image-png -p w3cos-runtime --lib layout_ng:: -- --test-threads=1) > "$evidence/$mode.log" 2>&1 || status=$?
             echo "$status" > "$evidence/$mode.exit"
             tail -45 "$evidence/$mode.log"
           done
@@ -72,5 +72,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: layoutng-paired-baseline-evidence
+          name: layoutng-paired-baseline-png-evidence
           path: ${{ runner.temp }}/paired-evidence/
