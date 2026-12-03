@@ -647,7 +647,7 @@ jobs:
               document.body.style.cssText="margin:0;background:white";
               var outer=document.createElement("div");
               outer.setAttribute("id","outer");
-              outer.style.cssText=scenario==="inset" ? "position:absolute;left:14px;top:17px;width:160px" : "margin-left:14px;margin-top:17px;width:160px";
+              outer.style.cssText=scenario.indexOf("inset")===0 ? "position:absolute;left:14px;top:17px;width:160px" : "margin-left:14px;margin-top:17px;width:160px";
               var par=document.createElement("p");
               par.style.cssText="margin:0;width:160px;font:10px/12px cssevidence";
               function span(text, color) {
@@ -658,17 +658,18 @@ jobs:
                   return s;
               }
               if (scenario!=="paragraph") span("abcde","#dd1111");
-              if(scenario==="wide-known"){
+              if(scenario==="wide-known" || scenario==="inset-spaced" || scenario==="nested-spaced"){
                   par.style.color="#008000";
                   par.appendChild(document.createTextNode(" ab "));
               }
-              if(scenario==="forced"){
+              if(scenario.indexOf("forced")===0){
                   par.appendChild(document.createElement("br"));
                   span("xyz","#118811");
+                  if(scenario==="forced-spaced")par.appendChild(document.createTextNode(" ab "));
               }
               var blue=span(scenario==="paragraph" ? "abcde fghij klmno pqrst" : "wxyz","#1111dd");
               if(scenario==="paragraph")par.style.width="60px";
-              if(scenario==="nested"){
+              if(scenario.indexOf("nested")===0){
                   blue.textContent="";
                   var inner=document.createElement("b");
                   inner.style.cssText="font-weight:400;color:#2222dd";
@@ -687,7 +688,7 @@ jobs:
               if (window.__cssomEvidenceFrame(0)!==320*240*4) throw Error("frame0");
               var initial=snap();
               var moved=null;
-              if(scenario==="inset"){
+              if(scenario.indexOf("inset")===0){
                   console.log("CSSOM_WARM_BEGIN");
                   outer.style.top="31px";
                   if (window.__cssomEvidenceFrame(1)!==320*240*4) throw Error("frame1");
@@ -727,7 +728,7 @@ jobs:
                             hits=log.count("[cssom-integration] positioned"),shift=log.count("[cssom-integration] retained-inset-shift"),
                             reasons=sorted(set(re.findall(r"\[layout-ng\] fallback[^\n]+",log))),
                             frames={f.stem:hashlib.sha256(f.read_bytes()).hexdigest() for f in folder.glob("*.rgba")})
-              assert len(result["frames"])==(2 if scenario=="inset" else 1)
+              assert len(result["frames"])==(2 if scenario.startswith("inset") else 1)
               return result
           def browser(scenario):
               page=evidence/(scenario+".html")
@@ -742,7 +743,7 @@ jobs:
                   (evidence/(scenario+"-chrome-"+str(attempt)+".log")).write_text(p.stdout+"\n"+p.stderr)
               raise RuntimeError("isolated Chromium did not finish synthetic scenario "+scenario)
           cases={}
-          for scenario in ("wide","wide-known","forced","nested","paragraph","inset"):
+          for scenario in ("wide","wide-known","forced","forced-spaced","nested","nested-spaced","paragraph","inset","inset-spaced"):
               case={}
               for mode, func in (("reference",lambda:authored("reference",scenario)),("candidate",lambda:authored("candidate",scenario)),("chrome",lambda:browser(scenario))):
                   try:
@@ -765,7 +766,15 @@ jobs:
                   passed.append(label)
           frame_compared=[name for name, case in cases.items() if all("frames" in case[m] for m in ("reference","candidate"))]
           pixels_ok=all(cases[name]["candidate"]["frames"]==cases[name]["reference"]["frames"] for name in frame_compared)
-          print("AUTHORED_CSSOM_GATE",json.dumps({"focused_pass":passed,"compared_frames":frame_compared,"frame_unchanged":pixels_ok,"warm_shift_hit":cases["inset"]["candidate"].get("shift",0)>0}))
+          spacers={}
+          for label in ("forced-spaced","nested-spaced","inset-spaced"):
+              case=cases[label]
+              cand,chrom=(case[k] for k in ("candidate","chrome"))
+              phases=[k for k in ("initial","moved") if cand.get(k) is not None and chrom.get(k) is not None]
+              spacers[label]=dict(ng=cand.get("ng",0),legacy=cand.get("legacy"),shift=cand.get("shift",0),
+                same_relative={k:relative(cand[k])==relative(chrom[k]) for k in phases},
+                same_absolute={k:cand[k]==chrom[k] for k in phases})
+          print("AUTHORED_CSSOM_GATE",json.dumps({"focused_pass":passed,"compared_frames":frame_compared,"frame_unchanged":pixels_ok,"spaced":spacers}))
           assert passed and pixels_ok
           PY
       - uses: actions/upload-artifact@v4
