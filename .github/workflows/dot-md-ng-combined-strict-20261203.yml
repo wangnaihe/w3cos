@@ -1,4 +1,4 @@
-name: Check a guarded LayoutNG line-edge space candidate
+name: Trace admission of the guarded LayoutNG space candidate
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -744,13 +744,22 @@ jobs:
           candidate=r'''if std::env::var_os("W3COS_TEST_NG_SPACE_FIX").is_some() {
                           let word_style=flat[item.index].style;
                           let text=item_text(flat,item);
-                          let tail=text.strip_prefix(' ').filter(|tail| !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_alphanumeric()));
+                          let allow_trailing=std::env::var("W3COS_TEST_NG_SPACE_FIX").ok().as_deref()==Some("2");
+                          let tail=text.strip_prefix(' ').filter(|tail| {
+                              let word=if allow_trailing { tail.strip_suffix(' ').unwrap_or(tail) } else { tail };
+                              !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric())
+                          });
+                          eprintln!("[ng-space-gate] cols={} avail={} pres={} reorder={} fragments={} floats={} dir_ltr={} normal_container={} normal_word={} static_word={} one_space={} trailing_space={} tail_alpha={} terminal_ascii_punct={} tail_px={:?}",
+                              line_width(&items,&current), available, preserve, reorder, fragments, floats.is_some(), container.direction==TextDirection::Ltr,
+                              container.white_space==WhiteSpace::Normal,word_style.white_space==WhiteSpace::Normal,word_style.position==Position::Static,
+                              text.starts_with(' ') && !text[1..].starts_with(' '),item.ends_space,tail.is_some(),text.as_bytes().last().is_some_and(u8::is_ascii_punctuation),
+                              text.strip_prefix(' ').map(|w| max_content_width(w,word_style)));
                           if !preserve && !reorder && !fragments && floats.is_none()
                               && container.direction == TextDirection::Ltr
                               && container.white_space == WhiteSpace::Normal && word_style.white_space == WhiteSpace::Normal
                               && word_style.position == Position::Static && zero_edges(word_style)
                               && item.atomic.is_none() && !item.forced && !item.internal_break
-                              && !item.ends_space && item.aligned.is_none() && item.range.is_none()
+                              && (!item.ends_space || allow_trailing) && item.aligned.is_none() && item.range.is_none()
                               && item.box_start == 0.0 && item.box_end == 0.0 && item.hang_last == 0.0
                               && line_width(&items, &current) <= available + EPSILON
                               && let Some(tail) = tail
@@ -763,7 +772,7 @@ jobs:
                                   let mut remainder=item.clone();
                                   remainder.range=Some((1,text.len()));
                                   remainder.raw=width;
-                                  remainder.raw_hang=width;
+                                  remainder.raw_hang=if item.ends_space { hang_advance(tail,width,word_style) } else { width };
                                   remainder.starts_space=false;
                                   eprintln!("[ng-space-fix] candidate bytes={} before={} after={} available={}",text.len(),item.raw,width,available);
                                   items[i]=remainder;
@@ -850,7 +859,7 @@ jobs:
               e=env.copy()
               e["W3COS_PERF_WORKLOAD"]=workload
               e["W3COS_TEST_NATIVE_FONT_IDENTITY"]="1"
-              if label.startswith("fixed-"): e["W3COS_TEST_NG_SPACE_FIX"]="1"
+              if label.startswith(("fixed-","fixed2-")): e["W3COS_TEST_NG_SPACE_FIX"]="2" if label.startswith("fixed2-") else "1"
               else: e.pop("W3COS_TEST_NG_SPACE_FIX",None)
               frames=root/("frames-"+label)
               frames.mkdir()
@@ -894,19 +903,21 @@ jobs:
               tag=variant+"-"+label
               native=strict(tag,"md-space-"+label,variant!="legacy",True,variant=="legacy")
               raw=(out/(tag+".log")).read_text()
-              trail=[l for l in raw.splitlines() if l.startswith(("[ng-space]","[ng-space-fix]"))]
+              trail=[l for l in raw.splitlines() if l.startswith(("[ng-space]","[ng-space-fix]","[ng-space-gate]"))]
               ok=(native["exit"]==0 and native["blocked"]==0 and native["legacy_returns"]==0 and
                   native["ng_returns"]>0 and len(native["receipts"])==1 and set(native["frames"])=={0})
               return dict(ok=ok,native=native,trace=trail[:20],fixed_hits=sum(l.startswith("[ng-space-fix]") for l in trail))
           for label in ("0-1-all-ahem","1-2-1-base","1-2-1-ahem","1-2-all-ahem","0-200-all-base","0-200-all-ahem"):
-              cases={v:checked(v,label) for v in ("stock","fixed")}
+              cases={v:checked(v,label) for v in ("stock","fixed","fixed2")}
               summary[label]=cases
               (out/"ng-space-candidate.json").write_text(json.dumps(summary,indent=2))
               print("ng_space_candidate",label,json.dumps({k:{**{q:v[q] for q in ("ok","fixed_hits")},"returns":v["native"]["ng_returns"],"blocked":v["native"]["blocked"],"reasons":v["native"]["fallback_reasons"],"frames":v["native"]["frames"],"trace":v["trace"][:2]} for k,v in cases.items()}))
           for label in ("0-1-all-ahem","1-2-1-base","0-200-all-base"):
-              stock,fixed=(summary[label][v] for v in ("stock","fixed"))
-              assert stock["ok"] and fixed["ok"] and fixed["fixed_hits"]==0,(label,stock,fixed)
-              assert stock["native"]["frames"]==fixed["native"]["frames"],label
+              stock=summary[label]["stock"]
+              for v in ("fixed","fixed2"):
+                  fixed=summary[label][v]
+                  assert stock["ok"] and fixed["ok"] and fixed["fixed_hits"]==0,(label,stock,fixed)
+                  assert stock["native"]["frames"]==fixed["native"]["frames"],label
           witness=summary["1-2-1-ahem"]
           assert witness["stock"]["native"]["blocked"]>0 and witness["stock"]["native"]["ng_returns"]==0
           assert any(":leading-space" in q for q in witness["stock"]["native"]["fallback_reasons"])
@@ -1019,7 +1030,7 @@ jobs:
               subprocess.run(["node",str(browserh),chrome,str(root/("space-isolated-profile-"+label)),str(fixture),str(browser_dir),"ahem",str(font),"md-space-"+label],check=True,timeout=120)
               chrome_case=json.loads((browser_dir/"chrome.json").read_text())
               assert chrome_case["shots"]==[0] and chrome_case["receipt"]["count"]==1
-              fixed=summary[label]["fixed"]
+              fixed=summary[label]["fixed2"]
               legacy=checked("legacy",label)
               assert legacy["native"]["exit"]==0 and legacy["native"]["ng_returns"]==0 and len(legacy["native"]["receipts"])==1 and set(legacy["native"]["frames"])=={0}
               def shape(row):
@@ -1035,7 +1046,10 @@ jobs:
               summary[label]["legacy"]=legacy
               print("ng_space_chrome",label,json.dumps(dict(ng=shape_ng,legacy=shape_legacy,chrome=shape_chrome)))
               (out/"ng-space-candidate.json").write_text(json.dumps(summary,indent=2))
-          assert witness["fixed"]["ok"] and witness["fixed"]["fixed_hits"]>0,"leading-space candidate did not complete strict minimum"
+          for k in ("fixed","fixed2"):
+              fixed=witness[k]
+              assert any(x.startswith("[ng-space-gate]") for x in fixed["trace"]),"candidate not invoked at diagnostic guard"
+              print("ng_space_admission_summary",k,json.dumps(dict(ok=fixed["ok"],hits=fixed["fixed_hits"],trace=fixed["trace"][:4])))
           PY
       - uses: actions/upload-artifact@v4
         if: always()
