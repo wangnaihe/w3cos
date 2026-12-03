@@ -30534,6 +30534,78 @@ mod computed_style_cache_tests {
         stylesheet::clear_rules();
     }
 
+    fn deferred_worker_styles() {
+        crate::stylesheet::register_rule(".lead + span::after", &[("content", "'s'")]);
+        crate::stylesheet::register_rule("span:first-child::before", &[("content", "'f'")]);
+    }
+
+    #[test]
+    fn deferred_compiled_rules_invalidate_dom_mutations_like_eager_rules() {
+        // A worker thread defers its compiled rules and builds a DOM. Whether
+        // the rules are deferred before the DOM exists (the generated entry's
+        // order) or while it already holds cached styles, the first mutation
+        // after deferral (a flag-only fast path) must behave as if the rules
+        // had been registered eagerly at that point.
+        let register = |defer: bool| {
+            if defer {
+                stylesheet::defer_compiled_rules(deferred_worker_styles);
+            } else {
+                deferred_worker_styles();
+            }
+        };
+        let worker = |defer: bool, late: bool| {
+            std::thread::spawn(move || {
+                if !late {
+                    register(defer);
+                }
+                let mut document = Document::new();
+                let body = document.body().id;
+                let parent = document.create_element("div");
+                let lead = document.create_element("i");
+                let target = document.create_element("span");
+                document.append_child(body, parent.id);
+                document.append_child(parent.id, target.id);
+                let content = |document: &Document, pseudo: &str| {
+                    document
+                        .pseudo_declarations(target.id, pseudo)
+                        .into_iter()
+                        .find(|(property, _, _)| property == "content")
+                        .map(|(_, value, _)| value)
+                };
+                // Prime the style caches.
+                let mut seen = vec![
+                    content(&document, "::before"),
+                    content(&document, "::after"),
+                ];
+                if late {
+                    register(defer);
+                }
+                // Inserting a leading sibling ends `:first-child`.
+                document.insert_before(parent.id, lead.id, target.id);
+                seen.push(content(&document, "::before"));
+                // A previous-sibling class edit starts `+` matching.
+                lead.set_attribute(&mut document, "class", "lead");
+                seen.push(content(&document, "::after"));
+                // Removing it restores `:first-child` and ends `+`.
+                document.remove_child(parent.id, lead.id);
+                seen.push(content(&document, "::before"));
+                seen.push(content(&document, "::after"));
+                seen
+            })
+            .join()
+            .unwrap()
+        };
+        let expected = |primed: [Option<&str>; 2]| {
+            [primed[0], primed[1], None, Some("'s'"), Some("'f'"), None]
+                .map(|value| value.map(str::to_string))
+                .to_vec()
+        };
+        assert_eq!(worker(false, false), expected([Some("'f'"), None]));
+        assert_eq!(worker(true, false), expected([Some("'f'"), None]));
+        assert_eq!(worker(false, true), expected([None, None]));
+        assert_eq!(worker(true, true), expected([None, None]));
+    }
+
     #[test]
     fn cached_pseudo_declarations_follow_ancestor_sibling_and_rule_changes() {
         stylesheet::clear_rules();

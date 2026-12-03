@@ -495,11 +495,66 @@ struct Rule {
 }
 
 thread_local! {
-    static RULES: RefCell<RuleSet> = RefCell::new(RuleSet::default());
+    static RULE_SET: RefCell<RuleSet> = RefCell::new(RuleSet::default());
     static STYLE_GENERATION: Cell<u64> = const { Cell::new(1) };
     /// Bit 0: any rule. Bit 1: sibling. Bit 2: relational. Bit 3: structural. Bit 4: sibling-scoped :has(). Bit 5: `style` attribute selector.
     /// Hot DOM mutations read this cell instead of borrowing `RULES`.
+    ///
+    /// The dependency-flag readers (sibling, relational, structural,
+    /// sibling-scoped `:has()`, `style` attribute), which only gate mutation
+    /// invalidation, do not run a deferred compiled registration (see
+    /// [`defer_compiled_rules`]); `has_rules`, `has_position_dependent_rules`
+    /// and `generation` do, since they also gate style and layout reads.
     static RULE_FLAGS: Cell<u8> = const { Cell::new(0) };
+    /// Compiled stylesheet registration this thread has not run yet; see
+    /// [`defer_compiled_rules`].
+    static DEFERRED_RULES: Cell<Option<fn()>> = const { Cell::new(None) };
+}
+
+/// This thread's rule set. Every access first runs any deferred compiled
+/// stylesheet registration, so no matching, cascade, invalidation-anchor or
+/// rule-set mutation ever observes the rule set without the compiled rules.
+static RULES: RuleSetAccess = RuleSetAccess;
+
+struct RuleSetAccess;
+
+impl RuleSetAccess {
+    #[inline]
+    fn with<R>(&'static self, f: impl FnOnce(&RefCell<RuleSet>) -> R) -> R {
+        run_deferred_rules();
+        RULE_SET.with(f)
+    }
+}
+
+#[inline]
+fn run_deferred_rules() {
+    // Taken before running, so the registration's own rule-set accesses
+    // do not re-enter it.
+    if let Some(register) = DEFERRED_RULES.with(Cell::take) {
+        register();
+    }
+}
+
+/// Defers this thread's compiled stylesheet registration (`register`, the
+/// generated `register_styles`) until the thread first reads or changes its
+/// rule set, reads the style generation, or asks whether it has any rules.
+///
+/// Rules are thread-local, and a `worker_threads` worker re-runs the
+/// compiled entry on its own thread, so each worker would otherwise build
+/// its own copy of every bundled stylesheet rule even though workers almost
+/// never style a document. A worker still creates the host document skeleton
+/// (e.g. for `self.document` lookups), whose appends consult the dependency
+/// flags, so those flags deliberately do not run the registration. That is
+/// safe because they only decide how much to invalidate after a mutation,
+/// and nothing can be cached yet: every style, selector-context and layout
+/// read goes through `generation`, `has_rules` or the rule set first, and
+/// the registration then refreshes the flags and bumps the generation like a
+/// stylesheet added at runtime, so every older cache entry is stale. A
+/// pending registration replaced by a second call runs first, preserving
+/// registration order.
+pub fn defer_compiled_rules(register: fn()) {
+    run_deferred_rules();
+    DEFERRED_RULES.with(|deferred| deferred.set(Some(register)));
 }
 
 fn pack_rule_flags(rules: &RuleSet) -> u8 {
@@ -540,6 +595,9 @@ pub(crate) fn note_animation_rules_changed() {
 }
 
 pub fn generation() -> u64 {
+    // Every style, selector-context and layout cache is keyed by this, so
+    // reading it is a styled read: run any deferred registration first.
+    run_deferred_rules();
     STYLE_GENERATION.with(Cell::get)
 }
 
@@ -914,8 +972,9 @@ pub fn clear_owner(owner: u64) {
     // Loaders can be retained by another thread-local and dropped during
     // thread teardown after this registry has already been destroyed.
     // Cleanup is idempotent, so a late teardown must become a no-op instead
-    // of panicking on TLS destruction order.
-    let removed = RULES.try_with(|rules| {
+    // of panicking on TLS destruction order. A still-deferred compiled
+    // registration only adds owner-less rules, so it need not run here.
+    let removed = RULE_SET.try_with(|rules| {
         let mut rules = rules.borrow_mut();
         let initial_len = rules.rules.len();
         let initial_roots = rules.document_roots.len();
@@ -999,6 +1058,9 @@ pub(crate) fn node_matches_motion_rule(document: &Document, node: NodeId) -> boo
 
 /// Whether any rules are registered — fast path for the DOM walk.
 pub fn has_rules() -> bool {
+    // Also gates style and layout reads, so it runs any deferred
+    // registration; only the dependency flags below stay lazy.
+    run_deferred_rules();
     RULE_FLAGS.with(|cell| cell.get() & 1 != 0)
 }
 
@@ -1006,6 +1068,7 @@ pub fn has_rules() -> bool {
 /// the same attributes different computed styles. Callers that reuse a
 /// cascaded style across elements must fall back while this is set.
 pub fn has_position_dependent_rules() -> bool {
+    run_deferred_rules();
     RULE_FLAGS.with(|cell| cell.get() & (2 | 4 | 8) != 0)
 }
 
@@ -3134,6 +3197,85 @@ mod tests {
             selector_parse_cache::parse_count_for_test(),
             selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY + 2
         );
+    }
+
+    static DEFERRED_RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn deferred_sibling_styles() {
+        DEFERRED_RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Registration itself touches the rule set; it must not re-enter.
+        assert_eq!(rule_count(), 0);
+        register_rule(".lead + .b", &[("color", "red")]);
+        register_rule("li:first-child", &[("color", "blue")]);
+    }
+
+    fn deferred_runs() -> usize {
+        DEFERRED_RUNS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[test]
+    fn deferred_compiled_rules_run_once_on_first_styled_access() {
+        // Fresh threads: rules are thread-local, as on a worker thread. The
+        // counter is shared, so the cases run one after another.
+        let run = |probe: fn() -> bool| {
+            std::thread::spawn(move || {
+                let before = deferred_runs();
+                defer_compiled_rules(deferred_sibling_styles);
+                assert_eq!(
+                    deferred_runs(),
+                    before,
+                    "deferral must not register eagerly"
+                );
+                assert!(probe());
+                assert_eq!(deferred_runs(), before + 1);
+                // Later accesses see the same rules without re-registering.
+                assert_eq!(rule_count(), 2);
+                assert!(has_sibling_dependencies() && has_structural_dependencies());
+                assert_eq!(deferred_runs(), before + 1);
+            })
+            .join()
+            .unwrap();
+        };
+        // Style-read gates, rule-set readers and writers.
+        run(has_rules);
+        run(has_position_dependent_rules);
+        run(|| generation() > 1);
+        run(|| rule_count() == 2);
+        run(|| {
+            let mut document = Document::new();
+            let item = document.create_element("li");
+            document.append_child(document.body().id, item.id);
+            matching_declarations_for_node(&document, item.id)
+                .iter()
+                .any(|declaration| declaration.1 == "blue")
+        });
+        run(|| {
+            register_rule("p", &[("color", "green")]);
+            // Compiled rules keep their eager order ahead of later rules.
+            RULES.with(|rules| rules.borrow().rules.len()) == 3 && {
+                clear_rules();
+                register_rule(".lead + .b", &[("color", "red")]);
+                register_rule("li:first-child", &[("color", "blue")]);
+                true
+            }
+        });
+        // The mutation-only dependency flags, and so building a worker's
+        // host document skeleton, do not build the copy.
+        let before = deferred_runs();
+        std::thread::spawn(|| {
+            defer_compiled_rules(deferred_sibling_styles);
+            let _document = Document::new();
+            assert!(
+                !(has_sibling_dependencies()
+                    || has_structural_dependencies()
+                    || has_relational_dependencies()
+                    || has_sibling_scoped_relational()
+                    || has_style_attribute_dependencies())
+            );
+        })
+        .join()
+        .unwrap();
+        assert_eq!(deferred_runs(), before);
     }
 
     #[test]

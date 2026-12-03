@@ -314,7 +314,8 @@ fn generate_parts(
     }
     let has_async_init = !async_init_namespaces.is_empty();
 
-    out.push_str(&emit_register_styles(css_rules, font_faces));
+    let register_styles_fn = emit_register_styles(css_rules, font_faces);
+    out.push_str(&register_styles_fn);
 
     let register_calls = bundle
         .modules
@@ -393,6 +394,7 @@ fn generate_parts(
     } else {
         ""
     };
+    let register_styles = register_styles_call(&register_styles_fn, !register_entry.is_empty());
     if has_async_init {
         out.push_str(&format!(
             "fn __w3cos_run_entry_body() -> w3cos_core::Value {{ {entry_call} }}\n\
@@ -401,7 +403,7 @@ fn generate_parts(
     } else {
         out.push_str(&format!(
             "fn __w3cos_run_entry_body() -> w3cos_core::Value {{{init_calls} {entry_call} }}\n\
-             pub fn run_entry() -> w3cos_core::Value {{{register_entry} register_styles();{register_calls}{dynamic_import_adapter} __w3cos_run_entry_body() }}\n"
+             pub fn run_entry() -> w3cos_core::Value {{{register_entry} {register_styles}{register_calls}{dynamic_import_adapter} __w3cos_run_entry_body() }}\n"
         ));
     }
 
@@ -434,19 +436,19 @@ fn generate_parts(
             })
             .collect::<String>();
         out.push_str(&format!(
-            "pub fn run_entry_async() -> w3cos_core::Value {{\n    register_styles();{register_calls}{dynamic_import_adapter}\n    let mut __evaluation = {initial_evaluation};\n{module_steps}    w3cos_core::intrinsics::call_method(&__evaluation, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| __w3cos_run_entry_body())])\n}}\n"
+            "pub fn run_entry_async() -> w3cos_core::Value {{\n    {register_styles}{register_calls}{dynamic_import_adapter}\n    let mut __evaluation = {initial_evaluation};\n{module_steps}    w3cos_core::intrinsics::call_method(&__evaluation, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| __w3cos_run_entry_body())])\n}}\n"
         ));
     } else if runtime_dependencies.is_empty() {
         // Preserve synchronous startup for ordinary AOT bundles while giving
         // launchers one stable API for both distribution modes.
         out.push_str(&format!(
-            "pub fn run_entry_async() -> w3cos_core::Value {{ register_styles();{register_calls}{dynamic_import_adapter} w3cos_core::intrinsics::promise_resolve(vec![__w3cos_run_entry_body()]) }}\n"
+            "pub fn run_entry_async() -> w3cos_core::Value {{ {register_styles}{register_calls}{dynamic_import_adapter} w3cos_core::intrinsics::promise_resolve(vec![__w3cos_run_entry_body()]) }}\n"
         ));
     } else {
         let entry_referrer = entry_referrer(bundle);
         let evaluations = runtime_dependency_evaluations(&runtime_dependencies, &entry_referrer);
         out.push_str(&format!(
-            "pub fn run_entry_async() -> w3cos_core::Value {{\n    register_styles();{register_calls}{dynamic_import_adapter}\n    let __dependencies = w3cos_core::intrinsics::promise_all(vec![w3cos_core::Value::array(vec![{evaluations}])]);\n    w3cos_core::intrinsics::call_method(&__dependencies, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| __w3cos_run_entry_body())])\n}}\n"
+            "pub fn run_entry_async() -> w3cos_core::Value {{\n    {register_styles}{register_calls}{dynamic_import_adapter}\n    let __dependencies = w3cos_core::intrinsics::promise_all(vec![w3cos_core::Value::array(vec![{evaluations}])]);\n    w3cos_core::intrinsics::call_method(&__dependencies, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| __w3cos_run_entry_body())])\n}}\n"
         ));
     }
 
@@ -852,6 +854,22 @@ fn runtime_dependency_evaluations(runtime_dependencies: &[String], entry_referre
 }
 
 /// Emit the stylesheet registration function (no-op when no CSS was collected).
+/// The `register_styles` call that opens the entry. Bundles with the
+/// `worker_threads` glue re-run the entry on every worker thread, and style
+/// rules are thread-local, so a worker defers its copy of the rules until it
+/// first touches its rule set (`stylesheet::defer_compiled_rules`); the main
+/// thread still registers eagerly. Workers practically never style a document,
+/// so the copy is usually never built. Bundles without stylesheet content keep
+/// the plain call (their `register_styles` is empty and may not link
+/// `w3cos_runtime`).
+fn register_styles_call(register_styles_fn: &str, reruns_on_workers: bool) -> &'static str {
+    if reruns_on_workers && register_styles_fn.contains("w3cos_runtime::") {
+        "if w3cos_core::node_workers::is_worker_thread() { w3cos_runtime::stylesheet::defer_compiled_rules(register_styles) } else { register_styles() }"
+    } else {
+        "register_styles();"
+    }
+}
+
 fn emit_register_styles(
     css_rules: &[crate::esm_css::CollectedRule],
     font_faces: &[crate::esm_css::StylesheetFontFace],
@@ -10799,6 +10817,44 @@ fn main() {
             ),
             "run_entry must call register_styles first: {code}"
         );
+    }
+
+    #[test]
+    fn worker_bundles_defer_stylesheet_rules_on_worker_threads() {
+        const DEFERRED: &str = "if w3cos_core::node_workers::is_worker_thread() { w3cos_runtime::stylesheet::defer_compiled_rules(register_styles) } else { register_styles() }";
+        let root = fixture_root("w3cos_esm_codegen_worker_styles");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            "import \"./internal__w3cos_worker.js\";\nexport function main() {}",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/internal__w3cos_worker.js"), "export {};").unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let rules = vec![crate::esm_css::CollectedRule {
+            selector: ".monaco-workbench".to_string(),
+            declarations: vec![("color".to_string(), "red".to_string())],
+            media: None,
+        }];
+        // The worker glue re-runs the entry on worker threads: the main thread
+        // registers eagerly, workers defer until they touch their rule set.
+        let code = generate_with_bodies_and_css(&bundle, &rules);
+        assert!(
+            code.contains("w3cos_core::node_workers::register_entry(run_entry);"),
+            "fixture must carry the worker glue: {code}"
+        );
+        assert!(code.contains(DEFERRED), "{code}");
+        assert!(!code.contains(" register_styles();"), "{code}");
+        // Without stylesheet content the plain (empty) call stays.
+        let code = generate_with_bodies(&bundle);
+        assert!(!code.contains(DEFERRED), "{code}");
+        assert!(code.contains("register_styles();"), "{code}");
+        // Without the worker glue the entry never re-runs on a worker.
+        assert!(!generate_with_bodies_and_css(&EsmBundle::default(), &rules).contains(DEFERRED));
     }
 
     #[test]
