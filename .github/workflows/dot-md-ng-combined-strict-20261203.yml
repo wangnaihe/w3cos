@@ -1,4 +1,4 @@
-name: Qualify the guarded LayoutNG space fragment and glyph positions
+name: Compare independently saved LayoutNG and Chromium whitespace geometry
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -948,16 +948,19 @@ jobs:
           import { spawn } from "node:child_process";
           import path from "node:path";
           const [exe,profile,fixture,out,flavor,fontPath,workload] = process.argv.slice(2);
-          const chrome=spawn(exe,["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--no-first-run","--disable-background-networking","--hide-scrollbars","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:"ignore"});
+          const chrome=spawn(exe,["--headless","--no-sandbox","--disable-gpu","--disable-dev-shm-usage","--no-first-run","--disable-background-networking","--hide-scrollbars","--remote-debugging-port=0","--user-data-dir="+profile,"about:blank"],{stdio:["ignore","ignore","pipe"]});
+          let chromeStderr="";
+          chrome.stderr.on("data",b=>{if(chromeStderr.length<12000)chromeStderr+=String(b);});
           const sleep=ms=>new Promise(r=>setTimeout(r,ms));
           let socket;
           try {
             let port;
-            for(let i=0;i<200&&!port;i++){
+            for(let i=0;i<600&&!port;i++){
+              if(chrome.exitCode!==null || chrome.signalCode!==null) break;
               try{port=(await fs.readFile(path.join(profile,"DevToolsActivePort"),"utf8")).split("\n")[0]}catch{}
               if(!port) await sleep(50);
             }
-            if(!port) throw Error("isolated Chrome did not start");
+            if(!port) throw Error("isolated Chrome did not start: "+chrome.exitCode+"/"+chrome.signalCode+" "+chromeStderr.slice(-2500));
             const targets=await (await fetch("http://127.0.0.1:"+port+"/json/list")).json();
             const page=targets.find(t=>t.type==="page");
             if(!page) throw Error("fresh Chrome has no page");
@@ -1034,7 +1037,11 @@ jobs:
                 if(nodeId) fonts[s]=(await cdp("CSS.getPlatformFontsForNode",{nodeId})).fonts;
               }
             } catch(e) { fonts.diagnostic=String(e); }
-            await fs.writeFile(path.join(out,"chrome.json"),JSON.stringify({version,receipt:results[0],shots,font:result.result.value.font,platform_fonts:fonts},null,2));
+            const ranges=await cdp("Runtime.evaluate",{expression:`(()=>{const p=document.querySelector("#chat p");const t=p?.childNodes[1];if(t?.nodeType!==3||t.data!==" ab ")return null;
+              const origin=p.getBoundingClientRect(), read=(a,b)=>{const r=document.createRange();r.setStart(t,a);r.setEnd(t,b);return Array.from(r.getClientRects(),q=>[q.x-origin.x,q.y-origin.y,q.width,q.height]);};
+              return {leading:read(0,1),word:read(1,3),trailing:read(3,4),siblings:Array.from(p.querySelectorAll("span"),n=>Array.from(n.getClientRects(),q=>[q.x-origin.x,q.y-origin.y,q.width,q.height]))};
+            })()`,returnByValue:true});
+            await fs.writeFile(path.join(out,"chrome.json"),JSON.stringify({version,receipt:results[0],shots,font:result.result.value.font,platform_fonts:fonts,ranges:ranges.result.value},null,2));
           } finally {
             socket?.close();
             chrome.kill("SIGTERM");
@@ -1063,13 +1070,7 @@ jobs:
               return p
           results={}
           for label,cases in summary.items():
-              browser_dir=root/("space-chrome-"+label)
-              browser_dir.mkdir()
-              subprocess.run(["node",str(browserh),chrome,str(root/("space-isolated-profile-"+label)),str(fixture),str(browser_dir),"ahem",str(font),"md-space-"+label],check=True,timeout=120)
-              chrom=json.loads((browser_dir/"chrome.json").read_text())
-              assert chrom["shots"]==[0] and chrom["receipt"]["count"]==1
-              base=dict(chrome=dict(rect=row_geometry(chrom["receipt"]),dom=chrom["receipt"]["history_checksum"],
-                        masks=masks(Image.open(browser_dir/"0.png"),row_geometry(chrom["receipt"]))))
+              base={}
               for name,case in cases.items():
                   r=case["native"]
                   f=root/("frames-"+name+"-"+label)/"0.rgba"
@@ -1079,14 +1080,41 @@ jobs:
                   if case["ok"]:
                       receipt=r["receipts"][0]
                       p=row_geometry(receipt)
-                      assert receipt["history_checksum"]==chrom["receipt"]["history_checksum"]
-                      assert receipt["client_port"]==chrom["receipt"]["client_port"]
                       assert f.is_file()
-                      one.update(rect=p,masks=masks(Image.frombytes("RGBA",(1024,768),f.read_bytes()),p))
+                      one.update(rect=p,masks=masks(Image.frombytes("RGBA",(1024,768),f.read_bytes()),p),
+                                 dom=receipt["history_checksum"],port=receipt["client_port"],
+                                 spans=[x[:3] for x in receipt["details"] if x[1]=="SPAN"])
                   base[name]=one
               results[label]=base
+              print("ng_space_native_fragment_case",label,json.dumps(base))
+          (out/"ng-space-native-masks.json").write_text(json.dumps(results,indent=2))
+          for label,base in results.items():
+              chrom=None
+              for attempt in range(2):
+                  browser_dir=root/("space-chrome-"+label+"-"+str(attempt))
+                  browser_dir.mkdir()
+                  profile=root/("space-isolated-profile-"+label+"-"+str(attempt))
+                  capture=subprocess.run(["node",str(browserh),chrome,str(profile),str(fixture),str(browser_dir),"ahem",str(font),"md-space-"+label],capture_output=True,text=True,timeout=150)
+                  if capture.returncode==0:
+                      chrom=json.loads((browser_dir/"chrome.json").read_text())
+                      break
+                  print("space_chrome_attempt_failed",label,attempt,capture.stderr[-2200:])
+              if not chrom:
+                  base["chrome"]=None
+                  continue
+              assert chrom["shots"]==[0] and chrom["receipt"]["count"]==1
+              p=row_geometry(chrom["receipt"])
+              base["chrome"]=dict(rect=p,dom=chrom["receipt"]["history_checksum"],
+                                 masks=masks(Image.open(browser_dir/"0.png"),p),ranges=chrom["ranges"],
+                                 spans=[x[:3] for x in chrom["receipt"]["details"] if x[1]=="SPAN"])
+              for k in ("stock","fixed","fixed2"):
+                  entry=base[k]
+                  if entry["ok"]:
+                      assert entry["dom"]==chrom["receipt"]["history_checksum"],(label,k,entry["dom"],chrom["receipt"]["history_checksum"])
+                      assert entry["port"]==chrom["receipt"]["client_port"]
               print("ng_space_fragment_case", label, json.dumps(base))
               (out/"ng-space-fragment-cases.json").write_text(json.dumps(dict(results=results,raw=summary),indent=2))
+          assert all(x.get("chrome") is not None for x in results.values()),"partial only; browser unavailable for one or more independent cases"
           # A green diagnostic does not mean the mask gate passed.
           keys=("0-1-share-ahem","0-1-wrap-ahem")
           accepted={}
