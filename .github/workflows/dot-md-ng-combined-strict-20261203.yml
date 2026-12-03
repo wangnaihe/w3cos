@@ -1,4 +1,4 @@
-name: Compare independently saved LayoutNG and Chromium whitespace geometry
+name: Trace LayoutNG physical and public inline span geometry
 on:
   push:
     branches: [dot/md-ng-combined-strict-20261203]
@@ -813,6 +813,19 @@ jobs:
                       '''
           inline_source=inline_source.replace(a,candidate+a)
           path.write_text(inline_source)
+          cssom_path=repo/"crates/w3cos-runtime/src/incremental_layout.rs"
+          cssom_src=cssom_path.read_text()
+          a="        if !ng_lines.is_empty() {"
+          assert cssom_src.count(a)==1
+          cssom_src=cssom_src.replace(a,'''        if std::env::var_os("W3COS_TEST_NG_SPACE_FRAGMENT").is_some() && content == "wxyz" {
+              let leaf=(rect.x,rect.y,rect.width,rect.height);
+              let parent=(line_box.x,line_box.y,line_box.width,line_box.height);
+              let owner_ranges=w3cos_std::inline_text::cssom_owner_ranges(content, info.style);
+              let inherited=&inherited_text_owners[index];
+              eprintln!("[ng-span-origin] leaf={leaf:?} parent={parent:?} ranges={} explicit={owner_ranges:?} inherited={inherited:?}",ng_lines.len());
+          }
+          '''+a)
+          cssom_path.write_text(cssom_src)
           (out / "instrumentation.diff").write_text(subprocess.check_output(["git", "diff", "--", "crates/w3cos-runtime"], text=True))
           for filename in ("incremental_layout.rs", "incremental_layout_splice.rs", "layout.rs", "jsdom.rs","headless.rs","paint_artifact.rs"):
               subprocess.run(["rustfmt", "--edition", "2024", "--config", "skip_children=true", "--emit", "stdout",
@@ -1076,7 +1089,8 @@ jobs:
                   f=root/("frames-"+name+"-"+label)/"0.rgba"
                   log=(out/(name+"-"+label+".log")).read_text()
                   frags=sorted(set(l for l in log.splitlines() if l.startswith("[ng-space-fragment]")))
-                  one=dict(ok=case["ok"],hits=case["fixed_hits"],ng=r["ng_returns"],legacy=r["legacy_returns"],blocked=r["blocked"],reasons=r["fallback_reasons"],frags=frags)
+                  origins=sorted(set(l for l in log.splitlines() if l.startswith("[ng-span-origin]")))
+                  one=dict(ok=case["ok"],hits=case["fixed_hits"],ng=r["ng_returns"],legacy=r["legacy_returns"],blocked=r["blocked"],reasons=r["fallback_reasons"],frags=frags,origins=origins)
                   if case["ok"]:
                       receipt=r["receipts"][0]
                       p=row_geometry(receipt)
