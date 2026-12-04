@@ -395,6 +395,11 @@ fn generate_parts(
         ""
     };
     let register_styles = register_styles_call(&register_styles_fn, !register_entry.is_empty());
+    let register_calls = if register_entry.is_empty() || register_calls.is_empty() {
+        register_calls
+    } else {
+        lazy_worker_register_calls(bundle, &register_calls)
+    };
     if has_async_init {
         out.push_str(&format!(
             "fn __w3cos_run_entry_body() -> w3cos_core::Value {{ {entry_call} }}\n\
@@ -783,6 +788,34 @@ fn emit_dynamic_import_adapter(bundle: &EsmBundle) -> String {
     )
 }
 
+/// Bundles with the `worker_threads` glue re-run the entry on every worker
+/// thread, and a worker only evaluates its own module closure. Instead of
+/// registering every module record up front on each worker, hand the
+/// registry a sorted `(specifier, register)` table so a record is created on
+/// the first registry lookup of its specifier. Module state (including
+/// declaration-instantiated bindings) is created on first use by the
+/// module's own `__w3cos_esm_state`, so static Rust paths need no record.
+fn lazy_worker_register_calls(bundle: &EsmBundle, eager_calls: &str) -> String {
+    // Later registrations of the same specifier replace earlier ones.
+    let mut table = std::collections::BTreeMap::new();
+    for module in &bundle.modules {
+        table.insert(
+            module.path.to_string_lossy().into_owned(),
+            module.namespace.clone(),
+        );
+    }
+    let entries = table
+        .iter()
+        .map(|(specifier, namespace)| {
+            format!("({specifier:?}, {namespace}::{namespace}__register_shared_module as fn())")
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        " if w3cos_core::node_workers::is_worker_thread() {{ static __W3COS_LAZY_MODULES: &[w3cos_core::module_registry::LazyModule] = &[{entries}]; w3cos_core::module_registry::register_lazy(__W3COS_LAZY_MODULES); }} else {{{eager_calls} }}"
+    )
+}
+
 /// ES-module worker entries (`package.json` `"w3cos": { "workers": [...] }`):
 /// register them so `new Worker(path)` / `utilityProcess.fork(path)` accept
 /// them, and on a worker thread running one, evaluate its static closure
@@ -985,7 +1018,7 @@ fn generate_module_with_bodies(
     // in every thread at spawn, so inline maps would cost each thread ~290
     // bytes per module even when the thread never runs it.
     out.push_str(
-        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    fn __w3cos_esm_state<R>(f: impl FnOnce(&w3cos_core::module_registry::EsmModuleState) -> R) -> R { __W3COS_ESM_STATE.with(|state| f(state.get_or_init(Default::default))) }\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { __w3cos_esm_state(|state| state.values.borrow().get(key).cloned()) }\n    fn __w3cos_esm_get_or_init(key: &'static str, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_get(key) { return value; } let value = init(); __w3cos_esm_set(key, value.clone()); value }\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { __w3cos_esm_state(|state| { state.values.borrow_mut().insert(key, value); }); }\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { __w3cos_esm_state(|state| { state.bindings.borrow_mut().entry(key).or_insert_with(|| if initialized { w3cos_core::module_registry::BindingCell::initialized(w3cos_core::Value::Undefined) } else { w3cos_core::module_registry::BindingCell::uninitialized() }); }); }\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { __w3cos_esm_state(|state| state.bindings.borrow_mut().entry(key).or_insert_with(w3cos_core::module_registry::BindingCell::uninitialized).clone()) }\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { __w3cos_esm_binding(key).read_named(key) }\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { __w3cos_esm_binding(key).initialize_or_set(value) }\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { __w3cos_esm_state(|state| { let mut flags = state.flags.borrow_mut(); let previous = flags.contains(key); if value { flags.insert(key); } else { flags.remove(key); } previous }) }\n",
+        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    fn __w3cos_esm_state<R>(f: impl FnOnce(&w3cos_core::module_registry::EsmModuleState) -> R) -> R { __W3COS_ESM_STATE.with(|state| match state.get() { Some(state) => f(state), None => __w3cos_esm_state_cold(state, f) }) }\n    #[cold]\n    #[inline(never)]\n    fn __w3cos_esm_state_cold<R>(state: &std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>>, f: impl FnOnce(&w3cos_core::module_registry::EsmModuleState) -> R) -> R { let _ = state.set(Default::default()); __w3cos_esm_instantiate(); f(state.get().expect(\"module state\")) }\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { __w3cos_esm_state(|state| state.values.borrow().get(key).cloned()) }\n    fn __w3cos_esm_get_or_init(key: &'static str, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_get(key) { return value; } let value = init(); __w3cos_esm_set(key, value.clone()); value }\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { __w3cos_esm_state(|state| { state.values.borrow_mut().insert(key, value); }); }\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { __w3cos_esm_state(|state| { state.bindings.borrow_mut().entry(key).or_insert_with(|| if initialized { w3cos_core::module_registry::BindingCell::initialized(w3cos_core::Value::Undefined) } else { w3cos_core::module_registry::BindingCell::uninitialized() }); }); }\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { __w3cos_esm_state(|state| state.bindings.borrow_mut().entry(key).or_insert_with(w3cos_core::module_registry::BindingCell::uninitialized).clone()) }\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { __w3cos_esm_binding(key).read_named(key) }\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { __w3cos_esm_binding(key).initialize_or_set(value) }\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { __w3cos_esm_state(|state| { let mut flags = state.flags.borrow_mut(); let previous = flags.contains(key); if value { flags.insert(key); } else { flags.remove(key); } previous }) }\n",
     );
     let namespace_names: HashSet<String> = module
         .namespace_imports
@@ -1526,7 +1559,7 @@ fn emit_module_binding_instantiation(
         })
         .collect::<String>();
     format!(
-        "\n    /// ECMAScript module declaration-instantiation phase.\n    fn {namespace}__instantiate_bindings() {{\n{declarations}    }}\n"
+        "\n    /// ECMAScript module declaration-instantiation phase.\n    fn {namespace}__instantiate_bindings() {{\n{declarations}    }}\n    /// Runs once, when this thread first creates the module state.\n    #[inline(always)]\n    fn __w3cos_esm_instantiate() {{\n        {namespace}__instantiate_bindings();\n    }}\n"
     )
 }
 
@@ -10859,6 +10892,61 @@ fn main() {
         assert!(code.contains("register_styles();"), "{code}");
         // Without the worker glue the entry never re-runs on a worker.
         assert!(!generate_with_bodies_and_css(&EsmBundle::default(), &rules).contains(DEFERRED));
+    }
+
+    #[test]
+    fn worker_bundles_register_module_records_lazily_on_worker_threads() {
+        let root = fixture_root("w3cos_esm_codegen_worker_lazy_registry");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            "import \"./internal__w3cos_worker.js\";\nimport { b } from \"./b.js\";\nexport function main() { return b; }",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/internal__w3cos_worker.js"), "export {};").unwrap();
+        std::fs::write(root.join("src/b.js"), "export var b = 1;").unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+        assert!(
+            code.contains("w3cos_core::module_registry::register_lazy(__W3COS_LAZY_MODULES);"),
+            "{code}"
+        );
+        // The table is sorted by specifier (the registry binary-searches it).
+        let mut specifiers: Vec<String> = bundle
+            .modules
+            .iter()
+            .map(|module| format!("{:?}", module.path.to_string_lossy()))
+            .collect();
+        specifiers.sort();
+        let table_start = code
+            .find("static __W3COS_LAZY_MODULES")
+            .expect("lazy table");
+        let table = &code[table_start..];
+        let table = &table[..table.find("];").expect("table end")];
+        let positions: Vec<usize> = specifiers
+            .iter()
+            .map(|specifier| table.find(&format!("({specifier}, ")).expect("table entry"))
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{code}");
+        // The main thread still registers every record up front.
+        for module in &bundle.modules {
+            let namespace = &module.namespace;
+            assert!(
+                code.contains(&format!(
+                    "{namespace}::{namespace}__register_shared_module();"
+                )),
+                "{code}"
+            );
+        }
+        // Module state instantiates its bindings when a thread first creates
+        // it, so modules reached only through static paths stay correct.
+        assert!(code.contains("__w3cos_esm_instantiate();"), "{code}");
+        // Without the worker glue every thread registers eagerly.
+        assert!(!generate_with_bodies(&EsmBundle::default()).contains("register_lazy"));
     }
 
     #[test]

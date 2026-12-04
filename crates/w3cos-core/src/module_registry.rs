@@ -217,6 +217,62 @@ thread_local! {
     static MODULES: RefCell<HashMap<String, ModuleRecord>> = RefCell::new(HashMap::new());
     static ALIASES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
     static EVALUATION_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    static LAZY_MODULES: Cell<&'static [LazyModule]> = const { Cell::new(&[]) };
+    /// One bit per `LAZY_MODULES` entry: set once the entry has been
+    /// registered (or superseded / unregistered), so it never registers twice.
+    static LAZY_TAKEN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A generated module's canonical specifier and its `register` function.
+pub type LazyModule = (&'static str, fn());
+
+/// Register the modules in `modules` (sorted by specifier) on demand: an
+/// entry's `register` runs the first time its specifier is looked up
+/// (`contains`, `export`, `namespace`, `evaluate`, ...), instead of up front.
+/// Used on worker threads, which re-run the entry but only ever evaluate a
+/// small closure of the bundle. An unsorted table is registered eagerly.
+pub fn register_lazy(modules: &'static [LazyModule]) {
+    if !modules.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        for (_, register) in modules {
+            register();
+        }
+        return;
+    }
+    LAZY_TAKEN.with(|taken| *taken.borrow_mut() = vec![0; modules.len().div_ceil(64)]);
+    LAZY_MODULES.with(|lazy| lazy.set(modules));
+}
+
+/// Marks `canonical`'s lazy entry as taken; returns its `register` if it was
+/// still pending.
+fn take_lazy(canonical: &str) -> Option<fn()> {
+    let modules = LAZY_MODULES.try_with(Cell::get).unwrap_or(&[]);
+    if modules.is_empty() {
+        return None;
+    }
+    let index = modules
+        .binary_search_by(|(specifier, _)| (*specifier).cmp(canonical))
+        .ok()?;
+    LAZY_TAKEN
+        .try_with(|taken| {
+            let mut taken = taken.borrow_mut();
+            let word = taken.get_mut(index / 64)?;
+            let bit = 1u64 << (index % 64);
+            if *word & bit != 0 {
+                return None;
+            }
+            *word |= bit;
+            Some(modules[index].1)
+        })
+        .ok()
+        .flatten()
+}
+
+/// Registers `canonical` now if it is a pending lazy entry.
+#[inline]
+fn ensure_registered(canonical: &str) {
+    if let Some(register) = take_lazy(canonical) {
+        register();
+    }
 }
 
 fn canonical_specifier(specifier: &str) -> String {
@@ -297,6 +353,9 @@ fn insert_record(
     native: bool,
 ) {
     let specifier = canonical_specifier(&specifier);
+    // A record registered over a pending lazy entry replaces it, exactly as
+    // a later registration replaces an eagerly registered one.
+    let _ = take_lazy(&specifier);
     MODULES.with(|modules| {
         modules.borrow_mut().insert(
             specifier,
@@ -330,11 +389,13 @@ pub fn module_not_found(specifier: &str) -> Value {
 
 pub fn contains(specifier: &str) -> bool {
     let specifier = canonical_specifier(specifier);
+    ensure_registered(&specifier);
     MODULES.with(|modules| modules.borrow().contains_key(&specifier))
 }
 
 pub fn contains_native(specifier: &str) -> bool {
     let specifier = canonical_specifier(specifier);
+    ensure_registered(&specifier);
     MODULES.with(|modules| {
         modules
             .borrow()
@@ -345,6 +406,7 @@ pub fn contains_native(specifier: &str) -> bool {
 
 pub fn export(specifier: &str, name: &str) -> Option<ExportBinding> {
     let specifier = canonical_specifier(specifier);
+    ensure_registered(&specifier);
     MODULES.with(|modules| {
         modules
             .borrow()
@@ -355,6 +417,7 @@ pub fn export(specifier: &str, name: &str) -> Option<ExportBinding> {
 
 pub fn export_names(specifier: &str, include_default: bool) -> Vec<String> {
     let specifier = canonical_specifier(specifier);
+    ensure_registered(&specifier);
     MODULES.with(|modules| {
         let modules = modules.borrow();
         let Some(record) = modules.get(&specifier) else {
@@ -373,6 +436,7 @@ pub fn export_names(specifier: &str, include_default: bool) -> Vec<String> {
 
 pub fn namespace(specifier: &str) -> Option<Value> {
     let specifier = canonical_specifier(specifier);
+    ensure_registered(&specifier);
     MODULES.with(|modules| {
         let modules = modules.borrow();
         let record = modules.get(&specifier)?;
@@ -427,6 +491,7 @@ pub fn resolve_relative_specifier(referrer: &str, specifier: &str) -> Option<Str
 
 pub fn evaluate(specifier: &str) -> Option<Value> {
     let specifier = canonical_specifier(specifier);
+    ensure_registered(&specifier);
     enum EvaluationAction {
         Run(Option<Value>),
         Cached(Value),
@@ -543,6 +608,7 @@ fn settle_evaluation(specifier: &str, state: EvaluationState, result: &Value) {
 
 pub fn unregister(specifier: &str) {
     let canonical = canonical_specifier(specifier);
+    let _ = take_lazy(&canonical);
     let _ = ALIASES.try_with(|aliases| {
         aliases.borrow_mut().remove(specifier);
     });
@@ -554,6 +620,8 @@ pub fn unregister(specifier: &str) {
 pub fn clear() {
     let _ = MODULES.try_with(|modules| modules.borrow_mut().clear());
     let _ = ALIASES.try_with(|aliases| aliases.borrow_mut().clear());
+    let _ = LAZY_MODULES.try_with(|lazy| lazy.set(&[]));
+    let _ = LAZY_TAKEN.try_with(|taken| taken.borrow_mut().clear());
 }
 
 thread_local! {
@@ -631,6 +699,92 @@ pub fn import_meta(specifier: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lazy_module_table_registers_each_record_on_first_lookup() {
+        fn register_a() {
+            REGISTERED.with(|count| count.set(count.get() + 1));
+            let mut exports = HashMap::new();
+            let cell = BindingCell::initialized(Value::Number(1.0));
+            exports.insert("a".to_string(), ExportBinding::from_cell(cell, true));
+            register(
+                "/lazy/a.js",
+                exports,
+                Some(Value::function(|_, _| {
+                    EVALUATED.with(|count| count.set(count.get() + 1));
+                    Value::Undefined
+                })),
+            );
+        }
+        fn register_b() {
+            REGISTERED.with(|count| count.set(count.get() + 100));
+            register("/lazy/b.js", HashMap::new(), None);
+        }
+        fn register_c() {
+            REGISTERED.with(|count| count.set(count.get() + 10_000));
+            register("/lazy/c.js", HashMap::new(), None);
+        }
+        thread_local! {
+            static REGISTERED: Cell<u32> = const { Cell::new(0) };
+            static EVALUATED: Cell<u32> = const { Cell::new(0) };
+        }
+        static TABLE: &[LazyModule] = &[
+            ("/lazy/a.js", register_a as fn()),
+            ("/lazy/b.js", register_b as fn()),
+            ("/lazy/c.js", register_c as fn()),
+        ];
+        // Fresh thread: the registry is thread-local.
+        std::thread::spawn(|| {
+            register_lazy(TABLE);
+            assert_eq!(REGISTERED.with(Cell::get), 0);
+            assert!(!contains("/lazy/missing.js"));
+            register_alias("file:///lazy/a.js", "/lazy/a.js");
+            assert!(contains_native("file:///lazy/a.js"));
+            assert_eq!(REGISTERED.with(Cell::get), 1);
+            assert_eq!(
+                export("/lazy/a.js", "a").map(|binding| binding.read()),
+                Some(Value::Number(1.0))
+            );
+            assert!(evaluate("/lazy/a.js").is_some());
+            assert!(evaluate("/lazy/a.js").is_some());
+            assert_eq!(EVALUATED.with(Cell::get), 1);
+            // Registered once, however often it is looked up.
+            assert_eq!(REGISTERED.with(Cell::get), 1);
+            // An unregistered entry does not come back on the next lookup.
+            unregister("/lazy/b.js");
+            assert!(!contains("/lazy/b.js"));
+            assert_eq!(REGISTERED.with(Cell::get), 1);
+            // A record registered over a pending entry replaces it.
+            register_runtime("/lazy/c.js", HashMap::new(), None);
+            assert!(contains("/lazy/c.js") && !contains_native("/lazy/c.js"));
+            assert_eq!(REGISTERED.with(Cell::get), 1);
+            clear();
+            assert!(!contains("/lazy/a.js"));
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn unsorted_lazy_module_table_registers_eagerly() {
+        fn register_z() {
+            register("/lazy-unsorted/z.js", HashMap::new(), None);
+        }
+        fn register_y() {
+            register("/lazy-unsorted/y.js", HashMap::new(), None);
+        }
+        static TABLE: &[LazyModule] = &[
+            ("/lazy-unsorted/z.js", register_z as fn()),
+            ("/lazy-unsorted/y.js", register_y as fn()),
+        ];
+        std::thread::spawn(|| {
+            register_lazy(TABLE);
+            assert_eq!(LAZY_MODULES.with(Cell::get).len(), 0);
+            assert!(MODULES.with(|modules| modules.borrow().len()) == 2);
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn direct_captures_are_per_slot_and_per_epoch() {
