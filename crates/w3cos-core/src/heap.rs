@@ -370,6 +370,11 @@ mod tests {
                 Value::function(|_, _| Value::Undefined),
             )
         };
+        {
+            // Materialize the lazily created `prototype` object in the owner.
+            let _scope = owner.enter();
+            let _ = function.get_property("prototype");
+        }
 
         let owned = owner.snapshot();
         assert!(owned.live_bytes > owner_before.live_bytes);
