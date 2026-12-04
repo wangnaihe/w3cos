@@ -1618,6 +1618,10 @@ struct FunctionMeta {
     has_length: bool,
 }
 
+/// `HeapAllocation::aux` bit: the own `prototype` slot still holds its
+/// placeholder; the prototype object is created on first read.
+const FUNCTION_AUX_PROTOTYPE_PENDING: u8 = 1;
+
 pub struct FunctionData {
     body: FunctionBody,
     meta: Cell<FunctionMeta>,
@@ -1696,12 +1700,15 @@ impl FunctionData {
         // Ordinary JavaScript function objects own a prototype object. The
         // compiler uses these Values for function declarations/constructors;
         // Libraries install methods on constructor prototypes before
-        // constructing instances.
-        props.insert(JsString::intern("prototype"), Value::object(HashMap::new()));
+        // constructing instances. Most functions never read `prototype`, so
+        // the slot is reserved here (keeping property order and
+        // `hasOwnProperty`) and the object is created on first read.
+        props.insert(JsString::intern("prototype"), Value::Undefined);
         let allocation = HeapAllocation::new(
             HeapKind::Function,
             function_heap_bytes(&props, captures_ref),
         );
+        allocation.set_aux(FUNCTION_AUX_PROTOTYPE_PENDING);
         Self {
             body,
             meta: Cell::new(FunctionMeta::default()),
@@ -1757,9 +1764,39 @@ impl FunctionData {
         }
     }
 
+    #[inline]
+    fn prototype_pending(&self) -> bool {
+        self.allocation.aux() & FUNCTION_AUX_PROTOTYPE_PENDING != 0
+    }
+
+    #[inline]
+    fn clear_prototype_pending(&self) {
+        let aux = self.allocation.aux();
+        if aux & FUNCTION_AUX_PROTOTYPE_PENDING != 0 {
+            self.allocation
+                .set_aux(aux & !FUNCTION_AUX_PROTOTYPE_PENDING);
+        }
+    }
+
+    /// Replace the placeholder `prototype` with the object an eager
+    /// construction would have made (an empty ordinary object).
+    #[cold]
+    #[inline(never)]
+    fn materialize_prototype(&self) {
+        self.clear_prototype_pending();
+        let prototype = Value::object(HashMap::new());
+        let mut props = self.props.borrow_mut();
+        if props.contains_key("prototype") {
+            props.insert(JsString::intern("prototype"), prototype);
+        }
+    }
+
     pub fn get_property(&self, key: &str) -> Value {
         if let Some(value) = self.meta_property(key) {
             return value;
+        }
+        if key == "prototype" && self.prototype_pending() {
+            self.materialize_prototype();
         }
         self.props
             .borrow()
@@ -1794,6 +1831,9 @@ impl FunctionData {
                 "Cannot assign to read only property '{key}' of function"
             )));
         }
+        if key == "prototype" {
+            self.clear_prototype_pending();
+        }
         let mut props = self.props.borrow_mut();
         props.insert(JsString::intern(key), value);
         self.allocation
@@ -1801,6 +1841,9 @@ impl FunctionData {
     }
 
     pub fn delete_property(&self, key: &str) {
+        if key == "prototype" {
+            self.clear_prototype_pending();
+        }
         // [[Configurable]]: true.
         let mut meta = self.meta.get();
         match key {
@@ -4766,6 +4809,54 @@ pub fn catch_js_result<T, F: FnOnce() -> Result<T, Value>>(f: F) -> Result<T, Va
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn function_prototype_object_is_created_on_first_read_with_eager_semantics() {
+        crate::page_arena::reset();
+        // Never-read prototypes allocate no object.
+        let objects = crate::page_arena::live_objects();
+        let unread: Vec<Value> = (0..64)
+            .map(|_| Value::function(|_, _| Value::Undefined))
+            .collect();
+        assert_eq!(crate::page_arena::live_objects(), objects);
+        for func in &unread {
+            let js = func.as_function().expect("function");
+            assert!(js.has_own_property("prototype"));
+            assert_eq!(js.keys(), vec!["prototype".to_string()]);
+        }
+
+        // Own-key order is the eager order even when other keys come first.
+        let func = Value::function(|_, _| Value::Undefined);
+        let js = func.as_function().expect("function");
+        js.set_property("extra", Value::Number(1.0));
+        assert_eq!(
+            js.keys(),
+            vec!["prototype".to_string(), "extra".to_string()]
+        );
+
+        // First read creates one stable ordinary object.
+        let prototype = func.get_property("prototype");
+        assert!(prototype.is_object());
+        assert!(prototype.strict_eq(&func.get_property("prototype")));
+        assert_eq!(
+            js.keys(),
+            vec!["prototype".to_string(), "extra".to_string()]
+        );
+        assert_eq!(crate::page_arena::live_objects(), objects + 1);
+
+        // Writes and deletes before any read win over the lazy object.
+        let replaced = Value::function(|_, _| Value::Undefined);
+        let custom = Value::object(HashMap::new());
+        replaced.set_property("prototype", custom.clone());
+        assert!(replaced.get_property("prototype").strict_eq(&custom));
+        let deleted = Value::function(|_, _| Value::Undefined);
+        let deleted_js = deleted.as_function().expect("function");
+        deleted_js.delete_property("prototype");
+        assert!(!deleted_js.has_own_property("prototype"));
+        assert!(deleted_js.get_property("prototype").is_undefined());
+        drop((unread, func, prototype, replaced, custom, deleted));
+        crate::page_arena::reset();
+    }
 
     #[test]
     fn engine_type_errors_are_realm_type_error_instances() {
