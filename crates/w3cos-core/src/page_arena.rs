@@ -1399,7 +1399,9 @@ mod tests {
         assert_eq!(resolved.interned_handle(), Some(handle));
         assert!(resolved.host_strong_count().is_none());
         assert_eq!(live_functions(), 1);
-        // FunctionData::new also interns a prototype object.
+        // The `prototype` object is created on first read.
+        assert_eq!(live_objects(), 0);
+        let _ = resolved.get_property("prototype");
         assert_eq!(live_objects(), 1);
         assert!(slab_bytes() > 0);
         drop(resolved);
@@ -1427,6 +1429,12 @@ mod tests {
         let _f = alloc_function(crate::value::FunctionData::new(|_, _| {
             crate::Value::Undefined
         }));
+        // Materialize the lazily created `prototype` object.
+        if let Ok(handle) = _f {
+            let _ = get_function(handle)
+                .expect("live function")
+                .get_property("prototype");
+        }
 
         // FunctionData::new interns "prototype"; the shape tree keeps its
         // own heap copy, and empty slots no longer intern "" placeholders.
@@ -1461,9 +1469,15 @@ mod tests {
         assert!(n >= 8);
 
         for _ in 0..n {
-            let _ = alloc_function(crate::value::FunctionData::new(|_, _| {
+            let handle = alloc_function(crate::value::FunctionData::new(|_, _| {
                 crate::Value::Undefined
-            }));
+            }))
+            .ok()
+            .expect("slot");
+            // Materialize the lazily created `prototype` object.
+            let _ = get_function(handle)
+                .expect("live function")
+                .get_property("prototype");
         }
         assert_eq!(live_functions(), n);
         assert_eq!(live_objects(), n);
@@ -1635,6 +1649,8 @@ mod tests {
         });
         drop(captured);
         assert_eq!(live_functions(), 1);
+        assert_eq!(live_objects(), 1);
+        let _ = function.get_property("prototype");
         // The capture plus the function's own `prototype` object.
         assert_eq!(live_objects(), 2);
         assert_eq!(
