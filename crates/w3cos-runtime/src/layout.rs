@@ -91,7 +91,7 @@ const DEFAULT_TEXT_WRAP_WIDTH: f32 = 360.0;
 const TEXT_MEASURE_CACHE_CAPACITY: usize = 65_536;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct TextMeasureKey {
+pub(crate) struct TextMeasureKey {
     fragment_boundaries: u64,
     typography: u64,
     width: u32,
@@ -4277,6 +4277,72 @@ pub(crate) fn resolve_spacing_for_layout(
 }
 
 pub(crate) fn text_intrinsic_size(content: &str, style: &w3cos_std::style::Style) -> (f32, f32) {
+    text_intrinsic_size_impl(content, style, None)
+}
+
+/// `W3COS_TEXT_RUNS`: [`text_intrinsic_size`] of a fragment of the text run
+/// whose measure key `run_key` holds (`None`: the first fragment measured;
+/// the caller resets it at a run boundary). `mode` 2 checks the key.
+pub(crate) fn text_intrinsic_size_run(
+    content: &str,
+    style: &w3cos_std::style::Style,
+    run_key: &mut Option<TextMeasureKey>,
+    mode: u8,
+) -> (f32, f32) {
+    text_intrinsic_size_impl(content, style, Some((run_key, mode)))
+}
+
+/// The measure key of a run fragment. Every field of [`text_measure_key`]
+/// but `font` reads only the style (and the fixed wrap width). `font` is
+/// [`FontRegistry::cascade_cache_key`]: with no `font-family` the style
+/// resolves to one run `0..len` with no face for any text
+/// (`resolve_style_runs`), so the key is the hash of the kerning settings,
+/// that range and 0 (`single_run_cascade_key`); its memo only stores that
+/// value. With a family the runs depend on each character's coverage, and
+/// with `dynamic-js` the lookup also requests fonts: those runs are not
+/// shared.
+fn run_measure_key(
+    content: &str,
+    style: &w3cos_std::style::Style,
+    run_key: &mut Option<TextMeasureKey>,
+    mode: u8,
+) -> TextMeasureKey {
+    let registry = crate::font_face::FontRegistry::global();
+    if let Some(mut key) = *run_key {
+        key.font = crate::font_face::FontRegistry::single_run_cascade_key(style, content.len());
+        if mode != 2 {
+            return key;
+        }
+        w3cos_dom::verify_hit!("W3COS_TEXT_RUNS");
+        let own = text_measure_key(
+            DEFAULT_TEXT_WRAP_WIDTH,
+            style,
+            registry.cascade_cache_key(style, content),
+        );
+        if own != key {
+            crate::layout_ng::text_runs_mismatch(
+                "measure-key",
+                format_args!("{content:?} shared {key:?} own {own:?}"),
+            );
+        }
+        return own;
+    }
+    let key = text_measure_key(
+        DEFAULT_TEXT_WRAP_WIDTH,
+        style,
+        registry.cascade_cache_key(style, content),
+    );
+    if style.font_family.is_none() && !cfg!(feature = "dynamic-js") {
+        *run_key = Some(key);
+    }
+    key
+}
+
+fn text_intrinsic_size_impl(
+    content: &str,
+    style: &w3cos_std::style::Style,
+    run: Option<(&mut Option<TextMeasureKey>, u8)>,
+) -> (f32, f32) {
     let mut text_span = TextMeasureSpan::begin(TEXT_MEASURE_INTRINSIC);
     if let Some(advance) = crate::list_marker::inside_advance(style) {
         let padding = style.padding_lengths();
@@ -4306,11 +4372,14 @@ pub(crate) fn text_intrinsic_size(content: &str, style: &w3cos_std::style::Style
         );
     }
     let registry = crate::font_face::FontRegistry::global();
-    let key = text_measure_key(
-        DEFAULT_TEXT_WRAP_WIDTH,
-        style,
-        registry.cascade_cache_key(style, content),
-    );
+    let key = match run {
+        None => text_measure_key(
+            DEFAULT_TEXT_WRAP_WIDTH,
+            style,
+            registry.cascade_cache_key(style, content),
+        ),
+        Some((run_key, mode)) => run_measure_key(content, style, run_key, mode),
+    };
     if let Some(measured) = TEXT_MEASURE_CACHE.with(|cache| {
         cache
             .borrow()

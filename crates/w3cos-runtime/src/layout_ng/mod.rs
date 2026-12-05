@@ -37,6 +37,12 @@ mod inline;
 mod oof;
 mod orthogonal;
 mod table;
+mod text_runs;
+
+/// `W3COS_TEXT_RUNS` verify report for shared work outside this module.
+pub(crate) fn text_runs_mismatch(site: &str, detail: std::fmt::Arguments) {
+    text_runs::mismatch(site, detail);
+}
 
 use crate::layout::{FlatNodeInfo, LayoutRect};
 use std::sync::OnceLock;

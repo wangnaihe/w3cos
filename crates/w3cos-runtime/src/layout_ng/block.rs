@@ -2752,6 +2752,10 @@ fn walk_rendered(flat: &[FlatNodeInfo], mut f: impl FnMut(usize) -> bool) {
 /// `None` when every rendered node is a box this stage lays out, otherwise
 /// the first reason the legacy engine must run.
 pub(super) fn unsupported_tree(flat: &[FlatNodeInfo]) -> Option<&'static str> {
+    let runs = super::text_runs::mode();
+    if runs != 0 {
+        return unsupported_tree_runs(flat, runs);
+    }
     if let Some(reason) =
         super::cache::unsupported_tree_retained(flat, |index| node_reason(flat, index))
     {
@@ -2763,6 +2767,79 @@ pub(super) fn unsupported_tree(flat: &[FlatNodeInfo]) -> Option<&'static str> {
         reason.is_some()
     });
     reason
+}
+
+/// [`unsupported_tree`] with `W3COS_TEXT_RUNS`: both walks visit boxes in
+/// order and stop at the first reason, so a run fragment visited right
+/// after an accepted fragment of its run that met [`run_shared_leaf`] is
+/// accepted too (see that function).
+fn unsupported_tree_runs(flat: &[FlatNodeInfo], runs: u8) -> Option<&'static str> {
+    // (last box checked, it was accepted and met `run_shared_leaf`)
+    let last = std::cell::Cell::new((usize::MAX, false));
+    let check = |index: usize| {
+        let (at, ok) = last.get();
+        let share = ok && at.wrapping_add(1) == index && super::text_runs::continues(flat, index);
+        if share {
+            super::text_runs::shared(runs);
+            if runs == 1 {
+                last.set((index, true));
+                return None;
+            }
+        }
+        let reason = node_reason(flat, index);
+        if share && reason.is_some() {
+            super::text_runs::mismatch(
+                "node-reason",
+                format_args!("box {index} shared accept, own {reason:?}"),
+            );
+        }
+        // Only worth deciding when the next box continues the run.
+        let ok = reason.is_none()
+            && super::text_runs::continues(flat, index + 1)
+            && (share || run_shared_leaf(flat, index));
+        last.set((index, ok));
+        reason
+    };
+    if let Some(reason) = super::cache::unsupported_tree_retained(flat, check) {
+        return reason;
+    }
+    last.set((usize::MAX, false));
+    let mut reason = None;
+    walk_rendered(flat, |index| {
+        reason = check(index);
+        reason.is_some()
+    });
+    reason
+}
+
+/// `W3COS_TEXT_RUNS`: a text leaf for which [`node_reason`] reads only its
+/// style object and its parent. For such a leaf node_reason is
+/// `is_float_group` (false) -> `position_reason` (static: None) ->
+/// `float_reason` (no float: None) -> `node_box_reason`: not a table
+/// display, `overflow_reason` returns at its first test, not a replaced
+/// kind, not an atomic inline (a Text is atomic only as inline-block /
+/// inline-table / inline-flex), the plain inline Text arm (display inline,
+/// parent neither flex nor grid) inside an inline container: the
+/// `unsupported_marker` of its style with the parent's clearing-break
+/// marker. Every input is the same for the fragments of one run (same
+/// style object and parent; `in_inline_container` walks from the parent),
+/// so they all get the same answer as the first one checked.
+fn run_shared_leaf(flat: &[FlatNodeInfo], index: usize) -> bool {
+    let info = &flat[index];
+    let style = info.style;
+    matches!(info.kind, ComponentKind::Text { .. })
+        && info.subtree_end <= index + 1
+        && style.display == Display::Inline
+        && style.position == Position::Static
+        && style.float == Float::None
+        && !is_float_group(style)
+        && !super::table::is_table_display(style.display)
+        && !(non_visible_overflow(style) && style.display.establishes_overflow_clip())
+        && !is_author_inline_flex(style)
+        && !info.parent.is_some_and(|parent| {
+            is_author_grid(flat[parent].style) || is_author_flex(flat[parent].style)
+        })
+        && inline::in_inline_container(flat, index)
 }
 
 /// Trace token for one box whose fallback is the unrecognized-display

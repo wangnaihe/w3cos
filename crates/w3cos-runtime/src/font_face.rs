@@ -1332,6 +1332,17 @@ impl FontRegistry {
         key
     }
 
+    /// `cascade_cache_key_uncached` of a style without `font-family`: one
+    /// run `0..len` with no face (`resolve_style_runs`).
+    pub(crate) fn single_run_cascade_key(style: &w3cos_std::style::Style, len: usize) -> u64 {
+        let mut hasher = w3cos_std::fxhash::FxHasher::default();
+        style.font_kerning.hash(&mut hasher);
+        style.font_feature_kern.hash(&mut hasher);
+        (0..len).hash(&mut hasher);
+        0u64.hash(&mut hasher);
+        hasher.finish()
+    }
+
     fn cascade_cache_key_uncached(&self, style: &w3cos_std::style::Style, text: &str) -> u64 {
         let mut hasher = w3cos_std::fxhash::FxHasher::default();
         style.font_kerning.hash(&mut hasher);

@@ -3084,3 +3084,72 @@ fn text_align_last_justify_without_opportunities_starts_the_line() {
     assert_eq!(inline::line_align_offset(&style, 50.0, true), 50.0);
     assert_eq!(inline::line_align_offset(&style, 50.0, false), 0.0);
 }
+
+/// `W3COS_TEXT_RUNS`: word fragments sharing one style object (a split
+/// text node) are checked and measured once per run; off, on and verify
+/// give the same eligibility and rects, and verify finds no disagreement.
+/// The fragments mix every content class (words, single spaces,
+/// punctuation, non-ASCII, a forced break) so the per-word fallbacks run.
+#[test]
+fn text_runs_share_without_changing_layout() {
+    let _ahem = AhemGuard::new();
+    let tree = || {
+        let mut container = Style {
+            display: Display::Block,
+            width: Dimension::Px(130.0),
+            ..Style::default()
+        };
+        font(&mut container, 20.0, LineHeight::Number(1.0));
+        container
+            .custom_properties
+            .get_or_insert_with(Default::default)
+            .insert(inline::IFC_MARKER.into(), "1".into());
+        let mut word = Style {
+            display: Display::Inline,
+            ..Style::default()
+        };
+        font(&mut word, 20.0, LineHeight::Number(1.0));
+        let shared: w3cos_std::ComponentStyle = word.into();
+        let words = [
+            "XX", " ", "X", " ", "X,X", " ", "XXX", " ", "\u{e9}X", " ", "X", "\u{2028}", "XX",
+            " ", "X",
+        ];
+        Component::boxed(
+            Style {
+                display: Display::Block,
+                ..Style::default()
+            },
+            vec![Component::boxed(
+                container,
+                words
+                    .iter()
+                    .map(|w| Component::text_shared(*w, shared.clone()))
+                    .collect(),
+            )],
+        )
+    };
+    let run = |mode: u8| {
+        text_runs::TEXT_RUNS_OVERRIDE.with(|m| m.set(Some(mode)));
+        cache::clear_retained();
+        let root = tree();
+        let flat = pre_flatten(&root);
+        assert!(text_runs::continues(&flat, 3), "fragments form one run");
+        let reason = block::unsupported_tree(&flat);
+        let rects = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
+        (reason, rects)
+    };
+    let off = run(0);
+    let on = run(1);
+    let shared = text_runs::TEXT_RUNS_SHARED.with(std::cell::Cell::get);
+    let mismatches = text_runs::TEXT_RUNS_MISMATCHES.with(std::cell::Cell::get);
+    let verify = run(2);
+    text_runs::TEXT_RUNS_OVERRIDE.with(|m| m.set(None));
+    assert_eq!(off.0, None);
+    assert_eq!(off, on);
+    assert_eq!(off, verify);
+    assert!(text_runs::TEXT_RUNS_SHARED.with(std::cell::Cell::get) > shared);
+    assert_eq!(
+        text_runs::TEXT_RUNS_MISMATCHES.with(std::cell::Cell::get),
+        mismatches
+    );
+}

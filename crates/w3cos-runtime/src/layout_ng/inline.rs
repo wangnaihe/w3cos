@@ -1549,6 +1549,11 @@ fn container_reason_uncached(flat: &[FlatNodeInfo], index: usize) -> Option<&'st
     let mut open: Vec<usize> = Vec::new();
     // Some earlier leaf holds a forced break or a preserved newline.
     let mut earlier_break = false;
+    let runs = super::text_runs::mode();
+    // (`W3COS_TEXT_RUNS`) the previous entry when it was a leaf, and per
+    // content class the `first_line` a fragment of the current run passed on.
+    let mut prev_leaf: Option<usize> = None;
+    let mut run_pass: [Option<bool>; 3] = [None; 3];
     for (position, &entry) in entries.iter().enumerate() {
         let first_line = !earlier_break;
         if let InlineEntry::Leaf(leaf) = entry
@@ -1570,68 +1575,66 @@ fn container_reason_uncached(flat: &[FlatNodeInfo], index: usize) -> Option<&'st
                     return Some("vertical-align-nested");
                 }
                 open.push(b);
+                prev_leaf = None;
                 continue;
             }
             InlineEntry::Close(_) => {
                 open.pop();
+                prev_leaf = None;
                 continue;
             }
             InlineEntry::Leaf(child) => child,
         };
-        let info = &flat[child];
-        if line_relative_align(info.style).is_some() && !open.is_empty() {
-            return Some("vertical-align-nested");
-        }
-        let parent = open.last().map_or(style, |&b| flat[b].style);
-        if info.style.align_self == w3cos_std::style::AlignSelf::Center
-            && x_height(parent).is_none()
-        {
-            return Some("vertical-align-middle-font");
-        }
-        if is_atomic_inline(flat, child) {
-            // Validated by the block gate (node_reason); its bidi level (a
-            // U+FFFC neutral) comes from leaf_bidi_levels.
-            continue;
-        }
-        let ComponentKind::Text { content } = info.kind else {
-            return Some("ifc:atomic-or-span");
-        };
-        if info.subtree_end > child + 1 {
-            return Some("ifc:atomic-or-span");
-        }
-        if info.style.white_space != style.white_space {
-            return Some("text:white-space");
-        }
-        // On the first line (no forced break or preserved newline in an
-        // earlier leaf), a `pre` line never soft-wraps, so the item's line
-        // offset is the advance of everything before it.
-        if let Some(reason) = inline_text_reason(content, info.style, sole, first_line, style) {
-            return Some(reason);
-        }
-        if content != FORCED_BREAK && content.contains('\u{2028}') {
-            // Forced breaks folded into the leaf (split into kControl items
-            // at item building): the forced-break rules below, with the
-            // leaf's own font; visual-order and rtl paragraphs stay on legacy.
-            if !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
-                || has_marker(flat[0].style, QUIRKS_MARKER)
-                || !same_font(info.style, style)
-                || style.direction == TextDirection::Rtl
-                || bidi_fragment(info.style)
-                || !zero_edges(info.style)
+        // `W3COS_TEXT_RUNS`: a fragment that continues the run of the leaf
+        // just before it (the same inline-box nesting, so the same `open`
+        // and parent) passes when an earlier fragment of the run in the same
+        // content class passed on the same `first_line`: for those classes
+        // every content test of `leaf_gate` / `inline_text_reason` has one
+        // answer (no newline, CR, tab, U+2028/9, a supported script, the
+        // same leading / trailing space), the rest reads the style object,
+        // the parent, the container and `sole` (false: the IFC has 2+
+        // leaves). Every fragment between was checked and passed (the
+        // function returns at the first failure).
+        let class = if runs != 0 {
+            if prev_leaf == Some(child.wrapping_sub(1)) && super::text_runs::continues(flat, child)
             {
-                return Some("text:internal-break");
+                match flat[child].kind {
+                    ComponentKind::Text { content } => super::text_runs::class(content),
+                    _ => 0,
+                }
+            } else {
+                run_pass = [None; 3];
+                match flat[child].kind {
+                    ComponentKind::Text { content } => super::text_runs::class(content),
+                    _ => 0,
+                }
+            }
+        } else {
+            0
+        };
+        prev_leaf = Some(child);
+        let share = class != 0 && run_pass[class as usize] == Some(first_line);
+        if share {
+            super::text_runs::shared(runs);
+            if runs == 1 {
+                continue;
             }
         }
-        if content == FORCED_BREAK {
-            // NGLineBreaker forced break: the item adds no metrics, so its
-            // font must be the strut's (a <br> in a differently sized inline
-            // box would need that box's strut, NGInlineBoxState).  Quirks
-            // empty-line rules and preserved spaces before it: legacy.
-            if !same_font(info.style, style)
-                || !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
-                || has_marker(flat[0].style, QUIRKS_MARKER)
-            {
-                return Some("text:forced-break");
+        match leaf_gate(flat, child, &open, style, sole, first_line) {
+            LeafGate::Skip => continue,
+            LeafGate::Fail(reason) => {
+                if share {
+                    super::text_runs::mismatch(
+                        "ifc-leaf",
+                        format_args!("container {index} leaf {child} shared pass, own {reason}"),
+                    );
+                }
+                return Some(reason);
+            }
+            LeafGate::Pass => {
+                if class != 0 {
+                    run_pass[class as usize] = Some(first_line);
+                }
             }
         }
     }
@@ -1639,6 +1642,162 @@ fn container_reason_uncached(flat: &[FlatNodeInfo], index: usize) -> Option<&'st
         return Some(reason);
     }
     None
+}
+
+/// A text item's values that read only its style object and its parent's
+/// (`W3COS_TEXT_RUNS` computes them once per run: the fragments of a run
+/// share the style object and the parent). `line` is `None` for
+/// `line-height: normal`, whose metrics read the text's fallback faces
+/// (`text_line_metrics`); the item then measures its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RunBits {
+    edges: InlineEdges,
+    zero: bool,
+    line: Option<(f32, f32, Option<f32>)>,
+    content_ascent: f32,
+    font_height: f32,
+}
+
+impl RunBits {
+    fn of(style: &Style, parent: &Style) -> Self {
+        let line = (!style.line_height_is_normal).then(|| {
+            let (height, baseline) = text_line_metrics("", style);
+            (
+                height,
+                baseline,
+                vertical_align_shift(style, baseline, height - baseline, parent),
+            )
+        });
+        RunBits {
+            edges: InlineEdges::of(style),
+            zero: zero_edges(style),
+            line,
+            content_ascent: inline_font_content_ascent(style),
+            font_height: inline_font_height(style),
+        }
+    }
+}
+
+/// `internal_opportunity` without the scan where its answer is known: a
+/// text of ASCII letters and digits, or only spaces, has none unless
+/// break-all or line-break: anywhere (its first branch).
+fn item_internal_opportunity(content: &str, style: &Style, runs: u8) -> bool {
+    if runs != 0
+        && style.word_break != WordBreak::BreakAll
+        && style.line_break != LineBreak::Anywhere
+        && content
+            .trim_matches(' ')
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric())
+    {
+        if runs == 2 && internal_opportunity(content, style) {
+            super::text_runs::mismatch("internal-break", format_args!("{content:?}"));
+            return true;
+        }
+        return false;
+    }
+    internal_opportunity(content, style)
+}
+
+/// `may_fallback_grow` is false outside `line-height: normal`.
+fn item_may_fallback(content: &str, style: &Style, runs: u8) -> bool {
+    if runs != 0 && !style.line_height_is_normal {
+        if runs == 2 && may_fallback_grow(content, style) {
+            super::text_runs::mismatch("may-fallback", format_args!("{content:?}"));
+            return true;
+        }
+        return false;
+    }
+    may_fallback_grow(content, style)
+}
+
+/// [`max_content_width`] of a one-item shaping run with its text run's
+/// measure key (`W3COS_TEXT_RUNS`): the same branches, the short-text
+/// measure through `text_intrinsic_size_run`.
+fn max_content_width_run(
+    content: &str,
+    style: &Style,
+    run_key: &mut Option<crate::layout::TextMeasureKey>,
+    runs: u8,
+) -> f32 {
+    #[cfg(feature = "skia")]
+    if content.len() < CONTENT_WIDTH_MEMO_MIN_LEN {
+        return crate::layout::text_intrinsic_size_run(content, style, run_key, runs).0;
+    }
+    let _ = (run_key, runs);
+    max_content_width(content, style)
+}
+
+/// The per-leaf part of [`container_reason_uncached`].
+enum LeafGate {
+    Skip,
+    Pass,
+    Fail(&'static str),
+}
+
+fn leaf_gate(
+    flat: &[FlatNodeInfo],
+    child: usize,
+    open: &[usize],
+    style: &Style,
+    sole: bool,
+    first_line: bool,
+) -> LeafGate {
+    let info = &flat[child];
+    if line_relative_align(info.style).is_some() && !open.is_empty() {
+        return LeafGate::Fail("vertical-align-nested");
+    }
+    let parent = open.last().map_or(style, |&b| flat[b].style);
+    if info.style.align_self == w3cos_std::style::AlignSelf::Center && x_height(parent).is_none() {
+        return LeafGate::Fail("vertical-align-middle-font");
+    }
+    if is_atomic_inline(flat, child) {
+        // Validated by the block gate (node_reason); its bidi level (a
+        // U+FFFC neutral) comes from leaf_bidi_levels.
+        return LeafGate::Skip;
+    }
+    let ComponentKind::Text { content } = info.kind else {
+        return LeafGate::Fail("ifc:atomic-or-span");
+    };
+    if info.subtree_end > child + 1 {
+        return LeafGate::Fail("ifc:atomic-or-span");
+    }
+    if info.style.white_space != style.white_space {
+        return LeafGate::Fail("text:white-space");
+    }
+    // On the first line (no forced break or preserved newline in an
+    // earlier leaf), a `pre` line never soft-wraps, so the item's line
+    // offset is the advance of everything before it.
+    if let Some(reason) = inline_text_reason(content, info.style, sole, first_line, style) {
+        return LeafGate::Fail(reason);
+    }
+    if content != FORCED_BREAK && content.contains('\u{2028}') {
+        // Forced breaks folded into the leaf (split into kControl items
+        // at item building): the forced-break rules below, with the
+        // leaf's own font; visual-order and rtl paragraphs stay on legacy.
+        if !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
+            || has_marker(flat[0].style, QUIRKS_MARKER)
+            || !same_font(info.style, style)
+            || style.direction == TextDirection::Rtl
+            || bidi_fragment(info.style)
+            || !zero_edges(info.style)
+        {
+            return LeafGate::Fail("text:internal-break");
+        }
+    }
+    if content == FORCED_BREAK {
+        // NGLineBreaker forced break: the item adds no metrics, so its
+        // font must be the strut's (a <br> in a differently sized inline
+        // box would need that box's strut, NGInlineBoxState).  Quirks
+        // empty-line rules and preserved spaces before it: legacy.
+        if !same_font(info.style, style)
+            || !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
+            || has_marker(flat[0].style, QUIRKS_MARKER)
+        {
+            return LeafGate::Fail("text:forced-break");
+        }
+    }
+    LeafGate::Pass
 }
 
 /// The bidi part of the container gate: an rtl paragraph laid out by items
@@ -3216,6 +3375,11 @@ fn layout_lines_uncached(
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<InlineResult> {
+    // `W3COS_TEXT_RUNS`: the last text item and its run-shared values, and
+    // the last single-item shaping run with its run's measure key.
+    let runs = super::text_runs::mode();
+    let mut run_bits: Option<(usize, u64, RunBits)> = None;
+    let mut run_key: (Option<usize>, Option<crate::layout::TextMeasureKey>) = (None, None);
     let available = space.available_inline;
     let container = flat[index].style;
     let quirks = quirks_mode(flat);
@@ -3605,16 +3769,66 @@ fn layout_lines_uncached(
                     _ => "",
                 })
                 .collect();
-            let advances = run_advances(&texts, first);
+            let advances = if runs != 0 && texts.len() == 1 {
+                let child = children[start];
+                if run_key.0 != Some(child.wrapping_sub(1))
+                    || !super::text_runs::continues(flat, child)
+                {
+                    run_key.1 = None;
+                }
+                run_key.0 = Some(child);
+                vec![max_content_width_run(texts[0], first, &mut run_key.1, runs)]
+            } else {
+                run_key = (None, None);
+                run_advances(&texts, first)
+            };
             for (offset, &child) in children[start..end].iter().enumerate() {
                 let style = flat[child].style;
                 let content = texts[offset];
+                let k = start + offset;
+                let parent = parents[k].map_or(container, |b| flat[b].style);
+                let bits = if runs == 0 {
+                    RunBits::of(style, parent)
+                } else {
+                    // (A font registered meanwhile changes the metrics.)
+                    let revision = crate::font_face::FontRegistry::global().revision();
+                    let shared = match run_bits {
+                        Some((at, at_revision, bits))
+                            if at.wrapping_add(1) == child
+                                && at_revision == revision
+                                && super::text_runs::continues(flat, child) =>
+                        {
+                            Some(bits)
+                        }
+                        _ => None,
+                    };
+                    let bits = match shared {
+                        Some(bits) => {
+                            super::text_runs::shared(runs);
+                            if runs == 2 {
+                                let own = RunBits::of(style, parent);
+                                if own != bits {
+                                    super::text_runs::mismatch(
+                                        "item-bits",
+                                        format_args!("leaf {child} shared {bits:?} own {own:?}"),
+                                    );
+                                }
+                                own
+                            } else {
+                                bits
+                            }
+                        }
+                        None => RunBits::of(style, parent),
+                    };
+                    run_bits = Some((child, revision, bits));
+                    bits
+                };
                 // A forced break has no advance (kControl item).
-                let edges = InlineEdges::of(style);
+                let edges = bits.edges;
                 let inline_edges = edges.start + edges.end;
                 // The text measurement adds a leaf's own padding; an edge item
                 // (its own run) is shaped without its box edges.
-                let bare = (!zero_edges(style)).then(|| {
+                let bare = (!bits.zero).then(|| {
                     let defaults = Style::default();
                     Style {
                         padding: defaults.padding,
@@ -3628,7 +3842,6 @@ fn layout_lines_uncached(
                     }
                 });
                 let measure = bare.as_ref().unwrap_or(style);
-                let k = start + offset;
                 let box_start = start_edges(&opens[k]);
                 let box_end = end_edges(&closes[k]);
                 let text_raw = if content == FORCED_BREAK {
@@ -3643,10 +3856,16 @@ fn layout_lines_uncached(
                     advances[offset]
                 };
                 let raw = text_raw + inline_edges + box_start + box_end;
-                let (height, baseline) = text_line_metrics(content, style);
-                let parent = parents[k].map_or(container, |b| flat[b].style);
-                let shift = vertical_align_shift(style, baseline, height - baseline, parent)
-                    .why("vertical-align")?;
+                let (height, baseline, shift) = match bits.line {
+                    Some(line) => line,
+                    None => {
+                        let (height, baseline) = text_line_metrics(content, style);
+                        let shift =
+                            vertical_align_shift(style, baseline, height - baseline, parent);
+                        (height, baseline, shift)
+                    }
+                };
+                let shift = shift.why("vertical-align")?;
                 items.push(InlineItem {
                     index: child,
                     pos: k,
@@ -3685,7 +3904,7 @@ fn layout_lines_uncached(
                     aligned: aligned[k],
                     // Preserved leading spaces (pre-wrap) end in an opportunity
                     // inside the item too; collapsible ones vanish at a line start.
-                    internal_break: internal_opportunity(content, style)
+                    internal_break: item_internal_opportunity(content, style, runs)
                         || (hang_preserved
                             && content.starts_with(' ')
                             && !content.trim_start_matches(' ').is_empty()),
@@ -3694,9 +3913,9 @@ fn layout_lines_uncached(
                     atomic: None,
                     ascent: baseline,
                     descent: height - baseline,
-                    content_ascent: inline_font_content_ascent(style),
-                    font_height: inline_font_height(style),
-                    may_fallback: may_fallback_grow(content, style),
+                    content_ascent: bits.content_ascent,
+                    font_height: bits.font_height,
+                    may_fallback: item_may_fallback(content, style, runs),
                 });
                 if content != FORCED_BREAK && content.contains('\u{2028}') {
                     let whole = items.pop().expect("just pushed");
