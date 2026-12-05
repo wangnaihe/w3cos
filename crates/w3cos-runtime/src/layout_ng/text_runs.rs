@@ -1,4 +1,4 @@
-//! `W3COS_TEXT_RUNS` (off by default, `=1` on, `=verify`): work shared by
+//! `W3COS_TEXT_RUNS` (on by default, `=0` off, `=verify`): work shared by
 //! the word fragments of one text run (Blink NGInlineNode keeps one
 //! NGInlineItem per text run and checks and measures its style once; this
 //! engine still keeps one flat box per word, so the run is derived here).
@@ -22,9 +22,9 @@ pub(super) fn mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("W3COS_TEXT_RUNS").as_deref() {
-        Ok("1") => 1,
+        Ok("0") => 0,
         Ok("verify") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
