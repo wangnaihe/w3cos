@@ -85,7 +85,11 @@ winit = "0.30"
 softbuffer = "0.4"
 
 # HTTP client for Fetch API
-ureq = { version = "3", features = ["json"] }
+# Pinned below 3.6: ureq 3.6.0 switched its default `rustls` feature from ring to
+# aws-lc-rs, which links ~850 KB more into the AOT size probe (the checked-in
+# Cargo.lock is ignored, so CI resolves the newest release on every run).
+# Move past 3.6 only together with an explicit rustls-no-provider + ring setup.
+ureq = { version = "~3.5", features = ["json"] }
 
 # DevTools (Chrome DevTools Protocol over WebSocket)
 tungstenite = "0.24"
