@@ -39,6 +39,10 @@ mod orthogonal;
 mod table;
 mod text_runs;
 
+#[cfg(test)]
+pub(crate) use inline::TEXT_OBJECTS_OVERRIDE;
+pub(crate) use inline::{text_objects, text_objects_mismatch, text_objects_mode};
+
 /// `W3COS_TEXT_RUNS` verify report for shared work outside this module.
 pub(crate) fn text_runs_mismatch(site: &str, detail: std::fmt::Arguments) {
     text_runs::mismatch(site, detail);
@@ -512,6 +516,8 @@ impl std::fmt::Display for FragmentText {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextFragment {
     pub index: usize,
+    /// TEXT_OBJECTS: a virtual word piece (its node stands for word boxes).
+    pub virtual_words: bool,
     pub start: usize,
     pub end: usize,
     pub rect: LayoutRect,
@@ -1161,6 +1167,8 @@ fn flatten_own(
         };
         texts.push(TextFragment {
             index: fragment.index,
+            virtual_words: inline::text_objects()
+                && crate::paint_artifact::is_virtual_words(flat[fragment.index].style),
             start,
             end,
             rect,

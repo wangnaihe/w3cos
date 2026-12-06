@@ -660,7 +660,16 @@ fn physical_column_hit_nodes(nodes: Vec<HitNode>, artifact: &PaintArtifact) -> V
     let mut seen = HashSet::new();
     nodes
         .into_iter()
-        .filter(|node| seen.insert(node.index))
+        // (Repeated entries of one box without column fragments are the
+        // TEXT_OBJECTS word pieces; keep each.)
+        .filter(|node| {
+            seen.insert(node.index)
+                || crate::layout_ng::text_objects()
+                    && artifact
+                        .column_fragments
+                        .get(node.index)
+                        .is_none_or(|fragments| fragments.is_empty())
+        })
         .flat_map(|node| {
             let fragments = artifact
                 .column_fragments
@@ -3010,6 +3019,22 @@ impl App {
             .layout_engine
             .compute(&self.root, &flat, w, layout_h)
             .unwrap_or_else(|_| layout::LayoutResults::empty());
+        if self.dom_mode
+            && crate::incremental_layout::virtual_words_fell_back(&self.layout_engine, flat)
+        {
+            // TEXT_OBJECTS: lower word boxes and lay out again.
+            drop(results);
+            drop(retained_flat);
+            drop(walked_flat);
+            self.layout_cache = old_layout_cache;
+            self.paint_artifact.nodes = old_paint_nodes;
+            self.needs_text_refresh = refresh_text;
+            self.viewport = previous_viewport;
+            self.root = crate::dom::to_component_tree();
+            self.needs_tree_rebuild = true;
+            self.needs_layout = true;
+            return self.ensure_layout_pass(measurement_pass);
+        }
 
         self.layout_cache = results.layout_cache;
         self.layout_text_fragments = results.text_fragments;
@@ -3086,7 +3111,22 @@ impl App {
             viewport,
         );
 
-        if reuse_flatten {
+        // TEXT_OBJECTS: a virtual word leaf hit-tests as its word boxes.
+        let mut virtual_hits: HashMap<usize, Vec<LayoutRect>> = HashMap::new();
+        if crate::layout_ng::text_objects() {
+            for fragment in self
+                .layout_text_fragments
+                .iter()
+                .filter(|fragment| fragment.virtual_words)
+            {
+                let mut rect = fragment.rect;
+                if layout_offset_y > 0.0 {
+                    rect.y += layout_offset_y;
+                }
+                virtual_hits.entry(fragment.index).or_default().push(rect);
+            }
+        }
+        if reuse_flatten && virtual_hits.is_empty() {
             let rects: HashMap<usize, LayoutRect> = self
                 .layout_cache
                 .iter()
@@ -3118,6 +3158,19 @@ impl App {
                         && !disabled;
                     if is_focusable {
                         self.focusable_indices.push(idx);
+                    }
+                    if let Some(pieces) = virtual_hits.get(&idx) {
+                        for piece in pieces {
+                            self.hit_nodes.push(HitNode {
+                                rect: *piece,
+                                index: idx,
+                                is_interactive,
+                                is_host_target,
+                                is_focusable,
+                                on_click: node.on_click.clone(),
+                            });
+                        }
+                        continue;
                     }
                     self.hit_nodes.push(HitNode {
                         rect,

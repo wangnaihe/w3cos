@@ -12,6 +12,8 @@ use crate::paint_artifact::PaintArtifact;
 type InputNode<'a> = (usize, LayoutRect, &'a ComponentKind, &'a Style);
 
 pub(crate) struct ReplayNode<'a> {
+    /// TEXT_OBJECTS: the virtual word piece of a text leaf this node paints.
+    pub piece: Option<u32>,
     pub index: usize,
     pub rect: LayoutRect,
     pub kind: Cow<'a, ComponentKind>,
@@ -133,6 +135,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     clear_borders(&mut style);
                     style.outline_width = 0.0;
                     output.push(ReplayNode {
+                        piece: None,
                         index,
                         rect,
                         kind: Cow::Owned(ComponentKind::Box),
@@ -145,6 +148,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     clear_background(&mut style);
                     style.outline_width = 0.0;
                     output.push(ReplayNode {
+                        piece: None,
                         index,
                         rect,
                         kind: Cow::Owned(ComponentKind::Box),
@@ -156,6 +160,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
             clear_background(&mut style);
             clear_borders(&mut style);
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
@@ -163,6 +168,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
             });
         } else {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),

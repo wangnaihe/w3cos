@@ -3153,3 +3153,79 @@ fn text_runs_share_without_changing_layout() {
         mismatches
     );
 }
+
+/// `W3COS_TEXT_OBJECTS`: a text leaf lowering marked as virtual words lays
+/// out its word / space pieces exactly where the word boxes it stands for
+/// go (the boxes split_padded_inline_text_fragments makes), across lines.
+#[test]
+fn text_objects_pieces_match_word_boxes() {
+    let _ahem = AhemGuard::new();
+    let text = "XX XXX X XXXX XX X XXXXX";
+    let tree = |virtual_words: bool| {
+        let mut container = Style {
+            display: Display::Block,
+            width: Dimension::Px(130.0),
+            ..Style::default()
+        };
+        font(&mut container, 20.0, LineHeight::Number(1.0));
+        container
+            .custom_properties
+            .get_or_insert_with(Default::default)
+            .insert(inline::IFC_MARKER.into(), "1".into());
+        let mut word = Style {
+            display: Display::Inline,
+            ..Style::default()
+        };
+        font(&mut word, 20.0, LineHeight::Number(1.0));
+        word.custom_properties
+            .get_or_insert_with(Default::default)
+            .insert(w3cos_dom::document::VIRTUAL_WORDS.into(), "1".into());
+        let leaf = Component::text(text, word);
+        let children = if virtual_words {
+            vec![leaf]
+        } else {
+            let pieces = w3cos_dom::document::materialize_virtual_words(&leaf);
+            let shared: w3cos_std::ComponentStyle = pieces[0].style.as_style().clone().into();
+            pieces
+                .iter()
+                .map(|piece| match &piece.kind {
+                    w3cos_std::ComponentKind::Text { content } => {
+                        Component::text_shared(content.as_str(), shared.clone())
+                    }
+                    _ => unreachable!(),
+                })
+                .collect()
+        };
+        Component::boxed(
+            Style {
+                display: Display::Block,
+                ..Style::default()
+            },
+            vec![Component::boxed(container, children)],
+        )
+    };
+    let run = |virtual_words: bool| {
+        inline::TEXT_OBJECTS_OVERRIDE.with(|m| m.set(Some(u8::from(virtual_words))));
+        cache::clear_retained();
+        let root = tree(virtual_words);
+        let flat = pre_flatten(&root);
+        let result = layout_tree_with_text(&root, &flat, 800.0, 600.0).expect("ng");
+        inline::TEXT_OBJECTS_OVERRIDE.with(|m| m.set(None));
+        result
+    };
+    let (word_rects, _) = run(false);
+    let words: Vec<LayoutRect> = word_rects
+        .iter()
+        .filter(|(_, index)| *index >= 2)
+        .map(|(rect, _)| *rect)
+        .collect();
+    let (_, texts) = run(true);
+    let pieces: Vec<LayoutRect> = texts
+        .iter()
+        .filter(|text| text.virtual_words)
+        .map(|text| text.rect)
+        .collect();
+    assert!(words.len() >= 7, "a box per word");
+    assert!(words.iter().any(|rect| rect.y > 0.0), "the run wraps");
+    assert_eq!(pieces, words);
+}

@@ -146,6 +146,8 @@ pub(super) fn is_value_carrier_marker(key: &str) -> bool {
             | "background-inherit"
             | "text-source-run"
             | "text-fragment-ends"
+            // TEXT_OBJECTS: inline layout expands the leaf into word items.
+            | "virtual-words"
             // CSSOM client-rect ownership of dissolved inlines (#325): read
             // only by getClientRects, not by layout or paint.
             | "cssom-owner-ranges"

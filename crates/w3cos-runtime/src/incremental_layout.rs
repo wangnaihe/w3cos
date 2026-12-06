@@ -988,8 +988,15 @@ fn rebuild(
                         flat,
                         &results.layout_cache,
                         (viewport_w, viewport_h),
-                    ) =>
+                    ) && !virtual_words_fell_back(&engine, flat) =>
                 {
+                    verify_text_objects(
+                        flat,
+                        &results,
+                        viewport_w,
+                        viewport_h,
+                        |engine, component| configure_engine(engine, component),
+                    );
                     let node_ids = flat
                         .iter()
                         .map(|info| match info.on_click {
@@ -997,7 +1004,8 @@ fn rebuild(
                             _ => u32::MAX,
                         })
                         .collect::<Vec<_>>();
-                    let snaps = host_rect_snaps(flat, &results.layout_cache);
+                    let snaps =
+                        host_rect_snaps(flat, &results.layout_cache, &results.text_fragments);
                     defer_client_rects(None, results.layout_cache, results.text_fragments);
                     Some((node_ids, snaps))
                 }
@@ -1046,6 +1054,23 @@ fn rebuild(
     let Ok(mut results) = engine.compute(&component, &flat, viewport_w, viewport_h) else {
         return false;
     };
+    if virtual_words_fell_back(&engine, &flat) {
+        component = crate::dom::to_component_tree();
+        flat = pre_flatten(&component);
+        engine = LayoutEngine::new();
+        configure_engine(&mut engine, &component);
+        let Ok(second) = engine.compute(&component, &flat, viewport_w, viewport_h) else {
+            return false;
+        };
+        results = second;
+    }
+    verify_text_objects(
+        &flat,
+        &results,
+        viewport_w,
+        viewport_h,
+        |engine, component| configure_engine(engine, component),
+    );
     let t3 = std::time::Instant::now();
     if sync_column_scroll_marker_counts(&flat, &results.layout_cache, (viewport_w, viewport_h)) {
         // Column count is a layout-time fact. Rebuild markers before
@@ -1072,7 +1097,7 @@ fn rebuild(
         && std::env::var_os("W3COS_SPLICE_VERIFY").is_none()
     {
         // CSSOM rects on first read, as for a patch flush or a recompute.
-        let snaps = host_rect_snaps(&flat, &results.layout_cache);
+        let snaps = host_rect_snaps(&flat, &results.layout_cache, &results.text_fragments);
         defer_client_rects(None, results.layout_cache, results.text_fragments);
         snaps
     } else {
@@ -1462,6 +1487,13 @@ fn patch_and_compute(
     let Ok(mut results) = computed else {
         return false;
     };
+    verify_text_objects(
+        &flat,
+        &results,
+        viewport_w,
+        viewport_h,
+        |engine, component| configure_engine(engine, component),
+    );
     let compute_us = compute_started.elapsed().as_micros();
     let write_started = std::time::Instant::now();
     // Publish CSSOM rects on first read, unless this flush snapshots them
@@ -1472,10 +1504,19 @@ fn patch_and_compute(
     let width_memo = single_px_width(&styles).is_some();
     let snaps = if (!width_memo || ng) && std::env::var_os("W3COS_SPLICE_VERIFY").is_none() {
         let snaps = if width_memo {
-            host_rect_snaps_by_ids(&flat, &cache.node_ids, &results.layout_cache)
+            host_rect_snaps_by_ids(
+                &flat,
+                &cache.node_ids,
+                &results.layout_cache,
+                &results.text_fragments,
+            )
         } else {
             if !lazy_dom_rects() {
-                write_host_rects(&cache.node_ids, &results.layout_cache);
+                write_host_rects(
+                    &cache.node_ids,
+                    &results.layout_cache,
+                    &results.text_fragments,
+                );
             }
             Vec::new()
         };
@@ -1584,6 +1625,13 @@ fn recompute(cache: &mut Cache, viewport_w: f32, viewport_h: f32) -> bool {
     let Ok(mut results) = computed else {
         return false;
     };
+    verify_text_objects(
+        &flat,
+        &results,
+        viewport_w,
+        viewport_h,
+        |engine, component| configure_engine(engine, component),
+    );
     // A changed column count needs a tree rebuild so overflow-column
     // scroll geometry and ::column::scroll-marker siblings stay in sync.
     let resync =
@@ -1596,10 +1644,14 @@ fn recompute(cache: &mut Cache, viewport_w: f32, viewport_h: f32) -> bool {
         if flat.len() == cache.node_ids.len() {
             debug_assert!(node_ids_match(flat, &cache.node_ids));
             if !lazy {
-                write_host_rects(&cache.node_ids, &results.layout_cache);
+                write_host_rects(
+                    &cache.node_ids,
+                    &results.layout_cache,
+                    &results.text_fragments,
+                );
             }
         } else {
-            let _ = host_rect_snaps(flat, &results.layout_cache);
+            let _ = host_rect_snaps(flat, &results.layout_cache, &results.text_fragments);
         }
         let slots = results.layout_slots.take();
         defer_client_rects(None, results.layout_cache, results.text_fragments);
@@ -1618,17 +1670,148 @@ fn write_rects(
     text_fragments: &[crate::layout_ng::TextFragment],
 ) -> Vec<(u32, f32, f32, f32, f32)> {
     publish_client_rects(flat, layouts, text_fragments);
-    host_rect_snaps(flat, layouts)
+    host_rect_snaps(flat, layouts, text_fragments)
+}
+
+/// TEXT_OBJECTS: LayoutNG refused a tree with virtual word leaves, so the
+/// legacy engine laid them out whole. The document lowers word boxes from
+/// now on; the caller lowers and lays out again.
+pub(crate) fn virtual_words_fell_back(
+    engine: &LayoutEngine,
+    flat: &[crate::layout::FlatNodeInfo<'_>],
+) -> bool {
+    if !crate::layout_ng::text_objects()
+        || !engine.ng_fell_back()
+        || !flat
+            .iter()
+            .any(|info| crate::paint_artifact::is_virtual_words(info.style))
+    {
+        return false;
+    }
+    crate::dom::with_document(|document| document.disable_virtual_words());
+    true
+}
+
+/// Each host's boxes in layout order (exact bits); a virtual word leaf
+/// contributes its pieces, the word boxes it stands for.
+fn text_object_boxes(
+    flat: &[crate::layout::FlatNodeInfo<'_>],
+    layouts: &[(crate::layout::LayoutRect, usize)],
+    texts: &[crate::layout_ng::TextFragment],
+) -> std::collections::BTreeMap<u32, Vec<[u32; 4]>> {
+    let mut pieces: w3cos_std::fxhash::FxHashMap<usize, Vec<crate::layout::LayoutRect>> =
+        Default::default();
+    for text in texts.iter().filter(|text| text.virtual_words) {
+        pieces.entry(text.index).or_default().push(text.rect);
+    }
+    let bits = |rect: &crate::layout::LayoutRect| {
+        [
+            rect.x.to_bits(),
+            rect.y.to_bits(),
+            rect.width.to_bits(),
+            rect.height.to_bits(),
+        ]
+    };
+    let mut boxes: std::collections::BTreeMap<u32, Vec<[u32; 4]>> = Default::default();
+    for (rect, index) in layouts {
+        let Some(info) = flat.get(*index) else {
+            continue;
+        };
+        let w3cos_std::EventAction::NativeHost { id, .. } = info.on_click else {
+            continue;
+        };
+        let Ok(node_id) = u32::try_from(*id) else {
+            continue;
+        };
+        let list = boxes.entry(node_id).or_default();
+        match pieces.get(index) {
+            Some(rects) => list.extend(rects.iter().map(bits)),
+            None => list.push(bits(rect)),
+        }
+    }
+    boxes
+}
+
+/// `W3COS_TEXT_OBJECTS=verify`: lay the document out again with word boxes
+/// and compare every host's boxes (DOM rects are the last of each).
+fn verify_text_objects(
+    flat: &[crate::layout::FlatNodeInfo<'_>],
+    results: &crate::layout::LayoutResults,
+    viewport_w: f32,
+    viewport_h: f32,
+    configure: impl Fn(&mut LayoutEngine, &w3cos_std::Component),
+) {
+    if crate::layout_ng::text_objects_mode() != 2
+        || !flat
+            .iter()
+            .any(|info| crate::paint_artifact::is_virtual_words(info.style))
+    {
+        return;
+    }
+    w3cos_dom::verify_hit!("W3COS_TEXT_OBJECTS");
+    w3cos_dom::document::suspend_virtual_words(true);
+    let component = crate::dom::to_component_tree();
+    w3cos_dom::document::suspend_virtual_words(false);
+    let reference_flat = pre_flatten(&component);
+    let mut engine = LayoutEngine::new();
+    configure(&mut engine, &component);
+    let Ok(reference) = engine.compute(&component, &reference_flat, viewport_w, viewport_h) else {
+        crate::layout_ng::text_objects_mismatch(format_args!("reference layout failed"));
+        return;
+    };
+    let ours = text_object_boxes(flat, &results.layout_cache, &results.text_fragments);
+    let theirs = text_object_boxes(
+        &reference_flat,
+        &reference.layout_cache,
+        &reference.text_fragments,
+    );
+    if ours != theirs {
+        let differing = ours
+            .iter()
+            .filter(|(id, boxes)| theirs.get(id) != Some(boxes))
+            .count()
+            + theirs.keys().filter(|id| !ours.contains_key(id)).count();
+        let first = ours
+            .iter()
+            .find(|(id, boxes)| theirs.get(id) != Some(boxes))
+            .map(|(id, boxes)| (*id, boxes.len(), theirs.get(id).map_or(0, Vec::len)));
+        crate::layout_ng::text_objects_mismatch(format_args!(
+            "{differing} hosts differ (first: {first:?})"
+        ));
+    }
+}
+
+/// TEXT_OBJECTS: a virtual word leaf's DOM host rect is its last piece, as
+/// the last word box lowering used to make (each carried the host id).
+fn virtual_dom_rects(
+    texts: &[crate::layout_ng::TextFragment],
+) -> Option<w3cos_std::fxhash::FxHashMap<usize, crate::layout::LayoutRect>> {
+    if !crate::layout_ng::text_objects() {
+        return None;
+    }
+    let mut rects = None;
+    for text in texts.iter().filter(|text| text.virtual_words) {
+        rects
+            .get_or_insert_with(w3cos_std::fxhash::FxHashMap::default)
+            .insert(text.index, text.rect);
+    }
+    rects
 }
 
 /// Store each host box's layout rect on its DOM node; returns them.
 fn host_rect_snaps(
     flat: &[crate::layout::FlatNodeInfo<'_>],
     layouts: &[(crate::layout::LayoutRect, usize)],
+    texts: &[crate::layout_ng::TextFragment],
 ) -> Vec<(u32, f32, f32, f32, f32)> {
     let mut snaps = Vec::with_capacity(layouts.len());
+    let virtual_rects = virtual_dom_rects(texts);
     crate::dom::with_document_mut(|document| {
         for (rect, index) in layouts {
+            let rect = virtual_rects
+                .as_ref()
+                .and_then(|rects| rects.get(index))
+                .unwrap_or(rect);
             let Some(info) = flat.get(*index) else {
                 continue;
             };
@@ -1654,14 +1837,20 @@ fn host_rect_snaps_by_ids(
     flat: &[crate::layout::FlatNodeInfo<'_>],
     node_ids: &[u32],
     layouts: &[(crate::layout::LayoutRect, usize)],
+    texts: &[crate::layout_ng::TextFragment],
 ) -> Vec<(u32, f32, f32, f32, f32)> {
     if node_ids.len() != flat.len() {
-        return host_rect_snaps(flat, layouts);
+        return host_rect_snaps(flat, layouts, texts);
     }
     debug_assert!(node_ids_match(flat, node_ids));
     let mut snaps = Vec::with_capacity(layouts.len());
+    let virtual_rects = virtual_dom_rects(texts);
     crate::dom::with_document_mut(|document| {
         for (rect, index) in layouts {
+            let rect = virtual_rects
+                .as_ref()
+                .and_then(|rects| rects.get(index))
+                .unwrap_or(rect);
             let Some(&node_id) = node_ids.get(*index) else {
                 continue;
             };
@@ -2003,10 +2192,38 @@ pub(super) fn client_rects_for(
                 .push(fragment);
         }
     }
-    for index in iteration {
+    // TEXT_OBJECTS: a virtual word leaf publishes as the word boxes lowering
+    // used to make, one visit per piece (its rect and text).
+    let mut virtual_pieces: w3cos_std::fxhash::FxHashMap<
+        usize,
+        Vec<&crate::layout_ng::TextFragment>,
+    > = Default::default();
+    if crate::layout_ng::text_objects() {
+        for fragment in ng_text.iter().filter(|fragment| fragment.virtual_words) {
+            virtual_pieces
+                .entry(fragment.index)
+                .or_default()
+                .push(fragment);
+        }
+    }
+    let visits: Box<dyn Iterator<Item = (usize, Option<&crate::layout_ng::TextFragment>)>> =
+        if virtual_pieces.is_empty() {
+            Box::new(iteration.map(|index| (index, None)))
+        } else {
+            Box::new(
+                iteration.flat_map(|index| match virtual_pieces.get(&index) {
+                    Some(pieces) => pieces.iter().map(|piece| (index, Some(*piece))).collect(),
+                    None => vec![(index, None)],
+                }),
+            )
+        };
+    for (index, piece) in visits {
         let info = &flat[index];
         let synthetic_inline = markers[index].synthetic;
-        let Some(mut rect) = by_index.get(index).copied().flatten() else {
+        let Some(mut rect) = piece
+            .map(|piece| piece.rect)
+            .or_else(|| by_index.get(index).copied().flatten())
+        else {
             continue;
         };
         if synthetic_inline {
@@ -2043,6 +2260,10 @@ pub(super) fn client_rects_for(
                 let w3cos_std::ComponentKind::Text { content } = &component.kind else {
                     return false;
                 };
+                let content = match piece {
+                    Some(piece) => content.get(piece.start..piece.end).unwrap_or(""),
+                    None => content.as_str(),
+                };
                 w3cos_std::inline_text::cssom_owner_ranges(content, info.style)
                     .iter()
                     .any(|(range_owner, _, _)| *range_owner == owner)
@@ -2073,6 +2294,10 @@ pub(super) fn client_rects_for(
         let w3cos_std::ComponentKind::Text { content } = &component.kind else {
             continue;
         };
+        let content: &str = match piece {
+            Some(piece) => content.get(piece.start..piece.end).unwrap_or(""),
+            None => content,
+        };
         // Text fragments publish only for split-inline owners: explicit
         // owner ranges on the run or an inherited synthetic-inline owner.
         // Without either, wrapping the run again would publish nothing.
@@ -2093,7 +2318,11 @@ pub(super) fn client_rects_for(
         // LayoutNG laid this text out: its line fragments (byte ranges of
         // `content` with their physical rects) are where the owner ranges
         // sit, so CSSOM reads them instead of re-wrapping the run.
-        let ng_lines = ng_lines_of.get(&index).map(Vec::as_slice).unwrap_or(&[]);
+        let ng_lines = if piece.is_some() {
+            &[]
+        } else {
+            ng_lines_of.get(&index).map(Vec::as_slice).unwrap_or(&[])
+        };
         if !ng_lines.is_empty() {
             let owner_ranges = w3cos_std::inline_text::cssom_owner_ranges(content, info.style);
             let explicit_owners = owner_ranges
@@ -2189,33 +2418,34 @@ pub(super) fn client_rects_for(
                     last_fragment_is_block.insert(rect.owner, false);
                 }
             };
-        let hit = TEXT_RECTS.with(|memo| {
-            let memo = memo.borrow();
-            let Some(entry) = memo.get(&index) else {
-                return false;
-            };
-            // (A box-tree plan already matched this entry's text and style
-            // to the box, and the box was not restyled since.)
-            let trusted = validated.get(index) == Some(&entry.stamp);
-            if entry.width_bits != width_bits
-                || entry.fonts != fonts
-                || entry.owners != inherited_text_owners[index]
-                || (!trusted && (entry.content != *content || entry.style != *info.style))
-            {
-                return false;
-            }
-            if let Some(slot) = validated.get_mut(index) {
-                *slot = entry.stamp;
-            }
-            replay(
-                &entry.rects,
-                &mut published,
-                &mut owners_with_inline_fragments,
-                &mut first_fragment_is_block,
-                &mut last_fragment_is_block,
-            );
-            true
-        });
+        let hit = piece.is_none()
+            && TEXT_RECTS.with(|memo| {
+                let memo = memo.borrow();
+                let Some(entry) = memo.get(&index) else {
+                    return false;
+                };
+                // (A box-tree plan already matched this entry's text and style
+                // to the box, and the box was not restyled since.)
+                let trusted = validated.get(index) == Some(&entry.stamp);
+                if entry.width_bits != width_bits
+                    || entry.fonts != fonts
+                    || entry.owners != inherited_text_owners[index]
+                    || (!trusted && (entry.content != *content || entry.style != *info.style))
+                {
+                    return false;
+                }
+                if let Some(slot) = validated.get_mut(index) {
+                    *slot = entry.stamp;
+                }
+                replay(
+                    &entry.rects,
+                    &mut published,
+                    &mut owners_with_inline_fragments,
+                    &mut first_fragment_is_block,
+                    &mut last_fragment_is_block,
+                );
+                true
+            });
         if hit {
             continue;
         }
@@ -2313,6 +2543,9 @@ pub(super) fn client_rects_for(
             &mut first_fragment_is_block,
             &mut last_fragment_is_block,
         );
+        if piece.is_some() {
+            continue;
+        }
         TEXT_RECTS.with(|memo| {
             let mut memo = memo.borrow_mut();
             if memo.len() > 2 * flat.len() + 64 {
@@ -3825,6 +4058,24 @@ fn rebuild_paint_cache(
     engine.set_skip_projections(can_skip_projections(&component));
     engine.set_measure_text(true);
     let mut results = engine.compute(&component, &flat, viewport_w, viewport_h)?;
+    if virtual_words_fell_back(&engine, &flat) {
+        component = crate::dom::to_component_tree();
+        flat = pre_flatten(&component);
+        engine = LayoutEngine::new();
+        engine.set_skip_projections(can_skip_projections(&component));
+        engine.set_measure_text(true);
+        results = engine.compute(&component, &flat, viewport_w, viewport_h)?;
+    }
+    verify_text_objects(
+        &flat,
+        &results,
+        viewport_w,
+        viewport_h,
+        |engine, component| {
+            engine.set_skip_projections(can_skip_projections(component));
+            engine.set_measure_text(true);
+        },
+    );
     if sync_column_scroll_marker_counts(&flat, &results.layout_cache, (viewport_w, viewport_h)) {
         // Column count is a layout-time fact. Rebuild the adjunct
         // ::scroll-marker-group with the right number of markers and
@@ -3953,6 +4204,16 @@ fn sync_paint_cache(
         return false;
     };
     cache.engine.set_measure_text(true);
+    verify_text_objects(
+        &flat,
+        &results,
+        viewport_w,
+        viewport_h,
+        |engine, component| {
+            engine.set_skip_projections(can_skip_projections(component));
+            engine.set_measure_text(true);
+        },
+    );
     write_rects(&flat, &results.layout_cache, &results.text_fragments);
     cache.results = results;
     cache.cascade = cascade;
@@ -4033,7 +4294,11 @@ fn try_shift_absolute_insets(
             return Some(false);
         }
     }
-    write_host_rects(&cache.node_ids, &cache.results.layout_cache);
+    write_host_rects(
+        &cache.node_ids,
+        &cache.results.layout_cache,
+        &cache.results.text_fragments,
+    );
     let flat = pre_flatten(&cache.component);
     publish_client_rects(&flat, &cache.results.layout_cache, &[]);
     cache.cascade = cascade;
@@ -4187,9 +4452,18 @@ fn shift_descendants(
     true
 }
 
-fn write_host_rects(node_ids: &[u32], layouts: &[(crate::layout::LayoutRect, usize)]) {
+fn write_host_rects(
+    node_ids: &[u32],
+    layouts: &[(crate::layout::LayoutRect, usize)],
+    texts: &[crate::layout_ng::TextFragment],
+) {
+    let virtual_rects = virtual_dom_rects(texts);
     crate::dom::with_document_mut(|document| {
         for (rect, index) in layouts {
+            let rect = virtual_rects
+                .as_ref()
+                .and_then(|rects| rects.get(index))
+                .unwrap_or(rect);
             let Some(node_id) = node_ids.get(*index).copied() else {
                 continue;
             };
@@ -4305,8 +4579,13 @@ struct LazyHostRects {
 
 impl w3cos_dom::document::PendingLayoutRects for LazyHostRects {
     fn for_each(&self, f: &mut dyn FnMut(NodeId, w3cos_dom::DOMRect)) {
+        let virtual_rects = virtual_dom_rects(&self.pending.texts);
         for (id, slot) in self.groups.last_slots(&self.slots) {
-            if let Some((rect, _)) = self.pending.layouts.get(slot as usize) {
+            if let Some((rect, index)) = self.pending.layouts.get(slot as usize) {
+                let rect = virtual_rects
+                    .as_ref()
+                    .and_then(|rects| rects.get(index))
+                    .unwrap_or(rect);
                 f(
                     NodeId::from_u32(id),
                     w3cos_dom::DOMRect::new(rect.x, rect.y, rect.width, rect.height),
@@ -4330,7 +4609,7 @@ fn publish_host_rects(node_ids: &HostIds, slots: Option<Vec<u32>>) {
     };
     let Some(slots) = slots.filter(|slots| slots.len() == node_ids.len()) else {
         LAST_HOST_DEFER.with(|last| *last.borrow_mut() = None);
-        write_host_rects(node_ids, &pending.layouts);
+        write_host_rects(node_ids, &pending.layouts, &pending.texts);
         return;
     };
     debug_assert_eq!(
@@ -4362,7 +4641,12 @@ fn publish_host_rects(node_ids: &HostIds, slots: Option<Vec<u32>>) {
     {
         // The final rect per node, as `write_host_rects` stores them.
         let mut eager = HashMap::new();
+        let virtual_rects = virtual_dom_rects(&lazy.pending.texts);
         for (rect, index) in &lazy.pending.layouts {
+            let rect = virtual_rects
+                .as_ref()
+                .and_then(|rects| rects.get(index))
+                .unwrap_or(rect);
             if let Some(&id) = node_ids.get(*index)
                 && id != u32::MAX
             {

@@ -22,6 +22,41 @@ pub(crate) fn replay<'a>(
     let mut expanded = Vec::new();
     for &(index, rect, kind, style) in nodes {
         let pieces = artifact.text_fragments_of(index);
+        if !pieces.is_empty()
+            && crate::layout_ng::text_objects()
+            && matches!(kind, ComponentKind::Text { .. })
+            && crate::paint_artifact::is_virtual_words(style)
+        {
+            // TEXT_OBJECTS: paint each virtual word / space piece as the word
+            // leaf lowering used to make: the leaf's style, the piece's rect.
+            let principal = artifact.rect_by_index.get(index).copied().flatten();
+            let (dx, dy) = principal.map_or((0.0, 0.0), |p| (rect.x - p.x, rect.y - p.y));
+            let band = artifact
+                .cull_band
+                .filter(|_| crate::headless::skip_culled_paint_nodes_on());
+            for (number, (piece, text)) in pieces.iter().enumerate() {
+                if band
+                    .is_some_and(|(top, bottom)| piece.y + piece.height < top || piece.y > bottom)
+                {
+                    // Culled like the word box outside the band.
+                    continue;
+                }
+                output.push(ReplayNode {
+                    piece: Some(number as u32),
+                    index,
+                    rect: LayoutRect {
+                        x: piece.x + dx,
+                        y: piece.y + dy,
+                        ..*piece
+                    },
+                    kind: Cow::Owned(ComponentKind::Text {
+                        content: text.to_string(),
+                    }),
+                    style: ReplayStyle::Borrowed(style),
+                });
+            }
+            continue;
+        }
         if !pieces.is_empty() && matches!(kind, ComponentKind::Text { .. }) {
             if expanded.contains(&index) {
                 // An earlier replay split this client; its pieces are out.
@@ -77,6 +112,7 @@ pub(crate) fn replay<'a>(
             }
             for (piece, text) in pieces {
                 output.push(ReplayNode {
+                    piece: None,
                     index,
                     rect: LayoutRect {
                         x: piece.x + dx,
@@ -101,6 +137,7 @@ pub(crate) fn replay<'a>(
             let mut decoration = style.clone();
             decoration.outline_width = 0.0;
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Owned(ComponentKind::Box),
@@ -122,6 +159,7 @@ pub(crate) fn replay<'a>(
             foregrounds.push((
                 key,
                 ReplayNode {
+                    piece: None,
                     index,
                     rect,
                     kind: Cow::Borrowed(kind),
@@ -130,6 +168,7 @@ pub(crate) fn replay<'a>(
             ));
         } else {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
@@ -204,6 +243,7 @@ mod tests {
         ];
         let mut artifact = PaintArtifact::build(nodes, &cache, 1);
         let piece = |start, end, rect, text: &str| crate::layout_ng::TextFragment {
+            virtual_words: false,
             index: 1,
             start,
             end,

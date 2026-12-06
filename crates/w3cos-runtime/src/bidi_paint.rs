@@ -68,6 +68,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
         let (index, rect, kind, style) = nodes[cursor];
         if !eligible(kind, style) {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
@@ -107,6 +108,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                 let mut background = style.clone();
                 background.text_decoration = w3cos_std::style::TextDecoration::None;
                 output.push(ReplayNode {
+                    piece: None,
                     index,
                     rect,
                     kind: Cow::Owned(ComponentKind::Box),
@@ -123,6 +125,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                 union.width = rect.x + rect.width - union.x;
             }
             output.push(ReplayNode {
+                piece: None,
                 index: first,
                 rect: union,
                 kind: Cow::Owned(ComponentKind::Text { content }),
@@ -131,6 +134,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
         } else {
             for &(index, rect, kind, style) in &nodes[cursor..end] {
                 output.push(ReplayNode {
+                    piece: None,
                     index,
                     rect,
                     kind: Cow::Borrowed(kind),

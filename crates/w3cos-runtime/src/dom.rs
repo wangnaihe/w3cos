@@ -1016,6 +1016,8 @@ pub fn bounding_rect(node: u32) -> w3cos_dom::DOMRect {
 /// Build Component tree from the current DOM state (for rendering).
 pub fn to_component_tree() -> w3cos_std::Component {
     crate::layout::install_font_unit_provider();
+    // Sets the lowering's virtual word switch before the first lowering.
+    let virtual_words = crate::layout_ng::text_objects();
     fn normal_line_height(style: &w3cos_std::style::Style) -> Option<f32> {
         #[cfg(feature = "skia")]
         if let Some(metrics) = crate::render_skia::resolved_font_geometry(style) {
@@ -1033,7 +1035,31 @@ pub fn to_component_tree() -> w3cos_std::Component {
     #[cfg(feature = "dynamic-js")]
     crate::jsdom::graft_shadow_component_subtrees(&mut tree);
     crate::jsdom::graft_frame_component_subtrees(&mut tree);
-    fn resolve_text_leading(component: &mut w3cos_std::Component) {
+    fn resolve_text_leading(component: &mut w3cos_std::Component, virtual_words: bool) {
+        if virtual_words
+            && component.children.iter().any(|child| {
+                crate::paint_artifact::is_virtual_words(&child.style)
+                    && child.style.line_height_is_normal
+                    && matches!(&child.kind, w3cos_std::ComponentKind::Text { content }
+                    if needs_text_leading(&child.style, content))
+            })
+        {
+            // TEXT_OBJECTS: the leading is per word box; give this leaf its
+            // word boxes back.
+            let children = std::mem::take(&mut component.children);
+            for child in children {
+                if crate::paint_artifact::is_virtual_words(&child.style)
+                    && matches!(&child.kind, w3cos_std::ComponentKind::Text { content }
+                        if child.style.line_height_is_normal && needs_text_leading(&child.style, content))
+                {
+                    component
+                        .children
+                        .extend(w3cos_dom::document::materialize_virtual_words(&child));
+                } else {
+                    component.children.push(child);
+                }
+            }
+        }
         if let w3cos_std::ComponentKind::Text { content } = &component.kind
             && component.style.line_height_is_normal
         {
@@ -1048,11 +1074,22 @@ pub fn to_component_tree() -> w3cos_std::Component {
             }
         }
         for child in &mut component.children {
-            resolve_text_leading(child);
+            resolve_text_leading(child, virtual_words);
         }
     }
-    resolve_text_leading(&mut tree);
+    resolve_text_leading(&mut tree, virtual_words);
     tree
+}
+
+/// Some character of `content` is outside the primary face (the leading
+/// `resolve_text_leading` then computes for the text).
+fn needs_text_leading(style: &w3cos_std::style::Style, content: &str) -> bool {
+    let registry = crate::font_face::FontRegistry::global();
+    registry.resolve_style(style).is_some_and(|primary| {
+        content
+            .chars()
+            .any(|ch| !ch.is_whitespace() && !primary.supports_character(ch))
+    })
 }
 
 #[cfg(test)]

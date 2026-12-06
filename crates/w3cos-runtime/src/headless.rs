@@ -1390,6 +1390,10 @@ fn component_rect_independent(component: &w3cos_std::Component) -> bool {
 /// A bidi run's boxes share one line box, so the band drops all or none of
 /// them. `=verify` also replays every box and compares what reaches the
 /// layers (every box with display items, in order). On by default (`=0` turns it off).
+pub(crate) fn skip_culled_paint_nodes_on() -> bool {
+    skip_culled_paint_nodes_mode() != 0
+}
+
 fn skip_culled_paint_nodes_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = SKIP_CULLED_PAINT_NODES_OVERRIDE.with(std::cell::Cell::get) {

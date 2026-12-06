@@ -2419,6 +2419,40 @@ fn style_adjust_memo_mode() -> u8 {
     )
 }
 
+/// TEXT_OBJECTS: a text leaf LayoutNG laid out as virtual word / space
+/// pieces; each piece stands for the word box lowering used to make.
+pub(crate) fn is_virtual_words(style: &Style) -> bool {
+    style
+        .custom_properties
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key(w3cos_dom::document::VIRTUAL_WORDS))
+}
+
+/// The x where an inline box at `index` would start its line (the content
+/// edge of its nearest non-inline ancestor), as the line-start trim reads it.
+fn inline_line_start(
+    nodes: &[PaintNode],
+    rect_by_index: &[Option<LayoutRect>],
+    index: usize,
+) -> Option<f32> {
+    let mut parent = nodes[index].parent?;
+    while nodes[parent].style.display == Display::Inline {
+        let Some(ancestor) = nodes[parent].parent else {
+            break;
+        };
+        parent = ancestor;
+    }
+    let parent_rect = rect_by_index.get(parent).copied().flatten()?;
+    let parent_style = &nodes.get(parent)?.style;
+    Some(
+        parent_rect.x
+            + parent_style
+                .border_left_width
+                .unwrap_or(parent_style.border_width)
+            + parent_style.padding_left_length(),
+    )
+}
+
 fn trim_collapsible_inline_whitespace_at_line_start(
     nodes: &mut [PaintNode],
     rect_by_index: &[Option<LayoutRect>],
@@ -2476,6 +2510,8 @@ fn trim_line_start_white_space_ranged(
                 node.style.white_space,
                 WhiteSpace::Pre | WhiteSpace::PreWrap
             )
+            // Virtual words trim per piece (set_text_fragments).
+            || (crate::layout_ng::text_objects() && is_virtual_words(&node.style))
         {
             continue;
         }
@@ -4155,7 +4191,26 @@ impl PaintArtifact {
         self.text_fragments = vec![Vec::new(); self.nodes.len()];
         for fragment in fragments {
             if let Some(slot) = self.text_fragments.get_mut(fragment.index) {
-                slot.push((fragment.rect, fragment.text.clone()));
+                let node = &self.nodes[fragment.index];
+                let text = if fragment.virtual_words
+                    && node.style.display == Display::Inline
+                    && fragment
+                        .text
+                        .starts_with([' ', '\t', '\n', '\r', '\u{000c}'])
+                    && inline_line_start(&self.nodes, &self.rect_by_index, fragment.index)
+                        .is_some_and(|start| (fragment.rect.x - start).abs() <= 0.01)
+                {
+                    // The word box at its line start: the same trim as
+                    // trim_collapsible_inline_whitespace_at_line_start.
+                    let trimmed: crate::layout_ng::FragmentText = fragment
+                        .text
+                        .trim_start_matches([' ', '\t', '\n', '\r', '\u{000c}'])
+                        .into();
+                    trimmed
+                } else {
+                    fragment.text.clone()
+                };
+                slot.push((fragment.rect, text));
             }
             if fragment.vertical {
                 if self.vertical_text.is_empty() {

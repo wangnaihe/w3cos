@@ -2704,7 +2704,20 @@ fn paint_display_list_with_suppressed_effects(
             })
             .collect::<Vec<_>>()
     });
-    for &(idx, rect, kind, style) in block_nodes.as_deref().unwrap_or(frame.nodes) {
+    let block_pieces = block_replay
+        .as_ref()
+        .filter(|_| crate::layout_ng::text_objects())
+        .filter(|nodes| nodes.iter().any(|node| node.piece.is_some()))
+        .map(|nodes| nodes.iter().map(|node| node.piece).collect::<Vec<_>>());
+    for (node_position, &(idx, rect, kind, style)) in block_nodes
+        .as_deref()
+        .unwrap_or(frame.nodes)
+        .iter()
+        .enumerate()
+    {
+        let piece = block_pieces
+            .as_ref()
+            .and_then(|pieces| pieces[node_position]);
         // Automatic multicol principals use the balanced physical height;
         // their descendants retain source flow coordinates for fragmentation.
         let rect = if matches!(style.height, w3cos_std::style::Dimension::Auto)
@@ -3060,20 +3073,24 @@ fn paint_display_list_with_suppressed_effects(
             // Replay can combine several source words under the first client
             // ID. That ID's original glyph slice no longer describes the new
             // Text; reshape it instead of silently painting only the first word.
-            let shaped_fragment = shaped_fragments.get(&idx).filter(|_| {
-                frame.artifact.is_some_and(|artifact| {
-                    artifact
-                        .nodes
-                        .get(idx)
-                        .is_some_and(|source| match (kind, &source.kind) {
-                            (
-                                ComponentKind::Text { content },
-                                ComponentKind::Text { content: original },
-                            ) => content == original,
-                            _ => false,
-                        })
+            let shaped_fragment = if let Some(number) = piece {
+                shaped_fragments.pieces.get(&(idx, number))
+            } else {
+                shaped_fragments.get(&idx).filter(|_| {
+                    frame.artifact.is_some_and(|artifact| {
+                        artifact
+                            .nodes
+                            .get(idx)
+                            .is_some_and(|source| match (kind, &source.kind) {
+                                (
+                                    ComponentKind::Text { content },
+                                    ComponentKind::Text { content: original },
+                                ) => content == original,
+                                _ => false,
+                            })
+                    })
                 })
-            });
+            };
             let terminal_inline_padding = frame
                 .artifact
                 .and_then(|artifact| terminal_inline_padding_fragment(artifact, idx, render_rect));
@@ -3230,6 +3247,7 @@ fn paint_display_list_with_suppressed_effects(
             match node_layer {
                 Some(layer)
                     if matches!(kind, ComponentKind::Text { .. })
+                        && piece.is_none()
                         && text_input_value.is_none()
                         && fragments.is_none()
                         && !bake_compositor_props

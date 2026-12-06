@@ -568,11 +568,26 @@ fn eager_index(artifact: &PaintArtifact) -> EagerShapingIndex {
     }
 }
 
+/// Shared glyph fragments per client box, and (TEXT_OBJECTS) per virtual
+/// word piece of a text leaf.
+#[derive(Default)]
+pub(crate) struct Shaped {
+    nodes: FxHashMap<usize, std::rc::Rc<Fragment>>,
+    pub(crate) pieces: FxHashMap<(usize, u32), std::rc::Rc<Fragment>>,
+}
+
+impl std::ops::Deref for Shaped {
+    type Target = FxHashMap<usize, std::rc::Rc<Fragment>>;
+    fn deref(&self) -> &Self::Target {
+        &self.nodes
+    }
+}
+
 pub(crate) fn build(
     artifact: &PaintArtifact,
     clients: impl Iterator<Item = usize>,
     face: &Typeface,
-) -> FxHashMap<usize, std::rc::Rc<Fragment>> {
+) -> Shaped {
     build_with_index(artifact, clients, face, &index(artifact))
 }
 
@@ -581,8 +596,9 @@ pub(crate) fn build_with_index(
     clients: impl Iterator<Item = usize>,
     face: &Typeface,
     shaping_index: &ShapingIndex,
-) -> FxHashMap<usize, std::rc::Rc<Fragment>> {
+) -> Shaped {
     let clients = clients.collect::<ClientSet>();
+    let mut pieces = FxHashMap::default();
     let is_quote_word = |index: usize| shaping_index.is_quote_word(artifact, index);
     let inline_owner = |mut parent: usize| -> Option<usize> {
         while is_quote_word(parent) {
@@ -648,7 +664,25 @@ pub(crate) fn build_with_index(
         revision: crate::font_face::FontRegistry::global().revision(),
     });
     let mut result = FxHashMap::default();
+    let text_objects = crate::layout_ng::text_objects();
     for (parent, children) in siblings {
+        if text_objects
+            && children.iter().any(|&child| {
+                crate::paint_artifact::is_virtual_words(&artifact.nodes[child].style)
+                    && !artifact.text_fragments_of(child).is_empty()
+            })
+        {
+            shape_owner_units(
+                artifact,
+                &children,
+                &clients,
+                face,
+                &is_quote_word,
+                &mut result,
+                &mut pieces,
+            );
+            continue;
+        }
         let cached = cache_frame
             .as_ref()
             .and_then(|frame| owner_shape_cache_get(artifact, parent, &children, &clients, frame));
@@ -757,7 +791,326 @@ pub(crate) fn build_with_index(
         }
         result.extend(owner_fragments);
     }
-    result
+    Shaped {
+        nodes: result,
+        pieces,
+    }
+}
+
+/// TEXT_OBJECTS: one shaping unit, a client box or a virtual word piece.
+struct Unit<'a> {
+    index: usize,
+    piece: Option<u32>,
+    text: &'a str,
+    rect: LayoutRect,
+    style: &'a Style,
+    client: bool,
+}
+
+/// [`build_with_index`]'s grouping for an owner with virtual word leaves:
+/// each piece takes the place of the word box lowering used to make, so the
+/// groups, glyph slices and shared decorations are those of the word boxes.
+fn shape_owner_units(
+    artifact: &PaintArtifact,
+    children: &[usize],
+    clients: &ClientSet,
+    face: &Typeface,
+    is_quote_word: &dyn Fn(usize) -> bool,
+    result: &mut FxHashMap<usize, std::rc::Rc<Fragment>>,
+    pieces: &mut FxHashMap<(usize, u32), std::rc::Rc<Fragment>>,
+) {
+    let band = artifact
+        .cull_band
+        .filter(|_| crate::headless::skip_culled_paint_nodes_on());
+    let unmarked = children
+        .iter()
+        .filter(|&&child| crate::paint_artifact::is_virtual_words(&artifact.nodes[child].style))
+        .map(|&child| {
+            let mut style = artifact.nodes[child].style.as_style().clone();
+            if let Some(properties) = style.custom_properties.as_mut() {
+                properties.remove(w3cos_dom::document::VIRTUAL_WORDS);
+            }
+            (child, style)
+        })
+        .collect::<FxHashMap<_, _>>();
+    let mut units = Vec::with_capacity(children.len() * 4);
+    for &child in children {
+        let node = &artifact.nodes[child];
+        let fragments = artifact.text_fragments_of(child);
+        if let Some(style) = unmarked.get(&child)
+            && !fragments.is_empty()
+        {
+            for (number, (rect, text)) in fragments.iter().enumerate() {
+                let culled =
+                    band.is_some_and(|(top, bottom)| rect.y + rect.height < top || rect.y > bottom);
+                units.push(Unit {
+                    index: child,
+                    piece: Some(number as u32),
+                    text,
+                    rect: *rect,
+                    style,
+                    client: clients.contains(&child) && !culled,
+                });
+            }
+            continue;
+        }
+        let ComponentKind::Text { content } = &node.kind else {
+            units.push(Unit {
+                index: child,
+                piece: None,
+                text: "",
+                rect: artifact.rect_by_index[child].unwrap_or(LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                }),
+                style: node.style.as_style(),
+                client: clients.contains(&child),
+            });
+            continue;
+        };
+        units.push(Unit {
+            index: child,
+            piece: None,
+            text: content,
+            rect: artifact.rect_by_index[child].unwrap_or(LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            }),
+            style: node.style.as_style(),
+            client: clients.contains(&child),
+        });
+    }
+    let has_rect =
+        |unit: &Unit| unit.piece.is_some() || artifact.rect_by_index[unit.index].is_some();
+    let eligible = |unit: &Unit| {
+        has_rect(unit)
+            && unit.rect.width > 0.0
+            && matches!(artifact.nodes[unit.index].kind, ComponentKind::Text { .. })
+            && {
+                let mut style = unit.style.clone();
+                if style.custom_properties.as_ref().is_some_and(|properties| {
+                    properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                }) {
+                    style.text_decoration = w3cos_std::style::TextDecoration::None;
+                    remove_generated_border_edges(&mut style);
+                }
+                let kind = ComponentKind::Text {
+                    content: unit
+                        .text
+                        .strip_suffix('\u{2028}')
+                        .unwrap_or(unit.text)
+                        .into(),
+                };
+                crate::layout::is_plain_inline_word_fragment(&kind, &style)
+            }
+    };
+    let same_source_style = |first: &Unit, current: &Unit| {
+        if first.style == current.style {
+            return true;
+        }
+        let mut edge_free_a = first.style.clone();
+        let mut edge_free_b = current.style.clone();
+        remove_generated_border_edges(&mut edge_free_a);
+        remove_generated_border_edges(&mut edge_free_b);
+        if edge_free_a == edge_free_b {
+            return true;
+        }
+        if ![
+            artifact.nodes[first.index].parent,
+            artifact.nodes[current.index].parent,
+        ]
+        .into_iter()
+        .flatten()
+        .any(is_quote_word)
+        {
+            return false;
+        }
+        let mut a = first.style.clone();
+        let mut b = current.style.clone();
+        a.flex_shrink = 1.0;
+        b.flex_shrink = 1.0;
+        a == b
+    };
+    let mut start = 0;
+    while start < units.len() {
+        if !eligible(&units[start]) {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < units.len() {
+            if units[end - 1].text.ends_with('\u{2028}') {
+                break;
+            }
+            let previous = units[end - 1].rect;
+            let current = &units[end];
+            if !eligible(current) || !same_source_style(&units[start], current) {
+                break;
+            }
+            let rect = current.rect;
+            if (rect.y - previous.y).abs() > 0.01
+                || (rect.x - previous.x - previous.width).abs() > 0.01
+            {
+                break;
+            }
+            end += 1;
+        }
+        let group = &units[start..end];
+        if let Some(mut fragments) = shape_unit_group(group, face) {
+            share_unit_decoration(group, &mut fragments, artifact);
+            for (unit, fragment) in group.iter().zip(fragments) {
+                let fragment = std::rc::Rc::new(fragment);
+                match unit.piece {
+                    Some(number) => {
+                        pieces.insert((unit.index, number), fragment);
+                    }
+                    None => {
+                        result.insert(unit.index, fragment);
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+}
+
+/// [`share_source_decoration`] over shaping units.
+fn share_unit_decoration(group: &[Unit], fragments: &mut [Fragment], artifact: &PaintArtifact) {
+    let Some(first_unit) = group.first() else {
+        return;
+    };
+    let style = first_unit.style;
+    if !style
+        .custom_properties
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
+        || (style.text_decoration == w3cos_std::style::TextDecoration::None
+            && artifact
+                .ancestor_text_decorations(first_unit.index)
+                .is_empty())
+    {
+        return;
+    }
+    let Some(first) = group.iter().position(|unit| unit.client) else {
+        return;
+    };
+    let last = group.iter().rposition(|unit| unit.client).unwrap();
+    let start = render_skia::text_content_box(first_unit.rect, style);
+    let last_unit = group.last().unwrap();
+    let end = render_skia::text_content_box(last_unit.rect, last_unit.style);
+    let source = Arc::new(SourceDecoration {
+        x: start.x,
+        width: end.x + end.width - start.x,
+        runs: fragments
+            .iter()
+            .flat_map(|fragment| fragment.runs.iter().cloned())
+            .collect(),
+    });
+    for (position, fragment) in fragments.iter_mut().enumerate() {
+        fragment.decoration = Some((source.clone(), position == first, position == last));
+    }
+}
+
+/// [`shape_group`] over shaping units.
+fn shape_unit_group(group: &[Unit], face: &Typeface) -> Option<Vec<Fragment>> {
+    let style = group.first()?.style;
+    let texts = group
+        .iter()
+        .map(|unit| unit.text.strip_suffix('\u{2028}').unwrap_or(unit.text))
+        .collect::<Vec<_>>();
+    if texts.len() < 3 || !texts.contains(&" ") {
+        return None;
+    }
+    render_skia::measure_skia_inline_fragment_advances(&texts, style)?;
+    let text = texts.concat();
+    let mut boundaries = vec![0];
+    for part in &texts {
+        boundaries.push(boundaries.last()? + part.len());
+    }
+    let ascent = render_skia::text_baseline(0.0, style.font_size, face, style, &text);
+    let origin = render_skia::text_content_box(group[0].rect, style).x;
+    let mut fragments = group
+        .iter()
+        .map(|unit| Fragment {
+            source_x: render_skia::text_content_box(unit.rect, unit.style).x,
+            ascent,
+            runs: Vec::new(),
+            decoration: None,
+        })
+        .collect::<Vec<_>>();
+    let mut byte_offset = 0;
+    let mut run_origin = origin;
+    let authored_groups = authored_word_groups(&texts, style);
+    let mut source_cursor_bases = HashMap::<usize, f64>::new();
+    for run in render_skia::css_font_runs(&text, face, style) {
+        let shaped = skia_text_run::shape_visual_run_with_clusters(run.text, &run.typeface, style)?;
+        let mut cursor = 0.0_f64;
+        let cluster_origins = shaped
+            .clusters
+            .iter()
+            .map(|(cluster, advance)| {
+                let entry = (*cluster, cursor);
+                cursor += f64::from(*advance);
+                entry
+            })
+            .collect::<HashMap<_, _>>();
+        let mut slices = group
+            .iter()
+            .map(|_| GlyphSlice {
+                origin_x: run_origin,
+                face: run.typeface.clone(),
+                glyphs: Vec::new(),
+                positions: Vec::new(),
+                glyph_font_sizes: Vec::new(),
+                ink: Default::default(),
+            })
+            .collect::<Vec<_>>();
+        for (glyph_index, ((glyph, position), cluster)) in shaped
+            .glyphs
+            .iter()
+            .zip(&shaped.positions)
+            .zip(&shaped.glyph_clusters)
+            .enumerate()
+        {
+            let fragment = boundaries
+                .partition_point(|boundary| *boundary <= byte_offset + cluster)
+                .checked_sub(1)?;
+            let slice = slices.get_mut(fragment)?;
+            slice.glyphs.push(*glyph);
+            if let Some(size) = shaped.glyph_font_sizes.get(glyph_index) {
+                slice.glyph_font_sizes.push(*size);
+            }
+            if let Some((range, _)) = authored_groups
+                .as_ref()
+                .and_then(|groups| groups.iter().find(|(range, _)| range.contains(&fragment)))
+            {
+                let run_delta = f64::from(run_origin) - f64::from(origin);
+                let base = *source_cursor_bases
+                    .entry(range.start)
+                    .or_insert(run_delta + cluster_origins.get(cluster)?);
+                let unit = &group[range.start];
+                slice.origin_x = render_skia::text_content_box(unit.rect, unit.style).x;
+                slice.positions.push(Point::new(
+                    (run_delta + f64::from(position.x) - base) as f32,
+                    position.y,
+                ));
+            } else {
+                slice.positions.push(*position);
+            }
+        }
+        for (fragment, slice) in fragments.iter_mut().zip(slices) {
+            if !slice.glyphs.is_empty() {
+                fragment.runs.push(slice);
+            }
+        }
+        byte_offset += run.text.len();
+        run_origin += shaped.advance;
+    }
+    Some(fragments)
 }
 
 /// `W3COS_OWNER_SHAPE_CACHE` (on by default; `=0` turns it off): keep each inline formatting

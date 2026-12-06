@@ -3330,7 +3330,21 @@ impl Document {
         })
     }
 
+    /// TEXT_OBJECTS: lower word boxes (no virtual word leaves) from now on;
+    /// the legacy engine laid this document out.
+    pub fn disable_virtual_words(&self) {
+        VIRTUAL_WORDS_OFF_DOCS.with(|docs| docs.borrow_mut().insert(self as *const Self as usize));
+    }
+
+    fn marks_virtual_words(&self) -> bool {
+        VIRTUAL_WORDS_ON.load(std::sync::atomic::Ordering::Relaxed)
+            && !VIRTUAL_WORDS_SUSPENDED.with(std::cell::Cell::get)
+            && !VIRTUAL_WORDS_OFF_DOCS
+                .with(|docs| docs.borrow().contains(&(self as *const Self as usize)))
+    }
+
     pub fn to_component_tree(&self) -> w3cos_std::Component {
+        VIRTUAL_WORDS_NOW.with(|now| now.set(self.marks_virtual_words()));
         if let Some(document_element) = self.document_element_id() {
             // Use one stable browser formatting root. Rooting ordinary pages
             // at body makes Taffy ignore the body's own margin, while pages
@@ -3460,6 +3474,7 @@ impl Document {
 
     /// Lower one connected DOM subtree while preserving selector ancestry.
     pub fn to_component_subtree(&self, id: NodeId) -> w3cos_std::Component {
+        VIRTUAL_WORDS_NOW.with(|now| now.set(self.marks_virtual_words()));
         let _counter_memo = CounterMemoScope::enter(self as *const Document);
         let mut lineage = Vec::new();
         let mut current = self.get_node(id).parent;
@@ -16983,6 +16998,40 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             fragments.push(child);
             continue;
         }
+        // TEXT_OBJECTS: a plain multi-word run stays one leaf, marked so
+        // LayoutNG lays it out as the same word / space items.
+        if marking_virtual_words()
+            && !has_hyphen_break
+            && !has_horizontal_padding
+            && !has_horizontal_margin
+            && !decorated_border
+            && percent_line_indent.is_none()
+            && style.background.a == 0
+            && !content.contains("  ")
+            && !content.contains(['\u{2028}', '\u{a0}', '\t', '\n'])
+        {
+            let mut leaf = child.clone();
+            let base = &mut leaf.style;
+            if base.custom_properties.as_ref().is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-text-line-width")
+            }) {
+                base.width = w3cos_std::style::Dimension::Auto;
+                if let Some(properties) = &mut base.custom_properties {
+                    properties.remove("--w3cos-internal-text-line-width");
+                }
+            }
+            if !base.custom_properties.as_ref().is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-vertical-align-length")
+            }) {
+                base.margin.top = Spacing::Px(0.0);
+                base.margin.bottom = Spacing::Px(0.0);
+            }
+            base.custom_properties
+                .get_or_insert_with(Default::default)
+                .insert(VIRTUAL_WORDS.into(), "1".into());
+            fragments.push(leaf);
+            continue;
+        }
         let words = content
             .split(' ')
             .filter(|word| !word.is_empty())
@@ -17140,7 +17189,119 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
     // to an adjacent authored run. An element boundary is not a soft break:
     // regroup after splitting while retaining spaces/hyphens as separators
     // and individual source fragments for shaping and decoration.
+    if marking_virtual_words() {
+        fragments = materialize_bordering_virtual_words(fragments);
+    }
     component.children = group_unbroken_ascii_inline_words(fragments, &component.style);
+}
+
+/// TEXT_OBJECTS marker: a text leaf LayoutNG expands into word / space items.
+pub const VIRTUAL_WORDS: &str = "--w3cos-internal-virtual-words";
+
+static VIRTUAL_WORDS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Documents whose layout fell back to the legacy engine with virtual
+    /// word leaves: they lower word boxes again (keyed by address).
+    static VIRTUAL_WORDS_OFF_DOCS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        Default::default();
+    /// Whether the lowering in progress marks virtual word leaves.
+    static VIRTUAL_WORDS_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `verify`: lower word boxes for the reference layout.
+    static VIRTUAL_WORDS_SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `verify`: lower word boxes (no virtual word leaves) while `suspended`.
+pub fn suspend_virtual_words(suspended: bool) {
+    VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.set(suspended));
+}
+
+/// TEXT_OBJECTS: the runtime turns marking on (LayoutNG on and the switch on).
+pub fn set_virtual_words_enabled(on: bool) {
+    VIRTUAL_WORDS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn marking_virtual_words() -> bool {
+    VIRTUAL_WORDS_NOW.with(std::cell::Cell::get)
+}
+
+/// A virtual word leaf's word / space pieces, as split_padded makes them.
+pub fn materialize_virtual_words(child: &w3cos_std::Component) -> Vec<w3cos_std::Component> {
+    use w3cos_std::component::ComponentKind;
+    let mut child = child.clone();
+    if let Some(properties) = &mut child.style.custom_properties {
+        properties.remove(VIRTUAL_WORDS);
+    }
+    let ComponentKind::Text { content } = &child.kind else {
+        return vec![child];
+    };
+    let content = content.clone();
+    let bytes = content.as_bytes();
+    let mut output = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let space = bytes[start] == b' ';
+        let mut end = start + 1;
+        while end < bytes.len() && (bytes[end] == b' ') == space {
+            end += 1;
+        }
+        output.push(w3cos_std::Component {
+            kind: ComponentKind::Text {
+                content: content[start..end].to_string(),
+            },
+            ..child.clone()
+        });
+        start = end;
+    }
+    output
+}
+
+fn is_virtual_words(child: &w3cos_std::Component) -> bool {
+    child
+        .style
+        .custom_properties
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key(VIRTUAL_WORDS))
+}
+
+/// A virtual leaf whose first or last word touches an adjacent text leaf
+/// may join an unbroken word group; give it its word / space pieces.
+fn materialize_bordering_virtual_words(
+    fragments: Vec<w3cos_std::Component>,
+) -> Vec<w3cos_std::Component> {
+    use w3cos_std::component::ComponentKind;
+    fn text(child: Option<&w3cos_std::Component>) -> Option<&str> {
+        match child.map(|child| &child.kind) {
+            Some(ComponentKind::Text { content }) => Some(content.as_str()),
+            _ => None,
+        }
+    }
+    let bordering = |index: usize| {
+        let ComponentKind::Text { content } = &fragments[index].kind else {
+            return false;
+        };
+        let before = index
+            .checked_sub(1)
+            .and_then(|previous| text(fragments.get(previous)));
+        let after = text(fragments.get(index + 1));
+        !content.starts_with(' ') && before.is_some_and(|before| !before.ends_with(' '))
+            || !content.ends_with(' ') && after.is_some_and(|after| !after.starts_with(' '))
+    };
+    let flags = (0..fragments.len())
+        .map(|index| is_virtual_words(&fragments[index]) && bordering(index))
+        .collect::<Vec<_>>();
+    if !flags.contains(&true) {
+        return fragments;
+    }
+    let mut output = Vec::with_capacity(fragments.len() + 8);
+    for (child, split) in fragments.into_iter().zip(flags) {
+        if split {
+            output.extend(materialize_virtual_words(&child));
+        } else {
+            output.push(child);
+        }
+    }
+    output
 }
 
 fn split_collapsible_space_after_nonbreaking_run(component: &mut w3cos_std::Component) {

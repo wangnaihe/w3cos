@@ -1681,6 +1681,8 @@ impl RunBits {
 /// `internal_opportunity` without the scan where its answer is known: a
 /// text of ASCII letters and digits, or only spaces, has none unless
 /// break-all or line-break: anywhere (its first branch).
+// (Inlined into both item builders, as into the one before TEXT_OBJECTS.)
+#[inline(always)]
 fn item_internal_opportunity(content: &str, style: &Style, runs: u8) -> bool {
     if runs != 0
         && style.word_break != WordBreak::BreakAll
@@ -1714,6 +1716,361 @@ fn item_may_fallback(content: &str, style: &Style, runs: u8) -> bool {
 /// [`max_content_width`] of a one-item shaping run with its text run's
 /// measure key (`W3COS_TEXT_RUNS`): the same branches, the short-text
 /// measure through `text_intrinsic_size_run`.
+/// `W3COS_TEXT_OBJECTS` (off by default, `=1` on, `=verify`): lowering
+/// keeps a plain multi-word text run as one leaf marked
+/// [`w3cos_dom::document::VIRTUAL_WORDS`] instead of one box per word, and
+/// inline layout makes the word / space items it made boxes for (Blink
+/// LayoutText: one object per text node, items per word in NGInlineNode).
+/// Only with LayoutNG on. `verify` also lays out with word boxes and
+/// compares every host's boxes.
+pub(crate) fn text_objects_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEXT_OBJECTS_OVERRIDE.with(std::cell::Cell::get) {
+        w3cos_dom::document::set_virtual_words_enabled(mode != 0);
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = match std::env::var("W3COS_TEXT_OBJECTS").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        };
+        let mode = if super::mode() == super::Mode::On {
+            mode
+        } else {
+            0
+        };
+        w3cos_dom::document::set_virtual_words_enabled(mode != 0);
+        mode
+    })
+}
+
+pub(crate) fn text_objects() -> bool {
+    text_objects_mode() != 0
+}
+
+thread_local! {
+    #[cfg(test)]
+    pub(crate) static TEXT_OBJECTS_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static TEXT_OBJECTS_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cold]
+pub(crate) fn text_objects_mismatch(detail: std::fmt::Arguments) {
+    TEXT_OBJECTS_MISMATCHES.with(|n| n.set(n.get() + 1));
+    eprintln!("[text-objects-verify] mismatch: {detail}");
+}
+
+/// A virtual word leaf laid out as word / space items: marked by lowering,
+/// outside any inline box of its own and without edges.
+fn virtual_word_leaf(
+    flat: &[FlatNodeInfo],
+    children: &[usize],
+    opens: &[Vec<usize>],
+    closes: &[Vec<usize>],
+    offset: usize,
+) -> bool {
+    let style = flat[children[offset]].style;
+    crate::paint_artifact::is_virtual_words(style)
+        && opens[offset].is_empty()
+        && closes[offset].is_empty()
+        && zero_edges(style)
+}
+
+/// Some leaf of a shaping group is a [`virtual_word_leaf`].
+fn virtual_word_group(
+    flat: &[FlatNodeInfo],
+    children: &[usize],
+    opens: &[Vec<usize>],
+    closes: &[Vec<usize>],
+) -> bool {
+    (0..children.len()).any(|offset| virtual_word_leaf(flat, children, opens, closes, offset))
+}
+
+/// TEXT_OBJECTS: the items of a shaping group holding a virtual word leaf
+/// (kept apart so the switch-off item building is unchanged).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_virtual_group(
+    flat: &[FlatNodeInfo],
+    prelude: &Prelude,
+    (start, end): (usize, usize),
+    container: &Style,
+    runs: u8,
+    hang_preserved: bool,
+    levels: &[LeafLevel],
+    items: &mut Vec<InlineItem>,
+    run: &mut usize,
+    run_key: &mut (Option<usize>, Option<crate::layout::TextMeasureKey>),
+    run_bits: &mut Option<(usize, u64, RunBits)>,
+) -> Option<()> {
+    let Prelude {
+        ref children,
+        ref opens,
+        ref closes,
+        ref aligned,
+        ref parents,
+        ..
+    } = *prelude;
+    let first = flat[children[start]].style;
+    let start_edges = |boxes: &[usize]| -> f32 {
+        boxes
+            .iter()
+            .map(|&b| InlineEdges::of(flat[b].style).start)
+            .sum()
+    };
+    let end_edges = |boxes: &[usize]| -> f32 {
+        boxes
+            .iter()
+            .map(|&b| InlineEdges::of(flat[b].style).end)
+            .sum()
+    };
+    let texts: Vec<&str> = children[start..end]
+        .iter()
+        .map(|&c| match flat[c].kind {
+            ComponentKind::Text { content } => content.as_str(),
+            _ => "",
+        })
+        .collect();
+    // TEXT_OBJECTS: a virtual word leaf (lowering marked it instead of
+    // making word boxes) becomes its word / space items: (offset in
+    // the group, byte range of the leaf) per item.
+    let pieces = text_objects()
+        .then(|| {
+            virtual_word_pieces(
+                flat,
+                &children[start..end],
+                &texts,
+                &opens[start..end],
+                &closes[start..end],
+            )
+        })
+        .flatten();
+    let piece_texts: Option<Vec<&str>> = pieces.as_ref().map(|pieces| {
+        pieces
+            .iter()
+            .map(|&(offset, range)| range.map_or(texts[offset], |(a, b)| &texts[offset][a..b]))
+            .collect()
+    });
+    // A leaf outside an authored source run is its own shaping run
+    // (`same_run`): each word piece is measured alone, as the word
+    // boxes were.
+    let solo = piece_texts.is_some() && !same_run(first, first);
+    let advances = if let Some(piece_texts) = &piece_texts {
+        *run_key = (None, None);
+        if solo {
+            let mut key = None;
+            piece_texts
+                .iter()
+                .map(|text| {
+                    if runs != 0 {
+                        max_content_width_run(text, first, &mut key, runs)
+                    } else {
+                        max_content_width(text, first)
+                    }
+                })
+                .collect()
+        } else {
+            run_advances(piece_texts, first)
+        }
+    } else if runs != 0 && texts.len() == 1 {
+        let child = children[start];
+        if run_key.0 != Some(child.wrapping_sub(1)) || !super::text_runs::continues(flat, child) {
+            run_key.1 = None;
+        }
+        run_key.0 = Some(child);
+        vec![max_content_width_run(texts[0], first, &mut run_key.1, runs)]
+    } else {
+        *run_key = (None, None);
+        run_advances(&texts, first)
+    };
+    let count = pieces.as_ref().map_or(texts.len(), Vec::len);
+    for piece in 0..count {
+        let (offset, range) = pieces
+            .as_ref()
+            .map_or((piece, None), |pieces| pieces[piece]);
+        let child = children[start + offset];
+        let style = flat[child].style;
+        let content = match &piece_texts {
+            Some(piece_texts) => piece_texts[piece],
+            None => texts[offset],
+        };
+        let k = start + offset;
+        let parent = parents[k].map_or(container, |b| flat[b].style);
+        let bits = if runs == 0 {
+            RunBits::of(style, parent)
+        } else {
+            // (A font registered meanwhile changes the metrics.)
+            let revision = crate::font_face::FontRegistry::global().revision();
+            let shared = match *run_bits {
+                Some((at, at_revision, bits))
+                    if at_revision == revision
+                        && (at == child && range.is_some()
+                            || at.wrapping_add(1) == child
+                                && super::text_runs::continues(flat, child)) =>
+                {
+                    Some(bits)
+                }
+                _ => None,
+            };
+            let bits = match shared {
+                Some(bits) => {
+                    super::text_runs::shared(runs);
+                    if runs == 2 {
+                        let own = RunBits::of(style, parent);
+                        if own != bits {
+                            super::text_runs::mismatch(
+                                "item-bits",
+                                format_args!("leaf {child} shared {bits:?} own {own:?}"),
+                            );
+                        }
+                        own
+                    } else {
+                        bits
+                    }
+                }
+                None => RunBits::of(style, parent),
+            };
+            *run_bits = Some((child, revision, bits));
+            bits
+        };
+        // A forced break has no advance (kControl item).
+        let edges = bits.edges;
+        let inline_edges = edges.start + edges.end;
+        // The text measurement adds a leaf's own padding; an edge item
+        // (its own run) is shaped without its box edges.
+        let bare = (!bits.zero).then(|| {
+            let defaults = Style::default();
+            Style {
+                padding: defaults.padding,
+                margin: defaults.margin,
+                border_width: 0.0,
+                border_top_width: None,
+                border_right_width: None,
+                border_bottom_width: None,
+                border_left_width: None,
+                ..style.clone()
+            }
+        });
+        let measure = bare.as_ref().unwrap_or(style);
+        let box_start = start_edges(&opens[k]);
+        let box_end = end_edges(&closes[k]);
+        let text_raw = if content == FORCED_BREAK {
+            0.0
+        } else if let Some(advance) =
+            tab_item_advance(content, measure, container, items, box_start + edges.start)
+        {
+            advance
+        } else if bare.is_some() {
+            text_intrinsic_size(content, measure).0
+        } else {
+            advances[piece]
+        };
+        let raw = text_raw + inline_edges + box_start + box_end;
+        let (height, baseline, shift) = match bits.line {
+            Some(line) => line,
+            None => {
+                let (height, baseline) = text_line_metrics(content, style);
+                let shift = vertical_align_shift(style, baseline, height - baseline, parent);
+                (height, baseline, shift)
+            }
+        };
+        let shift = shift.why("vertical-align")?;
+        items.push(InlineItem {
+            index: child,
+            pos: k,
+            range,
+            raw,
+            // Preserved spaces (pre) do not hang (CSS Text 3 4.1.3).
+            raw_hang: if container.white_space == WhiteSpace::Pre {
+                raw
+            } else {
+                hang_advance(content, text_raw, measure) + inline_edges + box_start + box_end
+            },
+            hang_last: 0.0,
+            run: if solo { *run + piece } else { *run },
+            starts_space: if collapses_whitespace(style) {
+                content.starts_with(is_collapsible_space)
+            } else {
+                content.starts_with(' ')
+            },
+            ends_space: if collapses_whitespace(style) {
+                content.ends_with(is_collapsible_space)
+            } else {
+                content.ends_with(' ')
+            },
+            whitespace_only: if collapses_whitespace(style) {
+                content.trim_end_matches(is_collapsible_space).is_empty()
+            } else {
+                content.trim_end_matches(' ').is_empty()
+            },
+            forced: content == FORCED_BREAK,
+            edges,
+            box_start,
+            box_end,
+            aligned: aligned[k],
+            // Preserved leading spaces (pre-wrap) end in an opportunity
+            // inside the item too; collapsible ones vanish at a line start.
+            internal_break: item_internal_opportunity(content, style, runs)
+                || (hang_preserved
+                    && content.starts_with(' ')
+                    && !content.trim_start_matches(' ').is_empty()),
+            bidi: levels[k],
+            shift,
+            atomic: None,
+            ascent: baseline,
+            descent: height - baseline,
+            content_ascent: bits.content_ascent,
+            font_height: bits.font_height,
+            may_fallback: item_may_fallback(content, style, runs),
+        });
+        if content != FORCED_BREAK && content.contains('\u{2028}') {
+            let whole = items.pop().expect("just pushed");
+            split_forced_breaks(content, whole, style, hang_preserved, items)?;
+        }
+    }
+    *run += if solo { count } else { 1 };
+    Some(())
+}
+
+/// The items of a shaping group with virtual word leaves: (offset in the
+/// group, the item's byte range of its leaf; `None` for a whole leaf).
+/// `None` when no leaf of the group is virtual.
+fn virtual_word_pieces(
+    flat: &[FlatNodeInfo],
+    children: &[usize],
+    texts: &[&str],
+    opens: &[Vec<usize>],
+    closes: &[Vec<usize>],
+) -> Option<Vec<(usize, Option<(usize, usize)>)>> {
+    let is_virtual = |offset: usize| virtual_word_leaf(flat, children, opens, closes, offset);
+    if !(0..children.len()).any(is_virtual) {
+        return None;
+    }
+    let mut pieces = Vec::with_capacity(children.len() * 8);
+    for (offset, text) in texts.iter().enumerate() {
+        if !is_virtual(offset) {
+            pieces.push((offset, None));
+            continue;
+        }
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        while start < bytes.len() {
+            let space = bytes[start] == b' ';
+            let mut end = start + 1;
+            while end < bytes.len() && (bytes[end] == b' ') == space {
+                end += 1;
+            }
+            pieces.push((offset, Some((start, end))));
+            start = end;
+        }
+    }
+    Some(pieces)
+}
+
 fn max_content_width_run(
     content: &str,
     style: &Style,
@@ -2270,6 +2627,8 @@ fn same_font(a: &Style, b: &Style) -> bool {
 
 /// Shaping identity of a word piece: pieces of one authored text node with
 /// the same font are shaped as one run.
+// (Inlined into both item builders, as into the one before TEXT_OBJECTS.)
+#[inline(always)]
 fn same_run(a: &Style, b: &Style) -> bool {
     fn source(s: &Style) -> Option<&String> {
         s.custom_properties
@@ -3762,6 +4121,30 @@ fn layout_lines_uncached(
             {
                 end += 1;
             }
+            if text_objects()
+                && virtual_word_group(
+                    flat,
+                    &children[start..end],
+                    &opens[start..end],
+                    &closes[start..end],
+                )
+            {
+                push_virtual_group(
+                    flat,
+                    &prelude,
+                    (start, end),
+                    container,
+                    runs,
+                    hang_preserved,
+                    &levels,
+                    &mut items,
+                    &mut run,
+                    &mut run_key,
+                    &mut run_bits,
+                )?;
+                start = end;
+                continue;
+            }
             let texts: Vec<&str> = children[start..end]
                 .iter()
                 .map(|&c| match flat[c].kind {
@@ -4437,6 +4820,16 @@ fn layout_lines_uncached(
         Some((n, e)) => (Some(n), e),
         None => (None, false),
     };
+    // TEXT_OBJECTS: a dropped word box keeps an empty placeholder rect;
+    // the page lays out with word boxes instead (the document falls back).
+    if clamp_n.is_some()
+        && text_objects()
+        && items.iter().any(|item| {
+            item.range.is_some() && crate::paint_artifact::is_virtual_words(flat[item.index].style)
+        })
+    {
+        return super::bail("text-objects-clamp");
+    }
     if let Some(n) = clamp_n.filter(|&n| n < built.len()) {
         if floats.is_some() || has_boxes || reorder || preserve || !can_wrap {
             return super::bail("clamp-ifc");
