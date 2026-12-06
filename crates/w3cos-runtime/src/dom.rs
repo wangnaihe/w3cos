@@ -1013,6 +1013,13 @@ pub fn bounding_rect(node: u32) -> w3cos_dom::DOMRect {
     })
 }
 
+/// [`to_component_tree`] with one box per word (no TEXT_OBJECTS virtual
+/// word leaves), for the legacy cold `layout::compute`, which lays a
+/// virtual word leaf out as one text box.
+pub fn to_word_box_tree() -> w3cos_std::Component {
+    w3cos_dom::document::without_virtual_words(to_component_tree)
+}
+
 /// Build Component tree from the current DOM state (for rendering).
 pub fn to_component_tree() -> w3cos_std::Component {
     crate::layout::install_font_unit_provider();

@@ -124,7 +124,7 @@ impl HarmonyRuntime {
                 setup();
                 crate::jsdom::drain_bootstrap_tasks(64);
                 crate::dom::clear_document_dirty();
-                crate::dom::to_component_tree()
+                crate::dom::to_word_box_tree()
             }
         };
 
@@ -177,7 +177,8 @@ impl HarmonyRuntime {
         work += crate::jsdom::drain_microtasks();
         if matches!(self.source, AppSource::Dom(_)) && crate::dom::is_document_dirty() {
             crate::dom::clear_document_dirty();
-            self.root = crate::dom::to_component_tree();
+            // Laid out by the legacy cold `layout::compute`.
+            self.root = crate::dom::to_word_box_tree();
             work += 1;
         }
         if work > 0 || crate::state::is_dirty() {

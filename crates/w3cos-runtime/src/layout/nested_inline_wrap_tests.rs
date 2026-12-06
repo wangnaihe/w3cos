@@ -1790,7 +1790,7 @@ fn nonfitting_bfc_margin_separates_at_the_adjoining_float_band() {
         .unwrap();
         parser.write(&source).unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let owner = flat
             .iter()

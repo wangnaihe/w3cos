@@ -36287,7 +36287,7 @@ mod tests {
             )
             .unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let rect = |index: usize| layout.iter().find(|(_, item)| *item == index).unwrap().0;
@@ -37031,7 +37031,8 @@ mod tests {
                 host.append_child(&mut document, span);
                 host.append_child(&mut document, after);
                 document.body().append_child(&mut document, host);
-                let root = document.to_component_tree();
+                let root =
+                    w3cos_dom::document::without_virtual_words(|| document.to_component_tree());
                 let flat = pre_flatten(&root);
                 let host_index = flat
                     .iter()
@@ -40687,7 +40688,7 @@ mod tests {
                 );
             }
         }
-        let mut root = crate::dom::to_component_tree();
+        let mut root = crate::dom::to_word_box_tree();
         fn size_fixture_images(component: &mut Component) {
             if matches!(component.kind, ComponentKind::Image { .. }) {
                 component.style.width = WDim::Px(32.0);
@@ -49695,7 +49696,7 @@ mod tests {
             Clockwise from top, the borders around <span style='border:32px solid;line-height:96px'>THIS&nbsp;PHRASE</span> \
             should be: PURPLE, GREEN, BLUE, YELLOW.</p></body>").unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let text = |word: &str| {
@@ -49799,7 +49800,7 @@ mod tests {
         .unwrap();
         parser.write("<!doctype html><div style='display:table;border-spacing:0'><div style='display:table-cell;height:100px;width:180px'>1<img src='left.png' width='32' height='32'>Before generated text</div><div style='display:table-cell;height:80px'>Inner</div><div style='display:table-cell;height:60px;width:180px'>2<img src='right.png' width='32' height='32'>After generated text</div></div>").unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let (index, _) = flat
@@ -49828,7 +49829,7 @@ mod tests {
         .unwrap();
         parser.write("<!doctype html><div style='width:329.609375px'><div style='display:table;border-spacing:0'><div style='display:table-row'><div style='display:table-cell'>1<img src='left.png' width='32' height='32'>\"Before gen row geninline</div><div style='display:table-cell;border:1px solid green'>Inner</div><div style='display:table-cell'>2<img src='right.png' width='32' height='32'>After gen row geninline\"</div></div></div></div>").unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let (index, _) = flat
@@ -58191,7 +58192,7 @@ mod tests {
         block.append_child(&mut document, span);
         document.body().append_child(&mut document, block);
 
-        let root = document.to_component_tree();
+        let root = w3cos_dom::document::without_virtual_words(|| document.to_component_tree());
         let flat = pre_flatten(&root);
         let layout = compute(&root, 200.0, 200.0).unwrap();
         let text = flat
@@ -59051,7 +59052,7 @@ mod tests {
         block.append_child(&mut document, normal);
         document.body().append_child(&mut document, block);
 
-        let root = document.to_component_tree();
+        let root = w3cos_dom::document::without_virtual_words(|| document.to_component_tree());
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let text_rects = flat
@@ -63074,7 +63075,7 @@ mod tests {
             )
             .unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let div = layout.iter().find(|(_, index)| *index == 2).unwrap().0;

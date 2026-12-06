@@ -8789,7 +8789,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
         return Vec::new();
     }
 
-    let root = dom::to_component_tree();
+    let root = dom::to_word_box_tree();
     let flat = crate::layout::pre_flatten(&root);
     let Ok(layouts) = crate::layout::compute(&root, viewport_width as f32, viewport_height as f32)
     else {

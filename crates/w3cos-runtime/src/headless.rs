@@ -2827,9 +2827,14 @@ mod tests {
                 crate::incremental_layout::force_paint_splice(None);
                 crate::paint_artifact::ARTIFACT_SPLICE_OVERRIDE.with(|value| value.set(None));
                 crate::incremental_layout::WARM_REBUILD_OVERRIDE.with(|value| value.set(None));
+                w3cos_dom::document::suspend_virtual_words(false);
             }
         }
         let _off = Off;
+        // The trim-copy path is for word boxes: a TEXT_OBJECTS virtual word
+        // leaf trims per piece (`set_text_fragments`). Lower word boxes on
+        // this thread so the copied-decision count below is about them.
+        w3cos_dom::document::suspend_virtual_words(true);
         let run = |mode: u8| {
             crate::paint_artifact::PAINT_RANGE_REBUILD_OVERRIDE.with(|value| value.set(Some(mode)));
             // The record is kept across spliced frames only: pin the splice

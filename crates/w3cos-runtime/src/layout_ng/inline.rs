@@ -1713,10 +1713,7 @@ fn item_may_fallback(content: &str, style: &Style, runs: u8) -> bool {
     may_fallback_grow(content, style)
 }
 
-/// [`max_content_width`] of a one-item shaping run with its text run's
-/// measure key (`W3COS_TEXT_RUNS`): the same branches, the short-text
-/// measure through `text_intrinsic_size_run`.
-/// `W3COS_TEXT_OBJECTS` (off by default, `=1` on, `=verify`): lowering
+/// `W3COS_TEXT_OBJECTS` (on by default, `=0` off, `=verify`): lowering
 /// keeps a plain multi-word text run as one leaf marked
 /// [`w3cos_dom::document::VIRTUAL_WORDS`] instead of one box per word, and
 /// inline layout makes the word / space items it made boxes for (Blink
@@ -1732,9 +1729,9 @@ pub(crate) fn text_objects_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| {
         let mode = match std::env::var("W3COS_TEXT_OBJECTS").as_deref() {
-            Ok("1") => 1,
+            Ok("0") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         };
         let mode = if super::mode() == super::Mode::On {
             mode
@@ -2071,6 +2068,9 @@ fn virtual_word_pieces(
     Some(pieces)
 }
 
+/// [`max_content_width`] of a one-item shaping run with its text run's
+/// measure key (`W3COS_TEXT_RUNS`): the same branches, the short-text
+/// measure through `text_intrinsic_size_run`.
 fn max_content_width_run(
     content: &str,
     style: &Style,

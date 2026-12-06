@@ -17216,6 +17216,16 @@ pub fn suspend_virtual_words(suspended: bool) {
     VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.set(suspended));
 }
 
+/// Run `lower` with word boxes (no virtual word leaves), restoring the
+/// previous suspension after: for layouts that do not expand virtual word
+/// leaves (the legacy cold `layout::compute`).
+pub fn without_virtual_words<R>(lower: impl FnOnce() -> R) -> R {
+    let previous = VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.replace(true));
+    let result = lower();
+    VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.set(previous));
+    result
+}
+
 /// TEXT_OBJECTS: the runtime turns marking on (LayoutNG on and the switch on).
 pub fn set_virtual_words_enabled(on: bool) {
     VIRTUAL_WORDS_ON.store(on, std::sync::atomic::Ordering::Relaxed);

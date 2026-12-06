@@ -1455,7 +1455,7 @@ fn solve_raw(
         } else {
             ClientRectMap::default()
         };
-        let (rects, own) = host_rects(&flat, &layout_cache)?;
+        let (rects, own) = host_rects(&flat, &layout_cache, &texts)?;
         let raw = RawSolve {
             layouts: layout_cache,
             texts,
@@ -1476,7 +1476,7 @@ fn solve_raw(
     } else {
         ClientRectMap::default()
     };
-    let (rects, own) = host_rects(&flat, &results.layout_cache)?;
+    let (rects, own) = host_rects(&flat, &results.layout_cache, &results.text_fragments)?;
     let raw = RawSolve {
         layouts: results.layout_cache,
         texts: results.text_fragments,
@@ -1484,13 +1484,17 @@ fn solve_raw(
     Some((rects, own, published, raw))
 }
 
+/// Each host box's rect for the DOM; a TEXT_OBJECTS virtual word leaf's
+/// is its last piece, as the full layout stores it (`virtual_dom_rects`).
 fn host_rects(
     flat: &[crate::layout::FlatNodeInfo],
     layout_cache: &[(crate::layout::LayoutRect, usize)],
+    texts: &[crate::layout_ng::TextFragment],
 ) -> Option<(
     Vec<(u32, crate::layout::LayoutRect)>,
     crate::layout::LayoutRect,
 )> {
+    let virtual_rects = super::virtual_dom_rects(texts);
     let mut rects = Vec::with_capacity(layout_cache.len());
     let mut own = None;
     for (rect, index) in layout_cache {
@@ -1499,6 +1503,10 @@ fn host_rects(
         }
         let id = flat.get(*index).map(flat_host_id).unwrap_or(u32::MAX);
         if id != u32::MAX {
+            let rect = virtual_rects
+                .as_ref()
+                .and_then(|rects| rects.get(index))
+                .unwrap_or(rect);
             rects.push((id, *rect));
         }
     }
@@ -4637,11 +4645,18 @@ pub(super) fn verify(viewport_w: f32, viewport_h: f32, node: u32) {
         eprintln!("[splice-verify] full layout failed");
         return;
     };
+    // TEXT_OBJECTS: a virtual word leaf's host rect is its last piece, as
+    // the layout stores it on the DOM (`virtual_dom_rects`).
+    let virtual_rects = super::virtual_dom_rects(&results.text_fragments);
     let mut expected = std::collections::HashMap::new();
     for (rect, index) in &results.layout_cache {
         if let Some(info) = flat.get(*index) {
             let id = flat_host_id(info);
             if id != u32::MAX {
+                let rect = virtual_rects
+                    .as_ref()
+                    .and_then(|rects| rects.get(index))
+                    .unwrap_or(rect);
                 expected.insert(id, *rect);
             }
         }
@@ -4839,10 +4854,17 @@ mod tests {
         let results = engine
             .compute(&component, &flat, 1024.0, 768.0)
             .expect("layout");
+        // TEXT_OBJECTS: a virtual word leaf's host rect is its last piece,
+        // as the layout stores it on the DOM (`virtual_dom_rects`).
+        let virtual_rects = super::super::virtual_dom_rects(&results.text_fragments);
         let mut out = std::collections::HashMap::new();
         for (rect, index) in &results.layout_cache {
             let id = flat_host_id(&flat[*index]);
             if id != u32::MAX {
+                let rect = virtual_rects
+                    .as_ref()
+                    .and_then(|rects| rects.get(index))
+                    .unwrap_or(rect);
                 out.insert(id, *rect);
             }
         }
