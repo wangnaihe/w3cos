@@ -5,7 +5,7 @@
 //! ```text
 //! cargo run -p w3cos-compiler --example split_workspace -- \
 //!     --root <project dir> --entry out/main.js --out <workspace dir> \
-//!     [--segment-mb 8] [--dylib] [--mimalloc] \
+//!     [--segment-mb 8] [--dylib | --static-exe] [--mimalloc] \
 //!     [--hot-modules hot.txt]                 # module path suffixes, one per line
 //!     [--hot-from-stacks stacks.txt --hot-fraction 0.8 --hot-write hot.txt]
 //!     [--hot-opt-level 1] [--hot-profile dev] [--no-relax]
@@ -19,6 +19,9 @@
 //! On x86-64 Linux the workspace gets a `.cargo/config.toml` whose rustc
 //! wrapper builds this repository's crates with relaxable GOT relocations;
 //! see `split_profile::relax_rustc_wrapper`. `--no-relax` leaves it out.
+//! `--static-exe` (x86-64 Linux) links the segments as rlibs into one non-PIE
+//! executable built with the large code model, so the dynamic loader has no
+//! relocations to apply; see `split_profile::STATIC_EXE_SUPPORTED`.
 //! `--hot-from-stacks` ranks modules from symbolized samples (see
 //! `scripts/symbolize-prof-stacks.py`); the stacks must come from a build of
 //! the *same* generation, because they name modules by `mN` namespace.
@@ -27,8 +30,9 @@ use std::path::PathBuf;
 use w3cos_compiler::esm_codegen::try_generate_split_with_bodies_and_stylesheet;
 use w3cos_compiler::esm_resolver::{EsmBundle, EsmResolver};
 use w3cos_compiler::split_profile::{
-    HotModules, RELAX_SUPPORTED, RELAX_WRAPPER_PATH, allocator_dependency, allocator_main_init,
-    allocator_main_prelude, allocator_profile, relax_cargo_config, relax_rustc_wrapper,
+    HotModules, RELAX_SUPPORTED, RELAX_WRAPPER_PATH, STATIC_EXE_SUPPORTED, allocator_dependency,
+    allocator_main_init, allocator_main_prelude, allocator_profile, relax_cargo_config,
+    relax_rustc_wrapper, static_exe_main_prelude,
 };
 
 fn main() {
@@ -36,7 +40,7 @@ fn main() {
     let mut opts = std::collections::HashMap::<String, String>::new();
     while let Some(arg) = args.next() {
         let key = arg.trim_start_matches("--").to_string();
-        if key == "dylib" || key == "mimalloc" || key == "no-relax" {
+        if key == "dylib" || key == "mimalloc" || key == "no-relax" || key == "static-exe" {
             opts.insert(key, String::new());
         } else {
             opts.insert(
@@ -53,6 +57,19 @@ fn main() {
         opt("segment-mb").map_or(8, |v| v.parse().expect("--segment-mb")) * 1_000_000;
     let dylib = opts.contains_key("dylib");
     let mimalloc = opts.contains_key("mimalloc");
+    let static_exe = opts.contains_key("static-exe");
+    assert!(
+        !static_exe || STATIC_EXE_SUPPORTED,
+        "--static-exe needs an x86-64 Linux host"
+    );
+    assert!(
+        !(static_exe && dylib),
+        "--static-exe and --dylib exclude each other"
+    );
+    assert!(
+        !(static_exe && opts.contains_key("no-relax")),
+        "--static-exe needs the rustc wrapper"
+    );
     let relax = RELAX_SUPPORTED && !opts.contains_key("no-relax");
     let opt_level: u8 = opt("hot-opt-level").map_or(1, |v| v.parse().expect("--hot-opt-level"));
     let profile = opt("hot-profile").unwrap_or_else(|| "dev".into());
@@ -176,12 +193,16 @@ fn main() {
     .unwrap();
     if relax {
         std::fs::create_dir_all(out.join(".cargo")).unwrap();
-        std::fs::write(out.join(".cargo/config.toml"), relax_cargo_config()).unwrap();
+        std::fs::write(
+            out.join(".cargo/config.toml"),
+            relax_cargo_config(static_exe),
+        )
+        .unwrap();
         let wrapper = out.join(RELAX_WRAPPER_PATH);
         let out_abs = out.canonicalize().expect("--out");
         std::fs::write(
             &wrapper,
-            relax_rustc_wrapper(&workspace.canonicalize().unwrap(), &out_abs),
+            relax_rustc_wrapper(&workspace.canonicalize().unwrap(), &out_abs, static_exe),
         )
         .unwrap();
         #[cfg(unix)]
@@ -195,8 +216,9 @@ fn main() {
     std::fs::write(
         out.join("src/main.rs"),
         format!(
-            "{}{}mod esm_bundle;\nfn main() {{ {}let v = esm_bundle::run_entry(); println!(\"run_entry -> {{:?}}\", v.to_js_string()); }}\n",
+            "{}{}{}mod esm_bundle;\nfn main() {{ {}let v = esm_bundle::run_entry(); println!(\"run_entry -> {{:?}}\", v.to_js_string()); }}\n",
             allocator_main_prelude(mimalloc),
+            static_exe_main_prelude(static_exe),
             if dylib { "extern crate w3cos_base;\n" } else { "" },
             allocator_main_init(mimalloc)
         ),
