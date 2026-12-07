@@ -1546,8 +1546,8 @@ impl PartialEq for TextSlots {
 }
 
 /// `W3COS_PAINT_TEXT_SHARE`: keep last frame's text pieces for the nodes
-/// whose pieces did not change (see [`TextSlots`]). `0` (default) copies
-/// every node's pieces each frame; `1` shares; `verify` shares and also
+/// whose pieces did not change (see [`TextSlots`]). `1` (default) shares;
+/// `0` copies every node's pieces each frame; `verify` shares and also
 /// copies, and reports any difference (`[paint-text-share-verify]`).
 pub(crate) fn paint_text_share_mode() -> u8 {
     #[cfg(test)]
@@ -1557,9 +1557,9 @@ pub(crate) fn paint_text_share_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_PAINT_TEXT_SHARE").as_deref() {
-            Ok("1") => 1,
+            Ok("0") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
