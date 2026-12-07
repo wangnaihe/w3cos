@@ -4251,17 +4251,18 @@ impl PaintArtifact {
         if fragments.is_empty() {
             return;
         }
-        let len = self.nodes.len();
-        self.fragment_nodes.extend(
-            fragments
-                .iter()
-                .filter(|fragment| fragment.index < len)
-                .map(|fragment| fragment.index as u32),
-        );
-        self.fragment_nodes.sort_unstable();
-        self.fragment_nodes.dedup();
         let mode = paint_text_share_mode();
         let slots = self.text_slots(fragments, prev.filter(|_| mode != 0));
+        // The boxes with a slot: every fragment index below the node count,
+        // sorted and deduplicated.
+        self.fragment_nodes.extend(
+            slots
+                .0
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| slot.is_some())
+                .map(|(index, _)| index as u32),
+        );
         if mode == 2 {
             let copied = self.text_slots(fragments, None);
             if slots != copied {

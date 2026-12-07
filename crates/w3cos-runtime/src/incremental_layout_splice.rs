@@ -4201,13 +4201,26 @@ fn splice_texts(
         }
         fragment.index = renumber(fragment.index);
     };
-    if !splice_region_in_place(
-        texts,
-        (region_start, region_end),
-        |fragment| fragment.index,
-        update_text,
-        text_inserted(),
-    ) {
+    // Same box count and no shifted range: `update_text` changes nothing,
+    // so only the region's pieces are replaced.
+    let in_place = if delta == 0 && shifted.is_empty() {
+        splice_region_in_place(
+            texts,
+            (region_start, region_end),
+            |fragment| fragment.index,
+            |_| {},
+            text_inserted(),
+        )
+    } else {
+        splice_region_in_place(
+            texts,
+            (region_start, region_end),
+            |fragment| fragment.index,
+            update_text,
+            text_inserted(),
+        )
+    };
+    if !in_place {
         let old_texts = std::mem::take(texts);
         let mut out = Vec::with_capacity(old_texts.len() + entry.raw.texts.len());
         let mut placed = false;
@@ -4285,24 +4298,19 @@ fn splice_region_in_place<T>(
     mut update: impl FnMut(&mut T),
     inserted: impl Iterator<Item = T>,
 ) -> bool {
-    let mut at = None;
-    let mut first_region = None;
-    let mut last_region = 0;
-    let mut region_items = 0;
-    for (position, item) in items.iter().enumerate() {
-        let index = index_of(item);
-        let in_region = index >= start && index < end;
-        if at.is_none() && (in_region || index >= end) {
-            at = Some(position);
-        }
-        if in_region {
-            first_region.get_or_insert(position);
-            last_region = position;
-            region_items += 1;
-        }
-    }
-    let at = at.unwrap_or(items.len());
-    if region_items > 0 && (first_region != Some(at) || last_region + 1 - at != region_items) {
+    // Region items have index >= start, so none comes before `at`; they
+    // must be the run starting there.
+    let span = end.saturating_sub(start);
+    let in_region = |item: &T| index_of(item).wrapping_sub(start) < span;
+    let at = items
+        .iter()
+        .position(|item| index_of(item) >= start)
+        .unwrap_or(items.len());
+    let region_items = items[at..]
+        .iter()
+        .take_while(|item| in_region(item))
+        .count();
+    if items[at + region_items..].iter().any(in_region) {
         return false;
     }
     for (position, item) in items.iter_mut().enumerate() {
