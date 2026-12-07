@@ -1783,19 +1783,51 @@ fn verify_text_objects(
 
 /// TEXT_OBJECTS: a virtual word leaf's DOM host rect is its last piece, as
 /// the last word box lowering used to make (each carried the host id).
-fn virtual_dom_rects(
-    texts: &[crate::layout_ng::TextFragment],
-) -> Option<w3cos_std::fxhash::FxHashMap<usize, crate::layout::LayoutRect>> {
+fn virtual_dom_rects(texts: &[crate::layout_ng::TextFragment]) -> Option<VirtualDomRects> {
     if !crate::layout_ng::text_objects() {
         return None;
     }
-    let mut rects = None;
+    collect_virtual_dom_rects(texts)
+}
+
+fn collect_virtual_dom_rects(texts: &[crate::layout_ng::TextFragment]) -> Option<VirtualDomRects> {
+    // A leaf's pieces are consecutive and leaves come in flat order, so this
+    // is normally already sorted with one entry per leaf: compact (one entry
+    // per text leaf, not per box) and built without hashing.
+    let mut rects: Vec<(usize, crate::layout::LayoutRect)> = Vec::new();
     for text in texts.iter().filter(|text| text.virtual_words) {
-        rects
-            .get_or_insert_with(w3cos_std::fxhash::FxHashMap::default)
-            .insert(text.index, text.rect);
+        match rects.last_mut() {
+            Some(last) if last.0 == text.index => last.1 = text.rect,
+            _ => rects.push((text.index, text.rect)),
+        }
     }
-    rects
+    if rects.is_empty() {
+        return None;
+    }
+    if !rects.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+        // Out of order: a stable sort keeps each leaf's pieces in order, and
+        // the last piece's rect wins.
+        rects.sort_by_key(|entry| entry.0);
+        rects.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                earlier.1 = later.1;
+            }
+            same
+        });
+    }
+    Some(VirtualDomRects(rects))
+}
+
+/// The last virtual piece's rect per flat index, sorted by index (see
+/// [`virtual_dom_rects`]).
+pub(crate) struct VirtualDomRects(Vec<(usize, crate::layout::LayoutRect)>);
+
+impl VirtualDomRects {
+    pub(crate) fn get(&self, index: &usize) -> Option<&crate::layout::LayoutRect> {
+        let at = self.0.binary_search_by_key(index, |entry| entry.0).ok()?;
+        Some(&self.0[at].1)
+    }
 }
 
 /// Store each host box's layout rect on its DOM node; returns them.
@@ -5812,5 +5844,58 @@ mod retained_tree_tests {
 
         // A new structure key flattens again.
         assert_eq!(entries(tree.flat((7, 10)).1), fresh(&tree, (7, 10)));
+    }
+}
+
+#[cfg(test)]
+mod virtual_dom_rects_tests {
+    use super::collect_virtual_dom_rects;
+    use crate::layout::LayoutRect;
+    use crate::layout_ng::TextFragment;
+
+    fn piece(index: usize, virtual_words: bool, x: f32) -> TextFragment {
+        TextFragment {
+            index,
+            virtual_words,
+            start: 0,
+            end: 1,
+            rect: LayoutRect {
+                x,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            },
+            text: "a".into(),
+            vertical: false,
+        }
+    }
+
+    #[test]
+    fn last_virtual_piece_wins_in_and_out_of_order() {
+        assert!(collect_virtual_dom_rects(&[piece(3, false, 1.0)]).is_none());
+        let rects = collect_virtual_dom_rects(&[
+            piece(2, true, 1.0),
+            piece(2, true, 2.0),
+            piece(4, false, 9.0),
+            piece(5, true, 3.0),
+        ])
+        .expect("virtual pieces");
+        assert_eq!(rects.get(&2).map(|rect| rect.x), Some(2.0));
+        assert_eq!(rects.get(&5).map(|rect| rect.x), Some(3.0));
+        assert!(rects.get(&4).is_none());
+        assert!(rects.get(&0).is_none());
+        assert!(rects.get(&9).is_none());
+        // A leaf seen again after another: still its last piece.
+        let rects = collect_virtual_dom_rects(&[
+            piece(7, true, 1.0),
+            piece(3, true, 2.0),
+            piece(7, true, 4.0),
+            piece(3, true, 5.0),
+            piece(1, true, 6.0),
+        ])
+        .expect("virtual pieces");
+        assert_eq!(rects.get(&7).map(|rect| rect.x), Some(4.0));
+        assert_eq!(rects.get(&3).map(|rect| rect.x), Some(5.0));
+        assert_eq!(rects.get(&1).map(|rect| rect.x), Some(6.0));
     }
 }

@@ -3379,6 +3379,8 @@ impl App {
             .column_fragments
             .iter()
             .any(|fragments| !fragments.is_empty());
+        // Last frame's text pieces, kept for nodes whose pieces did not change.
+        let prev_texts = std::mem::take(&mut self.paint_artifact.text_fragments);
         self.paint_artifact = PaintArtifact::build_with_body_background_and_viewport(
             paint_nodes,
             &self.layout_cache,
@@ -3387,7 +3389,8 @@ impl App {
             Some((w, layout_h)),
         );
         self.paint_artifact
-            .set_text_fragments(&self.layout_text_fragments);
+            .set_text_fragments(&self.layout_text_fragments, Some(&prev_texts));
+        drop(prev_texts);
         if had_column_fragments
             || self
                 .paint_artifact

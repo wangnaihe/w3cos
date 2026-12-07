@@ -685,7 +685,15 @@ fn finish_headless_frame(
     if cull_mode != 0 {
         crate::paint_artifact::PAINT_CULL_BAND.with(|band| band.set(None));
     }
-    artifact.set_text_fragments(&layout_results.text_fragments);
+    RETAINED_PAINT.with(|slot| {
+        // Last frame's pieces, for nodes whose pieces did not change.
+        let retained = slot.try_borrow().ok();
+        let prev = retained
+            .as_ref()
+            .and_then(|retained| retained.as_ref())
+            .map(|retained| &retained.artifact.text_fragments);
+        artifact.set_text_fragments(&layout_results.text_fragments, prev);
+    });
     artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
     if cull_mode == 2 {
         verify_paint_cull(&artifact, width, height);

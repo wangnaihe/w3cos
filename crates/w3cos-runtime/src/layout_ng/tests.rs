@@ -16741,3 +16741,46 @@ fn wide_space() -> ConstraintSpace {
         line_clamp: None,
     }
 }
+
+#[test]
+fn fragment_text_inline_and_shared_compare_by_content() {
+    let short = FragmentText::from("word");
+    let edge = FragmentText::from("x".repeat(FRAGMENT_INLINE));
+    let long = FragmentText::from("y".repeat(FRAGMENT_INLINE + 1).as_str());
+    assert!(matches!(
+        short.0,
+        FragmentRepr::Inline(inline) if inline.len() == 4
+    ));
+    assert!(matches!(edge.0, FragmentRepr::Inline(_)));
+    assert!(matches!(long.0, FragmentRepr::Shared(_)));
+    assert_eq!(short.as_str(), "word");
+    assert_eq!(&*long, "y".repeat(FRAGMENT_INLINE + 1));
+    assert_eq!(short, "word");
+    assert_eq!(short.clone(), short);
+    assert_eq!(FragmentText::from(String::from("word")), short);
+    assert_eq!(format!("{short:?}"), "FragmentText(\"word\")");
+    assert_eq!(FragmentText::default().as_str(), "");
+    // Equality: shared copies by pointer, separate allocations by content.
+    assert_eq!(long.clone(), long);
+    assert_eq!(FragmentText::from("y".repeat(FRAGMENT_INLINE + 1)), long);
+    assert_ne!(FragmentText::from("z".repeat(FRAGMENT_INLINE + 1)), long);
+    assert_ne!(FragmentText::from("wore"), short);
+    assert_ne!(FragmentText::from("wor"), short);
+    assert_ne!(edge, long);
+    assert!(FragmentText::from(" word").starts_with_html_space());
+    assert!(FragmentText::from("\u{000c}x").starts_with_html_space());
+    assert!(!short.starts_with_html_space());
+    assert!(!FragmentText::default().starts_with_html_space());
+    assert!(!FragmentText::from("\u{00a0}word").starts_with_html_space());
+    assert!(
+        FragmentText::from(format!("\t{}", "z".repeat(FRAGMENT_INLINE))).starts_with_html_space()
+    );
+    // Multi-byte text is kept whole on both sides of the inline limit.
+    let wide = FragmentText::from("éé".repeat(3).as_str());
+    assert!(matches!(wide.0, FragmentRepr::Inline(_)));
+    assert_eq!(wide.as_str(), "éé".repeat(3));
+    let wider = FragmentText::from("éé".repeat(4).as_str());
+    assert!(matches!(wider.0, FragmentRepr::Shared(_)));
+    assert_eq!(wider.as_str(), "éé".repeat(4));
+    assert_eq!(std::mem::size_of::<FragmentText>(), 24);
+}

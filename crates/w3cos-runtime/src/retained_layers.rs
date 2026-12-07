@@ -1377,7 +1377,10 @@ fn resized_box_damage(
         && prev.z_order.get(index) == cur.z_order.get(index)
         && prev.paint_order.get(index) == cur.paint_order.get(index)
         && [prev, cur].iter().all(|artifact| {
-            artifact.text_fragments.get(index).is_none_or(Vec::is_empty)
+            artifact
+                .text_fragments
+                .get(index)
+                .is_none_or(<[_]>::is_empty)
                 && artifact
                     .column_fragments
                     .get(index)
@@ -1431,7 +1434,10 @@ fn resized_box_damage(
                 (
                     "no own fragments",
                     [prev, cur].iter().all(|artifact| {
-                        artifact.text_fragments.get(index).is_none_or(Vec::is_empty)
+                        artifact
+                            .text_fragments
+                            .get(index)
+                            .is_none_or(<[_]>::is_empty)
                             && artifact
                                 .column_fragments
                                 .get(index)
@@ -1891,10 +1897,12 @@ fn paint_diff_clients_inner(
     };
     let text_equal = |a: &[(LayoutRect, crate::layout_ng::FragmentText)],
                       b: &[(LayoutRect, crate::layout_ng::FragmentText)]| {
-        a.len() == b.len()
-            && a.iter()
-                .zip(b)
-                .all(|(a, b)| rects_equal(a.0, b.0) && a.1 == b.1)
+        // A node's unchanged pieces are last frame's slice (TextSlots).
+        std::ptr::eq(a, b)
+            || a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(a, b)| rects_equal(a.0, b.0) && a.1 == b.1)
     };
     let rect_equal = |a: Option<LayoutRect>, b: Option<LayoutRect>| match (a, b) {
         (Some(a), Some(b)) => rects_equal(a, b),
@@ -1988,10 +1996,8 @@ fn paint_diff_clients_inner(
         if in_run.get(index).copied().unwrap_or(false) {
             // Copied with its display items from `prev` at this index.
             let same = text_equal(
-                prev.text_fragments
-                    .get(index)
-                    .map_or(&[][..], Vec::as_slice),
-                cur.text_fragments.get(index).map_or(&[][..], Vec::as_slice),
+                prev.text_fragments.get(index).unwrap_or(&[]),
+                cur.text_fragments.get(index).unwrap_or(&[]),
             ) && get(&prev.vertical_text, index) == get(&cur.vertical_text, index);
             if same {
                 if volatile(b) {
@@ -2015,10 +2021,8 @@ fn paint_diff_clients_inner(
                     .map_or(&[][..], Vec::as_slice),
             )
             && text_equal(
-                prev.text_fragments
-                    .get(index)
-                    .map_or(&[][..], Vec::as_slice),
-                cur.text_fragments.get(index).map_or(&[][..], Vec::as_slice),
+                prev.text_fragments.get(index).unwrap_or(&[]),
+                cur.text_fragments.get(index).unwrap_or(&[]),
             )
             && get(&prev.vertical_text, index) == get(&cur.vertical_text, index);
         // Clients painting resources the artifact does not describe
@@ -2046,8 +2050,8 @@ fn paint_diff_clients_inner(
                 && get(&prev.vertical_text, index) == get(&cur.vertical_text, index)
                 && !matches!(b.kind, ComponentKind::Text { .. })
                 && !inline_level(b.style.display)
-                && prev.text_fragments.get(index).is_none_or(Vec::is_empty)
-                && cur.text_fragments.get(index).is_none_or(Vec::is_empty);
+                && prev.text_fragments.get(index).is_none_or(<[_]>::is_empty)
+                && cur.text_fragments.get(index).is_none_or(<[_]>::is_empty);
             changed.push((index, moved_only));
             // Past this many changed clients most layers re-record anyway;
             // stop diffing and repaint everything.
@@ -2151,8 +2155,8 @@ fn paint_diff_clients_inner(
             // The common case, kept out of the (not inlined) visit: a client of
             // a copied run with equal text pieces.
             if in_run.get(index).copied().unwrap_or(false)
-                && prev.text_fragments.get(index).is_none_or(Vec::is_empty)
-                && cur.text_fragments.get(index).is_none_or(Vec::is_empty)
+                && prev.text_fragments.get(index).is_none_or(<[_]>::is_empty)
+                && cur.text_fragments.get(index).is_none_or(<[_]>::is_empty)
                 && get(&prev.vertical_text, index) == get(&cur.vertical_text, index)
             {
                 if volatile(&cur.nodes[index]) {
@@ -2408,7 +2412,7 @@ fn paint_diff_clients_inner(
                     .is_some_and(|parent| parent >= root)
             };
             let root_plain = [prev, cur].iter().all(|artifact| {
-                artifact.text_fragments.get(root).is_none_or(Vec::is_empty)
+                artifact.text_fragments.get(root).is_none_or(<[_]>::is_empty)
                     && !matches!(artifact.nodes[root].kind, ComponentKind::Text { .. })
             });
             let mut any = false;
@@ -2789,8 +2793,8 @@ fn moved_by(
         return None;
     }
     let empty: &[(LayoutRect, crate::layout_ng::FragmentText)] = &[];
-    let old_text = prev.text_fragments.get(index).map_or(empty, Vec::as_slice);
-    let new_text = cur.text_fragments.get(index).map_or(empty, Vec::as_slice);
+    let old_text = prev.text_fragments.get(index).unwrap_or(empty);
+    let new_text = cur.text_fragments.get(index).unwrap_or(empty);
     let text_moved = old_text.len() == new_text.len()
         && old_text.iter().zip(new_text).all(|(o, n)| {
             o.1 == n.1

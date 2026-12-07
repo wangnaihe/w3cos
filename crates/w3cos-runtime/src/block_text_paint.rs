@@ -251,10 +251,13 @@ mod tests {
             text: text.into(),
             vertical: false,
         };
-        artifact.set_text_fragments(&[
-            piece(0, 4, r(40.0, 0.0, 80.0), "XXX-"),
-            piece(4, 7, r(0.0, 20.0, 60.0), "XXX"),
-        ]);
+        artifact.set_text_fragments(
+            &[
+                piece(0, 4, r(40.0, 0.0, 80.0), "XXX-"),
+                piece(4, 7, r(0.0, 20.0, 60.0), "XXX"),
+            ],
+            None,
+        );
         let frame: Vec<_> = (0..3)
             .map(|i| {
                 (

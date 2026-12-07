@@ -459,7 +459,7 @@ pub struct PaintArtifact {
     /// order. Empty for every node when nothing was broken. Paint draws the
     /// pieces in place of the node's single rect, at the node's own position
     /// in paint order.
-    pub text_fragments: Vec<Vec<(LayoutRect, crate::layout_ng::FragmentText)>>,
+    pub text_fragments: TextSlots,
     /// Per node: its text pieces are sideways glyphs of a vertical flow
     /// (`TextFragment::vertical`); paint rotates them a quarter turn.
     pub vertical_text: Vec<bool>,
@@ -548,7 +548,7 @@ impl Default for PaintArtifact {
             sticky_owner: Vec::new(),
             rect_by_index: Vec::new(),
             column_fragments: Vec::new(),
-            text_fragments: Vec::new(),
+            text_fragments: TextSlots::default(),
             vertical_text: Vec::new(),
             generation: 0,
             append_record: None,
@@ -1506,6 +1506,73 @@ fn paint_append_reuse_verify() -> bool {
 thread_local! {
     static APPEND_REUSE_OVERRIDE: std::cell::Cell<Option<bool>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// One node's LayoutNG text pieces (see `PaintArtifact::text_fragments`).
+pub type TextPieces = [(LayoutRect, crate::layout_ng::FragmentText)];
+
+/// `PaintArtifact::text_fragments`: per node, its text pieces behind a
+/// shared slice. With `W3COS_PAINT_TEXT_SHARE` a node whose pieces equal
+/// last frame's keeps last frame's slice, so a frame copies only the nodes
+/// whose pieces changed (Blink keeps a fragment's text across frames
+/// instead of rebuilding it), and comparing an unchanged node with last
+/// frame's is one pointer test. An empty slot reads as no pieces.
+#[derive(Clone, Debug, Default)]
+pub struct TextSlots(Vec<Option<std::rc::Rc<TextPieces>>>);
+
+impl TextSlots {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The node's pieces; `None` past the end (like `Vec::get`).
+    pub fn get(&self, index: usize) -> Option<&TextPieces> {
+        self.0.get(index).map(|slot| slot.as_deref().unwrap_or(&[]))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &TextPieces> {
+        self.0.iter().map(|slot| slot.as_deref().unwrap_or(&[]))
+    }
+}
+
+impl PartialEq for TextSlots {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other.iter()).all(|(a, b)| a == b)
+    }
+}
+
+/// `W3COS_PAINT_TEXT_SHARE`: keep last frame's text pieces for the nodes
+/// whose pieces did not change (see [`TextSlots`]). `0` (default) copies
+/// every node's pieces each frame; `1` shares; `verify` shares and also
+/// copies, and reports any difference (`[paint-text-share-verify]`).
+pub(crate) fn paint_text_share_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_TEXT_SHARE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_TEXT_SHARE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_TEXT_SHARE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static PAINT_TEXT_SHARE_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
 }
 
 thread_local! {
@@ -4171,9 +4238,14 @@ impl PaintArtifact {
 
     /// The paragraph's available line geometry is distinct from the inline
     /// owner's intrinsic decoration box and its own bidi direction.
-    /// Install LayoutNG's text pieces (see `text_fragments`).
-    pub(crate) fn set_text_fragments(&mut self, fragments: &[crate::layout_ng::TextFragment]) {
-        self.text_fragments.clear();
+    /// Install LayoutNG's text pieces (see `text_fragments`). `prev` is
+    /// last frame's (for `W3COS_PAINT_TEXT_SHARE`).
+    pub(crate) fn set_text_fragments(
+        &mut self,
+        fragments: &[crate::layout_ng::TextFragment],
+        prev: Option<&TextSlots>,
+    ) {
+        self.text_fragments = TextSlots::default();
         self.vertical_text.clear();
         self.fragment_nodes.clear();
         if fragments.is_empty() {
@@ -4188,39 +4260,111 @@ impl PaintArtifact {
         );
         self.fragment_nodes.sort_unstable();
         self.fragment_nodes.dedup();
-        self.text_fragments = vec![Vec::new(); self.nodes.len()];
-        for fragment in fragments {
-            if let Some(slot) = self.text_fragments.get_mut(fragment.index) {
-                let node = &self.nodes[fragment.index];
-                let text = if fragment.virtual_words
-                    && node.style.display == Display::Inline
-                    && fragment
-                        .text
-                        .starts_with([' ', '\t', '\n', '\r', '\u{000c}'])
-                    && inline_line_start(&self.nodes, &self.rect_by_index, fragment.index)
-                        .is_some_and(|start| (fragment.rect.x - start).abs() <= 0.01)
-                {
-                    // The word box at its line start: the same trim as
-                    // trim_collapsible_inline_whitespace_at_line_start.
-                    let trimmed: crate::layout_ng::FragmentText = fragment
-                        .text
-                        .trim_start_matches([' ', '\t', '\n', '\r', '\u{000c}'])
-                        .into();
-                    trimmed
-                } else {
-                    fragment.text.clone()
-                };
-                slot.push((fragment.rect, text));
-            }
-            if fragment.vertical {
-                if self.vertical_text.is_empty() {
-                    self.vertical_text = vec![false; self.nodes.len()];
-                }
-                if let Some(flag) = self.vertical_text.get_mut(fragment.index) {
-                    *flag = true;
-                }
+        let mode = paint_text_share_mode();
+        let slots = self.text_slots(fragments, prev.filter(|_| mode != 0));
+        if mode == 2 {
+            let copied = self.text_slots(fragments, None);
+            if slots != copied {
+                PAINT_TEXT_SHARE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                let first = (0..slots.len().max(copied.len()))
+                    .find(|&index| slots.get(index) != copied.get(index));
+                eprintln!(
+                    "[paint-text-share-verify] mismatch: node {first:?} shared {:?} copied {:?}",
+                    first.and_then(|index| slots.get(index)),
+                    first.and_then(|index| copied.get(index)),
+                );
             }
         }
+        self.text_fragments = slots;
+        for fragment in fragments.iter().filter(|fragment| fragment.vertical) {
+            if self.vertical_text.is_empty() {
+                self.vertical_text = vec![false; self.nodes.len()];
+            }
+            if let Some(flag) = self.vertical_text.get_mut(fragment.index) {
+                *flag = true;
+            }
+        }
+    }
+
+    /// A virtual word piece at its line start, trimmed: the same trim as
+    /// trim_collapsible_inline_whitespace_at_line_start.
+    fn line_start_trim<'f>(&self, fragment: &'f crate::layout_ng::TextFragment) -> Option<&'f str> {
+        (fragment.virtual_words
+            && self.nodes[fragment.index].style.display == Display::Inline
+            && fragment.text.starts_with_html_space()
+            && inline_line_start(&self.nodes, &self.rect_by_index, fragment.index)
+                .is_some_and(|start| (fragment.rect.x - start).abs() <= 0.01))
+        .then(|| {
+            fragment
+                .text
+                .trim_start_matches([' ', '\t', '\n', '\r', '\u{000c}'])
+        })
+    }
+
+    /// Each node's pieces in fragment order; a node whose pieces equal its
+    /// slot in `prev` (same rects bit for bit, same text) reuses that slot.
+    fn text_slots(
+        &self,
+        fragments: &[crate::layout_ng::TextFragment],
+        prev: Option<&TextSlots>,
+    ) -> TextSlots {
+        let len = self.nodes.len();
+        let piece = |fragment: &crate::layout_ng::TextFragment| {
+            let text = match self.line_start_trim(fragment) {
+                Some(text) => text.into(),
+                None => fragment.text.clone(),
+            };
+            (fragment.rect, text)
+        };
+        let same_bits = |a: LayoutRect, b: LayoutRect| {
+            a.x.to_bits() == b.x.to_bits()
+                && a.y.to_bits() == b.y.to_bits()
+                && a.width.to_bits() == b.width.to_bits()
+                && a.height.to_bits() == b.height.to_bits()
+        };
+        let mut slots: Vec<Option<std::rc::Rc<TextPieces>>> = vec![None; len];
+        let mut at = 0;
+        while at < fragments.len() {
+            let index = fragments[at].index;
+            let mut end = at + 1;
+            while end < fragments.len() && fragments[end].index == index {
+                end += 1;
+            }
+            let run = &fragments[at..end];
+            at = end;
+            if index >= len {
+                continue;
+            }
+            slots[index] = Some(match slots[index].take() {
+                None => {
+                    let kept = prev
+                        .and_then(|prev| prev.0.get(index))
+                        .and_then(Option::as_ref)
+                        .filter(|old| {
+                            old.len() == run.len()
+                                && old.iter().zip(run).all(|((rect, text), fragment)| {
+                                    same_bits(*rect, fragment.rect)
+                                        && match self.line_start_trim(fragment) {
+                                            Some(trim) => text.as_str() == trim,
+                                            None => *text == fragment.text,
+                                        }
+                                })
+                        });
+                    match kept {
+                        Some(old) => old.clone(),
+                        None => run.iter().map(piece).collect(),
+                    }
+                }
+                // The node's pieces are split by another node's: append in
+                // fragment order.
+                Some(earlier) => earlier
+                    .iter()
+                    .cloned()
+                    .chain(run.iter().map(piece))
+                    .collect(),
+            });
+        }
+        TextSlots(slots)
     }
 
     /// See `volatile_nodes`.
@@ -4241,10 +4385,7 @@ impl PaintArtifact {
         &self,
         index: usize,
     ) -> &[(LayoutRect, crate::layout_ng::FragmentText)] {
-        self.text_fragments
-            .get(index)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        self.text_fragments.get(index).unwrap_or(&[])
     }
 
     pub(crate) fn inline_line_context(&self, index: usize) -> Option<InlineLineContext> {
@@ -8120,6 +8261,110 @@ fn rank_paint_order(paint_order: &PaintOrderKeys) -> Vec<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_share_keeps_unchanged_node_pieces_and_matches_the_copy() {
+        use w3cos_std::component::ComponentKind;
+        use w3cos_std::style::{Display, Style};
+        let inline = Style {
+            display: Display::Inline,
+            ..Style::default()
+        };
+        let node = |kind, style: &Style, parent| PaintNode {
+            kind,
+            style: style.clone().into(),
+            parent,
+            sticky_counter_signal: None,
+        };
+        let text = |content: &str| ComponentKind::Text {
+            content: content.into(),
+        };
+        let r = |x: f32, y: f32| LayoutRect {
+            x,
+            y,
+            width: 40.0,
+            height: 20.0,
+        };
+        let artifact = || {
+            let nodes = vec![
+                node(ComponentKind::Box, &Style::default(), None),
+                node(text("one two"), &inline, Some(0)),
+                node(text("three"), &inline, Some(0)),
+            ];
+            let cache = [(r(0.0, 0.0), 0), (r(0.0, 0.0), 1), (r(0.0, 20.0), 2)];
+            PaintArtifact::build(nodes, &cache, 1)
+        };
+        let piece = |index, x, y, text: &str| crate::layout_ng::TextFragment {
+            virtual_words: false,
+            index,
+            start: 0,
+            end: text.len(),
+            rect: r(x, y),
+            text: text.into(),
+            vertical: false,
+        };
+        let first = [
+            piece(1, 0.0, 0.0, "one "),
+            piece(2, 40.0, 0.0, "three"),
+            piece(1, 0.0, 20.0, "two"),
+        ];
+        // Node 2 moves; node 1 (split around it) does not.
+        let second = [
+            piece(1, 0.0, 0.0, "one "),
+            piece(2, 41.0, 0.0, "three"),
+            piece(1, 0.0, 20.0, "two"),
+        ];
+        let set = |mode, fragments: &[crate::layout_ng::TextFragment], prev: Option<&TextSlots>| {
+            PAINT_TEXT_SHARE_OVERRIDE.with(|m| m.set(Some(mode)));
+            let mut artifact = artifact();
+            artifact.set_text_fragments(fragments, prev);
+            PAINT_TEXT_SHARE_OVERRIDE.with(|m| m.set(None));
+            artifact.text_fragments
+        };
+        let a = set(1, &first, None);
+        assert_eq!(a, set(0, &first, None));
+        assert_eq!(
+            a.get(1)
+                .map(|pieces| pieces.iter().map(|p| p.1.as_str()).collect::<Vec<_>>()),
+            Some(vec!["one ", "two"]),
+        );
+        assert_eq!(a.get(0), Some(&[][..]));
+        assert_eq!(a.get(3), None);
+        // A split node is rebuilt in fragment order, so it is not shared.
+        let b = set(1, &second, Some(&a));
+        assert_eq!(b, set(0, &second, None));
+        assert_eq!(b.get(2).map(|pieces| pieces[0].0.x), Some(41.0));
+        // Unsplit: the unchanged node keeps last frame's slice.
+        let c = set(
+            1,
+            &[piece(1, 0.0, 0.0, "one two"), piece(2, 40.0, 0.0, "three")],
+            None,
+        );
+        let d_in = [piece(1, 0.0, 0.0, "one two"), piece(2, 41.0, 0.0, "three")];
+        let d = set(1, &d_in, Some(&c));
+        assert!(std::rc::Rc::ptr_eq(
+            c.0[1].as_ref().expect("node 1"),
+            d.0[1].as_ref().expect("node 1"),
+        ));
+        assert!(!std::rc::Rc::ptr_eq(
+            c.0[2].as_ref().expect("node 2"),
+            d.0[2].as_ref().expect("node 2"),
+        ));
+        assert_eq!(d, set(0, &d_in, None));
+        // Off: never shared.
+        let e = set(0, &d_in, Some(&c));
+        assert!(!std::rc::Rc::ptr_eq(
+            c.0[1].as_ref().expect("node 1"),
+            e.0[1].as_ref().expect("node 1"),
+        ));
+        // Verify mode finds no difference.
+        let before = PAINT_TEXT_SHARE_MISMATCHES.with(std::cell::Cell::get);
+        let _ = set(2, &d_in, Some(&c));
+        assert_eq!(
+            PAINT_TEXT_SHARE_MISMATCHES.with(std::cell::Cell::get),
+            before
+        );
+    }
 
     #[test]
     fn ranged_table_marks_match_the_full_marks() {
