@@ -195,10 +195,12 @@ pub fn flush() -> bool {
     let mut ok = false;
     CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
+        let drain_complete = slot
+            .as_ref()
+            .is_some_and(|cache| cache.drain_epoch == drain_before);
         if let Some(cache) = slot.as_mut() {
-            let complete = cache.drain_epoch == drain_before;
             cache.drain_epoch = drain_after;
-            if !complete {
+            if !drain_complete {
                 // Another consumer drained mutations this cache never saw.
                 cache.splice_ok = false;
             }
@@ -223,7 +225,14 @@ pub fn flush() -> bool {
                 );
             }
             let geometry_only = cache.cascade != cascade;
-            if !text_stale
+            // Paint can drain style changes without updating this component
+            // tree or its geometry memos. Without a valid legacy tree, the
+            // newly retained NG route must rebuild if it missed a drain.
+            let ng_missed_dirty = !drain_complete
+                && !cache.engine.tree_valid()
+                && crate::layout_ng::mode() == crate::layout_ng::Mode::On;
+            if !ng_missed_dirty
+                && !text_stale
                 && patch_and_compute(cache, &dirty, viewport_w, viewport_h, geometry_only)
             {
                 cache.cascade = cascade;
@@ -1911,6 +1920,43 @@ mod paint_layout_tests {
             .children
             .iter()
             .find_map(|child| component_color(child, id))
+    }
+
+    #[test]
+    fn cssom_rebuilds_when_paint_drained_an_ng_style_edit() {
+        if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+            return;
+        }
+        crate::dom::reset_document();
+        let nodes = ["160px", "80px", "40px"].map(|width| {
+            let node = crate::dom::create_element("div");
+            crate::dom::set_style_property(node, "width", width);
+            crate::dom::set_style_property(node, "height", "20px");
+            crate::dom::append_child(crate::dom::body_id(), node);
+            node
+        });
+        let stored_widths = || {
+            crate::dom::with_document(|document| {
+                nodes.map(|node| document.get_layout_rect(NodeId::from_u32(node)).width)
+            })
+        };
+        assert!(flush());
+        assert_eq!(stored_widths(), [160.0, 80.0, 40.0]);
+        assert_eq!(retained_legacy_tree_valid(), Some(false));
+
+        let cssom_epoch = CACHE.with(|slot| slot.borrow().as_ref().unwrap().drain_epoch);
+        crate::dom::set_style_property(nodes[0], "width", "120px");
+        assert_eq!(paint_rect(nodes[0]).width, 120.0);
+        let after_paint = crate::dom::with_document(|document| document.precise_drain_epoch());
+        assert_ne!(after_paint, cssom_epoch);
+
+        crate::dom::set_style_property(nodes[1], "width", "60px");
+        crate::dom::set_style_property(nodes[2], "width", "30px");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "rebuild");
+        assert_eq!(retained_legacy_tree_valid(), Some(false));
+        assert_eq!(stored_widths(), [120.0, 60.0, 30.0]);
+        assert_eq!(stored_widths(), nodes.map(|node| fresh_rect(node).width));
     }
 
     #[test]
