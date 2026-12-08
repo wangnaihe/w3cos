@@ -1922,6 +1922,40 @@ mod paint_layout_tests {
             .find_map(|child| component_color(child, id))
     }
 
+    // The existing required-runtime CI suite runs this without the trace
+    // feature. The independent selected-route smoke runner checks emitted
+    // evidence and process-level negative controls when tracing is enabled.
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn default_layout_selects_ng_for_geometry_and_paint() {
+        crate::dom::reset_document();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let node = crate::dom::create_element("div");
+        crate::dom::set_style_property(node, "width", "80px");
+        crate::dom::set_style_property(node, "height", "30px");
+        crate::dom::set_style_property(node, "background-color", "red");
+        crate::dom::append_child(crate::dom::body_id(), node);
+
+        // LayoutEngine leaves its compatibility tree valid only after a
+        // successful Legacy result. A cache must exist, so None is not NG.
+        let expect_legacy = crate::layout_ng::mode() != crate::layout_ng::Mode::On;
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "rebuild");
+        assert_eq!(retained_legacy_tree_valid(), Some(expect_legacy));
+        let rect = crate::dom::with_document(|doc| doc.get_layout_rect(NodeId::from_u32(node)));
+        assert_eq!((rect.width, rect.height), (80.0, 30.0));
+
+        let frame = crate::headless::render_document_rgba_cpu(320, 240).expect("CPU frame");
+        assert_eq!(frame.rgba.len(), 320 * 240 * 4);
+        assert!(frame.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+        let valid = PAINT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|cache| cache.engine.tree_valid())
+        });
+        assert_eq!(valid, Some(expect_legacy));
+    }
+
     #[test]
     fn cssom_rebuilds_when_paint_drained_an_ng_style_edit() {
         if crate::layout_ng::mode() != crate::layout_ng::Mode::On {

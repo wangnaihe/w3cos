@@ -104,6 +104,15 @@ fn trace() -> bool {
     false
 }
 
+/// The caller returned this engine's result. Admission traces describe an
+/// attempt and cannot establish which geometry was selected.
+#[inline]
+pub(crate) fn trace_selected(engine: &str, reason: &str) {
+    if trace() {
+        eprintln!("[layout-selected] engine={engine} reason={reason}");
+    }
+}
+
 /// NGConstraintSpace: the input of every layout algorithm.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConstraintSpace {
