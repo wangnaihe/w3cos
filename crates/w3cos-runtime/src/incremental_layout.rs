@@ -97,6 +97,15 @@ pub fn last_flush_stats() -> IncrementalFlushStats {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn retained_legacy_tree_valid() -> Option<bool> {
+    CACHE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|cache| cache.engine.tree_valid())
+    })
+}
+
 fn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {
     LAST_FLUSH.with(|slot| slot.set((kind, solved_nodes, shifted_nodes)));
 }
@@ -364,6 +373,23 @@ fn patch_and_compute(
         }
         styles.push((id.as_u32(), style));
     }
+    // Retaining the component tree after NG also retains its full-document
+    // width snapshots. A width key cannot describe changes to other styles
+    // or nodes, so keep only the edited node's snapshots on a width-only edit.
+    if !cache.engine.tree_valid() && crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+        if let Some((node, _)) = single_px_width(&styles)
+            && let Some(old) = previous.as_ref()
+            && {
+                let mut old = old.clone();
+                old.width = styles[0].1.width;
+                old == styles[0].1
+            }
+        {
+            cache.width_memos.retain(|memo| memo.node == node);
+        } else {
+            cache.width_memos.clear();
+        }
+    }
     let memo_hit = single_px_width(&styles).and_then(|(node, bits)| {
         let viewport_w_bits = viewport_w.to_bits();
         let viewport_h_bits = viewport_h.to_bits();
@@ -431,9 +457,13 @@ fn patch_and_compute(
         let Some(index) = cache.node_ids.iter().position(|node| node == id) else {
             return false;
         };
-        if !cache
-            .engine
-            .patch_style(index, style, viewport_w, viewport_h)
+        // An NG result invalidates the compatibility Taffy tree. Its node
+        // IDs may never have been built, and a subsequent legacy fallback
+        // will rebuild from the updated component styles.
+        if cache.engine.tree_valid()
+            && !cache
+                .engine
+                .patch_style(index, style, viewport_w, viewport_h)
         {
             return false;
         }
