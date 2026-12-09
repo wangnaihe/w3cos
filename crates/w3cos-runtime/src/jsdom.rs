@@ -33099,6 +33099,55 @@ try {
     }
 
     #[test]
+    fn width_edits_retain_component_tree_after_layout_ng() {
+        setup();
+        set_viewport(800.0, 600.0);
+        let first = create_in_body("div");
+        let second = create_in_body("div");
+        let width = |element: &Value| {
+            element
+                .call_method("getBoundingClientRect", vec![])
+                .get_property("width")
+                .to_number()
+        };
+        for (element, pixels) in [(&first, "160px"), (&second, "80px")] {
+            let style = element.get_property("style");
+            style.set_property("height", Value::string("20px"));
+            style.set_property("width", Value::string(pixels));
+        }
+        assert_eq!(width(&first), 160.0);
+        assert_eq!(width(&second), 80.0);
+
+        // Two dirty styles bypass the single-subtree and width-memo paths.
+        for (element, pixels) in [(&first, "120px"), (&second, "60px")] {
+            element
+                .get_property("style")
+                .set_property("width", Value::string(pixels));
+        }
+        assert_eq!(width(&first), 120.0);
+        let stats = crate::incremental_layout::last_flush_stats();
+        assert_eq!(stats.kind, "retained");
+        assert!(stats.solved_nodes > 0);
+        assert_eq!(width(&second), 60.0);
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(crate::layout_ng::mode() != crate::layout_ng::Mode::On)
+        );
+
+        if crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+            // Restoring one width must not replay the old width of its sibling.
+            first
+                .get_property("style")
+                .set_property("width", Value::string("160px"));
+            assert_eq!(width(&first), 160.0);
+            assert_eq!(width(&second), 60.0);
+        }
+        let retained = (width(&first), width(&second));
+        crate::incremental_layout::invalidate();
+        assert_eq!((width(&first), width(&second)), retained);
+    }
+
+    #[test]
     fn block_in_inline_bounds_ignore_zero_sized_fragments() {
         setup();
         set_viewport(800.0, 600.0);
