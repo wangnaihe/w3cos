@@ -5276,6 +5276,100 @@ mod tests {
         assert_eq!(crate::layout_ng::table_block_free_stats().1, mismatches);
     }
 
+    /// `W3COS_VWORDS_SIZE_FREE`: boxes holding virtual-word text leaves
+    /// keep their min/max and layout cache entries through a width change;
+    /// `verify` lays every hit only the relaxation allowed out again and
+    /// compares.
+    #[test]
+    fn vwords_size_free_matches_relayout() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::layout_ng::set_vwords_size_free_override(None);
+            }
+        }
+        let _off = Off;
+        let page = || {
+            crate::dom::reset_document();
+            crate::incremental_layout::invalidate();
+            let chat = crate::dom::create_element("div");
+            style(
+                chat,
+                &[
+                    ("display", "flex"),
+                    ("flex-direction", "column"),
+                    ("gap", "6px"),
+                    ("width", "600px"),
+                ],
+            );
+            let mut texts = Vec::new();
+            for m in 0..4 {
+                let row = crate::dom::create_element("div");
+                style(row, &[("display", "flex"), ("gap", "8px")]);
+                let avatar = crate::dom::create_element("div");
+                style(
+                    avatar,
+                    &[("width", "32px"), ("height", "32px"), ("flex-shrink", "0")],
+                );
+                let bubble = crate::dom::create_element("div");
+                style(bubble, &[("flex", "1"), ("padding", "10px 14px")]);
+                for k in 0..2 {
+                    let p = crate::dom::create_element("p");
+                    let text = crate::dom::create_text_node(
+                        &format!("message {m} paragraph {k} has several plain words ")
+                            .repeat(m + 2),
+                    );
+                    crate::dom::append_child(p, text);
+                    if k == 1 {
+                        let strong = crate::dom::create_element("strong");
+                        crate::dom::append_child(
+                            strong,
+                            crate::dom::create_text_node("bold words here"),
+                        );
+                        crate::dom::append_child(p, strong);
+                        crate::dom::append_child(p, crate::dom::create_text_node(" and a tail"));
+                    }
+                    crate::dom::append_child(bubble, p);
+                    texts.push(text);
+                }
+                crate::dom::append_child(row, avatar);
+                crate::dom::append_child(row, bubble);
+                crate::dom::append_child(chat, row);
+            }
+            crate::dom::append_child(crate::dom::body_id(), chat);
+            assert!(crate::incremental_layout::flush());
+            (chat, texts)
+        };
+        let widths = ["480px", "600px", "360px", "600px"];
+        crate::layout_ng::set_vwords_size_free_override(Some(2));
+        let (checks, mismatches) = crate::layout_ng::vwords_size_free_stats();
+        let (chat, _) = page();
+        for width in widths {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full("vwords size free verify after width change");
+        }
+        let (checks_verify, mismatches_verify) = crate::layout_ng::vwords_size_free_stats();
+        if crate::layout_ng::mode() == crate::layout_ng::Mode::On
+            && crate::layout_ng::text_objects()
+        {
+            assert!(checks_verify > checks, "verify found no relaxed hit");
+        }
+        assert_eq!(mismatches_verify, mismatches);
+        crate::layout_ng::set_vwords_size_free_override(Some(1));
+        let (chat, texts) = page();
+        assert_matches_full("vwords size free initial");
+        for width in widths {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full("vwords size free after width change");
+        }
+        crate::dom::set_text_content(texts[3], &"much longer streamed text ".repeat(9));
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("vwords size free after text edit");
+        assert_eq!(crate::layout_ng::vwords_size_free_stats().1, mismatches);
+    }
+
     #[test]
     fn split_inline_owner_rects_follow_streamed_splice() {
         let streams = markdown_chat_page(32);

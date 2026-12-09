@@ -913,6 +913,19 @@ pub(crate) fn table_block_free_stats() -> (u64, u64) {
     )
 }
 
+/// (`W3COS_VWORDS_SIZE_FREE=verify` hits laid out again, mismatches).
+pub(crate) fn vwords_size_free_stats() -> (u64, u64) {
+    (
+        cache::VWORDS_SIZE_FREE_CHECKS.with(std::cell::Cell::get),
+        cache::VWORDS_SIZE_FREE_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_vwords_size_free_override(mode: Option<u8>) {
+    cache::VWORDS_SIZE_FREE_OVERRIDE.with(|slot| slot.set(mode));
+}
+
 #[cfg(test)]
 pub(crate) fn set_table_block_free_override(mode: Option<u8>) {
     cache::TABLE_BLOCK_FREE_OVERRIDE.with(|slot| slot.set(mode));

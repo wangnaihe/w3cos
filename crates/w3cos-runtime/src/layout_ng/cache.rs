@@ -49,6 +49,10 @@ struct Pass {
     /// `W3COS_TABLE_BLOCK_FREE=verify`: `block_free` without the table
     /// relaxation (empty otherwise).
     strict_block_free: Vec<bool>,
+    /// `W3COS_VWORDS_SIZE_FREE=verify`: subtree bits without the
+    /// virtual-words relaxation (`STRICT_BLOCK_FREE` | `STRICT_INLINE_FREE`;
+    /// empty otherwise).
+    strict_vwords: Vec<u8>,
     /// Nothing in the subtree resolves a percentage against the inline
     /// size, so min/max-content sizes do not depend on `available_inline`
     /// (Blink's `MinMaxSizes` cache ignores the available inline size).
@@ -310,6 +314,11 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
     } else {
         Vec::new()
     };
+    let strict_vwords = if vwords_size_free_mode() == 2 {
+        strict_vwords(flat)
+    } else {
+        Vec::new()
+    };
     let (layouts, min_max) = entry_tables(flat.len());
     PASSES.with(|passes| {
         passes.borrow_mut().push(Pass {
@@ -318,6 +327,7 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
             cacheable,
             block_free,
             strict_block_free,
+            strict_vwords,
             inline_free,
             layouts,
             min_max,
@@ -335,7 +345,7 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
 fn strict_block_free(flat: &[FlatNodeInfo]) -> Vec<bool> {
     let mut free = vec![true; flat.len()];
     for index in (0..flat.len()).rev() {
-        let mut ok = !percent_dependence(&flat[index], false).0;
+        let mut ok = !percent_dependence(&flat[index], false, vwords_size_free_mode() != 0).0;
         let end = flat[index].subtree_end.max(index + 1).min(flat.len());
         let mut child = index + 1;
         while child < end {
@@ -347,14 +357,63 @@ fn strict_block_free(flat: &[FlatNodeInfo]) -> Vec<bool> {
     free
 }
 
+const STRICT_BLOCK_FREE: u8 = 1;
+const STRICT_INLINE_FREE: u8 = 2;
+
+/// Subtree `block_free` / `inline_free` bits without the
+/// `W3COS_VWORDS_SIZE_FREE` relaxation.
+fn strict_vwords(flat: &[FlatNodeInfo]) -> Vec<u8> {
+    let tables = table_block_free_mode() != 0;
+    let mut free = vec![0u8; flat.len()];
+    for index in (0..flat.len()).rev() {
+        let (block, inline, _) = percent_dependence(&flat[index], tables, false);
+        let mut bits = (!block as u8) * STRICT_BLOCK_FREE | (!inline as u8) * STRICT_INLINE_FREE;
+        let end = flat[index].subtree_end.max(index + 1).min(flat.len());
+        let mut child = index + 1;
+        while child < end {
+            bits &= free[child];
+            child = flat[child].subtree_end.max(child + 1);
+        }
+        free[index] = bits;
+    }
+    free
+}
+
+/// `W3COS_VWORDS_SIZE_FREE=verify`: the subtree of `index` is block- or
+/// inline-free in this pass only because virtual-word leaves count as
+/// size-free, so a cache hit there is laid out again and compared.
+fn vwords_relaxed(flat: &[FlatNodeInfo], index: usize) -> bool {
+    vwords_size_free_mode() == 2
+        && with_pass(flat, index, |pass| {
+            let Some(&strict) = pass.strict_vwords.get(index) else {
+                return false;
+            };
+            (pass.block_free[index] && strict & STRICT_BLOCK_FREE == 0)
+                || (pass.inline_free[index] && strict & STRICT_INLINE_FREE == 0)
+        })
+        .unwrap_or(false)
+}
+
+/// `W3COS_VWORDS_SIZE_FREE=verify`: compare a kept result with a fresh one.
+fn vwords_check<T: std::fmt::Debug>(index: usize, what: &str, kept: &T, fresh: &T) {
+    VWORDS_SIZE_FREE_CHECKS.with(|n| n.set(n.get() + 1));
+    if format!("{fresh:?}") != format!("{kept:?}") {
+        VWORDS_SIZE_FREE_MISMATCHES.with(|n| n.set(n.get() + 1));
+        eprintln!("[vwords-size-free-verify] mismatch at box #{index} ({what})");
+    }
+}
+
 /// One box's own cache-dependence flags (`FLAGS_VALID` plus grid,
 /// block-percent and inline-percent bits), kept in `slot` once read.
 fn own_flags(flat: &[FlatNodeInfo], index: usize, slot: &mut u8) -> u8 {
     if *slot & FLAGS_VALID != 0 {
         return *slot & OWN_FLAG_BITS;
     }
-    let (block_dep, inline_dep, grid) =
-        percent_dependence(&flat[index], table_block_free_mode() != 0);
+    let (block_dep, inline_dep, grid) = percent_dependence(
+        &flat[index],
+        table_block_free_mode() != 0,
+        vwords_size_free_mode() != 0,
+    );
     let flags = FLAGS_VALID | grid as u8 | (block_dep as u8) << 1 | (inline_dep as u8) << 2;
     *slot = (*slot & !OWN_FLAG_BITS) | flags;
     flags
@@ -548,6 +607,12 @@ pub(super) fn layout(
                 })
                 .unwrap_or(false);
             if !relaxed {
+                if vwords_relaxed(flat, index) {
+                    w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+                    let fresh = compute()?;
+                    vwords_check(index, "layout", &result, &fresh);
+                    return Some(fresh);
+                }
                 return Some(result);
             }
             TABLE_BLOCK_FREE_CHECKS.with(|n| n.set(n.get() + 1));
@@ -575,6 +640,12 @@ pub(super) fn layout(
                 }
                 (Some(reused), _) => reused,
                 (None, _) => match retained_layout(flat, index, &key, force_bfc_root, sized) {
+                    Some(result) if vwords_relaxed(flat, index) => {
+                        w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+                        let fresh = compute()?;
+                        vwords_check(index, "retained layout", &result, &fresh);
+                        fresh
+                    }
                     Some(result) => result,
                     None => compute()?,
                 },
@@ -702,9 +773,21 @@ pub(super) fn min_max(
             .map(|entry| entry.result)
     });
     match hit {
+        Some(Some(result)) if vwords_relaxed(flat, index) => {
+            w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+            let fresh = compute()?;
+            vwords_check(index, "min/max", &result, &fresh);
+            Some(fresh)
+        }
         Some(Some(result)) => Some(result),
         Some(None) => {
             let result = match retained_min_max(flat, index, &key, block) {
+                Some(result) if vwords_relaxed(flat, index) => {
+                    w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+                    let fresh = compute()?;
+                    vwords_check(index, "retained min/max", &result, &fresh);
+                    fresh
+                }
                 Some(result) => result,
                 None => compute()?,
             };
@@ -775,6 +858,44 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// `W3COS_VWORDS_SIZE_FREE=1|verify` (off by default): a text leaf marked
+/// [`w3cos_dom::document::VIRTUAL_WORDS`] (`W3COS_TEXT_OBJECTS`) counts as
+/// size-free, like the word boxes lowering makes without text objects
+/// (whose markers are all in `SIZE_FREE_MARKERS`). The marker only says
+/// that inline layout makes the word and space items itself; a text leaf
+/// resolves no percentage against its containing block. Without this every
+/// box holding text loses `block_free` / `inline_free`, so its min/max
+/// entry keeps `available_inline` and misses after any width change.
+/// `verify` lays out again and compares every cache hit (per pass and
+/// retained, layout and min/max) at a box only the relaxation freed.
+pub(super) fn vwords_size_free_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = VWORDS_SIZE_FREE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_VWORDS_SIZE_FREE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static VWORDS_SIZE_FREE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(super) static VWORDS_SIZE_FREE_CHECKS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static VWORDS_SIZE_FREE_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Internal markers that carry no size or percentage information.
 const SIZE_FREE_MARKERS: &[&str] = &[
     "--w3cos-internal-font-size-origin",
@@ -791,7 +912,7 @@ const SIZE_FREE_MARKERS: &[&str] = &[
 /// percentage basis, is an author grid) for one box. Conservative: anything
 /// not known to be free counts as dependent. The grid and lanes markers are
 /// not size-free, so with only size-free markers a grid is `display: grid`.
-fn percent_dependence(info: &FlatNodeInfo, tables: bool) -> (bool, bool, bool) {
+fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool, bool, bool) {
     use w3cos_std::style::{Dimension, Display, Position, Spacing, WritingMode};
     let style = info.style;
     let pct = |d: Dimension| matches!(d, Dimension::Percent(_) | Dimension::Calc { .. });
@@ -812,7 +933,9 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool) -> (bool, bool, bool) {
     };
     let markers_ok = style.custom_properties.as_ref().is_none_or(|props| {
         props.keys().all(|key| {
-            !key.starts_with("--w3cos-internal") || SIZE_FREE_MARKERS.contains(&key.as_str())
+            !key.starts_with("--w3cos-internal")
+                || SIZE_FREE_MARKERS.contains(&key.as_str())
+                || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
         })
     });
     let rest = !markers_ok
@@ -857,6 +980,7 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool) -> (bool, bool, bool) {
             props.keys().all(|key| {
                 !key.starts_with("--w3cos-internal")
                     || SIZE_FREE_MARKERS.contains(&key.as_str())
+                    || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
                     || super::table::TABLE_MARKERS.contains(&key.as_str())
             })
         });
