@@ -8,7 +8,7 @@
 //! `generate_skeleton` produces `todo!()` placeholders.
 //! `generate_with_bodies` reads source files and lowers JS function bodies to Rust.
 
-use crate::esm_lowering::{ClassScope, LowerCtx, sanitize_ident};
+use crate::esm_lowering::{ClassScope, LowerCtx, binding_rust_ident, sanitize_ident};
 use crate::esm_resolver::{
     BundledModule, BundledSymbol, EsmBundle, SymbolKind, synthetic_default_export_name,
 };
@@ -128,7 +128,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
     for (local, host_path) in &module.host_imports {
         out.push_str(&format!(
             "    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ w3cos_core::host_modules::call({host_path:?}, __args) }}\n",
-            sanitize_ident(local),
+            binding_rust_ident(local),
         ));
     }
     out.push_str(&emit_literal_imports(module));
@@ -163,7 +163,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
                 "    pub use super::{}::{} as {};\n",
                 owner.namespace,
                 bundled,
-                sanitize_ident(local)
+                binding_rust_ident(local)
             ));
         }
     }
@@ -181,7 +181,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
                     sym.bundled_name
                 ));
                 // Alias so the original name is usable within this module.
-                let alias = sanitize_ident(&sym.original_name);
+                let alias = binding_rust_ident(&sym.original_name);
                 if alias != sym.bundled_name {
                     out.push_str(&format!(
                         "    pub use self::{} as {};\n",
@@ -194,7 +194,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
                     "\n    /// function {} (from ESM)\n    pub fn {}() {{ todo!(\"lower ESM body: {}\") }}\n",
                     sym.original_name, sym.bundled_name, sym.original_name
                 ));
-                let alias = sanitize_ident(&sym.original_name);
+                let alias = binding_rust_ident(&sym.original_name);
                 if alias != sym.bundled_name {
                     out.push_str(&format!(
                         "    pub use self::{} as {};\n",
@@ -527,12 +527,12 @@ fn generate_module_with_bodies(
     let namespace_names: HashSet<String> = module
         .namespace_imports
         .iter()
-        .map(|ns| sanitize_ident(&ns.local))
+        .map(|ns| binding_rust_ident(&ns.local))
         .collect();
     for (local, host_path) in &module.host_imports {
         out.push_str(&format!(
             "    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ w3cos_core::host_modules::call({host_path:?}, __args) }}\n",
-            sanitize_ident(local),
+            binding_rust_ident(local),
         ));
     }
     out.push_str(&emit_literal_imports(module));
@@ -560,12 +560,12 @@ fn generate_module_with_bodies(
                     bundled,
                     owner.namespace,
                     bundled,
-                    sanitize_ident(local),
+                    binding_rust_ident(local),
                     owner.namespace,
                     bundled
                 ));
             } else if sym.kind == SymbolKind::Function {
-                let local = sanitize_ident(local);
+                let local = binding_rust_ident(local);
                 out.push_str(&format!(
                     "    pub use super::{}::{} as {};\n    pub use super::{}::{}_value;\n    pub use super::{}::{}_value as {}_value;\n",
                     owner.namespace,
@@ -582,7 +582,7 @@ fn generate_module_with_bodies(
                     "    pub use super::{}::{} as {};\n",
                     owner.namespace,
                     bundled,
-                    sanitize_ident(local)
+                    binding_rust_ident(local)
                 ));
             }
         }
@@ -665,7 +665,7 @@ fn generate_module_with_bodies(
     let mut value_bindings: HashSet<String> = functions
         .iter()
         .filter_map(|item| match item {
-            TopLevelItem::Variable { name, .. } => Some(sanitize_ident(name)),
+            TopLevelItem::Variable { name, .. } => Some(binding_rust_ident(name)),
             _ => None,
         })
         .collect();
@@ -673,13 +673,13 @@ fn generate_module_with_bodies(
         module
             .literal_imports
             .iter()
-            .map(|(local, _)| sanitize_ident(local)),
+            .map(|(local, _)| binding_rust_ident(local)),
     );
     value_bindings.extend(
         module
             .runtime_imports
             .iter()
-            .map(|import| sanitize_ident(&import.local)),
+            .map(|import| binding_rust_ident(&import.local)),
     );
     // Variables emitted in `{bundled}_get`/`_set` accessor form read through
     // the accessor — including own ambient/stubbed variables and aliases to
@@ -690,7 +690,7 @@ fn generate_module_with_bodies(
         .filter(|s| s.module == module.path && s.kind == SymbolKind::Variable)
     {
         if variable_has_get_accessors(bundle, sym, parse_cache) {
-            value_bindings.insert(sanitize_ident(&sym.original_name));
+            value_bindings.insert(binding_rust_ident(&sym.original_name));
         }
     }
     // Imported variable bindings also read through the owner's `{bundled}_get`
@@ -704,7 +704,7 @@ fn generate_module_with_bodies(
             && sym.kind == SymbolKind::Variable
             && variable_has_get_accessors(bundle, sym, parse_cache)
         {
-            value_bindings.insert(sanitize_ident(local));
+            value_bindings.insert(binding_rust_ident(local));
         }
     }
     let class_names = module_class_names(bundle, module);
@@ -737,7 +737,7 @@ fn generate_module_with_bodies(
                         EsmCodegenError::class(module, sym, detail)
                     })?,
                 );
-                let alias = sanitize_ident(&sym.original_name);
+                let alias = binding_rust_ident(&sym.original_name);
                 if alias != sym.bundled_name {
                     out.push_str(&format!(
                         "    pub use self::{} as {};\n",
@@ -809,7 +809,7 @@ fn generate_module_with_bodies(
                         "\n    /// immutable namespace re-export {}\n    pub fn {}_get() -> w3cos_core::Value {{ {accessor}() }}\n    pub fn {}_set(_value: w3cos_core::Value) -> w3cos_core::Value {{ w3cos_core::throw_value(w3cos_core::Value::string(\"TypeError: namespace export is immutable\")) }}\n",
                         sym.original_name, sym.bundled_name, sym.bundled_name
                     ));
-                    let alias = sanitize_ident(&sym.original_name);
+                    let alias = binding_rust_ident(&sym.original_name);
                     if alias != sym.bundled_name {
                         out.push_str(&format!(
                             "    pub use self::{}_get as {};\n",
@@ -903,7 +903,7 @@ fn generate_module_with_bodies(
                             sym.bundled_name,
                             sym.bundled_name
                         ));
-                        let alias = sanitize_ident(&sym.original_name);
+                        let alias = binding_rust_ident(&sym.original_name);
                         if alias != sym.bundled_name {
                             out.push_str(&format!(
                                 "    pub use self::{}_get as {};\n",
@@ -924,7 +924,7 @@ fn generate_module_with_bodies(
                             sym.bundled_name,
                             format!("{}:cell", sym.bundled_name),
                         ));
-                        let alias = sanitize_ident(&sym.original_name);
+                        let alias = binding_rust_ident(&sym.original_name);
                         if alias != sym.bundled_name {
                             out.push_str(&format!(
                                 "    pub use self::{}_get as {};\n",
@@ -942,7 +942,7 @@ fn generate_module_with_bodies(
                         sym.bundled_name,
                         format!("{}:cell", sym.bundled_name),
                     ));
-                    let alias = sanitize_ident(&sym.original_name);
+                    let alias = binding_rust_ident(&sym.original_name);
                     if alias != sym.bundled_name {
                         out.push_str(&format!(
                             "    pub use self::{}_get as {};\n",
@@ -967,7 +967,7 @@ fn generate_module_with_bodies(
                         sym.bundled_name,
                         format!("{}:cell", sym.bundled_name),
                     ));
-                    let alias = sanitize_ident(&sym.original_name);
+                    let alias = binding_rust_ident(&sym.original_name);
                     if alias != sym.bundled_name {
                         out.push_str(&format!(
                             "    pub use self::{}_get as {};\n",
@@ -1354,7 +1354,8 @@ fn module_init_external_bindings(
     let mut insert = |name: &str| {
         bindings.insert(
             name.to_string(),
-            value_bindings.contains(&sanitize_ident(name)) || function_is_reassigned(module, name),
+            value_bindings.contains(&binding_rust_ident(name))
+                || function_is_reassigned(module, name),
         );
     };
     for (name, _) in &module.local_to_bundled {
@@ -1467,7 +1468,7 @@ fn module_init_capture_map(
                 context.lower_ident(&import.imported)
             };
             let reassigned_function = function_is_reassigned(module, &import.imported);
-            let setter = (value_bindings.contains(&sanitize_ident(&import.imported))
+            let setter = (value_bindings.contains(&binding_rust_ident(&import.imported))
                 || reassigned_function)
                 .then(|| module.lookup(&import.imported))
                 .flatten()
@@ -1708,7 +1709,7 @@ fn emit_namespace_import(
     ));
     // Alias so the local name resolves within this module (same convention as
     // class/function symbols).
-    let alias = sanitize_ident(&ns_import.local);
+    let alias = binding_rust_ident(&ns_import.local);
     let has_export_cell = bundle
         .symbols
         .iter()
@@ -1753,7 +1754,7 @@ fn resolve_namespace_symbol(
     let missing = || {
         (
             defining_module.to_path_buf(),
-            sanitize_ident(local_name),
+            binding_rust_ident(local_name),
             NamespacePropShape::Missing,
         )
     };
@@ -1778,7 +1779,7 @@ fn resolve_namespace_symbol(
                     symbol.module == defining_module && symbol.original_name == local_name
                 })
                 .map(|symbol| symbol.bundled_name.clone())
-                .unwrap_or_else(|| sanitize_ident(local_name)),
+                .unwrap_or_else(|| binding_rust_ident(local_name)),
             NamespacePropShape::NamespaceValue,
         );
     }
@@ -1862,32 +1863,34 @@ fn resolve_namespace_symbol(
 }
 
 fn lowering_names(module: &BundledModule) -> Vec<(String, String)> {
-    // Rename keys are sanitized: the lowering looks names up after
-    // `atom_str` (which sanitizes), so `$foo` must map under `_dfoo`.
+    // Keys are the Rust binding idents the lowering looks names up under
+    // (`$foo` → `_dfoo`, `Ok` → `Ok_`). Values are the emitted items:
+    // bundled symbols keep their `mN_` prefix, and accessor prefixes stay
+    // keyword-sanitized so `{prefix}_get` still matches the fn we emit.
     let mut names: Vec<(String, String)> = module
         .local_to_bundled
         .iter()
-        .map(|(local, bundled)| (sanitize_ident(local), bundled.clone()))
+        .map(|(local, bundled)| (binding_rust_ident(local), bundled.clone()))
         .collect();
+    names.extend(module.host_imports.iter().map(|(local, _)| {
+        let ident = binding_rust_ident(local);
+        (ident.clone(), ident)
+    }));
     names.extend(
         module
-            .host_imports
+            .literal_imports
             .iter()
-            .map(|(local, _)| (sanitize_ident(local), sanitize_ident(local))),
+            .map(|(local, _)| (binding_rust_ident(local), sanitize_ident(local))),
     );
-    names.extend(module.literal_imports.iter().map(|(local, _)| {
-        let local = sanitize_ident(local);
-        (local.clone(), local)
-    }));
     names.extend(module.runtime_imports.iter().map(|import| {
         (
-            sanitize_ident(&import.local),
+            binding_rust_ident(&import.local),
             runtime_import_fn_name(module, &import.local),
         )
     }));
     names.extend(module.namespace_imports.iter().map(|ns| {
         (
-            sanitize_ident(&ns.local),
+            binding_rust_ident(&ns.local),
             namespace_fn_name(module, &ns.local),
         )
     }));
@@ -2367,7 +2370,7 @@ fn emit_w3ir_generator_symbol(
             format!("{}:value", symbol.bundled_name),
         ));
     }
-    let alias = sanitize_ident(&symbol.original_name);
+    let alias = binding_rust_ident(&symbol.original_name);
     if alias != symbol.bundled_name {
         output.push_str(&format!(
             "    pub use self::{} as {};\n    pub use self::{}_value as {}_value;\n",
@@ -2442,7 +2445,7 @@ fn emit_w3ir_async_symbol(
             format!("{}:value", symbol.bundled_name),
         ));
     }
-    let alias = sanitize_ident(&symbol.original_name);
+    let alias = binding_rust_ident(&symbol.original_name);
     if alias != symbol.bundled_name {
         output.push_str(&format!(
             "    pub use self::{} as {};\n    pub use self::{}_value as {}_value;\n",
@@ -2565,7 +2568,7 @@ fn emit_w3ir_sync_symbol(
             format!("{}:value", symbol.bundled_name),
         ));
     }
-    let alias = sanitize_ident(&symbol.original_name);
+    let alias = binding_rust_ident(&symbol.original_name);
     if alias != symbol.bundled_name {
         output.push_str(&format!(
             "    pub use self::{} as {};\n    pub use self::{}_value as {}_value;\n",
@@ -2644,8 +2647,10 @@ fn direct_call_targets(
                     // Lowering may name the module-local alias
                     // (`pub use self::{bundled}_value as {name}_value`).
                     let lowered = context.lower_ident(&binding.name);
+                    let alias = binding_rust_ident(&binding.name);
                     lowered == format!("{bundled}_value()")
                         || lowered == format!("{}_value()", binding.name)
+                        || lowered == format!("{alias}_value()")
                 }
                 || binding_is_reassigned(w3ir_module, entry.id, binding.id)
             {
@@ -2872,7 +2877,7 @@ fn generator_capture_map_with_synthetic(
                 .map(|(local, _)| {
                     format!(
                         "w3cos_core::Value::function(move |_, __args| {}(__args))",
-                        sanitize_ident(local)
+                        binding_rust_ident(local)
                     )
                 })
                 .unwrap_or_else(|| context.lower_ident(&binding.name));
@@ -3008,7 +3013,7 @@ fn module_class_names(bundle: &EsmBundle, module: &BundledModule) -> HashSet<Str
         .local_to_bundled
         .iter()
         .filter(|(_, bundled)| class_symbols.contains(bundled.as_str()))
-        .map(|(local, _)| sanitize_ident(local))
+        .map(|(local, _)| binding_rust_ident(local))
         .collect()
 }
 
@@ -4063,6 +4068,108 @@ export function boot() { return invoke("open-input", "prepare"); }"#,
         assert!(
             !code.contains("invoke_value()"),
             "host import captures must not use an unavailable ESM symbol accessor: {code}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn prelude_named_exports_compile_and_round_trip_across_modules() {
+        let root = fixture_root("w3cos_esm_codegen_prelude_idents");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/values.js"),
+            r#"
+export function Ok(e, t) { return e + t; }
+export function Err(e, t) { return e - t; }
+export function Some(e) { return e; }
+export function None() { return 0; }
+export class Vec {}
+export class String {}
+export class Option {}
+export class Result {}
+export class Box {}
+try { Ok(1, 1); } catch (e) {}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/app.js"),
+            r#"
+import { Ok, Err, Some, None } from "./values.js";
+export { Ok, Err, Some, None };
+export function main() {
+  let n = 0;
+  try {
+    n = Ok(1, 2) + Err(8, 3) + Some(4) + None();
+  } catch (e) {
+    n = -1;
+  }
+  return n;
+}
+"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = generate_with_bodies(&bundle);
+        for exported in ["Ok", "Err", "Some", "None"] {
+            assert!(
+                code.contains(&format!("exports.insert({exported:?}.to_string()")),
+                "JS export {exported} must keep its source name: {code}"
+            );
+            assert!(
+                !code.contains(&format!("as {exported};"))
+                    && !code.contains(&format!("as {exported}_value;")),
+                "Rust alias for {exported} must not shadow the prelude: {code}"
+            );
+            assert!(
+                code.contains(&format!("as {exported}_;")),
+                "escaped alias for {exported} must be emitted: {code}"
+            );
+        }
+        for ty in ["Vec", "String", "Option", "Result", "Box"] {
+            assert!(
+                !code.contains(&format!("as {ty};")),
+                "class {ty} must not be aliased onto the prelude type: {code}"
+            );
+        }
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let core_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/w3cos-core");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"prelude_ident_bundle_run\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nw3cos-core = {{ path = {core_path:?} }}\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/main.rs"),
+            format!(
+                "#![allow(warnings)]\n{code}\nfn main() {{ assert_eq!(run_entry().to_u32(), 12); println!(\"W3COS_PRELUDE_IDENT_OK\"); }}\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+        assert!(
+            output.status.success(),
+            "prelude-named bindings should compile and run.\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_PRELUDE_IDENT_OK"),
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
         std::fs::remove_dir_all(root).ok();
     }
