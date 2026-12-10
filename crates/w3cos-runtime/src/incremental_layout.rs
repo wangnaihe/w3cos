@@ -429,8 +429,59 @@ struct TextRectsMemo {
     rects: Vec<TextLineRect>,
 }
 
+/// A virtual word piece's re-wrapped CSSOM rects (`W3COS_PIECE_RECTS_MEMO`)
+/// with the inputs they follow from. The wrap reads the line box width
+/// only through its break decisions: a piece that came out as one line and
+/// whose max-content width (`fit`) is at least 1px under both widths wraps
+/// to that same line at either.
+struct PieceRectsMemo {
+    content: String,
+    style: w3cos_std::Style,
+    width: f32,
+    fonts: u64,
+    owners: Vec<u32>,
+    single_line: bool,
+    fit: f32,
+    rects: Vec<TextLineRect>,
+}
+
+/// `W3COS_PIECE_RECTS_MEMO=1|verify` (off by default): `client_rects_for`
+/// keeps the CSSOM rects of each virtual word piece it re-wraps (the text
+/// rects memo only keeps whole runs), so a publish after a relayout that
+/// changed no piece, or only the line box width under a one-line piece,
+/// replays them. `verify` re-wraps every hit anyway and compares.
+pub(crate) fn piece_rects_memo_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PIECE_RECTS_MEMO_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PIECE_RECTS_MEMO").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PIECE_RECTS_MEMO_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// (`W3COS_PIECE_RECTS_MEMO` kept rects used, verify mismatches).
+pub(crate) fn piece_rects_memo_stats() -> (u64, u64) {
+    (
+        PIECE_RECTS_HITS.with(std::cell::Cell::get),
+        PIECE_RECTS_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
 /// One published line rect, kept as the terms its position is summed from
 /// so a replay against a moved line box adds them in the same order.
+#[derive(Clone, Debug, PartialEq)]
 struct TextLineRect {
     owner: u32,
     rtl: bool,
@@ -460,6 +511,13 @@ thread_local! {
     /// function of the run, its style, the line box width, and the fonts).
     static TEXT_RECTS: RefCell<w3cos_std::fxhash::FxHashMap<usize, TextRectsMemo>> =
         RefCell::new(Default::default());
+    /// `W3COS_PIECE_RECTS_MEMO`: per (flat index, piece start, piece end),
+    /// a virtual word piece's re-wrapped CSSOM rects.
+    static PIECE_RECTS: RefCell<w3cos_std::fxhash::FxHashMap<(usize, usize, usize), PieceRectsMemo>> =
+        RefCell::new(Default::default());
+    pub(crate) static PIECE_RECTS_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static PIECE_RECTS_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
     static LAST_FLUSH: std::cell::Cell<(&'static str, u32, u32)> =
         const { std::cell::Cell::new(("none", 0, 0)) };
@@ -2481,6 +2539,41 @@ pub(super) fn client_rects_for(
         if hit {
             continue;
         }
+        let piece_mode = piece_rects_memo_mode();
+        let piece_key = piece
+            .filter(|_| piece_mode != 0)
+            .map(|piece| (index, piece.start, piece.end));
+        let wrap_width = line_box.width.max(1.0);
+        let kept = piece_key.and_then(|key| {
+            PIECE_RECTS.with(|memo| {
+                let memo = memo.borrow();
+                let entry = memo.get(&key)?;
+                let width_ok = entry.width.to_bits() == wrap_width.to_bits()
+                    || (entry.single_line
+                        && entry.fit + 1.0 <= entry.width
+                        && entry.fit + 1.0 <= wrap_width);
+                (width_ok
+                    && entry.fonts == fonts
+                    && entry.owners == inherited_text_owners[index]
+                    && entry.content == content
+                    && entry.style == *info.style)
+                    .then(|| entry.rects.clone())
+            })
+        });
+        if let Some(kept) = kept.as_ref() {
+            PIECE_RECTS_HITS.with(|n| n.set(n.get() + 1));
+            if piece_mode == 1 {
+                replay(
+                    kept,
+                    &mut published,
+                    &mut owners_with_inline_fragments,
+                    &mut first_fragment_is_block,
+                    &mut last_fragment_is_block,
+                );
+                continue;
+            }
+            w3cos_dom::verify_hit!("W3COS_PIECE_RECTS_MEMO");
+        }
         let mut rects: Vec<TextLineRect> = Vec::new();
         let break_mode = if crate::layout_ng::mode() == crate::layout_ng::Mode::Off
             || info.style.word_break == w3cos_std::style::WordBreak::KeepAll
@@ -2491,12 +2584,13 @@ pub(super) fn client_rects_for(
         };
         let lines = crate::text_layout::wrap_text_with_run_width_in(
             content,
-            line_box.width.max(1.0),
+            wrap_width,
             info.style.white_space,
             break_mode,
             |text| measure(text, info.style),
         );
         let line_styles = crate::text_layout::authored_line_styles(content, info.style, &lines);
+        let single_line = lines.len() == 1;
         for (line_index, line) in lines.iter().enumerate() {
             let line_style = line_styles
                 .as_ref()
@@ -2575,6 +2669,39 @@ pub(super) fn client_rects_for(
             &mut first_fragment_is_block,
             &mut last_fragment_is_block,
         );
+        if let Some(key) = piece_key {
+            if let Some(kept) = kept {
+                if kept != rects {
+                    PIECE_RECTS_MISMATCHES.with(|n| n.set(n.get() + 1));
+                    eprintln!("[piece-rects-memo-verify] mismatch at box #{index} piece {key:?}");
+                }
+            }
+            let fit = if single_line {
+                measure(content, info.style)
+            } else {
+                f32::INFINITY
+            };
+            PIECE_RECTS.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                if memo.len() > 4 * flat.len() + 64 {
+                    memo.clear();
+                }
+                memo.insert(
+                    key,
+                    PieceRectsMemo {
+                        content: content.to_string(),
+                        style: info.style.clone(),
+                        width: wrap_width,
+                        fonts,
+                        owners: inherited_text_owners[index].clone(),
+                        single_line,
+                        fit,
+                        rects,
+                    },
+                );
+            });
+            continue;
+        }
         if piece.is_some() {
             continue;
         }

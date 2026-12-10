@@ -5370,6 +5370,88 @@ mod tests {
         assert_eq!(crate::layout_ng::vwords_size_free_stats().1, mismatches);
     }
 
+    /// `W3COS_PIECE_RECTS_MEMO`: virtual word pieces keep their CSSOM rects
+    /// through relayouts that resize the line box; `verify` re-wraps every
+    /// hit and compares, and with the memo on the published rects match a
+    /// publish without it.
+    #[test]
+    fn piece_rects_memo_matches_rewrap() {
+        fn sorted_client_rects() -> Vec<(u32, Vec<[u32; 4]>)> {
+            let mut rects: Vec<_> = super::super::client_rect_snapshot()
+                .into_iter()
+                .map(|(owner, list)| {
+                    let bits = list
+                        .iter()
+                        .map(|r| {
+                            [
+                                r.x.to_bits(),
+                                r.y.to_bits(),
+                                r.width.to_bits(),
+                                r.height.to_bits(),
+                            ]
+                        })
+                        .collect();
+                    (owner, bits)
+                })
+                .collect();
+            rects.sort();
+            rects
+        }
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                crate::incremental_layout::PIECE_RECTS_MEMO_OVERRIDE.with(|slot| slot.set(None));
+            }
+        }
+        let _off = Off;
+        let set = |mode: Option<u8>| {
+            crate::incremental_layout::PIECE_RECTS_MEMO_OVERRIDE.with(|slot| slot.set(mode))
+        };
+        let page = || {
+            let _ = markdown_chat_page(32);
+            let chat = crate::dom::children(crate::dom::body_id())[0];
+            crate::dom::set_style_property(chat, "width", "600px");
+            assert!(crate::incremental_layout::flush());
+            chat
+        };
+        let widths = ["480px", "600px", "240px", "600px", "520px"];
+        set(Some(2));
+        let (hits, mismatches) = crate::incremental_layout::piece_rects_memo_stats();
+        let chat = page();
+        for width in widths {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+        }
+        let (hits_verify, mismatches_verify) = crate::incremental_layout::piece_rects_memo_stats();
+        if crate::layout_ng::mode() == crate::layout_ng::Mode::On
+            && crate::layout_ng::text_objects()
+        {
+            assert!(hits_verify > hits, "verify found no kept piece rects");
+        }
+        assert_eq!(mismatches_verify, mismatches);
+        // The published rects with the memo on equal a publish without it
+        // after every width change (bit-exact).
+        let run = |mode: u8| {
+            set(Some(mode));
+            let chat = page();
+            let mut snapshots = vec![sorted_client_rects()];
+            for width in widths {
+                crate::dom::set_style_property(chat, "width", width);
+                assert!(crate::incremental_layout::flush());
+                snapshots.push(sorted_client_rects());
+            }
+            snapshots
+        };
+        let off = run(0);
+        let on = run(1);
+        assert!(off.iter().all(|snapshot| !snapshot.is_empty()));
+        assert_eq!(on, off, "piece rects memo changed the published rects");
+        assert_eq!(
+            crate::incremental_layout::piece_rects_memo_stats().1,
+            mismatches
+        );
+    }
+
     #[test]
     fn split_inline_owner_rects_follow_streamed_splice() {
         let streams = markdown_chat_page(32);
