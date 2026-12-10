@@ -292,17 +292,20 @@ impl LowerCtx {
             format!("{resolved}_value()")
         } else if self.dynamic_values
             && !self.renames.iter().any(|(local, _)| local == name)
-            && let Some(global) = global_value_expr(name)
+            && let Some(global) = global_value_expr(js_source_spelling(name))
         {
             // Unshadowed JS global: jsdom bridge or a core builtin facade.
+            // `name` is already sanitized (`String` → `String_`); look the
+            // global up under its source spelling.
             global
         } else if self.dynamic_values && !self.is_name_shadowed(name) {
             // Browser bundles frequently feature-detect optional globals.
             // Resolve every otherwise-unbound name through the Window
             // environment record instead of maintaining package-specific
             // allowlists in the compiler.
+            let source = js_source_spelling(name);
             format!(
-                "w3cos_core::intrinsics::get_property(&w3cos_runtime::jsdom::window_value(), &w3cos_core::Value::string({name:?}))"
+                "w3cos_core::intrinsics::get_property(&w3cos_runtime::jsdom::window_value(), &w3cos_core::Value::string({source:?}))"
             )
         } else {
             resolved
@@ -318,13 +321,17 @@ impl LowerCtx {
     /// Lower a bare identifier reference (used by codegen for alias targets
     /// that are not module-local bindings, e.g. globals).
     pub fn lower_ident(&self, name: &str) -> String {
+        let sanitized = sanitize_ident(name);
+        // Bindings are recorded under the sanitized spelling, so a local
+        // `String` (`String_`) must win over the global of the source name.
         if self.dynamic_values
             && !self.is_name_shadowed(name)
+            && !self.is_name_shadowed(&sanitized)
             && let Some(global) = global_value_expr(name)
         {
             return global;
         }
-        self.resolve_value(&sanitize_ident(name))
+        self.resolve_value(&sanitized)
     }
 
     /// Produce a stable suffix for generated Rust functions that implement a
@@ -4235,7 +4242,12 @@ fn decode_wtf8_debug_surrogates(value: &str) -> String {
 }
 
 /// Sanitize a JS identifier to be valid Rust: replace `$` with `_d`, leading
-/// digits get prefixed with `_`, and Rust keywords get suffixed with `_`.
+/// digits get prefixed with `_`, and Rust keywords, prelude items, and
+/// generated helper names get suffixed with `_`.
+///
+/// The suffix is the only spelling of that binding in generated Rust (the
+/// bundled item, its `pub use` alias, and every reference). The JS name is
+/// unchanged: runtime `name` properties and export keys keep `original_name`.
 pub fn sanitize_ident(name: &str) -> String {
     if name.is_empty() || name == "_" {
         return "_unused".to_string();
@@ -4253,18 +4265,155 @@ pub fn sanitize_ident(name: &str) -> String {
             out.push('_');
         }
     }
-    // Avoid Rust reserved keywords
-    match out.as_str() {
-        "self" | "Self" | "super" | "crate" | "type" | "fn" | "mod" | "pub" | "let" | "mut"
-        | "ref" | "use" | "impl" | "trait" | "struct" | "enum" | "match" | "if" | "else"
-        | "for" | "while" | "loop" | "break" | "continue" | "return" | "where" | "as" | "in"
-        | "move" | "async" | "await" | "dyn" | "static" | "const" | "unsafe" | "extern"
-        | "true" | "false" | "override" | "final" | "try" | "yield" | "abstract" | "become"
-        | "box" | "do" | "macro" | "priv" | "typeof" | "unsized" | "virtual" | "gen" => {
-            out.push('_');
-            out
+    if is_rust_keyword(&out) || generated_rust_ident_reserved(&out) {
+        out.push('_');
+    }
+    out
+}
+
+fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "self"
+            | "Self"
+            | "super"
+            | "crate"
+            | "type"
+            | "fn"
+            | "mod"
+            | "pub"
+            | "let"
+            | "mut"
+            | "ref"
+            | "use"
+            | "impl"
+            | "trait"
+            | "struct"
+            | "enum"
+            | "match"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "break"
+            | "continue"
+            | "return"
+            | "where"
+            | "as"
+            | "in"
+            | "move"
+            | "async"
+            | "await"
+            | "dyn"
+            | "static"
+            | "const"
+            | "unsafe"
+            | "extern"
+            | "true"
+            | "false"
+            | "override"
+            | "final"
+            | "try"
+            | "yield"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "macro"
+            | "priv"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "gen"
+    )
+}
+
+/// Value and type names the generated module uses unqualified.
+///
+/// A `pub use ... as Ok` in that module shadows `Result::Ok`, so frame code
+/// such as `match ... { Ok(__w3cos_value) => ... }` fails with E0532. The
+/// same applies to the rest of the prelude (`Clone` for `.clone()`, `drop`,
+/// `Default`, `FnOnce`, `String`, …) and to the helpers emitted into every
+/// ESM module. Prelude macros are omitted: they occupy a separate namespace.
+pub(crate) fn generated_rust_ident_reserved(name: &str) -> bool {
+    matches!(
+        name,
+        "AsMut"
+            | "AsRef"
+            | "AsyncFn"
+            | "AsyncFnMut"
+            | "AsyncFnOnce"
+            | "Box"
+            | "Clone"
+            | "Copy"
+            | "Debug"
+            | "Default"
+            | "DoubleEndedIterator"
+            | "Drop"
+            | "Eq"
+            | "Err"
+            | "ExactSizeIterator"
+            | "Extend"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "From"
+            | "FromIterator"
+            | "Future"
+            | "Hash"
+            | "Into"
+            | "IntoFuture"
+            | "IntoIterator"
+            | "Iterator"
+            | "None"
+            | "Ok"
+            | "Option"
+            | "Ord"
+            | "PartialEq"
+            | "PartialOrd"
+            | "Result"
+            | "Send"
+            | "Sized"
+            | "Some"
+            | "String"
+            | "Sync"
+            | "ToOwned"
+            | "ToString"
+            | "TryFrom"
+            | "TryInto"
+            | "Unpin"
+            | "Vec"
+            | "align_of"
+            | "align_of_val"
+            | "drop"
+            | "size_of"
+            | "size_of_val"
+            | "__W3COS_ESM_STATE"
+            | "__w3cos_esm_binding"
+            | "__w3cos_esm_declare_binding"
+            | "__w3cos_esm_flag_replace"
+            | "__w3cos_esm_get"
+            | "__w3cos_esm_get_or_init"
+            | "__w3cos_esm_instantiate"
+            | "__w3cos_esm_read_binding"
+            | "__w3cos_esm_set"
+            | "__w3cos_esm_state"
+            | "__w3cos_esm_state_cold"
+            | "__w3cos_esm_write_binding"
+    )
+}
+
+/// JS spelling of a sanitized ident. `String` is emitted as `String_`, but
+/// global lookup and `window["…"]` reads must still use `String`.
+fn js_source_spelling(rust_ident: &str) -> &str {
+    match rust_ident.strip_suffix('_') {
+        Some(raw)
+            if generated_rust_ident_reserved(raw) && !generated_rust_ident_reserved(rust_ident) =>
+        {
+            raw
         }
-        _ => out,
+        _ => rust_ident,
     }
 }
 
@@ -4709,13 +4858,22 @@ fn global_value_expr(name: &str) -> Option<String> {
 
 /// Does any statement reference the given identifier (free or bound)? Used to
 /// detect self-recursion in nested fn declarations.
+///
+/// Callers pass either a source spelling or the sanitized Rust ident
+/// (`Ok` / `Ok_`). Compare both so a prelude escape still sees the recursive
+/// reference.
 fn stmts_reference_ident(stmts: &[Stmt], name: &str) -> bool {
-    stmts_reference_matching(stmts, &|n| n == name)
+    stmts_reference_matching(stmts, &|n| n == name || sanitize_ident(n) == name)
 }
 
 /// Does any statement reference any identifier in the set?
+///
+/// The set holds sanitized idents; source text still has the JS spelling.
 fn stmts_reference_any_ident(stmts: &[Stmt], names: &HashSet<String>) -> bool {
-    !names.is_empty() && stmts_reference_matching(stmts, &|n| names.contains(n))
+    !names.is_empty()
+        && stmts_reference_matching(stmts, &|n| {
+            names.contains(n) || names.contains(&sanitize_ident(n))
+        })
 }
 
 fn stmts_reference_matching(stmts: &[Stmt], matches: &dyn Fn(&str) -> bool) -> bool {
@@ -6276,6 +6434,75 @@ const Derived = class extends Base {
         ] {
             assert_eq!(sanitize_ident(kw), format!("{kw}_"));
         }
+    }
+
+    #[test]
+    fn sanitize_ident_escapes_prelude_and_helper_names() {
+        for name in [
+            "Ok",
+            "Err",
+            "Some",
+            "None",
+            "Result",
+            "Option",
+            "Box",
+            "Vec",
+            "String",
+            "Clone",
+            "Default",
+            "FnOnce",
+            "drop",
+            "size_of",
+            "__w3cos_esm_get",
+        ] {
+            assert_eq!(sanitize_ident(name), format!("{name}_"), "{name}");
+        }
+        // A name that is not reserved stays put, including one that only
+        // looks like an escaped prelude item.
+        assert_eq!(sanitize_ident("Ok_"), "Ok_");
+        assert_eq!(sanitize_ident("notReserved"), "notReserved");
+        assert_eq!(sanitize_ident("ok"), "ok");
+    }
+
+    #[test]
+    fn dynamic_lowering_keeps_the_string_global() {
+        let stmts = parse_stmts("const s = String(1);");
+        let mut ctx = LowerCtx::new_dynamic(vec![]);
+        let code = ctx.lower_stmts(&stmts);
+        assert!(
+            code.contains("w3cos_core::string_value()"),
+            "unshadowed String stays the JS global: {code}"
+        );
+    }
+
+    #[test]
+    fn dynamic_lowering_local_string_shadows_the_global() {
+        let stmts = parse_stmts("function String(x) { return x; } const s = String(1);");
+        let mut ctx = LowerCtx::new_dynamic(vec![]);
+        let code = ctx.lower_stmts(&stmts);
+        assert!(
+            code.contains("String_"),
+            "local String uses the escaped Rust ident: {code}"
+        );
+        assert!(
+            !code.contains("string_value()"),
+            "local String must not resolve to the global: {code}"
+        );
+    }
+
+    #[test]
+    fn dynamic_lowering_unbound_prelude_name_reads_the_js_property() {
+        let stmts = parse_stmts("const s = Ok;");
+        let mut ctx = LowerCtx::new_dynamic(vec![]);
+        let code = ctx.lower_stmts(&stmts);
+        assert!(
+            code.contains("Value::string(\"Ok\")"),
+            "free Ok reads the JS property Ok: {code}"
+        );
+        assert!(
+            !code.contains("Value::string(\"Ok_\")"),
+            "free Ok must not read the escaped spelling: {code}"
+        );
     }
 
     #[test]
