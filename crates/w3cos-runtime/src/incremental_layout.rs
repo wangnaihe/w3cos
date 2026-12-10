@@ -445,7 +445,7 @@ struct PieceRectsMemo {
     rects: Vec<TextLineRect>,
 }
 
-/// `W3COS_PIECE_RECTS_MEMO=1|verify` (off by default): `client_rects_for`
+/// `W3COS_PIECE_RECTS_MEMO` (on by default, `=0` off, `=verify`): `client_rects_for`
 /// keeps the CSSOM rects of each virtual word piece it re-wraps (the text
 /// rects memo only keeps whole runs), so a publish after a relayout that
 /// changed no piece, or only the line box width under a one-line piece,
@@ -458,9 +458,9 @@ pub(crate) fn piece_rects_memo_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_PIECE_RECTS_MEMO").as_deref() {
-            Ok("1") => 1,
+            Ok("0") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
