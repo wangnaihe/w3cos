@@ -858,7 +858,7 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
-/// `W3COS_VWORDS_SIZE_FREE=1|verify` (off by default): a text leaf marked
+/// `W3COS_VWORDS_SIZE_FREE` (on by default, `=0` off, `=verify`): a text leaf marked
 /// [`w3cos_dom::document::VIRTUAL_WORDS`] (`W3COS_TEXT_OBJECTS`) counts as
 /// size-free, like the word boxes lowering makes without text objects
 /// (whose markers are all in `SIZE_FREE_MARKERS`). The marker only says
@@ -876,9 +876,9 @@ pub(super) fn vwords_size_free_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_VWORDS_SIZE_FREE").as_deref() {
-            Ok("1") => 1,
+            Ok("0") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
