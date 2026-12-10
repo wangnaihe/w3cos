@@ -32,6 +32,8 @@ pub mod npm_bridge;
 #[cfg(test)]
 mod ns_merge_e2e_tests;
 pub mod parser;
+#[cfg(test)]
+mod prelude_ident_e2e_tests;
 pub mod scope_analysis;
 pub mod split_profile;
 pub mod style_matcher;

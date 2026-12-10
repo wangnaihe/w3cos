@@ -9125,10 +9125,15 @@ fn sanitize_identifier(name: &str) -> String {
         }
     }
     if output.is_empty() {
-        "w3ir_generator".into()
-    } else {
-        output
+        return "w3ir_generator".into();
     }
+    // Same prelude/helper set as ESM aliases. Factory names are normally
+    // already prefixed (`m0_Ok___w3ir_sync_factory`); this covers a rust name
+    // that is itself `Ok` / `String` / `drop`.
+    if crate::esm_lowering::generated_rust_ident_reserved(&output) {
+        output.push('_');
+    }
+    output
 }
 
 /// Frame type name for a generated resumable function. Must be injective:
