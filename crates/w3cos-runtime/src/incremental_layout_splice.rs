@@ -86,6 +86,27 @@ fn retain_lowering_verify() -> bool {
 
 /// `W3COS_SUBTREE_RELAYOUT=0` keeps the previous whole-tree fallback so a
 /// profile can compare the two on one binary.
+thread_local! {
+    pub(super) static STYLE_SUBTREE_OWNERS_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `W3COS_STYLE_SUBTREE_OWNERS` (on by default, `=0` off): the style-subtree
+/// relayout refuses trees that publish CSSOM fragment rects, whose
+/// `getClientRects()` it would leave stale.
+pub(super) fn style_subtree_owners_guard() -> bool {
+    if let Some(on) = STYLE_SUBTREE_OWNERS_OVERRIDE.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("W3COS_STYLE_SUBTREE_OWNERS").ok().as_deref(),
+            Some("0") | Some("false")
+        )
+    })
+}
+
 pub(super) fn subtree_relayout_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -4503,6 +4524,21 @@ pub(super) fn try_style_subtree(
         }
         return bail("style precondition");
     }
+    // This path writes layout rects only; it never republishes the CSSOM
+    // fragment rects (getClientRects) of owners whose fragments it re-lays
+    // out or translates. Blink answers those from the fragments the layout
+    // produced, so leave a tree with any fragment owner to the style splice,
+    // which republishes per owner (or bails to a full layout).
+    if style_subtree_owners_guard() {
+        let totals = cache.owner_counts.get_or_insert_with(|| {
+            let mut counts = std::collections::HashMap::new();
+            super::collect_cssom_owners(&cache.component, &mut counts);
+            counts
+        });
+        if !totals.is_empty() {
+            return bail("style cssom owners");
+        }
+    }
     let Some(root_id) = host_id(&cache.component) else {
         return bail("style root");
     };
@@ -5450,6 +5486,26 @@ mod tests {
             crate::incremental_layout::piece_rects_memo_stats().1,
             mismatches
         );
+    }
+
+    /// A width edit on the chat container of a page whose paragraphs publish
+    /// CSSOM fragment rects (`code` with a background): the style-subtree
+    /// relayout used to move the boxes but leave `getClientRects()` of the
+    /// owners below the first re-wrapped paragraph at their old y.
+    #[test]
+    fn style_subtree_width_edit_keeps_client_rects() {
+        super::STYLE_SUBTREE_OWNERS_OVERRIDE.with(|o| o.set(Some(true)));
+        let _ = markdown_chat_page(32);
+        assert_matches_full("initial layout");
+        assert_client_rects_match_full("initial rects");
+        let chat = crate::dom::children(crate::dom::body_id())[0];
+        for width in ["600px", "480px", "700px", "600px"] {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("layout after width {width}"));
+            assert_client_rects_match_full(&format!("rects after width {width}"));
+        }
+        super::STYLE_SUBTREE_OWNERS_OVERRIDE.with(|o| o.set(None));
     }
 
     #[test]
