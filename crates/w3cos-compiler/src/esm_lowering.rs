@@ -261,7 +261,19 @@ impl LowerCtx {
         }
     }
 
-    fn resolve_value(&self, name: &str) -> String {
+    /// Resolve a JS identifier. `original` is the source spelling (used for
+    /// global lookup and implicit-global property keys); the Rust binding
+    /// key is [`binding_rust_ident`] so a local named `String` does not
+    /// become the property `"String_"`.
+    fn resolve_js_value(&self, original: &str) -> String {
+        self.resolve_value_with(&binding_rust_ident(original), original)
+    }
+
+    fn resolve_js_name(&self, original: &str) -> String {
+        self.resolve_name(&binding_rust_ident(original))
+    }
+
+    fn resolve_value_with(&self, name: &str, js_name: &str) -> String {
         let resolved = self.resolve_name(name);
         if self.dynamic_values && self.known_values.contains(name) {
             if self.boxed.contains(name) {
@@ -292,7 +304,7 @@ impl LowerCtx {
             format!("{resolved}_value()")
         } else if self.dynamic_values
             && !self.renames.iter().any(|(local, _)| local == name)
-            && let Some(global) = global_value_expr(name)
+            && let Some(global) = global_value_expr(js_name)
         {
             // Unshadowed JS global: jsdom bridge or a core builtin facade.
             global
@@ -300,9 +312,10 @@ impl LowerCtx {
             // Browser bundles frequently feature-detect optional globals.
             // Resolve every otherwise-unbound name through the Window
             // environment record instead of maintaining package-specific
-            // allowlists in the compiler.
+            // allowlists in the compiler. The property key is the JS
+            // spelling, not the escaped Rust identifier.
             format!(
-                "w3cos_core::intrinsics::get_property(&w3cos_runtime::jsdom::window_value(), &w3cos_core::Value::string({name:?}))"
+                "w3cos_core::intrinsics::get_property(&w3cos_runtime::jsdom::window_value(), &w3cos_core::Value::string({js_name:?}))"
             )
         } else {
             resolved
@@ -318,13 +331,15 @@ impl LowerCtx {
     /// Lower a bare identifier reference (used by codegen for alias targets
     /// that are not module-local bindings, e.g. globals).
     pub fn lower_ident(&self, name: &str) -> String {
+        let key = binding_rust_ident(name);
         if self.dynamic_values
+            && !self.is_name_shadowed(&key)
             && !self.is_name_shadowed(name)
             && let Some(global) = global_value_expr(name)
         {
             return global;
         }
-        self.resolve_value(&sanitize_ident(name))
+        self.resolve_value_with(&key, name)
     }
 
     /// Produce a stable suffix for generated Rust functions that implement a
@@ -414,7 +429,7 @@ impl LowerCtx {
         let own: HashSet<String> = info
             .boxed_names()
             .into_iter()
-            .map(|name| sanitize_ident(&name))
+            .map(|name| binding_rust_ident(&name))
             .collect();
         let union: HashSet<String> = self.boxed.union(&own).cloned().collect();
         std::mem::replace(&mut self.boxed, union)
@@ -488,7 +503,7 @@ impl LowerCtx {
         // local — the fn item is already visible throughout the block.
         for stmt in body {
             if let Stmt::Decl(Decl::Fn(f)) = stmt {
-                let name = sanitize_ident(&f.ident.sym.to_string());
+                let name = binding_rust_ident(&f.ident.sym.to_string());
                 let fbody: &[Stmt] = f
                     .function
                     .body
@@ -931,7 +946,7 @@ impl LowerCtx {
                 lines.join("\n")
             }
             Decl::Fn(fn_decl) => {
-                let name = atom_str(&fn_decl.ident.sym);
+                let name = binding_rust_ident(&fn_decl.ident.sym.to_string());
                 let body_stmts: &[Stmt] = fn_decl
                     .function
                     .body
@@ -1096,7 +1111,7 @@ impl LowerCtx {
                 if self.dynamic_values {
                     // Nested class declaration → local binding holding the
                     // eagerly-built class value.
-                    let name = atom_str(&class_decl.ident.sym);
+                    let name = binding_rust_ident(&class_decl.ident.sym.to_string());
                     self.known_values.insert(name.clone());
                     let class_expr = ClassExpr {
                         ident: Some(class_decl.ident.clone()),
@@ -1157,7 +1172,7 @@ impl LowerCtx {
                 };
                 match &declarator.name {
                     Pat::Ident(ident) => {
-                        let name = sanitize_ident(&ident.id.sym.to_string());
+                        let name = binding_rust_ident(&ident.id.sym.to_string());
                         let fn_scoped =
                             vd.kind == VarDeclKind::Var || self.hoisted_vars.contains(&name);
                         if fn_scoped {
@@ -1198,7 +1213,7 @@ impl LowerCtx {
             }
             ForHead::Pat(p) => match p.as_ref() {
                 Pat::Ident(ident) => {
-                    let name = sanitize_ident(&ident.id.sym.to_string());
+                    let name = binding_rust_ident(&ident.id.sym.to_string());
                     let write = if self.is_boxed(&name) {
                         Self::boxed_write(&name, "__it")
                     } else {
@@ -1441,7 +1456,7 @@ impl LowerCtx {
             let saved_known = self.known_values.clone();
             match &handler.param {
                 Some(Pat::Ident(ident)) => {
-                    let name = sanitize_ident(&ident.id.sym.to_string());
+                    let name = binding_rust_ident(&ident.id.sym.to_string());
                     out.push_str(&format!(
                         "{pad4}{}\n",
                         self.bind_local(&name, &payload_value)
@@ -1658,7 +1673,7 @@ impl LowerCtx {
                 {
                     return "w3cos_runtime::jsdom::window_value()".to_string();
                 }
-                self.resolve_value(&atom_str(&ident.sym))
+                self.resolve_js_value(&ident.sym.to_string())
             }
             Expr::Lit(lit) => self.lower_lit(lit),
             Expr::New(new_expr) => {
@@ -1674,7 +1689,7 @@ impl LowerCtx {
                     .unwrap_or_default();
                 if self.dynamic_values {
                     let callee_name = match new_expr.callee.as_ref() {
-                        Expr::Ident(identifier) => Some(atom_str(&identifier.sym)),
+                        Expr::Ident(identifier) => Some(identifier.sym.to_string()),
                         _ => None,
                     };
                     // Keep builtin special-cases (native Rust constructors).
@@ -1684,7 +1699,9 @@ impl LowerCtx {
                         // w3cos_core::collections class values and go through
                         // class::construct like any other class.
                         // Unshadowed globals with dedicated core constructors.
-                        if !self.is_name_shadowed(name) {
+                        // Match the JS spelling: `Array` escapes to `Array_`
+                        // as a Rust binding but `new Array` is still the builtin.
+                        if !self.is_name_shadowed(&binding_rust_ident(name)) {
                             match name.as_str() {
                                 "Promise" => {
                                     return format!(
@@ -1725,13 +1742,15 @@ impl LowerCtx {
                     // expressions, constructor functions — goes through the
                     // class runtime's construct().
                     let callee_value = match &callee_name {
-                        Some(name) => self.resolve_value(name),
+                        Some(name) => self.resolve_js_value(name),
                         None => self.lower_expr(&new_expr.callee),
                     };
                     format!("w3cos_core::intrinsics::construct(&{callee_value}, vec![{args}])")
                 } else {
                     let callee = match new_expr.callee.as_ref() {
-                        Expr::Ident(identifier) => self.resolve_name(&atom_str(&identifier.sym)),
+                        Expr::Ident(identifier) => {
+                            self.resolve_js_name(&identifier.sym.to_string())
+                        }
                         expression => self.lower_expr(expression),
                     };
                     format!("{callee}::new({args})")
@@ -1778,7 +1797,8 @@ impl LowerCtx {
                     && let AssignTarget::Simple(SimpleAssignTarget::Ident(identifier)) =
                         &assign.left
                 {
-                    let local = atom_str(&identifier.id.sym);
+                    let original = identifier.id.sym.to_string();
+                    let local = binding_rust_ident(&original);
                     if self.value_bindings.contains(&local) && !self.known_values.contains(&local) {
                         let bundled = self
                             .renames
@@ -1817,7 +1837,7 @@ impl LowerCtx {
                         // keeps emission total.
                         let right = self.lower_expr(&assign.right);
                         if let Some(intrinsic) = compound_assign_intrinsic(assign.op) {
-                            let target = self.resolve_value(&local);
+                            let target = self.resolve_value_with(&local, &original);
                             return format!(
                                 "{{ let __w3cos_av = w3cos_core::intrinsics::{intrinsic}(&{target}, &{right}); __w3cos_av }} /* write dropped: non-assignable binding */"
                             );
@@ -1844,7 +1864,7 @@ impl LowerCtx {
                 }
                 let left = match &assign.left {
                     AssignTarget::Simple(simple) => match simple {
-                        SimpleAssignTarget::Ident(i) => self.resolve_name(&atom_str(&i.id.sym)),
+                        SimpleAssignTarget::Ident(i) => self.resolve_js_name(&i.id.sym.to_string()),
                         SimpleAssignTarget::Member(m) => self.lower_member(m),
                         _ => {
                             if self.dynamic_values {
@@ -2013,7 +2033,7 @@ impl LowerCtx {
                     }
                     let arg = match update.arg.as_ref() {
                         Expr::Ident(identifier) => {
-                            let local = atom_str(&identifier.sym);
+                            let local = binding_rust_ident(&identifier.sym.to_string());
                             if self.value_bindings.contains(&local)
                                 && !self.known_values.contains(&local)
                             {
@@ -2189,10 +2209,9 @@ impl LowerCtx {
                                 )),
                                 Prop::Shorthand(identifier) => {
                                     let key = identifier.sym.to_string();
-                                    let name = atom_str(&identifier.sym);
                                     Some(format!(
                                         "w3cos_core::js_object! {{ {key:?} => {} }}",
-                                        self.resolve_value(&name)
+                                        self.resolve_js_value(&key)
                                     ))
                                 }
                                 _ => None,
@@ -2214,8 +2233,7 @@ impl LowerCtx {
                             }
                             Prop::Shorthand(ident) => {
                                 let key = ident.sym.to_string();
-                                let name = atom_str(&ident.sym);
-                                Some(format!("{key:?} => {}", self.resolve_value(&name)))
+                                Some(format!("{key:?} => {}", self.resolve_js_value(&key)))
                             }
                             Prop::Method(method) => {
                                 let key = self.lower_object_key(&method.key);
@@ -2647,11 +2665,12 @@ impl LowerCtx {
     fn lower_jsx_name(&self, name: &JSXElementName) -> String {
         match name {
             JSXElementName::Ident(identifier) => {
+                let original = identifier.sym.to_string();
                 let name = atom_str(&identifier.sym);
                 if name.chars().next().is_some_and(char::is_lowercase) {
                     format!("w3cos_core::Value::from({name:?})")
                 } else {
-                    self.resolve_value(&name)
+                    self.resolve_js_value(&original)
                 }
             }
             JSXElementName::JSXMemberExpr(member) => self.lower_jsx_member_name(member),
@@ -2664,7 +2683,7 @@ impl LowerCtx {
 
     fn lower_jsx_member_name(&self, member: &JSXMemberExpr) -> String {
         let object = match &member.obj {
-            JSXObject::Ident(identifier) => self.resolve_value(&atom_str(&identifier.sym)),
+            JSXObject::Ident(identifier) => self.resolve_js_value(&identifier.sym.to_string()),
             JSXObject::JSXMemberExpr(member) => self.lower_jsx_member_name(member),
         };
         format!(
@@ -2872,19 +2891,20 @@ impl LowerCtx {
             && let Callee::Expr(expression) = &call.callee
             && let Expr::Ident(identifier) = expression.as_ref()
         {
-            let name = atom_str(&identifier.sym);
+            let original = identifier.sym.to_string();
+            let name = binding_rust_ident(&original);
             if self.class_names.contains(&name) && !self.known_values.contains(&name) {
                 // Calling a class without `new` (a TypeError in JS) —
                 // approximate via construct() to stay total.
                 return format!(
                     "w3cos_core::intrinsics::construct(&{}, {})",
-                    self.resolve_value(&name),
+                    self.resolve_js_value(&original),
                     dynamic_args.as_ref().expect("dynamic argument vector")
                 );
             }
             if self.value_bindings.contains(&name) {
                 // Function-valued variable: call the Value, not a Rust fn.
-                let callee = self.resolve_value(&name);
+                let callee = self.resolve_js_value(&original);
                 return format!(
                     "w3cos_core::intrinsics::call(&{callee}, w3cos_core::Value::Undefined, {})",
                     dynamic_args.as_ref().expect("dynamic argument vector")
@@ -2899,7 +2919,7 @@ impl LowerCtx {
             }
             let is_static = !self.known_values.contains(&name)
                 && (self.renames.iter().any(|(local, _)| local == &name)
-                    || matches!(name.as_str(), "parseInt" | "parseFloat"));
+                    || matches!(original.as_str(), "parseInt" | "parseFloat"));
             if !is_static {
                 return format!(
                     "w3cos_core::intrinsics::call(&{callee}, w3cos_core::Value::Undefined, {})",
@@ -2911,11 +2931,19 @@ impl LowerCtx {
             let callee = match &call.callee {
                 Callee::Expr(expression) => match expression.as_ref() {
                     Expr::Ident(identifier) => {
-                        let name = atom_str(&identifier.sym);
-                        if name == "Error" {
+                        let original = identifier.sym.to_string();
+                        let name = binding_rust_ident(&original);
+                        // Unbound `parseInt` / `parseFloat` / `Error` are the
+                        // imported Rust items (`parseInt`, `ErrorValue`).
+                        // A real binding of those names calls its escaped alias.
+                        if original == "Error" && !self.is_name_shadowed(&name) {
                             "ErrorValue".to_string()
+                        } else if matches!(original.as_str(), "parseInt" | "parseFloat")
+                            && !self.is_name_shadowed(&name)
+                        {
+                            original
                         } else {
-                            self.resolve_name(&name)
+                            self.resolve_js_name(&original)
                         }
                     }
                     // Non-identifier callees (IIFEs, parenthesized fns) are
@@ -3053,7 +3081,7 @@ impl LowerCtx {
 
     fn lower_pat(&self, pat: &Pat) -> String {
         match pat {
-            Pat::Ident(i) => atom_str(&i.id.sym),
+            Pat::Ident(i) => binding_rust_ident(&i.id.sym.to_string()),
             Pat::Array(arr) => {
                 let elems = arr
                     .elems
@@ -3071,7 +3099,7 @@ impl LowerCtx {
                     .props
                     .iter()
                     .map(|p| match p {
-                        ObjectPatProp::Assign(a) => atom_str(&a.key.sym),
+                        ObjectPatProp::Assign(a) => binding_rust_ident(&a.key.sym.to_string()),
                         ObjectPatProp::KeyValue(kv) => self.lower_pat(&kv.value),
                         ObjectPatProp::Rest(r) => format!("..{}", self.lower_pat(&r.arg)),
                     })
@@ -3120,7 +3148,7 @@ impl LowerCtx {
     ) {
         match pattern {
             Pat::Ident(ident) => {
-                let name = sanitize_ident(&ident.id.sym.to_string());
+                let name = binding_rust_ident(&ident.id.sym.to_string());
                 output.push_str(&self.bind_local(&name, source));
                 output.push(' ');
             }
@@ -3136,7 +3164,7 @@ impl LowerCtx {
                 for property in &object.props {
                     match property {
                         ObjectPatProp::Assign(assign) => {
-                            let name = sanitize_ident(&assign.key.sym.to_string());
+                            let name = binding_rust_ident(&assign.key.sym.to_string());
                             let value = shared_property_get(source, &assign.key.sym.to_string());
                             output.push_str(&self.bind_local(&name, &value));
                             output.push(' ');
@@ -3168,7 +3196,7 @@ impl LowerCtx {
             Pat::Assign(assign) => match assign.left.as_ref() {
                 Pat::Ident(ident) => {
                     // Defer the default to the fixup phase (see above).
-                    let name = sanitize_ident(&ident.id.sym.to_string());
+                    let name = binding_rust_ident(&ident.id.sym.to_string());
                     output.push_str(&self.bind_local(&name, source));
                     output.push(' ');
                     let fallback = self.lower_expr(&assign.right);
@@ -3289,7 +3317,7 @@ impl LowerCtx {
         let class_name = class_expr
             .ident
             .as_ref()
-            .map(|ident| sanitize_ident(&ident.sym.to_string()))
+            .map(|ident| binding_rust_ident(&ident.sym.to_string()))
             .unwrap_or_else(|| format!("anon{}", class.span.lo.0));
         // The parent expression is evaluated once, in the enclosing scope.
         let parent = class.super_class.as_ref().map(|expr| self.lower_expr(expr));
@@ -3657,7 +3685,7 @@ impl LowerCtx {
         let pad = " ".repeat(indent);
         match pattern {
             Pat::Ident(ident) => {
-                let name = sanitize_ident(&ident.id.sym.to_string());
+                let name = binding_rust_ident(&ident.id.sym.to_string());
                 lines.push(format!("{pad}{}", self.bind_local(&name, source)));
             }
             Pat::Array(array) => {
@@ -3673,7 +3701,7 @@ impl LowerCtx {
                 for property in &object.props {
                     match property {
                         ObjectPatProp::Assign(assign) => {
-                            let name = sanitize_ident(&assign.key.sym.to_string());
+                            let name = binding_rust_ident(&assign.key.sym.to_string());
                             let value = shared_property_get(source, &assign.key.sym.to_string());
                             let bound = if let Some(default) = &assign.value {
                                 let fallback = self.lower_expr(default);
@@ -3732,7 +3760,7 @@ impl LowerCtx {
         match target {
             AssignTarget::Simple(simple) => match simple {
                 SimpleAssignTarget::Ident(ident) => {
-                    let name = sanitize_ident(&ident.id.sym.to_string());
+                    let name = binding_rust_ident(&ident.id.sym.to_string());
                     lines.push(self.assign_local(&name, source));
                 }
                 SimpleAssignTarget::Member(member) => {
@@ -3771,7 +3799,7 @@ impl LowerCtx {
                     for property in &object.props {
                         match property {
                             ObjectPatProp::Assign(assign) => {
-                                let name = sanitize_ident(&assign.key.sym.to_string());
+                                let name = binding_rust_ident(&assign.key.sym.to_string());
                                 let value =
                                     shared_property_get(source, &assign.key.sym.to_string());
                                 let assigned = if let Some(default) = &assign.value {
@@ -3809,7 +3837,7 @@ impl LowerCtx {
     fn lower_dynamic_assign_pattern(&self, pattern: &Pat, source: &str, lines: &mut Vec<String>) {
         match pattern {
             Pat::Ident(ident) => {
-                let name = sanitize_ident(&ident.id.sym.to_string());
+                let name = binding_rust_ident(&ident.id.sym.to_string());
                 lines.push(self.assign_local(&name, source));
             }
             Pat::Array(array) => {
@@ -3824,7 +3852,7 @@ impl LowerCtx {
                 for property in &object.props {
                     match property {
                         ObjectPatProp::Assign(assign) => {
-                            let name = sanitize_ident(&assign.key.sym.to_string());
+                            let name = binding_rust_ident(&assign.key.sym.to_string());
                             let value = shared_property_get(source, &assign.key.sym.to_string());
                             let assigned = if let Some(default) = &assign.value {
                                 let fallback = self.lower_expr(default);
@@ -3948,14 +3976,14 @@ fn collect_hoisted_var_names(stmts: &[Stmt], names: &mut HashSet<String>) {
                 }
             }
             Stmt::Decl(Decl::Fn(f)) => {
-                names.insert(sanitize_ident(&f.ident.sym.to_string()));
+                names.insert(binding_rust_ident(&f.ident.sym.to_string()));
             }
             Stmt::Decl(Decl::Class(c)) => {
                 // Class declarations hoist too: forward references (a fn
                 // declared before the class but called after it) and class
                 // self-references inside methods resolve through the
                 // pre-declared slot.
-                names.insert(sanitize_ident(&c.ident.sym.to_string()));
+                names.insert(binding_rust_ident(&c.ident.sym.to_string()));
             }
             Stmt::Block(block) => collect_hoisted_var_names(&block.stmts, names),
             Stmt::If(s) => {
@@ -4035,7 +4063,7 @@ fn pattern_names(patterns: &[Pat]) -> HashSet<String> {
 fn collect_pattern_names(pattern: &Pat, names: &mut HashSet<String>) {
     match pattern {
         Pat::Ident(identifier) => {
-            names.insert(sanitize_ident(&identifier.id.sym.to_string()));
+            names.insert(binding_rust_ident(&identifier.id.sym.to_string()));
         }
         Pat::Array(array) => {
             for element in array.elems.iter().flatten() {
@@ -4046,7 +4074,7 @@ fn collect_pattern_names(pattern: &Pat, names: &mut HashSet<String>) {
             for property in &object.props {
                 match property {
                     ObjectPatProp::Assign(assign) => {
-                        names.insert(sanitize_ident(&assign.key.sym.to_string()));
+                        names.insert(binding_rust_ident(&assign.key.sym.to_string()));
                     }
                     ObjectPatProp::KeyValue(key_value) => {
                         collect_pattern_names(&key_value.value, names)
@@ -4071,7 +4099,7 @@ fn lower_closure_pattern(
     match pattern {
         Pat::Ident(ident) => output.push_str(&format!(
             "let {} = {source}; ",
-            sanitize_ident(&ident.id.sym.to_string())
+            binding_rust_ident(&ident.id.sym.to_string())
         )),
         Pat::Array(array) => {
             for (index, element) in array.elems.iter().enumerate() {
@@ -4086,7 +4114,7 @@ fn lower_closure_pattern(
             for property in &object.props {
                 match property {
                     ObjectPatProp::Assign(assign) => {
-                        let name = sanitize_ident(&assign.key.sym.to_string());
+                        let name = binding_rust_ident(&assign.key.sym.to_string());
                         let value = shared_property_get(source, &assign.key.sym.to_string());
                         if let Some(default) = &assign.value {
                             let ctx = LowerCtx::new_dynamic_with_bindings(
@@ -4236,6 +4264,13 @@ fn decode_wtf8_debug_surrogates(value: &str) -> String {
 
 /// Sanitize a JS identifier to be valid Rust: replace `$` with `_d`, leading
 /// digits get prefixed with `_`, and Rust keywords get suffixed with `_`.
+///
+/// This does not avoid prelude or helper names. Identifiers that are emitted
+/// into a generated module — and every lookup key for those identifiers —
+/// go through [`binding_rust_ident`] so they cannot shadow `Ok` / `Vec` /
+/// the module's own helpers. Property keys and export strings stay on the
+/// original JS spelling (or this keyword-only form when a site already
+/// used it for both sides of a private name).
 pub fn sanitize_ident(name: &str) -> String {
     if name.is_empty() || name == "_" {
         return "_unused".to_string();
@@ -4266,6 +4301,119 @@ pub fn sanitize_ident(name: &str) -> String {
         }
         _ => out,
     }
+}
+
+/// Names the generated ESM module uses unqualified: the Rust 2024 prelude,
+/// primitive types, path roots (`std`, `w3cos_core`, …), the `use w3cos_core::{…}`
+/// imports at the top of every module, and the helper items that module
+/// defines. A JS binding emitted as one of these would hide `Result::Ok` or
+/// collide with `fn __w3cos_esm_get`.
+const RESERVED_GENERATED_IDENTS: &[&str] = &[
+    "Array",
+    "AsMut",
+    "AsRef",
+    "Box",
+    "Clone",
+    "Copy",
+    "Default",
+    "DoubleEndedIterator",
+    "Drop",
+    "Eq",
+    "Err",
+    "Error",
+    "ErrorValue",
+    "ExactSizeIterator",
+    "Extend",
+    "Fn",
+    "FnMut",
+    "FnOnce",
+    "From",
+    "Future",
+    "Into",
+    "IntoFuture",
+    "IntoIterator",
+    "Iterator",
+    "Map",
+    "Math",
+    "None",
+    "Object",
+    "Ok",
+    "Option",
+    "Ord",
+    "PartialEq",
+    "PartialOrd",
+    "RangeError",
+    "ResizeObserver",
+    "Result",
+    "Send",
+    "Set",
+    "Sized",
+    "Some",
+    "String",
+    "Sync",
+    "ToOwned",
+    "ToString",
+    "TryFrom",
+    "TryInto",
+    "Unpin",
+    "Vec",
+    "__W3COS_ESM_STATE",
+    "__w3cos_esm_binding",
+    "__w3cos_esm_declare_binding",
+    "__w3cos_esm_flag_replace",
+    "__w3cos_esm_get",
+    "__w3cos_esm_get_or_init",
+    "__w3cos_esm_read_binding",
+    "__w3cos_esm_set",
+    "__w3cos_esm_state",
+    "__w3cos_esm_write_binding",
+    "__w3cos_site_binding",
+    "__w3cos_site_captures",
+    "__w3cos_site_value",
+    "char",
+    "console",
+    "drop",
+    "f32",
+    "f64",
+    "i128",
+    "i16",
+    "i32",
+    "i64",
+    "i8",
+    "isize",
+    "parseFloat",
+    "parseInt",
+    "std",
+    "str",
+    "u128",
+    "u16",
+    "u32",
+    "u64",
+    "u8",
+    "usize",
+    "w3cos_core",
+    "w3cos_dom",
+    "w3cos_runtime",
+];
+
+fn is_reserved_generated_ident(name: &str) -> bool {
+    RESERVED_GENERATED_IDENTS.binary_search(&name).is_ok()
+}
+
+/// Rust identifier for a JS binding that shares a scope with generated code.
+///
+/// Starts from [`sanitize_ident`], then suffixes `_` while the result is a
+/// name the generated module uses unqualified (`Ok` → `Ok_`, `Vec` → `Vec_`).
+/// The same function is the lookup key, so `pub use … as Ok_` and every
+/// reference that lowers to `Ok_` / `Ok__value()` stay in lockstep. JS export
+/// strings and property keys are not passed through here, so an export named
+/// `Ok` is still the string `"Ok"`.
+pub fn binding_rust_ident(name: &str) -> String {
+    let mut ident = sanitize_ident(name);
+    while is_reserved_generated_ident(&ident) {
+        ident.push('_');
+    }
+    ident
 }
 
 /// Best-effort scan for `await` inside a try statement (any of the three
@@ -4704,12 +4852,16 @@ fn global_value_expr(name: &str) -> Option<String> {
 /// Does any statement reference the given identifier (free or bound)? Used to
 /// detect self-recursion in nested fn declarations.
 fn stmts_reference_ident(stmts: &[Stmt], name: &str) -> bool {
-    stmts_reference_matching(stmts, &|n| n == name)
+    // `name` may already be the escaped Rust binding (`Ok` → `Ok_`).
+    stmts_reference_matching(stmts, &|raw| raw == name || binding_rust_ident(raw) == name)
 }
 
 /// Does any statement reference any identifier in the set?
 fn stmts_reference_any_ident(stmts: &[Stmt], names: &HashSet<String>) -> bool {
-    !names.is_empty() && stmts_reference_matching(stmts, &|n| names.contains(n))
+    !names.is_empty()
+        && stmts_reference_matching(stmts, &|raw| {
+            names.contains(raw) || names.contains(&binding_rust_ident(raw))
+        })
 }
 
 fn stmts_reference_matching(stmts: &[Stmt], matches: &dyn Fn(&str) -> bool) -> bool {
@@ -4723,7 +4875,7 @@ fn stmts_reference_matching(stmts: &[Stmt], matches: &dyn Fn(&str) -> bool) -> b
 fn stmts_referenced_names(stmts: &[Stmt]) -> HashSet<String> {
     let names = std::cell::RefCell::new(HashSet::new());
     stmts_reference_matching(stmts, &|name| {
-        names.borrow_mut().insert(sanitize_ident(name));
+        names.borrow_mut().insert(binding_rust_ident(name));
         false
     });
     names.into_inner()
@@ -4733,7 +4885,7 @@ fn stmts_referenced_names(stmts: &[Stmt]) -> HashSet<String> {
 fn expr_referenced_names(expr: &Expr) -> HashSet<String> {
     let names = std::cell::RefCell::new(HashSet::new());
     let _ = expr_references_ident(expr, &|name| {
-        names.borrow_mut().insert(sanitize_ident(name));
+        names.borrow_mut().insert(binding_rust_ident(name));
         false
     });
     names.into_inner()
@@ -6270,6 +6422,44 @@ const Derived = class extends Base {
         ] {
             assert_eq!(sanitize_ident(kw), format!("{kw}_"));
         }
+    }
+
+    #[test]
+    fn binding_rust_ident_escapes_prelude_names_and_keeps_other_names() {
+        assert!(super::RESERVED_GENERATED_IDENTS.is_sorted());
+        for name in [
+            "Ok", "Err", "Some", "None", "Result", "Option", "Box", "Vec", "String",
+        ] {
+            assert_eq!(binding_rust_ident(name), format!("{name}_"));
+            assert_eq!(sanitize_ident(name), name);
+        }
+        assert_eq!(binding_rust_ident("foo"), "foo");
+        assert_eq!(binding_rust_ident("type"), "type_");
+        assert_eq!(binding_rust_ident("$ok"), "_dok");
+    }
+
+    #[test]
+    fn prelude_named_local_does_not_hide_result_ok_in_try() {
+        let stmts =
+            parse_stmts("function f(Ok) { try { return Ok; } catch (Err) { return Err; } }");
+        let mut ctx = LowerCtx::new_dynamic(vec![]);
+        let code = ctx.lower_stmts(&stmts);
+        assert!(
+            code.contains("Ok(flow)"),
+            "try/catch must keep matching Result::Ok: {code}"
+        );
+        assert!(
+            code.contains("Err(__payload") || code.contains("Err(__rethrown"),
+            "try/catch must keep matching Result::Err: {code}"
+        );
+        assert!(
+            !code.contains("let mut Ok ") && !code.contains("let Ok ") && !code.contains("(Ok:"),
+            "parameter Ok must not be emitted as the bare prelude variant: {code}"
+        );
+        assert!(
+            code.contains("Ok_"),
+            "parameter Ok is still referenced under its escaped Rust name: {code}"
+        );
     }
 
     #[test]
