@@ -555,6 +555,7 @@ fn defer_client_rects(
     layouts: Vec<(crate::layout::LayoutRect, usize)>,
     texts: Vec<crate::layout_ng::TextFragment>,
 ) {
+    forget_paint_client_pending();
     CLIENT_PENDING.with(|slot| {
         *slot.borrow_mut() = Some(std::rc::Rc::new(PendingClientRects {
             key,
@@ -624,6 +625,96 @@ fn take_pending_client_rects() -> Option<PendingClientRects> {
 
 fn drop_pending_client_rects() {
     CLIENT_PENDING.with(|slot| drop(slot.borrow_mut().take()));
+    forget_paint_client_pending();
+}
+
+thread_local! {
+    /// `W3COS_PAINT_CLIENT_LAZY`: the paint tree's last relayout left the
+    /// CSSOM rects unpublished; they are a function of the paint cache's
+    /// tree and results, which stay unchanged until it publishes or settles.
+    static PAINT_CLIENT_PENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `=verify`: the eagerly built map the settled one must equal.
+    static PAINT_CLIENT_EAGER: RefCell<Option<ClientRectMap>> = const { RefCell::new(None) };
+    pub(crate) static PAINT_CLIENT_LAZY_SETTLES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static PAINT_CLIENT_LAZY_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static PAINT_CLIENT_LAZY_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// `W3COS_PAINT_CLIENT_LAZY` (off by default, `=1` on, `=verify`): a
+/// paint-tree relayout (`sync_paint_cache`) defers its CSSOM fragment rects
+/// to the first read, as the flush paths do (Blink answers
+/// `getClientRects()` from the fragments on demand). `verify` also builds
+/// them eagerly and compares at settle.
+fn paint_client_lazy_mode() -> u8 {
+    if let Some(mode) = PAINT_CLIENT_LAZY_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_CLIENT_LAZY").as_deref() {
+            Ok("1") | Ok("true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+/// (`W3COS_PAINT_CLIENT_LAZY` settles, verify mismatches).
+pub fn paint_client_lazy_stats() -> (u64, u64) {
+    (
+        PAINT_CLIENT_LAZY_SETTLES.with(std::cell::Cell::get),
+        PAINT_CLIENT_LAZY_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+fn forget_paint_client_pending() {
+    PAINT_CLIENT_PENDING.with(|flag| flag.set(false));
+    PAINT_CLIENT_EAGER.with(|slot| drop(slot.borrow_mut().take()));
+}
+
+/// Publish the rects a paint-tree relayout deferred, from `cache` (call
+/// before anything edits its tree or results).
+fn settle_paint_client_rects_with(cache: &PaintCache) {
+    if !PAINT_CLIENT_PENDING.with(std::cell::Cell::get) {
+        return;
+    }
+    let flat = pre_flatten(&cache.component);
+    let published = client_rects_for(
+        &flat,
+        &cache.results.layout_cache,
+        &cache.results.text_fragments,
+    );
+    PAINT_CLIENT_LAZY_SETTLES.with(|n| n.set(n.get() + 1));
+    if let Some(eager) = PAINT_CLIENT_EAGER.with(|slot| slot.borrow_mut().take()) {
+        w3cos_dom::verify_hit!("W3COS_PAINT_CLIENT_LAZY");
+        if eager != published {
+            PAINT_CLIENT_LAZY_MISMATCHES.with(|n| n.set(n.get() + 1));
+            eprintln!(
+                "[paint-client-lazy-verify] mismatch: {} eager owners vs {} settled",
+                eager.len(),
+                published.len()
+            );
+        }
+    }
+    PAINT_CLIENT_PENDING.with(|flag| flag.set(false));
+    CLIENT_RECTS.with(|rects| *rects.borrow_mut() = published);
+}
+
+/// Settle the paint tree's deferred rects outside a paint.
+fn settle_paint_client_rects() {
+    if !PAINT_CLIENT_PENDING.with(std::cell::Cell::get) {
+        return;
+    }
+    PAINT.with(|slot| {
+        if let Ok(slot) = slot.try_borrow() {
+            match slot.as_ref() {
+                Some(cache) => settle_paint_client_rects_with(cache),
+                // The cache is gone without a republish (a failed rebuild):
+                // the map keeps the last published rects, as before.
+                None => forget_paint_client_pending(),
+            }
+        }
+    });
 }
 
 /// The deferred rects, shared (for a width memo).
@@ -633,6 +724,7 @@ fn pending_client_rects() -> Option<std::rc::Rc<PendingClientRects>> {
 
 /// Defer to rects a width memo kept unbuilt (its tree is the current one).
 fn restore_pending_client_rects(pending: std::rc::Rc<PendingClientRects>) {
+    forget_paint_client_pending();
     CLIENT_PENDING.with(|slot| *slot.borrow_mut() = Some(pending));
 }
 
@@ -669,6 +761,7 @@ fn settle_client_rects(component: &Component) {
 
 /// Settle deferred rects against the retained tree, outside a flush.
 fn settle_client_rects_from_cache() {
+    settle_paint_client_rects();
     if !client_rects_pending() {
         return;
     }
@@ -2121,6 +2214,7 @@ pub(super) fn splice_client_rects(
     shifted: impl Iterator<Item = u32>,
     dh: f32,
 ) {
+    settle_paint_client_rects();
     debug_assert!(!client_rects_pending());
     CLIENT_RECTS.with(|rects| {
         let mut rects = rects.borrow_mut();
@@ -3875,6 +3969,9 @@ pub fn with_paint_layout_flat<R>(
         {
             return painted;
         }
+        if let Some(cache) = slot.as_ref() {
+            settle_paint_client_rects_with(cache);
+        }
         *slot = None;
         rebuild_paint_cache(&mut slot, structure, cascade, viewport_w, viewport_h)?;
         let cache = slot.as_mut().expect("paint layout rebuild stores a cache");
@@ -3998,6 +4095,7 @@ where
         Option<&[crate::layout::FlatNodeInfo<'_>]>,
     ) -> anyhow::Result<R>,
 {
+    settle_paint_client_rects_with(cache);
     let (applied, count) = splice::replay_paint_splices(
         point,
         &mut cache.component,
@@ -4379,6 +4477,10 @@ fn sync_paint_cache(
         }
         styles.push((id.as_u32(), style));
     }
+    if paint_only {
+        // Restyled in place without a relayout or a publish.
+        settle_paint_client_rects_with(cache);
+    }
     for (id, style) in &styles {
         if !assign_layout_style(&mut cache.component, *id, style) {
             return false;
@@ -4431,7 +4533,19 @@ fn sync_paint_cache(
             engine.set_measure_text(true);
         },
     );
-    write_rects(&flat, &results.layout_cache, &results.text_fragments);
+    match paint_client_lazy_mode() {
+        0 => {
+            write_rects(&flat, &results.layout_cache, &results.text_fragments);
+        }
+        mode => {
+            let eager = (mode == 2)
+                .then(|| client_rects_for(&flat, &results.layout_cache, &results.text_fragments));
+            let _ = host_rect_snaps(&flat, &results.layout_cache, &results.text_fragments);
+            CLIENT_PENDING.with(|slot| drop(slot.borrow_mut().take()));
+            PAINT_CLIENT_EAGER.with(|slot| *slot.borrow_mut() = eager);
+            PAINT_CLIENT_PENDING.with(|flag| flag.set(true));
+        }
+    }
     cache.results = results;
     cache.cascade = cascade;
     note_paint_patch();
@@ -4486,6 +4600,8 @@ fn try_shift_absolute_insets(
     if plan.is_empty() {
         return None;
     }
+    // The shift edits the tree and results, then publishes.
+    settle_paint_client_rects_with(cache);
     for (id, style, index, _, _) in &plan {
         if !assign_insets(&mut cache.component, *id, style.top, style.left) {
             return Some(false);
@@ -5495,6 +5611,82 @@ mod paint_layout_tests {
                 && (rect.height - fresh.height).abs() < 0.05,
             "width after shift {rect:?} diverges from full layout {fresh:?}"
         );
+    }
+
+    /// Paint-tree relayouts on width edits of a page whose paragraphs publish
+    /// CSSOM fragment rects: `W3COS_PAINT_CLIENT_LAZY` settles on read to
+    /// the same map the eager publish builds (bit-exact, every width).
+    #[test]
+    fn paint_client_lazy_matches_eager() {
+        fn page() -> u32 {
+            crate::dom::reset_document();
+            invalidate();
+            let chat = crate::dom::create_element("div");
+            for (k, v) in [
+                ("width", "600px"),
+                ("font-size", "14px"),
+                ("line-height", "20px"),
+            ] {
+                crate::dom::set_style_property(chat, k, v);
+            }
+            crate::dom::append_child(crate::dom::body_id(), chat);
+            for index in 0..4 {
+                let p = crate::dom::create_element("p");
+                crate::dom::set_style_property(p, "margin", "0 0 8px 0");
+                crate::dom::append_child(
+                    p,
+                    crate::dom::create_text_node(&format!(
+                        "message {index} lead words and more words "
+                    )),
+                );
+                let code = crate::dom::create_element("code");
+                crate::dom::set_style_property(code, "font-family", "monospace");
+                crate::dom::set_style_property(code, "background", "#f0f0f0");
+                crate::dom::append_child(code, crate::dom::create_text_node("fn_call()"));
+                crate::dom::append_child(p, code);
+                let link = crate::dom::create_element("a");
+                crate::dom::set_style_property(link, "color", "#0645ad");
+                crate::dom::append_child(link, crate::dom::create_text_node(" linked words here"));
+                crate::dom::append_child(p, link);
+                crate::dom::append_child(p, crate::dom::create_text_node(" tail of the paragraph"));
+                crate::dom::append_child(chat, p);
+            }
+            chat
+        }
+        let widths = ["480px", "300px", "700px", "480px", "220px"];
+        let run = |mode: u8| {
+            PAINT_CLIENT_LAZY_OVERRIDE.with(|o| o.set(Some(mode)));
+            let chat = page();
+            with_paint_layout(1024.0, 768.0, |_, _| Ok(())).expect("paint");
+            let mut snaps = vec![client_rect_snapshot()];
+            let (_, patches) = paint_layout_stats();
+            for width in widths {
+                crate::dom::set_style_property(chat, "width", width);
+                with_paint_layout(1024.0, 768.0, |_, _| Ok(())).expect("paint");
+                snaps.push(client_rect_snapshot());
+            }
+            let (_, patches_after) = paint_layout_stats();
+            PAINT_CLIENT_LAZY_OVERRIDE.with(|o| o.set(None));
+            (snaps, patches_after - patches)
+        };
+        let (eager, eager_patches) = run(0);
+        let (settles, mismatches) = paint_client_lazy_stats();
+        let (lazy, lazy_patches) = run(1);
+        let (verified, _) = run(2);
+        let (settles_after, mismatches_after) = paint_client_lazy_stats();
+        assert!(
+            eager_patches > 0,
+            "width edits take the paint-tree relayout"
+        );
+        assert_eq!(eager_patches, lazy_patches);
+        assert!(
+            eager.iter().any(|map| !map.is_empty()),
+            "page publishes rects"
+        );
+        assert_eq!(eager, lazy, "settled rects equal the eager publish");
+        assert_eq!(eager, verified);
+        assert!(settles_after > settles, "lazy rects settle on read");
+        assert_eq!(mismatches_after, mismatches);
     }
 
     #[test]
