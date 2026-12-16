@@ -5005,7 +5005,7 @@ impl LayoutEngine {
         }
     }
 
-    fn compute_legacy(
+    pub(crate) fn compute_legacy(
         &mut self,
         root: &Component,
         flat: &[FlatNodeInfo],

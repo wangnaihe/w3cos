@@ -49,10 +49,18 @@ struct Cache {
     drain_epoch: u32,
     /// `stylesheet::generation` at the last build or splice.
     sheet_generation: u64,
-    /// No float, out-of-flow (except outside list markers), sticky, or
-    /// multicol box anywhere: a block subtree's used box cannot depend on
-    /// anything but its containing block width.
+    /// No float, multicol, or split inline box anywhere: a block subtree's
+    /// used box can depend only on its containing block width and the
+    /// out-of-flow boxes checked per splice.
     splice_ok: bool,
+    /// Some absolutely positioned (except outside list markers), fixed, or
+    /// sticky box is in the tree. A splice then lays out only subtrees that
+    /// contain their own positioned boxes and applies a height change only
+    /// when no such box sits among the boxes it moves.
+    has_positioned: bool,
+    /// The full layout ran under LayoutNG mode but fell back to the legacy
+    /// engine for this tree.
+    legacy_fallback: bool,
     /// Engine flags of the whole tree, reused for a spliced subtree.
     skip_projections: bool,
     measure_text: bool,
@@ -308,7 +316,9 @@ fn rebuild(
         .collect::<Vec<_>>();
     let snaps = write_rects(&flat, &results.layout_cache, &results.text_fragments);
     let width_memos = memos_for_tree(&component, layout_gen, viewport_w, viewport_h, snaps);
-    let splice_ok = splice::tree_is_spliceable(&component);
+    let (splice_ok, has_positioned) = splice::tree_splice_flags(&component);
+    let legacy_fallback =
+        crate::layout_ng::mode() == crate::layout_ng::Mode::On && engine.tree_valid();
     let skip_projections = can_skip_projections(&component);
     let measure_text = needs_text_metric(&component);
     drop(flat);
@@ -316,6 +326,8 @@ fn rebuild(
         drain_epoch,
         sheet_generation: w3cos_dom::stylesheet::generation(),
         splice_ok,
+        has_positioned,
+        legacy_fallback,
         skip_projections,
         measure_text,
         node_ids_stale: false,
