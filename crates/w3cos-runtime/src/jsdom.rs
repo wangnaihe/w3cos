@@ -20973,6 +20973,7 @@ fn build_window_value() -> Value {
         drain_microtasks,
         tick_timers,
         next_timer_deadline,
+        run_task: run_worker_task,
     });
     // Native-module replacements for Node glue (`@vscode/sqlite3`,
     // `@parcel/watcher`).
@@ -23140,6 +23141,16 @@ pub fn binding_table_stats() -> Vec<(&'static str, u64)> {
         ("raf_queue", len(&RAF_QUEUE, |t| t.len())),
         ("microtasks", len(&MICROTASKS, |t| t.len())),
     ]
+}
+
+/// A worker-loop macrotask (`parentPort` message delivery): an exception is
+/// handled exactly like a timer callback's (see [`tick_timers`]).
+fn run_worker_task(callback: &Value) {
+    if let Err(exception) = w3cos_core::catch_js(|| callback.call(Value::Undefined, Vec::new())) {
+        if !report_uncaught_callback_exception(callback, exception.clone()) {
+            std::panic::panic_any(w3cos_core::PanicValue(exception));
+        }
+    }
 }
 
 pub fn tick_timers() -> usize {

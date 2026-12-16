@@ -120,7 +120,9 @@ function receiveMessageOnPort(port) {
   return { message: clone.deserialize(port._queue.shift()) };
 }
 
-// `parentPort` inside a worker: messages come from the host queue.
+// `parentPort` inside a worker: messages come from the host queue. The
+// worker's event loop blocks until one arrives and then calls `_poll` as a
+// macrotask (`workerParentListen`), so an idle worker does not poll.
 class ParentPort extends MessagePort {
   postMessage(value, transferList) {
     checkTransfer(transferList);
@@ -128,6 +130,24 @@ class ParentPort extends MessagePort {
     host.workerParentPost(clone.serialize(value));
   }
   _schedule() {}
+  start() {
+    if (this._started || this._closed) return;
+    this._started = true;
+    this._listen();
+  }
+  _listen() {
+    host.workerParentListen(() => { this._poll(); }, this._pollRef !== false);
+  }
+  ref() {
+    this._pollRef = true;
+    if (this._started && !this._closed) this._listen();
+    return this;
+  }
+  unref() {
+    this._pollRef = false;
+    if (this._started && !this._closed) this._listen();
+    return this;
+  }
   _poll() {
     if (this._closed) return false;
     const messages = host.workerParentPoll();
@@ -137,7 +157,7 @@ class ParentPort extends MessagePort {
   close() {
     if (this._closed) return;
     this._closed = true;
-    poll.remove(this);
+    host.workerParentListen(null, false);
     setImmediate(() => this.emit('close'));
   }
 }

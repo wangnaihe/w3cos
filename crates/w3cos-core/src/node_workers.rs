@@ -13,8 +13,8 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::Value;
 use crate::node_host::{arg, define};
@@ -29,6 +29,9 @@ pub struct EventLoopHooks {
     pub drain_microtasks: fn() -> usize,
     pub tick_timers: fn() -> usize,
     pub next_timer_deadline: fn() -> Option<Instant>,
+    /// Runs one macrotask callback with the runtime's uncaught-exception
+    /// reporting (as for a timer callback).
+    pub run_task: fn(&Value),
 }
 
 static EVENT_LOOP: OnceLock<EventLoopHooks> = OnceLock::new();
@@ -113,6 +116,10 @@ static NEXT_THREAD_ID: AtomicU32 = AtomicU32::new(1);
 /// Everything one worker shares with its parent.
 struct Shared {
     to_child: Mutex<VecDeque<String>>,
+    /// Signalled (under the `to_child` lock) when a message is queued for the
+    /// worker or the worker is asked to stop, so an idle worker thread blocks
+    /// until there is work instead of polling.
+    wake: Condvar,
     to_parent: Mutex<VecDeque<ParentEvent>>,
     stop: AtomicBool,
     exit_code: Mutex<Option<i32>>,
@@ -140,6 +147,33 @@ struct Context {
 thread_local! {
     static CHILDREN: RefCell<HashMap<u32, Arc<Shared>>> = RefCell::new(HashMap::new());
     static CONTEXT: RefCell<Option<Context>> = const { RefCell::new(None) };
+    /// The worker's started `parentPort`: the callback that delivers queued
+    /// parent messages, and whether the port keeps the worker alive.
+    static PARENT_LISTENER: RefCell<Option<(Value, bool)>> = const { RefCell::new(None) };
+}
+
+/// Deliver queued parent messages to the started `parentPort` as one
+/// macrotask. Returns whether a delivery ran.
+fn deliver_parent_messages(shared: &Shared, hooks: EventLoopHooks) -> bool {
+    let Some(listener) =
+        PARENT_LISTENER.with(|slot| slot.borrow().as_ref().map(|(f, _)| f.clone()))
+    else {
+        return false;
+    };
+    if shared.to_child.lock().unwrap().is_empty() {
+        return false;
+    }
+    (hooks.run_task)(&listener);
+    true
+}
+
+/// Whether a started, referenced `parentPort` keeps the worker alive.
+fn parent_port_keeps_alive() -> bool {
+    PARENT_LISTENER.with(|slot| slot.borrow().as_ref().is_some_and(|(_, keep)| *keep))
+}
+
+fn parent_port_listening() -> bool {
+    PARENT_LISTENER.with(|slot| slot.borrow().is_some())
 }
 
 /// Payload of the unwinding `process.exit()` inside a worker: not a JS
@@ -183,18 +217,33 @@ fn run_worker(context: Context) {
             if shared.stop.load(Ordering::SeqCst) {
                 break;
             }
-            let ran = (hooks.drain_microtasks)() + (hooks.tick_timers)();
+            let mut ran = (hooks.drain_microtasks)() + (hooks.tick_timers)();
+            if deliver_parent_messages(&shared, hooks) {
+                ran += 1 + (hooks.drain_microtasks)();
+            }
             if ran > 0 {
                 continue;
             }
-            match (hooks.next_timer_deadline)() {
+            let deadline = (hooks.next_timer_deadline)();
+            if deadline.is_none() && !parent_port_keeps_alive() {
+                break;
+            }
+            // Block until the next timer is due, a parent message arrives for a
+            // listening `parentPort`, or `terminate()`: `workerPost` and
+            // `workerTerminate` signal `wake` under the queue lock, so no
+            // wakeup is lost between the checks above and the wait.
+            let listening = parent_port_listening();
+            let queue = shared.to_child.lock().unwrap();
+            let idle = |queue: &mut VecDeque<String>| {
+                !shared.stop.load(Ordering::SeqCst) && (queue.is_empty() || !listening)
+            };
+            let _queue = match deadline {
                 Some(at) => {
                     let wait = at.saturating_duration_since(Instant::now());
-                    // Wake up regularly so `terminate()` is observed.
-                    std::thread::sleep(wait.min(Duration::from_millis(5)));
+                    shared.wake.wait_timeout_while(queue, wait, idle).unwrap().0
                 }
-                None => break,
-            }
+                None => shared.wake.wait_while(queue, idle).unwrap(),
+            };
         }
     }));
     let code = match outcome {
@@ -228,6 +277,7 @@ fn run_worker(context: Context) {
         code
     };
     push_parent(&shared, ParentEvent::Exit(code));
+    PARENT_LISTENER.with(|slot| slot.borrow_mut().take());
     CONTEXT.with(|slot| slot.borrow_mut().take());
 }
 
@@ -274,6 +324,7 @@ pub(crate) fn install(host: &Value) {
         }
         let shared = Arc::new(Shared {
             to_child: Mutex::new(VecDeque::new()),
+            wake: Condvar::new(),
             to_parent: Mutex::new(VecDeque::new()),
             stop: AtomicBool::new(false),
             exit_code: Mutex::new(None),
@@ -362,6 +413,7 @@ pub(crate) fn install(host: &Value) {
                 .lock()
                 .unwrap()
                 .push_back(arg(&args, 1).to_js_string());
+            shared.wake.notify_all();
         }
         Value::Undefined
     });
@@ -369,6 +421,8 @@ pub(crate) fn install(host: &Value) {
         let id = arg(&args, 0).to_number() as u32;
         if let Some(shared) = child(id) {
             shared.stop.store(true, Ordering::SeqCst);
+            let _queue = shared.to_child.lock().unwrap();
+            shared.wake.notify_all();
         }
         Value::Undefined
     });
@@ -404,6 +458,19 @@ pub(crate) fn install(host: &Value) {
                 );
             }
         });
+        Value::Undefined
+    });
+    // workerParentListen(callback | null, keepAlive): the started `parentPort`
+    // (`null` once closed). The worker loop calls `callback` as a macrotask
+    // when parent messages are queued.
+    define(host, "workerParentListen", |args| {
+        let callback = arg(&args, 0);
+        let listener = if callback.as_function().is_some() {
+            Some((callback, arg(&args, 1).to_bool()))
+        } else {
+            None
+        };
+        PARENT_LISTENER.with(|slot| *slot.borrow_mut() = listener);
         Value::Undefined
     });
     // workerParentPoll() -> messages[] (empty once the worker is stopping)
