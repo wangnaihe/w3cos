@@ -58,15 +58,88 @@ impl BrandSet {
     }
 }
 
+/// Private elements keyed by (brand, name). Boxed on first insert: most
+/// rare records (a private brand, a non-enumerable key) never hold one.
+#[derive(Clone, Default)]
+pub(crate) struct PrivateElements(Option<Box<FastMap<(u64, String), PrivateElement>>>);
+
+impl PrivateElements {
+    pub(crate) fn get(&self, key: &(u64, String)) -> Option<&PrivateElement> {
+        self.0.as_ref()?.get(key)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        key: (u64, String),
+        element: PrivateElement,
+    ) -> Option<PrivateElement> {
+        self.0
+            .get_or_insert_with(Default::default)
+            .insert(key, element)
+    }
+
+    pub(crate) fn remove(&mut self, key: &(u64, String)) -> Option<PrivateElement> {
+        self.0.as_mut()?.remove(key)
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.0.as_ref().map_or(0, |map| map.capacity())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&(u64, String), &PrivateElement)> {
+        self.0.iter().flat_map(|map| map.iter())
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &(u64, String)> {
+        self.iter().map(|(key, _)| key)
+    }
+
+    fn boxed_bytes(&self) -> usize {
+        self.0.as_ref().map_or(0, |_| {
+            std::mem::size_of::<FastMap<(u64, String), PrivateElement>>()
+        })
+    }
+}
+
+/// Own keys marked non-enumerable, boxed on first insert.
+#[derive(Clone, Default)]
+pub(crate) struct KeySet(Option<Box<FastSet<String>>>);
+
+impl KeySet {
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        self.0.as_ref().is_some_and(|set| set.contains(key))
+    }
+
+    pub(crate) fn insert(&mut self, key: String) -> bool {
+        self.0.get_or_insert_with(Default::default).insert(key)
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        self.0.as_mut().is_some_and(|set| set.remove(key))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.as_ref().is_none_or(|set| set.is_empty())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
+        self.0.iter().flat_map(|set| set.iter())
+    }
+
+    fn boxed_bytes(&self) -> usize {
+        self.0
+            .as_ref()
+            .map_or(0, |_| std::mem::size_of::<FastSet<String>>())
+    }
+}
+
 /// Rare class / private / enumerability state. Almost every ordinary object
 /// never touches these; they live behind [`JsObject::rare`] so empty objects
-/// stay slab-dense.
+/// stay slab-dense. The record itself is kept small (one 64-byte block)
+/// because most rare objects only carry a private brand, a non-enumerable key; construction-time, proxy and call-slot state lives
+/// in a second box ([`ColdRareData`]) that those objects never allocate.
 #[derive(Clone, Default)]
 pub(crate) struct RareObjectData {
-    /// Derived-class instance initializers waiting for their corresponding
-    /// `super(...)` call to return. This is internal execution state, not an
-    /// observable JavaScript property.
-    pub(crate) pending_class_initializers: Vec<(u64, Value, Value)>,
     /// Opaque class brands and private elements are intentionally kept out of
     /// `properties`, so proxy traps and reflection cannot observe them.
     /// Brand ids start at 1, so `NonZeroU64` keeps this one word.
@@ -74,17 +147,47 @@ pub(crate) struct RareObjectData {
     /// Usually one brand per class in the instance's chain, so a short
     /// vector instead of a `HashSet` (no hasher state, no bucket table).
     pub(crate) private_brands: BrandSet,
-    pub(crate) private_elements: FastMap<(u64, String), PrivateElement>,
+    pub(crate) private_elements: PrivateElements,
     /// Own keys that are not enumerable. Ordinary data properties default to
     /// enumerable; `Object.defineProperty` can clear the flag so `for-in` and
     /// `CopyDataProperties` skip them, matching ECMAScript.
-    non_enumerable: FastSet<String>,
+    non_enumerable: KeySet,
+    /// Construction / proxy / call-slot state; see [`ColdRareData`].
+    pub(crate) cold: Option<Box<ColdRareData>>,
+}
+
+/// The rarest part of [`RareObjectData`]: transient construction state, the
+/// proxy trap table and the call slot.
+#[derive(Clone, Default)]
+pub(crate) struct ColdRareData {
+    /// Derived-class instance initializers waiting for their corresponding
+    /// `super(...)` call to return. This is internal execution state, not an
+    /// observable JavaScript property.
+    pub(crate) pending_class_initializers: Vec<(u64, Value, Value)>,
     /// Proxy trap table (`new Proxy`). Almost no object has one, so it lives
     /// here instead of costing every page-arena object slot a word.
     pub(crate) proxy_handler: Option<Box<ProxyHandler>>,
     /// Makes the object callable (a JS class / constructor): `Value::call`
     /// on an object with a call slot invokes it. Rare, like the proxy.
     pub(crate) call_slot: Option<Rc<FunctionData>>,
+}
+
+impl RareObjectData {
+    #[inline]
+    pub(crate) fn cold(&self) -> Option<&ColdRareData> {
+        self.cold.as_deref()
+    }
+
+    pub(crate) fn cold_mut(&mut self) -> &mut ColdRareData {
+        self.cold.get_or_insert_with(Default::default)
+    }
+
+    fn with_cold(cold: ColdRareData) -> Self {
+        Self {
+            cold: Some(Box::new(cold)),
+            ..Self::default()
+        }
+    }
 }
 
 /// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
@@ -173,10 +276,10 @@ impl JsObject {
         let object = Self {
             properties,
             prototype: None,
-            rare: Some(Box::new(RareObjectData {
+            rare: Some(Box::new(RareObjectData::with_cold(ColdRareData {
                 proxy_handler: Some(Box::new(handler)),
-                ..RareObjectData::default()
-            })),
+                ..ColdRareData::default()
+            }))),
             heap_allocation,
         };
         object.set_has_getter_properties(has_getter_properties);
@@ -215,10 +318,10 @@ impl JsObject {
         let object = Self {
             properties,
             prototype: None,
-            rare: Some(Box::new(RareObjectData {
+            rare: Some(Box::new(RareObjectData::with_cold(ColdRareData {
                 call_slot: Some(call),
-                ..RareObjectData::default()
-            })),
+                ..ColdRareData::default()
+            }))),
             heap_allocation,
         };
         object.set_has_getter_properties(has_getter_properties);
@@ -228,18 +331,18 @@ impl JsObject {
 
     /// The call slot, if this object is callable.
     pub fn call_slot(&self) -> Option<&Rc<FunctionData>> {
-        self.rare.as_ref()?.call_slot.as_ref()
+        self.rare.as_ref()?.cold()?.call_slot.as_ref()
     }
 
     /// The proxy handler, if this object is a proxy.
     #[inline]
     pub(crate) fn proxy_handler(&self) -> Option<&ProxyHandler> {
-        self.rare.as_ref()?.proxy_handler.as_deref()
+        self.rare.as_ref()?.cold()?.proxy_handler.as_deref()
     }
 
     /// Install a proxy handler (`new Proxy` / host proxy wrappers).
     pub(crate) fn set_proxy_handler(&mut self, handler: ProxyHandler) {
-        self.ensure_rare().proxy_handler = Some(Box::new(handler));
+        self.ensure_rare().cold_mut().proxy_handler = Some(Box::new(handler));
     }
 
     /// Allocate rare class / private / enumerability state on first use.
@@ -643,10 +746,13 @@ impl JsObject {
         let property_bytes = self.properties.heap_bytes();
         let mut rare_bytes = 0usize;
         if let Some(rare) = self.rare.as_ref() {
-            let pending_bytes = rare
-                .pending_class_initializers
-                .capacity()
-                .saturating_mul(std::mem::size_of::<(u64, Value, Value)>());
+            let pending_bytes = rare.cold().map_or(0, |cold| {
+                std::mem::size_of::<ColdRareData>().saturating_add(
+                    cold.pending_class_initializers
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(u64, Value, Value)>()),
+                )
+            });
             let private_brand_bytes = rare
                 .private_brands
                 .capacity()
@@ -655,6 +761,7 @@ impl JsObject {
                 .private_elements
                 .capacity()
                 .saturating_mul(std::mem::size_of::<((u64, String), PrivateElement)>())
+                .saturating_add(rare.private_elements.boxed_bytes())
                 .saturating_add(
                     rare.private_elements
                         .keys()
@@ -665,7 +772,7 @@ impl JsObject {
                 .non_enumerable
                 .iter()
                 .map(|key| key.capacity())
-                .fold(0usize, usize::saturating_add);
+                .fold(rare.non_enumerable.boxed_bytes(), usize::saturating_add);
             rare_bytes = std::mem::size_of::<RareObjectData>()
                 .saturating_add(pending_bytes)
                 .saturating_add(private_brand_bytes)
@@ -684,13 +791,19 @@ impl JsObject {
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let rare = self.rare.as_ref().map(|rare| {
             Box::new(RareObjectData {
-                pending_class_initializers: Vec::new(),
                 class_brand: rare.class_brand,
                 private_brands: BrandSet::default(),
-                private_elements: FastMap::default(),
+                private_elements: PrivateElements::default(),
                 non_enumerable: rare.non_enumerable.clone(),
-                proxy_handler: None,
-                call_slot: rare.call_slot.clone(),
+                cold: rare
+                    .cold()
+                    .and_then(|cold| cold.call_slot.clone())
+                    .map(|call| {
+                        Box::new(ColdRareData {
+                            call_slot: Some(call),
+                            ..ColdRareData::default()
+                        })
+                    }),
             })
         });
         let clone = Self {
@@ -713,6 +826,37 @@ impl Default for JsObject {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn brand_only_rare_records_stay_small() {
+        // Private-brand / non-enumerable records must not pay for
+        // construction, proxy or call-slot state (one 64-byte block).
+        let size = std::mem::size_of::<RareObjectData>();
+        assert!(size <= 64, "RareObjectData grew to {size} bytes");
+        let mut obj = JsObject::new();
+        obj.ensure_rare().private_brands.insert(5);
+        obj.ensure_rare()
+            .non_enumerable
+            .insert("hidden".to_string());
+        let rare = obj.rare.as_ref().unwrap();
+        assert!(
+            rare.cold.is_none(),
+            "brand-only objects allocate no cold record"
+        );
+        assert!(rare.private_brands.contains(&5));
+        assert!(rare.non_enumerable.contains("hidden") && !rare.non_enumerable.contains("shown"));
+        let rare = obj.rare.as_mut().unwrap();
+        assert!(rare.private_elements.get(&(5, "x".into())).is_none());
+        rare.private_elements
+            .insert((5, "x".into()), PrivateElement::Field(Value::Number(1.0)));
+        assert!(matches!(
+            rare.private_elements.get(&(5, "x".into())),
+            Some(PrivateElement::Field(_))
+        ));
+        assert_eq!(rare.private_elements.keys().count(), 1);
+        assert!(rare.private_elements.remove(&(5, "x".into())).is_some());
+        assert!(rare.cold.is_none());
+    }
+
     use super::*;
     use crate::proxy::ProxyBuilder;
 

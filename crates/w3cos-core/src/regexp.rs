@@ -622,10 +622,85 @@ fn translate_javascript_escapes(source: &str) -> String {
 /// per-object state live on the JS RegExp object, not here.
 static REGEX_CACHE: LazyLock<Mutex<RegexCache>> = LazyLock::new(Default::default);
 
-type RegexCache = HashMap<(String, String), Option<Arc<Regex>>>;
+type RegexKey = (String, String);
 
-/// Compiled-regex cache entries kept process-wide before the cache is reset.
-const REGEX_CACHE_LIMIT: usize = 8192;
+/// Compiled-regex cache entries kept process-wide. A compiled Unicode program
+/// (delegate NFAs, prefilters, per-thread search caches) is often hundreds
+/// of KiB, so the cache is bounded by recency instead of holding every
+/// pattern a long session ever ran: when full, the least recently used
+/// quarter is dropped (a dropped pattern simply recompiles on its next use).
+const REGEX_CACHE_LIMIT: usize = 2048;
+
+struct RegexCacheEntry {
+    program: Option<Arc<Regex>>,
+    last_used: u64,
+}
+
+/// `(source, flags)` -> compiled program (`None`: the pattern is invalid),
+/// with a use clock for least-recently-used eviction.
+#[derive(Default)]
+struct RegexCache {
+    entries: HashMap<RegexKey, RegexCacheEntry>,
+    clock: u64,
+}
+
+impl RegexCache {
+    fn get(&mut self, key: &RegexKey) -> Option<Option<Arc<Regex>>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used = clock;
+            entry.program.clone()
+        })
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &RegexKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Inserts `program` unless another thread already did; returns the
+    /// cached program either way.
+    fn insert(&mut self, key: RegexKey, program: Option<Arc<Regex>>) -> Option<Arc<Regex>> {
+        self.insert_bounded(key, program, REGEX_CACHE_LIMIT)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: RegexKey,
+        program: Option<Arc<Regex>>,
+        limit: usize,
+    ) -> Option<Arc<Regex>> {
+        if !self.entries.contains_key(&key) && self.entries.len() >= limit {
+            self.evict_least_recent(limit / 4);
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.entry(key).or_insert(RegexCacheEntry {
+            program,
+            last_used: clock,
+        });
+        entry.last_used = clock;
+        entry.program.clone()
+    }
+
+    /// Drops the `count` (at least one) least recently used entries.
+    fn evict_least_recent(&mut self, count: usize) {
+        let count = count.clamp(1, self.entries.len().max(1));
+        let mut ages: Vec<u64> = self.entries.values().map(|entry| entry.last_used).collect();
+        if ages.is_empty() {
+            return;
+        }
+        let (_, cutoff, _) = ages.select_nth_unstable(count - 1);
+        let cutoff = *cutoff;
+        // Use stamps are unique, so this drops exactly `count` entries.
+        self.entries.retain(|_, entry| entry.last_used > cutoff);
+    }
+}
 
 const _: () = {
     const fn shareable<T: Send + Sync>() {}
@@ -651,15 +726,11 @@ fn regex_cache() -> MutexGuard<'static, RegexCache> {
 /// the first insert wins and both get that program.
 fn build_regex(source: &str, flags: &str) -> Option<Arc<Regex>> {
     let key = (source.to_string(), flags.to_string());
-    if let Some(hit) = regex_cache().get(&key).cloned() {
+    if let Some(hit) = regex_cache().get(&key) {
         return hit;
     }
     let built = build_regex_uncached(source, flags).map(Arc::new);
-    let mut cache = regex_cache();
-    if cache.len() >= REGEX_CACHE_LIMIT {
-        cache.clear();
-    }
-    cache.entry(key).or_insert(built).clone()
+    regex_cache().insert(key, built)
 }
 
 fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
@@ -773,6 +844,42 @@ fn utf16_offset_to_byte(input: &str, offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_cache_evicts_least_recently_used() {
+        let mut cache = RegexCache::default();
+        let key = |i: usize| (format!("p{i}"), String::new());
+        for i in 0..8 {
+            cache.insert_bounded(key(i), None, 8);
+        }
+        // Touch the oldest entries so the next-oldest are evicted instead.
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_some());
+        cache.insert_bounded(key(8), None, 8);
+        assert_eq!(cache.len(), 7, "a quarter of the limit is dropped");
+        assert!(cache.contains_key(&key(0)) && cache.contains_key(&key(1)));
+        assert!(!cache.contains_key(&key(2)) && !cache.contains_key(&key(3)));
+        assert!(cache.contains_key(&key(8)));
+        // Re-inserting an existing key never evicts.
+        for i in 9..12 {
+            cache.insert_bounded(key(i), None, 8);
+        }
+        assert!(cache.len() <= 8);
+        let before = cache.len();
+        cache.insert_bounded(key(11), None, 8);
+        assert_eq!(cache.len(), before);
+    }
+
+    #[test]
+    fn regex_cache_stays_bounded() {
+        for i in 0..(REGEX_CACHE_LIMIT + 16) {
+            build_regex(&format!("bounded-probe-{i}"), "");
+        }
+        assert!(regex_cache().len() <= REGEX_CACHE_LIMIT);
+        // Recently used programs survive eviction.
+        let last = format!("bounded-probe-{}", REGEX_CACHE_LIMIT + 15);
+        assert!(regex_cache().contains_key(&(last, String::new())));
+    }
 
     #[test]
     fn repeated_builds_share_one_compiled_program() {
