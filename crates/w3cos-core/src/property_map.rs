@@ -141,9 +141,11 @@ impl Drop for KeyBuf {
     }
 }
 
+/// Most shapes have zero or one child, so the list grows one slot at a time
+/// while small and the (rare) hash form is boxed to keep `Shape` compact.
 enum Transitions {
     Few(Vec<(JsString, Rc<Shape>)>),
-    Many(FastMap<JsString, Rc<Shape>>),
+    Many(Box<FastMap<JsString, Rc<Shape>>>),
 }
 
 /// A hidden class: an ordered own-key list shared by many objects.
@@ -152,9 +154,11 @@ pub(crate) struct Shape {
     /// Insertion-ordered own keys are `key_buf[..key_len]`; slot `i` of an
     /// object holds key `i`. The buffer may be shared with descendants.
     key_buf: Rc<KeyBuf>,
-    key_len: usize,
+    /// At most [`MAX_SHAPE_KEYS`]; `u32` packs it next to `id`.
+    key_len: u32,
     /// Key -> slot for shapes wider than [`LINEAR_SCAN`], built on first use.
-    index: OnceCell<FastMap<JsString, u32>>,
+    /// Boxed: few shapes ever build one, and every shape pays the inline size.
+    index: OnceCell<Box<FastMap<JsString, u32>>>,
     /// Linear lookups served while `index` is still unbuilt.
     linear_scans: Cell<u8>,
     /// Any key is a canonical array index (enumeration must reorder).
@@ -181,12 +185,12 @@ impl Shape {
     /// Insertion-ordered own keys.
     #[inline]
     pub(crate) fn keys(&self) -> &[JsString] {
-        self.key_buf.prefix(self.key_len)
+        self.key_buf.prefix(self.key_len as usize)
     }
 
     #[inline]
     pub(crate) fn lookup(&self, key: &str) -> Option<usize> {
-        if self.key_len <= LINEAR_SCAN {
+        if self.key_len as usize <= LINEAR_SCAN {
             return self.linear_lookup(key);
         }
         if let Some(index) = self.index.get() {
@@ -208,11 +212,13 @@ impl Shape {
         }
         self.index
             .get_or_init(|| {
-                self.keys()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, k)| (k.clone(), i as u32))
-                    .collect()
+                Box::new(
+                    self.keys()
+                        .iter()
+                        .enumerate()
+                        .map(|(i, k)| (k.clone(), i as u32))
+                        .collect(),
+                )
             })
             .get(key)
             .map(|&i| i as usize)
@@ -249,7 +255,7 @@ impl Shape {
                 return found;
             }
         }
-        if self.key_len >= MAX_SHAPE_KEYS {
+        if self.key_len as usize >= MAX_SHAPE_KEYS {
             return None;
         }
         let count = SHAPE_COUNT.with(|count| {
@@ -263,12 +269,12 @@ impl Shape {
         let key = JsString::heap(key);
         // Extend this chain's buffer when this shape is its tip; otherwise
         // (a branch, or a full buffer) copy the prefix into a new one.
-        let shares =
-            self.key_buf.len.get() == self.key_len && self.key_buf.try_push(key.clone()).is_ok();
+        let shares = self.key_buf.len.get() == self.key_len as usize
+            && self.key_buf.try_push(key.clone()).is_ok();
         let key_buf = if shares {
             Rc::clone(&self.key_buf)
         } else {
-            let capacity = (self.key_len + 1)
+            let capacity = (self.key_len as usize + 1)
                 .next_power_of_two()
                 .clamp(4, MAX_SHAPE_KEYS);
             let buf = KeyBuf::with_prefix(self.keys(), capacity);
@@ -289,10 +295,15 @@ impl Shape {
         let mut transitions = self.transitions.borrow_mut();
         match &mut *transitions {
             Transitions::Few(list) => {
+                // Grow 1, 2, 4, 8 instead of `Vec`'s minimum of four: a
+                // chain shape almost always gets exactly one child.
+                if list.len() == list.capacity() {
+                    list.reserve_exact(list.len().max(1));
+                }
                 list.push((key, Rc::clone(&child)));
                 if list.len() > LINEAR_TRANSITIONS {
                     let map = std::mem::take(list).into_iter().collect();
-                    *transitions = Transitions::Many(map);
+                    *transitions = Transitions::Many(Box::new(map));
                 }
             }
             Transitions::Many(map) => {
@@ -1081,6 +1092,29 @@ impl<'a> Iterator for PropertyMapKeys<'a> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shapes_stay_compact() {
+        // id and key_len share a word; the key index and the hashed
+        // transition table are boxed because few shapes ever build them.
+        let size = std::mem::size_of::<Shape>();
+        assert!(size <= 64, "Shape grew to {size} bytes");
+        let root = root_shape();
+        let child = root.transition("compact-probe-a").unwrap();
+        let grandchild = child.transition("compact-probe-b").unwrap();
+        // A chain shape with a single child holds a one-slot list.
+        match &*child.transitions.borrow() {
+            Transitions::Few(list) => assert_eq!((list.len(), list.capacity()), (1, 1)),
+            Transitions::Many(_) => panic!("one child stays a list"),
+        }
+        assert_eq!(grandchild.keys().len(), 2);
+        let sibling = child.transition("compact-probe-c").unwrap();
+        assert!(!Rc::ptr_eq(&sibling, &grandchild));
+        assert_eq!(
+            child.transition("compact-probe-b").map(|s| s.id),
+            Some(grandchild.id)
+        );
+    }
+
     use super::*;
 
     fn keys(map: &PropertyMap) -> Vec<String> {
