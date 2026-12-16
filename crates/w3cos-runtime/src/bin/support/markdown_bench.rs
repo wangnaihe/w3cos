@@ -104,9 +104,9 @@ fn rgba_hash(bytes: &[u8]) -> u64 {
 
 fn run(phase: Phase, messages: usize, updates: usize) -> String {
     use std::fmt::Write;
+    jsdom::reset_bridge();
     dom::reset_document();
     stylesheet::clear_rules();
-    incremental_layout::invalidate();
     jsdom::set_viewport(f64::from(W), f64::from(H));
     let document = jsdom::document_value();
     let body = document.get_property("body");
@@ -217,11 +217,34 @@ pub(super) fn full(phase: Phase) -> String {
     run(phase, FULL_MESSAGES, FULL_UPDATES) + "\n"
 }
 
+pub(super) fn smoke_child(phase: Phase) -> String {
+    run(phase, 16, 3)
+}
+
 pub(super) fn smoke() -> String {
+    let exe = env::current_exe().expect("current exe");
+    let launch = |phase: Phase| {
+        let name = phase.name();
+        // A new process isolates the document, JS bridge, viewport, and
+        // paint caches. Resetting just the DOM leaves stale host values.
+        let out = Command::new(&exe)
+            .arg("--child")
+            .arg(format!("markdown-{name}"))
+            .env("RUST_BACKTRACE", "1")
+            .output()
+            .expect("launch markdown smoke child");
+        assert!(
+            out.status.success(),
+            "markdown {name} smoke failed: {}",
+            String::from_utf8_lossy(&out.stderr),
+        );
+        let payload = String::from_utf8(out.stdout).expect("markdown smoke JSON");
+        payload.trim().to_owned()
+    };
     format!(
         "{{\"geometry\":{},\"paint\":{},\"scroll\":{}}}",
-        run(Phase::Geometry, 16, 3),
-        run(Phase::Paint, 16, 3),
-        run(Phase::Scroll, 16, 3),
+        launch(Phase::Geometry),
+        launch(Phase::Paint),
+        launch(Phase::Scroll),
     )
 }

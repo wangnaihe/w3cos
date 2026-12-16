@@ -51,6 +51,11 @@ fn main() {
                 let scenario = args.next().unwrap_or_else(|| "startup".to_string());
                 if scenario == "startup" {
                     run_startup_child();
+                } else if let Some(phase) = scenario
+                    .strip_prefix("markdown-")
+                    .and_then(markdown_bench::Phase::parse)
+                {
+                    println!("{}", markdown_bench::smoke_child(phase));
                 } else {
                     eprintln!("unknown child scenario {scenario}");
                     std::process::exit(2);
