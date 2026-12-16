@@ -14,8 +14,9 @@ gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
 
-def synthetic_report():
+def synthetic_report(mode="off"):
     report = {
+        "layout_ng": mode,
         "style_layout": {"nodes": 8201, "median_us": 100},
         "paint_scroll": {"rows": 240, "first_us": 10, "checksum": 123, "checksum_frames": 3},
         "host_calls": {"median_ns_per_call": 1},
@@ -33,6 +34,15 @@ def synthetic_report():
             dimension = "height" if name == "text" else "width"
             edit.update({f"before_{dimension}": 10, f"after_{dimension}": 20})
         report[f"incremental_{name}"] = edit
+    report["markdown_chat_smoke"] = {
+        phase: {
+            "fixture": "markdown-chat-v1", "phase": phase, "history": 16,
+            "updates": 3, "requested_layout_mode": mode,
+            "samples_ns": [1, 3, 2], "median_ns": 2,
+            "initial_y": -20, "final_y": 40, "flushes": [{}, {}, {}], "changed_frames": 3,
+        }
+        for phase in ("geometry", "paint", "scroll")
+    }
     return report
 
 
@@ -42,6 +52,23 @@ class RuntimeBenchTests(unittest.TestCase):
         report["harness"] = "w3cos-runtime-bench"
         report["style_layout"]["samples_us"] = [99, 100, 101]
         gate.validate_report(report)
+
+    def test_markdown_missing_lane_no_geometry_change_and_inactive_scroll_fail(self):
+        for phase, field, value in (
+            ("geometry", "final_y", -20),
+            ("paint", "phase", "scroll"),
+            ("scroll", "changed_frames", 0),
+            ("scroll", "samples_ns", [1, 2]),
+        ):
+            with self.subTest(phase=phase, field=field):
+                report = synthetic_report()
+                report["markdown_chat_smoke"][phase][field] = value
+                with self.assertRaises(gate.InvalidReport):
+                    gate.validate_report(report)
+        report = synthetic_report()
+        del report["markdown_chat_smoke"]["paint"]
+        with self.assertRaises(gate.InvalidReport):
+            gate.validate_report(report)
 
     def test_bad_timing_values_in_every_section(self):
         fields = [("style_layout", "median_us"), ("paint_scroll", "first_us"),
@@ -86,39 +113,33 @@ class RuntimeBenchTests(unittest.TestCase):
                 gate.validate_report(report)
 
     def test_ng_on_column_flex_keeps_the_subtree(self):
-        report = synthetic_report()
-        report["layout_ng"] = "on"
+        report = synthetic_report("on")
         gate.validate_report(report)
 
     def test_ng_on_rejects_a_whole_tree_rebuild(self):
-        report = synthetic_report()
-        report["layout_ng"] = "on"
+        report = synthetic_report("on")
         nodes = report["style_layout"]["nodes"]
         report["incremental_width"].update(kind="rebuild", solved_nodes=nodes)
         with self.assertRaises(gate.InvalidReport):
             gate.validate_report(report)
-        report = synthetic_report()
-        report["layout_ng"] = "on"
+        report = synthetic_report("on")
         report["incremental_background"]["kind"] = "rebuild"
         with self.assertRaises(gate.InvalidReport):
             gate.validate_report(report)
-        report = synthetic_report()
-        report["layout_ng"] = "on"
+        report = synthetic_report("on")
         report["incremental_text"].update(kind="retained", solved_nodes=nodes)
         with self.assertRaises(gate.InvalidReport):
             gate.validate_report(report)
 
     def test_off_and_verify_keep_the_subtree_bound(self):
         for mode in ("off", "verify"):
-            report = synthetic_report()
-            report["layout_ng"] = mode
+            report = synthetic_report(mode)
             gate.validate_report(report)
             report["incremental_width"].update(
                 kind="rebuild", solved_nodes=report["style_layout"]["nodes"])
             with self.assertRaises(gate.InvalidReport):
                 gate.validate_report(report)
-            report = synthetic_report()
-            report["layout_ng"] = mode
+            report = synthetic_report(mode)
             report["incremental_background"]["kind"] = "rebuild"
             with self.assertRaises(gate.InvalidReport):
                 gate.validate_report(report)
@@ -183,6 +204,8 @@ class RuntimeBenchTests(unittest.TestCase):
         with self.assertRaises(gate.InvalidReport):
             gate.expect_legacy_checksums(report)
         report["layout_ng"] = "on"
+        for lane in report["markdown_chat_smoke"].values():
+            lane["requested_layout_mode"] = "on"
         report["style_layout"]["layout_checksum"] = 18294915160932
         report["startup"] = {
             "wall_us": 10,
@@ -193,6 +216,8 @@ class RuntimeBenchTests(unittest.TestCase):
         with self.assertRaises(gate.InvalidReport):
             gate.expect_legacy_checksums(report)
         report["layout_ng"] = "off"
+        for lane in report["markdown_chat_smoke"].values():
+            lane["requested_layout_mode"] = "off"
         gate.validate_report(report)
         gate.expect_legacy_checksums(report)
         report["style_layout"]["layout_checksum"] = 1
@@ -228,6 +253,8 @@ class RuntimeBenchTests(unittest.TestCase):
         )
         report = synthetic_report()
         report["layout_ng"] = "off"
+        for lane in report["markdown_chat_smoke"].values():
+            lane["requested_layout_mode"] = "off"
         report["style_layout"]["layout_checksum"] = 18321946508132
         report["startup"] = {
             "wall_us": 10,

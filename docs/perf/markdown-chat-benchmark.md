@@ -1,0 +1,22 @@
+# Markdown chat benchmark
+
+This is a synthetic, deterministic Markdown-shaped DOM (code blocks, links and list items), not a benchmark of Markdown parsing. Full runs contain 200 historical messages and 25 operations. The default runtime benchmark also runs a 16-history / 3-operation smoke on the same code in CI, with no cross-machine speed threshold.
+
+```sh
+cargo build --profile runtime-bench -p w3cos-runtime --bin w3cos-runtime-bench --no-default-features --features cpu-render
+bench=target/runtime-bench/w3cos-runtime-bench
+"$bench" --markdown-phase geometry --output geometry.json
+"$bench" --markdown-phase paint --output paint.json
+"$bench" --markdown-phase scroll --output scroll.json
+"$bench" --markdown-fixture --output chat.html
+```
+
+- **Geometry:** append text and synchronously read the following block via the public DOM geometry method. No raster work. The block must move.
+- **Paint:** append the same text and produce a CPU RGBA frame without first querying geometry after the edit. This is **append-to-raster**, not isolated paint time, GPU time, or presentation latency.
+- **Scroll:** change only scrollTop (32 ↔ 0) and produce the CPU frame. Assert the read-back offset and a pixel change on every step.
+
+Fixture construction, payload construction, the initial layout/frame and after-sample scans do not enter the per-operation timer. The raw per-operation samples preserve streaming order. The reported mode is the **requested** engine mode; it is not proof of NG selection. Geometry flush kinds show what work the caller did, not which engine supplied it. Do not use this benchmark as a Legacy retirement gate.
+
+The exported HTML uses the same DOM, format, viewport target and payload. In an isolated Chrome profile, load it at 800×600, DPR 1, and use `window.markdownBench`. Call `prepare(phase)` and complete the warm frame before timing. Then call `append(1)` through `append(25)`; in the geometry lane follow each append with `geometry()`. For scrolling use `scroll(1)` through `scroll(25)`, with no append. Browser compositor/presentation should be captured from a separate trace; a screenshot or animation callback is not a direct CPU-raster timer. Match the actual resolved font before comparing timings across engines.
+
+For W3COS A/B, compare the same phase on one machine with equivalent release settings, alternating order and saving raw receipts. On macOS, `/usr/bin/time -l` on the executable measures retired instructions for the full process, including setup and checks. This is not per-step instruction attribution; use each phase's raw wall time for the narrower timing boundary, and record compiler, machine, and binary checksums alongside the samples.
