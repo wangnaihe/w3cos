@@ -1428,9 +1428,26 @@ impl Edges {
         }
     }
 
+    /// Every side a plain px length: no safe-area or keyboard inset can
+    /// apply, so layout's per-item edge reads skip those lookups.
+    fn px_lengths(&self) -> Option<EdgeLengths> {
+        match (self.top, self.right, self.bottom, self.left) {
+            (Spacing::Px(top), Spacing::Px(right), Spacing::Px(bottom), Spacing::Px(left)) => {
+                Some(EdgeLengths {
+                    top: used_box_spacing(top),
+                    right: used_box_spacing(right),
+                    bottom: used_box_spacing(bottom),
+                    left: used_box_spacing(left),
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_lengths_with_style(&self, insets: &SafeAreaInsets, style: &Style) -> EdgeLengths {
         let resolve = |value: Spacing| {
             used_box_spacing(match value {
+                Spacing::Px(value) => value,
                 Spacing::Em(value) => value * style.font_size,
                 Spacing::Ch(value) => value * style.ch_advance(),
                 // A calc() with a zero percentage does not depend on the
@@ -1494,13 +1511,17 @@ impl Style {
     }
 
     pub fn padding_lengths(&self) -> EdgeLengths {
-        self.padding
-            .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        self.padding.px_lengths().unwrap_or_else(|| {
+            self.padding
+                .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        })
     }
 
     pub fn margin_lengths(&self) -> EdgeLengths {
-        self.margin
-            .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        self.margin.px_lengths().unwrap_or_else(|| {
+            self.margin
+                .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        })
     }
 
     pub fn resolved_overflow_x(&self) -> Overflow {
@@ -1524,7 +1545,90 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
-    use super::{Display, Edges, Overflow, Spacing, Style};
+    use super::{CustomProperties, Display, Edges, Overflow, Spacing, Style};
+
+    #[test]
+    fn filtered_lookups_match_the_map() {
+        let mut props = CustomProperties::new();
+        let keys: Vec<String> = (0..64).map(|i| format!("--k{i}")).collect();
+        for (i, key) in keys.iter().enumerate() {
+            if i % 3 == 0 {
+                props.insert(key.clone(), i.to_string());
+            }
+        }
+        props.remove("--k3");
+        for key in keys
+            .iter()
+            .map(String::as_str)
+            .chain(["--w3cos-internal-x", ""])
+        {
+            let unfiltered = props.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+            assert_eq!(props.contains_key(key), unfiltered.is_some(), "{key}");
+            assert_eq!(props.get(key), unfiltered, "{key}");
+        }
+    }
+
+    #[test]
+    fn memo_flags_follow_every_mutation() {
+        let has_url = |props: &CustomProperties| {
+            props.memo_flag(1, |map| map.values().any(|value| value.contains("url(")))
+        };
+        let mut props = CustomProperties::new();
+        assert!(!has_url(&props));
+        props.insert("--bg".into(), "url(a.png)".into());
+        assert!(has_url(&props));
+        // A shared map keeps its answer; the unshared copy recomputes it.
+        let shared = props.clone();
+        props.remove("--bg");
+        assert!(has_url(&shared));
+        assert!(!has_url(&props));
+        props.insert("--through-insert".into(), "url(b)".into());
+        assert!(has_url(&props));
+        props.retain(|_, value| !value.contains("url("));
+        assert!(!has_url(&props));
+        // Slots are independent.
+        props.insert("--x".into(), "1".into());
+        assert!(props.memo_flag(0, |map| map.contains_key("--x")));
+        assert!(!has_url(&props));
+    }
+
+    #[test]
+    fn custom_property_filter_follows_every_mutation() {
+        let mut props = CustomProperties::new();
+        assert!(!props.may_contain("--a"));
+        props.insert("--w3cos-internal-stretch".into(), "1".into());
+        assert!(props.may_contain("--w3cos-internal-stretch"));
+        // A shared map keeps its filter; the unshared copy recomputes it.
+        let shared = props.clone();
+        props.remove("--w3cos-internal-stretch");
+        assert!(shared.may_contain("--w3cos-internal-stretch"));
+        assert!(props.get("--w3cos-internal-stretch").is_none());
+        props.insert("--b".into(), "2".into());
+        assert!(props.may_contain("--b"));
+        props.insert("--through-insert".into(), "3".into());
+        assert!(props.may_contain("--through-insert"));
+        props.retain(|key, _| key != "--b");
+        // Every present key always passes the filter.
+        for key in ["--through-insert", "--w3cos-internal-stretch"] {
+            assert_eq!(
+                props.get(key).is_some(),
+                props.get(key).is_some() && props.may_contain(key)
+            );
+        }
+        assert!(props.may_contain("--through-insert"));
+        // A write onto a shared large map is an overlay; its filter covers
+        // the base and the overlay's own entries, and the base keeps its own.
+        let theme: CustomProperties = (0..200)
+            .map(|i| (format!("--theme-{i}"), i.to_string()))
+            .collect();
+        assert!(theme.may_contain("--theme-7") && !theme.contains_key("--marker"));
+        let mut stamped = theme.clone();
+        stamped.insert("--marker".into(), "1".into());
+        assert!(stamped.contains_key("--marker") && stamped.contains_key("--theme-199"));
+        assert!(!theme.contains_key("--marker"));
+        stamped.remove("--theme-7");
+        assert!(stamped.get("--theme-7").is_none() && theme.get("--theme-7") == Some("7"));
+    }
 
     #[test]
     fn absolute_length_conversion_rounds_only_the_final_pixel_value() {
