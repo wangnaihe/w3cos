@@ -3285,6 +3285,7 @@ impl PaintArtifact {
             return (4, 0, ordinal);
         }
 
+        let atomic_paint_items = crate::layout_ng::mode() != crate::layout_ng::Mode::Off;
         let mut cursor = Some(index);
         while let Some(current) = cursor {
             let current_node = &self.nodes[current];
@@ -3305,6 +3306,13 @@ impl PaintArtifact {
                     Display::InlineBlock | Display::InlineFlex | Display::InlineTable
                 )
             {
+                return (3, 0, ordinal);
+            }
+            if atomic_paint_items && self.is_flex_or_grid_item(current) {
+                // Flex and grid items paint like inline blocks (CSS Flexbox
+                // §5.4, CSS Grid §9.2): each in-flow item paints its whole
+                // subtree atomically in order-modified document order, so a
+                // later item covers an earlier item's overflowing ink.
                 return (3, 0, ordinal);
             }
             if current != index && establishes_stacking_context(current_node) {
@@ -3354,6 +3362,22 @@ impl PaintArtifact {
             1
         };
         (phase, 0, ordinal)
+    }
+}
+
+impl PaintArtifact {
+    /// An in-flow child box of a flex or grid container (grid-lanes boxes
+    /// keep `display: flex` in the computed style).
+    fn is_flex_or_grid_item(&self, index: usize) -> bool {
+        let node = &self.nodes[index];
+        node.style.float == w3cos_std::style::Float::None
+            && node.parent.is_some_and(|parent| {
+                self.nodes[parent].parent.is_some()
+                    && matches!(
+                        self.nodes[parent].style.display,
+                        Display::Flex | Display::Grid | Display::InlineFlex
+                    )
+            })
     }
 }
 
@@ -6523,6 +6547,58 @@ mod tests {
         assert_eq!(artifact.css2_paint_phase(1), 2);
         assert_eq!(artifact.css2_paint_phase(2), 2);
         assert!(artifact.paint_order_key(1) < artifact.paint_order_key(2));
+    }
+
+    #[test]
+    fn grid_and_flex_items_paint_atomically_in_order() {
+        let node = |display, parent| PaintNode {
+            kind: ComponentKind::Box,
+            style: Style {
+                display,
+                ..Style::default()
+            },
+            parent,
+            sticky_counter_signal: None,
+        };
+        let text = |parent| PaintNode {
+            kind: ComponentKind::Text {
+                content: "2".into(),
+            },
+            style: Style {
+                display: Display::Inline,
+                ..Style::default()
+            },
+            parent: Some(parent),
+            sticky_counter_signal: None,
+        };
+        for container in [Display::Grid, Display::Flex] {
+            // root > body > container > [item 3 > text 4, item 5 > text 6]
+            let artifact = PaintArtifact::build(
+                [
+                    node(Display::Block, None),
+                    node(Display::Block, Some(0)),
+                    node(container, Some(1)),
+                    node(Display::Block, Some(2)),
+                    text(3),
+                    node(Display::Block, Some(2)),
+                    text(5),
+                ],
+                &(0..7).map(|index| (rect(0.0), index)).collect::<Vec<_>>(),
+                1,
+            );
+            let atomic = crate::layout_ng::mode() != crate::layout_ng::Mode::Off;
+            // The earlier item's overflowing text is covered by the later
+            // item's background: items paint like inline blocks.
+            assert_eq!(
+                artifact.paint_order_key(4) < artifact.paint_order_key(5),
+                atomic,
+                "{container:?}"
+            );
+            assert!(artifact.paint_order_key(3) < artifact.paint_order_key(4));
+            assert!(artifact.paint_order_key(5) < artifact.paint_order_key(6));
+            // The container's own background still paints first.
+            assert!(artifact.paint_order_key(2) < artifact.paint_order_key(3));
+        }
     }
 
     #[test]
