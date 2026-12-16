@@ -83,27 +83,105 @@ fn is_split_inline_fragment(component: &Component) -> bool {
         .is_some_and(|props| props.contains_key(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER))
 }
 
-/// No box anywhere in `root` can make a block subtree depend on more than
-/// its containing block width.
-pub(super) fn tree_is_spliceable(root: &Component) -> bool {
+/// Boxes that keep any splice off the whole tree: floats can intrude into a
+/// subtree from outside, multicol fragments it, and split inline fragments
+/// need the full flattened tree.
+fn blocks_splice(component: &Component) -> bool {
+    let style = &component.style;
+    is_split_inline_fragment(component)
+        || style.float != Float::None
+        || style.column_count.is_some()
+        || !matches!(style.column_width, Dimension::Auto)
+}
+
+/// Absolutely positioned (except outside list markers), fixed, or sticky.
+fn out_of_flow_positioned(component: &Component) -> bool {
+    match component.style.position {
+        Position::Fixed | Position::Sticky => true,
+        Position::Absolute => !is_outside_list_marker(component),
+        Position::Static | Position::Relative => false,
+    }
+}
+
+/// Whole-tree splice facts: (no box blocks a splice, some box is out of
+/// flow). Out-of-flow boxes do not block a splice by themselves; a splice
+/// checks them against the subtree it lays out and the boxes it moves.
+pub(super) fn tree_splice_flags(root: &Component) -> (bool, bool) {
+    let mut positioned = false;
     let mut stack = vec![root];
     while let Some(component) = stack.pop() {
-        let style = &component.style;
-        // The sparse CSSOM fragment map is rebuilt from a complete flattened
-        // tree. Keep split-inline trees on that path until splice publishes
-        // equivalent ordered fragment ownership itself.
-        if is_split_inline_fragment(component)
-            || style.float != Float::None
-            || matches!(style.position, Position::Fixed | Position::Sticky)
-            || (style.position == Position::Absolute && !is_outside_list_marker(component))
-            || style.column_count.is_some()
-            || !matches!(style.column_width, Dimension::Auto)
-        {
-            return false;
+        if blocks_splice(component) {
+            return (false, positioned);
+        }
+        positioned |= out_of_flow_positioned(component);
+        stack.extend(component.children.iter());
+    }
+    (true, positioned)
+}
+
+/// A subtree laid out alone under a static wrapper gets the same used boxes
+/// as in the full tree: no float, multicol, fixed, or sticky box, and every
+/// absolutely positioned box has its containing block inside the subtree.
+/// Returns whether the subtree holds out-of-flow boxes, or None.
+fn subtree_spliceable(root: &Component) -> Option<bool> {
+    let mut positioned = false;
+    let mut stack = vec![(root, false)];
+    while let Some((component, contained)) = stack.pop() {
+        if blocks_splice(component) {
+            return None;
+        }
+        match component.style.position {
+            Position::Fixed | Position::Sticky => return None,
+            Position::Absolute if !is_outside_list_marker(component) => {
+                if !contained {
+                    return None;
+                }
+                positioned = true;
+            }
+            _ => {}
+        }
+        let contains = contained || component.style.position != Position::Static;
+        stack.extend(component.children.iter().map(|child| (child, contains)));
+    }
+    Some(positioned)
+}
+
+fn tree_is_spliceable(root: &Component) -> bool {
+    subtree_spliceable(root).is_some()
+}
+
+fn any_out_of_flow(root: &Component) -> bool {
+    let mut stack = vec![root];
+    while let Some(component) = stack.pop() {
+        if out_of_flow_positioned(component) {
+            return true;
         }
         stack.extend(component.children.iter());
     }
-    true
+    false
+}
+
+/// An out-of-flow box under `component` other than the spliced boxes: the
+/// subtree at `skip` (relative path), or with `tail_keep`, that node's children
+/// from index `keep` on. Such a box may be anchored to a box that moves or
+/// grows, so a height change cannot be applied as a plain shift.
+fn out_of_flow_outside(component: &Component, skip: &[usize], tail_keep: Option<usize>) -> bool {
+    let Some((&first, rest)) = skip.split_first() else {
+        return match tail_keep {
+            None => false,
+            Some(keep) => component.children[..keep.min(component.children.len())]
+                .iter()
+                .any(any_out_of_flow),
+        };
+    };
+    component.children.iter().enumerate().any(|(index, child)| {
+        if index == first {
+            (!rest.is_empty() || tail_keep.is_some()) && out_of_flow_positioned(child)
+                || out_of_flow_outside(child, rest, tail_keep)
+        } else {
+            any_out_of_flow(child)
+        }
+    })
 }
 
 fn is_block_flow(display: Display) -> bool {
@@ -302,6 +380,9 @@ fn ancestor_levels(root: &Component, path: &[usize]) -> Option<usize> {
     for depth in (0..path.len()).rev() {
         let parent = at_path(root, &path[..depth]);
         levels += 1;
+        if positioned_boundary(parent) {
+            return Some(levels);
+        }
         if !stacking_parent(parent) {
             return None;
         }
@@ -318,6 +399,19 @@ fn ancestor_levels(root: &Component, path: &[usize]) -> Option<usize> {
         }
     }
     Some(levels)
+}
+
+/// An absolutely positioned block with a px width and height: its in-flow
+/// children stack as in any block formatting context root, and its own box
+/// does not depend on them, so a splice below it stops here.
+fn positioned_boundary(component: &Component) -> bool {
+    let style = &component.style;
+    matches!(style.position, Position::Absolute | Position::Fixed)
+        && is_block_flow(style.display)
+        && style.float == Float::None
+        && !is_table_like(component)
+        && matches!(style.width, Dimension::Px(px) if px.is_finite())
+        && matches!(style.height, Dimension::Px(px) if px.is_finite())
 }
 
 fn is_table_like(component: &Component) -> bool {
@@ -670,12 +764,41 @@ fn solve(
     Vec<(u32, crate::layout::LayoutRect)>,
     crate::layout::LayoutRect,
 )> {
+    solve_in(
+        wrapper,
+        skip_projections,
+        measure_text,
+        viewport_w,
+        viewport_h,
+        false,
+    )
+}
+
+/// The engine of the retained tree's full layout. A tree with out-of-flow
+/// boxes can fall back to the legacy engine under LayoutNG for a box outside
+/// the spliced subtree; the subtree then has to be laid out by the legacy
+/// engine too, or its line breaks would not match the rest of the document.
+fn legacy_splice(cache: &Cache) -> bool {
+    cache.has_positioned && cache.legacy_fallback
+}
+
+fn solve_in(
+    wrapper: &Component,
+    skip_projections: bool,
+    measure_text: bool,
+    viewport_w: f32,
+    viewport_h: f32,
+    legacy: bool,
+) -> Option<(
+    Vec<(u32, crate::layout::LayoutRect)>,
+    crate::layout::LayoutRect,
+)> {
     let flat = pre_flatten(wrapper);
     // `LayoutEngine::compute` publishes legacy rects when LayoutNG bails.
     // A subtree that bails would then store a legacy line count beside a
     // full NG layout, and followers keep the short y. Under Mode::On, refuse
     // that result so the flush rebuilds with the same engine as `full_rects`.
-    if crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+    if crate::layout_ng::mode() == crate::layout_ng::Mode::On && !legacy {
         let (layout_cache, _) =
             crate::layout_ng::layout_tree_with_text(wrapper, &flat, viewport_w, viewport_h)?;
         return host_rects(&flat, &layout_cache);
@@ -686,9 +809,12 @@ fn solve(
     // of the document needs them (checked by W3COS_SPLICE_VERIFY).
     engine.set_skip_projections(skip_projections || can_skip_projections(wrapper));
     engine.set_measure_text(measure_text);
-    let results = engine
-        .compute(wrapper, &flat, viewport_w, viewport_h)
-        .ok()?;
+    let results = if legacy {
+        engine.compute_legacy(wrapper, &flat, viewport_w, viewport_h)
+    } else {
+        engine.compute(wrapper, &flat, viewport_w, viewport_h)
+    }
+    .ok()?;
     host_rects(&flat, &results.layout_cache)
 }
 
@@ -929,7 +1055,14 @@ fn reuse_column_tail(
         }
         let skip_child = can_skip_projections(&child);
         let wrapper = wrapper_for(old, content_width, vec![child]);
-        let (rects, own) = solve(&wrapper, skip_child, true, viewport_w, viewport_h)?;
+        let (rects, own) = solve_in(
+            &wrapper,
+            skip_child,
+            true,
+            viewport_w,
+            viewport_h,
+            legacy_splice(cache),
+        )?;
         let child_id = host_id(wrapper.children.first()?)?;
         let child_rect = rect_of(&rects, child_id)?;
         let rects: Vec<_> = rects
@@ -1039,8 +1172,14 @@ pub(super) fn try_splice(
                     std::mem::replace(at_path_mut(&mut cache.component, &plan.path), old_subtree);
                 let parent = at_path(&cache.component, &plan.path[..plan.path.len() - 1]);
                 let mut wrapper = wrapper_for(parent, width, vec![fresh]);
-                let Some((rects, _)) = solve(&wrapper, skip, measure, viewport_w, viewport_h)
-                else {
+                let Some((rects, _)) = solve_in(
+                    &wrapper,
+                    skip,
+                    measure,
+                    viewport_w,
+                    viewport_h,
+                    legacy_splice(cache),
+                ) else {
                     return bail("solve 568");
                 };
                 let Some(new_rect) = rect_of(&rects, plan.node) else {
@@ -1093,7 +1232,14 @@ pub(super) fn try_splice(
             children.push(anchor);
             children.extend(tail);
             let mut wrapper = wrapper_for(target, width, children);
-            let Some((rects, own)) = solve(&wrapper, skip, measure, viewport_w, viewport_h) else {
+            let Some((rects, own)) = solve_in(
+                &wrapper,
+                skip,
+                measure,
+                viewport_w,
+                viewport_h,
+                legacy_splice(cache),
+            ) else {
                 return bail("solve 616");
             };
             let Some(anchor_new) = rect_of(&rects, anchor_id) else {
@@ -1135,6 +1281,17 @@ pub(super) fn try_splice(
         }
     };
 
+    if cache.has_positioned && dh != 0.0 {
+        let boundary_depth = plan.path.len() - levels;
+        let boundary = at_path(&cache.component, &plan.path[..boundary_depth]);
+        let tail_keep = match &commit {
+            PlanKind::Tail { keep, .. } => Some(*keep),
+            PlanKind::Subtree(_) => None,
+        };
+        if out_of_flow_outside(boundary, &plan.path[boundary_depth..], tail_keep) {
+            return bail("out-of-flow box outside the subtree");
+        }
+    }
     // Boxes after the subtree move down by `dh`; auto-height ancestors grow.
     let mut shifted = Vec::new();
     let mut grown = Vec::new();
@@ -1195,6 +1352,12 @@ pub(super) fn try_splice(
     });
     cache.skip_projections = skip_projections;
     cache.measure_text = measure_text;
+    if !cache.has_positioned {
+        cache.has_positioned = match &commit {
+            PlanKind::Subtree(fresh) => any_out_of_flow(fresh),
+            PlanKind::Tail { tail, .. } => tail.iter().any(any_out_of_flow),
+        };
+    }
     let target = at_path_mut(&mut cache.component, &plan.path);
     SPLICES.with(|count| {
         let (subtree, tail) = count.get();
@@ -1342,6 +1505,8 @@ pub(super) fn try_style_subtree(
 ) -> bool {
     if !subtree_relayout_enabled()
         || !cache.splice_ok
+        // The style path shifts followers without checking out-of-flow boxes.
+        || cache.has_positioned
         || !cache.skip_projections
         || cache.viewport_w_bits != viewport_w.to_bits()
         || cache.viewport_h_bits != viewport_h.to_bits()
@@ -2161,5 +2326,188 @@ mod tests {
         crate::dom::set_style_property(items[0], "width", "80px");
         assert!(crate::incremental_layout::flush());
         assert_matches_full("flex row width");
+    }
+
+    /// An absolutely positioned px-size panel (an editor pane), a fixed
+    /// overlay elsewhere, and rows of text inside the panel.
+    fn positioned_panel(rows: usize, row_height: Option<&str>) -> (u32, Vec<u32>, Vec<u32>) {
+        crate::dom::reset_document();
+        crate::incremental_layout::invalidate();
+        crate::jsdom::set_viewport(1024.0, 768.0);
+        let overlay = crate::dom::create_element("div");
+        style(
+            overlay,
+            &[
+                ("position", "fixed"),
+                ("right", "0px"),
+                ("bottom", "0px"),
+                ("width", "120px"),
+                ("height", "40px"),
+            ],
+        );
+        crate::dom::append_child(crate::dom::body_id(), overlay);
+        let panel = crate::dom::create_element("div");
+        style(
+            panel,
+            &[
+                ("position", "absolute"),
+                ("left", "30px"),
+                ("top", "50px"),
+                ("width", "600px"),
+                ("height", "400px"),
+                ("overflow", "hidden"),
+                ("font-size", "14px"),
+                ("line-height", "20px"),
+            ],
+        );
+        crate::dom::append_child(crate::dom::body_id(), panel);
+        let mut row_ids = Vec::new();
+        let mut texts = Vec::new();
+        for index in 0..rows {
+            let row = crate::dom::create_element("div");
+            style(row, &[("padding", "2px 4px"), ("margin", "0 0 2px 0")]);
+            if let Some(height) = row_height {
+                style(row, &[("height", height)]);
+            }
+            let text = crate::dom::create_text_node(&format!("row {index} text"));
+            crate::dom::append_child(row, text);
+            crate::dom::append_child(panel, row);
+            row_ids.push(row);
+            texts.push(text);
+        }
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("positioned panel initial");
+        (panel, row_ids, texts)
+    }
+
+    #[test]
+    fn positioned_boxes_elsewhere_do_not_block_same_height_splice() {
+        let (_panel, _rows, texts) = positioned_panel(6, Some("20px"));
+        let before = splice_counts();
+        for step in 0..8 {
+            crate::dom::set_text_content(texts[step % 6], &format!("edited {step}"));
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("same-height edit {step}"));
+        }
+        assert_eq!(
+            splice_counts().0 - before.0,
+            8,
+            "fixed-height rows must splice"
+        );
+    }
+
+    #[test]
+    fn growing_row_under_positioned_panel_splices_and_shifts_followers() {
+        let (_panel, _rows, texts) = positioned_panel(6, None);
+        let before = splice_counts();
+        for step in 0..6 {
+            crate::dom::set_text_content(texts[2], &"growing words ".repeat(10 * (step + 1)));
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("growing row {step}"));
+        }
+        assert_eq!(
+            splice_counts().0 - before.0,
+            6,
+            "the px-size panel bounds the shift"
+        );
+    }
+
+    #[test]
+    fn anchored_box_among_followers_forces_full_layout_on_height_change() {
+        let (panel, rows, texts) = positioned_panel(4, None);
+        let badge = crate::dom::create_element("div");
+        style(
+            badge,
+            &[
+                ("position", "absolute"),
+                ("bottom", "0px"),
+                ("right", "0px"),
+                ("width", "10px"),
+                ("height", "10px"),
+            ],
+        );
+        // The panel is the badge's containing block; it sits after the row.
+        crate::dom::append_child(panel, badge);
+        let _ = rows;
+        assert!(crate::incremental_layout::flush());
+        let before = splice_counts();
+        crate::dom::set_text_content(texts[1], &"taller now ".repeat(40));
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("anchored badge");
+        assert_eq!(
+            splice_counts().0,
+            before.0,
+            "an out-of-flow box beside a growing row is not shifted blindly"
+        );
+    }
+
+    #[test]
+    fn positioned_box_inside_spliced_row_follows_its_own_containing_block() {
+        let (_panel, rows, _texts) = positioned_panel(4, None);
+        // The edited paragraph is the mark's containing block, so the mark
+        // moves with the paragraph's own layout. A positioned box inside an
+        // inline formatting context also sends the full layout to the legacy
+        // engine under LayoutNG; the splice must then use that engine too.
+        crate::dom::set_text_content(rows[1], "");
+        let p = crate::dom::create_element("p");
+        style(p, &[("margin", "0"), ("position", "relative")]);
+        let text = crate::dom::create_text_node("contained");
+        crate::dom::append_child(p, text);
+        let mark = crate::dom::create_element("div");
+        style(
+            mark,
+            &[
+                ("position", "absolute"),
+                ("right", "2px"),
+                ("bottom", "1px"),
+                ("width", "6px"),
+                ("height", "6px"),
+            ],
+        );
+        crate::dom::append_child(p, mark);
+        crate::dom::append_child(rows[1], p);
+        let follower = crate::dom::create_element("div");
+        crate::dom::append_child(
+            follower,
+            crate::dom::create_text_node("after the paragraph"),
+        );
+        crate::dom::append_child(rows[1], follower);
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("contained mark initial");
+        let before = splice_counts();
+        for step in 0..4 {
+            crate::dom::set_text_content(text, &"wrapped text ".repeat(12 * (step + 1)));
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("contained mark {step}"));
+        }
+        assert_eq!(
+            splice_counts().0 - before.0,
+            4,
+            "a contained out-of-flow box splices"
+        );
+    }
+
+    #[test]
+    fn positioned_box_with_outside_containing_block_is_not_spliced_alone() {
+        let (_panel, rows, texts) = positioned_panel(4, None);
+        let mark = crate::dom::create_element("span");
+        style(
+            mark,
+            &[
+                ("position", "absolute"),
+                ("left", "300px"),
+                ("top", "0px"),
+                ("width", "6px"),
+                ("height", "6px"),
+            ],
+        );
+        // Its containing block is the panel, outside the row's subtree.
+        crate::dom::append_child(rows[1], mark);
+        assert!(crate::incremental_layout::flush());
+        for step in 0..3 {
+            crate::dom::set_text_content(texts[1], &"row text ".repeat(8 * (step + 1)));
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("outside containing block {step}"));
+        }
     }
 }
