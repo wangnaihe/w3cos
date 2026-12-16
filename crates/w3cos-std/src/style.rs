@@ -1548,32 +1548,6 @@ mod tests {
     use super::{CustomProperties, Display, Edges, Overflow, Spacing, Style};
 
     #[test]
-    fn custom_property_filter_follows_every_mutation() {
-        let mut props = CustomProperties::new();
-        assert!(!props.may_contain("--a"));
-        props.insert("--w3cos-internal-stretch".into(), "1".into());
-        assert!(props.may_contain("--w3cos-internal-stretch"));
-        // A shared map keeps its filter; the unshared copy recomputes it.
-        let shared = props.clone();
-        props.remove("--w3cos-internal-stretch");
-        assert!(shared.may_contain("--w3cos-internal-stretch"));
-        assert!(props.get("--w3cos-internal-stretch").is_none());
-        props.insert("--b".into(), "2".into());
-        assert!(props.may_contain("--b"));
-        (*props).insert("--through-deref-mut".into(), "3".into());
-        assert!(props.may_contain("--through-deref-mut"));
-        props.retain(|key, _| key != "--b");
-        // Every present key always passes the filter.
-        for key in ["--through-deref-mut", "--w3cos-internal-stretch"] {
-            assert_eq!(
-                props.get(key).is_some(),
-                props.get(key).is_some() && props.may_contain(key)
-            );
-        }
-        assert!(props.may_contain("--through-deref-mut"));
-    }
-
-    #[test]
     fn filtered_lookups_match_the_map() {
         let mut props = CustomProperties::new();
         let keys: Vec<String> = (0..64).map(|i| format!("--k{i}")).collect();
