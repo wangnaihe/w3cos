@@ -8,6 +8,12 @@ const FULL_MESSAGES: usize = 200;
 const FULL_UPDATES: usize = 25;
 const CHUNK: &str = " appended text can wrap across lines";
 const START: &str = "Streaming reply.";
+const ORACLE_FONT_ENV: &str = "W3COS_MARKDOWN_ORACLE_FONT";
+const ORACLE_FAMILY: &str = "MarkdownBenchMono";
+
+fn pinned_font() -> Option<std::ffi::OsString> {
+    env::var_os(ORACLE_FONT_ENV)
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum Phase {
@@ -40,11 +46,14 @@ fn fixture(messages: usize) -> String {
     let mut html = String::from(
         r#"<div id="chat" style="width:720px;height:480px;overflow:auto;overflow-anchor:none;background:white;color:#202020;font:14px/20px monospace">"#,
     );
+    if pinned_font().is_some() {
+        html = html.replace("monospace", ORACLE_FAMILY);
+    }
     for i in 0..messages {
         let bg = if i % 2 == 0 { "#e6f0ff" } else { "#fafafa" };
         write!(
             html,
-            r##"<div style="padding:4px 8px;background:{bg}"><p style="margin:0">Message {i}: a fixed history item with an <a href="#tail">inline link</a> and <code>some_code()</code>.</p><ul style="margin:0"><li>List item</li></ul><pre style="margin:0"><code>let value = {i};</code></pre></div>"##,
+            r##"<div style="padding:4px 8px;background:{bg}"><p style="margin:0">Message {i}: a fixed history item with an <a href="#tail">inline link</a> and <code style="font-family:inherit">some_code()</code>.</p><ul style="margin:0"><li>List item</li></ul><pre style="margin:0;font-family:inherit"><code style="font-family:inherit">let value = {i};</code></pre></div>"##,
         )
         .unwrap();
     }
@@ -53,6 +62,14 @@ fn fixture(messages: usize) -> String {
         r#"<p id="reply" style="margin:0;padding:2px 8px;white-space:normal;background:#fff2d0">{START}</p><div id="tail" style="height:220px;background:#f0f0f0"></div></div>"#,
     )
     .unwrap();
+    if pinned_font().is_none() {
+        html = html
+            .replace("<code style=\"font-family:inherit\">", "<code>")
+            .replace(
+                "<pre style=\"margin:0;font-family:inherit\">",
+                "<pre style=\"margin:0\">",
+            );
+    }
     html
 }
 
@@ -107,6 +124,17 @@ fn run(phase: Phase, messages: usize, updates: usize) -> String {
     jsdom::reset_bridge();
     dom::reset_document();
     stylesheet::clear_rules();
+    if let Some(path) = pinned_font() {
+        use w3cos_runtime::font_face::{FontFace, FontRegistry, FontSource};
+        let data = std::fs::read(path).expect("read oracle TTF");
+        FontRegistry::global()
+            .register(FontFace {
+                family: ORACLE_FAMILY.to_owned(),
+                src: FontSource::Bytes(data),
+                ..FontFace::default()
+            })
+            .expect("register oracle TTF");
+    }
     jsdom::set_viewport(f64::from(W), f64::from(H));
     let document = jsdom::document_value();
     let body = document.get_property("body");
@@ -133,6 +161,11 @@ fn run(phase: Phase, messages: usize, updates: usize) -> String {
     let mut changed_frames = 0;
     let mut samples_ns = Vec::with_capacity(updates);
     let mut flushes = Vec::new();
+    let mut geometry_y = vec![initial_y];
+    let mut geometry_scroll = Vec::new();
+    if matches!(phase, Phase::Geometry) {
+        geometry_scroll.push(chat.get_property("scrollTop").to_number());
+    }
 
     for step in 1..=updates {
         match phase {
@@ -146,6 +179,8 @@ fn run(phase: Phase, messages: usize, updates: usize) -> String {
                         final_y = rect_y(&tail);
                         samples_ns.push(started.elapsed().as_nanos());
                         let stats = incremental_layout::last_flush_stats();
+                        geometry_y.push(final_y);
+                        geometry_scroll.push(chat.get_property("scrollTop").to_number());
                         flushes.push(format!(
                             "{{\"kind\":\"{}\",\"solved_nodes\":{}}}",
                             stats.kind, stats.solved_nodes,
@@ -190,9 +225,16 @@ fn run(phase: Phase, messages: usize, updates: usize) -> String {
     match phase {
         Phase::Geometry => {
             assert!(initial_y.is_finite() && final_y.is_finite() && final_y > initial_y);
+            assert!(
+                geometry_y
+                    .iter()
+                    .chain(&geometry_scroll)
+                    .all(|x| x.is_finite()),
+                "invalid geometry receipt",
+            );
             write!(
                 report,
-                ",\"initial_y\":{initial_y},\"final_y\":{final_y},\"flushes\":[{}]",
+                ",\"initial_y\":{initial_y},\"final_y\":{final_y},\"geometry_y\":{geometry_y:?},\"geometry_scroll\":{geometry_scroll:?},\"flushes\":[{}]",
                 flushes.join(","),
             )
             .unwrap();
@@ -221,30 +263,33 @@ pub(super) fn smoke_child(phase: Phase) -> String {
     run(phase, 16, 3)
 }
 
-pub(super) fn smoke() -> String {
+pub(super) fn full_geometry_receipt() -> String {
+    launch("--markdown-phase", "geometry")
+}
+
+fn launch(flag: &str, value: &str) -> String {
     let exe = env::current_exe().expect("current exe");
-    let launch = |phase: Phase| {
-        let name = phase.name();
-        // A new process isolates the document, JS bridge, viewport, and
-        // paint caches. Resetting just the DOM leaves stale host values.
-        let out = Command::new(&exe)
-            .arg("--child")
-            .arg(format!("markdown-{name}"))
-            .env("RUST_BACKTRACE", "1")
-            .output()
-            .expect("launch markdown smoke child");
-        assert!(
-            out.status.success(),
-            "markdown {name} smoke failed: {}",
-            String::from_utf8_lossy(&out.stderr),
-        );
-        let payload = String::from_utf8(out.stdout).expect("markdown smoke JSON");
-        payload.trim().to_owned()
-    };
+    // A fresh process isolates the shared JS, layout and paint caches.
+    let out = Command::new(exe)
+        .arg(flag)
+        .arg(value)
+        .env("RUST_BACKTRACE", "1")
+        .output()
+        .expect("launch markdown benchmark child");
+    assert!(
+        out.status.success(),
+        "markdown {value} failed: {}",
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let payload = String::from_utf8(out.stdout).expect("markdown benchmark JSON");
+    payload.trim().to_owned()
+}
+
+pub(super) fn smoke() -> String {
     format!(
         "{{\"geometry\":{},\"paint\":{},\"scroll\":{}}}",
-        launch(Phase::Geometry),
-        launch(Phase::Paint),
-        launch(Phase::Scroll),
+        launch("--child", "markdown-geometry"),
+        launch("--child", "markdown-paint"),
+        launch("--child", "markdown-scroll"),
     )
 }

@@ -121,9 +121,10 @@ fn main() {
     let paint = measure_scroll_paint(samples);
     let host = measure_host_calls(samples);
     let markdown = markdown_bench::smoke();
+    let markdown_full = markdown_bench::full_geometry_receipt();
     let layout_ng = w3cos_runtime::layout::layout_ng_mode_name();
     let report = format!(
-        "{{\n  \"harness\": \"w3cos-runtime-bench\",\n  \"profile\": \"runtime-bench\",\n  \"layout_ng\": \"{layout_ng}\",\n  \"viewport\": [{VIEW_W}, {VIEW_H}],\n  \"startup\": {startup},\n  \"style_layout\": {},\n  \"incremental_width\": {},\n  \"incremental_background\": {},\n  \"incremental_text\": {},\n  \"incremental_class\": {},\n  \"incremental_insert\": {},\n  \"incremental_remove\": {},\n  \"paint_scroll\": {paint},\n  \"host_calls\": {host},\n  \"markdown_chat_smoke\": {markdown}\n}}\n",
+        "{{\n  \"harness\": \"w3cos-runtime-bench\",\n  \"profile\": \"runtime-bench\",\n  \"layout_ng\": \"{layout_ng}\",\n  \"viewport\": [{VIEW_W}, {VIEW_H}],\n  \"startup\": {startup},\n  \"style_layout\": {},\n  \"incremental_width\": {},\n  \"incremental_background\": {},\n  \"incremental_text\": {},\n  \"incremental_class\": {},\n  \"incremental_insert\": {},\n  \"incremental_remove\": {},\n  \"paint_scroll\": {paint},\n  \"host_calls\": {host},\n  \"markdown_chat_smoke\": {markdown},\n  \"markdown_chat_full_geometry\": {markdown_full}\n}}\n",
         style.style,
         style.width,
         style.background,

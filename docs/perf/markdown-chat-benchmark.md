@@ -20,3 +20,33 @@ Fixture construction, payload construction, the initial layout/frame and after-s
 The exported HTML uses the same DOM, format, viewport target and payload. In an isolated Chrome profile, load it at 800×600, DPR 1, and use `window.markdownBench`. Call `prepare(phase)` and complete the warm frame before timing. Then call `append(1)` through `append(25)`; in the geometry lane follow each append with `geometry()`. For scrolling use `scroll(1)` through `scroll(25)`, with no append. Browser compositor/presentation should be captured from a separate trace; a screenshot or animation callback is not a direct CPU-raster timer. Match the actual resolved font before comparing timings across engines.
 
 For W3COS A/B, compare the same phase on one machine with equivalent release settings, alternating order and saving raw receipts. On macOS, `/usr/bin/time -l` on the executable measures retired instructions for the full process, including setup and checks. This is not per-step instruction attribution; use each phase's raw wall time for the narrower timing boundary, and record compiler, machine, and binary checksums alongside the samples.
+
+## Full geometry oracle
+
+By default, the native CI benchmark additionally collects all 26 geometry
+checkpoints (initial + 25 appends on 200 history items) in a fresh process.
+The unpinned CI receipt is native diagnostic evidence only. Full paint and
+scroll remain opt-in, and their timings are not compared to the geometry lane.
+
+On a host with Node 20+, an ordinary sandbox-enabled Chrome install, and a
+known TTF (for example WPT's Ahem.ttf), run:
+
+```sh
+node scripts/markdown-chat-chrome.mjs "$bench" "$CHROME" "$FONT" geometry-oracle.json
+```
+
+Pass an absolute Chrome executable path (on macOS the executable is inside
+the Chrome app bundle). The script creates a fresh temporary profile and uses
+the exported fixture plus the same copied TTF for both engines. It verifies
+Chrome's custom-font use on the reply. W3COS registers the TTF as
+`MarkdownBenchMono`. Reported font, fixture and binary SHA-256s identify inputs.
+Run this as an ordinary user; do not turn off the Chrome sandbox to make the
+command work.
+
+The JSON includes public follower Y and scrollTop at every step in Chromium,
+default W3COS and forced Legacy, with separate absolute viewport, scroll and
+relative movement errors. A default-mode mismatch exits 1 **after** writing
+the receipt; a Legacy mismatch is a diagnostic control. All comparisons allow
+at most 0.05 CSS px. This is an isolated synthetic geometry oracle, not a
+screenshot comparator, speed test, NG-selected-route proof, or full chat app
+benchmark.
