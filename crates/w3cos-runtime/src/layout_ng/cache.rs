@@ -158,6 +158,13 @@ fn with_pass<R>(flat: &[FlatNodeInfo], index: usize, f: impl FnOnce(&mut Pass) -
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Layout and min/max algorithm runs (cache misses included), so tests
+    /// can pin how the work grows with the tree.
+    pub(super) static COMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn layout(
     flat: &[FlatNodeInfo],
     index: usize,
@@ -166,6 +173,11 @@ pub(super) fn layout(
     sized: Sized,
     compute: impl FnOnce() -> Option<LayoutResult>,
 ) -> Option<LayoutResult> {
+    #[cfg(test)]
+    let compute = || {
+        COMPUTES.with(|n| n.set(n.get() + 1));
+        compute()
+    };
     let mut key = *space;
     let hit = with_pass(flat, index, |pass| {
         key = normalize(pass, index, space, false);
@@ -212,6 +224,11 @@ pub(super) fn min_max(
     block: Option<f32>,
     compute: impl FnOnce() -> Option<MinMax>,
 ) -> Option<MinMax> {
+    #[cfg(test)]
+    let compute = || {
+        COMPUTES.with(|n| n.set(n.get() + 1));
+        compute()
+    };
     let mut key = *space;
     let hit = with_pass(flat, index, |pass| {
         key = normalize(pass, index, space, true);
@@ -293,9 +310,9 @@ fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool) {
         spacing_ok(e.top) && spacing_ok(e.right) && spacing_ok(e.bottom) && spacing_ok(e.left)
     };
     let markers_ok = style.custom_properties.as_ref().is_none_or(|props| {
-        props.keys().all(|key| {
-            !key.starts_with("--w3cos-internal") || SIZE_FREE_MARKERS.contains(&key.as_str())
-        })
+        props
+            .keys()
+            .all(|key| !key.starts_with("--w3cos-internal") || SIZE_FREE_MARKERS.contains(&key))
     });
     let common = !markers_ok
         || style.logical_overrides.is_some()
