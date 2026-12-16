@@ -247,6 +247,7 @@ fn queue_class_initializer(this: &Value, brand: u64, class: Value, initializer: 
         let mut object = object.borrow_mut();
         object
             .ensure_rare()
+            .cold_mut()
             .pending_class_initializers
             .push((brand, class, initializer));
         object.refresh_heap_accounting();
@@ -259,7 +260,7 @@ fn run_pending_class_initializer(this: &Value) {
             .borrow_mut()
             .rare
             .as_mut()
-            .and_then(|rare| rare.pending_class_initializers.pop())
+            .and_then(|rare| rare.cold.as_mut()?.pending_class_initializers.pop())
     });
     if let Some((brand, class, initializer)) = pending {
         install_private_brand(this, brand);
