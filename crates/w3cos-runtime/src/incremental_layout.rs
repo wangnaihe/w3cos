@@ -1064,7 +1064,14 @@ pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u
     let mut stack = vec![component];
     while let Some(component) = stack.pop() {
         let style = &component.style;
-        if let Some(properties) = style.custom_properties.as_ref() {
+        // The key filter has no false negatives: a box that can carry none
+        // of the three owner keys skips the map lookups (a splice scans
+        // every shifted sibling this way).
+        if let Some(properties) = style.custom_properties.as_ref().filter(|properties| {
+            properties.may_contain(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
+                || properties.may_contain(w3cos_std::inline_text::CSSOM_BOX_OWNERS)
+                || properties.may_contain(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
+        }) {
             if let Some(owner) = properties
                 .get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
                 .and_then(|value| value.parse::<u32>().ok())

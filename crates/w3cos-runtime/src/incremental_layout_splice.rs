@@ -1416,6 +1416,17 @@ pub(super) fn try_splice(
             grown.push(plan.node);
         }
     }
+    // Boxes per CSSOM fragment owner in the whole tree (kept across splices,
+    // rebuilt lazily after a patch). With no owner anywhere, neither the old
+    // region nor the shifted siblings can carry one: skip scanning them.
+    let tree_has_owners = !cache
+        .owner_counts
+        .get_or_insert_with(|| {
+            let mut counts = std::collections::HashMap::new();
+            super::collect_cssom_owners(&cache.component, &mut counts);
+            counts
+        })
+        .is_empty();
     let mut shifted_owners = std::collections::HashMap::new();
     if dh != 0.0 {
         if !row_item_stays_tallest(&cache.component, &plan.path, levels, dh) {
@@ -1428,7 +1439,9 @@ pub(super) fn try_splice(
             if !is_row_flex(parent) {
                 for sibling in &parent.children[plan.path[depth] + 1..] {
                     collect_hosts(sibling, &mut shifted);
-                    super::collect_cssom_owners(sibling, &mut shifted_owners);
+                    if tree_has_owners {
+                        super::collect_cssom_owners(sibling, &mut shifted_owners);
+                    }
                 }
             }
             if let Some(id) = host_id(parent)
@@ -1459,8 +1472,10 @@ pub(super) fn try_splice(
     };
     let mut old_owners = std::collections::HashMap::new();
     let mut new_owners = std::collections::HashMap::new();
-    for component in &old_region {
-        super::collect_cssom_owners(component, &mut old_owners);
+    if tree_has_owners {
+        for component in &old_region {
+            super::collect_cssom_owners(component, &mut old_owners);
+        }
     }
     for component in &new_region {
         super::collect_cssom_owners(component, &mut new_owners);
