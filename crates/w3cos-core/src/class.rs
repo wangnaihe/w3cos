@@ -97,7 +97,7 @@ pub fn create_class_with_initializer(
     if let Some(object) = class.as_object() {
         let mut object = object.borrow_mut();
         let rare = object.ensure_rare();
-        rare.class_brand = Some(brand_id);
+        rare.class_brand = std::num::NonZeroU64::new(brand_id);
         rare.private_brands.insert(brand_id);
         object.refresh_heap_accounting();
     }
@@ -284,6 +284,7 @@ fn brand_id(brand: &Value) -> Option<u64> {
             .rare
             .as_ref()
             .and_then(|rare| rare.class_brand)
+            .map(std::num::NonZeroU64::get)
     })
 }
 
@@ -585,7 +586,7 @@ pub fn define_property(obj: &Value, key: &str, descriptor: &Value) -> Value {
     if let Some(object) = obj.as_object() {
         let proxy_define = {
             let object = object.borrow();
-            object.proxy_handler.as_ref().and_then(|handler| {
+            object.proxy_handler().and_then(|handler| {
                 handler
                     .define_property
                     .as_ref()

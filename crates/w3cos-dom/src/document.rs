@@ -529,6 +529,8 @@ pub const QUIRKS_MODE_MARKER: &str = "--w3cos-internal-quirks-mode";
 /// the page back, and flex layout uses it to leave `display:flex` on the
 /// root element to the legacy engine.
 pub const DOCUMENT_ELEMENT_MARKER: &str = "--w3cos-internal-document-element";
+/// Carried by a box in the top layer (see [`Document::set_top_layer`]).
+pub const TOP_LAYER_MARKER: &str = "--w3cos-internal-top-layer";
 /// Set on a block whose first line is styled by `::first-line`.
 pub const FIRST_LINE_STYLE_MARKER: &str = "--w3cos-internal-first-line-style";
 pub const FIRST_LETTER_STYLE_MARKER: &str = "--w3cos-internal-first-letter-style";
@@ -575,9 +577,9 @@ impl CounterSnapshot {
     }
 }
 
-fn resolve_css_variables<S: std::hash::BuildHasher>(
+fn resolve_css_variables(
     value: &str,
-    custom_properties: &HashMap<String, String, S>,
+    custom_properties: &w3cos_std::custom_properties::CustomProperties,
 ) -> String {
     let mut current = value.to_string();
     for _ in 0..10 {
@@ -607,7 +609,7 @@ fn resolve_css_variables<S: std::hash::BuildHasher>(
             .map_or((inner, None), |(name, fallback)| {
                 (name.trim(), Some(fallback.trim()))
             });
-        let Some(replacement) = custom_properties.get(name).map(String::as_str).or(fallback) else {
+        let Some(replacement) = custom_properties.get(name).or(fallback) else {
             break;
         };
         current = format!("{}{}{}", &current[..start], replacement, &after[end + 1..]);
@@ -1028,6 +1030,9 @@ pub struct Document {
     style_revisions: Vec<u64>,
     focused_node: Option<NodeId>,
     focus_visible: bool,
+    /// Active `<a href="#...">` markers of `scroll-target-group` containers
+    /// (`:target-current`), sorted. Re-chosen after every layout.
+    target_current: Vec<NodeId>,
     computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
     /// `computed_style_for` results keyed by (style clock, stylesheet
     /// generation, style-write epoch). Any style-affecting mutation moves one
@@ -1076,6 +1081,8 @@ pub struct Document {
     html_document: bool,
     // Quirks mode changes percentage-height containing-block traversal.
     quirks_mode: bool,
+    /// Elements rendered in the top layer (open popovers), in order.
+    top_layer: Vec<NodeId>,
 }
 
 #[path = "document/table_mutation.rs"]
@@ -1296,6 +1303,7 @@ impl Document {
             matched_rules_cache: RefCell::new(Vec::new()),
             style_revisions: Vec::new(),
             focused_node: None,
+            target_current: Vec::new(),
             focus_visible: false,
             computed_style_cache: RefCell::new(HashMap::new()),
             style_for_memo: RefCell::new(StyleForMemo::default()),
@@ -1327,6 +1335,7 @@ impl Document {
             selection: Selection::new(),
             html_document: true,
             quirks_mode: false,
+            top_layer: Vec::new(),
         };
 
         let root_id = doc.alloc_node(DomNode {
@@ -1415,6 +1424,27 @@ impl Document {
         }
         self.html_document = html_document;
         self.mark_dirty(NodeId::ROOT);
+    }
+
+    /// Add or remove an element from the top layer (an open popover). Its
+    /// UA style becomes `position: fixed` and it carries
+    /// [`TOP_LAYER_MARKER`] so layout uses the initial containing block as
+    /// its static-position rectangle (CSS Position 3).
+    pub fn set_top_layer(&mut self, id: NodeId, open: bool) {
+        let present = self.top_layer.contains(&id);
+        if present == open {
+            return;
+        }
+        if open {
+            self.top_layer.push(id);
+        } else {
+            self.top_layer.retain(|node| *node != id);
+        }
+        self.mark_inline_style_dirty(id);
+    }
+
+    pub fn in_top_layer(&self, id: NodeId) -> bool {
+        !self.top_layer.is_empty() && self.top_layer.contains(&id)
     }
 
     pub fn set_quirks_mode(&mut self, quirks_mode: bool) {
@@ -3193,6 +3223,244 @@ impl Document {
         self.record_layout_dirty(NodeId::ROOT);
     }
 
+    pub fn is_target_current(&self, id: NodeId) -> bool {
+        self.target_current
+            .binary_search_by_key(&id.0, |n| n.0)
+            .is_ok()
+    }
+
+    pub fn has_target_current(&self) -> bool {
+        !self.target_current.is_empty()
+    }
+
+    /// CSS Overflow 5 §3.1.8 (Blink `ScrollMarkerGroupData`): after layout,
+    /// choose the active `<a href="#id">` scroll marker of every
+    /// `scroll-target-group: auto` container. `rect` reads this pass's border
+    /// boxes. Returns true when the `:target-current` set changed; the
+    /// affected anchors are restyled and the caller relays out.
+    pub fn update_target_current(
+        &mut self,
+        groups: &[NodeId],
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+        viewport_height: f32,
+    ) -> bool {
+        let mut current: Vec<NodeId> = groups
+            .iter()
+            .filter_map(|&group| self.choose_target_current(group, groups, rect, viewport_height))
+            .collect();
+        current.sort_unstable_by_key(|id| id.0);
+        current.dedup();
+        if current == self.target_current {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.target_current, current);
+        for id in previous.into_iter().chain(self.target_current.clone()) {
+            if self.nodes.get(id.0 as usize).is_some_and(Option::is_some) {
+                self.invalidate_style_subtree(id);
+                self.record_layout_dirty(id);
+            }
+        }
+        true
+    }
+
+    /// First laid-out element with `id` (the id index may still map a
+    /// detached element, e.g. after `cloneNode` + remove + prepend).
+    fn scroll_target_by_id(
+        &self,
+        id: &str,
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+    ) -> Option<NodeId> {
+        if let Some(element) = self.get_element_by_id(id)
+            && rect(element.id).is_some()
+        {
+            return Some(element.id);
+        }
+        let mut stack = vec![NodeId::ROOT];
+        while let Some(node_id) = stack.pop() {
+            let node = self.get_node(node_id);
+            if node.node_type == NodeType::Element
+                && rect(node_id).is_some()
+                && node
+                    .attributes
+                    .iter()
+                    .any(|(name, value)| *name == Atom::ID && value.as_str() == id)
+            {
+                return Some(node_id);
+            }
+            let mut children = self.children_ids(node_id);
+            children.reverse();
+            stack.extend(children);
+        }
+        None
+    }
+
+    /// Nearest ancestor scroll container; `None` is the viewport.
+    fn scroll_target_scroller(&self, id: NodeId) -> Option<NodeId> {
+        let mut current = self.get_node(id).parent;
+        while let Some(parent) = current {
+            let node = self.get_node(parent);
+            if node.node_type != NodeType::Element
+                || matches!(node.tag.as_str().as_str(), "html" | "body")
+            {
+                return None;
+            }
+            let style = self.computed_style_for(parent);
+            let scrolls = |axis: Option<w3cos_std::style::Overflow>| {
+                axis.unwrap_or(style.overflow) != w3cos_std::style::Overflow::Visible
+            };
+            if scrolls(style.overflow_x) || scrolls(style.overflow_y) {
+                return Some(parent);
+            }
+            current = node.parent;
+        }
+        None
+    }
+
+    fn choose_target_current(
+        &self,
+        group: NodeId,
+        groups: &[NodeId],
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+        viewport_height: f32,
+    ) -> Option<NodeId> {
+        // Markers in tree order whose nearest group container is `group`.
+        let mut markers = Vec::new();
+        let mut stack = self.children_ids(group);
+        stack.reverse();
+        while let Some(id) = stack.pop() {
+            let node = self.get_node(id);
+            if node.node_type != NodeType::Element || groups.contains(&id) {
+                continue;
+            }
+            if node.tag.as_str() == "a"
+                && let Some(target) = node
+                    .attributes
+                    .iter()
+                    .find(|(name, _)| name.as_str().eq_ignore_ascii_case("href"))
+                    .and_then(|(_, href)| href.trim().strip_prefix('#'))
+                    .filter(|fragment| !fragment.is_empty())
+                    .and_then(|fragment| self.scroll_target_by_id(fragment, rect))
+            {
+                markers.push((id, target, self.scroll_target_scroller(target)));
+            }
+            let mut children = self.children_ids(id);
+            children.reverse();
+            stack.extend(children);
+        }
+        let chain = |mut scroller: Option<NodeId>| {
+            let mut chain = vec![scroller];
+            while let Some(id) = scroller {
+                scroller = self.scroll_target_scroller(id);
+                chain.push(scroller);
+            }
+            chain
+        };
+        let mut scroller = markers.first()?.2;
+        for marker in &markers[1..] {
+            let other = chain(marker.2);
+            scroller = chain(scroller)
+                .into_iter()
+                .find(|candidate| other.contains(candidate))
+                .flatten();
+        }
+        loop {
+            // (measured box, marker) — a nested scroller stands in for its
+            // targets until it is chosen.
+            let mut candidates = Vec::new();
+            for &(marker, target, target_scroller) in &markers {
+                if target_scroller == scroller {
+                    candidates.push((target, Some(marker)));
+                } else if let Some(nested) = target_scroller
+                    && self.scroll_target_scroller(nested) == scroller
+                {
+                    candidates.push((nested, None));
+                }
+            }
+            if candidates.is_empty() {
+                return None;
+            }
+            let chosen = self.choose_scroll_candidate(scroller, &candidates, rect, viewport_height);
+            match candidates[chosen] {
+                (_, Some(marker)) => return Some(marker),
+                (nested, None) => scroller = Some(nested),
+            }
+        }
+    }
+
+    /// Blink `ScrollMarkerChooser` along the block (y) axis.
+    fn choose_scroll_candidate(
+        &self,
+        scroller: Option<NodeId>,
+        candidates: &[(NodeId, Option<NodeId>)],
+        rect: &dyn Fn(NodeId) -> Option<DOMRect>,
+        viewport_height: f32,
+    ) -> usize {
+        let root = scroller.unwrap_or(NodeId::ROOT);
+        let (origin, port, mut extent) = match scroller {
+            Some(id) => {
+                let r = rect(id).unwrap_or_default();
+                (r.y, r.height, r.height)
+            }
+            None => (0.0, viewport_height, viewport_height),
+        };
+        let mut stack = self.children_ids(root);
+        while let Some(id) = stack.pop() {
+            if let Some(r) = rect(id) {
+                extent = extent.max(r.y + r.height - origin);
+            }
+            stack.extend(self.children_ids(id));
+        }
+        let range = (extent - port).max(0.0);
+        if range <= 0.0 {
+            return candidates.len() - 1;
+        }
+        let scroll = match scroller {
+            Some(id) => self.get_scroll(id).1,
+            None => self
+                .children_ids(NodeId::ROOT)
+                .into_iter()
+                .find(|&id| self.get_node(id).node_type == NodeType::Element)
+                .map_or(0.0, |html| self.get_scroll(html).1),
+        }
+        .clamp(0.0, range);
+        let mut positions: Vec<f32> = candidates
+            .iter()
+            .map(|&(id, _)| (rect(id).unwrap_or_default().y - origin).clamp(0.0, range))
+            .collect();
+        let distribute = (port / 8.0).min(range / 2.0);
+        let min = positions.iter().copied().fold(f32::INFINITY, f32::min);
+        let max = positions.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let after_start = range - distribute;
+        for position in &mut positions {
+            if *position < distribute && distribute > min {
+                *position = (*position - min) / (distribute - min) * distribute;
+            } else if *position > after_start && max > after_start {
+                *position =
+                    (*position - after_start) / (max - after_start) * distribute + after_start;
+            }
+        }
+        let mut order: Vec<usize> = (0..candidates.len()).collect();
+        order.sort_by(|&a, &b| positions[a].total_cmp(&positions[b]));
+        let mut before = order[0];
+        let mut after: Option<usize> = None;
+        for &index in &order[1..] {
+            let position = positions[index];
+            if position <= scroll {
+                if position > positions[before] {
+                    before = index;
+                }
+            } else if position < scroll + port / 2.0
+                && after.is_none_or(|best| position < positions[best])
+            {
+                after = Some(index);
+            }
+        }
+        match after {
+            Some(after) if positions[after] - scroll < scroll - positions[before] => after,
+            _ => before,
+        }
+    }
+
     pub fn is_focused(&self, id: NodeId) -> bool {
         self.focused_node == Some(id)
     }
@@ -3957,6 +4225,27 @@ impl Document {
             merged.set_property("color", "#0000ee");
             merged.set_property("text-decoration", "underline");
         }
+        // `[popover]:popover-open` UA rule (HTML §15.3.x, Blink html.css):
+        // below user and author declarations.
+        let top_layer = node.node_type == NodeType::Element
+            && self.in_top_layer(id)
+            && node.get_attribute("popover").is_some();
+        if top_layer {
+            for (property, value) in [
+                ("position", "fixed"),
+                ("inset", "0"),
+                ("margin", "auto"),
+                ("width", "fit-content"),
+                ("height", "fit-content"),
+                ("overflow", "auto"),
+                ("border", "solid"),
+                ("padding", "0.25em"),
+                ("background-color", "white"),
+                ("color", "black"),
+            ] {
+                merged.set_property(property, value);
+            }
+        }
         // The legacy HTML `text` presentational hint participates before
         // author declarations and supplies the body's inherited color. CSS2
         // generated-content tests still exercise this behavior for XHTML
@@ -4147,27 +4436,41 @@ impl Document {
         let inherited_list_image = inherited
             .and_then(|style| style.custom_properties.as_ref())
             .and_then(|properties| properties.get(crate::css_style::LIST_IMAGE_PROPERTY))
-            .map(String::as_str)
             .unwrap_or("none");
         merged.set_property("list-style-image", inherited_list_image);
         let mut custom_properties = inherited
             .and_then(|style| style.custom_properties.clone())
             .unwrap_or_default();
-        custom_properties.retain(|property, _| {
-            !property.starts_with("--w3cos-internal-")
-                || property == "--w3cos-internal-text-align-last"
-                || property == "--w3cos-internal-text-justify"
-                || property == user_agent::HTML_STANDARD_FONT_PROPERTY
-                || property == crate::css_style::TAB_SIZE_PROPERTY
+        // Dropping the parent's element-only markers is a pure function of
+        // the parent's map, so siblings share one filtered map instead of
+        // each cloning the inherited map (see `edit_shared`).
+        custom_properties.edit_shared("inherited-custom-properties", "", |properties| {
+            properties.retain(inherited_custom_property)
         });
-
         // Custom properties participate in the cascade independently of
         // declaration order. Collect them first, then resolve ordinary
         // declarations using the winning inherited/scoped/inline values.
+        // Elements matching the same rules author the same variables onto
+        // the same inherited map, so they share one result too.
+        let mut authored = String::new();
+        let mut authored_changes = false;
         for (prop, value, _specificity) in &author_declarations {
             if prop.starts_with("--") {
-                custom_properties.insert(prop.clone(), value.clone());
+                authored_changes |= custom_properties.get(prop.as_str()) != Some(value);
+                authored.push_str(prop);
+                authored.push('\u{1}');
+                authored.push_str(value);
+                authored.push('\u{2}');
             }
+        }
+        if authored_changes {
+            custom_properties.edit_shared("author-custom-properties", &authored, |properties| {
+                for (prop, value, _specificity) in &author_declarations {
+                    if prop.starts_with("--") {
+                        properties.insert(prop.clone(), value.clone());
+                    }
+                }
+            });
         }
         // Blink resolves var() references (CSSVariableResolver) before any
         // longhand is applied, so validity checks that decide inheritance
@@ -4303,12 +4606,7 @@ impl Document {
             }
         }
         if let Some(internal) = &merged.inner.custom_properties {
-            custom_properties.extend(
-                internal
-                    .iter()
-                    .filter(|(property, _)| property.starts_with("--w3cos-internal-"))
-                    .map(|(property, value)| (property.clone(), value.clone())),
-            );
+            add_internal_markers(&mut custom_properties, internal);
         }
         merged.inner.custom_properties =
             (!custom_properties.is_empty()).then_some(custom_properties);
@@ -4344,6 +4642,12 @@ impl Document {
                 .custom_properties
                 .get_or_insert_with(Default::default)
                 .insert(user_agent::BUTTON_PROPERTY.into(), "1".into());
+        }
+        if top_layer {
+            style
+                .custom_properties
+                .get_or_insert_with(Default::default)
+                .insert(TOP_LAYER_MARKER.into(), "1".into());
         }
 
         if let Some(parent) = inherited {
@@ -4475,7 +4779,7 @@ impl Document {
                 inherited
                     .and_then(|parent| parent.custom_properties.as_ref())
                     .and_then(|properties| properties.get(user_agent::TEXT_LANGUAGE_PROPERTY))
-                    .cloned()
+                    .map(str::to_string)
             })
             // The document language also selects generic font defaults. Use
             // the selector's metadata fallback before resolving font metrics,
@@ -4597,10 +4901,10 @@ impl Document {
                 let Some(property) = crate::css_style::multicol_property_name(property) else {
                     continue;
                 };
-                let empty = w3cos_std::style::CustomPropertyMap::default();
+                let empty = w3cos_std::custom_properties::CustomProperties::default();
                 let value = resolve_css_variables(
                     value,
-                    style.custom_properties.as_deref().unwrap_or(&empty),
+                    style.custom_properties.as_ref().unwrap_or(&empty),
                 );
                 if !crate::css_style::valid_multicol_declaration(property, &value) {
                     continue;
@@ -6060,6 +6364,9 @@ impl Document {
     ) -> Option<MatchedPropertiesKey> {
         let node = self.get_node(id);
         let inherited = inherited?;
+        if self.in_top_layer(id) {
+            return None;
+        }
         // Text nodes have no own declarations: like Blink's LayoutText, which
         // shares its parent's ComputedStyle, their style is a function of the
         // parent style alone, so every text run under an equal parent shares
@@ -6304,7 +6611,7 @@ impl Document {
         style
             .custom_properties
             .get_or_insert_with(Default::default)
-            .insert(FONT_SPECIFIED_SIZE.to_string(), specified.to_string());
+            .insert_shared(FONT_SPECIFIED_SIZE, &specified.to_string());
         // An authored zero must stay invisible even with hard minima enabled.
         if specified > 0.0 {
             style.font_size = specified.max(self.minimum_font_size);
@@ -7987,7 +8294,9 @@ impl Document {
         let mut remaining = value;
         let mut counters = None;
         let mut quote_depth = None;
-        let quote_pairs = self.quote_pairs_for(id);
+        // Resolving `quotes` walks the ancestor chain and re-matches every
+        // selector, so only pay for it when a quote operator is present.
+        let mut quote_pairs: Option<Vec<(String, String)>> = None;
         while !remaining.trim_start().is_empty() {
             remaining = remaining.trim_start();
             let Some(first) = remaining.chars().next() else {
@@ -8131,8 +8440,9 @@ impl Document {
                     quote_depth.get_or_insert_with(|| self.quote_depth_at(id, pseudo_element));
                 match operator {
                     "open-quote" => {
+                        let pairs = quote_pairs.get_or_insert_with(|| self.quote_pairs_for(id));
                         if let Some((opening, _)) =
-                            quote_pairs.get((*depth).min(quote_pairs.len().saturating_sub(1)))
+                            pairs.get((*depth).min(pairs.len().saturating_sub(1)))
                         {
                             output.push(GeneratedContentItem::Quote(opening.clone()));
                         }
@@ -8141,8 +8451,9 @@ impl Document {
                     "no-open-quote" => *depth += 1,
                     "close-quote" if *depth > 0 => {
                         *depth -= 1;
+                        let pairs = quote_pairs.get_or_insert_with(|| self.quote_pairs_for(id));
                         if let Some((_, closing)) =
-                            quote_pairs.get((*depth).min(quote_pairs.len().saturating_sub(1)))
+                            pairs.get((*depth).min(pairs.len().saturating_sub(1)))
                         {
                             output.push(GeneratedContentItem::Quote(closing.clone()));
                         }
@@ -8924,11 +9235,10 @@ impl Document {
             ends: &mut Vec<usize>,
             previous_source: &mut Option<String>,
         ) {
-            let language = style.custom_properties.as_ref().and_then(|properties| {
-                properties
-                    .get("--w3cos-internal-text-language")
-                    .map(String::as_str)
-            });
+            let language = style
+                .custom_properties
+                .as_ref()
+                .and_then(|properties| properties.get("--w3cos-internal-text-language"));
             let continues_word = output
                 .chars()
                 .next_back()
@@ -9002,8 +9312,7 @@ impl Document {
                         .style
                         .custom_properties
                         .as_ref()
-                        .and_then(|properties| properties.get("--w3cos-internal-text-language"))
-                        .map(String::as_str),
+                        .and_then(|properties| properties.get("--w3cos-internal-text-language")),
                     output
                         .chars()
                         .next_back()
@@ -9633,10 +9942,7 @@ impl Document {
                     style
                         .custom_properties
                         .get_or_insert_with(Default::default)
-                        .insert(
-                            "--w3cos-internal-text-transform-continues-word".to_string(),
-                            "1".to_string(),
-                        );
+                        .insert_shared("--w3cos-internal-text-transform-continues-word", "1");
                 }
             }
         }
@@ -9704,19 +10010,13 @@ impl Document {
             style
                 .custom_properties
                 .get_or_insert_with(Default::default)
-                .insert(
-                    "--w3cos-internal-rendered-legend".to_string(),
-                    "1".to_string(),
-                );
+                .insert_shared("--w3cos-internal-rendered-legend", "1");
         }
         if tag.as_str() == "table" {
             style
                 .custom_properties
                 .get_or_insert_with(Default::default)
-                .insert(
-                    "--w3cos-internal-html-table-element".to_string(),
-                    "1".to_string(),
-                );
+                .insert_shared("--w3cos-internal-html-table-element", "1");
             let author_declares_border_spacing = self.styles[id.0 as usize]
                 .inline_declarations
                 .iter()
@@ -9805,10 +10105,7 @@ impl Document {
                     style
                         .custom_properties
                         .get_or_insert_with(Default::default)
-                        .insert(
-                            "--w3cos-internal-table-cell-ua-padding".to_string(),
-                            "1".to_string(),
-                        );
+                        .insert_shared("--w3cos-internal-table-cell-ua-padding", "1");
                 }
             }
         }
@@ -9873,7 +10170,7 @@ impl Document {
                         style
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert("--w3cos-internal-clearing-line-break".into(), "1".into());
+                            .insert_shared("--w3cos-internal-clearing-line-break", "1");
                     }
                     return self.attach_native_host(
                         id,
@@ -10584,7 +10881,7 @@ impl Document {
                     style
                         .custom_properties
                         .get_or_insert_with(Default::default)
-                        .insert("--w3cos-internal-list-item".into(), "1".into());
+                        .insert_shared("--w3cos-internal-list-item", "1");
                     if children.is_empty()
                         && marker.style.position == w3cos_std::style::Position::Absolute
                     {
@@ -10726,10 +11023,7 @@ impl Document {
                         line_style
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert(
-                                "--w3cos-internal-inline-formatting-context".into(),
-                                "1".into(),
-                            );
+                            .insert_shared("--w3cos-internal-inline-formatting-context", "1");
                         children = vec![w3cos_std::Component::row(line_style, children)];
                     } else {
                         anonymous_inline_formatting_context |= children
@@ -11267,7 +11561,7 @@ impl Document {
                             style
                                 .custom_properties
                                 .get_or_insert_with(Default::default)
-                                .insert(key.into(), value.clone());
+                                .insert(key.into(), value.to_string());
                         } else if let Some(properties) = style.custom_properties.as_mut() {
                             properties.remove(key);
                         }
@@ -11532,10 +11826,7 @@ impl Document {
                             .style
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert(
-                                "--w3cos-internal-text-line-width".to_string(),
-                                "1".to_string(),
-                            );
+                            .insert_shared("--w3cos-internal-text-line-width", "1");
                         fn clear_inline_indent(component: &mut w3cos_std::Component) {
                             if !matches!(
                                 component.style.display,
@@ -11592,10 +11883,7 @@ impl Document {
                             .style
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert(
-                                "--w3cos-internal-text-line-width".to_string(),
-                                "1".to_string(),
-                            );
+                            .insert_shared("--w3cos-internal-text-line-width", "1");
                         children[0].style.min_width = w3cos_std::style::Dimension::Px(0.0);
                         children[0].style.flex_shrink = 1.0;
                     }
@@ -11624,10 +11912,7 @@ impl Document {
                             .style
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert(
-                                "--w3cos-internal-text-line-width".to_string(),
-                                "1".to_string(),
-                            );
+                            .insert_shared("--w3cos-internal-text-line-width", "1");
                         trailing.style.min_width = w3cos_std::style::Dimension::Px(0.0);
                         trailing.style.flex_shrink = 1.0;
                     }
@@ -11868,10 +12153,7 @@ impl Document {
                         line_style
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert(
-                                "--w3cos-internal-inline-formatting-context".to_string(),
-                                "1".to_string(),
-                            );
+                            .insert_shared("--w3cos-internal-inline-formatting-context", "1");
                         line_style.width = w3cos_std::style::Dimension::Percent(100.0);
                         line_style.direction = style.direction;
                         line_style.unicode_bidi = style.unicode_bidi;
@@ -11925,10 +12207,7 @@ impl Document {
                             style
                                 .custom_properties
                                 .get_or_insert_with(Default::default)
-                                .insert(
-                                    "--w3cos-internal-inline-formatting-context".to_string(),
-                                    "1".to_string(),
-                                );
+                                .insert_shared("--w3cos-internal-inline-formatting-context", "1");
                         }
                         // Flex is an internal model for the inline children,
                         // not a replacement for the authored outer display.
@@ -12284,7 +12563,7 @@ impl Document {
                         fragment
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert("--w3cos-internal-split-inline-edge".into(), "empty".into());
+                            .insert_shared("--w3cos-internal-split-inline-edge", "empty");
                         fragment.display = w3cos_std::style::Display::Inline;
                         // `boxed_split_inline_group` owns the host opacity.
                         fragment.opacity = 1.0;
@@ -12391,7 +12670,7 @@ impl Document {
                         fragment
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert("--w3cos-internal-split-inline-edge".into(), "1".into());
+                            .insert_shared("--w3cos-internal-split-inline-edge", "1");
                         fragment.display = if passive_fragment {
                             w3cos_std::style::Display::Flex
                         } else {
@@ -12451,10 +12730,7 @@ impl Document {
                             fragment
                                 .custom_properties
                                 .get_or_insert_with(Default::default)
-                                .insert(
-                                    "--w3cos-internal-split-inline-fragment".to_string(),
-                                    "1".to_string(),
-                                );
+                                .insert_shared("--w3cos-internal-split-inline-fragment", "1");
                             fragment.justify_content = match (style.text_align, style.direction) {
                                 (w3cos_std::style::TextAlign::Right, _)
                                 | (
@@ -12546,10 +12822,7 @@ impl Document {
                                     .style
                                     .custom_properties
                                     .get_or_insert_with(Default::default)
-                                    .insert(
-                                        "--w3cos-internal-split-inline-block".to_string(),
-                                        "1".to_string(),
-                                    );
+                                    .insert_shared("--w3cos-internal-split-inline-block", "1");
                             }
                             fragments.push(child);
                         } else {
@@ -12668,7 +12941,7 @@ impl Document {
                         fragment
                             .custom_properties
                             .get_or_insert_with(Default::default)
-                            .insert("--w3cos-internal-split-inline-edge".into(), "1".into());
+                            .insert_shared("--w3cos-internal-split-inline-edge", "1");
                         fragment.display = w3cos_std::style::Display::Inline;
                         // `boxed_split_inline_group` owns the host opacity.
                         fragment.opacity = 1.0;
@@ -14020,14 +14293,30 @@ impl Document {
 
 fn css_property_eq(actual: &str, canonical: &str) -> bool {
     // Property names are ASCII. Skip dashes and compare without allocating a
-    // lowercased copy; computed style calls this for every declaration.
-    let mut left = actual.bytes().filter(|byte| *byte != b'-');
-    let mut right = canonical.bytes().filter(|byte| *byte != b'-');
+    // lowercased copy; computed style calls this for every declaration, so it
+    // is a plain index loop (iterator adapters made it the hottest function of
+    // the Code-OSS boot in unoptimised builds) with an exact-match fast path.
+    let (left, right) = (actual.as_bytes(), canonical.as_bytes());
+    if left == right {
+        return true;
+    }
+    let (mut i, mut j) = (0, 0);
     loop {
-        match (left.next(), right.next()) {
-            (Some(actual), Some(canonical))
-                if actual.to_ascii_lowercase() == canonical.to_ascii_lowercase() => {}
-            (None, None) => return true,
+        while i < left.len() && left[i] == b'-' {
+            i += 1;
+        }
+        while j < right.len() && right[j] == b'-' {
+            j += 1;
+        }
+        match (i < left.len(), j < right.len()) {
+            (false, false) => return true,
+            (true, true) => {
+                if left[i].to_ascii_lowercase() != right[j].to_ascii_lowercase() {
+                    return false;
+                }
+                i += 1;
+                j += 1;
+            }
             _ => return false,
         }
     }
@@ -14050,6 +14339,12 @@ mod css_property_eq_tests {
         assert!(!css_property_eq("width", "height"));
         assert!(!css_property_eq("top", "topx"));
         assert!(css_property_eq("background-color", "backgroundColor"));
+        assert!(css_property_eq("color", "color"));
+        assert!(css_property_eq("", ""));
+        assert!(css_property_eq("--", ""));
+        assert!(!css_property_eq("topx", "top"));
+        assert!(!css_property_eq("", "top"));
+        assert!(!css_property_eq("top", ""));
     }
 }
 
@@ -14482,7 +14777,7 @@ fn inherit_text_style(
             style
                 .custom_properties
                 .get_or_insert_with(Default::default)
-                .insert(property.to_string(), value.clone());
+                .insert(property.to_string(), value.to_string());
         }
     }
     if !declares("font-style")
@@ -14549,7 +14844,7 @@ fn inherit_text_style(
             .custom_properties
             .as_ref()
             .and_then(|properties| properties.get(key))
-            .cloned();
+            .map(str::to_string);
         match inherited {
             Some(value) => {
                 style
@@ -14652,7 +14947,6 @@ fn resolve_generic_font_size_origin(
     let parent_origin = inherited
         .and_then(|parent| parent.custom_properties.as_ref())
         .and_then(|properties| properties.get(FONT_SIZE_ORIGIN))
-        .map(String::as_str)
         .unwrap_or("keyword:medium");
     let fixed = |family: Option<&str>| {
         family.is_some_and(|family| family.trim().eq_ignore_ascii_case("monospace"))
@@ -14717,7 +15011,7 @@ fn resolve_generic_font_size_origin(
     style
         .custom_properties
         .get_or_insert_with(Default::default)
-        .insert(FONT_SIZE_ORIGIN.to_string(), origin);
+        .insert_shared(FONT_SIZE_ORIGIN, &origin);
 }
 
 fn relative_font_size_px(
@@ -17093,10 +17387,13 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             base.margin.bottom = Spacing::Px(0.0);
         }
         if background_group {
-            base.custom_properties
-                .get_or_insert_with(Default::default)
-                .entry("--w3cos-internal-inline-background-group".into())
-                .or_insert_with(|| format!("leaf:{source_index}"));
+            let properties = base.custom_properties.get_or_insert_with(Default::default);
+            if !properties.contains_key("--w3cos-internal-inline-background-group") {
+                properties.insert(
+                    "--w3cos-internal-inline-background-group".into(),
+                    format!("leaf:{source_index}"),
+                );
+            }
         }
         let variant = |left: bool, right: bool| {
             let mut style = base.clone();
@@ -17180,6 +17477,20 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                 }
                 if index != last {
                     piece.style.margin.right = Spacing::Px(0.0);
+                }
+            }
+        }
+        if !decorated_border && style.background.a > 0 {
+            for piece in &mut pieces {
+                let properties = piece
+                    .style
+                    .custom_properties
+                    .get_or_insert_with(Default::default);
+                if !properties.contains_key("--w3cos-internal-inline-background-group") {
+                    properties.insert(
+                        "--w3cos-internal-inline-background-group".into(),
+                        format!("leaf:{source_index}"),
+                    );
                 }
             }
         }
@@ -17765,8 +18076,24 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             text.push(control);
             logical.push((control, unit_index));
         }
+        // `unicode-bidi: bidi-override` applies to every line of the element.
+        // A preserved newline is a paragraph separator to UAX #9, which would
+        // drop the override after the first line. Feed the bidi pass a
+        // segment separator instead; line breaking still sees the newline.
+        let override_across_lines = matches!(
+            component.style.unicode_bidi,
+            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+        ) && matches!(
+            component.style.white_space,
+            WhiteSpace::Pre | WhiteSpace::PreWrap
+        ) && !component.style.break_spaces;
         for character in unit.content.chars() {
-            text.push(character);
+            let bidi_character = if override_across_lines && character == '\n' {
+                '\u{000B}'
+            } else {
+                character
+            };
+            text.push(bidi_character);
             logical.push((character, unit_index));
             if character == '\u{202c}'
                 && component.style.flex_wrap != FlexWrap::NoWrap
@@ -17901,6 +18228,15 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             Dimension::Px(width) => Some(width),
             Dimension::Em(width) => Some(width * component.style.font_size),
             Dimension::Rem(width) => Some(width * 16.0),
+            // pre-wrap hanging tests size the line in `ch`. Use the same
+            // advance layout uses for the used width, so the estimate and
+            // the line box agree. break-spaces does not hang.
+            Dimension::Ch(width)
+                if component.style.white_space == WhiteSpace::PreWrap
+                    && !component.style.break_spaces =>
+            {
+                Some(width * component.style.ch_advance())
+            }
             _ => None,
         };
         width.map(|mut width| {
@@ -18004,9 +18340,19 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         let mut line_start = words[0].start;
         let mut line_end = words[0].end;
         let mut line_width = advances[words[0].clone()].iter().sum::<f32>();
+        // A preserved newline is a forced break (CSS Text 3). break-spaces
+        // keeps its previous gap treatment and does not hang.
+        let preserved_newline = matches!(
+            component.style.white_space,
+            WhiteSpace::Pre | WhiteSpace::PreWrap
+        ) && !component.style.break_spaces;
         for word in words.into_iter().skip(1) {
+            let forced = preserved_newline
+                && logical[line_end..word.start]
+                    .iter()
+                    .any(|(character, _)| *character == '\n');
             let candidate_width = advances[line_end..word.end].iter().sum::<f32>();
-            if line_width + candidate_width > width {
+            if forced || line_width + candidate_width > width {
                 ranges.push(line_start..line_end);
                 line_start = word.start;
                 line_width = advances[word.clone()].iter().sum::<f32>();
@@ -18277,6 +18623,19 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             break_style.border_left_width = None;
             break_style.background = w3cos_std::Color::TRANSPARENT;
             break_style.background_image = None;
+            // A `ch`-width pre-wrap line break is a frozen estimate. Give it
+            // the paragraph's white-space and font so LayoutNG can keep the
+            // line instead of bailing on a mismatched break.
+            if component.style.white_space == WhiteSpace::PreWrap && !component.style.break_spaces {
+                break_style.white_space = component.style.white_space;
+                break_style.font_family = component.style.font_family.clone();
+                break_style.font_size = component.style.font_size;
+                break_style.font_weight = component.style.font_weight;
+                break_style.font_style = component.style.font_style;
+                break_style.line_height = component.style.line_height;
+                break_style.line_height_is_normal = component.style.line_height_is_normal;
+                mark_bidi_visual_order(&mut break_style);
+            }
             normalized.push(w3cos_std::Component::text_shared("\u{2028}", break_style));
         } else if starts_new_line
             && fragment.line_index > 0
@@ -18695,10 +19054,14 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             fragment = text;
         }
         loop {
-            let painted_wrapper_matches_text = fragment.children.first().is_some_and(|child| {
-                equivalent_text_style(&fragment.style, &child.style)
-                    && painted_inline_text_box_can_merge(&fragment.style)
-            });
+            // The style comparison clones both styles, so it runs only once
+            // every cheaper wrapper condition below has already passed.
+            let painted_wrapper_matches_text = || {
+                fragment.children.first().is_some_and(|child| {
+                    equivalent_text_style(&fragment.style, &child.style)
+                        && painted_inline_text_box_can_merge(&fragment.style)
+                })
+            };
             if !matches!(&fragment.kind, ComponentKind::Row | ComponentKind::Box)
                 || !matches!(
                     fragment.style.display,
@@ -18719,7 +19082,7 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                 // would silently turn `vertical-align: top` into baseline.
                 || fragment.style.align_self != w3cos_std::style::AlignSelf::Auto
                 || !(principal_box_can_merge_generated_inline_text(&fragment.style)
-                    || painted_wrapper_matches_text)
+                    || painted_wrapper_matches_text())
                 || !matches!(&fragment.children[0].kind, ComponentKind::Text { .. })
             {
                 break;
@@ -20401,7 +20764,7 @@ mod generated_counter_format_tests {
                             properties.get("--w3cos-internal-outside-list-marker")
                         })
                 });
-                assert_eq!(marker.map(String::as_str), expected);
+                assert_eq!(marker, expected);
                 let text = generated
                     .children
                     .iter()
@@ -20468,8 +20831,7 @@ mod generated_counter_format_tests {
                     .custom_properties
                     .as_ref()
                     .unwrap()
-                    .get("--w3cos-internal-outside-list-marker")
-                    .map(String::as_str),
+                    .get("--w3cos-internal-outside-list-marker"),
                 Some("square")
             );
         }
@@ -20549,8 +20911,7 @@ mod generated_counter_format_tests {
                     .style
                     .custom_properties
                     .as_ref()
-                    .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"))
-                    .map(String::as_str);
+                    .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"));
                 assert_eq!(
                     kind,
                     if position == "outside" {
@@ -20582,8 +20943,7 @@ mod generated_counter_format_tests {
             let actual = marker
                 .as_ref()
                 .and_then(|marker| marker.style.custom_properties.as_ref())
-                .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"))
-                .map(String::as_str);
+                .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"));
             assert_eq!(actual, expected, "{value}");
         }
     }
@@ -20622,8 +20982,7 @@ mod generated_counter_format_tests {
                         .custom_properties
                         .as_ref()
                         .unwrap()
-                        .get("--w3cos-internal-outside-list-marker")
-                        .map(String::as_str),
+                        .get("--w3cos-internal-outside-list-marker"),
                     Some(previous),
                     "{value}"
                 );
@@ -20762,8 +21121,7 @@ mod generated_counter_format_tests {
                     .custom_properties
                     .as_ref()
                     .unwrap()
-                    .get("--w3cos-internal-outside-list-marker")
-                    .map(String::as_str),
+                    .get("--w3cos-internal-outside-list-marker"),
                 Some(marker_type)
             );
             if marker_type == "circle" {
@@ -20917,6 +21275,29 @@ mod image_component_tests {
     use w3cos_std::style::{
         AlignSelf, Dimension, Display, FlexWrap, Float, Position, Spacing, WhiteSpace,
     };
+
+    #[test]
+    fn equivalent_text_style_ignores_run_identity_and_none_background_only() {
+        let base = w3cos_std::style::Style::default();
+        let mut run = base.clone();
+        let mut properties = w3cos_std::style::CustomProperties::default();
+        properties.insert(
+            w3cos_std::inline_text::SOURCE_RUN.to_string(),
+            "7".to_string(),
+        );
+        run.custom_properties = Some(properties);
+        run.background_image = Some("none".to_string().into());
+        assert!(equivalent_text_style(&base, &run));
+        assert!(equivalent_text_style(&run, &base));
+        let mut painted = base.clone();
+        painted.color = w3cos_std::Color::rgb(1, 2, 3);
+        assert!(!equivalent_text_style(&base, &painted));
+        let mut custom = base.clone();
+        let mut properties = w3cos_std::style::CustomProperties::default();
+        properties.insert("--tone".to_string(), "dark".to_string());
+        custom.custom_properties = Some(properties);
+        assert!(!equivalent_text_style(&base, &custom));
+    }
 
     #[test]
     fn adjacent_decorated_inline_spaces_collapse_to_one_visual_space() {
@@ -22173,7 +22554,7 @@ mod image_component_tests {
                 .as_ref()
                 .and_then(|properties| properties.get(SPLIT_INLINE_FRAGMENT_OWNER))
             {
-                owners.push(owner.clone());
+                owners.push(owner.to_string());
             }
             for child in &component.children {
                 collect(child, owners);
@@ -22482,8 +22863,7 @@ mod image_component_tests {
                 .style
                 .custom_properties
                 .as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-bidi-visual-order"))
-                .map(String::as_str),
+                .and_then(|properties| properties.get("--w3cos-internal-bidi-visual-order")),
             Some("1")
         );
     }
@@ -22796,8 +23176,7 @@ mod image_component_tests {
                 .as_ref()
                 .and_then(|properties| {
                     properties.get("--w3cos-internal-quirks-percentage-height")
-                })
-                .map(String::as_str),
+                }),
             Some("1")
         );
 
@@ -25194,7 +25573,7 @@ mod image_component_tests {
                 .custom_properties
                 .as_ref()
                 .and_then(|p| p.get("--w3cos-internal-inline-background-group"))
-                .cloned()
+                .map(str::to_string)
         };
         let mut groups = Vec::new();
         for (size, alignment) in [(60.0, AlignSelf::Auto), (75.0, AlignSelf::FlexEnd)] {
@@ -25510,8 +25889,7 @@ mod image_component_tests {
                 .1
                 .custom_properties
                 .as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-reserved-line-lift"))
-                .map(String::as_str),
+                .and_then(|properties| properties.get("--w3cos-internal-reserved-line-lift")),
             None
         );
         assert_eq!(pseudo_runs[1].0, "X");
@@ -25539,8 +25917,7 @@ mod image_component_tests {
                 .style
                 .custom_properties
                 .as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-reserved-line-lift"))
-                .map(String::as_str),
+                .and_then(|properties| properties.get("--w3cos-internal-reserved-line-lift")),
             Some("40")
         );
         assert!(
@@ -25704,6 +26081,31 @@ mod image_component_tests {
         // Chrome155's default quote pairs are typographic, not ASCII (the
         // pinned dynamic002 actual/reference captures both establish this).
         assert_eq!(rendered, "“Foo”<1>0</1>");
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn pseudo_quote_operators_use_the_ancestor_quotes_and_plain_strings_ignore_them() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".host", &[("quotes", "'<' '>'")]);
+        crate::stylesheet::register_rule(".plain::before", &[("content", "'p'")]);
+        crate::stylesheet::register_rule(".quoted::before", &[("content", "'a' open-quote 'b'")]);
+        crate::stylesheet::register_rule(".quoted::after", &[("content", "close-quote 'c'")]);
+        let mut document = Document::new();
+        let host = document.create_element("div");
+        host.set_attribute(&mut document, "class", "host");
+        let plain = document.create_element("span");
+        plain.set_attribute(&mut document, "class", "plain");
+        let quoted = document.create_element("span");
+        quoted.set_attribute(&mut document, "class", "quoted");
+        host.append_child(&mut document, plain);
+        host.append_child(&mut document, quoted);
+        document.body().append_child(&mut document, host);
+        let rendered = descendant_text_runs(&document.to_component_tree())
+            .into_iter()
+            .map(|run| run.0)
+            .collect::<String>();
+        assert_eq!(rendered, "pa<b>c");
         crate::stylesheet::clear_rules();
     }
 
@@ -27281,11 +27683,126 @@ mod image_component_tests {
                 .computed_style_for(block.id)
                 .custom_properties
                 .as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-text-align-last"))
-                .map(String::as_str),
+                .and_then(|properties| properties.get("--w3cos-internal-text-align-last")),
             Some("right")
         );
         crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn siblings_authoring_equal_variables_share_one_map() {
+        stylesheet::clear_rules();
+        let mut document = Document::new();
+        let body = document.body();
+        let parent = document.create_element("div");
+        body.append_child(&mut document, parent);
+        {
+            let mut style = parent.style_mut(&mut document);
+            for index in 0..64 {
+                style.set_property(&format!("--theme-color-{index}"), "#123456");
+            }
+        }
+        let rows: Vec<_> = (0..24)
+            .map(|_| {
+                let child = document.create_element("span");
+                parent.append_child(&mut document, child);
+                {
+                    let mut style = child.style_mut(&mut document);
+                    style.set_property("--row-accent", "#abcdef");
+                    style.set_property("--theme-color-3", "#000000");
+                }
+                child
+            })
+            .collect();
+        let _ = document.computed_style_for(parent.id);
+        let before = w3cos_std::custom_properties::map_clone_count();
+        let styles: Vec<_> = rows
+            .iter()
+            .map(|c| document.computed_style_for(c.id))
+            .collect();
+        let clones = w3cos_std::custom_properties::map_clone_count() - before;
+        // A handful of one-off edits (first sibling of each shape) is fine;
+        // one clone per sibling is the regression.
+        assert!(
+            clones * 4 <= rows.len(),
+            "24 siblings authoring the same variables cloned the map {clones} times"
+        );
+        for style in &styles {
+            let properties = style.custom_properties.as_ref().expect("theme");
+            assert_eq!(properties.get("--row-accent"), Some("#abcdef"));
+            assert_eq!(properties.get("--theme-color-3"), Some("#000000"));
+            assert_eq!(properties.get("--theme-color-63"), Some("#123456"));
+        }
+    }
+
+    #[test]
+    fn siblings_share_the_filtered_inherited_map_and_equal_markers() {
+        stylesheet::clear_rules();
+        let mut document = Document::new();
+        let body = document.body();
+        let parent = document.create_element("div");
+        body.append_child(&mut document, parent);
+        {
+            let mut style = parent.style_mut(&mut document);
+            // An element-only marker the children must not inherit.
+            style.set_property("display", "inline-grid");
+            for index in 0..64 {
+                style.set_property(&format!("--theme-color-{index}"), "#123456");
+            }
+        }
+        let plain: Vec<_> = (0..24)
+            .map(|_| {
+                let child = document.create_element("span");
+                parent.append_child(&mut document, child);
+                child
+            })
+            .collect();
+        let marked: Vec<_> = (0..24)
+            .map(|_| {
+                let child = document.create_element("span");
+                parent.append_child(&mut document, child);
+                child
+                    .style_mut(&mut document)
+                    .set_property("display", "inline-grid");
+                child
+            })
+            .collect();
+        let parent_style = document.computed_style_for(parent.id);
+        let marker = crate::css_style::UNRECOGNIZED_DISPLAY_PROPERTY;
+        assert_eq!(
+            parent_style
+                .custom_properties
+                .as_ref()
+                .and_then(|p| p.get(marker)),
+            Some("inline-grid")
+        );
+        let before = w3cos_std::custom_properties::map_clone_count();
+        let plain_styles: Vec<_> = plain
+            .iter()
+            .map(|c| document.computed_style_for(c.id))
+            .collect();
+        let marked_styles: Vec<_> = marked
+            .iter()
+            .map(|c| document.computed_style_for(c.id))
+            .collect();
+        let clones = w3cos_std::custom_properties::map_clone_count() - before;
+        assert!(
+            clones * 4 <= plain.len() + marked.len(),
+            "48 siblings cloned the inherited map {clones} times"
+        );
+        for style in &plain_styles {
+            let properties = style.custom_properties.as_ref().expect("inherited theme");
+            assert_eq!(properties.get("--theme-color-63"), Some("#123456"));
+            assert!(
+                properties.get(marker).is_none(),
+                "element-only marker was inherited"
+            );
+        }
+        for style in &marked_styles {
+            let properties = style.custom_properties.as_ref().expect("inherited theme");
+            assert_eq!(properties.get("--theme-color-0"), Some("#123456"));
+            assert_eq!(properties.get(marker), Some("inline-grid"));
+        }
     }
 
     #[test]
@@ -28207,8 +28724,7 @@ mod image_component_tests {
                     .style
                     .custom_properties
                     .as_ref()
-                    .and_then(|properties| properties.get("--w3cos-internal-table-row-span"))
-                    .map(String::as_str);
+                    .and_then(|properties| properties.get("--w3cos-internal-table-row-span"));
                 assert_eq!(actual, expected, "{tag} rowspan={value}");
             }
         }
@@ -30366,8 +30882,7 @@ mod computed_style_cache_tests {
                 .custom_properties
                 .as_ref()
                 .unwrap()
-                .get(crate::css_style::TEXT_DECORATION_COLOR_PROPERTY)
-                .map(String::as_str),
+                .get(crate::css_style::TEXT_DECORATION_COLOR_PROPERTY),
             Some("black")
         );
     }
@@ -30524,7 +31039,7 @@ mod computed_style_cache_tests {
         assert_eq!(style.padding_lengths().left, 8.0);
         assert_eq!(
             style.custom_properties.as_ref().unwrap().get("--chosen"),
-            Some(&"green".to_string())
+            Some("green")
         );
     }
 
@@ -30581,7 +31096,11 @@ mod computed_style_cache_tests {
             document
                 .computed_style_for(id)
                 .custom_properties
-                .and_then(|properties| properties.get(crate::css_style::TAB_SIZE_PROPERTY).cloned())
+                .and_then(|properties| {
+                    properties
+                        .get(crate::css_style::TAB_SIZE_PROPERTY)
+                        .map(str::to_string)
+                })
         };
         // (parent declarations, target declarations, target, child)
         for (parent_css, target_css, expected) in [
@@ -30818,11 +31337,7 @@ mod computed_style_cache_tests {
         crate::stylesheet::clear_rules();
         const LANGUAGE: &str = "--w3cos-internal-text-language";
         fn language(style: &w3cos_std::Style) -> Option<&str> {
-            style
-                .custom_properties
-                .as_ref()?
-                .get(LANGUAGE)
-                .map(String::as_str)
+            style.custom_properties.as_ref()?.get(LANGUAGE)
         }
         fn line_height(style: &w3cos_std::Style) -> Option<f32> {
             Some(if language(style) == Some("en-us") {
@@ -30908,7 +31423,7 @@ mod computed_style_cache_tests {
                     .custom_properties
                     .as_ref()
                     .and_then(|properties| properties.get(user_agent::TEXT_LANGUAGE_PROPERTY))
-                    .cloned()
+                    .map(str::to_string)
             };
             assert_eq!(
                 language(&document.computed_style_for(child.id)),
@@ -31111,7 +31626,7 @@ mod computed_style_cache_tests {
                 .as_ref()
                 .unwrap()
                 .get("--text"),
-            Some(&"  ordinary value  ".to_string())
+            Some("  ordinary value  ")
         );
         assert_eq!(
             document
@@ -31120,7 +31635,7 @@ mod computed_style_cache_tests {
                 .as_ref()
                 .unwrap()
                 .get("--text"),
-            Some(&"  ordinary value  ".to_string())
+            Some("  ordinary value  ")
         );
     }
 
@@ -33038,4 +33553,44 @@ fn parse_html_non_negative_integer(input: &str) -> Option<u32> {
         return None;
     }
     rest[..digits].parse::<u32>().ok()
+}
+
+/// Whether an inherited custom property survives into a child's computed
+/// map: author custom properties and the inherited internal markers.
+fn inherited_custom_property(property: &str, _value: &str) -> bool {
+    !property.starts_with("--w3cos-internal-")
+        || property == "--w3cos-internal-text-align-last"
+        || property == "--w3cos-internal-text-justify"
+        || property == user_agent::HTML_STANDARD_FONT_PROPERTY
+        || property == crate::css_style::TAB_SIZE_PROPERTY
+}
+
+/// Copy the `--w3cos-internal-*` markers of `internal` into `properties`.
+/// Elements that start from one shared map and add the same markers (every
+/// `div` under one parent, say) share the result instead of each cloning
+/// the map: the edit is memoized on the map allocation and the markers.
+fn add_internal_markers(
+    properties: &mut w3cos_std::custom_properties::CustomProperties,
+    internal: &w3cos_std::custom_properties::CustomProperties,
+) {
+    let mut markers: Vec<(&str, &str)> = internal
+        .iter()
+        .filter(|(property, _)| property.starts_with("--w3cos-internal-"))
+        .collect();
+    if markers.is_empty() {
+        return;
+    }
+    markers.sort_unstable();
+    let mut key = String::new();
+    for (property, value) in &markers {
+        key.push_str(property);
+        key.push('\u{1}');
+        key.push_str(value);
+        key.push('\u{2}');
+    }
+    properties.edit_shared("internal-markers", &key, |properties| {
+        for (property, value) in markers {
+            properties.insert(property.to_string(), value.to_string());
+        }
+    });
 }

@@ -62,7 +62,7 @@ impl PageString {
 /// `reset` / `Drop` drop every initialized slot, then the chunks.
 ///
 /// Measured 64-bit classes:
-/// - `RefCell<JsObject>` = 304 → 13 slots / 4K chunk (lazy-boxed rare fields)
+/// - `RefCell<JsObject>` = 64 → 64 slots / 4K chunk (rare record holds proxy + call slot)
 /// - `RefCell<ArrayStorage>` = 56 → 73 slots / 4K chunk
 /// - `FunctionData` = 64 → 64 slots / 4K chunk (compact PropertyMap)
 struct SizeClassSlab<T> {
@@ -682,7 +682,9 @@ mod tests {
         assert_eq!(resolved.interned_handle(), Some(handle));
         assert!(resolved.host_strong_count().is_none());
         assert_eq!(live_functions(), 1);
-        // FunctionData::new also interns a prototype object.
+        // The `prototype` object is created on first read.
+        assert_eq!(live_objects(), 0);
+        let _ = resolved.get_property("prototype");
         assert_eq!(live_objects(), 1);
         assert!(slab_bytes() > 0);
         drop(resolved);
@@ -710,6 +712,10 @@ mod tests {
         let _f = alloc_function(crate::value::FunctionData::new(|_, _| {
             crate::Value::Undefined
         }));
+        // Materialize the lazily created `prototype` object.
+        let _ = get_function(_f)
+            .expect("live function")
+            .get_property("prototype");
 
         // FunctionData::new interns "prototype"; PropertyMap Inline placeholders
         // also intern "" (shared across empty slots).
@@ -737,16 +743,20 @@ mod tests {
         let fn_slots = SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk();
         let obj_slots = SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk();
         assert_eq!(
-            obj_slots, 13,
-            "lazy-boxed rare JsObject fields densify RefCell slab (was 8 at 480B)"
+            obj_slots, 64,
+            "the rare record (with proxy + call slot) and the compact heap ticket densify the RefCell<JsObject> slab (was 51 at 80B, 42 at 96B, 13 at 304B, 8 at 480B)"
         );
         let n = fn_slots.min(obj_slots).min(16);
         assert!(n >= 8);
 
         for _ in 0..n {
-            alloc_function(crate::value::FunctionData::new(|_, _| {
+            let handle = alloc_function(crate::value::FunctionData::new(|_, _| {
                 crate::Value::Undefined
             }));
+            // Materialize the lazily created `prototype` object.
+            let _ = get_function(handle)
+                .expect("live function")
+                .get_property("prototype");
         }
         assert_eq!(live_functions(), n);
         assert_eq!(live_objects(), n);

@@ -79,12 +79,7 @@ pub(super) fn used_height(style: &Style, space: &ConstraintSpace) -> Dimension {
 }
 
 pub(super) fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style
-        .custom_properties
-        .as_ref()
-        .filter(|p| p.may_contain(key))
-        .and_then(|p| p.get(key))
-        .map(String::as_str)
+    style.custom_properties.as_ref().and_then(|p| p.get(key))
 }
 
 /// An HTML `<button>` (the DOM marks it; a collapsed `<select>` lowers to
@@ -212,6 +207,9 @@ pub(super) fn is_value_carrier_marker(key: &str) -> bool {
             // algorithm breaks the lines evenly.
             | "flex-balance"
             | "flex-line-count"
+            // An open popover: OOF resolution reads it for the static
+            // position (the ICB corner).
+            | "top-layer"
             // Flex reads this as a column wrap's definite block size.
             // Height stays auto, so legacy layout ignores the ratio.
             | "aspect-ratio"
@@ -397,7 +395,7 @@ pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'st
             props.keys().any(|key| {
                 key.starts_with("--w3cos-internal")
                     && !is_value_carrier_marker(key)
-                    && !allowed.contains(&key.as_str())
+                    && !allowed.contains(&key)
                     // Intrinsic width keywords: in-flow blocks resolve
                     // them (keyword_inline_size), flex containers through
                     // apply_width_keywords.
@@ -2303,9 +2301,10 @@ const SVG_MARKERS: [&str; 4] = [
     SVG_FALLBACK_HEIGHT_MARKER,
 ];
 
-/// The style of an svg grid item with the DOM's fallback sizes read as
-/// `auto` (Blink: an svg root without `width`/`height` attributes has `auto`
-/// computed sizes); `None` when the style already is that. The DOM keeps the
+/// The style of an svg grid or flex item with the DOM's fallback sizes
+/// read as `auto` (Blink: an svg root without `width`/`height` attributes
+/// has `auto` computed sizes); `None` when the style already is that. Only
+/// axes that came from the fallback are rewritten. The DOM keeps the
 /// fallback `px` for the legacy engine, which has no replaced-ratio sizing.
 pub(super) fn svg_fallback_auto_style(style: &Style) -> Option<Style> {
     let width = svg_specified(style, true).is_some() && style.width != Dimension::Auto;
@@ -2515,7 +2514,26 @@ fn svg_box_reason(flat: &[FlatNodeInfo], index: usize, source: &str) -> Option<&
         .parent
         .is_some_and(|parent| is_author_flex(flat[parent].style))
     {
-        if svg_specified(style, true).is_some() || svg_specified(style, false).is_some() {
+        // Fallback px are already `auto` (see `svg_fallback_auto_style`).
+        // An author width/height attribute on one axis, with the other
+        // axis automatic, stays on legacy: flex would stretch that auto
+        // axis instead of keeping the presentation size.
+        let author = |width: bool| {
+            let marker = if width {
+                SVG_WIDTH_MARKER
+            } else {
+                SVG_HEIGHT_MARKER
+            };
+            style
+                .custom_properties
+                .as_ref()
+                .is_some_and(|props| props.contains_key(marker))
+        };
+        let auto_w = matches!(style.width, Dimension::Auto);
+        let auto_h = matches!(style.height, Dimension::Auto);
+        let author_w = author(true);
+        let author_h = author(false);
+        if (author_w && auto_h && !author_h) || (author_h && auto_w && !author_w) {
             return Some("svg:flex-fallback-size");
         }
         return unsupported_box_style(
@@ -2573,6 +2591,18 @@ fn svg_box_reason(flat: &[FlatNodeInfo], index: usize, source: &str) -> Option<&
         Display::Inline | Display::InlineBlock => Some("svg:inline"),
         _ => Some("svg:display"),
     }
+}
+
+/// Whether the outer svg has an intrinsic ratio (absolute width and height
+/// attributes, or a viewBox). A root with neither is the 300×150 default
+/// object size.
+pub(super) fn svg_has_intrinsic_ratio(kind: &ComponentKind, style: &Style) -> bool {
+    let ComponentKind::SvgDocument { source, .. } = kind else {
+        return false;
+    };
+    svg_root_sizing(source, style)
+        .and_then(|sizing| sizing.ratio)
+        .is_some()
 }
 
 /// Content-box size of an outer `<svg>`: the sizing behavior of Blink
@@ -2691,7 +2721,7 @@ fn constrained_replaced_size(
     auto.max_height = Dimension::Auto;
     // Used size before min/max, with the specified width/height applied.
     let unclamped = crate::layout::image_intrinsic_size(src, &auto, containing);
-    let ratio = crate::layout::image_intrinsic_ratio(src);
+    let ratio = crate::layout::replaced_layout_ratio(src, definite);
     clamp_replaced_size(
         unclamped,
         ratio,
@@ -4286,7 +4316,7 @@ fn run_in_block_style(flat: &[FlatNodeInfo], index: usize) -> Option<(usize, Sty
                 properties.remove("--w3cos-internal-webkit-box-orient");
                 // `-webkit-line-clamp` counts the box's lines (inline.rs).
                 if let Some(lines) = properties.remove("--w3cos-internal-webkit-line-clamp") {
-                    properties.insert(inline::CLAMP_MARKER.into(), lines);
+                    properties.insert(inline::CLAMP_MARKER.into(), lines.to_string());
                 }
                 if properties.is_empty() {
                     style.custom_properties = None;

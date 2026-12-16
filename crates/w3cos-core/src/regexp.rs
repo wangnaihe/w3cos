@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
 use fancy_regex::Regex;
 
@@ -612,7 +613,56 @@ fn translate_javascript_escapes(source: &str) -> String {
     output
 }
 
-fn build_regex(source: &str, flags: &str) -> Option<Regex> {
+/// Compiled programs keyed by `(source, flags)`, shared by every JS thread.
+///
+/// A compiled `Regex` is immutable and `Send + Sync`, and its per-search
+/// scratch space comes from the regex crate's own thread-aware pool, so one
+/// program can serve all threads. A per-thread cache compiled (and kept
+/// resident) the same patterns once on each JS thread. `lastIndex` and other
+/// per-object state live on the JS RegExp object, not here.
+static REGEX_CACHE: LazyLock<Mutex<RegexCache>> = LazyLock::new(Default::default);
+
+type RegexCache = HashMap<(String, String), Option<Arc<Regex>>>;
+
+/// Compiled-regex cache entries kept process-wide before the cache is reset.
+const REGEX_CACHE_LIMIT: usize = 8192;
+
+const _: () = {
+    const fn shareable<T: Send + Sync>() {}
+    shareable::<Regex>();
+};
+
+fn regex_cache() -> MutexGuard<'static, RegexCache> {
+    // A JS exception unwinding through a caller never leaves the map
+    // half-updated (every critical section is a single get or insert), so a
+    // poisoned lock is still consistent.
+    REGEX_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Compile `source`/`flags`, reusing the program from an earlier call.
+///
+/// Every `exec`/`test`/`replace` goes through here, and compiling a Unicode
+/// case-insensitive pattern costs milliseconds (far more in debug builds), so
+/// recompiling per call turned regex-heavy startup code into a multi-minute
+/// stall. `Regex` is immutable, so sharing it is safe; failures are cached too.
+/// The compile runs outside the lock; when two threads race on a new pattern
+/// the first insert wins and both get that program.
+fn build_regex(source: &str, flags: &str) -> Option<Arc<Regex>> {
+    let key = (source.to_string(), flags.to_string());
+    if let Some(hit) = regex_cache().get(&key).cloned() {
+        return hit;
+    }
+    let built = build_regex_uncached(source, flags).map(Arc::new);
+    let mut cache = regex_cache();
+    if cache.len() >= REGEX_CACHE_LIMIT {
+        cache.clear();
+    }
+    cache.entry(key).or_insert(built).clone()
+}
+
+fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
     let source = translate_javascript_escapes(source);
     let source = translate_unicode_sets(&source, flags.contains('v'));
     let modifiers = ['i', 'm', 's']
@@ -723,6 +773,37 @@ fn utf16_offset_to_byte(input: &str, offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_builds_share_one_compiled_program() {
+        let first = build_regex(r"(?:\p{L}+)\s*(\d+)", "iu").unwrap();
+        let second = build_regex(r"(?:\p{L}+)\s*(\d+)", "iu").unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let other_flags = build_regex(r"(?:\p{L}+)\s*(\d+)", "u").unwrap();
+        assert!(!Arc::ptr_eq(&first, &other_flags));
+        // Invalid patterns stay invalid on every call.
+        assert!(build_regex("(", "").is_none());
+        assert!(build_regex("(", "").is_none());
+    }
+
+    #[test]
+    fn threads_share_one_compiled_program() {
+        let source = r"shared-across-threads-(\d+)";
+        let here = build_regex(source, "i").unwrap();
+        let there = std::thread::spawn(move || {
+            let program = build_regex(source, "i").unwrap();
+            let found = program
+                .captures("SHARED-across-threads-7")
+                .ok()
+                .flatten()
+                .and_then(|captures| captures.get(1).map(|m| m.as_str().to_string()));
+            (Arc::as_ptr(&program) as usize, found)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(there.0, Arc::as_ptr(&here) as usize);
+        assert_eq!(there.1.as_deref(), Some("7"));
+    }
 
     #[test]
     fn match_returns_full_match_and_capture_groups() {

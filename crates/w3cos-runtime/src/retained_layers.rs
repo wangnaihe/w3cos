@@ -1389,8 +1389,7 @@ fn resized_box_damage(
         && old.x.to_bits() == new.x.to_bits()
         && old.y.to_bits() == new.y.to_bits();
     if !plain {
-        if crate::render_skia::paint_damage_trace() && !matches!(b.kind, ComponentKind::Text { .. })
-        {
+        if paint_damage_trace() && !matches!(b.kind, ComponentKind::Text { .. }) {
             let checks = [
                 ("plain kind", plain_kind),
                 ("same kind", a.kind == b.kind),
@@ -1922,7 +1921,7 @@ fn paint_diff_clients_inner(
     let last_url_map = std::cell::Cell::new((usize::MAX, false));
     let memo = paint_property_memo_mode();
     let has_url = |properties: &w3cos_std::style::CustomProperties| {
-        let scan = |map: &w3cos_std::style::CustomPropertyMap| {
+        let scan = |map: &w3cos_std::style::CustomProperties| {
             map.values().any(|value| value.contains("url("))
         };
         if memo != 0 {
@@ -2656,7 +2655,17 @@ thread_local! {
 
 /// Whether a custom property map holds only text-run and font bookkeeping:
 /// no name that paints (or reads) across clients.
-fn client_only_names(map: &w3cos_std::style::CustomPropertyMap) -> bool {
+#[cfg(feature = "skia")]
+fn paint_damage_trace() -> bool {
+    crate::render_skia::paint_damage_trace()
+}
+
+#[cfg(not(feature = "skia"))]
+fn paint_damage_trace() -> bool {
+    false
+}
+
+fn client_only_names(map: &w3cos_std::style::CustomProperties) -> bool {
     map.keys().all(|name| {
         ![
             "background",

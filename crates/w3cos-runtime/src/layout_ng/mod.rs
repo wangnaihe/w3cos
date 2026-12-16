@@ -659,7 +659,7 @@ pub(crate) fn layout_tree_with_text(
                 style.display = w3cos_std::style::Display::None;
                 return Some((index, style));
             }
-            // The DOM's fallback `px` size of an svg grid item is `auto`
+            // The DOM's fallback `px` size of an svg grid or flex item is `auto`
             // for layout (the legacy engine keeps reading the `px`).
             // (Only a box with a specified size has a fallback one; read
             // its markers, then its parent's, only then.)
@@ -669,8 +669,13 @@ pub(crate) fn layout_tree_with_text(
                 return None;
             }
             let style = block::svg_fallback_auto_style(node.style)?;
+            // An svg grid or flex item (Blink: an svg root without
+            // width/height attributes computes auto).
             node.parent
-                .is_some_and(|parent| block::is_author_grid(flat[parent].style))
+                .is_some_and(|parent| {
+                    let parent_style = flat[parent].style;
+                    block::is_author_grid(parent_style) || block::is_author_flex(parent_style)
+                })
                 .then_some((index, style))
         }
     };

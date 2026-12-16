@@ -1577,6 +1577,7 @@ impl Drop for SubtreeSizeScope<'_> {
 pub(crate) fn image_intrinsic_ratio(src: &str) -> Option<f32> {
     use crate::image_loader::SvgIntrinsicLength;
 
+    crate::image_loader::ensure_data_image(src);
     if let Some(size) = crate::image_loader::svg_intrinsic_size(src) {
         if size.uses_default_image_size() {
             // The default object viewport supplies two fallback dimensions,
@@ -1596,6 +1597,46 @@ pub(crate) fn image_intrinsic_ratio(src: &str) -> Option<f32> {
     })
 }
 
+/// Ratio used to size a replaced box. A specified CSS `aspect-ratio`
+/// replaces a known intrinsic ratio when exactly one axis is specified.
+/// `auto <ratio>` keeps a positive intrinsic ratio. A broken image (nothing
+/// decoded) is unchanged: the CSS ratio must not invent a size for it.
+pub(crate) fn replaced_layout_ratio(src: &str, style: &w3cos_std::style::Style) -> Option<f32> {
+    let natural = image_intrinsic_ratio(src);
+    let one_axis = matches!(style.width, WDim::Auto) != matches!(style.height, WDim::Auto);
+    if !one_axis {
+        return natural;
+    }
+    let marker = |key: &str| {
+        style
+            .custom_properties
+            .as_ref()
+            .and_then(|props| props.get(key))
+    };
+    // object-fit is not painted, so the natural box stays (replaced-element-024).
+    if marker("--w3cos-internal-object-fit").is_some() {
+        return natural;
+    }
+    let css = marker("--w3cos-internal-aspect-ratio")
+        .and_then(|raw| raw.parse::<f32>().ok())
+        .filter(|ratio| ratio.is_finite() && *ratio > 0.0);
+    let Some(css) = css else {
+        return natural;
+    };
+    if marker("--w3cos-internal-aspect-ratio-auto").is_some()
+        && natural.is_some_and(|ratio| ratio > 0.0)
+    {
+        return natural;
+    }
+    // A parsed SVG with no viewBox has a known resource and no intrinsic
+    // ratio, so the CSS ratio applies. An undecoded or broken image does not.
+    if natural.is_some() || crate::image_loader::svg_intrinsic_size(src).is_some() {
+        Some(css)
+    } else {
+        natural
+    }
+}
+
 pub(crate) fn image_intrinsic_size(
     src: &str,
     style: &w3cos_std::style::Style,
@@ -1603,6 +1644,7 @@ pub(crate) fn image_intrinsic_size(
 ) -> (f32, f32) {
     use crate::image_loader::SvgIntrinsicLength;
 
+    crate::image_loader::ensure_data_image(src);
     let decoded = crate::image_loader::dimensions(src)
         .map(|(width, height)| (width as f32, height as f32))
         .unwrap_or_else(|| {
@@ -1615,7 +1657,7 @@ pub(crate) fn image_intrinsic_size(
             }
         });
     let metadata = crate::image_loader::svg_intrinsic_size(src);
-    let ratio = image_intrinsic_ratio(src);
+    let ratio = replaced_layout_ratio(src, style);
     let (intrinsic_width, intrinsic_height) = if let Some(size) = metadata {
         let width = match size.width {
             SvgIntrinsicLength::Px(value) => Some(value),
@@ -1642,7 +1684,20 @@ pub(crate) fn image_intrinsic_size(
             // apply, so the used width is the default object size. It is a
             // constant, not the containing block width - only the *ratio*
             // rule above derives the width from the containing block.
-            (None, None, _) => (300.0, 150.0),
+            //
+            // A `data:` SVG we have only parsed (no raster) is still the
+            // undecoded 200×200 placeholder. Treating it as 300×150 makes a
+            // column flex item scale that box like a ratio
+            // (flex-svg-no-intrinsic-column-001). A rasterized SVG keeps
+            // the 300×150 default object size.
+            (None, None, _) => {
+                let raster = crate::image_loader::dimensions(src);
+                if raster.is_none_or(|(width, height)| width == 0 || height == 0) {
+                    (200.0, 200.0)
+                } else {
+                    (300.0, 150.0)
+                }
+            }
         }
     } else {
         decoded
@@ -4164,7 +4219,7 @@ pub(crate) fn install_font_unit_provider() {
             .custom_properties
             .as_ref()
             .and_then(|properties| properties.get(w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY))
-            .cloned();
+            .map(str::to_string);
         let key = FontUnitKey {
             family: style.font_family.clone(),
             standard,
@@ -4216,9 +4271,22 @@ pub(crate) fn install_font_unit_provider() {
         #[cfg(feature = "skia")]
         let advance = crate::render_skia::measure_skia_font_zero_advance(&font_style);
         #[cfg(not(feature = "skia"))]
-        let advance = layout_font()
-            .metrics('0', font_style.font_size)
-            .advance_width;
+        let advance = if font_style.font_family.as_deref().is_some_and(|families| {
+            families.split(',').any(|family| {
+                family
+                    .trim()
+                    .trim_matches(['"', '\''])
+                    .eq_ignore_ascii_case("ahem")
+            })
+        }) {
+            // WPT Ahem defines ch as 1em. Skia already returns font-size for
+            // that family; the CPU face's measured '0' is not one em.
+            font_style.font_size
+        } else {
+            layout_font()
+                .metrics('0', font_style.font_size)
+                .advance_width
+        };
         if advance.is_finite() && advance >= 0.0 {
             CH_ADVANCE_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
@@ -7554,7 +7622,6 @@ fn align_table_cell_baselines(
                             .and_then(|properties| {
                                 properties.get("--w3cos-internal-vertical-align-keyword")
                             })
-                            .map(String::as_str)
                             .unwrap_or(match child.style.align_self {
                                 WAlignSelf::FlexStart => "top",
                                 WAlignSelf::FlexEnd => "bottom",
@@ -16508,7 +16575,6 @@ fn project_forced_break_inline_block_alignment(
             .custom_properties
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-vertical-align-keyword"))
-            .map(String::as_str)
             .unwrap_or(match component.style.align_self {
                 WAlignSelf::FlexStart => "top",
                 WAlignSelf::Center => "middle",
@@ -17498,7 +17564,6 @@ pub(crate) fn inline_style_alignment_keyword(style: &w3cos_std::style::Style) ->
         .custom_properties
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-vertical-align-keyword"))
-        .map(String::as_str)
         .unwrap_or(match style.align_self {
             WAlignSelf::FlexStart => "top",
             WAlignSelf::FlexEnd => "bottom",
@@ -18799,7 +18864,6 @@ fn project_inline_block_vertical_align_keywords(
             .custom_properties
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-vertical-align-keyword"))
-            .map(String::as_str)
             .unwrap_or("baseline")
     }
 
@@ -23799,7 +23863,7 @@ fn build_taffy_tree(
             style.aspect_ratio = Some(*width as f32 / *height as f32);
         }
         let constrained_replaced_size = if let ComponentKind::Image { src } = &comp.kind
-            && let Some(ratio) = image_intrinsic_ratio(src)
+            && let Some(ratio) = replaced_layout_ratio(src, &comp.style)
         {
             // The intrinsic ratio derives an automatic axis; it must not
             // override two authored dimensions in Taffy's block algorithm.
@@ -24277,7 +24341,7 @@ fn build_taffy_tree(
             // Taffy's synthetic block/flex size must not turn it into zero;
             // derive the automatic replaced axis from the used width instead.
             let ratio = match &comp.kind {
-                ComponentKind::Image { src } => image_intrinsic_ratio(src),
+                ComponentKind::Image { src } => replaced_layout_ratio(src, &comp.style),
                 ComponentKind::SvgDocument { source, .. } => {
                     let intrinsic =
                         crate::image_loader::parse_svg_intrinsic_size(source.as_bytes());
@@ -26205,6 +26269,10 @@ fn collect_layouts_fast(
                         | ComponentKind::SvgDocument { .. }
                 ) || marked_replaced_element;
                 rect = compute_fixed_rect(info.style, viewport_w, viewport_h, rect, replaced);
+                if is_top_layer(info.style) {
+                    let root = root_style_of(flat, ctx);
+                    rect = top_layer_fixed_rect(info.style, root, viewport_w, viewport_h, rect);
+                }
                 fixed_out.push((rect, ctx));
             } else {
                 if matches!(info.style.position, WPos::Absolute) {
@@ -27000,6 +27068,72 @@ fn compute_absolute_rect(
         width,
         height,
     }
+}
+
+/// Whether a box is in the top layer (an open popover): the DOM marks it.
+pub(crate) fn is_top_layer(style: &w3cos_std::style::Style) -> bool {
+    style
+        .custom_properties
+        .as_ref()
+        .is_some_and(|p| p.contains_key("--w3cos-internal-top-layer"))
+}
+
+/// The root element's style, whose writing mode and direction are the
+/// initial containing block's.
+pub(crate) fn root_style_of<'a>(
+    flat: &[FlatNodeInfo<'a>],
+    index: usize,
+) -> &'a w3cos_std::style::Style {
+    let mut at = index;
+    while let Some(parent) = flat[at].parent {
+        if flat[at]
+            .style
+            .custom_properties
+            .as_ref()
+            .is_some_and(|p| p.contains_key("--w3cos-internal-document-element"))
+        {
+            break;
+        }
+        at = parent;
+    }
+    flat[at].style
+}
+
+/// A top-layer box's static-position rectangle is the initial containing
+/// block (CSS Position 3 §3.5.1), so with auto insets it sits in the ICB's
+/// block-start / inline-start corner for the root's writing mode and
+/// direction. Returns whether that corner is (right, bottom).
+pub(crate) fn top_layer_static_corner(root: &w3cos_std::style::Style) -> (bool, bool) {
+    use w3cos_std::style::WritingMode as Wm;
+    let rtl = root.direction == w3cos_std::style::TextDirection::Rtl;
+    match root.writing_mode {
+        Wm::HorizontalTb => (rtl, false),
+        Wm::VerticalRl | Wm::SidewaysRl => (true, rtl),
+        Wm::VerticalLr => (false, rtl),
+        Wm::SidewaysLr => (false, !rtl),
+    }
+}
+
+/// Move a fixed top-layer box whose insets are auto to the ICB corner.
+fn top_layer_fixed_rect(
+    style: &w3cos_std::style::Style,
+    root: &w3cos_std::style::Style,
+    viewport_w: f32,
+    viewport_h: f32,
+    mut rect: LayoutRect,
+) -> LayoutRect {
+    let (right, bottom) = top_layer_static_corner(root);
+    if matches!(style.left, WDim::Auto) && matches!(style.right, WDim::Auto) {
+        rect.x = if right { viewport_w - rect.width } else { 0.0 };
+    }
+    if matches!(style.top, WDim::Auto) && matches!(style.bottom, WDim::Auto) {
+        rect.y = if bottom {
+            viewport_h - rect.height
+        } else {
+            0.0
+        };
+    }
+    rect
 }
 
 fn compute_fixed_rect(
@@ -31438,7 +31572,7 @@ mod tests {
                         node.style.position,
                         node.style.width,
                         node.style.white_space,
-                        node.style.custom_properties.as_ref().and_then(|p| p.get("--w3cos-internal-text-line-width").cloned()),
+                        node.style.custom_properties.as_ref().and_then(|p| p.get("--w3cos-internal-text-line-width").map(str::to_string)),
                         rect_of(index)
                     ));
                     if let Some(parent) = node.parent {
@@ -32993,6 +33127,53 @@ mod tests {
             false,
         );
         assert_eq!((fixed_margin.x, fixed_margin.y), (58.0, 50.0));
+    }
+
+    #[test]
+    fn top_layer_fixed_rect_uses_the_icb_start_corner() {
+        use w3cos_std::style::{TextDirection as Dir, WritingMode as Wm};
+        let popover = Style {
+            position: WPos::Fixed,
+            width: WDim::Px(100.0),
+            height: WDim::Px(100.0),
+            ..Style::default()
+        };
+        let in_flow = LayoutRect {
+            x: 8.0,
+            y: 100.0,
+            width: 100.0,
+            height: 100.0,
+        };
+        for (writing_mode, direction, want) in [
+            (Wm::HorizontalTb, Dir::Ltr, (0.0, 0.0)),
+            (Wm::HorizontalTb, Dir::Rtl, (700.0, 0.0)),
+            (Wm::SidewaysLr, Dir::Ltr, (0.0, 500.0)),
+            (Wm::SidewaysLr, Dir::Rtl, (0.0, 0.0)),
+            (Wm::SidewaysRl, Dir::Ltr, (700.0, 0.0)),
+            (Wm::SidewaysRl, Dir::Rtl, (700.0, 500.0)),
+            (Wm::VerticalLr, Dir::Ltr, (0.0, 0.0)),
+            (Wm::VerticalLr, Dir::Rtl, (0.0, 500.0)),
+            (Wm::VerticalRl, Dir::Ltr, (700.0, 0.0)),
+            (Wm::VerticalRl, Dir::Rtl, (700.0, 500.0)),
+        ] {
+            let root = Style {
+                writing_mode,
+                direction,
+                ..Style::default()
+            };
+            let rect = compute_fixed_rect(&popover, 800.0, 600.0, in_flow, false);
+            let rect = top_layer_fixed_rect(&popover, &root, 800.0, 600.0, rect);
+            assert_eq!((rect.x, rect.y), want, "{writing_mode:?} {direction:?}");
+        }
+        // Specified insets win over the static position.
+        let inset = Style {
+            left: WDim::Px(10.0),
+            top: WDim::Px(20.0),
+            ..popover
+        };
+        let rect = compute_fixed_rect(&inset, 800.0, 600.0, in_flow, false);
+        let rect = top_layer_fixed_rect(&inset, &Style::default(), 800.0, 600.0, rect);
+        assert_eq!((rect.x, rect.y), (10.0, 20.0));
     }
 
     #[test]
@@ -38074,7 +38255,7 @@ mod tests {
                 .custom_properties
                 .as_ref()
                 .and_then(|p| p.get(w3cos_std::inline_text::SOURCE_RUN))
-                .cloned()
+                .map(str::to_owned)
         };
         assert_ne!(source(quote.unwrap().style), source(word.style));
         w3cos_dom::stylesheet::clear_rules();

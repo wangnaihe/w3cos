@@ -8,7 +8,7 @@
 //! `generate_skeleton` produces `todo!()` placeholders.
 //! `generate_with_bodies` reads source files and lowers JS function bodies to Rust.
 
-use crate::esm_lowering::{ClassScope, LowerCtx, sanitize_ident};
+use crate::esm_lowering::{ClassScope, LowerCtx, binding_rust_ident, sanitize_ident};
 use crate::esm_resolver::{
     BundledModule, BundledSymbol, EsmBundle, SymbolKind, synthetic_default_export_name,
 };
@@ -128,7 +128,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
     for (local, host_path) in &module.host_imports {
         out.push_str(&format!(
             "    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ w3cos_core::host_modules::call({host_path:?}, __args) }}\n",
-            sanitize_ident(local),
+            binding_rust_ident(local),
         ));
     }
     out.push_str(&emit_literal_imports(module));
@@ -163,7 +163,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
                 "    pub use super::{}::{} as {};\n",
                 owner.namespace,
                 bundled,
-                sanitize_ident(local)
+                binding_rust_ident(local)
             ));
         }
     }
@@ -181,7 +181,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
                     sym.bundled_name
                 ));
                 // Alias so the original name is usable within this module.
-                let alias = sanitize_ident(&sym.original_name);
+                let alias = binding_rust_ident(&sym.original_name);
                 if alias != sym.bundled_name {
                     out.push_str(&format!(
                         "    pub use self::{} as {};\n",
@@ -194,7 +194,7 @@ fn generate_module(bundle: &EsmBundle, module: &BundledModule) -> String {
                     "\n    /// function {} (from ESM)\n    pub fn {}() {{ todo!(\"lower ESM body: {}\") }}\n",
                     sym.original_name, sym.bundled_name, sym.original_name
                 ));
-                let alias = sanitize_ident(&sym.original_name);
+                let alias = binding_rust_ident(&sym.original_name);
                 if alias != sym.bundled_name {
                     out.push_str(&format!(
                         "    pub use self::{} as {};\n",
@@ -515,21 +515,24 @@ fn generate_module_with_bodies(
     );
     // Android's pthread-key limit is small. Emitting one `thread_local!` for
     // every lowered JS binding exhausts it before `android_main` can start, so
-    // keep per-thread ESM values, binding cells and flags in three
-    // module-level registries, keyed with FxHash (WTF StringHasher analogue)
-    // since every module-binding read goes through them.
+    // keep per-thread ESM values, binding cells, flags and site caches in one
+    // module-level registry, keyed with FxHash (WTF StringHasher analogue)
+    // since every module-binding read goes through it. It is a const
+    // `OnceCell<Box<..>>`: static TLS is zero-filled in every thread at spawn,
+    // so inline maps would cost each thread ~300 bytes per module even when
+    // the thread never runs it.
     out.push_str(
-        "    std::thread_local! {\n        static __W3COS_ESM_VALUES: std::cell::RefCell<::std::collections::HashMap<&'static str, w3cos_core::Value, w3cos_core::FxBuildHasher>> = std::cell::RefCell::new(::std::collections::HashMap::default());\n        static __W3COS_ESM_BINDINGS: std::cell::RefCell<::std::collections::HashMap<&'static str, w3cos_core::module_registry::BindingCell, w3cos_core::FxBuildHasher>> = std::cell::RefCell::new(::std::collections::HashMap::default());\n        static __W3COS_ESM_FLAGS: std::cell::RefCell<::std::collections::HashSet<&'static str, w3cos_core::FxBuildHasher>> = std::cell::RefCell::new(::std::collections::HashSet::default());\n        static __W3COS_SITE_CACHE: std::cell::RefCell<(Vec<Option<w3cos_core::Value>>, Vec<Option<::std::rc::Rc<w3cos_core::AotCaptureMap>>>, Vec<Option<w3cos_core::module_registry::BindingCell>>)> = std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));\n    }\n    #[allow(dead_code)]\n    fn __w3cos_site_value(index: usize, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __W3COS_SITE_CACHE.with(|cache| cache.borrow().0.get(index).and_then(|slot| slot.clone())) { return value; } let value = init(); __W3COS_SITE_CACHE.with(|cache| { let mut cache = cache.borrow_mut(); if cache.0.len() <= index { cache.0.resize(index + 1, None); } cache.0[index] = Some(value.clone()); }); value }\n    #[allow(dead_code)]\n    fn __w3cos_site_captures(index: usize, init: impl FnOnce() -> w3cos_core::AotCaptureMap) -> ::std::rc::Rc<w3cos_core::AotCaptureMap> { if let Some(map) = __W3COS_SITE_CACHE.with(|cache| cache.borrow().1.get(index).and_then(|slot| slot.clone())) { return map; } let map = ::std::rc::Rc::new(init()); __W3COS_SITE_CACHE.with(|cache| { let mut cache = cache.borrow_mut(); if cache.1.len() <= index { cache.1.resize(index + 1, None); } cache.1[index] = Some(::std::rc::Rc::clone(&map)); }); map }\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { __W3COS_ESM_VALUES.with(|values| values.borrow().get(key).cloned()) }\n    fn __w3cos_esm_get_or_init(key: &'static str, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_get(key) { return value; } let value = init(); __w3cos_esm_set(key, value.clone()); value }\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { __W3COS_ESM_VALUES.with(|values| { values.borrow_mut().insert(key, value); }); }\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { __W3COS_ESM_BINDINGS.with(|bindings| { bindings.borrow_mut().entry(key).or_insert_with(|| if initialized { w3cos_core::module_registry::BindingCell::initialized(w3cos_core::Value::Undefined) } else { w3cos_core::module_registry::BindingCell::uninitialized() }); }); }\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { __W3COS_ESM_BINDINGS.with(|bindings| bindings.borrow_mut().entry(key).or_insert_with(w3cos_core::module_registry::BindingCell::uninitialized).clone()) }\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { __w3cos_esm_binding(key).read_named(key) }\n    #[allow(dead_code)]\n    fn __w3cos_site_binding(index: usize, key: &'static str) -> w3cos_core::module_registry::BindingCell { if let Some(cell) = __W3COS_SITE_CACHE.with(|cache| cache.borrow().2.get(index).and_then(|slot| slot.clone())) { return cell; } let cell = __w3cos_esm_binding(key); __W3COS_SITE_CACHE.with(|cache| { let mut cache = cache.borrow_mut(); if cache.2.len() <= index { cache.2.resize(index + 1, None); } cache.2[index] = Some(cell.clone()); }); cell }\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { __w3cos_esm_binding(key).initialize_or_set(value) }\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { __W3COS_ESM_FLAGS.with(|flags| { let mut flags = flags.borrow_mut(); let previous = flags.contains(key); if value { flags.insert(key); } else { flags.remove(key); } previous }) }\n",
+        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    fn __w3cos_esm_state<R>(f: impl FnOnce(&w3cos_core::module_registry::EsmModuleState) -> R) -> R { __W3COS_ESM_STATE.with(|state| f(state.get_or_init(Default::default))) }\n    #[allow(dead_code)]\n    fn __w3cos_site_value(index: usize, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_state(|state| state.site_cache.borrow().0.get(index).and_then(|slot| slot.clone())) { return value; } let value = init(); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.0.len() <= index { cache.0.resize(index + 1, None); } cache.0[index] = Some(value.clone()); }); value }\n    #[allow(dead_code)]\n    fn __w3cos_site_captures(index: usize, init: impl FnOnce() -> w3cos_core::AotCaptureMap) -> ::std::rc::Rc<w3cos_core::AotCaptureMap> { if let Some(map) = __w3cos_esm_state(|state| state.site_cache.borrow().1.get(index).and_then(|slot| slot.clone())) { return map; } let map = ::std::rc::Rc::new(init()); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.1.len() <= index { cache.1.resize(index + 1, None); } cache.1[index] = Some(::std::rc::Rc::clone(&map)); }); map }\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { __w3cos_esm_state(|state| state.values.borrow().get(key).cloned()) }\n    fn __w3cos_esm_get_or_init(key: &'static str, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_get(key) { return value; } let value = init(); __w3cos_esm_set(key, value.clone()); value }\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { __w3cos_esm_state(|state| { state.values.borrow_mut().insert(key, value); }); }\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { __w3cos_esm_state(|state| { state.bindings.borrow_mut().entry(key).or_insert_with(|| if initialized { w3cos_core::module_registry::BindingCell::initialized(w3cos_core::Value::Undefined) } else { w3cos_core::module_registry::BindingCell::uninitialized() }); }); }\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { __w3cos_esm_state(|state| state.bindings.borrow_mut().entry(key).or_insert_with(w3cos_core::module_registry::BindingCell::uninitialized).clone()) }\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { __w3cos_esm_binding(key).read_named(key) }\n    #[allow(dead_code)]\n    fn __w3cos_site_binding(index: usize, key: &'static str) -> w3cos_core::module_registry::BindingCell { if let Some(cell) = __w3cos_esm_state(|state| state.site_cache.borrow().2.get(index).and_then(|slot| slot.clone())) { return cell; } let cell = __w3cos_esm_binding(key); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.2.len() <= index { cache.2.resize(index + 1, None); } cache.2[index] = Some(cell.clone()); }); cell }\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { __w3cos_esm_binding(key).initialize_or_set(value) }\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { __w3cos_esm_state(|state| { let mut flags = state.flags.borrow_mut(); let previous = flags.contains(key); if value { flags.insert(key); } else { flags.remove(key); } previous }) }\n",
     );
     let namespace_names: HashSet<String> = module
         .namespace_imports
         .iter()
-        .map(|ns| sanitize_ident(&ns.local))
+        .map(|ns| binding_rust_ident(&ns.local))
         .collect();
     for (local, host_path) in &module.host_imports {
         out.push_str(&format!(
             "    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ w3cos_core::host_modules::call({host_path:?}, __args) }}\n",
-            sanitize_ident(local),
+            binding_rust_ident(local),
         ));
     }
     out.push_str(&emit_literal_imports(module));
@@ -557,12 +560,12 @@ fn generate_module_with_bodies(
                     bundled,
                     owner.namespace,
                     bundled,
-                    sanitize_ident(local),
+                    binding_rust_ident(local),
                     owner.namespace,
                     bundled
                 ));
             } else if sym.kind == SymbolKind::Function {
-                let local = sanitize_ident(local);
+                let local = binding_rust_ident(local);
                 out.push_str(&format!(
                     "    pub use super::{}::{} as {};\n    pub use super::{}::{}_value;\n    pub use super::{}::{}_value as {}_value;\n",
                     owner.namespace,
@@ -579,7 +582,7 @@ fn generate_module_with_bodies(
                     "    pub use super::{}::{} as {};\n",
                     owner.namespace,
                     bundled,
-                    sanitize_ident(local)
+                    binding_rust_ident(local)
                 ));
             }
         }
@@ -662,7 +665,7 @@ fn generate_module_with_bodies(
     let mut value_bindings: HashSet<String> = functions
         .iter()
         .filter_map(|item| match item {
-            TopLevelItem::Variable { name, .. } => Some(sanitize_ident(name)),
+            TopLevelItem::Variable { name, .. } => Some(binding_rust_ident(name)),
             _ => None,
         })
         .collect();
@@ -670,13 +673,13 @@ fn generate_module_with_bodies(
         module
             .literal_imports
             .iter()
-            .map(|(local, _)| sanitize_ident(local)),
+            .map(|(local, _)| binding_rust_ident(local)),
     );
     value_bindings.extend(
         module
             .runtime_imports
             .iter()
-            .map(|import| sanitize_ident(&import.local)),
+            .map(|import| binding_rust_ident(&import.local)),
     );
     // Variables emitted in `{bundled}_get`/`_set` accessor form read through
     // the accessor — including own ambient/stubbed variables and aliases to
@@ -687,7 +690,7 @@ fn generate_module_with_bodies(
         .filter(|s| s.module == module.path && s.kind == SymbolKind::Variable)
     {
         if variable_has_get_accessors(bundle, sym, parse_cache) {
-            value_bindings.insert(sanitize_ident(&sym.original_name));
+            value_bindings.insert(binding_rust_ident(&sym.original_name));
         }
     }
     // Imported variable bindings also read through the owner's `{bundled}_get`
@@ -701,7 +704,7 @@ fn generate_module_with_bodies(
             && sym.kind == SymbolKind::Variable
             && variable_has_get_accessors(bundle, sym, parse_cache)
         {
-            value_bindings.insert(sanitize_ident(local));
+            value_bindings.insert(binding_rust_ident(local));
         }
     }
     let class_names = module_class_names(bundle, module);
@@ -734,7 +737,7 @@ fn generate_module_with_bodies(
                         EsmCodegenError::class(module, sym, detail)
                     })?,
                 );
-                let alias = sanitize_ident(&sym.original_name);
+                let alias = binding_rust_ident(&sym.original_name);
                 if alias != sym.bundled_name {
                     out.push_str(&format!(
                         "    pub use self::{} as {};\n",
@@ -806,7 +809,7 @@ fn generate_module_with_bodies(
                         "\n    /// immutable namespace re-export {}\n    pub fn {}_get() -> w3cos_core::Value {{ {accessor}() }}\n    pub fn {}_set(_value: w3cos_core::Value) -> w3cos_core::Value {{ w3cos_core::throw_value(w3cos_core::Value::string(\"TypeError: namespace export is immutable\")) }}\n",
                         sym.original_name, sym.bundled_name, sym.bundled_name
                     ));
-                    let alias = sanitize_ident(&sym.original_name);
+                    let alias = binding_rust_ident(&sym.original_name);
                     if alias != sym.bundled_name {
                         out.push_str(&format!(
                             "    pub use self::{}_get as {};\n",
@@ -900,7 +903,7 @@ fn generate_module_with_bodies(
                             sym.bundled_name,
                             sym.bundled_name
                         ));
-                        let alias = sanitize_ident(&sym.original_name);
+                        let alias = binding_rust_ident(&sym.original_name);
                         if alias != sym.bundled_name {
                             out.push_str(&format!(
                                 "    pub use self::{}_get as {};\n",
@@ -921,7 +924,7 @@ fn generate_module_with_bodies(
                             sym.bundled_name,
                             format!("{}:cell", sym.bundled_name),
                         ));
-                        let alias = sanitize_ident(&sym.original_name);
+                        let alias = binding_rust_ident(&sym.original_name);
                         if alias != sym.bundled_name {
                             out.push_str(&format!(
                                 "    pub use self::{}_get as {};\n",
@@ -939,7 +942,7 @@ fn generate_module_with_bodies(
                         sym.bundled_name,
                         format!("{}:cell", sym.bundled_name),
                     ));
-                    let alias = sanitize_ident(&sym.original_name);
+                    let alias = binding_rust_ident(&sym.original_name);
                     if alias != sym.bundled_name {
                         out.push_str(&format!(
                             "    pub use self::{}_get as {};\n",
@@ -964,7 +967,7 @@ fn generate_module_with_bodies(
                         sym.bundled_name,
                         format!("{}:cell", sym.bundled_name),
                     ));
-                    let alias = sanitize_ident(&sym.original_name);
+                    let alias = binding_rust_ident(&sym.original_name);
                     if alias != sym.bundled_name {
                         out.push_str(&format!(
                             "    pub use self::{}_get as {};\n",
@@ -1351,7 +1354,8 @@ fn module_init_external_bindings(
     let mut insert = |name: &str| {
         bindings.insert(
             name.to_string(),
-            value_bindings.contains(&sanitize_ident(name)) || function_is_reassigned(module, name),
+            value_bindings.contains(&binding_rust_ident(name))
+                || function_is_reassigned(module, name),
         );
     };
     for (name, _) in &module.local_to_bundled {
@@ -1464,7 +1468,7 @@ fn module_init_capture_map(
                 context.lower_ident(&import.imported)
             };
             let reassigned_function = function_is_reassigned(module, &import.imported);
-            let setter = (value_bindings.contains(&sanitize_ident(&import.imported))
+            let setter = (value_bindings.contains(&binding_rust_ident(&import.imported))
                 || reassigned_function)
                 .then(|| module.lookup(&import.imported))
                 .flatten()
@@ -1705,7 +1709,7 @@ fn emit_namespace_import(
     ));
     // Alias so the local name resolves within this module (same convention as
     // class/function symbols).
-    let alias = sanitize_ident(&ns_import.local);
+    let alias = binding_rust_ident(&ns_import.local);
     let has_export_cell = bundle
         .symbols
         .iter()
@@ -1750,7 +1754,7 @@ fn resolve_namespace_symbol(
     let missing = || {
         (
             defining_module.to_path_buf(),
-            sanitize_ident(local_name),
+            binding_rust_ident(local_name),
             NamespacePropShape::Missing,
         )
     };
@@ -1775,7 +1779,7 @@ fn resolve_namespace_symbol(
                     symbol.module == defining_module && symbol.original_name == local_name
                 })
                 .map(|symbol| symbol.bundled_name.clone())
-                .unwrap_or_else(|| sanitize_ident(local_name)),
+                .unwrap_or_else(|| binding_rust_ident(local_name)),
             NamespacePropShape::NamespaceValue,
         );
     }
@@ -1859,32 +1863,34 @@ fn resolve_namespace_symbol(
 }
 
 fn lowering_names(module: &BundledModule) -> Vec<(String, String)> {
-    // Rename keys are sanitized: the lowering looks names up after
-    // `atom_str` (which sanitizes), so `$foo` must map under `_dfoo`.
+    // Keys are the Rust binding idents the lowering looks names up under
+    // (`$foo` → `_dfoo`, `Ok` → `Ok_`). Values are the emitted items:
+    // bundled symbols keep their `mN_` prefix, and accessor prefixes stay
+    // keyword-sanitized so `{prefix}_get` still matches the fn we emit.
     let mut names: Vec<(String, String)> = module
         .local_to_bundled
         .iter()
-        .map(|(local, bundled)| (sanitize_ident(local), bundled.clone()))
+        .map(|(local, bundled)| (binding_rust_ident(local), bundled.clone()))
         .collect();
+    names.extend(module.host_imports.iter().map(|(local, _)| {
+        let ident = binding_rust_ident(local);
+        (ident.clone(), ident)
+    }));
     names.extend(
         module
-            .host_imports
+            .literal_imports
             .iter()
-            .map(|(local, _)| (sanitize_ident(local), sanitize_ident(local))),
+            .map(|(local, _)| (binding_rust_ident(local), sanitize_ident(local))),
     );
-    names.extend(module.literal_imports.iter().map(|(local, _)| {
-        let local = sanitize_ident(local);
-        (local.clone(), local)
-    }));
     names.extend(module.runtime_imports.iter().map(|import| {
         (
-            sanitize_ident(&import.local),
+            binding_rust_ident(&import.local),
             runtime_import_fn_name(module, &import.local),
         )
     }));
     names.extend(module.namespace_imports.iter().map(|ns| {
         (
-            sanitize_ident(&ns.local),
+            binding_rust_ident(&ns.local),
             namespace_fn_name(module, &ns.local),
         )
     }));
@@ -2219,8 +2225,12 @@ fn emit_shared_module_registration(
     } else {
         format!("{{ {namespace}__init(); w3cos_core::Value::Undefined }}")
     };
+    // The export table (one getter/setter function per export) is built on
+    // first registry read: most records are only reached through static
+    // Rust paths, and every thread (Node workers re-run the entry) would
+    // otherwise allocate all of them up front.
     format!(
-        "\n    /// Register this native module in the shared AOT/W3VM live-binding ABI.\n    pub fn {namespace}__register_shared_module() {{\n        {namespace}__instantiate_bindings();\n        let mut exports = ::std::collections::HashMap::new();\n{entries}        w3cos_core::module_registry::register({specifier:?}, exports, Some(w3cos_core::Value::function(move |_, _| {evaluator})));\n    }}\n"
+        "\n    /// Register this native module in the shared AOT/W3VM live-binding ABI.\n    pub fn {namespace}__register_shared_module() {{\n        {namespace}__instantiate_bindings();\n        w3cos_core::module_registry::register_deferred({specifier:?}, {namespace}__shared_exports, Some(w3cos_core::Value::function(move |_, _| {evaluator})));\n    }}\n\n    #[allow(unused_mut)]\n    fn {namespace}__shared_exports() -> ::std::collections::HashMap<String, w3cos_core::module_registry::ExportBinding> {{\n        let mut exports = ::std::collections::HashMap::new();\n{entries}        exports\n    }}\n"
     )
 }
 
@@ -2360,7 +2370,7 @@ fn emit_w3ir_generator_symbol(
             format!("{}:value", symbol.bundled_name),
         ));
     }
-    let alias = sanitize_ident(&symbol.original_name);
+    let alias = binding_rust_ident(&symbol.original_name);
     if alias != symbol.bundled_name {
         output.push_str(&format!(
             "    pub use self::{} as {};\n    pub use self::{}_value as {}_value;\n",
@@ -2435,7 +2445,7 @@ fn emit_w3ir_async_symbol(
             format!("{}:value", symbol.bundled_name),
         ));
     }
-    let alias = sanitize_ident(&symbol.original_name);
+    let alias = binding_rust_ident(&symbol.original_name);
     if alias != symbol.bundled_name {
         output.push_str(&format!(
             "    pub use self::{} as {};\n    pub use self::{}_value as {}_value;\n",
@@ -2558,7 +2568,7 @@ fn emit_w3ir_sync_symbol(
             format!("{}:value", symbol.bundled_name),
         ));
     }
-    let alias = sanitize_ident(&symbol.original_name);
+    let alias = binding_rust_ident(&symbol.original_name);
     if alias != symbol.bundled_name {
         output.push_str(&format!(
             "    pub use self::{} as {};\n    pub use self::{}_value as {}_value;\n",
@@ -2637,8 +2647,10 @@ fn direct_call_targets(
                     // Lowering may name the module-local alias
                     // (`pub use self::{bundled}_value as {name}_value`).
                     let lowered = context.lower_ident(&binding.name);
+                    let alias = binding_rust_ident(&binding.name);
                     lowered == format!("{bundled}_value()")
                         || lowered == format!("{}_value()", binding.name)
+                        || lowered == format!("{alias}_value()")
                 }
                 || binding_is_reassigned(w3ir_module, entry.id, binding.id)
             {
@@ -2865,7 +2877,7 @@ fn generator_capture_map_with_synthetic(
                 .map(|(local, _)| {
                     format!(
                         "w3cos_core::Value::function(move |_, __args| {}(__args))",
-                        sanitize_ident(local)
+                        binding_rust_ident(local)
                     )
                 })
                 .unwrap_or_else(|| context.lower_ident(&binding.name));
@@ -3001,7 +3013,7 @@ fn module_class_names(bundle: &EsmBundle, module: &BundledModule) -> HashSet<Str
         .local_to_bundled
         .iter()
         .filter(|(_, bundled)| class_symbols.contains(bundled.as_str()))
-        .map(|(local, _)| sanitize_ident(local))
+        .map(|(local, _)| binding_rust_ident(local))
         .collect()
 }
 
@@ -4056,6 +4068,108 @@ export function boot() { return invoke("open-input", "prepare"); }"#,
         assert!(
             !code.contains("invoke_value()"),
             "host import captures must not use an unavailable ESM symbol accessor: {code}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn prelude_named_exports_compile_and_round_trip_across_modules() {
+        let root = fixture_root("w3cos_esm_codegen_prelude_idents");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/values.js"),
+            r#"
+export function Ok(e, t) { return e + t; }
+export function Err(e, t) { return e - t; }
+export function Some(e) { return e; }
+export function None() { return 0; }
+export class Vec {}
+export class String {}
+export class Option {}
+export class Result {}
+export class Box {}
+try { Ok(1, 1); } catch (e) {}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/app.js"),
+            r#"
+import { Ok, Err, Some, None } from "./values.js";
+export { Ok, Err, Some, None };
+export function main() {
+  let n = 0;
+  try {
+    n = Ok(1, 2) + Err(8, 3) + Some(4) + None();
+  } catch (e) {
+    n = -1;
+  }
+  return n;
+}
+"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = generate_with_bodies(&bundle);
+        for exported in ["Ok", "Err", "Some", "None"] {
+            assert!(
+                code.contains(&format!("exports.insert({exported:?}.to_string()")),
+                "JS export {exported} must keep its source name: {code}"
+            );
+            assert!(
+                !code.contains(&format!("as {exported};"))
+                    && !code.contains(&format!("as {exported}_value;")),
+                "Rust alias for {exported} must not shadow the prelude: {code}"
+            );
+            assert!(
+                code.contains(&format!("as {exported}_;")),
+                "escaped alias for {exported} must be emitted: {code}"
+            );
+        }
+        for ty in ["Vec", "String", "Option", "Result", "Box"] {
+            assert!(
+                !code.contains(&format!("as {ty};")),
+                "class {ty} must not be aliased onto the prelude type: {code}"
+            );
+        }
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let core_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/w3cos-core");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"prelude_ident_bundle_run\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nw3cos-core = {{ path = {core_path:?} }}\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/main.rs"),
+            format!(
+                "#![allow(warnings)]\n{code}\nfn main() {{ assert_eq!(run_entry().to_u32(), 12); println!(\"W3COS_PRELUDE_IDENT_OK\"); }}\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+        assert!(
+            output.status.success(),
+            "prelude-named bindings should compile and run.\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_PRELUDE_IDENT_OK"),
+            "stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
         );
         std::fs::remove_dir_all(root).ok();
     }
@@ -5498,6 +5612,113 @@ fn main() {
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("W3COS_GLOBALS_CORE_E2E_OK"),
             "globals assertions should pass: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn generated_bundle_logical_operators_match_js_semantics() {
+        // `&&` / `||` / `??` in value position return the selected operand
+        // (evaluated once); in truthiness-only positions (if/while/do/for
+        // tests, ternary tests, `!` operands) they lower to native bool
+        // short-circuits. Both must keep JS results and side-effect order.
+        // Expected strings are what Node.js prints for the same module.
+        let root = fixture_root("w3cos_esm_codegen_logical_ops");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            r#"let calls = 0;
+function tick(v) { calls = calls + 1; return v; }
+export function valuePos() {
+  calls = 0;
+  let s = "";
+  s = s + (0 || "a") + ",";
+  s = s + ("" || 0) + ",";
+  s = s + (NaN || "n") + ",";
+  s = s + (null && tick(1)) + ",";
+  s = s + (undefined ?? "u") + ",";
+  s = s + (0 ?? "z") + ",";
+  s = s + ("x" && "y") + ",";
+  s = s + (tick("") || tick(0) || tick("last")) + ",";
+  s = s + (tick(1) && tick(2) && tick(3)) + ",";
+  s = s + (tick(null) ?? tick(false)) + ",";
+  s = s + !(0 || "") + "," + !!("k" && 0);
+  return s + ":" + calls;
+}
+export function condPos() {
+  calls = 0;
+  let out = "";
+  if (0 || "" || null || undefined || NaN) { out = out + "T"; } else { out = out + "F"; }
+  if (tick(1) && tick("s")) { out = out + "T"; } else { out = out + "F"; }
+  if (tick(0) && tick(1)) { out = out + "T"; } else { out = out + "F"; }
+  if (tick("x") || tick(1)) { out = out + "T"; } else { out = out + "F"; }
+  if (!(tick(null) || tick(0))) { out = out + "T"; } else { out = out + "F"; }
+  if ((null ?? 0) || (undefined ?? "d")) { out = out + "T"; } else { out = out + "F"; }
+  if (tick(undefined) ?? tick(0)) { out = out + "T"; } else { out = out + "F"; }
+  let i = 0;
+  let n = 0;
+  while (i < 5 && (n = n + 1) && i !== 3) { i = i + 1; }
+  out = out + ":" + i + ":" + n + ":";
+  for (let j = 0; j < 4 && !(j === 2 || j === 3); j = j + 1) { out = out + j; }
+  let k = 0;
+  do { k = k + 1; } while ((k < 10 && k !== 4) || k === 0);
+  out = out + ":" + k + ":";
+  out = out + ((0 || NaN) ? "y" : "n") + (!!(1 && "q") ? "b" : "c");
+  return out + ":" + calls;
+}"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let core_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/w3cos-core");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"bundle_run\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nw3cos-core = {{ path = {core_path:?} }}\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        let main_rs = format!(
+            "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
+            r#"
+fn main() {
+    m0::m0__init();
+    let r = m0::m0_valuePos(vec![]);
+    assert_eq!(r.to_js_string(), "a,0,n,null,u,0,y,last,3,false,true,false:8", "value-position logical operators: {r:?}");
+    let r = m0::m0_condPos(vec![]);
+    assert_eq!(r.to_js_string(), "FTFTTTF:3:4:01:4:nb:8", "condition-position logical operators: {r:?}");
+    println!("W3COS_LOGICAL_OPS_E2E_OK");
+}
+"#
+        );
+        std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
+
+        let output = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--offline")
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+
+        assert!(
+            output.status.success(),
+            "generated logical-operator bundle should build and run.\n--- code ---\n{code}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_LOGICAL_OPS_E2E_OK"),
+            "logical-operator assertions should pass: {}",
             String::from_utf8_lossy(&output.stdout)
         );
 
@@ -9309,7 +9530,7 @@ export function main() { return result; }"#,
         let init_fn = format!("fn {app_ns}__init_body() -> w3cos_core::Value");
         let init_pos = code.find(&init_fn).expect("init body emitted");
         assert!(
-            code.contains("static __W3COS_ESM_FLAGS"),
+            code.contains("static __W3COS_ESM_STATE"),
             "shared flag registry: {code}"
         );
         assert!(

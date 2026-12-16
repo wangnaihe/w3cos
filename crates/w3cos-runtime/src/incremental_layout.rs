@@ -819,6 +819,15 @@ pub fn last_flush_stats() -> IncrementalFlushStats {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn retained_legacy_tree_valid() -> Option<bool> {
+    CACHE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map(|cache| cache.engine.tree_valid())
+    })
+}
+
 fn note_flush(kind: &'static str, solved_nodes: u32, shifted_nodes: u32) {
     LAST_FLUSH.with(|slot| slot.set((kind, solved_nodes, shifted_nodes)));
 }
@@ -921,10 +930,12 @@ pub fn flush() -> bool {
     let mut ok = false;
     CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
+        let drain_complete = slot
+            .as_ref()
+            .is_some_and(|cache| cache.drain_epoch == drain_before);
         if let Some(cache) = slot.as_mut() {
-            let complete = cache.drain_epoch == drain_before;
             cache.drain_epoch = drain_after;
-            if !complete {
+            if !drain_complete {
                 // Another consumer drained mutations this cache never saw.
                 cache.splice_ok = false;
                 cache.splice_owners_ok = false;
@@ -950,7 +961,14 @@ pub fn flush() -> bool {
                 );
             }
             let geometry_only = cache.cascade != cascade;
-            if !text_stale
+            // Paint can drain style changes without updating this component
+            // tree or its geometry memos. Without a valid legacy tree, the
+            // newly retained NG route must rebuild if it missed a drain.
+            let ng_missed_dirty = !drain_complete
+                && !cache.engine.tree_valid()
+                && crate::layout_ng::mode() == crate::layout_ng::Mode::On;
+            if !ng_missed_dirty
+                && !text_stale
                 && patch_and_compute(cache, &dirty, viewport_w, viewport_h, geometry_only)
             {
                 cache.cascade = cascade;
@@ -1529,9 +1547,13 @@ fn patch_and_compute(
         let Some(index) = cache.node_ids.iter().position(|node| node == id) else {
             return false;
         };
-        if !cache
-            .engine
-            .patch_style(index, style, viewport_w, viewport_h)
+        // An NG result invalidates the compatibility Taffy tree. Its node
+        // IDs may never have been built, and a subsequent legacy fallback
+        // will rebuild from the updated component styles.
+        if cache.engine.tree_valid()
+            && !cache
+                .engine
+                .patch_style(index, style, viewport_w, viewport_h)
         {
             return false;
         }
@@ -2946,11 +2968,11 @@ fn ng_lowering_stable(old: &w3cos_std::style::Style, new: &w3cos_std::style::Sty
             .flat_map(|properties| properties.iter())
             .filter(|(key, _)| {
                 key.starts_with("--w3cos-internal")
-                    && key.as_str() != w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER
-                    && key.as_str() != w3cos_std::inline_text::CSSOM_OWNER_RANGES
-                    && key.as_str() != w3cos_std::inline_text::CSSOM_BOX_OWNERS
+                    && *key != w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER
+                    && *key != w3cos_std::inline_text::CSSOM_OWNER_RANGES
+                    && *key != w3cos_std::inline_text::CSSOM_BOX_OWNERS
             })
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect::<Vec<_>>();
         keys.sort_unstable();
         keys
@@ -3077,7 +3099,7 @@ fn own_width_inputs_changed(old: &w3cos_std::style::Style, new: &w3cos_std::styl
         style
             .custom_properties
             .as_ref()
-            .and_then(|properties| properties.get(key).cloned())
+            .and_then(|properties| properties.get(key).map(str::to_owned))
     };
     let font_relative = |style: &w3cos_std::style::Style| {
         [style.width, style.min_width, style.max_width]
@@ -3369,7 +3391,12 @@ fn assign_style_here(component: &mut Component, id: u32, style: &w3cos_std::styl
                     w3cos_std::inline_text::CSSOM_BOX_OWNERS,
                 ]
                 .into_iter()
-                .filter_map(|key| properties.get(key).cloned().map(|value| (key, value)))
+                .filter_map(|key| {
+                    properties
+                        .get(key)
+                        .map(str::to_string)
+                        .map(|value| (key, value))
+                })
                 .collect::<Vec<_>>()
             })
             .unwrap_or_default();
@@ -4182,7 +4209,19 @@ pub(crate) fn sync_column_scroll_marker_counts(
     let nodes: Vec<(&w3cos_std::style::Style, Option<usize>)> =
         flat.iter().map(|node| (node.style, node.parent)).collect();
     let plans = crate::layout::resolve_column_fragment_plans(&nodes, &rects, Some(viewport));
+    let mut target_groups = Vec::new();
     for (index, node) in flat.iter().enumerate() {
+        if let EventAction::NativeHost { id, .. } = node.on_click
+            && node
+                .style
+                .custom_properties
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key(w3cos_dom::css_style::SCROLL_TARGET_GROUP_PROPERTY)
+                })
+        {
+            target_groups.push(NodeId::from_u32(*id as u32));
+        }
         if node.style.scroll_marker_group == ScrollMarkerGroup::None {
             continue;
         }
@@ -4197,6 +4236,25 @@ pub(crate) fn sync_column_scroll_marker_counts(
         if crate::dom::set_column_pseudo_count(*id as u32, count) {
             changed = true;
         }
+    }
+    if !target_groups.is_empty() || crate::dom::with_document(|d| d.has_target_current()) {
+        // :target-current depends on this pass's geometry (CSS Overflow 5).
+        let mut boxes = HashMap::new();
+        for (index, node) in flat.iter().enumerate() {
+            if let (EventAction::NativeHost { id, .. }, Some(rect)) = (node.on_click, rects[index])
+            {
+                boxes.entry(*id as u32).or_insert(w3cos_dom::DOMRect::new(
+                    rect.x,
+                    rect.y,
+                    rect.width,
+                    rect.height,
+                ));
+            }
+        }
+        let rect = |id: NodeId| boxes.get(&id.as_u32()).copied();
+        changed |= crate::dom::with_document_mut(|document| {
+            document.update_target_current(&target_groups, &rect, viewport.1)
+        });
     }
     changed
 }
@@ -5164,6 +5222,43 @@ mod paint_layout_tests {
             );
             assert!(spliced - spliced_before >= 3, "later paints must splice");
         }
+    }
+
+    #[test]
+    fn cssom_rebuilds_when_paint_drained_an_ng_style_edit() {
+        if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+            return;
+        }
+        crate::dom::reset_document();
+        let nodes = ["160px", "80px", "40px"].map(|width| {
+            let node = crate::dom::create_element("div");
+            crate::dom::set_style_property(node, "width", width);
+            crate::dom::set_style_property(node, "height", "20px");
+            crate::dom::append_child(crate::dom::body_id(), node);
+            node
+        });
+        let stored_widths = || {
+            crate::dom::with_document(|document| {
+                nodes.map(|node| document.get_layout_rect(NodeId::from_u32(node)).width)
+            })
+        };
+        assert!(flush());
+        assert_eq!(stored_widths(), [160.0, 80.0, 40.0]);
+        assert_eq!(retained_legacy_tree_valid(), Some(false));
+
+        let cssom_epoch = CACHE.with(|slot| slot.borrow().as_ref().unwrap().drain_epoch);
+        crate::dom::set_style_property(nodes[0], "width", "120px");
+        assert_eq!(paint_rect(nodes[0]).width, 120.0);
+        let after_paint = crate::dom::with_document(|document| document.precise_drain_epoch());
+        assert_ne!(after_paint, cssom_epoch);
+
+        crate::dom::set_style_property(nodes[1], "width", "60px");
+        crate::dom::set_style_property(nodes[2], "width", "30px");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "rebuild");
+        assert_eq!(retained_legacy_tree_valid(), Some(false));
+        assert_eq!(stored_widths(), [120.0, 60.0, 30.0]);
+        assert_eq!(stored_widths(), nodes.map(|node| fresh_rect(node).width));
     }
 
     #[test]

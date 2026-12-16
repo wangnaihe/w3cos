@@ -7262,17 +7262,167 @@ fn svg_root_matches_chrome() {
         let r = rect(&out, *index);
         assert_eq!((r.2, r.3), *expected, "{attrs:?} {css:?}");
     }
-    // The DOM's fallback size is not a specified one: a flex item that
-    // has one stays on legacy (the flex algorithm reads the used size).
-    let column = div(&mut document, &[("display", "flex")]);
+    // A viewBox-only svg flex item: the DOM fallback px are auto, and the
+    // ratio fills the flex container's inner width (800). Height is
+    // width / 4.
+    let flex = document.create_element("div");
+    flex.style_mut(&mut document)
+        .set_property("display", "flex");
     let svg = document.create_element("svg");
     svg.set_attribute(&mut document, "viewBox", "0 0 4 1");
-    column.append_child(&mut document, svg);
+    flex.append_child(&mut document, svg);
+    document.body().append_child(&mut document, flex);
     let tree = document.to_component_tree();
     let flat = pre_flatten(&tree);
+    let out = layout_tree(&tree, &flat, 800.0, 600.0).expect("viewBox flex item");
+    let index = (0..flat.len())
+        .rev()
+        .find(|&i| matches!(flat[i].kind, w3cos_std::ComponentKind::SvgDocument { .. }))
+        .unwrap();
+    let r = rect(&out, index);
+    assert_eq!((r.2, r.3), (800.0, 200.0));
+
+    // svg-root-as-flex-item-001 .. 005. Chrome: a square viewBox flex item
+    // is a 100px green square in each of these containers.
+    let flex_case = |document: &mut w3cos_dom::Document,
+                     container: &[(&str, &str)],
+                     svg_css: &[(&str, &str)]| {
+        let flex = document.create_element("div");
+        for (k, v) in container {
+            flex.style_mut(document).set_property(k, v);
+        }
+        let svg = document.create_element("svg");
+        svg.set_attribute(document, "viewBox", "0 0 200 200");
+        for (k, v) in svg_css {
+            svg.style_mut(document).set_property(k, v);
+        }
+        flex.append_child(document, svg);
+        document.body().append_child(document, flex);
+    };
+    flex_case(
+        &mut document,
+        &[("display", "flex")],
+        &[("height", "100px")],
+    );
+    flex_case(
+        &mut document,
+        &[("display", "flex"), ("width", "100px")],
+        &[],
+    );
+    flex_case(
+        &mut document,
+        &[("display", "flex"), ("width", "150px")],
+        &[("margin-right", "50px"), ("flex", "1 0 auto")],
+    );
+    flex_case(
+        &mut document,
+        &[
+            ("display", "flex"),
+            ("flex-direction", "column"),
+            ("width", "100px"),
+            ("align-items", "flex-start"),
+        ],
+        &[],
+    );
+    // 005's `flex 1 0 auto` token is invalid CSS, so flex stays 0 1 auto.
+    flex_case(
+        &mut document,
+        &[
+            ("display", "flex"),
+            ("flex-direction", "column"),
+            ("width", "150px"),
+            ("align-items", "flex-start"),
+        ],
+        &[("margin-right", "50px"), ("margin-bottom", "70px")],
+    );
+    // flex-aspect-ratio-img-column-018: transferred max-width.
+    flex_case(
+        &mut document,
+        &[
+            ("display", "flex"),
+            ("flex-direction", "column"),
+            ("align-items", "flex-start"),
+            ("width", "200px"),
+        ],
+        &[("max-width", "100px")],
+    );
+    // flex-aspect-ratio-img-row-015: transferred max-height.
+    flex_case(
+        &mut document,
+        &[
+            ("display", "flex"),
+            ("align-items", "flex-start"),
+            ("height", "200px"),
+        ],
+        &[("max-height", "100px")],
+    );
+    let tree = document.to_component_tree();
+    let flat = pre_flatten(&tree);
+    let out = layout_tree(&tree, &flat, 800.0, 600.0).expect("svg flex items");
+    let flex_svgs: Vec<usize> = (0..flat.len())
+        .filter(|&i| matches!(flat[i].kind, w3cos_std::ComponentKind::SvgDocument { .. }))
+        .collect();
+    // The earlier non-flex cases plus the viewBox flex item plus seven more.
+    let flex_items = &flex_svgs[flex_svgs.len() - 7..];
+    for index in flex_items {
+        let r = rect(&out, *index);
+        assert_eq!((r.2, r.3), (100.0, 100.0), "svg flex item {index}");
+    }
+
+    // display-flex-svg-overflow-default: no viewBox, flex-grow 1. The
+    // default svg overflow clips, so the automatic minimum is 0 and the
+    // item fills the 100px container.
+    let mut overflow = w3cos_dom::Document::new();
+    let html = overflow.create_element("html");
+    let body = overflow.body();
+    html.append_child(&mut overflow, body);
+    body.style_mut(&mut overflow).set_property("margin", "0");
+    let flex = overflow.create_element("div");
+    for (k, v) in [("display", "flex"), ("width", "100px"), ("height", "100px")] {
+        flex.style_mut(&mut overflow).set_property(k, v);
+    }
+    let svg = overflow.create_element("svg");
+    svg.style_mut(&mut overflow).set_property("flex-grow", "1");
+    let rect_el = overflow.create_element("rect");
+    rect_el.set_attribute(&mut overflow, "width", "150");
+    rect_el.set_attribute(&mut overflow, "height", "150");
+    svg.append_child(&mut overflow, rect_el);
+    flex.append_child(&mut overflow, svg);
+    overflow.body().append_child(&mut overflow, flex);
+    let tree = overflow.to_component_tree();
+    let flat = pre_flatten(&tree);
+    let out = layout_tree(&tree, &flat, 800.0, 600.0);
+    let index = (0..flat.len())
+        .find(|&i| matches!(flat[i].kind, w3cos_std::ComponentKind::SvgDocument { .. }))
+        .unwrap();
+    let got = out.as_ref().map(|out| {
+        let r = rect(out, index);
+        (r.2, r.3)
+    });
     assert_eq!(
-        block::unsupported_reasons(&flat),
-        vec!["svg:flex-fallback-size".to_string()]
+        got,
+        Some((100.0, 100.0)),
+        "{:?}",
+        block::unsupported_reasons(&flat)
+    );
+
+    // An author height attribute with no width attribute stays on legacy:
+    // flex would stretch the automatic width instead of the presentation size.
+    let legacy = document.create_element("div");
+    legacy
+        .style_mut(&mut document)
+        .set_property("display", "flex");
+    let svg = document.create_element("svg");
+    svg.set_attribute(&mut document, "height", "100");
+    svg.set_attribute(&mut document, "viewBox", "0 0 1 1");
+    legacy.append_child(&mut document, svg);
+    document.body().append_child(&mut document, legacy);
+    let tree = document.to_component_tree();
+    let flat = pre_flatten(&tree);
+    assert!(
+        layout_tree(&tree, &flat, 800.0, 600.0).is_none(),
+        "author height attribute should stay on legacy: {:?}",
+        block::unsupported_reasons(&flat)
     );
 }
 
@@ -7684,6 +7834,379 @@ fn inline_min_max_ignores_text_and_inline_box_widths() {
     let auto = float_with(Dimension::Auto);
     assert!(rects(&percent).0.2 > 0.0);
     assert_eq!(rects(&percent), rects(&auto));
+}
+
+/// The WPT pre-wrap-align pages: `dir=rtl`, `font: 20px Ahem`, `width: 15ch`,
+/// the preserved newlines, and (for -003) `unicode-bidi: bidi-override`.
+/// Painted through the headless path and compared to the reference's `<br>` lines.
+#[cfg(feature = "cpu-render")]
+#[test]
+fn wpt_prewrap_align_pages_match_their_references() {
+    use crate::html_parser_host::InertParserScriptHost;
+    use crate::html_parser_state::StreamingDocumentParser;
+    use std::rc::Rc;
+
+    let _ahem = super::inline_tests::AhemGuard::new();
+    // The runner installs the font-unit provider before the first document.
+    // Ahem's ch is 1em there, matching Skia; install it before parsing.
+    crate::layout::install_font_unit_provider();
+    let source = "one two three four five\nsix seven eight nine ten.\nun deux trois quatre cinq\nsix sept huit neuf dix";
+    let lines_002 = [
+        "one two three",
+        "four five",
+        "six seven eight",
+        ".nine ten",
+        "un deux trois",
+        "quatre cinq",
+        "six sept huit",
+        "neuf dix",
+    ];
+    let lines_003 = [
+        "eerht owt eno",
+        "evif ruof",
+        "thgie neves xis",
+        ".net enin",
+        "siort xued nu",
+        "qnic ertauq",
+        "tiuh tpes xis",
+        "xid fuen",
+    ];
+    let paint =
+        |html: &str, align: &str, white_space: &str, bidi: Option<&str>| -> (Vec<u8>, String) {
+            crate::dom::reset_document();
+            crate::jsdom::reset_bridge();
+            crate::incremental_layout::invalidate();
+            crate::jsdom::set_viewport(800.0, 600.0);
+            w3cos_dom::stylesheet::clear_rules();
+            let mut decls = vec![
+                ("font", "20px Ahem, monospace"),
+                ("width", "15ch"),
+                ("border", "1px solid gray"),
+                ("padding", "5px"),
+                ("white-space", white_space),
+                ("text-align", align),
+            ];
+            if let Some(value) = bidi {
+                decls.push(("unicode-bidi", value));
+            }
+            w3cos_dom::stylesheet::register_rule(".test", &decls);
+            let mut parser = StreamingDocumentParser::new_with_script_host(
+                Rc::new(InertParserScriptHost),
+                "https://example.test/pre-wrap-align.html",
+            )
+            .expect("parser");
+            parser.write(html).expect("html");
+            parser.finish().expect("finish");
+            let texts = crate::dom::with_document(|document| {
+                let tree = document.to_component_tree();
+                let flat = crate::layout::pre_flatten(&tree);
+                let reasons = block::unsupported_reasons(&flat);
+                let laid = layout_tree(&tree, &flat, 800.0, 600.0);
+                let runtime = super::RUNTIME_REASON.with(|r| r.get());
+                let mut texts = Vec::new();
+                for (i, node) in flat.iter().enumerate() {
+                    let w3cos_std::ComponentKind::Text { content } = node.kind else {
+                        continue;
+                    };
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let placed = laid.as_ref().map(|out| rect(out, i));
+                    texts.push(format!("{content:?} {placed:?}"));
+                }
+                let ch = flat
+                    .iter()
+                    .find(|node| node.style.width == w3cos_std::style::Dimension::Ch(15.0))
+                    .map(|node| {
+                        format!(
+                            "ch={} fs={} ff={:?} ws={:?}",
+                            node.style.ch_advance(),
+                            node.style.font_size,
+                            node.style.font_family,
+                            node.style.white_space
+                        )
+                    })
+                    .unwrap_or_else(|| "no 15ch box".into());
+                format!(
+                    "reasons={reasons:?} runtime={runtime} {ch} {}",
+                    texts.join(" / ")
+                )
+            });
+            let frame = crate::headless::render_document_rgba_cpu(800, 600).expect("frame");
+            w3cos_dom::stylesheet::clear_rules();
+            (frame.rgba, texts)
+        };
+    let page = |align: &str, white_space: &str, bidi: Option<&str>, body: &str| {
+        format!(
+            "<!DOCTYPE html><html><head><style>.test {{ font: 20px Ahem, monospace; width: 15ch; border: 1px solid gray; padding: 5px; white-space: {white_space}; text-align: {align}; {bidi} }}</style></head><body><p>The text on each line should be neatly aligned:</p>{body}</body></html>",
+            bidi = bidi
+                .map(|value| format!("unicode-bidi: {value};"))
+                .unwrap_or_default()
+        )
+    };
+    let mut failures = Vec::new();
+    for (name, bidi, lines) in [
+        ("002", None, &lines_002[..]),
+        ("003", Some("bidi-override"), &lines_003[..]),
+    ] {
+        let reference_body = lines
+            .iter()
+            .enumerate()
+            .map(|(i, line)| {
+                if i + 1 == lines.len() {
+                    (*line).to_string()
+                } else {
+                    format!("{line}<br>")
+                }
+            })
+            .collect::<String>();
+        for align in ["left", "right", "center", "start", "end"] {
+            // RTL start is the physical right; RTL end is the physical left.
+            // The references are LTR, so they spell that physical edge.
+            let ref_align = match align {
+                "start" => "right",
+                "end" => "left",
+                other => other,
+            };
+            let test_html = page(
+                align,
+                "pre-wrap",
+                bidi,
+                &format!("<div class=test dir=rtl>{source}</div>"),
+            );
+            let ref_html = page(
+                ref_align,
+                "normal",
+                None,
+                &format!("<div class=test>{reference_body}</div>"),
+            );
+            let (test_px, test_text) = paint(&test_html, align, "pre-wrap", bidi);
+            let (ref_px, ref_text) = paint(&ref_html, ref_align, "normal", None);
+            let mut n = 0usize;
+            let mut min_x = 800i32;
+            let mut min_y = 600i32;
+            let mut max_x = 0i32;
+            let mut max_y = 0i32;
+            let mut sample = String::new();
+            for y in 0..600i32 {
+                for x in 0..800i32 {
+                    let i = ((y * 800 + x) * 4) as usize;
+                    if test_px[i..i + 4] != ref_px[i..i + 4] {
+                        if n < 6 {
+                            sample.push_str(&format!(
+                                " ({x},{y}) test={:?} ref={:?}",
+                                &test_px[i..i + 4],
+                                &ref_px[i..i + 4]
+                            ));
+                        }
+                        n += 1;
+                        min_x = min_x.min(x);
+                        min_y = min_y.min(y);
+                        max_x = max_x.max(x);
+                        max_y = max_y.max(y);
+                    }
+                }
+            }
+            if n != 0 {
+                let black_rows = |px: &[u8]| {
+                    let mut rows = Vec::new();
+                    for y in 50..250 {
+                        let mut count = 0;
+                        for x in 14..314 {
+                            let i = ((y * 800 + x) * 4) as usize;
+                            if px[i] < 20 && px[i + 1] < 20 && px[i + 2] < 20 && px[i + 3] > 200 {
+                                count += 1;
+                            }
+                        }
+                        if count > 10 {
+                            rows.push((y, count));
+                        }
+                    }
+                    rows
+                };
+                failures.push(format!(
+                    "{align}-{name} diff={n} bbox={min_x},{min_y}-{max_x},{max_y}{sample}\n  test rows {:?}\n  ref rows {:?}\n  test {test_text}\n  ref  {ref_text}",
+                    black_rows(&test_px),
+                    black_rows(&ref_px)
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// RTL `white-space: pre-wrap` hangs trailing spaces (CSS Text 3 4.1.3):
+/// they do not change the line break or the alignment. Ahem 20px, content
+/// width 300 (the WPT's 15ch when `ch` is 1em). pre-wrap-align-*-002.
+#[test]
+fn rtl_prewrap_trailing_spaces_hang_and_do_not_affect_alignment() {
+    let _ahem = super::inline_tests::AhemGuard::new();
+    let source = "one two three four five\nsix seven eight nine ten.\nun deux trois quatre cinq\nsix sept huit neuf dix";
+    let laid = |align: &str, bidi_override: bool| {
+        let mut document = w3cos_dom::Document::new();
+        let html = document.create_element("html");
+        let body = document.body();
+        html.append_child(&mut document, body);
+        body.style_mut(&mut document).set_property("margin", "0");
+        let div = document.create_element("div");
+        div.set_attribute(&mut document, "dir", "rtl");
+        for (k, v) in [
+            ("font-family", "Ahem"),
+            ("font-size", "20px"),
+            ("line-height", "20px"),
+            ("width", "300px"),
+            ("white-space", "pre-wrap"),
+            ("text-align", align),
+            ("padding", "5px"),
+            ("border", "1px solid gray"),
+        ] {
+            div.style_mut(&mut document).set_property(k, v);
+        }
+        if bidi_override {
+            div.style_mut(&mut document)
+                .set_property("unicode-bidi", "bidi-override");
+        }
+        let text = document.create_text_node(source);
+        div.append_child(&mut document, text);
+        document.body().append_child(&mut document, div);
+        let tree = document.to_component_tree();
+        let flat = pre_flatten(&tree);
+        assert!(
+            block::unsupported_reasons(&flat).is_empty(),
+            "{align} override={bidi_override}: {:?}",
+            block::unsupported_reasons(&flat)
+        );
+        let out = layout_tree(&tree, &flat, 800.0, 600.0).unwrap_or_else(|| {
+            panic!(
+                "{align} override={bidi_override} runtime {}",
+                super::RUNTIME_REASON.with(|r| r.get())
+            )
+        });
+        let mut texts = Vec::new();
+        for (i, node) in flat.iter().enumerate() {
+            let w3cos_std::ComponentKind::Text { content } = node.kind else {
+                continue;
+            };
+            if content == "\u{2028}" {
+                continue;
+            }
+            texts.push((content.clone(), rect(&out, i)));
+        }
+        texts
+    };
+    // Border 1 + padding 5. Content width 300.
+    let origin = 6.0;
+    let place = |text_width: f32, align: &str| -> f32 {
+        let free = 300.0 - text_width;
+        origin
+            + match align {
+                "left" | "end" => 0.0,
+                "right" | "start" => free,
+                "center" => free / 2.0,
+                other => panic!("{other}"),
+            }
+    };
+    for align in ["left", "right", "center", "start", "end"] {
+        let texts = laid(align, false);
+        let words: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            words,
+            vec![
+                "one two three",
+                "four five",
+                "six seven eight",
+                ".",
+                "nine ten",
+                "un deux trois",
+                "quatre cinq",
+                "six sept huit",
+                "neuf dix",
+            ],
+            "{align}"
+        );
+        let (first, first_rect) = &texts[0];
+        assert_eq!(first_rect.0, place(first_rect.2, align), "{align} {first}");
+        assert_eq!(first_rect.2, 260.0, "{align}");
+        // The period hangs at the visual left of "nine ten" (logical end).
+        let dot = texts.iter().find(|(t, _)| *t == ".").unwrap().1;
+        let nine = texts.iter().find(|(t, _)| *t == "nine ten").unwrap().1;
+        assert_eq!(dot.1, nine.1, "{align} period line");
+        assert_eq!(dot.0, place(180.0, align), "{align} period");
+        assert_eq!(nine.0, dot.0 + dot.2, "{align} nine ten");
+    }
+    // pre-wrap-align-left-003: bidi-override reverses every line, and the
+    // period stays at the visual left.
+    let reversed_lines = laid("left", true);
+    let reversed: Vec<&str> = reversed_lines.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(
+        reversed,
+        vec![
+            "eerht owt eno",
+            "evif ruof",
+            "thgie neves xis",
+            ".net enin",
+            "siort xued nu",
+            "qnic ertauq",
+            "tiuh tpes xis",
+            "xid fuen",
+        ]
+    );
+}
+
+/// An rtl pre-wrap run that was not already broken per line stays on legacy.
+/// `break-spaces` does not hang.
+#[test]
+fn rtl_prewrap_without_a_line_estimate_stays_on_legacy() {
+    use w3cos_std::style::{TextDirection, WhiteSpace};
+    let text = Component::text(
+        "one two three four",
+        Style {
+            display: Display::Inline,
+            white_space: WhiteSpace::PreWrap,
+            direction: TextDirection::Rtl,
+            ..Style::default()
+        },
+    );
+    let root = node(
+        Style {
+            direction: TextDirection::Rtl,
+            white_space: WhiteSpace::PreWrap,
+            width: Dimension::Px(100.0),
+            ..block()
+        },
+        vec![text],
+    );
+    let flat = pre_flatten(&root);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        vec!["bidi:white-space".to_string()]
+    );
+    let spaces = Style {
+        display: Display::Inline,
+        white_space: WhiteSpace::PreWrap,
+        direction: TextDirection::Rtl,
+        break_spaces: true,
+        ..Style::default()
+    };
+    let text = Component::text("one two", spaces);
+    let root = node(
+        Style {
+            direction: TextDirection::Rtl,
+            white_space: WhiteSpace::PreWrap,
+            break_spaces: true,
+            width: Dimension::Px(100.0),
+            ..block()
+        },
+        vec![text],
+    );
+    let flat = pre_flatten(&root);
+    assert!(
+        block::unsupported_reasons(&flat)
+            .iter()
+            .any(|reason| reason == "text:break-spaces" || reason == "bidi:white-space"),
+        "{:?}",
+        block::unsupported_reasons(&flat)
+    );
 }
 
 /// CSS Text 3 4.1.3: preserved spaces at the end of an unwrapped line hang
@@ -16722,6 +17245,148 @@ fn wrapped_row_align_content_matches_legacy() {
     );
 }
 
+/// A percentage height resolves against the grid area after the rows are
+/// sized. `grid-item-containing-block-001.html`: a 100px row and
+/// `height: 100%` is a 100px item. A 50% row of a 200px grid is the same.
+/// Two `1fr` rows split that 200px, so the first item is also 100px.
+/// Percentage `min-height` stays on legacy.
+#[test]
+fn grid_percent_height_resolves_against_the_row_area() {
+    let mut grid = Style {
+        display: Display::Grid,
+        width: Dimension::Px(200.0),
+        height: Dimension::Px(200.0),
+        grid_template_columns: Some("100px".to_string()),
+        ..Style::default()
+    };
+    grid.grid_ng_mut().grid_template_rows = Some("100px".to_string());
+    let item = node(
+        Style {
+            width: Dimension::Percent(100.0),
+            height: Dimension::Percent(100.0),
+            ..block()
+        },
+        vec![node(
+            Style {
+                width: Dimension::Px(100.0),
+                height: Dimension::Px(100.0),
+                ..block()
+            },
+            vec![],
+        )],
+    );
+    let root = node(grid, vec![item]);
+    let flat = pre_flatten(&root);
+    let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("definite percent height");
+    // Legacy uses the grid box (200px) as the percentage basis. The row is
+    // 100px, which is the containing block CSS Grid specifies.
+    assert_eq!(rect(&ng, 1), (0.0, 0.0, 100.0, 100.0));
+    assert_eq!(rect(&ng, 2), (0.0, 0.0, 100.0, 100.0));
+
+    // containing-block-002: the row is 50% of the 200px grid, then the
+    // item is 100% of that row.
+    let mut percent_row = Style {
+        display: Display::Grid,
+        width: Dimension::Px(200.0),
+        height: Dimension::Px(200.0),
+        grid_template_columns: Some("50%".to_string()),
+        ..Style::default()
+    };
+    percent_row.grid_ng_mut().grid_template_rows = Some("50%".to_string());
+    let percent_root = node(
+        percent_row,
+        vec![node(
+            Style {
+                width: Dimension::Percent(100.0),
+                height: Dimension::Percent(100.0),
+                ..block()
+            },
+            vec![node(
+                Style {
+                    width: Dimension::Px(100.0),
+                    height: Dimension::Px(100.0),
+                    ..block()
+                },
+                vec![],
+            )],
+        )],
+    );
+    let flat = pre_flatten(&percent_root);
+    let ng = layout_tree(&percent_root, &flat, 800.0, 600.0).expect("percent row");
+    assert_eq!(rect(&ng, 1), (0.0, 0.0, 100.0, 100.0));
+
+    // containing-block-003: two `1fr` rows in a 200px grid. The item's
+    // percentage height is the first row, 100px.
+    let mut fr_grid = Style {
+        display: Display::Grid,
+        width: Dimension::Px(200.0),
+        height: Dimension::Px(200.0),
+        grid_template_columns: Some("1fr 1fr".to_string()),
+        ..Style::default()
+    };
+    fr_grid.grid_ng_mut().grid_template_rows = Some("1fr 1fr".to_string());
+    let fr = node(
+        fr_grid,
+        vec![node(
+            Style {
+                height: Dimension::Percent(100.0),
+                ..block()
+            },
+            vec![],
+        )],
+    );
+    let flat = pre_flatten(&fr);
+    let ng = layout_tree(&fr, &flat, 800.0, 600.0).expect("fr percent height");
+    assert_eq!(rect(&ng, 1), (0.0, 0.0, 100.0, 100.0));
+
+    let mut auto = Style {
+        display: Display::Grid,
+        width: Dimension::Px(50.0),
+        ..Style::default()
+    };
+    auto.grid_template_columns = Some("50px".to_string());
+    let indefinite = node(
+        auto,
+        vec![node(
+            Style {
+                height: Dimension::Percent(100.0),
+                ..block()
+            },
+            vec![],
+        )],
+    );
+    // An auto row is sized with the percentage treated as auto, then the
+    // percentage resolves against that area. An empty item is 0 tall.
+    let flat = pre_flatten(&indefinite);
+    let ng = layout_tree(&indefinite, &flat, 800.0, 600.0).expect("auto row percent height");
+    assert_eq!(rect(&ng, 1), (0.0, 0.0, 50.0, 0.0));
+
+    let mut min_grid = Style {
+        display: Display::Grid,
+        width: Dimension::Px(100.0),
+        ..Style::default()
+    };
+    min_grid.grid_ng_mut().grid_template_rows = Some("100px".to_string());
+    let min_height = node(
+        min_grid,
+        vec![node(
+            Style {
+                min_height: Dimension::Percent(100.0),
+                ..block()
+            },
+            vec![],
+        )],
+    );
+    let flat = pre_flatten(&min_height);
+    assert!(
+        block::unsupported_reasons(&flat)
+            .iter()
+            .any(|reason| reason == "grid:percent-block"),
+        "percentage min-height stays on legacy: {:?}",
+        block::unsupported_reasons(&flat)
+    );
+}
+
 fn wide_space() -> ConstraintSpace {
     ConstraintSpace {
         available_inline: 200.0,
@@ -16783,4 +17448,247 @@ fn fragment_text_inline_and_shared_compare_by_content() {
     assert!(matches!(wider.0, FragmentRepr::Shared(_)));
     assert_eq!(wider.as_str(), "éé".repeat(4));
     assert_eq!(std::mem::size_of::<FragmentText>(), 24);
+}
+
+/// Replaced elements whose CSS `aspect-ratio` replaces (or, for
+/// `auto <ratio>`, falls back from) the intrinsic ratio. The boxes are the
+/// WPT pages' DOM: a `data:` SVG is not preinstalled, and the green square
+/// is the reference div in `ref-filled-green-100px-square.xht`.
+#[test]
+fn wpt_replaced_css_aspect_ratio_matches_the_reference_square() {
+    use crate::html_parser_host::InertParserScriptHost;
+    use crate::html_parser_state::StreamingDocumentParser;
+    use std::rc::Rc;
+    use w3cos_std::ComponentKind;
+
+    let reference = r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<div style="width: 100px; height: 100px; background-color: green;"></div>
+"#;
+    let pages = [
+        (
+            "replaced-element-004.html",
+            r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<img src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 5 1' style='background-color: green'%3E%3C/svg%3E" style="width: 100px; aspect-ratio: 1/1;">
+"#,
+        ),
+        (
+            "replaced-element-006.html",
+            r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<object type="image/svg+xml" data="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 5 1' style='background-color: green'%3E%3C/svg%3E" style="width: 100px; aspect-ratio: 1/1;"></object>
+"#,
+        ),
+        (
+            "replaced-element-020.html",
+            r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<object type="image/svg+xml" data="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1 1' style='background-color: green'%3E%3C/svg%3E" style="width: 100px; aspect-ratio: auto 5/1;"></object>
+"#,
+        ),
+        (
+            "replaced-element-021.html",
+            r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square and <strong>no red</strong>.</p>
+<object type="image/svg+xml" data="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' style='background-color: green'%3E%3C/svg%3E" style="width: 100px; aspect-ratio: auto 1/1;"></object>
+"#,
+        ),
+    ];
+
+    let parse = |html: &str, url: &str| {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        let mut parser =
+            StreamingDocumentParser::new_with_script_host(Rc::new(InertParserScriptHost), url)
+                .expect("parser");
+        parser.write(html).expect("html");
+        parser.finish().expect("finish");
+        crate::dom::with_document(|document| document.to_component_tree())
+    };
+    let square = |tree: &Component| {
+        let flat = pre_flatten(tree);
+        let ng = layout_tree(tree, &flat, 800.0, 600.0).expect("ng");
+        let legacy = crate::layout::legacy_layout_rects(tree, 800.0, 600.0).expect("legacy");
+        let index = flat
+            .iter()
+            .position(|node| {
+                matches!(node.kind, ComponentKind::Image { .. })
+                    || (node.style.width == Dimension::Px(100.0)
+                        && node.style.height == Dimension::Px(100.0))
+            })
+            .expect("square");
+        (rect(&ng, index), rect(&legacy, index))
+    };
+    let (reference_ng, reference_legacy) =
+        square(&parse(reference, "https://example.test/ref.html"));
+    assert_eq!(
+        (reference_ng.2, reference_ng.3),
+        (100.0, 100.0),
+        "reference div"
+    );
+    for (name, html) in pages {
+        let (ng, legacy) = square(&parse(html, &format!("https://example.test/{name}")));
+        assert_eq!(ng, reference_ng, "{name} ng");
+        assert_eq!(legacy, reference_legacy, "{name} legacy");
+    }
+}
+
+/// An SVG image's root `background-color` fills the CSS viewport, including
+/// the bars outside a letterboxed viewBox.
+#[test]
+fn svg_image_background_fills_the_css_viewport() {
+    let src = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 5 1' style='background-color: green'%3E%3C/svg%3E";
+    crate::image_loader::ensure_data_image(src);
+    let image = crate::image_loader::get_or_load(src)
+        .expect("data svg")
+        .svg_viewport(100.0, 100.0)
+        .expect("viewport");
+    assert_eq!(image.data[..4], [0, 128, 0, 255], "top-left viewport pixel");
+    let mid = (50 * image.width as usize + 50) * 4;
+    assert_eq!(image.data[mid..mid + 4], [0, 128, 0, 255]);
+}
+
+/// `flex-svg-no-intrinsic-column-001`: an SVG image with no intrinsic size
+/// in a column flex container of height 0 is a 150×150 square. Parsing the
+/// data URL must not turn the 300×150 default object size into a ratio.
+#[test]
+fn wpt_flex_svg_no_intrinsic_column_is_a_square() {
+    use crate::html_parser_host::InertParserScriptHost;
+    use crate::html_parser_state::StreamingDocumentParser;
+    use std::rc::Rc;
+    use w3cos_std::ComponentKind;
+
+    let parse = |html: &str, url: &str| {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        let mut parser =
+            StreamingDocumentParser::new_with_script_host(Rc::new(InertParserScriptHost), url)
+                .expect("parser");
+        parser.write(html).expect("html");
+        parser.finish().expect("finish");
+        crate::dom::with_document(|document| document.to_component_tree())
+    };
+    let square = |tree: &Component| {
+        let flat = pre_flatten(tree);
+        let ng = layout_tree(tree, &flat, 800.0, 600.0).expect("ng");
+        let legacy = crate::layout::legacy_layout_rects(tree, 800.0, 600.0).expect("legacy");
+        let index = flat
+            .iter()
+            .position(|node| {
+                matches!(node.kind, ComponentKind::Image { .. })
+                    || (node.style.width == Dimension::Px(150.0)
+                        && node.style.height == Dimension::Px(150.0))
+            })
+            .expect("square");
+        (rect(&ng, index), rect(&legacy, index))
+    };
+    let reference = r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square.</p>
+<div style="width: 150px; height: 150px; background: green;"></div>
+"#;
+    let page = r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square.</p>
+<div style="display: flex; flex-direction: column; width: 150px; height: 0;">
+  <img src='data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" />' style="background: green;">
+</div>
+"#;
+    let (reference_ng, reference_legacy) = square(&parse(
+        reference,
+        "https://example.test/flex-svg-no-intrinsic-column-ref.html",
+    ));
+    assert_eq!(
+        (reference_ng.2, reference_ng.3),
+        (150.0, 150.0),
+        "reference div"
+    );
+    let (ng, legacy) = square(&parse(
+        page,
+        "https://example.test/flex-svg-no-intrinsic-column-001.html",
+    ));
+    assert_eq!(ng, reference_ng, "flex svg column ng");
+    // Legacy keeps the undecoded 200×200 placeholder (container height 0
+    // shrinks the item). Parsing the data URL must not change that box.
+    let uncached = r#"<!DOCTYPE html>
+<p>Test passes if there is a filled green square.</p>
+<div style="display: flex; flex-direction: column; width: 150px; height: 0;">
+  <img src="missing-flex-svg.svg" style="background: green;">
+</div>
+"#;
+    let (_, uncached_legacy) = square(&parse(
+        uncached,
+        "https://example.test/flex-svg-no-intrinsic-column-uncached.html",
+    ));
+    assert_eq!(legacy, uncached_legacy, "flex svg column legacy");
+}
+
+/// An open popover (top layer) with auto insets sits in the initial
+/// containing block's block-start / inline-start corner for the root's
+/// writing mode and direction, not at its in-flow place
+/// (css-position/static-position/top-layer-box-uses-icb-*).
+#[test]
+fn top_layer_box_uses_the_icb_start_corner() {
+    use w3cos_std::style::{Position, TextDirection, WritingMode};
+    let cases = [
+        (WritingMode::HorizontalTb, TextDirection::Ltr, (0.0, 0.0)),
+        (WritingMode::HorizontalTb, TextDirection::Rtl, (700.0, 0.0)),
+        (WritingMode::VerticalRl, TextDirection::Ltr, (700.0, 0.0)),
+        (WritingMode::VerticalLr, TextDirection::Rtl, (0.0, 500.0)),
+        (WritingMode::SidewaysRl, TextDirection::Rtl, (700.0, 500.0)),
+    ];
+    for (writing_mode, direction, want) in cases {
+        let popover = Style {
+            position: Position::Fixed,
+            width: Dimension::Px(100.0),
+            height: Dimension::Px(100.0),
+            margin: Edges {
+                top: Spacing::Auto,
+                right: Spacing::Auto,
+                bottom: Spacing::Auto,
+                left: Spacing::Auto,
+            },
+            writing_mode,
+            direction,
+            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+                "--w3cos-internal-top-layer".to_string(),
+                "1".to_string(),
+            )])),
+            ..block()
+        };
+        let root_style = Style {
+            writing_mode,
+            direction,
+            ..block()
+        };
+        let root = node(
+            root_style.clone(),
+            vec![node(
+                Style {
+                    writing_mode,
+                    direction,
+                    ..block()
+                },
+                vec![node(sized(100.0), vec![]), node(popover, vec![])],
+            )],
+        );
+        assert_eq!(
+            crate::layout::top_layer_static_corner(&root_style),
+            (want.0 > 0.0, want.1 > 0.0)
+        );
+        let flat = pre_flatten(&root);
+        let legacy = crate::layout::legacy_layout_rects(&root, 800.0, 600.0).expect("legacy");
+        let r = legacy.iter().find(|(_, i)| *i == 3).expect("legacy rect").0;
+        assert_eq!((r.x, r.y), want, "legacy {writing_mode:?} {direction:?}");
+        if writing_mode == WritingMode::HorizontalTb {
+            assert_eq!(block::unsupported_reasons(&flat), Vec::<String>::new());
+            let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
+            let r = ng.iter().find(|(_, i)| *i == 3).expect("ng rect").0;
+            assert_eq!(
+                (r.x, r.y, r.width, r.height),
+                (want.0, want.1, 100.0, 100.0)
+            );
+        }
+    }
 }

@@ -934,7 +934,7 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     let markers_ok = style.custom_properties.as_ref().is_none_or(|props| {
         props.keys().all(|key| {
             !key.starts_with("--w3cos-internal")
-                || SIZE_FREE_MARKERS.contains(&key.as_str())
+                || SIZE_FREE_MARKERS.contains(&key)
                 || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
         })
     });
@@ -979,9 +979,9 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
         && style.custom_properties.as_ref().is_none_or(|props| {
             props.keys().all(|key| {
                 !key.starts_with("--w3cos-internal")
-                    || SIZE_FREE_MARKERS.contains(&key.as_str())
+                    || SIZE_FREE_MARKERS.contains(&key)
                     || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
-                    || super::table::TABLE_MARKERS.contains(&key.as_str())
+                    || super::table::TABLE_MARKERS.contains(&key)
             })
         });
     let rest_block = (!markers_ok && !table_markers_ok)

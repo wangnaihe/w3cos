@@ -211,7 +211,7 @@ fn host_typeface() -> Option<Typeface> {
     let host = crate::font_face::host_ui_font();
     let manager = crate::font_face::pinned_font_mgr();
     manager
-        .new_from_data(host.data.as_slice(), Some(host.index as usize))
+        .new_from_data(host.bytes(), Some(host.index as usize))
         // Some platform font collections cannot be instantiated from copied
         // bytes by the OS-backed manager. Resolve the already-selected family,
         // never substitute an unrelated bundled/default font for its metrics.
@@ -3150,7 +3150,7 @@ fn paint_display_list_with_suppressed_effects(
                         .custom_properties
                         .as_ref()
                         .and_then(|p| p.get("--w3cos-internal-inline-background-group"))
-                        .filter(|source| source.as_str() == "first-line")
+                        .filter(|source| *source == "first-line")
                         .and_then(|_| artifact.nodes[idx].parent)
                         .and_then(|parent| {
                             group.iter().find(|&&member| {
@@ -5735,10 +5735,7 @@ fn scan_inline_background_groups(
             && matches!(node.kind, ComponentKind::Text { .. })
             && artifact.rect_by_index[index].is_some()
         {
-            sources
-                .entry((parent, source.as_str()))
-                .or_default()
-                .push(index);
+            sources.entry((parent, source)).or_default().push(index);
         }
     }
     sources
@@ -6103,8 +6100,7 @@ fn paint_html_auto_control(
     let part = style
         .custom_properties
         .as_ref()
-        .and_then(|p| p.get("--w3cos-internal-html-control-appearance"))
-        .map(String::as_str);
+        .and_then(|p| p.get("--w3cos-internal-html-control-appearance"));
     let button = match (part, kind) {
         (Some("button"), ComponentKind::Button { .. }) => true,
         (Some("textfield" | "textarea"), ComponentKind::TextInput { .. }) => false,
@@ -6461,11 +6457,11 @@ fn render_node_with_applied_decorations(
         draw_box_border(canvas, inline_decoration_rect, style);
     }
 
-    if style.custom_properties.as_ref().is_some_and(|p| {
-        p.get("--w3cos-internal-media-controls-layer")
-            .map(String::as_str)
-            == Some("no-source")
-    }) {
+    if style
+        .custom_properties
+        .as_ref()
+        .is_some_and(|p| p.get("--w3cos-internal-media-controls-layer") == Some("no-source"))
+    {
         media_controls_paint::draw(canvas, rect, style);
     }
 
@@ -6663,7 +6659,6 @@ fn render_node_with_applied_decorations(
                     .custom_properties
                     .as_ref()
                     .and_then(|props| props.get("--w3cos-ime-preedit"))
-                    .map(String::as_str)
                     .filter(|suffix| !suffix.is_empty())
                     && let Some((prefix, suffix)) = text_layout::split_preedit_suffix(text, suffix)
                 {
@@ -6742,7 +6737,7 @@ fn has_css_resize_indicator(style: &Style) -> bool {
         .and_then(|properties| properties.get(w3cos_dom::css_style::RESIZE_PROPERTY))
         .is_some_and(|value| {
             matches!(
-                value.as_str(),
+                value,
                 "both" | "horizontal" | "vertical" | "block" | "inline"
             )
         });
@@ -8429,7 +8424,7 @@ fn line_box_half_leading(style: &Style) -> f32 {
         .custom_properties
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"))
-        .is_some_and(|kind| matches!(kind.as_str(), "decimal" | "string"))
+        .is_some_and(|kind| matches!(kind, "decimal" | "string"))
     {
         return 0.0;
     }
@@ -8540,7 +8535,7 @@ fn effective_text_align_last(style: &Style) -> Option<TextAlign> {
         .custom_properties
         .as_ref()?
         .get("--w3cos-internal-text-align-last")?;
-    Some(match value.as_str() {
+    Some(match value {
         "left" => TextAlign::Left,
         "right" => TextAlign::Right,
         "center" => TextAlign::Center,
@@ -17313,6 +17308,107 @@ mod tests {
                 "background={background}"
             );
         }
+        crate::image_loader::clear_cache();
+    }
+
+    /// One default-repeat tile at y=51.19 must not Linear-sample the red
+    /// image row into the white row (margin-collapse-002, page row 71).
+    #[test]
+    fn single_repeat_tile_does_not_bleed_the_neighbouring_image_row() {
+        crate::image_loader::clear_cache();
+        let mut image = image::RgbaImage::from_pixel(100, 80, image::Rgba([255, 255, 255, 255]));
+        for y in 0..20 {
+            for x in 0..100 {
+                image.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        crate::image_loader::decode_and_install("single-tile-bleed.png", &bytes.into_inner())
+            .unwrap();
+        let mut surface = Surface::new_raster_n32_premul((120, 140)).unwrap();
+        surface.canvas().clear(Color::WHITE);
+        draw_background_image(
+            surface.canvas(),
+            LayoutRect {
+                x: 8.0,
+                y: 51.19,
+                width: 100.0,
+                height: 80.0,
+            },
+            LayoutRect {
+                x: 8.0,
+                y: 51.19,
+                width: 100.0,
+                height: 80.0,
+            },
+            0.0,
+            &Style {
+                background_image: Some("url(single-tile-bleed.png)".into()),
+                ..Style::default()
+            },
+            1.0,
+        );
+        let info = ImageInfo::new((120, 140), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut pixels = vec![0_u8; 120 * 140 * 4];
+        assert!(surface.read_pixels(&info, &mut pixels, 120 * 4, (0, 0)));
+        for x in 8..108 {
+            let offset = (71 * 120 + x) * 4;
+            let pixel = &pixels[offset..offset + 4];
+            assert!(
+                pixel[0] > 250 && pixel[1] > 250 && pixel[2] > 250,
+                "row 71 x={x} bled {pixel:?}"
+            );
+        }
+        let red = &pixels[(60 * 120 + 50) * 4..(60 * 120 + 50) * 4 + 4];
+        assert_eq!(red, &[255, 0, 0, 255], "the red band is still painted");
+        crate::image_loader::clear_cache();
+    }
+
+    #[test]
+    fn two_tile_repeat_keeps_fractional_texel_phase() {
+        crate::image_loader::clear_cache();
+        let mut image = image::RgbaImage::new(2, 1);
+        image.put_pixel(0, 0, image::Rgba([0, 128, 128, 255]));
+        image.put_pixel(1, 0, image::Rgba([0, 255, 255, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        crate::image_loader::decode_and_install("two-tile-phase.png", &bytes.into_inner()).unwrap();
+        let mut surface = Surface::new_raster_n32_premul((8, 2)).unwrap();
+        surface.canvas().clear(Color::WHITE);
+        let rect = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 8.0,
+            height: 2.0,
+        };
+        draw_background_image(
+            surface.canvas(),
+            rect,
+            rect,
+            0.0,
+            &Style {
+                background_image: Some("url(two-tile-phase.png)".into()),
+                background_position: Some("0.5px 0".into()),
+                ..Style::default()
+            },
+            1.0,
+        );
+        let info = ImageInfo::new((8, 2), ColorType::RGBA8888, AlphaType::Premul, None);
+        let mut pixels = vec![0_u8; 8 * 2 * 4];
+        assert!(surface.read_pixels(&info, &mut pixels, 8 * 4, (0, 0)));
+        let sample = &pixels[4..8];
+        assert!(
+            sample
+                .iter()
+                .zip([0, 191, 191, 255])
+                .all(|(got, want)| got.abs_diff(want) <= 1),
+            "two-tile phase changed {sample:?}"
+        );
         crate::image_loader::clear_cache();
     }
 

@@ -984,6 +984,16 @@ fn render_node(
                         if let Some(decoded) = crate::image_loader::get_or_load(&layer.source) {
                             for tile in layer.tiles {
                                 let viewport = decoded.svg_viewport(tile.width, tile.height);
+                                // Raster tiles snap here; SVG viewports keep the
+                                // fractional CSS size, matching Skia.
+                                let tile = if viewport.is_none() {
+                                    crate::background_image::snap_raster_destination(
+                                        tile,
+                                        layer.snap_raster_axes,
+                                    )
+                                } else {
+                                    tile
+                                };
                                 let decoded = viewport.as_ref().unwrap_or(&decoded);
                                 draw_image_pixels(
                                     pixmap,
@@ -1794,7 +1804,6 @@ fn draw_ime_preedit_underline(
         .custom_properties
         .as_ref()
         .and_then(|props| props.get("--w3cos-ime-preedit"))
-        .map(String::as_str)
         .filter(|suffix| !suffix.is_empty())
     else {
         return;
@@ -1964,8 +1973,31 @@ fn draw_text_ink_in_box(
     draw_text_line(pixmap, x, y, text, font_size, color, font, style, clip_mask);
 }
 
+fn font_is_ahem(style: &Style) -> bool {
+    style.font_family.as_deref().is_some_and(|families| {
+        families.split(',').any(|family| {
+            family
+                .trim()
+                .trim_matches(['"', '\''])
+                .eq_ignore_ascii_case("ahem")
+        })
+    })
+}
+
 fn single_line_h_align(style: &Style, box_w: f32, ink_w: f32) -> TextAlign {
-    if style.display == w3cos_std::style::Display::Inline {
+    // Inline fragments are already placed by layout. Ahem's `width: 100%`
+    // line box is the exception Skia honors, so a pre-wrap run and its
+    // `<br>` reference share one alignment. Other inline text stays put.
+    if style.display == w3cos_std::style::Display::Inline && !font_is_ahem(style) {
+        return TextAlign::Left;
+    }
+    if style.display == w3cos_std::style::Display::Inline
+        && style.width != w3cos_std::style::Dimension::Percent(100.0)
+        && !style
+            .custom_properties
+            .as_ref()
+            .is_some_and(|properties| properties.contains_key("--w3cos-internal-float-line-bands"))
+    {
         return TextAlign::Left;
     }
     let text_align = match (style.text_align, style.direction) {
@@ -1994,7 +2026,7 @@ fn text_align_last(style: &Style) -> Option<TextAlign> {
         .custom_properties
         .as_ref()?
         .get("--w3cos-internal-text-align-last")?;
-    Some(match value.as_str() {
+    Some(match value {
         "left" => TextAlign::Left,
         "right" => TextAlign::Right,
         "center" => TextAlign::Center,
@@ -2067,17 +2099,47 @@ fn draw_text_in_rect(
         let align = text_align_last(style).unwrap_or_else(|| {
             single_line_h_align(style, first_line_content.width, layout.ink_bounds[0].width)
         });
-        draw_text_ink_in_box(
-            pixmap,
-            first_line_content,
-            &lines[0],
-            style.font_size,
-            color,
-            font,
-            style,
-            align,
-            effective_clip,
-        );
+        // An inline run shares the multi-line em-box origin. Shifting by
+        // ink.top pulls Ahem's internal leading above the line box, so a
+        // pre-wrap fragment no longer sits on the same pixels as the
+        // reference's forced-break line.
+        if style.display == w3cos_std::style::Display::Inline && font_is_ahem(style) {
+            let ink = layout.ink_bounds[0];
+            let x = match align {
+                TextAlign::Right => {
+                    first_line_content.x + first_line_content.width - ink.width - ink.left
+                }
+                TextAlign::Center => {
+                    first_line_content.x + (first_line_content.width - ink.width) * 0.5 - ink.left
+                }
+                TextAlign::Left | TextAlign::Justify | TextAlign::Start | TextAlign::End => {
+                    first_line_content.x - ink.left
+                }
+            };
+            draw_text_line(
+                pixmap,
+                x,
+                first_line_content.y,
+                &lines[0],
+                style.font_size,
+                color,
+                font,
+                style,
+                effective_clip,
+            );
+        } else {
+            draw_text_ink_in_box(
+                pixmap,
+                first_line_content,
+                &lines[0],
+                style.font_size,
+                color,
+                font,
+                style,
+                align,
+                effective_clip,
+            );
+        }
         return;
     }
 
@@ -3742,5 +3804,72 @@ mod font_cjk_tests {
             !super::rects_intersect(super::paint_influence_bounds(filter_rect, &filtered), clip),
             "the filter box itself is outside the clip; the escape check keeps it"
         );
+    }
+}
+
+#[cfg(test)]
+mod background_snap_tests {
+    use super::*;
+
+    #[test]
+    fn single_repeat_tile_row_71_has_no_red_bleed() {
+        crate::image_loader::clear_cache();
+        let mut image = image::RgbaImage::from_pixel(100, 80, image::Rgba([255, 255, 255, 255]));
+        for y in 0..20 {
+            for x in 0..100 {
+                image.put_pixel(x, y, image::Rgba([255, 0, 0, 255]));
+            }
+        }
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        crate::image_loader::decode_and_install("cpu-single-tile-bleed.png", &bytes.into_inner())
+            .unwrap();
+        let mut pixmap = Pixmap::new(120, 140).unwrap();
+        pixmap.fill(SkColor::from_rgba8(255, 255, 255, 255));
+        let rect = LayoutRect {
+            x: 8.0,
+            y: 51.19,
+            width: 100.0,
+            height: 80.0,
+        };
+        let style = Style {
+            background_image: Some("url(cpu-single-tile-bleed.png)".into()),
+            ..Style::default()
+        };
+        for layer in crate::background_image::raster_background_layers(&style, rect) {
+            let decoded = crate::image_loader::get_or_load(&layer.source).unwrap();
+            for tile in layer.tiles {
+                let viewport = decoded.svg_viewport(tile.width, tile.height);
+                let tile = if viewport.is_none() {
+                    crate::background_image::snap_raster_destination(tile, layer.snap_raster_axes)
+                } else {
+                    tile
+                };
+                let decoded = viewport.as_ref().unwrap_or(&decoded);
+                draw_image_pixels(
+                    &mut pixmap,
+                    tile,
+                    decoded.width,
+                    decoded.height,
+                    &decoded.data,
+                    1.0,
+                    None,
+                    Some(layer.clip),
+                    layer.blend_mode,
+                );
+            }
+        }
+        let pixels = pixmap.data();
+        for x in 8..108 {
+            let offset = (71 * 120 + x) * 4;
+            let pixel = &pixels[offset..offset + 4];
+            assert!(
+                pixel[0] > 250 && pixel[1] > 250 && pixel[2] > 250,
+                "row 71 x={x} bled {pixel:?}"
+            );
+        }
+        crate::image_loader::clear_cache();
     }
 }

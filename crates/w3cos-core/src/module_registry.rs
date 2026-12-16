@@ -81,6 +81,28 @@ impl BindingCell {
     }
 }
 
+/// Per-thread ESM state of one AOT-compiled module: exported values, live
+/// binding cells, once-flags (keyed by static names) and the per-site value,
+/// capture and binding caches.
+///
+/// Generated code keeps one `OnceCell<Box<EsmModuleState>>` thread local per
+/// module and boxes this on first use. Static TLS is copied and zero-filled
+/// into every thread at spawn, so four inline registries per module were
+/// paid on every thread, whether or not the thread ever ran the module. Now
+/// an untouched module costs one TLS word per thread.
+#[derive(Default)]
+pub struct EsmModuleState {
+    pub values: RefCell<HashMap<&'static str, Value, crate::FxBuildHasher>>,
+    pub bindings: RefCell<HashMap<&'static str, BindingCell, crate::FxBuildHasher>>,
+    pub flags: RefCell<std::collections::HashSet<&'static str, crate::FxBuildHasher>>,
+    #[allow(clippy::type_complexity)]
+    pub site_cache: RefCell<(
+        Vec<Option<Value>>,
+        Vec<Option<Rc<crate::AotCaptureMap>>>,
+        Vec<Option<BindingCell>>,
+    )>,
+}
+
 #[derive(Clone)]
 pub struct ExportBinding {
     getter: Value,
@@ -137,7 +159,12 @@ impl ExportBinding {
 
 #[derive(Clone)]
 struct ModuleRecord {
-    exports: HashMap<String, ExportBinding>,
+    exports: RefCell<HashMap<String, ExportBinding>>,
+    /// Builds `exports` on first use. Generated modules register their
+    /// export table lazily: most records are only ever reached through
+    /// static Rust paths, so the per-export getter/setter functions would
+    /// otherwise be allocated once per module per thread for nothing.
+    deferred_exports: Cell<Option<fn() -> HashMap<String, ExportBinding>>>,
     evaluator: Option<Value>,
     namespace: RefCell<Option<Value>>,
     native: bool,
@@ -151,6 +178,15 @@ enum EvaluationState {
     Evaluating,
     Evaluated,
     Failed,
+}
+
+impl ModuleRecord {
+    fn exports(&self) -> std::cell::Ref<'_, HashMap<String, ExportBinding>> {
+        if let Some(build) = self.deferred_exports.take() {
+            *self.exports.borrow_mut() = build();
+        }
+        self.exports.borrow()
+    }
 }
 
 thread_local! {
@@ -203,18 +239,46 @@ pub fn register_runtime(
     register_with_kind(specifier, exports, evaluator, false);
 }
 
+/// Like [`register`], but the export table is built by `exports` the first
+/// time the record's exports are read (`export`, `export_names`,
+/// `namespace`).
+pub fn register_deferred(
+    specifier: impl Into<String>,
+    exports: fn() -> HashMap<String, ExportBinding>,
+    evaluator: Option<Value>,
+) {
+    insert_record(
+        specifier.into(),
+        HashMap::new(),
+        Some(exports),
+        evaluator,
+        true,
+    );
+}
+
 fn register_with_kind(
     specifier: impl Into<String>,
     exports: HashMap<String, ExportBinding>,
     evaluator: Option<Value>,
     native: bool,
 ) {
-    let specifier = canonical_specifier(&specifier.into());
+    insert_record(specifier.into(), exports, None, evaluator, native);
+}
+
+fn insert_record(
+    specifier: String,
+    exports: HashMap<String, ExportBinding>,
+    deferred_exports: Option<fn() -> HashMap<String, ExportBinding>>,
+    evaluator: Option<Value>,
+    native: bool,
+) {
+    let specifier = canonical_specifier(&specifier);
     MODULES.with(|modules| {
         modules.borrow_mut().insert(
             specifier,
             ModuleRecord {
-                exports,
+                exports: RefCell::new(exports),
+                deferred_exports: Cell::new(deferred_exports),
                 evaluator,
                 namespace: RefCell::new(None),
                 native,
@@ -246,8 +310,7 @@ pub fn export(specifier: &str, name: &str) -> Option<ExportBinding> {
         modules
             .borrow()
             .get(&specifier)
-            .and_then(|record| record.exports.get(name))
-            .cloned()
+            .and_then(|record| record.exports().get(name).cloned())
     })
 }
 
@@ -259,7 +322,7 @@ pub fn export_names(specifier: &str, include_default: bool) -> Vec<String> {
             return Vec::new();
         };
         let mut names = record
-            .exports
+            .exports()
             .keys()
             .filter(|name| include_default || name.as_str() != "default")
             .cloned()
@@ -278,10 +341,13 @@ pub fn namespace(specifier: &str) -> Option<Value> {
             return Some(namespace);
         }
         let namespace = Value::object(HashMap::new());
-        let mut exports: Vec<_> = record.exports.iter().collect();
+        let mut exports: Vec<_> = record
+            .exports()
+            .iter()
+            .map(|(name, binding)| (name.clone(), binding.clone()))
+            .collect();
         exports.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (name, binding) in exports {
-            let binding = binding.clone();
             namespace.set_property(
                 &format!("__w3cos_getter_{name}"),
                 Value::function(move |_, _| binding.read()),
@@ -426,6 +492,47 @@ pub fn clear() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn esm_module_state_is_one_tls_word_until_first_use() {
+        // Generated modules hold `OnceCell<Box<EsmModuleState>>` per thread:
+        // untouched modules must cost a pointer, not four inline registries.
+        assert_eq!(
+            std::mem::size_of::<std::cell::OnceCell<Box<EsmModuleState>>>(),
+            std::mem::size_of::<usize>()
+        );
+        std::thread_local! {
+            static STATE: std::cell::OnceCell<Box<EsmModuleState>> =
+                const { std::cell::OnceCell::new() };
+        }
+        STATE.with(|state| {
+            assert!(state.get().is_none());
+            let module = state.get_or_init(Default::default);
+            module.values.borrow_mut().insert("x", Value::Number(7.0));
+            module
+                .bindings
+                .borrow_mut()
+                .insert("b", BindingCell::initialized(Value::Number(1.0)));
+            assert!(module.flags.borrow_mut().insert("m:init"));
+            module
+                .site_cache
+                .borrow_mut()
+                .0
+                .push(Some(Value::Number(2.0)));
+        });
+        // A second access sees the same boxed state.
+        STATE.with(|state| {
+            let module = state.get().expect("initialized");
+            assert_eq!(module.values.borrow().get("x").unwrap().to_number(), 7.0);
+            assert!(module.bindings.borrow()["b"].is_initialized());
+            assert!(module.flags.borrow().contains("m:init"));
+            assert_eq!(module.site_cache.borrow().0.len(), 1);
+        });
+        // Another thread starts empty.
+        std::thread::spawn(|| STATE.with(|state| assert!(state.get().is_none())))
+            .join()
+            .unwrap();
+    }
     use std::cell::{Cell, RefCell};
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::rc::Rc;
@@ -520,6 +627,53 @@ mod tests {
         unregister("https://cdn.example.test/assets/counter.js");
         assert!(!contains("https://cdn.example.test/assets/counter.js"));
         assert!(!contains("app:///counter.js"));
+        clear();
+    }
+
+    #[test]
+    fn deferred_exports_are_built_once_on_first_read() {
+        thread_local! {
+            static BUILDS: Cell<u32> = const { Cell::new(0) };
+        }
+        fn build() -> HashMap<String, ExportBinding> {
+            BUILDS.with(|builds| builds.set(builds.get() + 1));
+            HashMap::from([
+                (
+                    "b".into(),
+                    ExportBinding::new(
+                        Value::function(|_, _| Value::Number(2.0)),
+                        Value::Undefined,
+                    ),
+                ),
+                (
+                    "a".into(),
+                    ExportBinding::new(
+                        Value::function(|_, _| Value::Number(1.0)),
+                        Value::Undefined,
+                    ),
+                ),
+            ])
+        }
+        clear();
+        register_deferred("app:///lazy.js", build, None);
+        assert!(contains("app:///lazy.js"));
+        assert!(contains_native("app:///lazy.js"));
+        evaluate("app:///lazy.js").unwrap();
+        assert_eq!(
+            BUILDS.with(Cell::get),
+            0,
+            "registration and evaluation stay lazy"
+        );
+        assert_eq!(export_names("app:///lazy.js", true), ["a", "b"]);
+        assert_eq!(
+            export("app:///lazy.js", "b").unwrap().read(),
+            Value::Number(2.0)
+        );
+        assert_eq!(
+            namespace("app:///lazy.js").unwrap().get_property("a"),
+            Value::Number(1.0)
+        );
+        assert_eq!(BUILDS.with(Cell::get), 1);
         clear();
     }
 
