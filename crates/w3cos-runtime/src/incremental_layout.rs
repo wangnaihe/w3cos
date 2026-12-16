@@ -1258,11 +1258,11 @@ fn ng_lowering_stable(old: &w3cos_std::style::Style, new: &w3cos_std::style::Sty
             .flat_map(|properties| properties.iter())
             .filter(|(key, _)| {
                 key.starts_with("--w3cos-internal")
-                    && key.as_str() != w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER
-                    && key.as_str() != w3cos_std::inline_text::CSSOM_OWNER_RANGES
-                    && key.as_str() != w3cos_std::inline_text::CSSOM_BOX_OWNERS
+                    && *key != w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER
+                    && *key != w3cos_std::inline_text::CSSOM_OWNER_RANGES
+                    && *key != w3cos_std::inline_text::CSSOM_BOX_OWNERS
             })
-            .map(|(key, value)| (key.clone(), value.clone()))
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
             .collect::<Vec<_>>();
         keys.sort_unstable();
         keys
