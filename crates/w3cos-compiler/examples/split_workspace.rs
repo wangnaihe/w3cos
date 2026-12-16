@@ -9,9 +9,13 @@
 //!     [--hot-modules hot.txt]                 # module path suffixes, one per line
 //!     [--hot-from-stacks stacks.txt --hot-fraction 0.8 --hot-write hot.txt]
 //!     [--hot-opt-level 1] [--hot-profile dev] [--no-relax]
+//!     [--segment-opt-level s]                 # every other segment (default: the profile's)
 //! ```
 //!
 //! The hot list names modules, not segments, so it survives regeneration.
+//!
+//! Every segment is built with `debug-assertions = false` (overflow checks
+//! stay on); see `SplitBundle::segment_profiles`.
 //!
 //! `--mimalloc` links mimalloc (MIT) into the executable as the process-wide
 //! `malloc`; see `split_profile::MIMALLOC_DEPENDENCY` for why that is the
@@ -180,7 +184,8 @@ fn main() {
             segment.name, segment.name
         ));
     }
-    let overrides = split.profile_overrides(&hot, &profile, opt_level);
+    let segment_opt_level = opt("segment-opt-level");
+    let overrides = split.segment_profiles(&hot, &profile, opt_level, segment_opt_level.as_deref());
     std::fs::write(
         out.join("Cargo.toml"),
         format!(

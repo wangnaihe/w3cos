@@ -772,7 +772,9 @@ pub struct Document {
     /// Identity in [`ChildListChange`] records (main).
     serial: u64,
     /// Interned equal computed styles (MPC sharing proxy for main tests).
-    shared_style_intern: RefCell<Vec<SharedStyle>>,
+    /// Interned styles with their [`shared_style_key`]; the key is compared
+    /// before the full Style so the scan skips unequal styles cheaply.
+    shared_style_intern: RefCell<Vec<(u64, SharedStyle)>>,
     shared_style_intern_inserts: Cell<usize>,
     /// Distinct custom-property maps seen by [`Self::intern_shared_style`].
     custom_properties_intern: RefCell<Vec<w3cos_std::style::CustomProperties>>,
@@ -905,6 +907,54 @@ fn layout_ng_requested_defaults_on_and_matches_the_runtime_rule() {
     check(Some("1"), Some("0"), true);
 }
 
+/// Hash of a few cheap `Style` fields, used to skip unequal entries in the
+/// shared-style intern scan. Equal styles always get equal keys: every input
+/// is a field that `Style: PartialEq` compares (enum discriminants, colors,
+/// integers, and floats with both zeros folded together), so a key mismatch
+/// proves the styles differ and the scan finds the same entry as before.
+fn shared_style_key(style: &w3cos_std::style::Style) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn float(hasher: &mut impl Hasher, value: f32) {
+        // 0.0 == -0.0 must hash alike; NaN never compares equal, so any
+        // value is fine for it.
+        hasher.write_u32(if value == 0.0 { 0 } else { value.to_bits() });
+    }
+    fn color(hasher: &mut impl Hasher, value: &w3cos_std::color::Color) {
+        hasher.write_u32(u32::from_le_bytes([value.r, value.g, value.b, value.a]));
+    }
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    std::mem::discriminant(&style.display).hash(&mut hasher);
+    std::mem::discriminant(&style.position).hash(&mut hasher);
+    std::mem::discriminant(&style.float).hash(&mut hasher);
+    std::mem::discriminant(&style.width).hash(&mut hasher);
+    std::mem::discriminant(&style.height).hash(&mut hasher);
+    std::mem::discriminant(&style.top).hash(&mut hasher);
+    std::mem::discriminant(&style.left).hash(&mut hasher);
+    std::mem::discriminant(&style.overflow).hash(&mut hasher);
+    std::mem::discriminant(&style.visibility).hash(&mut hasher);
+    std::mem::discriminant(&style.cursor).hash(&mut hasher);
+    color(&mut hasher, &style.color);
+    color(&mut hasher, &style.background);
+    color(&mut hasher, &style.border_color);
+    float(&mut hasher, style.font_size);
+    float(&mut hasher, style.opacity);
+    float(&mut hasher, style.line_height);
+    float(&mut hasher, style.border_width);
+    float(&mut hasher, style.flex_grow);
+    float(&mut hasher, style.flex_shrink);
+    hasher.write_u16(style.font_weight);
+    hasher.write_i32(style.z_index);
+    hasher.write_i32(style.order);
+    style.font_family.hash(&mut hasher);
+    hasher.write_usize(
+        style
+            .custom_properties
+            .as_ref()
+            .map_or(usize::MAX, |properties| properties.len()),
+    );
+    hasher.finish()
+}
+
 impl Document {
     /// Identity in [`ChildListChange`] records.
     pub fn serial(&self) -> u64 {
@@ -927,8 +977,12 @@ impl Document {
 
     fn intern_shared_style(&self, mut style: SharedStyle) -> SharedStyle {
         self.canonicalize_custom_properties(&mut style);
+        let key = shared_style_key(&style);
         let mut intern = self.shared_style_intern.borrow_mut();
-        if let Some(existing) = intern.iter().find(|s| s.as_ref() == style.as_ref()) {
+        if let Some((_, existing)) = intern
+            .iter()
+            .find(|(known, s)| *known == key && s.as_ref() == style.as_ref())
+        {
             return existing.clone();
         }
         if intern.len() >= self.shared_style_intern_prune_at.get() {
@@ -936,11 +990,11 @@ impl Document {
             // again by an existing node; keeping them grows the table (and
             // this linear scan) with every distinct style the page ever
             // produced. Doubling the threshold keeps pruning amortized O(1).
-            intern.retain(|s| std::sync::Arc::strong_count(s) > 1);
+            intern.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
             self.shared_style_intern_prune_at
                 .set((intern.len() * 2).max(SHARED_STYLE_INTERN_MIN_PRUNE));
         }
-        intern.push(style.clone());
+        intern.push((key, style.clone()));
         self.shared_style_intern_inserts
             .set(self.shared_style_intern_inserts.get() + 1);
         style
@@ -13643,7 +13697,7 @@ impl Document {
         let mut maps = std::collections::HashSet::new();
         let mut custom_property_bytes = 0;
         let mut interned_unshared = 0;
-        for style in intern.iter() {
+        for (_, style) in intern.iter() {
             if std::sync::Arc::strong_count(style) == 1 {
                 interned_unshared += 1;
             }

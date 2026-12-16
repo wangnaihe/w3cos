@@ -309,7 +309,10 @@ fn generate_parts(
         if generated.has_async_init {
             async_init_namespaces.insert(module.namespace.clone());
         }
-        modules.push((module.namespace.clone(), generated.code));
+        modules.push((
+            module.namespace.clone(),
+            crate::w3ir_aot::compact_register_stores(&generated.code),
+        ));
         module_paths.push(module.path.clone());
     }
     let has_async_init = !async_init_namespaces.is_empty();

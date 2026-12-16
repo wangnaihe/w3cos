@@ -1738,9 +1738,9 @@ fn apply_register_def(
     }
 }
 
-/// Widest unboxed bank kept as a fixed-size array behind
-/// `w3cos_core::aot_frame::Registers`. Beyond this the bank stays a `Vec`:
-/// a single 2049-slot `Registers<_, f64>` frame (test262
+/// Widest unboxed bank kept as a boxed fixed-size array (`Box<[T; N]>`).
+/// Beyond this the bank stays a `Vec`:
+/// a single 2049-slot boxed `f64` bank (test262
 /// `Array/prototype/sort/stability-2048-elements.js`) pushed a test262
 /// batch build past its 6 GiB address-space cap, while the `Vec` form
 /// builds. Code-OSS has ~13.2k wide banks, all but ~40 at or below this.
@@ -1754,12 +1754,11 @@ fn emit_unboxed_bank(name: &str, ty: &str, zero: &str, n: usize) -> (String, Str
             format!("        {name}: [{zero}; {n}],\n"),
         )
     } else if n <= UNBOXED_ARRAY_MAX {
-        // No panic location per constant-index site (see `Registers`).
-        // `Registers::from`, not `.into()`: the blanket `Into::into` is
-        // `#[track_caller]` and would add a location per frame type.
+        // A boxed array: constant-index sites are plain loads and stores with
+        // no call and no panic location (see `aot_frame::boxed_bank`).
         (
-            format!("    {name}: w3cos_core::aot_frame::Registers<{n}, {ty}>,\n"),
-            format!("        {name}: w3cos_core::aot_frame::Registers::from(vec![{zero}; {n}]),\n"),
+            format!("    {name}: Box<[{ty}; {n}]>,\n"),
+            format!("        {name}: w3cos_core::aot_frame::boxed_bank(vec![{zero}; {n}]),\n"),
         )
     } else {
         (
@@ -1950,9 +1949,7 @@ fn emit_owned_operand(
     let once = reads.iter().filter(|read| **read == register).count() == 1;
     match val_slot(plan, register) {
         Some(slot) if once && last_uses.contains(&register) => (
-            format!(
-                "let __w3cos_owned_{register} = std::mem::replace(&mut self.registers[{slot}], w3cos_core::Value::Undefined); "
-            ),
+            format!("let __w3cos_owned_{register} = std::mem::take(&mut self.registers[{slot}]); "),
             format!("__w3cos_owned_{register}"),
         ),
         _ => (String::new(), emit_boxed_value(plan, register)),
@@ -1994,9 +1991,7 @@ fn with_hoisted(hoisted: &str, statement: String) -> String {
 fn emit_boxed_use(plan: &EscapePlan, register: u32, take: bool) -> String {
     if take {
         if let Some(slot) = val_slot(plan, register) {
-            return format!(
-                "std::mem::replace(&mut self.registers[{slot}], w3cos_core::Value::Undefined)"
-            );
+            return format!("std::mem::take(&mut self.registers[{slot}])");
         }
     }
     emit_boxed_value(plan, register)
@@ -2193,13 +2188,94 @@ fn slot_storage(function: &Function) -> SlotStorage {
     }
 }
 
+/// One out-of-line capture adapter (`w3cos_core::aot_frame::nest_capture`).
+fn nest_capture_call(capture: u32, key: usize, mutable: bool, weaken: bool) -> String {
+    format!(
+        "w3cos_core::aot_frame::{}(&mut __w3cos_nested_captures, {capture}, &self.capture_getters, &self.capture_setters, &self.bindings, {key}, {mutable}); ",
+        if weaken {
+            "nest_capture_weak"
+        } else {
+            "nest_capture"
+        },
+    )
+}
+
+/// Emit the queued plain capture adapters: one call for a single capture,
+/// otherwise one `nest_captures` call over a constant table (same order,
+/// same effect, one call site instead of one per capture).
+fn flush_nest_captures(out: &mut String, pending: &mut Vec<(u32, usize, bool, bool)>) {
+    match pending.len() {
+        0 => {}
+        1 => {
+            let (capture, key, mutable, weaken) = pending[0];
+            out.push_str(&nest_capture_call(capture, key, mutable, weaken));
+        }
+        _ => {
+            let entries: Vec<String> = pending
+                .iter()
+                .map(|&(capture, key, mutable, weaken)| {
+                    format!(
+                        "({capture}, {key}, {})",
+                        u8::from(mutable) | (u8::from(weaken) << 1)
+                    )
+                })
+                .collect();
+            out.push_str(&format!(
+                "w3cos_core::aot_frame::nest_captures(&mut __w3cos_nested_captures, &[{}], &self.capture_getters, &self.capture_setters, &self.bindings); ",
+                entries.join(", ")
+            ));
+        }
+    }
+    pending.clear();
+}
+
+/// Rewrite whole-line register assignments of generated frame code,
+/// `self.registers[N] = <expr>;`, as `w3cos_core::aot_frame::put(<expr>,
+/// &mut self.registers[N]);`. The value is computed first and the old one is
+/// then dropped and replaced, exactly like the assignment, but each site is one call
+/// instead of an inline drop of the old value plus its unwind cleanup (at
+/// `opt-level = 0` and `s` alike). Only lines holding a single statement
+/// with no block are rewritten; everything else is left as is.
+pub(crate) fn compact_register_stores(code: &str) -> String {
+    let mut out = String::with_capacity(code.len() + code.len() / 8);
+    for line in code.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let trimmed = body.trim_start();
+        let indent = &body[..body.len() - trimmed.len()];
+        let rewritten = trimmed.strip_prefix("self.registers[").and_then(|rest| {
+            let end = rest.find(']')?;
+            let index = &rest[..end];
+            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let expr = rest[end..].strip_prefix("] = ")?.strip_suffix(';')?;
+            if expr.is_empty() || expr.contains([';', '{', '}']) {
+                return None;
+            }
+            Some(format!(
+                "{indent}w3cos_core::aot_frame::put({expr}, &mut self.registers[{index}]);"
+            ))
+        });
+        match rewritten {
+            Some(text) => {
+                out.push_str(&text);
+                if line.ends_with('\n') {
+                    out.push('\n');
+                }
+            }
+            None => out.push_str(line),
+        }
+    }
+    out
+}
+
 fn emit_registers_field(n: u32) -> String {
     if (n as usize) <= INLINE_FRAME {
         format!("    registers: [w3cos_core::Value; {n}],\n")
     } else {
-        // Not a `Vec`: see `w3cos_core::aot_frame::Registers` (no panic
-        // location per register access site).
-        format!("    registers: w3cos_core::aot_frame::Registers<{n}>,\n")
+        // Not a `Vec`: a boxed array needs no call and no panic location per
+        // register access site (see `w3cos_core::aot_frame::boxed_bank`).
+        format!("    registers: Box<[w3cos_core::Value; {n}]>,\n")
     }
 }
 
@@ -2208,7 +2284,7 @@ fn emit_registers_init(n: u32) -> String {
         format!("        registers: [const {{ w3cos_core::Value::Undefined }}; {n}],\n")
     } else {
         format!(
-            "        registers: w3cos_core::aot_frame::Registers::from(vec![w3cos_core::Value::Undefined; {n}]),\n"
+            "        registers: w3cos_core::aot_frame::boxed_bank(vec![w3cos_core::Value::Undefined; {n}]),\n"
         )
     }
 }
@@ -5161,9 +5237,7 @@ fn fuse_private_binding_loads(
             "call_method_slice(",
         ] {
             replaced = replaced.replace(
-                &format!(
-                    "std::mem::replace(&mut self.registers[{register}], w3cos_core::Value::Undefined).{method}"
-                ),
+                &format!("std::mem::take(&mut self.registers[{register}]).{method}"),
                 &format!("(&{local}.0).{method}"),
             );
         }
@@ -5226,9 +5300,7 @@ fn borrow_register_use(text: &str, register: u32, local: &str) -> Option<String>
         "call_method_slice(",
     ] {
         replaced = replaced.replace(
-            &format!(
-                "std::mem::replace(&mut self.registers[{register}], w3cos_core::Value::Undefined).{method}"
-            ),
+            &format!("std::mem::take(&mut self.registers[{register}]).{method}"),
             &format!("(&{local}.0).{method}"),
         );
         replaced = replaced.replace(
@@ -8475,29 +8547,24 @@ fn emit_instruction(
             let mut adapters = String::new();
             let mut ordered_captures = captures.clone();
             ordered_captures.sort_by_key(|capture| capture.0);
+            // Consecutive plain adapters: (capture id, slot key, mutable, weak).
+            let mut pending: Vec<(u32, usize, bool, bool)> = Vec::new();
             for capture in &ordered_captures {
                 let mutable = binding_is_mutable(function, capture.0);
                 let weaken = back_edges.weak_captures.contains(&(*nested, *capture));
-                // Out-of-line adapter (w3cos_core::aot_frame::nest_capture).
-                let adapter = format!(
-                    "w3cos_core::aot_frame::{}(&mut __w3cos_nested_captures, {}, &self.capture_getters, &self.capture_setters, &self.bindings, {}, {mutable}); ",
-                    if weaken {
-                        "nest_capture_weak"
-                    } else {
-                        "nest_capture"
-                    },
-                    capture.0,
-                    slot_index(storage, capture.0),
-                );
+                let key = slot_index(storage, capture.0);
                 if is_shared_number(capture.0) {
+                    flush_nest_captures(&mut adapters, &mut pending);
+                    let adapter = nest_capture_call(capture.0, key, mutable, weaken);
                     adapters.push_str(&format!(
                         "if let Some(cell) = self.num_cells.get(&{}).cloned() {{ __w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Number(cell)); }} else {{ {adapter} }}; ",
                         capture.0, capture.0
                     ));
                 } else {
-                    adapters.push_str(&adapter);
+                    pending.push((capture.0, key, mutable, weaken));
                 }
             }
+            flush_nest_captures(&mut adapters, &mut pending);
             // ECMAScript `name` / `length`, registered once per factory.
             let (meta_name, meta_length, meta_constructor) = MODULE_FUNCTIONS.with(|functions| {
                 functions
@@ -10257,9 +10324,8 @@ fn main() {{
         };
         let wide = generated("wide");
         assert!(
-            wide.contains("num_regs: w3cos_core::aot_frame::Registers<")
-                && wide.contains("bool_regs: w3cos_core::aot_frame::Registers<"),
-            "wide unboxed banks should use Registers: {wide}"
+            wide.contains("num_regs: Box<[f64; ") && wide.contains("bool_regs: Box<[bool; "),
+            "wide unboxed banks should be boxed arrays: {wide}"
         );
         assert!(
             !wide.contains("Vec<f64>") && !wide.contains("Vec<bool>"),
@@ -10302,9 +10368,34 @@ fn main() {{
             "sync entry should match on run() instead of unwrap_or_else: {wide}"
         );
         assert!(
-            wide.contains("num_regs: w3cos_core::aot_frame::Registers::from(vec![")
+            wide.contains("num_regs: w3cos_core::aot_frame::boxed_bank(vec![")
                 && !wide.contains("].into(),"),
-            "Registers banks should be built with Registers::from: {wide}"
+            "boxed banks should be built with boxed_bank: {wide}"
+        );
+    }
+
+    #[test]
+    fn compact_register_stores_rewrites_single_statement_lines_only() {
+        let code = concat!(
+            "        self.registers[3] = w3cos_core::Value::string(\"a\");\n",
+            "    self.registers[4] = std::mem::take(&mut self.registers[3]);\n",
+            "self.registers[5] = { let x = 1; w3cos_core::Value::Number(x as f64) };\n",
+            "self.registers[6] = a; self.registers[7] = b;\n",
+            "self.num_regs[0] = 1.0_f64;\n",
+            "self.registers[x] = y;\n",
+            "self.registers[8] = z;",
+        );
+        assert_eq!(
+            compact_register_stores(code),
+            concat!(
+                "        w3cos_core::aot_frame::put(w3cos_core::Value::string(\"a\"), &mut self.registers[3]);\n",
+                "    w3cos_core::aot_frame::put(std::mem::take(&mut self.registers[3]), &mut self.registers[4]);\n",
+                "self.registers[5] = { let x = 1; w3cos_core::Value::Number(x as f64) };\n",
+                "self.registers[6] = a; self.registers[7] = b;\n",
+                "self.num_regs[0] = 1.0_f64;\n",
+                "self.registers[x] = y;\n",
+                "w3cos_core::aot_frame::put(z, &mut self.registers[8]);",
+            )
         );
     }
 
@@ -10320,11 +10411,9 @@ fn main() {{
         assert_eq!(
             emit_unboxed_bank("bool_regs", "bool", "false", UNBOXED_ARRAY_MAX),
             (
+                format!("    bool_regs: Box<[bool; {UNBOXED_ARRAY_MAX}]>,\n"),
                 format!(
-                    "    bool_regs: w3cos_core::aot_frame::Registers<{UNBOXED_ARRAY_MAX}, bool>,\n"
-                ),
-                format!(
-                    "        bool_regs: w3cos_core::aot_frame::Registers::from(vec![false; {UNBOXED_ARRAY_MAX}]),\n"
+                    "        bool_regs: w3cos_core::aot_frame::boxed_bank(vec![false; {UNBOXED_ARRAY_MAX}]),\n"
                 )
             )
         );
@@ -10721,7 +10810,9 @@ fn main() {{
             ));
         }
         // A `let` used two lines later must share a helper with its use.
-        body.push_str("                    let __w3cos_owned_7 = std::mem::replace(&mut self.registers[7], w3cos_core::Value::Undefined);\n");
+        body.push_str(
+            "                    let __w3cos_owned_7 = std::mem::take(&mut self.registers[7]);\n",
+        );
         body.push_str("                    self.num_regs[0] = 1.0_f64;\n");
         body.push_str("                    self.registers[8] = __w3cos_owned_7;\n");
         // Multi-line construct: its inner lines use the arm binding.
@@ -11598,7 +11689,7 @@ fn main() {{
             .or_else(|| {
                 parse_vec_len(
                     &generated,
-                    "num_regs: w3cos_core::aot_frame::Registers::from(vec![0.0_f64; ",
+                    "num_regs: w3cos_core::aot_frame::boxed_bank(vec![0.0_f64; ",
                 )
             });
         let bool_len = parse_vec_len(&generated, "bool_regs: vec![false; ")
@@ -11606,15 +11697,14 @@ fn main() {{
             .or_else(|| {
                 parse_vec_len(
                     &generated,
-                    "bool_regs: w3cos_core::aot_frame::Registers::from(vec![false; ",
+                    "bool_regs: w3cos_core::aot_frame::boxed_bank(vec![false; ",
                 )
             })
             .unwrap_or(0);
         assert!(
             generated.contains("num_regs: vec![0.0_f64; ")
                 || generated.contains("num_regs: [0.0_f64; ")
-                || generated
-                    .contains("num_regs: w3cos_core::aot_frame::Registers::from(vec![0.0_f64; "),
+                || generated.contains("num_regs: w3cos_core::aot_frame::boxed_bank(vec![0.0_f64; "),
             "compact num_regs init should be emitted: {generated}"
         );
         if let (Some(val_len), Some(num_len)) = (val_len, num_len) {
@@ -12616,9 +12706,7 @@ fn main() {{
         );
         let generated = emit_slice(&function);
         assert!(
-            generated.contains(
-                "std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)"
-            ),
+            generated.contains("std::mem::take(&mut self.registers[0])"),
             "last-use Move of a Value slot must take instead of clone: {generated}"
         );
         assert!(
@@ -12626,7 +12714,7 @@ fn main() {{
             "last-use Move source must not clone: {generated}"
         );
         assert!(
-            generated.contains("self.registers[1] = std::mem::replace"),
+            generated.contains("self.registers[1] = std::mem::take"),
             "Move destination should be assigned from the taken source: {generated}"
         );
     }
@@ -12659,15 +12747,10 @@ fn main() {{
         );
         let generated = emit_slice(&function);
         assert!(
-            generated.contains(
-                "vec![std::mem::replace(&mut self.registers[2], w3cos_core::Value::Undefined)]"
-            ) || generated.contains(
-                "vec![std::mem::replace(&mut self.registers[2], w3cos_core::Value::Undefined),"
-            ) || generated.contains(
-                "args([std::mem::replace(&mut self.registers[2], w3cos_core::Value::Undefined)])"
-            ) || generated.contains(
-                "args([std::mem::replace(&mut self.registers[2], w3cos_core::Value::Undefined),"
-            ),
+            generated.contains("vec![std::mem::take(&mut self.registers[2])]")
+                || generated.contains("vec![std::mem::take(&mut self.registers[2]),")
+                || generated.contains("args([std::mem::take(&mut self.registers[2])])")
+                || generated.contains("args([std::mem::take(&mut self.registers[2]),"),
             "last-use Call argument must be taken, not cloned: {generated}"
         );
         assert!(
@@ -12680,9 +12763,7 @@ fn main() {{
             "last-use Call argument must not clone: {generated}"
         );
         assert!(
-            generated.contains(
-                "std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)"
-            ),
+            generated.contains("std::mem::take(&mut self.registers[0])"),
             "last-use Call callee should also take: {generated}"
         );
     }
@@ -12715,7 +12796,7 @@ fn main() {{
         );
         assert!(
             generated.contains(
-                "std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined).get_property_checked_ic(\"name\""
+                "std::mem::take(&mut self.registers[0]).get_property_checked_ic(\"name\""
             ),
             "last-use GetProperty object must take instead of clone: {generated}"
         );
@@ -12782,7 +12863,7 @@ fn main() {{
             "add takes &Value: no clone + drop per operand: {generated}"
         );
         assert!(
-            generated.contains("return Ok(std::mem::replace(&mut self.registers[2]"),
+            generated.contains("return Ok(std::mem::take(&mut self.registers[2]"),
             "the returned register is moved out: {generated}"
         );
     }
@@ -12791,7 +12872,7 @@ fn main() {{
     fn set_property_moves_a_value_on_its_last_use() {
         let generated = emit_slice(&set_property_fixture(2, 0));
         assert!(
-            generated.contains("let __w3cos_owned_2 = std::mem::replace(&mut self.registers[2], w3cos_core::Value::Undefined);"),
+            generated.contains("let __w3cos_owned_2 = std::mem::take(&mut self.registers[2]);"),
             "the stored value dies here, so it is moved: {generated}"
         );
         assert!(
@@ -12860,14 +12941,12 @@ fn main() {{
             "GetProperty object that is live after the use is borrowed in place: {generated}"
         );
         assert!(
-            generated.contains("self.registers[3] = std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)")
+            generated.contains("self.registers[3] = std::mem::take(&mut self.registers[0])")
                 || generated.contains("self.registers[3] = self.registers[0].clone()"),
             "later last use of the object may take or clone: {generated}"
         );
         assert!(
-            !generated.contains(
-                "std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined).get_property"
-            ),
+            !generated.contains("std::mem::take(&mut self.registers[0]).get_property"),
             "must not take the object at GetProperty while it is still live: {generated}"
         );
     }
@@ -12907,12 +12986,8 @@ fn main() {{
             "callee used after Call must be cloned at the Call (or kept): {generated}"
         );
         assert!(
-            !generated.contains(
-                "call(&std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)"
-            )
-                && !generated.contains(
-                    "call_completion(&std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)"
-                ),
+            !generated.contains("call(&std::mem::take(&mut self.registers[0])")
+                && !generated.contains("call_completion(&std::mem::take(&mut self.registers[0])"),
             "must not take a callee that is returned later: {generated}"
         );
     }
@@ -12924,7 +12999,7 @@ fn main() {{
             .or_else(|| {
                 parse_vec_len(
                     generated,
-                    "registers: w3cos_core::aot_frame::Registers::from(vec![w3cos_core::Value::Undefined; ",
+                    "registers: w3cos_core::aot_frame::boxed_bank(vec![w3cos_core::Value::Undefined; ",
                 )
             })
     }
