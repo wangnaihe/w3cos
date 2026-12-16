@@ -4957,9 +4957,15 @@ impl LayoutEngine {
         viewport_w: f32,
         viewport_h: f32,
     ) -> Result<LayoutResults> {
+        use crate::layout_ng::{Mode, trace_selected};
+
         match crate::layout_ng::mode() {
-            crate::layout_ng::Mode::Off => self.compute_legacy(root, flat, viewport_w, viewport_h),
-            crate::layout_ng::Mode::On => {
+            Mode::Off => {
+                let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
+                trace_selected("legacy", "forced");
+                Ok(legacy)
+            }
+            Mode::On => {
                 match crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h) {
                     Some((layout_cache, text_fragments)) => {
                         // The legacy Taffy tree no longer matches this output.
@@ -4970,6 +4976,7 @@ impl LayoutEngine {
                                 flat,
                                 Some((viewport_w, viewport_h)),
                             );
+                        trace_selected("ng", "default");
                         Ok(LayoutResults {
                             layout_cache,
                             scrollable_nodes,
@@ -4978,16 +4985,21 @@ impl LayoutEngine {
                             text_fragments,
                         })
                     }
-                    None => self.compute_legacy(root, flat, viewport_w, viewport_h),
+                    None => {
+                        let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
+                        trace_selected("legacy", "fallback");
+                        Ok(legacy)
+                    }
                 }
             }
-            crate::layout_ng::Mode::Verify => {
+            Mode::Verify => {
                 let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
                 if let Some((ng, _)) =
                     crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h)
                 {
                     crate::layout_ng::verify(flat, &legacy.layout_cache, &ng);
                 }
+                trace_selected("legacy", "verify");
                 Ok(legacy)
             }
         }
