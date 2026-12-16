@@ -308,14 +308,14 @@ pub(crate) fn construct_replacement(instance: &Value) -> Option<Value> {
             .borrow()
             .rare
             .as_ref()
-            .and_then(|rare| rare.construct_replacement.clone())
+            .and_then(|rare| rare.cold()?.construct_replacement.clone())
     })
 }
 
 fn set_construct_replacement(instance: &Value, replacement: &Value) {
     if let Some(object) = instance.as_object() {
         let mut object = object.borrow_mut();
-        object.ensure_rare().construct_replacement = Some(replacement.clone());
+        object.ensure_rare().cold_mut().construct_replacement = Some(replacement.clone());
         object.refresh_heap_accounting();
     }
 }
@@ -325,6 +325,7 @@ fn queue_class_initializer(this: &Value, brand: u64, class: Value, initializer: 
         let mut object = object.borrow_mut();
         object
             .ensure_rare()
+            .cold_mut()
             .pending_class_initializers
             .push((brand, class, initializer));
         object.refresh_heap_accounting();
@@ -337,7 +338,7 @@ fn run_pending_class_initializer(this: &Value, receiver: &Value) {
             .borrow_mut()
             .rare
             .as_mut()
-            .and_then(|rare| rare.pending_class_initializers.pop())
+            .and_then(|rare| rare.cold.as_mut()?.pending_class_initializers.pop())
     });
     if let Some((brand, class, initializer)) = pending {
         install_private_brand(receiver, brand);

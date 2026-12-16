@@ -257,6 +257,15 @@ pub fn collect() -> Vec<Section> {
             ("reserved_bytes", n(strings.reserved_bytes)),
         ],
     ));
+    let regex = w3cos_core::regexp::regex_cache_stats();
+    sections.push((
+        "regex",
+        vec![
+            ("entries", n(regex.entries)),
+            ("compiled", n(regex.compiled)),
+            ("verdicts", n(regex.verdicts)),
+        ],
+    ));
     let buffers = w3cos_core::binary::buffer_stats();
     sections.push((
         "js_buffers",
