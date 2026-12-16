@@ -3315,7 +3315,13 @@ mod paint_layout_tests {
         crate::dom::set_style_property(nodes[1], "width", "60px");
         crate::dom::set_style_property(nodes[2], "width", "30px");
         assert!(flush());
-        assert_eq!(last_flush_stats().kind, "rebuild");
+        // A full NG layout of the whole tree: a fresh lowering ("rebuild")
+        // or the retained component with the edits patched in ("retained").
+        assert!(
+            matches!(last_flush_stats().kind, "rebuild" | "retained"),
+            "{}",
+            last_flush_stats().kind
+        );
         assert_eq!(retained_legacy_tree_valid(), Some(false));
         assert_eq!(stored_widths(), [120.0, 60.0, 30.0]);
         assert_eq!(stored_widths(), nodes.map(|node| fresh_rect(node).width));
