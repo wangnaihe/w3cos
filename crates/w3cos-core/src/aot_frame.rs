@@ -96,6 +96,28 @@ impl<const N: usize, T> From<Vec<T>> for Registers<N, T> {
     }
 }
 
+/// Register assignment for generated code, `*slot = value`: the value is
+/// computed by the caller first, then the old one is dropped and replaced,
+/// exactly as the assignment it stands for. One call per site instead of an
+/// inline drop of the old value with its unwind cleanup.
+#[inline(never)]
+pub fn put(value: Value, slot: &mut Value) {
+    *slot = value;
+}
+
+/// A register bank as a plain boxed array, built from a `vec` of its
+/// initial values. Generated code indexes it with constants: `Box` deref and
+/// constant array indexing are built in, so a register access compiles to a
+/// plain load or store with no call and no panic location, even at
+/// `opt-level = 0`.
+#[inline(never)]
+pub fn boxed_bank<const N: usize, T>(registers: Vec<T>) -> Box<[T; N]> {
+    match registers.into_boxed_slice().try_into() {
+        Ok(registers) => registers,
+        Err(registers) => panic!("{} registers for a frame of {N}", registers.len()),
+    }
+}
+
 impl<const N: usize, T> std::ops::Deref for Registers<N, T> {
     type Target = [T; N];
     #[inline]
@@ -403,6 +425,36 @@ pub fn nest_capture<G, S, B>(
     nest_capture_with(
         nested, capture_id, getters, setters, bindings, key, mutable, false,
     );
+}
+
+/// Several [`nest_capture`] / [`nest_capture_weak`] calls for one closure,
+/// in order: each entry is `(capture_id, key, flags)` with bit 0 = mutable
+/// and bit 1 = weak back-edge. One call site and a constant table instead of
+/// a call with seven arguments per captured binding.
+#[inline(never)]
+pub fn nest_captures<G, S, B>(
+    nested: &mut AotCaptureMap,
+    entries: &[(u32, u32, u8)],
+    getters: &G,
+    setters: &S,
+    bindings: &B,
+) where
+    G: Slots<Value> + ?Sized,
+    S: Slots<Value> + ?Sized,
+    B: Slots<BindingCell> + ?Sized,
+{
+    for &(capture_id, key, flags) in entries {
+        nest_capture_with(
+            nested,
+            capture_id,
+            getters,
+            setters,
+            bindings,
+            key,
+            flags & 1 != 0,
+            flags & 2 != 0,
+        );
+    }
 }
 
 /// [`nest_capture`] for a unique back-edge: object targets are captured

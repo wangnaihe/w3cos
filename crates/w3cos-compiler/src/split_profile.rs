@@ -154,6 +154,41 @@ impl SplitBundle {
             .filter(move |segment| segment.is_hot(hot))
     }
 
+    /// One `[profile.<profile>.package.<segment>]` table per segment:
+    /// hot segments at `hot_opt_level`, the others at `segment_opt_level`
+    /// (the profile's own level when `None`), and every segment with
+    /// `debug-assertions = false` and `overflow-checks = true`.
+    ///
+    /// Generated code has no `unsafe` and no `debug_assert!`; what debug
+    /// assertions add to it is the per-site alignment and null checks rustc
+    /// inserts for raw-pointer derefs, which include every `Box` deref (each
+    /// with its own panic location). Generated frames keep wide register
+    /// banks in `Box<[T; N]>`, so the checks would sit on every register
+    /// access. Integer overflow checks stay on. Append the tables to the
+    /// workspace manifest instead of [`SplitBundle::profile_overrides`].
+    pub fn segment_profiles(
+        &self,
+        hot: &HotModules,
+        profile: &str,
+        hot_opt_level: u8,
+        segment_opt_level: Option<&str>,
+    ) -> String {
+        let mut out = String::new();
+        for segment in &self.segments {
+            out.push_str(&format!("\n[profile.{profile}.package.{}]\n", segment.name));
+            if segment.is_hot(hot) {
+                out.push_str(&format!("opt-level = {hot_opt_level}\n"));
+            } else if let Some(level) = segment_opt_level {
+                match level.parse::<u8>() {
+                    Ok(level) => out.push_str(&format!("opt-level = {level}\n")),
+                    Err(_) => out.push_str(&format!("opt-level = {level:?}\n")),
+                }
+            }
+            out.push_str("debug-assertions = false\noverflow-checks = true\n");
+        }
+        out
+    }
+
     /// `[profile.<profile>.package.<segment>]` tables raising the hot
     /// segments to `opt_level`; append them to the workspace manifest.
     pub fn profile_overrides(&self, hot: &HotModules, profile: &str, opt_level: u8) -> String {
@@ -522,6 +557,43 @@ mod tests {
             bundle
                 .profile_overrides(&HotModules::default(), "dev", 1)
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn segment_profiles_cover_every_segment() {
+        let segment = |name: &str, modules: &[(&str, &str)]| SplitSegment {
+            name: name.into(),
+            deps: Vec::new(),
+            code: String::new(),
+            modules: modules.iter().map(|(ns, _)| ns.to_string()).collect(),
+            module_paths: modules.iter().map(|(_, path)| path.into()).collect(),
+        };
+        let split = SplitBundle {
+            root: String::new(),
+            segments: vec![
+                segment("w3cos_seg_0", &[("m0", "/app/out/vs/a.js")]),
+                segment("w3cos_seg_1", &[("m1", "/app/out/vs/hot.js")]),
+            ],
+        };
+        let hot = HotModules::parse("out/vs/hot.js\n");
+        assert_eq!(
+            split.segment_profiles(&hot, "dev", 1, Some("s")),
+            concat!(
+                "\n[profile.dev.package.w3cos_seg_0]\nopt-level = \"s\"\n",
+                "debug-assertions = false\noverflow-checks = true\n",
+                "\n[profile.dev.package.w3cos_seg_1]\nopt-level = 1\n",
+                "debug-assertions = false\noverflow-checks = true\n",
+            )
+        );
+        assert_eq!(
+            split.segment_profiles(&HotModules::default(), "dev", 1, None),
+            concat!(
+                "\n[profile.dev.package.w3cos_seg_0]\n",
+                "debug-assertions = false\noverflow-checks = true\n",
+                "\n[profile.dev.package.w3cos_seg_1]\n",
+                "debug-assertions = false\noverflow-checks = true\n",
+            )
         );
     }
 
