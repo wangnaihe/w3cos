@@ -1455,6 +1455,8 @@ mod tests {
             map: HashMap::with_hasher(shared_state()),
             overlay: fresh.0.overlay.clone(),
             fingerprint: OnceLock::new(),
+            filter: AtomicU64::new(0),
+            flags: AtomicU8::new(0),
         }));
         assert_eq!(rebuilt.0.fingerprint(), walked_fingerprint(&fresh));
         assert_eq!(rebuilt, fresh);
