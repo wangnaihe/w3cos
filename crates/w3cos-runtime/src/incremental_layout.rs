@@ -44,6 +44,10 @@ struct Cache {
     /// Full rect snapshots keyed by one node's px width. Repeat flushes of
     /// the same width restore the rects instead of solving Taffy again.
     width_memos: Vec<WidthMemo>,
+    /// Nodes the paint cache drained from the document's dirty list on this
+    /// cache's behalf (see `forward_paint_drain`). The next flush handles them
+    /// as if it had drained them itself.
+    forwarded: Vec<NodeId>,
     /// `Document::precise_drain_epoch` after this cache took the dirty list.
     /// Any other drain means a structural splice could miss a mutation.
     drain_epoch: u32,
@@ -167,7 +171,8 @@ pub fn flush() -> bool {
             }
             return false;
         }
-        let (before, dirty, after) = take();
+        let (before, drained, after) = take();
+        let dirty = merge_forwarded(&mut cache.forwarded, drained);
         let complete = cache.drain_epoch == before;
         cache.drain_epoch = after;
         if !complete {
@@ -196,7 +201,7 @@ pub fn flush() -> bool {
         invalidate();
         return true;
     }
-    let (drain_before, dirty, drain_after) = match taken {
+    let (drain_before, mut dirty, drain_after) = match taken {
         Some(taken) => taken,
         None => take(),
     };
@@ -207,6 +212,9 @@ pub fn flush() -> bool {
             .as_ref()
             .is_some_and(|cache| cache.drain_epoch == drain_before);
         if let Some(cache) = slot.as_mut() {
+            if !cache.forwarded.is_empty() {
+                dirty = merge_forwarded(&mut cache.forwarded, dirty);
+            }
             cache.drain_epoch = drain_after;
             if !drain_complete {
                 // Another consumer drained mutations this cache never saw.
@@ -278,6 +286,38 @@ pub fn flush() -> bool {
     ok
 }
 
+/// Forwarded nodes first, then the newly drained ones, without repeats.
+fn merge_forwarded(forwarded: &mut Vec<NodeId>, drained: Vec<NodeId>) -> Vec<NodeId> {
+    if forwarded.is_empty() {
+        return drained;
+    }
+    let mut dirty = std::mem::take(forwarded);
+    let mut seen: std::collections::HashSet<NodeId> = dirty.iter().copied().collect();
+    dirty.extend(drained.into_iter().filter(|id| seen.insert(*id)));
+    dirty
+}
+
+/// The paint cache drained the document's dirty list. Hand those nodes to
+/// the retained layout cache too, so it does not count the drain as a
+/// mutation it missed: that used to switch splicing off for the retained
+/// tree and force the next geometry read into a full rebuild.
+fn forward_paint_drain(before: u32, dirty: &[NodeId], after: u32) {
+    CACHE.with(|slot| {
+        let Ok(mut slot) = slot.try_borrow_mut() else {
+            return;
+        };
+        let Some(cache) = slot.as_mut() else {
+            return;
+        };
+        // Only a cache that had seen every earlier drain stays complete.
+        if cache.drain_epoch != before {
+            return;
+        }
+        cache.forwarded.extend_from_slice(dirty);
+        cache.drain_epoch = after;
+    });
+}
+
 fn rebuild(
     slot: &mut Option<Cache>,
     layout_gen: u64,
@@ -323,6 +363,7 @@ fn rebuild(
     let measure_text = needs_text_metric(&component);
     drop(flat);
     *slot = Some(Cache {
+        forwarded: Vec::new(),
         drain_epoch,
         sheet_generation: w3cos_dom::stylesheet::generation(),
         splice_ok,
@@ -1315,7 +1356,12 @@ pub fn with_paint_layout<R>(
             document.cascade_generation(),
         )
     });
-    let dirty = crate::dom::with_document_mut(|document| document.take_precise_dirty());
+    let (drain_before, dirty, drain_after) = crate::dom::with_document_mut(|document| {
+        let before = document.precise_drain_epoch();
+        let dirty = document.take_precise_dirty();
+        (before, dirty, document.precise_drain_epoch())
+    });
+    forward_paint_drain(drain_before, &dirty, drain_after);
     // A geometry read can set this and never paint. The paint that follows
     // records its own reason.
     note_paint_reuse(PaintReuse::None);
@@ -1969,7 +2015,7 @@ mod paint_layout_tests {
     }
 
     #[test]
-    fn cssom_rebuilds_when_paint_drained_an_ng_style_edit() {
+    fn cssom_after_paint_drained_an_ng_style_edit_matches_full_layout() {
         if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
             return;
         }
@@ -1995,11 +2041,19 @@ mod paint_layout_tests {
         assert_eq!(paint_rect(nodes[0]).width, 120.0);
         let after_paint = crate::dom::with_document(|document| document.precise_drain_epoch());
         assert_ne!(after_paint, cssom_epoch);
+        // Paint forwarded the node it drained: the retained cache still saw
+        // every drain and holds the edit for its next flush.
+        let (cache_epoch, forwarded) = CACHE.with(|slot| {
+            let slot = slot.borrow();
+            let cache = slot.as_ref().unwrap();
+            (cache.drain_epoch, cache.forwarded.clone())
+        });
+        assert_eq!(cache_epoch, after_paint);
+        assert_eq!(forwarded, vec![NodeId::from_u32(nodes[0])]);
 
         crate::dom::set_style_property(nodes[1], "width", "60px");
         crate::dom::set_style_property(nodes[2], "width", "30px");
         assert!(flush());
-        assert_eq!(last_flush_stats().kind, "rebuild");
         assert_eq!(retained_legacy_tree_valid(), Some(false));
         assert_eq!(stored_widths(), [120.0, 60.0, 30.0]);
         assert_eq!(stored_widths(), nodes.map(|node| fresh_rect(node).width));

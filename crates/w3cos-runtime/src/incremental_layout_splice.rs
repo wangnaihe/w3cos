@@ -42,11 +42,25 @@ pub(super) fn debug_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("W3COS_SPLICE_DEBUG").is_some())
 }
 
-fn bail(reason: &str) -> bool {
+fn bail(reason: &'static str) -> bool {
     if debug_enabled() {
         eprintln!("[splice] rebuild: {reason}");
     }
+    #[cfg(test)]
+    BAILS.with(|bails| bails.borrow_mut().push(reason));
     false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every splice fallback reason since thread start, in order.
+    static BAILS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Splice fallback reasons recorded since the last call.
+#[cfg(test)]
+pub(crate) fn take_bails() -> Vec<&'static str> {
+    BAILS.with(|bails| std::mem::take(&mut *bails.borrow_mut()))
 }
 
 /// `W3COS_SUBTREE_RELAYOUT=0` keeps the previous whole-tree fallback so a
@@ -1107,14 +1121,22 @@ pub(super) fn try_splice(
     viewport_w: f32,
     viewport_h: f32,
 ) -> bool {
-    if !cache.splice_ok
-        || cache.viewport_w_bits != viewport_w.to_bits()
+    if !cache.splice_ok {
+        return bail("precondition: tree not spliceable");
+    }
+    if cache.viewport_w_bits != viewport_w.to_bits()
         || cache.viewport_h_bits != viewport_h.to_bits()
-        || cache.sheet_generation != w3cos_dom::stylesheet::generation()
-        || dirty.is_empty()
-        || w3cos_dom::stylesheet::has_relational_selectors()
     {
-        return bail("precondition");
+        return bail("precondition: viewport changed");
+    }
+    if cache.sheet_generation != w3cos_dom::stylesheet::generation() {
+        return bail("precondition: stylesheet changed");
+    }
+    if dirty.is_empty() {
+        return bail("precondition: no dirty nodes");
+    }
+    if w3cos_dom::stylesheet::has_relational_selectors() {
+        return bail("precondition: relational selectors");
     }
     let plan = match plan_splice(cache, dirty) {
         Ok(Some(plan)) => plan,
@@ -2509,5 +2531,50 @@ mod tests {
             assert!(crate::incremental_layout::flush());
             assert_matches_full(&format!("outside containing block {step}"));
         }
+    }
+
+    #[test]
+    fn paint_between_edits_does_not_switch_splicing_off() {
+        let (_panel, _rows, texts) = positioned_panel(6, Some("20px"));
+        let paint = || {
+            crate::incremental_layout::with_paint_layout(1024.0, 768.0, |_, _| Ok(()))
+                .expect("paint layout");
+        };
+        paint();
+        let before = splice_counts();
+        let _ = take_bails();
+        for step in 0..6 {
+            crate::dom::set_text_content(texts[step], &format!("painted edit {step}"));
+            // A frame drains the dirty list before the next geometry read.
+            paint();
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("paint then flush {step}"));
+        }
+        assert_eq!(
+            splice_counts().0 - before.0,
+            6,
+            "a paint drain is forwarded to the retained layout: {:?}",
+            take_bails()
+        );
+    }
+
+    #[test]
+    fn stylesheet_insert_names_its_precondition() {
+        let (_panel, _rows, texts) = positioned_panel(4, Some("20px"));
+        let _ = take_bails();
+        w3cos_dom::stylesheet::register_rule(".never-matches-anything", &[("color", "red")]);
+        crate::dom::set_text_content(texts[1], "after a rule insert");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("rule insert");
+        assert!(
+            take_bails().contains(&"precondition: stylesheet changed"),
+            "the stylesheet term is reported on its own"
+        );
+        // The rebuild adopts the new sheet generation; the next edit splices.
+        let before = splice_counts();
+        crate::dom::set_text_content(texts[2], "after the rebuild");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after rebuild");
+        assert_eq!(splice_counts().0 - before.0, 1);
     }
 }
