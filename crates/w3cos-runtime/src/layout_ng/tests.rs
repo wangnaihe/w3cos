@@ -8071,6 +8071,9 @@ fn rtl_prewrap_trailing_spaces_hang_and_do_not_affect_alignment() {
         document.body().append_child(&mut document, div);
         let tree = document.to_component_tree();
         let flat = pre_flatten(&tree);
+        // Retained results are fingerprinted against the global document;
+        // this tree comes from a local one, so start each layout cold.
+        cache::clear_retained();
         assert!(
             block::unsupported_reasons(&flat).is_empty(),
             "{align} override={bidi_override}: {:?}",
@@ -17691,4 +17694,79 @@ fn top_layer_box_uses_the_icb_start_corner() {
             );
         }
     }
+}
+
+/// Nested flex containers used to take time exponential in the depth:
+/// every level measured its item's content and then laid it out again at
+/// its flexed size. With the per-pass layout and min/max cache the number
+/// of algorithm runs grows linearly, so a depth of 48 finishes at once.
+#[test]
+fn nested_flex_layout_work_grows_linearly_with_depth() {
+    // The layout recursion is one frame chain per level: give the deep
+    // tree an unoptimized build's room.
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(nested_flex_work)
+        .expect("spawn")
+        .join()
+        .expect("nested flex test");
+}
+
+fn nested_flex_work() {
+    fn nested(depth: usize) -> Component {
+        let mut inner = node(
+            Style {
+                width: Dimension::Px(10.0),
+                ..sized(10.0)
+            },
+            vec![],
+        );
+        for level in 0..depth {
+            let direction = if level % 2 == 0 {
+                FlexDirection::Row
+            } else {
+                FlexDirection::Column
+            };
+            inner = node(
+                Style {
+                    display: Display::Flex,
+                    flex_direction: direction,
+                    ..block()
+                },
+                vec![inner, node(sized(5.0), vec![])],
+            );
+        }
+        node(block(), vec![inner])
+    }
+    let runs = |depth: usize| {
+        cache::clear_retained();
+        let root = nested(depth);
+        let flat = pre_flatten(&root);
+        cache::COMPUTES.with(|n| n.set(0));
+        let start = std::time::Instant::now();
+        let out = layout_tree(&root, &flat, 800.0, 600.0).expect("ng layout");
+        let elapsed = start.elapsed();
+        let leaf = out
+            .iter()
+            .find(|(_, index)| *index == depth + 1)
+            .expect("leaf rect")
+            .0;
+        assert_eq!((leaf.width, leaf.height), (10.0, 10.0), "depth {depth}");
+        (cache::COMPUTES.with(std::cell::Cell::get), elapsed)
+    };
+    let (shallow, _) = runs(12);
+    let (half, _) = runs(24);
+    let (deep, elapsed) = runs(48);
+    assert!(shallow > 0, "the cache counts algorithm runs");
+    // Linear growth doubles the work per doubling of the depth; without
+    // the cache each extra level multiplies it.
+    assert!(
+        half <= 3 * shallow,
+        "depth 12: {shallow} runs, depth 24: {half}"
+    );
+    assert!(deep <= 3 * half, "depth 24: {half} runs, depth 48: {deep}");
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "depth 48 took {elapsed:?}"
+    );
 }

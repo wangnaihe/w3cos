@@ -568,6 +568,13 @@ fn with_pass<R>(flat: &[FlatNodeInfo], index: usize, f: impl FnOnce(&mut Pass) -
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Layout and min/max algorithm runs (cache misses included), so tests
+    /// can pin how the work grows with the tree.
+    pub(super) static COMPUTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn layout(
     flat: &[FlatNodeInfo],
     index: usize,
@@ -576,6 +583,11 @@ pub(super) fn layout(
     sized: Sized,
     compute: impl FnOnce() -> Option<LayoutResult>,
 ) -> Option<LayoutResult> {
+    #[cfg(test)]
+    let compute = || {
+        COMPUTES.with(|n| n.set(n.get() + 1));
+        compute()
+    };
     let mut key = *space;
     let hit = with_pass(flat, index, |pass| {
         key = normalize(pass, index, space, false);
@@ -763,6 +775,11 @@ pub(super) fn min_max(
     block: Option<f32>,
     compute: impl FnOnce() -> Option<MinMax>,
 ) -> Option<MinMax> {
+    #[cfg(test)]
+    let compute = || {
+        COMPUTES.with(|n| n.set(n.get() + 1));
+        compute()
+    };
     let mut key = *space;
     let hit = with_pass(flat, index, |pass| {
         key = normalize(pass, index, space, true);
