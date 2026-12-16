@@ -485,6 +485,9 @@ fn splice_ancestor_levels(root: &Component, path: &[usize]) -> Option<usize> {
     for depth in (0..path.len()).rev() {
         let parent = at_path(root, &path[..depth]);
         levels += 1;
+        if positioned_boundary(parent) {
+            return Some(levels);
+        }
         if !splice_stacking_parent(parent, path[depth]) {
             return None;
         }
