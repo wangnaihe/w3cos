@@ -676,10 +676,113 @@ fn translate_javascript_escapes(source: &str) -> String {
 /// object, not here.
 static REGEX_CACHE: LazyLock<Mutex<RegexCache>> = LazyLock::new(Default::default);
 
-type RegexCache = HashMap<(String, String), Option<Arc<Regex>>>;
+type RegexKey = (String, String);
 
-/// Compiled-regex cache entries kept process-wide before the cache is reset.
-const REGEX_CACHE_LIMIT: usize = 8192;
+/// Compiled-regex cache entries kept process-wide. A compiled Unicode program
+/// (delegate NFAs, prefilters, per-thread search caches) is often hundreds
+/// of KiB, so the cache is bounded by recency instead of holding every
+/// pattern a long session ever ran: when full, the least recently used
+/// quarter is dropped (a dropped pattern simply recompiles on its next use).
+const REGEX_CACHE_LIMIT: usize = 2048;
+
+struct RegexCacheEntry {
+    program: Option<Arc<Regex>>,
+    last_used: u64,
+}
+
+/// `(source, flags)` -> compiled program (`None`: the pattern is invalid),
+/// with a use clock for least-recently-used eviction.
+#[derive(Default)]
+struct RegexCache {
+    entries: HashMap<RegexKey, RegexCacheEntry>,
+    clock: u64,
+}
+
+impl RegexCache {
+    fn get(&mut self, key: &RegexKey) -> Option<Option<Arc<Regex>>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used = clock;
+            entry.program.clone()
+        })
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &RegexKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Inserts `program` unless another thread already did; returns the
+    /// cached program either way.
+    fn insert(&mut self, key: RegexKey, program: Option<Arc<Regex>>) -> Option<Arc<Regex>> {
+        self.insert_bounded(key, program, REGEX_CACHE_LIMIT)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: RegexKey,
+        program: Option<Arc<Regex>>,
+        limit: usize,
+    ) -> Option<Arc<Regex>> {
+        if !self.entries.contains_key(&key) && self.entries.len() >= limit {
+            self.evict_least_recent(limit / 4);
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.entry(key).or_insert(RegexCacheEntry {
+            program,
+            last_used: clock,
+        });
+        entry.last_used = clock;
+        entry.program.clone()
+    }
+
+    /// Drops the `count` (at least one) least recently used entries.
+    fn evict_least_recent(&mut self, count: usize) {
+        let count = count.clamp(1, self.entries.len().max(1));
+        let mut ages: Vec<u64> = self.entries.values().map(|entry| entry.last_used).collect();
+        if ages.is_empty() {
+            return;
+        }
+        let (_, cutoff, _) = ages.select_nth_unstable(count - 1);
+        let cutoff = *cutoff;
+        // Use stamps are unique, so this drops exactly `count` entries.
+        self.entries.retain(|_, entry| entry.last_used > cutoff);
+    }
+}
+
+/// Size of the process-wide compiled-regex cache (`W3COS_MEM_STATS`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RegexCacheStats {
+    /// Cached `(source, flags)` verdicts.
+    pub entries: usize,
+    /// Entries holding a compiled program.
+    pub compiled: usize,
+    /// Construction-time verdicts kept without a program.
+    pub verdicts: usize,
+}
+
+/// Diagnostics snapshot of the regex caches. Locks are tried, never waited on.
+pub fn regex_cache_stats() -> RegexCacheStats {
+    let mut stats = RegexCacheStats::default();
+    if let Ok(cache) = REGEX_CACHE.try_lock() {
+        stats.entries = cache.len();
+        stats.compiled = cache
+            .entries
+            .values()
+            .filter(|entry| entry.program.is_some())
+            .count();
+    }
+    if let Ok(verdicts) = SYNTAX_VERDICTS.try_lock() {
+        stats.verdicts = verdicts.len();
+    }
+    stats
+}
 
 const _: () = {
     const fn shareable<T: Send + Sync>() {}
@@ -705,15 +808,45 @@ fn regex_cache() -> MutexGuard<'static, RegexCache> {
 /// the first insert wins and both get that program.
 fn build_regex(source: &str, flags: &str) -> Option<Arc<Regex>> {
     let key = (source.to_string(), flags.to_string());
-    if let Some(hit) = regex_cache().get(&key).cloned() {
+    if let Some(hit) = regex_cache().get(&key) {
         return hit;
     }
     let built = build_regex_uncached(source, flags).map(Arc::new);
-    let mut cache = regex_cache();
-    if cache.len() >= REGEX_CACHE_LIMIT {
-        cache.clear();
+    regex_cache().insert(key, built)
+}
+
+/// Construction-time verdicts for patterns only a full compile can judge.
+///
+/// Those patterns (lookaround, backreferences, ...) used to be compiled into
+/// the program cache at `new RegExp` / literal evaluation, so every such
+/// module-level literal kept a compiled program resident even if it never
+/// ran. Only the boolean verdict is kept now; the program is built on first
+/// use like every other pattern.
+static SYNTAX_VERDICTS: LazyLock<Mutex<HashMap<RegexKey, bool>>> = LazyLock::new(Default::default);
+
+/// Verdicts kept before the table is reset (each is two short strings).
+const SYNTAX_VERDICT_LIMIT: usize = 8192;
+
+fn compile_verdict(source: &str, flags: &str) -> bool {
+    let key = (source.to_string(), flags.to_string());
+    if let Some(program) = regex_cache().get(&key) {
+        return program.is_some();
     }
-    cache.entry(key).or_insert(built).clone()
+    let lock = || {
+        SYNTAX_VERDICTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if let Some(&verdict) = lock().get(&key) {
+        return verdict;
+    }
+    let verdict = build_regex_uncached(source, flags).is_some();
+    let mut verdicts = lock();
+    if verdicts.len() >= SYNTAX_VERDICT_LIMIT {
+        verdicts.clear();
+    }
+    verdicts.insert(key, verdict);
+    verdict
 }
 
 /// Translate a JavaScript `source`/`flags` pair into fancy-regex syntax.
@@ -746,7 +879,7 @@ fn pattern_parses(source: &str, flags: &str) -> bool {
         && regex_syntax::ast::parse::Parser::new()
             .parse(&pattern)
             .is_ok();
-    fast_ok || build_regex(source, flags).is_some()
+    fast_ok || compile_verdict(source, flags)
 }
 
 fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
@@ -920,6 +1053,60 @@ mod tests {
             mismatches.len(),
             mismatches.join("\n")
         );
+    }
+
+    #[test]
+    fn construction_fallback_keeps_only_the_verdict() {
+        // Lookbehind and a backreference: the regex-syntax AST rejects it, so
+        // construction needs a full compile, but must not keep the program.
+        let source = r"(?<=verdict-probe-)(\d+)-\1";
+        assert!(pattern_parses(source, ""));
+        assert!(
+            !compiled(source, ""),
+            "construction kept a compiled program"
+        );
+        assert!(pattern_parses(source, ""), "cached verdict");
+        let program = build_regex(source, "").expect("valid pattern compiles on use");
+        assert!(program.is_match("verdict-probe-7-7").unwrap());
+        assert!(compiled(source, ""));
+        assert!(!pattern_parses(r"(?<=x)(", ""));
+    }
+
+    #[test]
+    fn regex_cache_evicts_least_recently_used() {
+        let mut cache = RegexCache::default();
+        let key = |i: usize| (format!("p{i}"), String::new());
+        for i in 0..8 {
+            cache.insert_bounded(key(i), None, 8);
+        }
+        // Touch the oldest entries so the next-oldest are evicted instead.
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_some());
+        cache.insert_bounded(key(8), None, 8);
+        assert_eq!(cache.len(), 7, "a quarter of the limit is dropped");
+        assert!(cache.contains_key(&key(0)) && cache.contains_key(&key(1)));
+        assert!(!cache.contains_key(&key(2)) && !cache.contains_key(&key(3)));
+        assert!(cache.contains_key(&key(8)));
+        // Re-inserting an existing key never evicts.
+        for i in 9..12 {
+            cache.insert_bounded(key(i), None, 8);
+        }
+        assert!(cache.len() <= 8);
+        let before = cache.len();
+        cache.insert_bounded(key(11), None, 8);
+        assert_eq!(cache.len(), before);
+    }
+
+    #[test]
+    fn regex_cache_stays_bounded() {
+        for i in 0..(REGEX_CACHE_LIMIT + 16) {
+            build_regex(&format!("bounded-probe-{i}"), "");
+        }
+        assert!(regex_cache().len() <= REGEX_CACHE_LIMIT);
+        assert!(regex_cache_stats().entries <= REGEX_CACHE_LIMIT);
+        // Recently used programs survive eviction.
+        let last = format!("bounded-probe-{}", REGEX_CACHE_LIMIT + 15);
+        assert!(compiled(&last, ""));
     }
 
     #[test]
