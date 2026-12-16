@@ -16,7 +16,6 @@ spec.loader.exec_module(gate)
 
 def synthetic_report(mode="off"):
     report = {
-        "layout_ng": mode,
         "style_layout": {"nodes": 8201, "median_us": 100},
         "paint_scroll": {"rows": 240, "first_us": 10, "checksum": 123, "checksum_frames": 3},
         "host_calls": {"median_ns_per_call": 1},
@@ -34,6 +33,8 @@ def synthetic_report(mode="off"):
             dimension = "height" if name == "text" else "width"
             edit.update({f"before_{dimension}": 10, f"after_{dimension}": 20})
         report[f"incremental_{name}"] = edit
+    if mode != "off":
+        report["layout_ng"] = mode
     report["markdown_chat_smoke"] = {
         phase: {
             "fixture": "markdown-chat-v1", "phase": phase, "history": 16,
