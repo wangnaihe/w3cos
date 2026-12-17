@@ -474,6 +474,106 @@ fn refresh_rule_flags() {
 
 fn bump_generation() {
     STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    // Not a pure append: earlier generations can no longer be diffed.
+    APPEND_HISTORY.with(|history| history.borrow_mut().clear());
+}
+
+thread_local! {
+    /// `(generation, rule count, rule flags)` after each pure rule append since
+    /// the last other stylesheet change. See [`appended_rules_since`].
+    static APPEND_HISTORY: RefCell<Vec<(u64, usize, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Appends remembered for [`appended_rules_since`]; older ones read as unknown.
+const APPEND_HISTORY_MAX: usize = 256;
+
+/// Rules were only appended: bump the generation but remember where the
+/// previous generation's rule list ended.
+fn bump_generation_appended(before: (u64, usize, u8)) {
+    STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    let after = (
+        generation(),
+        RULES.with(|rules| rules.borrow().rules.len()),
+        RULE_FLAGS.with(Cell::get),
+    );
+    APPEND_HISTORY.with(|history| {
+        let mut history = history.borrow_mut();
+        if history.last().map(|entry| entry.0) != Some(before.0) {
+            history.clear();
+            history.push(before);
+        }
+        history.push(after);
+        if history.len() > APPEND_HISTORY_MAX {
+            let excess = history.len() - APPEND_HISTORY_MAX;
+            history.drain(..excess);
+        }
+    });
+}
+
+/// Indices of the rules appended since stylesheet `generation`, when every
+/// change since then appended rules and none changed the rule-set flags
+/// (sibling, relational, structural, volatile, transition). `None` when the
+/// difference is unknown: a removal, a scope or `@keyframes` change, or history
+/// too old.
+pub fn appended_rules_since(generation: u64) -> Option<std::ops::Range<usize>> {
+    if generation == self::generation() {
+        let len = RULES.with(|rules| rules.borrow().rules.len());
+        return Some(len..len);
+    }
+    let flags = RULE_FLAGS.with(Cell::get);
+    let start = APPEND_HISTORY.with(|history| {
+        history
+            .borrow()
+            .iter()
+            .find(|entry| entry.0 == generation)
+            .map(|entry| (entry.1, entry.2))
+    })?;
+    // Bit 0 only says "some rule exists"; the dependency bits must match.
+    if (start.1 | 1) != (flags | 1) {
+        return None;
+    }
+    let len = RULES.with(|rules| rules.borrow().rules.len());
+    (start.0 <= len).then_some(start.0..len)
+}
+
+/// Whether any rule in `range` (from [`appended_rules_since`]) may style element
+/// `node`: its principal box or one of its pseudo-elements. Container-query
+/// rules always count.
+pub fn appended_rules_may_match(
+    document: &Document,
+    node: NodeId,
+    range: std::ops::Range<usize>,
+) -> bool {
+    if document.get_node(node).node_type != NodeType::Element {
+        return false;
+    }
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        let Some(appended) = rules.rules.get(range) else {
+            return true;
+        };
+        let scope = rules.document_scope_for_node(document, node);
+        appended.iter().any(|rule| {
+            if rule.chain.is_empty()
+                || rule
+                    .declarations
+                    .iter()
+                    .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+            {
+                return true;
+            }
+            rule_matches_document_scope(rule, scope)
+                && matches_chain_node(
+                    document,
+                    node,
+                    &rule.chain,
+                    &rule.combinators,
+                    rule.chain.len() - 1,
+                    None,
+                    None,
+                )
+        })
+    })
 }
 
 /// `@keyframes` changed: computed styles depending on them are stale.
@@ -669,6 +769,11 @@ fn register_parsed_rules(
     parsed: Vec<(Vec<CompoundSelector>, Vec<Combinator>, Option<String>)>,
     declarations: &[(&str, &str)],
 ) {
+    let before = (
+        generation(),
+        RULES.with(|rules| rules.borrow().rules.len()),
+        RULE_FLAGS.with(Cell::get),
+    );
     let added = RULES.with(|rules| {
         let mut rules = rules.borrow_mut();
         let initial_len = rules.rules.len();
@@ -696,7 +801,7 @@ fn register_parsed_rules(
     });
     if added {
         refresh_rule_flags();
-        bump_generation();
+        bump_generation_appended(before);
     }
 }
 
