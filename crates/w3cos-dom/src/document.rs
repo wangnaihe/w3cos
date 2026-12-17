@@ -942,6 +942,9 @@ pub struct Document {
     /// `precise_stamp[id] == precise_epoch` means `id` is already in `precise_dirty`.
     precise_epoch: u32,
     precise_stamp: Vec<u32>,
+    /// Bumped whenever a `:has()` rule forced a document-wide restyle. A
+    /// retained layout that saw an older value cannot splice.
+    relational_fallbacks: u64,
     scope_epoch: u32,
     scope_stamp: Vec<u32>,
     /// Bumps when the tree shape or baked text metrics change.
@@ -1027,6 +1030,10 @@ pub struct Document {
     /// Elements rendered in the top layer (open popovers), in order.
     top_layer: Vec<NodeId>,
 }
+
+#[path = "document/relational_scope.rs"]
+mod relational_scope;
+use relational_scope::{RelationalChange, RelationalScope};
 
 #[path = "document/table_mutation.rs"]
 mod table_mutation;
@@ -1218,6 +1225,7 @@ impl Document {
             free_list: Vec::new(),
             dirty: Vec::new(),
             precise_dirty: Vec::new(),
+            relational_fallbacks: 0,
             extent: std::cell::RefCell::new(ExtentCache::default()),
             precise_epoch: 1,
             precise_stamp: Vec::new(),
@@ -1499,9 +1507,9 @@ impl Document {
         if let Some(old_parent) = old_parent
             && parent_changed
         {
-            self.mark_dirty(old_parent);
+            self.mark_child_list_dirty(old_parent, Some(&[child]));
         }
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[child]));
         // A new ancestor chain can change used values such as flex item
         // blockification. Positional selectors are covered by `mark_dirty`:
         // it restyles the parent when a sibling or structural rule exists.
@@ -1516,7 +1524,7 @@ impl Document {
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) {
         self.unlink_from_parent(child);
         self.get_node_mut(child).parent = None;
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[child]));
         self.invalidate_style_subtree(child);
         self.note_structure_change();
     }
@@ -1631,9 +1639,9 @@ impl Document {
         if let Some(old_parent) = old_parent
             && old_parent != parent
         {
-            self.mark_dirty(old_parent);
+            self.mark_child_list_dirty(old_parent, Some(&[new_child]));
         }
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[new_child]));
         self.invalidate_style_subtree(new_child);
         self.note_structure_change();
     }
@@ -1750,7 +1758,7 @@ impl Document {
             self.link_fresh_child(element.id, text_id);
         }
         self.link_fresh_child(parent, element.id);
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[element.id]));
         self.note_structure_change();
         element.id
     }
@@ -1796,7 +1804,7 @@ impl Document {
             }
             self.class_index_ready.set(false);
             if stylesheet::has_rules() {
-                self.mark_selector_dirty(element.id);
+                self.mark_class_dirty(element.id, &[class_atom]);
             }
         } else if !class_name.is_empty() {
             element.set_class_name(self, class_name);
@@ -1815,7 +1823,7 @@ impl Document {
             self.link_fresh_child(element.id, text_id);
         }
         self.link_fresh_child(parent, element.id);
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[element.id]));
         self.note_structure_change();
         element.id
     }
@@ -2401,7 +2409,7 @@ impl Document {
     /// subtrees without leaking slots or selector indexes.
     pub fn remove_node(&mut self, id: NodeId) {
         if let Some(parent) = self.get_node(id).parent {
-            self.mark_dirty(parent);
+            self.mark_child_list_dirty(parent, Some(&[id]));
         }
         self.remove_node_inner(id);
     }
@@ -2578,8 +2586,23 @@ impl Document {
     /// (or document root) and marks that scope dirty — not the whole tree.
     /// This enables incremental re-layout of only affected subtrees.
     pub fn mark_dirty(&mut self, id: NodeId) {
-        if stylesheet::has_relational_dependencies() {
-            self.invalidate_style_subtree(NodeId::ROOT);
+        self.mark_child_list_dirty(id, None);
+    }
+
+    /// [`Self::mark_dirty`] for a child-list edit of `id`. `subtrees` are the
+    /// inserted or removed children when known, so `:has()` rules restyle
+    /// only the anchors that can observe them.
+    pub(crate) fn mark_child_list_dirty(&mut self, id: NodeId, subtrees: Option<&[NodeId]>) {
+        let scope = if stylesheet::has_relational_dependencies() {
+            match subtrees {
+                Some(subtrees) => self.relational_scope(id, RelationalChange::ChildList(subtrees)),
+                None => RelationalScope::Document,
+            }
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
         } else if stylesheet::has_sibling_dependencies()
             || stylesheet::has_structural_dependencies()
         {
@@ -2592,7 +2615,31 @@ impl Document {
             // any computed declaration.
             self.touch_style_revision(id);
         }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
+    }
+
+    /// A `:has()` rule may have changed anywhere: restyle the document and
+    /// keep retained layouts from splicing past it.
+    fn invalidate_relational_document(&mut self) {
+        self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        self.invalidate_style_subtree(NodeId::ROOT);
+    }
+
+    /// Restyle the `:has()` anchors a mutation can reach and record them for
+    /// layout, so a splice plans around them.
+    fn apply_relational_roots(&mut self, scope: RelationalScope) {
+        if let RelationalScope::Roots(roots) = scope {
+            for root in roots {
+                self.invalidate_style_subtree(root);
+                self.record_layout_dirty(root);
+            }
+        }
+    }
+
+    /// Changes whenever a `:has()` rule forced a document-wide restyle.
+    pub fn relational_fallback_count(&self) -> u64 {
+        self.relational_fallbacks
     }
 
     fn bump_node_style_revision(&mut self, id: NodeId) {
@@ -2611,14 +2658,39 @@ impl Document {
     /// Invalidate selectors whose subject, ancestor chain, or preceding
     /// siblings can observe a class/id/attribute mutation.
     pub(crate) fn mark_selector_dirty(&mut self, id: NodeId) {
-        let invalidation_root = if stylesheet::has_relational_dependencies() {
-            NodeId::ROOT
-        } else if stylesheet::has_sibling_dependencies() {
-            self.get_node(id).parent.unwrap_or(id)
+        self.mark_selector_change(id, None);
+    }
+
+    /// [`Self::mark_selector_dirty`] for added or removed class tokens.
+    pub(crate) fn mark_class_dirty(&mut self, id: NodeId, tokens: &[Atom]) {
+        self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
+    }
+
+    /// [`Self::mark_selector_dirty`] for one changed attribute.
+    pub(crate) fn mark_attribute_dirty(&mut self, id: NodeId, name: &str) {
+        self.mark_selector_change(id, Some(RelationalChange::Attribute(name)));
+    }
+
+    fn mark_selector_change(&mut self, id: NodeId, change: Option<RelationalChange<'_>>) {
+        let scope = if stylesheet::has_relational_dependencies() {
+            match change {
+                Some(change) => self.relational_scope(id, change),
+                None => RelationalScope::Document,
+            }
         } else {
-            id
+            RelationalScope::Clean
         };
-        self.invalidate_style_subtree(invalidation_root);
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
+        } else {
+            let invalidation_root = if stylesheet::has_sibling_dependencies() {
+                self.get_node(id).parent.unwrap_or(id)
+            } else {
+                id
+            };
+            self.invalidate_style_subtree(invalidation_root);
+        }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
         self.note_cascade_change();
     }
@@ -2646,8 +2718,13 @@ impl Document {
             return;
         }
         let changes_box = self.text_mutation_changes_used_box(id);
-        if stylesheet::has_relational_dependencies() {
-            self.invalidate_style_subtree(NodeId::ROOT);
+        let scope = if stylesheet::has_relational_dependencies() {
+            self.relational_scope(id, RelationalChange::Text)
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
         } else if stylesheet::has_structural_dependencies() {
             let invalidation_root = self.get_node(id).parent.unwrap_or(id);
             self.invalidate_style_subtree(invalidation_root);
@@ -2660,6 +2737,7 @@ impl Document {
         } else {
             self.touch_style_revision(id);
         }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
         self.note_structure_change();
     }
@@ -2850,6 +2928,9 @@ impl Document {
         self.focus_visible = visible;
         // Focus can affect ancestors (:focus-within), sibling combinators and
         // relational selectors. Conservatively invalidate the document scope.
+        if stylesheet::has_relational_dependencies() {
+            self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        }
         self.invalidate_style_subtree(NodeId::ROOT);
         self.record_layout_dirty(NodeId::ROOT);
     }
@@ -2885,6 +2966,10 @@ impl Document {
             return false;
         }
         let previous = std::mem::replace(&mut self.target_current, current);
+        // `:has(:target-current)` can restyle any ancestor.
+        if stylesheet::has_relational_dependencies() {
+            self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        }
         for id in previous.into_iter().chain(self.target_current.clone()) {
             if self.nodes.get(id.0 as usize).is_some_and(Option::is_some) {
                 self.invalidate_style_subtree(id);
