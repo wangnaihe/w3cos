@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12132480,
-          "text_bytes": 7890712,
-          "data_bytes": 3424585,
-          "readonly_data_bytes": 2784625,
-          "gzip_bytes": 5214358,
+          "total_bytes": 12298608,
+          "text_bytes": 8194984,
+          "data_bytes": 3368897,
+          "readonly_data_bytes": 2743273,
+          "gzip_bytes": 5399849,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "LayoutNG stays in the runtime binary: W3COS_LAYOUT_NG selects it at run time, so release-size LTO keeps the S1-S5 block, inline, float, and nowrap-flex code. On x86_64-unknown-linux-gnu with Rust 1.99.1 the stripped AOT probe is 12132480 bytes (+254904, 2.15%) and the dynamic-browser probe is 15618448 bytes (+245816, 1.60%), past the 200 KiB absolute gate and under the 3% gate. Image codecs, web-bluetooth, web-geolocation, host-tray, and host-keyring stay off."
+          "note": "Rebaselined to main 5487bbad's CI measurement (CI run 49947894860, x86_64-unknown-linux-gnu, Rust 1.99.1): the stripped AOT probe is 12298608 bytes and the dynamic-browser probe is 15808224 bytes. Each change is still gated at 204800 bytes and 3% over this baseline; the baseline moves only after a merge that passed that gate. LayoutNG stays in the runtime binary: W3COS_LAYOUT_NG selects it at run time, so release-size LTO keeps the S1-S5 block, inline, float, and nowrap-flex code. Image codecs, web-bluetooth, web-geolocation, host-tray, and host-keyring stay off."
         }
       }
     },
@@ -42,19 +42,19 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15618448,
-          "text_bytes": 10116616,
-          "data_bytes": 4483261,
-          "readonly_data_bytes": 3664897,
-          "gzip_bytes": 6802713,
+          "total_bytes": 15808224,
+          "text_bytes": 10437144,
+          "data_bytes": 4439633,
+          "readonly_data_bytes": 3635261,
+          "gzip_bytes": 6994646,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
-            "dynamic-js": 687346,
+            "dynamic-js": 715764,
             "gpu": 0,
             "host-keyring": 0,
             "host-tray": 0,
-            "image-codecs": 192080,
+            "image-codecs": 191126,
             "skia": 0,
             "web-bluetooth": 0,
             "web-device-access": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "LayoutNG stays in the runtime binary: W3COS_LAYOUT_NG selects it at run time, so release-size LTO keeps the S1-S5 block, inline, float, and nowrap-flex code. On x86_64-unknown-linux-gnu with Rust 1.99.1 the stripped AOT probe is 12132480 bytes (+254904, 2.15%) and the dynamic-browser probe is 15618448 bytes (+245816, 1.60%), past the 200 KiB absolute gate and under the 3% gate. Image codecs, web-bluetooth, web-geolocation, host-tray, and host-keyring stay off."
+          "note": "Rebaselined to main 5487bbad's CI measurement (CI run 49947894860, x86_64-unknown-linux-gnu, Rust 1.99.1): the stripped AOT probe is 12298608 bytes and the dynamic-browser probe is 15808224 bytes. Each change is still gated at 204800 bytes and 3% over this baseline; the baseline moves only after a merge that passed that gate. LayoutNG stays in the runtime binary: W3COS_LAYOUT_NG selects it at run time, so release-size LTO keeps the S1-S5 block, inline, float, and nowrap-flex code. Image codecs, web-bluetooth, web-geolocation, host-tray, and host-keyring stay off."
         }
       }
     }
