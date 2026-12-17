@@ -79,7 +79,11 @@ pub(super) fn used_height(style: &Style, space: &ConstraintSpace) -> Dimension {
 }
 
 pub(super) fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style.custom_properties.as_ref().and_then(|p| p.get(key))
+    style
+        .custom_properties
+        .as_ref()
+        .filter(|p| p.may_contain(key))
+        .and_then(|p| p.get(key))
 }
 
 /// An HTML `<button>` (the DOM marks it; a collapsed `<select>` lowers to
@@ -174,6 +178,12 @@ pub(super) fn is_value_carrier_marker(key: &str) -> bool {
             // reads them; unsupported values gate as `text:align-last`.
             | "text-align-last"
             | "text-justify"
+            // An outside `::marker` is lowered to an absolutely positioned
+            // box of its list item; list_marker::project places it after
+            // layout (Blink LayoutNGOutsideListMarker: positioned against
+            // the item's first line), on NG as on legacy.
+            | "list-item"
+            | "outside-list-marker"
             // `text-box-trim` / `text-box-edge`: IFC line boxes trim
             // half-leading at the first/last formatted line (CSS Inline 3).
             | "text-box-trim"
@@ -2768,6 +2778,11 @@ fn walk_rendered(flat: &[FlatNodeInfo], mut f: impl FnMut(usize) -> bool) {
 /// `None` when every rendered node is a box this stage lays out, otherwise
 /// the first reason the legacy engine must run.
 pub(super) fn unsupported_tree(flat: &[FlatNodeInfo]) -> Option<&'static str> {
+    if let Some(reason) =
+        super::cache::unsupported_tree_retained(flat, |index| node_reason(flat, index))
+    {
+        return reason;
+    }
     let mut reason = None;
     walk_rendered(flat, |index| {
         reason = node_reason(flat, index);
@@ -4178,13 +4193,28 @@ fn is_run_in(style: &Style) -> bool {
 /// contents need no anonymous boxes: nothing, one inline text, or only
 /// in-flow block-level boxes. Returns the replacement styles by index.
 pub(super) fn run_in_block_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)> {
-    let mut styles = Vec::new();
-    for (index, info) in flat.iter().enumerate() {
+    match super::box_scan::retained(super::box_scan::Scan::RunIn, flat, |index| {
+        run_in_block_style(flat, index).is_some()
+    }) {
+        Some(hits) => hits
+            .into_iter()
+            .filter_map(|index| run_in_block_style(flat, index))
+            .collect(),
+        None => (0..flat.len())
+            .filter_map(|index| run_in_block_style(flat, index))
+            .collect(),
+    }
+}
+
+fn run_in_block_style(flat: &[FlatNodeInfo], index: usize) -> Option<(usize, Style)> {
+    let info = &flat[index];
+    {
+        if matches!(info.kind, ComponentKind::Text { .. }) {
+            return None;
+        }
         let run_in = is_run_in(info.style) && marker(info.style, RUN_IN_BLOCK).is_some();
-        if matches!(info.kind, ComponentKind::Text { .. })
-            || (!run_in && !is_vertical_webkit_box(info.style))
-        {
-            continue;
+        if !run_in && !is_vertical_webkit_box(info.style) {
+            return None;
         }
         let children: Vec<&FlatNodeInfo> = flat[index + 1..info.subtree_end]
             .iter()
@@ -4223,10 +4253,10 @@ pub(super) fn run_in_block_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)> 
                     style.custom_properties = None;
                 }
             }
-            styles.push((index, style));
+            return Some((index, style));
         }
     }
-    styles
+    None
 }
 
 /// Legacy `display: -webkit-box` and `-webkit-inline-box`. Both parse as
@@ -6038,7 +6068,7 @@ pub(super) fn layout_block_in(
             vertical: false,
             width,
             height,
-            children,
+            children: children.into(),
         },
         start_strut,
         end_strut,

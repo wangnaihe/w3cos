@@ -8071,6 +8071,9 @@ fn rtl_prewrap_trailing_spaces_hang_and_do_not_affect_alignment() {
         document.body().append_child(&mut document, div);
         let tree = document.to_component_tree();
         let flat = pre_flatten(&tree);
+        // Retained results are fingerprinted against the global document;
+        // this tree comes from a local one, so start each layout cold.
+        cache::clear_retained();
         assert!(
             block::unsupported_reasons(&flat).is_empty(),
             "{align} override={bidi_override}: {:?}",
