@@ -580,6 +580,9 @@ pub fn flush() -> bool {
         if splice::try_splice(cache, &dirty, viewport_w, viewport_h) {
             cache.structure = layout_gen;
             cache.cascade = cascade;
+            // A splice accepts a changed stylesheet only when the new rules
+            // cannot reach the clean part of the tree.
+            cache.sheet_generation = w3cos_dom::stylesheet::generation();
             return true;
         }
         taken = Some((after, dirty, after));
