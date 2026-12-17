@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12370184,
-          "text_bytes": 8220168,
-          "data_bytes": 3405549,
-          "readonly_data_bytes": 2770173,
-          "gzip_bytes": 5449687,
+          "total_bytes": 12470912,
+          "text_bytes": 8294216,
+          "data_bytes": 3425705,
+          "readonly_data_bytes": 2786153,
+          "gzip_bytes": 5498221,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): aot-port head 8ace8664 (#540 merge). Measured by CI run 49902454830 (check job 153792983692, artifact size-audit-linkage-probes) on 8ace8664, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12370184 bytes (+192432 vs previous baseline 12177752). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): aot-port head 03792542 (#543 merge). Measured by CI run 49978998395 (check job 154055270242, artifact size-audit-linkage-probes) on 03792542, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12470912 bytes (+100728 vs previous baseline 12370184). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15885688,
-          "text_bytes": 10470264,
-          "data_bytes": 4474057,
-          "readonly_data_bytes": 3663197,
-          "gzip_bytes": 7043968,
+          "total_bytes": 15991856,
+          "text_bytes": 10545336,
+          "data_bytes": 4501429,
+          "readonly_data_bytes": 3683633,
+          "gzip_bytes": 7092764,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): aot-port head 8ace8664 (#540 merge). Measured by CI run 49902454830 (check job 153792983692, artifact size-audit-linkage-probes) on 8ace8664, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15885688 bytes (+153504 vs previous baseline 15732184). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): aot-port head 03792542 (#543 merge). Measured by CI run 49978998395 (check job 154055270242, artifact size-audit-linkage-probes) on 03792542, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15991856 bytes (+106168 vs previous baseline 15885688). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
