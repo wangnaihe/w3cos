@@ -42,6 +42,66 @@ pub(super) fn debug_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("W3COS_SPLICE_DEBUG").is_some())
 }
 
+/// Node visits times appended rules past which a rebuild is cheaper than
+/// proving the new rules leave the clean part of the tree alone.
+const APPENDED_RULE_CHECK_BUDGET: usize = 1 << 20;
+
+/// Only a whole re-lowered subtree picks up appended rules; nodes outside it
+/// keep their retained styles. Kept out of line: the common splice never
+/// sees a stylesheet change.
+#[cold]
+#[inline(never)]
+fn sheet_change_stays_in_plan(since: u64, plan: Option<&Plan>) -> bool {
+    let restyled = match plan {
+        Some(Plan {
+            kind: PlanKind::Subtree(_),
+            node,
+            ..
+        }) => vec![NodeId::from_u32(*node)],
+        Some(_) => return false,
+        None => Vec::new(),
+    };
+    appended_rules_stay_in_subtrees(since, &restyled)
+}
+
+/// The stylesheet changed since the retained tree was built. Splicing stays
+/// valid only when every change appended rules (no removal, no dependency
+/// flag change) and none of the new rules can match an element outside the
+/// restyled subtrees, which the splice lowers from the DOM again. Anything
+/// else, or a check that would cost more than the budget, falls back.
+fn appended_rules_stay_in_subtrees(since: u64, restyled: &[NodeId]) -> bool {
+    let Some(range) = w3cos_dom::stylesheet::appended_rules_since(since) else {
+        return false;
+    };
+    if range.is_empty() {
+        return true;
+    }
+    let per_node = range.len();
+    let roots: std::collections::HashSet<NodeId> = restyled.iter().copied().collect();
+    crate::dom::with_document(|document| {
+        let mut stack = vec![NodeId::from_u32(0)];
+        let mut cost = 0usize;
+        while let Some(id) = stack.pop() {
+            if roots.contains(&id) {
+                continue;
+            }
+            cost += per_node;
+            if cost > APPENDED_RULE_CHECK_BUDGET {
+                return false;
+            }
+            if w3cos_dom::stylesheet::appended_rules_may_match(document, id, range.clone()) {
+                return false;
+            }
+            let mut child = document.get_node(id).first_child;
+            while let Some(next) = child {
+                stack.push(next);
+                child = w3cos_dom::node::sib(document.get_node(next).next_sibling);
+            }
+        }
+        true
+    })
+}
+
 fn bail(reason: &'static str) -> bool {
     if debug_enabled() {
         eprintln!("[splice] rebuild: {reason}");
@@ -1366,20 +1426,23 @@ pub(super) fn try_splice(
     {
         return bail("precondition: viewport changed");
     }
-    if cache.sheet_generation != w3cos_dom::stylesheet::generation() {
-        return bail("precondition: stylesheet changed");
-    }
     if dirty.is_empty() {
         return bail("precondition: no dirty nodes");
     }
     if w3cos_dom::stylesheet::has_relational_selectors() {
         return bail("precondition: relational selectors");
     }
+    let sheet_changed = cache.sheet_generation != w3cos_dom::stylesheet::generation();
     let plan = match plan_splice(cache, dirty) {
-        Ok(Some(plan)) => plan,
-        // Every mutation was off-document: the used boxes are unchanged.
-        Ok(None) => return true,
+        Ok(plan) => plan,
         Err(()) => return bail("no safe subtree root"),
+    };
+    if sheet_changed && !sheet_change_stays_in_plan(cache.sheet_generation, plan.as_ref()) {
+        return bail("precondition: stylesheet changed");
+    }
+    // Every mutation was off-document: the used boxes are unchanged.
+    let Some(plan) = plan else {
+        return true;
     };
     let Some(levels) = splice_ancestor_levels(&cache.component, &plan.path) else {
         return bail("ancestors");
@@ -3424,22 +3487,85 @@ mod tests {
     }
 
     #[test]
-    fn stylesheet_insert_names_its_precondition() {
+    fn stylesheet_append_matching_nothing_still_splices() {
         let (_panel, _rows, texts) = positioned_panel(4, Some("20px"));
         let _ = take_bails();
+        let before = splice_counts();
         w3cos_dom::stylesheet::register_rule(".never-matches-anything", &[("color", "red")]);
         crate::dom::set_text_content(texts[1], "after a rule insert");
         assert!(crate::incremental_layout::flush());
         assert_matches_full("rule insert");
+        assert_eq!(splice_counts().0 - before.0, 1, "{:?}", take_bails());
+    }
+
+    #[test]
+    fn stylesheet_append_matching_a_clean_node_falls_back() {
+        let (_panel, _rows, texts) = positioned_panel(4, None);
+        let _ = take_bails();
+        // Every row matches, but only one row's text is dirty.
+        w3cos_dom::stylesheet::register_rule("div > div", &[("padding-bottom", "9px")]);
+        crate::dom::set_text_content(texts[1], "after a rule that matches clean rows");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("rule matches clean rows");
         assert!(
             take_bails().contains(&"precondition: stylesheet changed"),
-            "the stylesheet term is reported on its own"
+            "a rule reaching clean nodes must rebuild"
         );
-        // The rebuild adopts the new sheet generation; the next edit splices.
+    }
+
+    #[test]
+    fn stylesheet_append_matching_only_the_dirty_subtree_splices() {
+        let (_panel, rows, texts) = positioned_panel(5, None);
+        let _ = take_bails();
         let before = splice_counts();
-        crate::dom::set_text_content(texts[2], "after the rebuild");
+        // VS Code pattern: a new class rule plus the element that uses it.
+        crate::dom::set_class_name(rows[2], "zz-grow");
+        w3cos_dom::stylesheet::register_rule(".zz-grow", &[("padding-bottom", "9px")]);
+        crate::dom::set_text_content(texts[2], "grown row");
         assert!(crate::incremental_layout::flush());
-        assert_matches_full("after rebuild");
-        assert_eq!(splice_counts().0 - before.0, 1);
+        assert_matches_full("rule for the dirty row");
+        assert_eq!(splice_counts().0 - before.0, 1, "{:?}", take_bails());
+        // A second rule for a clean row falls back.
+        w3cos_dom::stylesheet::register_rule(".zz-grow ~ div", &[("padding-top", "3px")]);
+        crate::dom::set_text_content(texts[0], "first row");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("rule for clean followers");
+        assert!(take_bails().contains(&"precondition: stylesheet changed"));
+    }
+
+    #[test]
+    fn stylesheet_rule_removal_falls_back() {
+        let (_panel, _rows, texts) = positioned_panel(4, None);
+        w3cos_dom::stylesheet::register_rule_for_owner(41, ".zz-owned", &[("color", "red")]);
+        crate::dom::set_text_content(texts[0], "before removal");
+        assert!(crate::incremental_layout::flush());
+        let _ = take_bails();
+        w3cos_dom::stylesheet::clear_owner(41);
+        crate::dom::set_text_content(texts[1], "after removal");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("rule removal");
+        assert!(take_bails().contains(&"precondition: stylesheet changed"));
+    }
+
+    #[test]
+    fn appended_rules_since_tracks_only_pure_appends() {
+        use w3cos_dom::stylesheet as sheet;
+        let start = sheet::generation();
+        let len = sheet::rule_count();
+        assert_eq!(sheet::appended_rules_since(start), Some(len..len));
+        sheet::register_rule(".zz-a", &[("color", "red")]);
+        sheet::register_rule(".zz-b, .zz-c", &[("color", "blue")]);
+        let after = sheet::generation();
+        let range = sheet::appended_rules_since(start);
+        assert!(range.is_none() || range == Some(len..len + 3), "{range:?}");
+        assert_eq!(sheet::appended_rules_since(after), Some(len + 3..len + 3));
+        // A sibling combinator changes the rule-set flags: unknown.
+        sheet::register_rule(".zz-a + .zz-b", &[("color", "green")]);
+        assert_eq!(sheet::appended_rules_since(after), None);
+        let flagged = sheet::generation();
+        sheet::register_rule_for_owner(42, ".zz-d", &[("color", "red")]);
+        assert_eq!(sheet::appended_rules_since(flagged), Some(len + 4..len + 5));
+        sheet::clear_owner(42);
+        assert_eq!(sheet::appended_rules_since(flagged), None);
     }
 }
