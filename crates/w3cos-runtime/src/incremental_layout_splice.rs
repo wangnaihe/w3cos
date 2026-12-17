@@ -906,10 +906,11 @@ fn try_tail_in(
 /// move a box: colors, backgrounds, shadows, outlines, opacity and pointer
 /// behaviour. The root's own placement in its parent then stays the same,
 /// and the fresh subtree carries the new (and inherited) paint values.
+/// Callers test `old == fresh` first; this out-of-line part (it clones a
+/// `Style`) only runs for a root whose style changed.
+#[cold]
+#[inline(never)]
 fn style_differs_only_in_paint(old: &Style, fresh: &Style) -> bool {
-    if old == fresh {
-        return true;
-    }
     let mut probe = fresh.clone();
     probe.background = old.background;
     probe.background_image.clone_from(&old.background_image);
@@ -972,7 +973,7 @@ fn try_candidate(
     }
     splice_ancestor_levels(&cache.component, &path)?;
     let fresh = document.to_component_subtree(NodeId::from_u32(node));
-    if !style_differs_only_in_paint(&old.style, &fresh.style)
+    if (old.style != fresh.style && !style_differs_only_in_paint(&old.style, &fresh.style))
         || host_id(&fresh) != Some(node)
         || !tree_is_spliceable_with_owners(&fresh)
         || !edge_blocks_margin_collapse(&fresh, true)
