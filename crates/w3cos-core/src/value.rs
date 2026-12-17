@@ -1924,18 +1924,24 @@ impl FunctionData {
             FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
             FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
         };
-        let mut props = PropertyMap::new();
+        let props = PropertyMap::new();
         // Ordinary JavaScript function objects own a prototype object. The
         // compiler uses these Values for function declarations/constructors;
         // Libraries install methods on constructor prototypes before
         // constructing instances.
         //
-        // The key is inserted now (own-key order and `hasOwnProperty` are
-        // unchanged) but the object itself is created on first read: most
-        // functions (methods, callbacks, arrows compiled as ordinary
-        // functions) never touch it, and an eager object per function was
-        // one of the largest object-allocation sites of a Code-OSS boot.
-        props.insert(JsString::intern("prototype"), Value::Undefined);
+        // Neither the object nor its key is stored yet: most functions
+        // (methods, callbacks, arrows compiled as ordinary functions) never
+        // touch either, and an eager object per function, then an eager
+        // one-slot property buffer per function, were among the largest
+        // allocation sites of a Code-OSS boot. While
+        // `FUNCTION_AUX_PROTOTYPE_PENDING` is set the function owns a virtual
+        // `prototype` that is logically its first own key:
+        // - `props` holds no `prototype` key only while it holds no key at
+        //   all; [`Self::reserve_prototype_slot`] stores the placeholder
+        //   before the first other key, so own-key order is the eager order;
+        // - the first read creates the object ([`Self::materialize_prototype`]);
+        // - a write or delete of `prototype` clears the flag.
         let allocation = HeapAllocation::new(
             HeapKind::Function,
             function_heap_bytes(&props, captures_ref),
@@ -1969,11 +1975,31 @@ impl FunctionData {
     #[cold]
     #[inline(never)]
     fn materialize_prototype(&self) {
+        if !self.prototype_pending() {
+            return;
+        }
         self.clear_prototype_pending();
         let prototype = Value::function_prototype();
         let mut props = self.props.borrow_mut();
-        if props.contains_key("prototype") {
-            props.insert(JsString::intern("prototype"), prototype);
+        // Replaces the placeholder in place when one was reserved; otherwise
+        // the map is empty and `prototype` becomes its first key.
+        props.insert(JsString::intern("prototype"), prototype);
+        self.allocation
+            .set_bytes(function_heap_bytes(&props, self.captures_for_heap()));
+    }
+
+    /// A pending `prototype` that is not stored yet (the map holds no key).
+    #[inline]
+    fn prototype_is_virtual(&self, props: &PropertyMap) -> bool {
+        self.prototype_pending() && !props.contains_key("prototype")
+    }
+
+    /// Store the pending `prototype` placeholder before the first other key
+    /// so the own-key order stays `prototype`-first.
+    #[inline]
+    fn reserve_prototype_slot(&self, props: &mut PropertyMap) {
+        if self.prototype_is_virtual(props) {
+            props.insert(JsString::intern("prototype"), Value::Undefined);
         }
     }
 
@@ -2053,13 +2079,15 @@ impl FunctionData {
 
     /// Ordinary (constructor-capable) AOT function without a `prototype` yet.
     fn wants_lazy_prototype(&self) -> bool {
-        !self.props.borrow().contains_key("prototype")
+        !self.prototype_pending()
+            && !self.props.borrow().contains_key("prototype")
             && matches!(&self.body, FunctionBody::Aot { factory, .. }
                 if aot_function_meta(*factory).is_some_and(|(_, _, constructor)| constructor))
     }
 
     pub fn has_own_property(&self, key: &str) -> bool {
-        self.props.borrow().contains_key(key)
+        (key == "prototype" && self.prototype_pending())
+            || self.props.borrow().contains_key(key)
             || self.accessor(key).is_some()
             || (matches!(key, "name" | "length")
                 && matches!(&self.body, FunctionBody::Aot { factory, .. } if aot_function_meta(*factory).is_some()))
@@ -2082,8 +2110,12 @@ impl FunctionData {
 
     pub fn keys(&self) -> Vec<String> {
         // `name` / `length` are non-enumerable on functions.
-        self.props
-            .borrow()
+        let props = self.props.borrow();
+        // A virtual `prototype` is the only own key (see `finish`).
+        if self.prototype_is_virtual(&props) {
+            return vec!["prototype".to_string()];
+        }
+        props
             .keys()
             .filter(|key| {
                 !matches!(
@@ -2102,10 +2134,14 @@ impl FunctionData {
     }
 
     pub fn set_property(&self, key: &str, value: Value) {
-        if key == "prototype" {
-            self.clear_prototype_pending();
-        }
         let mut props = self.props.borrow_mut();
+        if key == "prototype" {
+            // Replaces a reserved placeholder in place, or becomes the first
+            // key of the still-empty map: the eager position either way.
+            self.clear_prototype_pending();
+        } else {
+            self.reserve_prototype_slot(&mut props);
+        }
         props.insert(JsString::intern(key), value);
         self.allocation
             .set_bytes(function_heap_bytes(&props, self.captures_for_heap()));
@@ -7618,6 +7654,108 @@ mod tests {
             None,
         );
         assert!(accessor_js.get_property("prototype").is_undefined());
+        crate::page_arena::reset();
+    }
+
+    #[test]
+    fn untouched_functions_store_no_prototype_slot_with_eager_semantics() {
+        crate::page_arena::reset();
+        // An untouched function allocates no property buffer at all, yet
+        // still reports its own `prototype`.
+        let func = Value::function(|_, _| Value::Undefined);
+        let js = func.as_function().expect("function");
+        assert!(js.data().props.borrow().is_empty());
+        assert_eq!(js.data().props.borrow().heap_bytes(), 0);
+        assert!(js.has_own_property("prototype"));
+        assert_eq!(js.keys(), vec!["prototype".to_string()]);
+        let host = FunctionData::new(|_, _| Value::Undefined);
+        assert!(host.props.borrow().is_empty());
+        assert!(host.has_own_property("prototype"));
+        assert!(!host.has_own_property("missing"));
+        assert_eq!(host.keys(), vec!["prototype".to_string()]);
+
+        // Own-key order (`JsFunction::keys`, the function own-key surface)
+        // keeps `prototype` first, before keys added later, both before and
+        // after the first read.
+        let ordered = Value::function(|_, _| Value::Undefined);
+        ordered.set_property("a", Value::Number(1.0));
+        ordered.set_property("b", Value::Number(2.0));
+        let ordered_js = ordered.as_function().expect("function");
+        assert_eq!(
+            ordered_js.keys(),
+            vec!["prototype".to_string(), "a".to_string(), "b".to_string()]
+        );
+        assert!(ordered.get_property("prototype").is_object());
+        assert_eq!(
+            ordered_js.keys(),
+            vec!["prototype".to_string(), "a".to_string(), "b".to_string()]
+        );
+
+        // hasOwnProperty('prototype') through the JS-visible path.
+        let has_own = |value: &Value, key: &str| {
+            crate::builtins::object_value()
+                .get_property("prototype")
+                .get_property("hasOwnProperty")
+                .call(value.clone(), vec![Value::string(key)])
+                .to_bool()
+        };
+        let probe = Value::function(|_, _| Value::Undefined);
+        assert!(has_own(&probe, "prototype"));
+
+        // `delete fn.prototype` on an untouched function removes it for good,
+        // and the virtual key does not come back when other keys are added.
+        let deleted = Value::function(|_, _| Value::Undefined);
+        let deleted_js = deleted.as_function().expect("function");
+        deleted_js.delete_property("prototype");
+        assert!(!deleted_js.has_own_property("prototype"));
+        assert!(!has_own(&deleted, "prototype"));
+        assert!(deleted_js.keys().is_empty());
+        deleted.set_property("later", Value::Number(1.0));
+        assert_eq!(deleted_js.keys(), vec!["later".to_string()]);
+        assert!(!deleted_js.has_own_property("prototype"));
+        // Deleting after another key was added removes the reserved slot.
+        let deleted_late = Value::function(|_, _| Value::Undefined);
+        let deleted_late_js = deleted_late.as_function().expect("function");
+        deleted_late.set_property("x", Value::Number(1.0));
+        deleted_late_js.delete_property("prototype");
+        assert_eq!(deleted_late_js.keys(), vec!["x".to_string()]);
+        assert!(!deleted_late_js.has_own_property("prototype"));
+
+        // Object.defineProperty(fn, 'prototype', { value }) keeps the
+        // `prototype`-first position and wins over the lazy object.
+        let defined = Value::function(|_, _| Value::Undefined);
+        defined.set_property("y", Value::Number(1.0));
+        let custom = Value::object(HashMap::new());
+        crate::class::define_property_from_js(
+            &defined,
+            "prototype",
+            &Value::object(HashMap::from([("value".into(), custom.clone())])),
+        );
+        assert!(defined.get_property("prototype").strict_eq(&custom));
+        let defined_js = defined.as_function().expect("function");
+        assert_eq!(
+            defined_js.keys(),
+            vec!["prototype".to_string(), "y".to_string()]
+        );
+        let defined_first = Value::function(|_, _| Value::Undefined);
+        crate::class::define_property_from_js(
+            &defined_first,
+            "prototype",
+            &Value::object(HashMap::from([("value".into(), custom.clone())])),
+        );
+        assert!(defined_first.get_property("prototype").strict_eq(&custom));
+        assert_eq!(
+            defined_first.as_function().expect("function").keys(),
+            vec!["prototype".to_string()]
+        );
+
+        // A read materializes exactly one key and reuses it afterwards.
+        let read = Value::function(|_, _| Value::Undefined);
+        let read_js = read.as_function().expect("function");
+        let prototype = read.get_property("prototype");
+        assert!(prototype.is_object());
+        assert_eq!(read_js.data().props.borrow().len(), 1);
+        assert!(prototype.strict_eq(&read.get_property("prototype")));
         crate::page_arena::reset();
     }
 
