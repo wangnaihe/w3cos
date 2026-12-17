@@ -22,11 +22,13 @@ use std::rc::Rc;
 
 use crate::{Document, NodeId, NodeType};
 
+mod has_invalidation;
 mod rule_set;
 mod selector_bytecode;
 mod selector_filter;
 mod selector_parse_cache;
 
+pub(crate) use has_invalidation::{HasDependency, has_index};
 use rule_set::RuleSet;
 pub use selector_filter::StyleRecalcScope;
 use selector_filter::{AncestorBloom, LazyAncestorBloom};

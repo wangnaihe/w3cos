@@ -200,6 +200,8 @@ struct Cache {
     drain_epoch: u32,
     /// `stylesheet::generation` at the last build or splice.
     sheet_generation: u64,
+    /// [`Document::relational_fallback_count`] the tree reflects.
+    relational_fallbacks: u64,
     /// No float, multicol, or split inline box anywhere: a block subtree's
     /// used box can depend only on its containing block width and the
     /// out-of-flow boxes checked per splice.
@@ -583,6 +585,8 @@ pub fn flush() -> bool {
             // A splice accepts a changed stylesheet only when the new rules
             // cannot reach the clean part of the tree.
             cache.sheet_generation = w3cos_dom::stylesheet::generation();
+            cache.relational_fallbacks =
+                crate::dom::with_document(|document| document.relational_fallback_count());
             return true;
         }
         taken = Some((after, dirty, after));
@@ -757,6 +761,9 @@ fn rebuild(
     *slot = Some(Cache {
         drain_epoch,
         sheet_generation: w3cos_dom::stylesheet::generation(),
+        relational_fallbacks: crate::dom::with_document(|document| {
+            document.relational_fallback_count()
+        }),
         splice_ok,
         splice_owners_ok,
         has_positioned,

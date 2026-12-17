@@ -1427,10 +1427,16 @@ pub(super) fn try_splice(
     if dirty.is_empty() {
         return bail("precondition: no dirty nodes");
     }
-    if w3cos_dom::stylesheet::has_relational_selectors() {
+    let sheet_changed = cache.sheet_generation != w3cos_dom::stylesheet::generation();
+    // `:has()` mutations restyle and record the anchors they can reach, so
+    // the dirty list covers them unless one fell back to the whole document.
+    if w3cos_dom::stylesheet::has_relational_selectors()
+        && (sheet_changed
+            || cache.relational_fallbacks
+                != crate::dom::with_document(|document| document.relational_fallback_count()))
+    {
         return bail("precondition: relational selectors");
     }
-    let sheet_changed = cache.sheet_generation != w3cos_dom::stylesheet::generation();
     let plan = match plan_splice(cache, dirty) {
         Ok(plan) => plan,
         Err(()) => return bail("no safe subtree root"),
