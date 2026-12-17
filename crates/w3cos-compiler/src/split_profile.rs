@@ -244,14 +244,36 @@ pub fn allocator_dependency(mimalloc: bool) -> &'static str {
 /// =0.1.49, `features = ["v2"]`): `mi_option_abandoned_page_purge` = 12,
 /// `mi_option_purge_delay` = 15. An explicit `MIMALLOC_*` environment
 /// variable still wins, so the defaults can be compared at runtime.
+///
+/// On Linux it also turns transparent huge pages off for the process unless
+/// `MIMALLOC_ALLOW_THP` is set: `mi_option_allow_thp` = 37 stops mimalloc's
+/// `madvise(MADV_HUGEPAGE)` on new spans, and `prctl(PR_SET_THP_DISABLE = 41)`
+/// sets the mm-wide flag that the kernel checks at fault time, so the arena
+/// mimalloc mapped before `main` gets no huge pages either. With THP, whether
+/// the arena got 2 MiB pages depended on free physical memory, so the Code-OSS
+/// peak rss_anon was bimodal (~490 / ~580 MiB); with it off, 4 boots measured
+/// 483.6..489.9 MiB (mean 485.7, sd 2.9) with AnonHugePages 0.
 pub const MIMALLOC_MAIN_PRELUDE: &str = "use libmimalloc_sys as _;
 unsafe extern \"C\" {
     fn mi_option_set(option: i32, value: std::ffi::c_long);
+    #[cfg(target_os = \"linux\")]
+    fn prctl(option: i32, ...) -> i32;
 }
 fn w3cos_tune_allocator() {
     for (option, var, value) in [(15, \"MIMALLOC_PURGE_DELAY\", 0), (12, \"MIMALLOC_ABANDONED_PAGE_PURGE\", 1)] {
         if std::env::var_os(var).is_none() {
             unsafe { mi_option_set(option, value) };
+        }
+    }
+    #[cfg(target_os = \"linux\")]
+    if std::env::var_os(\"MIMALLOC_ALLOW_THP\").is_none() {
+        // mimalloc's allow_thp = 37 stops new madvise(MADV_HUGEPAGE); PR_SET_THP_DISABLE = 41
+        // also stops huge pages in the arena that is already mapped.
+        unsafe {
+            mi_option_set(37, 0);
+            let one: std::ffi::c_ulong = 1;
+            let zero: std::ffi::c_ulong = 0;
+            let _ = prctl(41, one, zero, zero, zero);
         }
     }
 }
@@ -496,6 +518,17 @@ mod tests {
             MIMALLOC_DEPENDENCY.contains("\"v2\""),
             "option ids are v2's"
         );
+    }
+
+    #[test]
+    fn mimalloc_tuning_disables_thp_on_linux_unless_env_overrides() {
+        let prelude = allocator_main_prelude(true);
+        // mimalloc v2 option id: allow_thp = 37; prctl option PR_SET_THP_DISABLE = 41.
+        assert!(prelude.contains("#[cfg(target_os = \"linux\")]"));
+        assert!(prelude.contains("std::env::var_os(\"MIMALLOC_ALLOW_THP\").is_none()"));
+        assert!(prelude.contains("mi_option_set(37, 0)"));
+        assert!(prelude.contains("prctl(41, one, zero, zero, zero)"));
+        assert!(prelude.contains("fn prctl(option: i32, ...) -> i32;"));
     }
 
     use super::*;
