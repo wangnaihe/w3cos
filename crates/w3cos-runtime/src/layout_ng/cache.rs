@@ -52,6 +52,15 @@ struct Pass {
     inline_free: Vec<bool>,
     layouts: Vec<Vec<LayoutEntry>>,
     min_max: Vec<Vec<MinMaxEntry>>,
+    /// Per box, filled on first read: `MARKERS_READ` plus style-marker bits
+    /// (styles do not change within a pass).
+    markers: Vec<u8>,
+    /// Box-tree mode: marker bits read this pass are also kept in the
+    /// patch memo's flag slots (valid until the box is restyled).
+    marker_memo: bool,
+    /// Per box, filled on first read: `MARKERS_READ` plus the summary bits
+    /// of the boxes it is the containing block for (`cb_child_bits`).
+    cb_bits: Vec<u8>,
     /// The boxes holding `layouts` or `min_max` entries, each once (the
     /// rest of both tables is empty).
     touched: Vec<usize>,
@@ -206,34 +215,67 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
             }
         })
     });
-    for index in (0..flat.len()).rev() {
-        let own = match memo.as_mut().map(|m| &mut m.flags[index]) {
-            Some(flags) if *flags & FLAGS_VALID != 0 => *flags,
-            slot => {
-                let (block_dep, inline_dep) = percent_dependence(&flat[index]);
-                let flags = FLAGS_VALID
-                    | super::block::is_author_grid(flat[index].style) as u8
-                    | (block_dep as u8) << 1
-                    | (inline_dep as u8) << 2;
-                if let Some(slot) = slot {
-                    *slot = flags;
-                }
-                flags
+    // Box-tree mode: the subtree bits of the last pass over this tree hold
+    // for every box but the reset ones and their ancestors.
+    if let Some(m) = memo.as_mut()
+        && m.sub.len() == flat.len()
+    {
+        let mut sub = std::mem::take(&mut m.sub);
+        let mut chain = Vec::new();
+        for index in std::mem::take(&mut m.flag_dirty) {
+            let mut at = Some(index);
+            while let Some(i) = at {
+                chain.push(i);
+                at = flat[i].parent;
             }
-        };
-        let mut ok = (own & 1 == 0, own & 2 == 0, own & 4 == 0);
-        let end = flat[index].subtree_end.max(index + 1).min(flat.len());
-        let mut child = index + 1;
-        while child < end {
-            ok.0 &= cacheable[child];
-            ok.1 &= block_free[child];
-            ok.2 &= inline_free[child];
-            child = flat[child].subtree_end.max(child + 1);
         }
-        cacheable[index] = ok.0;
-        block_free[index] = ok.1;
-        inline_free[index] = ok.2;
+        chain.sort_unstable_by(|a, b| b.cmp(a));
+        chain.dedup();
+        for index in chain {
+            let flags = own_flags(flat, index, &mut m.flags[index]);
+            let mut bits = (flags & 1 == 0) as u8 * SUB_CACHEABLE
+                | (flags & 2 == 0) as u8 * SUB_BLOCK_FREE
+                | (flags & 4 == 0) as u8 * SUB_INLINE_FREE;
+            let end = flat[index].subtree_end.max(index + 1).min(flat.len());
+            let mut child = index + 1;
+            while child < end {
+                bits &= sub[child];
+                child = flat[child].subtree_end.max(child + 1);
+            }
+            sub[index] = bits;
+        }
+        for (index, bits) in sub.iter().enumerate() {
+            cacheable[index] = bits & SUB_CACHEABLE != 0;
+            block_free[index] = bits & SUB_BLOCK_FREE != 0;
+            inline_free[index] = bits & SUB_INLINE_FREE != 0;
+        }
+        m.sub = sub;
+    } else {
+        begin_pass_flags(
+            flat,
+            memo.as_mut(),
+            &mut cacheable,
+            &mut block_free,
+            &mut inline_free,
+        );
     }
+    // Box-tree mode: style-marker bits kept since the last pass over this
+    // tree (reset with the box's flags when it is restyled).
+    let marker_memo = memo.is_some() && box_tree_enabled();
+    let markers = match memo.as_ref() {
+        Some(m) if marker_memo => m
+            .flags
+            .iter()
+            .map(|&f| {
+                if f & MEMO_MARKERS_VALID != 0 {
+                    MARKERS_READ | (f >> MEMO_MARKERS_SHIFT) & MEMO_MARKERS_MASK
+                } else {
+                    0
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     if let Some(memo) = memo {
         OWN_MEMO.with(|slot| *slot.borrow_mut() = Some(memo));
     }
@@ -255,11 +297,161 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
             inline_free,
             layouts,
             min_max,
+            markers,
+            marker_memo,
+            cb_bits: Vec::new(),
             touched: Vec::new(),
             fp,
         })
     });
     PassGuard(true)
+}
+
+/// One box's own cache-dependence flags (`FLAGS_VALID` plus grid,
+/// block-percent and inline-percent bits), kept in `slot` once read.
+fn own_flags(flat: &[FlatNodeInfo], index: usize, slot: &mut u8) -> u8 {
+    if *slot & FLAGS_VALID != 0 {
+        return *slot & OWN_FLAG_BITS;
+    }
+    let (block_dep, inline_dep, grid) = percent_dependence(&flat[index]);
+    let flags = FLAGS_VALID | grid as u8 | (block_dep as u8) << 1 | (inline_dep as u8) << 2;
+    *slot = (*slot & !OWN_FLAG_BITS) | flags;
+    flags
+}
+
+/// Subtree cacheability bits of every box, bottom up (also recorded in
+/// the memo, when there is one, for the next pass over the same tree).
+fn begin_pass_flags(
+    flat: &[FlatNodeInfo],
+    mut memo: Option<&mut OwnMemo>,
+    cacheable: &mut [bool],
+    block_free: &mut [bool],
+    inline_free: &mut [bool],
+) {
+    let record = memo
+        .as_ref()
+        .is_some_and(|m| m.flags.len() == flat.len() && box_tree_enabled());
+    let mut sub = if record {
+        vec![0u8; flat.len()]
+    } else {
+        Vec::new()
+    };
+    for index in (0..flat.len()).rev() {
+        let own = match memo.as_mut() {
+            Some(m) if m.flags.len() == flat.len() => own_flags(flat, index, &mut m.flags[index]),
+            _ => own_flags(flat, index, &mut 0),
+        };
+        let mut ok = (own & 1 == 0, own & 2 == 0, own & 4 == 0);
+        let end = flat[index].subtree_end.max(index + 1).min(flat.len());
+        let mut child = index + 1;
+        while child < end {
+            ok.0 &= cacheable[child];
+            ok.1 &= block_free[child];
+            ok.2 &= inline_free[child];
+            child = flat[child].subtree_end.max(child + 1);
+        }
+        cacheable[index] = ok.0;
+        block_free[index] = ok.1;
+        inline_free[index] = ok.2;
+        if record {
+            sub[index] = ok.0 as u8 * SUB_CACHEABLE
+                | ok.1 as u8 * SUB_BLOCK_FREE
+                | ok.2 as u8 * SUB_INLINE_FREE;
+        }
+    }
+    if let Some(m) = memo {
+        m.sub = sub;
+        m.flag_dirty.clear();
+    }
+}
+
+const MARKERS_READ: u8 = 0x80;
+
+thread_local! {
+    /// `cb_child_bits` across passes by subtree fingerprint: the bits read
+    /// only the subtree's styles, which the fingerprint names.
+    static CB_BITS_BY_FP: std::cell::RefCell<w3cos_std::fxhash::FxHashMap<u64, u8>> =
+        Default::default();
+}
+
+/// Summary bits of the boxes `index` is the containing block for (`read`
+/// computes them from their styles, which do not change within a pass),
+/// kept for the rest of the innermost pass over `flat`, and for later
+/// passes under the box's subtree fingerprint.
+pub(super) fn cb_child_bits(flat: &[FlatNodeInfo], index: usize, read: impl FnOnce() -> u8) -> u8 {
+    let same = |p: &&mut Pass| p.flat_ptr == flat.as_ptr() as usize && p.flat_len == flat.len();
+    let hit = PASSES.with(|passes| {
+        let mut passes = passes.borrow_mut();
+        let pass = passes.last_mut().filter(same)?;
+        pass.cb_bits
+            .get(index)
+            .copied()
+            .filter(|b| b & MARKERS_READ != 0)
+    });
+    if let Some(bits) = hit {
+        return bits & !MARKERS_READ;
+    }
+    let fp = pass_fp(flat, index);
+    let kept = fp.and_then(|fp| CB_BITS_BY_FP.with(|kept| kept.borrow().get(&fp).copied()));
+    let bits = match kept {
+        Some(bits) => bits,
+        None => {
+            let bits = read() & !MARKERS_READ;
+            if let Some(fp) = fp {
+                CB_BITS_BY_FP.with(|kept| {
+                    let mut kept = kept.borrow_mut();
+                    if kept.len() > 1 << 16 {
+                        kept.clear();
+                    }
+                    kept.insert(fp, bits);
+                });
+            }
+            bits
+        }
+    };
+    PASSES.with(|passes| {
+        let mut passes = passes.borrow_mut();
+        if let Some(pass) = passes.last_mut().filter(same) {
+            if pass.cb_bits.len() != flat.len() {
+                pass.cb_bits = vec![0; flat.len()];
+            }
+            pass.cb_bits[index] = bits | MARKERS_READ;
+        }
+    });
+    bits
+}
+
+/// Box `index`'s style-marker bits (`read` computes them), kept for the
+/// rest of the innermost pass over `flat`.
+pub(super) fn marker_bits(flat: &[FlatNodeInfo], index: usize, read: impl FnOnce() -> u8) -> u8 {
+    PASSES.with(|passes| {
+        let mut passes = passes.borrow_mut();
+        let Some(pass) = passes
+            .last_mut()
+            .filter(|p| p.flat_ptr == flat.as_ptr() as usize && p.flat_len == flat.len())
+        else {
+            return read();
+        };
+        if pass.markers.len() != flat.len() {
+            pass.markers = vec![0; flat.len()];
+        }
+        let bits = pass.markers[index];
+        if bits & MARKERS_READ != 0 {
+            return bits & !MARKERS_READ;
+        }
+        let bits = read() & !MARKERS_READ;
+        pass.markers[index] = bits | MARKERS_READ;
+        if pass.marker_memo && bits <= MEMO_MARKERS_MASK {
+            OWN_MEMO.with(|memo| {
+                if let Some(m) = memo.borrow_mut().as_mut()
+                    && m.flags.len() == flat.len()
+                {
+                    m.flags[index] |= MEMO_MARKERS_VALID | bits << MEMO_MARKERS_SHIFT;
+                }
+            });
+        }
+        bits
+    })
 }
 
 fn with_pass<R>(flat: &[FlatNodeInfo], index: usize, f: impl FnOnce(&mut Pass) -> R) -> Option<R> {
@@ -419,9 +611,10 @@ const SIZE_FREE_MARKERS: &[&str] = &[
 ];
 
 /// (depends on the block-size percentage basis, depends on the inline-size
-/// percentage basis) for one box. Conservative: anything not known to be
-/// free counts as dependent.
-fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool) {
+/// percentage basis, is an author grid) for one box. Conservative: anything
+/// not known to be free counts as dependent. The grid and lanes markers are
+/// not size-free, so with only size-free markers a grid is `display: grid`.
+fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool, bool) {
     use w3cos_std::style::{Dimension, Display, Position, Spacing, WritingMode};
     let style = info.style;
     let pct = |d: Dimension| matches!(d, Dimension::Percent(_) | Dimension::Calc { .. });
@@ -483,7 +676,12 @@ fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool) {
         || !matches!(style.column_width, Dimension::Auto)
         || !edges_ok(&style.padding)
         || !edges_ok(&style.margin);
-    (block, inline)
+    let grid = if markers_ok {
+        style.display == Display::Grid
+    } else {
+        super::block::is_author_grid(style)
+    };
+    (block, inline, grid)
 }
 
 /// The fingerprint of `index`'s subtree inputs in this top-level pass, if
@@ -577,7 +775,7 @@ fn shift_indices(result: &mut LayoutResult, delta: isize) {
     }
 }
 
-/// Replace the retained results with the ones this top-level pass used.
+/// Keep the results this top-level pass used for the next pass.
 fn retain(pass: &mut Pass) {
     let mut layouts = std::collections::HashMap::new();
     let mut min_max = std::collections::HashMap::new();
@@ -601,9 +799,31 @@ fn retain(pass: &mut Pass) {
             min_max.insert(fp, entries);
         }
     }
-    RETAINED.with(|retained| *retained.borrow_mut() = Retained { layouts, min_max });
+    RETAINED.with(|retained| {
+        let mut retained = retained.borrow_mut();
+        // A pass over a small subtree (a streamed token's splice) adds its
+        // results to the kept ones instead of replacing them, as
+        // `retire_items` does for inline items: the rest of the document's
+        // results stay valid, and dropping them freed the whole document's
+        // fragments on the flush after each paint pass. A pass over the
+        // whole tree used every result the next one can reuse, so it
+        // replaces them. A fingerprint names its inputs, so a kept entry no
+        // box has any more is only unused.
+        let kept = retained.layouts.len() + retained.min_max.len();
+        let fresh = layouts.len() + min_max.len();
+        if pass.flat_len * 4 < kept && kept + fresh <= RETAINED_MERGE_MAX {
+            retained.layouts.extend(layouts);
+            retained.min_max.extend(min_max);
+        } else {
+            *retained = Retained { layouts, min_max };
+        }
+    });
     super::inline::retire_items();
 }
+
+/// Past this many retained entries a small pass replaces them instead of
+/// adding to them (bounds what unused entries can hold on to).
+const RETAINED_MERGE_MAX: usize = 1 << 18;
 
 /// Drop every retained result.
 #[allow(dead_code)]
@@ -620,9 +840,14 @@ fn mix(h: u64, v: u64) -> u64 {
 }
 
 fn hash_bytes(mut h: u64, bytes: &[u8]) -> u64 {
-    for chunk in bytes.chunks(8) {
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        h = mix(h, u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
         let mut word = [0u8; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
+        word[..rest.len()].copy_from_slice(rest);
         h = mix(h, u64::from_le_bytes(word));
     }
     mix(h, bytes.len() as u64)
@@ -663,9 +888,28 @@ struct OwnMemo {
     subtree: Vec<u64>,
     known_sub: Vec<bool>,
     fp: Vec<u64>,
+    /// Box-tree mode: per box, the subtree bits `begin_pass` derived from
+    /// `flags` (`SUB_*`), and the boxes whose `flags` were reset since.
+    sub: Vec<u8>,
+    flag_dirty: Vec<usize>,
+    /// Box-tree patch path: (DOM id, box) for every box whose `host` or
+    /// `owner` is that id, sorted. Built on the second patch over this
+    /// memo (a memo patched once is not worth a sort) and cleared when an
+    /// owner changes; empty means scan every box.
+    by_id: Vec<(u32, u32)>,
+    patches: u32,
 }
 
 const FLAGS_VALID: u8 = 0x80;
+/// The `own_flags` bits of a memo flag slot; the others keep the box's
+/// style-marker bits (`marker_bits`) under `MEMO_MARKERS_VALID`.
+const OWN_FLAG_BITS: u8 = FLAGS_VALID | 7;
+const MEMO_MARKERS_VALID: u8 = 0x40;
+const MEMO_MARKERS_SHIFT: u8 = 3;
+const MEMO_MARKERS_MASK: u8 = 7;
+const SUB_CACHEABLE: u8 = 1;
+const SUB_BLOCK_FREE: u8 = 2;
+const SUB_INLINE_FREE: u8 = 4;
 
 thread_local! {
     static PATCH_HINT: std::cell::Cell<Option<PatchHint>> = const { std::cell::Cell::new(None) };
@@ -797,6 +1041,10 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
             subtree: Vec::new(),
             known_sub: Vec::new(),
             fp: Vec::new(),
+            sub: Vec::new(),
+            flag_dirty: Vec::new(),
+            by_id: Vec::new(),
+            patches: 0,
         };
         for (index, info) in flat.iter().enumerate() {
             let host = host_id(info);
@@ -814,7 +1062,7 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
                 known[index] = m.known[index];
                 next.owner.push(m.owner[index]);
             } else {
-                let (h, ok, owner) = own_input(info, salt, &revision);
+                let (h, ok, owner) = own_input(flat, index, salt, &revision);
                 own[index] = h;
                 known[index] = ok;
                 next.owner.push(owner);
@@ -859,20 +1107,36 @@ pub(crate) fn box_tree_enabled() -> bool {
     })
 }
 
-/// A box's own fingerprint input: (hash, retainable, split-inline owner).
+/// A box's own fingerprint input: (hash, retainable, the node other than
+/// its own whose style revision it reads: a split-inline owner, or the
+/// list item of an outside marker).
 fn own_input(
-    info: &FlatNodeInfo,
+    flat: &[FlatNodeInfo],
+    index: usize,
     salt: u64,
     revision: &impl Fn(u32) -> u64,
 ) -> (u64, bool, Option<u32>) {
+    let info = &flat[index];
     let mut h = salt;
     let mut ok = true;
-    let owner = info
-        .style
-        .custom_properties
-        .as_ref()
+    let properties = info.style.custom_properties.as_ref();
+    let owner = properties
         .and_then(|p| p.get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER))
-        .and_then(|v| v.parse::<u32>().ok());
+        .and_then(|v| v.parse::<u32>().ok())
+        .or_else(|| {
+            // An outside `::marker` box has no node of its own. Its style is
+            // generated from its list item's computed style and the
+            // `list-style` declarations the item's style revision tracks
+            // (an ancestor's style edit invalidates the item's subtree).
+            let kind = properties?.get("--w3cos-internal-outside-list-marker")?;
+            if host_id(info).is_some()
+                || !matches!(info.kind, w3cos_std::ComponentKind::Box)
+                || kind == "image"
+            {
+                return None;
+            }
+            host_id(&flat[info.parent?])
+        });
     // Replaced and form content reads state no style revision
     // tracks (an image's natural size arrives when it decodes).
     if !matches!(
@@ -905,7 +1169,7 @@ fn own_input(
     h = mix(h, style.float as u64);
     h = mix(h, {
         use std::hash::{Hash, Hasher};
-        let mut kind = std::collections::hash_map::DefaultHasher::new();
+        let mut kind = w3cos_std::fxhash::FxHasher::default();
         std::mem::discriminant(info.kind).hash(&mut kind);
         kind.finish()
     });
@@ -992,20 +1256,52 @@ fn patch_fingerprints(
 ) -> Vec<u64> {
     let mut dirty = Vec::new();
     if !ids.is_empty() {
-        for index in 0..flat.len() {
-            if m.host[index].is_some_and(|id| ids.contains(&id))
-                || m.owner[index].is_some_and(|id| ids.contains(&id))
-            {
-                dirty.push(index);
+        if m.by_id.is_empty() && m.patches > 0 {
+            m.by_id = by_id_index(&m.host, &m.owner);
+        }
+        m.patches = m.patches.saturating_add(1);
+        if m.by_id.is_empty() {
+            for index in 0..flat.len() {
+                if m.host[index].is_some_and(|id| ids.contains(&id))
+                    || m.owner[index].is_some_and(|id| ids.contains(&id))
+                {
+                    dirty.push(index);
+                }
             }
+        } else {
+            for &id in ids {
+                let start = m.by_id.partition_point(|&(key, _)| key < id);
+                dirty.extend(
+                    m.by_id[start..]
+                        .iter()
+                        .take_while(|&&(key, _)| key == id)
+                        .map(|&(_, index)| index as usize),
+                );
+            }
+            // The scan's order: ascending, each box once.
+            dirty.sort_unstable();
+            dirty.dedup();
+            debug_assert_eq!(
+                dirty,
+                (0..flat.len())
+                    .filter(|&i| {
+                        m.host[i].is_some_and(|id| ids.contains(&id))
+                            || m.owner[i].is_some_and(|id| ids.contains(&id))
+                    })
+                    .collect::<Vec<_>>()
+            );
         }
     }
     let mut chain = Vec::new();
     let mut refresh = Vec::new();
     for &index in &dirty {
-        let (h, ok, owner) = own_input(&flat[index], salt, revision);
+        let (h, ok, owner) = own_input(flat, index, salt, revision);
+        if m.owner[index] != owner {
+            m.by_id.clear();
+        }
         m.owner[index] = owner;
         m.flags[index] = 0;
+        m.flag_dirty.push(index);
         if m.own[index] == h && m.known[index] == ok {
             continue;
         }
@@ -1037,6 +1333,24 @@ fn patch_fingerprints(
     m.fp.clone()
 }
 
+/// `OwnMemo::by_id` for these per-box ids.
+fn by_id_index(host: &[Option<u32>], owner: &[Option<u32>]) -> Vec<(u32, u32)> {
+    let mut by_id = Vec::with_capacity(host.len());
+    for (index, (host, owner)) in host.iter().zip(owner).enumerate() {
+        let index = index as u32;
+        if let Some(id) = *host {
+            by_id.push((id, index));
+        }
+        if let Some(id) = *owner
+            && *owner != *host
+        {
+            by_id.push((id, index));
+        }
+    }
+    by_id.sort_unstable();
+    by_id
+}
+
 thread_local! {
     /// Fingerprints computed by the eligibility walk for the flat tree that
     /// `begin_pass` lays out next: (flat pointer, length, fingerprints).
@@ -1044,6 +1358,12 @@ thread_local! {
     /// Fingerprints of block-level subtrees the last fully supported
     /// eligibility walk accepted.
     static SUPPORTED: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
+}
+
+/// Drop fingerprints a walk left for a pass that never began (a flat tree
+/// kept across flushes would otherwise match them by address).
+pub(super) fn forget_walk_fingerprints() {
+    LAST_FP.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn take_fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
@@ -1074,6 +1394,9 @@ pub(super) fn unsupported_tree_retained(
     let mut index = 0;
     // Block-level boxes this walk checked itself (not skipped as accepted).
     let mut walked = Vec::new();
+    // `node_reason` reads subtree fingerprints through `walk_fingerprint`.
+    let fp_slot = WalkFingerprints::install(flat, fp);
+    let fp = &fp_slot;
     while index < flat.len() {
         let info = &flat[index];
         let end = info.subtree_end.max(index + 1);
@@ -1117,6 +1440,93 @@ pub(super) fn unsupported_tree_retained(
         }
         SUPPORTED.with(|set| *set.borrow_mut() = now);
     }
+    let fp = fp_slot.take();
     LAST_FP.with(|slot| *slot.borrow_mut() = Some((flat.as_ptr() as usize, flat.len(), fp)));
     Some(reason)
+}
+
+thread_local! {
+    /// The fingerprints of the flat tree an eligibility walk is checking.
+    static WALK_FP: RefCell<Option<(usize, usize, std::rc::Rc<Vec<u64>>)>> =
+        const { RefCell::new(None) };
+    /// Subtree fingerprints known to hold no rendered float.
+    static FLOAT_FREE: RefCell<std::collections::HashSet<u64, w3cos_std::fxhash::FxBuildHasher>> =
+        RefCell::new(Default::default());
+}
+
+/// The walk's fingerprints, published to `walk_fingerprint` while it lives.
+struct WalkFingerprints(std::rc::Rc<Vec<u64>>);
+
+impl WalkFingerprints {
+    fn install(flat: &[FlatNodeInfo], fp: Vec<u64>) -> Self {
+        let fp = std::rc::Rc::new(fp);
+        WALK_FP.with(|slot| {
+            *slot.borrow_mut() = Some((flat.as_ptr() as usize, flat.len(), fp.clone()))
+        });
+        Self(fp)
+    }
+
+    fn take(self) -> Vec<u64> {
+        WALK_FP.with(|slot| *slot.borrow_mut() = None);
+        let mut this = self;
+        let fp = std::mem::take(&mut this.0);
+        std::rc::Rc::try_unwrap(fp).unwrap_or_else(|fp| (*fp).clone())
+    }
+}
+
+impl std::ops::Deref for WalkFingerprints {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        &self.0
+    }
+}
+
+impl Drop for WalkFingerprints {
+    fn drop(&mut self) {
+        WALK_FP.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+    }
+}
+
+/// Box `index`'s subtree fingerprint during an eligibility walk over
+/// `flat` (it names every input of the subtree, its floats included).
+fn walk_fingerprint(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
+    WALK_FP.with(|slot| {
+        let slot = slot.borrow();
+        let (ptr, len, fp) = slot.as_ref()?;
+        (*ptr == flat.as_ptr() as usize && *len == flat.len())
+            .then(|| fp.get(index).copied())
+            .flatten()
+            .filter(|fp| *fp != 0)
+    })
+}
+
+/// `scan(flat, index)` (whether the subtree holds a rendered float),
+/// remembered by subtree fingerprint across eligibility walks: a retained
+/// walk re-checks an ancestor flex container whose items did not change.
+pub(super) fn subtree_has_float(
+    flat: &[FlatNodeInfo],
+    index: usize,
+    scan: impl FnOnce() -> bool,
+) -> bool {
+    let fp = walk_fingerprint(flat, index);
+    if let Some(fp) = fp
+        && FLOAT_FREE.with(|set| set.borrow().contains(&fp))
+    {
+        return false;
+    }
+    let has = scan();
+    if !has && let Some(fp) = fp {
+        FLOAT_FREE.with(|set| {
+            let mut set = set.borrow_mut();
+            if set.len() > 2 * flat.len() + 1024 {
+                set.clear();
+            }
+            set.insert(fp);
+        });
+    }
+    has
 }

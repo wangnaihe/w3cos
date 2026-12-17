@@ -45,7 +45,7 @@ fn has_marker(style: &Style, key: &str) -> bool {
     style
         .custom_properties
         .as_ref()
-        .is_some_and(|props| props.contains_key(key))
+        .is_some_and(|props| props.may_contain(key) && props.contains_key(key))
 }
 
 pub(super) const IFC_MARKER: &str = "--w3cos-internal-inline-formatting-context";
@@ -822,6 +822,18 @@ fn fallback_grows_line(content: &str, style: &Style) -> bool {
         if !latin1(&shaped) {
             return crate::render_skia::text_fallback_grows_normal_line(&shaped, style);
         }
+    }
+    let _ = (content, style);
+    false
+}
+
+/// Whether `fallback_grows_line` can hold for any range of `content`: it
+/// is false for Latin-1 text and for a set line height, so a text item
+/// with neither needs no per-line fallback check.
+fn may_fallback_grow(content: &str, style: &Style) -> bool {
+    #[cfg(feature = "skia")]
+    if style.line_height_is_normal {
+        return !latin1(&content.replace('\t', ""));
     }
     let _ = (content, style);
     false
@@ -1769,14 +1781,119 @@ thread_local! {
     static ITEMS: std::cell::RefCell<[ItemsByFp; 2]> = Default::default();
 }
 
-type ItemsByFp = w3cos_std::fxhash::FxHashMap<u64, (usize, std::rc::Rc<Vec<InlineItem>>)>;
+type ItemsByFp =
+    w3cos_std::fxhash::FxHashMap<u64, (usize, std::rc::Rc<Vec<InlineItem>>, std::rc::Rc<Prelude>)>;
+
+/// The IFC's inline structure (NGInlineNode CollectInlines): its leaves,
+/// the inline boxes opened before / closed after each, and each leaf's
+/// top/bottom-aligned root and vertical-align parent. Like the items it
+/// depends only on the subtree, so a kept IFC reuses it.
+struct Prelude {
+    entry_count: usize,
+    children: Vec<usize>,
+    opens: Vec<Vec<usize>>,
+    closes: Vec<Vec<usize>>,
+    aligned: Vec<Option<(usize, bool)>>,
+    parents: Vec<Option<usize>>,
+    /// A leaf placed in visual order (bidi fragments).
+    fragments: bool,
+    /// A text leaf holding a tab.
+    any_tab: bool,
+}
+
+impl Prelude {
+    fn build(flat: &[FlatNodeInfo], index: usize) -> Option<Self> {
+        let entries = collect_inlines(flat, index);
+        let children: Vec<usize> = entries
+            .iter()
+            .filter_map(|e| match *e {
+                InlineEntry::Leaf(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        // Each leaf's open tags before it (outer first) and close tags after
+        // it (inner first).
+        let mut opens: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
+        let mut closes: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
+        let mut aligned: Vec<Option<(usize, bool)>> = vec![None; children.len()];
+        // Each leaf's innermost inline box (its vertical-align parent).
+        let mut parents: Vec<Option<usize>> = vec![None; children.len()];
+        let mut leaf = 0;
+        let mut pending = Vec::new();
+        let mut stack: Vec<usize> = Vec::new();
+        for entry in &entries {
+            match *entry {
+                InlineEntry::Open(b) => {
+                    pending.push(b);
+                    stack.push(b);
+                }
+                InlineEntry::Leaf(c) => {
+                    opens[leaf] = std::mem::take(&mut pending);
+                    parents[leaf] = stack.last().copied();
+                    aligned[leaf] = stack
+                        .iter()
+                        .chain(std::iter::once(&c))
+                        .find_map(|&n| line_relative_align(flat[n].style).map(|top| (n, top)));
+                    leaf += 1;
+                }
+                InlineEntry::Close(b) => {
+                    if leaf == 0 {
+                        return super::bail("inline-empty-box");
+                    }
+                    closes[leaf - 1].push(b);
+                    stack.pop();
+                }
+            }
+        }
+        if !pending.is_empty() {
+            return super::bail("inline-unclosed");
+        }
+        let fragments = children.iter().any(|&c| bidi_fragment(flat[c].style));
+        let any_tab = children.iter().any(
+            |&c| matches!(&flat[c].kind, ComponentKind::Text { content } if content.contains('\t')),
+        );
+        Some(Self {
+            entry_count: entries.len(),
+            fragments,
+            any_tab,
+            children,
+            opens,
+            closes,
+            aligned,
+            parents,
+        })
+    }
+
+    /// The same structure with every flat index moved by `delta`.
+    fn moved(&self, delta: isize) -> Self {
+        let m = |i: usize| (i as isize + delta) as usize;
+        let ms = |v: &Vec<usize>| v.iter().map(|&i| m(i)).collect::<Vec<_>>();
+        Self {
+            entry_count: self.entry_count,
+            children: ms(&self.children),
+            opens: self.opens.iter().map(ms).collect(),
+            closes: self.closes.iter().map(ms).collect(),
+            aligned: self
+                .aligned
+                .iter()
+                .map(|a| a.map(|(n, t)| (m(n), t)))
+                .collect(),
+            parents: self.parents.iter().map(|p| p.map(m)).collect(),
+            fragments: self.fragments,
+            any_tab: self.any_tab,
+        }
+    }
+}
 
 /// The items an IFC with fingerprint `fp` had, moved to flat `index`.
-fn reuse_items(fp: u64, index: usize) -> Option<Vec<InlineItem>> {
+fn reuse_items(
+    fp: u64,
+    index: usize,
+) -> Option<(std::rc::Rc<Vec<InlineItem>>, std::rc::Rc<Prelude>)> {
     ITEMS.with(|items| {
         let mut items = items.borrow_mut();
         let [current, last] = &mut *items;
-        let (base, kept) = match current.get(&fp) {
+        let (base, kept, prelude) = match current.get(&fp) {
             Some(entry) => entry.clone(),
             None => {
                 let entry = last.get(&fp)?.clone();
@@ -1784,9 +1901,13 @@ fn reuse_items(fp: u64, index: usize) -> Option<Vec<InlineItem>> {
                 entry
             }
         };
-        let mut kept = (*kept).clone();
         let delta = index as isize - base as isize;
-        if delta != 0 {
+        if delta == 0 {
+            // Same position: share the kept list (copied on first split).
+            return Some((kept, prelude));
+        }
+        let mut kept = (*kept).clone();
+        {
             let moved = |i: usize| (i as isize + delta) as usize;
             for item in &mut kept {
                 item.index = moved(item.index);
@@ -1795,17 +1916,25 @@ fn reuse_items(fp: u64, index: usize) -> Option<Vec<InlineItem>> {
                 }
             }
         }
-        Some(kept)
+        Some((
+            std::rc::Rc::new(kept),
+            std::rc::Rc::new(prelude.moved(delta)),
+        ))
     })
 }
 
-fn keep_items(fp: u64, index: usize, kept: &[InlineItem]) {
+fn keep_items(
+    fp: u64,
+    index: usize,
+    kept: &std::rc::Rc<Vec<InlineItem>>,
+    prelude: &std::rc::Rc<Prelude>,
+) {
     ITEMS.with(|items| {
         let mut items = items.borrow_mut();
         if items[0].len() > 1 << 16 {
             items[0].clear();
         }
-        items[0].insert(fp, (index, std::rc::Rc::new(kept.to_vec())));
+        items[0].insert(fp, (index, kept.clone(), prelude.clone()));
     });
 }
 
@@ -1870,7 +1999,7 @@ struct InlineItem {
     internal_break: bool,
     /// An atomic inline: its laid-out fragment and inline-start / block-
     /// start margins (the item's advance and metrics are its margin box).
-    atomic: Option<(BoxFragment, f32, f32)>,
+    atomic: Option<Box<(BoxFragment, f32, f32)>>,
     /// Resolved bidi level and trailing-space level change (LeafLevel).
     bidi: LeafLevel,
     /// Baseline shift (down) from vertical-align: middle.
@@ -1879,6 +2008,11 @@ struct InlineItem {
     descent: f32,
     content_ascent: f32,
     font_height: f32,
+    /// `fallback_grows_line` can hold for some range of the item's text
+    /// (a non-Latin-1 character under `line-height: normal`), so placing
+    /// a piece of it reads its fallback metrics; fixed when the item is
+    /// built and kept with the reused items.
+    may_fallback: bool,
 }
 
 /// A soft-wrap opportunity inside the item's non-space core: the engine's
@@ -1965,16 +2099,14 @@ fn same_font(a: &Style, b: &Style) -> bool {
 /// Shaping identity of a word piece: pieces of one authored text node with
 /// the same font are shaped as one run.
 fn same_run(a: &Style, b: &Style) -> bool {
-    let source = |s: &Style| {
+    fn source(s: &Style) -> Option<&str> {
         s.custom_properties
             .as_ref()
             .and_then(|p| p.get(w3cos_std::inline_text::SOURCE_RUN))
-            .map(str::to_owned)
-    };
+    }
     // An inline box edge ends the shaping run (its item starts or ends a
     // box fragment).
-    source(a).is_some()
-        && source(a) == source(b)
+    source(a).is_some_and(|run| source(b) == Some(run))
         && zero_edges(a)
         && zero_edges(b)
         && a.font_family == b.font_family
@@ -2564,9 +2696,12 @@ fn align_offset_by(style: &Style, align: TextAlign, free: f32) -> f32 {
 
 /// Result of laying out an inline formatting context: content-box height
 /// and the text fragments with offsets from the content-box origin.
+#[derive(Clone)]
 pub(super) struct InlineResult {
     pub height: f32,
-    pub children: Vec<(f32, f32, BoxFragment)>,
+    /// Shared like any fragment list: a reused line layout hands out the
+    /// same list, and a container that adds no offset adopts it as is.
+    pub children: super::FragmentChildren,
     /// The last line box's baseline from the content-box top.
     pub last_baseline: LastBaseline,
     /// The first line box's baseline from the content-box top.
@@ -2665,11 +2800,133 @@ fn paragraph_height(
     }
 }
 
+/// A run's max-content inline size is remembered by value across layouts
+/// (Blink keeps it with the run's shape result): a box relaid out at a new
+/// width, or restyled without a font change, does not re-measure its text.
+/// A run in the host face is keyed by exactly what measuring it reads (its
+/// text, font size and face); any other run by its text and whole style.
+/// Both are dropped when the registered fonts change.
+struct ContentWidthMemo {
+    fonts: u64,
+    entries: usize,
+    plain: w3cos_std::fxhash::FxHashMap<u64, Vec<(Box<str>, u32, usize, f32)>>,
+    styled: w3cos_std::fxhash::FxHashMap<u64, Vec<(Box<str>, Style, f32)>>,
+}
+
+thread_local! {
+    static CONTENT_WIDTHS: std::cell::RefCell<Option<ContentWidthMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Styled runs shorter than this are measured directly (comparing whole
+/// styles costs about as much as measuring a few characters).
+const CONTENT_WIDTH_MEMO_MIN_LEN: usize = 24;
+const CONTENT_WIDTH_MEMO_MAX: usize = 16_384;
+
+fn content_hash(content: &str, font_size: f32) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    hasher.write(content.as_bytes());
+    hasher.write_u32(font_size.to_bits());
+    hasher.finish()
+}
+
+/// Run `f` on the memo for the current fonts (emptied when they changed or
+/// it is full).
+fn with_content_widths<R>(fonts: u64, f: impl FnOnce(&mut ContentWidthMemo) -> R) -> R {
+    CONTENT_WIDTHS.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let memo = memo.get_or_insert_with(|| ContentWidthMemo {
+            fonts,
+            entries: 0,
+            plain: Default::default(),
+            styled: Default::default(),
+        });
+        if memo.fonts != fonts || memo.entries >= CONTENT_WIDTH_MEMO_MAX {
+            memo.fonts = fonts;
+            memo.entries = 0;
+            memo.plain.clear();
+            memo.styled.clear();
+        }
+        f(memo)
+    })
+}
+
 /// Unwrapped max-content inline size. With Skia, `text_intrinsic_size` is
 /// that size. Without Skia it wraps at 360px and returns the longest line,
 /// so a paragraph wider than 360px but narrower than the available width
 /// (the runtime-bench text edit) was treated as one line.
 fn max_content_width(content: &str, style: &Style) -> f32 {
+    #[cfg(not(feature = "skia"))]
+    if style.font_family.is_none() {
+        return plain_max_content_width(content, style);
+    }
+    if content.len() < CONTENT_WIDTH_MEMO_MIN_LEN {
+        return measure_max_content_width(content, style);
+    }
+    let fonts = crate::font_face::FontRegistry::global().revision();
+    let hash = content_hash(content, style.font_size);
+    let hit = with_content_widths(fonts, |memo| {
+        memo.styled
+            .get(&hash)?
+            .iter()
+            .find(|(text, run_style, _)| &**text == content && run_style == style)
+            .map(|(_, _, width)| *width)
+    });
+    if let Some(width) = hit {
+        return width;
+    }
+    let width = measure_max_content_width(content, style);
+    with_content_widths(fonts, |memo| {
+        memo.styled
+            .entry(hash)
+            .or_default()
+            .push((content.into(), style.clone(), width));
+        memo.entries += 1;
+    });
+    width
+}
+
+/// `measure_max_content_width` of a run without a named family: the sum of
+/// its characters' advances in its face at its font size, plus its inline
+/// padding.
+#[cfg(not(feature = "skia"))]
+fn plain_max_content_width(content: &str, style: &Style) -> f32 {
+    let padding = style.padding_lengths();
+    let registered = crate::layout::registered_style_font(style);
+    let host;
+    let font = if let Some(face) = registered.as_ref() {
+        face.as_ref()
+    } else {
+        host = crate::layout::layout_font();
+        host
+    };
+    let face = font as *const fontdue::Font as usize;
+    let size = style.font_size.to_bits();
+    let fonts = crate::font_face::FontRegistry::global().revision();
+    let hash = content_hash(content, style.font_size);
+    let hit = with_content_widths(fonts, |memo| {
+        memo.plain
+            .get(&hash)?
+            .iter()
+            .find(|(text, at, at_face, _)| *at == size && *at_face == face && &**text == content)
+            .map(|(_, _, _, inner)| *inner)
+    });
+    let inner = hit.unwrap_or_else(|| {
+        let inner = crate::text_layout::measure_text_width_font(content, style.font_size, font);
+        with_content_widths(fonts, |memo| {
+            memo.plain
+                .entry(hash)
+                .or_default()
+                .push((content.into(), size, face, inner));
+            memo.entries += 1;
+        });
+        inner
+    });
+    crate::text_layout::inline_layout_advance(inner.max(0.0)) + padding.left + padding.right
+}
+
+fn measure_max_content_width(content: &str, style: &Style) -> f32 {
     #[cfg(feature = "skia")]
     {
         text_intrinsic_size(content, style).0
@@ -2815,8 +3072,21 @@ pub(super) fn layout_inline_beside(
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<InlineResult> {
-    let mut result = layout_lines(flat, index, space, floats)?;
-    relative_inline_offsets(flat, index, space, &mut result.children);
+    let (mut result, has_relative) = layout_lines(flat, index, space, floats)?;
+    if has_relative {
+        relative_inline_offsets(flat, index, space, &mut result.children);
+    } else {
+        // No relatively positioned box below the container: every offset
+        // is +0.0, which only turns a -0.0 coordinate into +0.0.
+        for i in 0..result.children.len() {
+            let (x, y, _) = result.children[i];
+            if x.to_bits() == (-0.0f32).to_bits() || y.to_bits() == (-0.0f32).to_bits() {
+                let placed = &mut result.children[i];
+                placed.0 = x + 0.0;
+                placed.1 = y + 0.0;
+            }
+        }
+    }
     Some(result)
 }
 
@@ -2831,7 +3101,7 @@ fn relative_inline_offsets(
     flat: &[FlatNodeInfo],
     container: usize,
     space: &ConstraintSpace,
-    children: &mut [(f32, f32, BoxFragment)],
+    children: &mut super::FragmentChildren,
 ) {
     let offset_of = |mut node: usize| {
         let (mut dx, mut dy) = (0.0f32, 0.0f32);
@@ -2849,14 +3119,36 @@ fn relative_inline_offsets(
         }
         (dx, dy)
     };
-    for (x, y, fragment) in children.iter_mut() {
+    // Only a fragment whose position changes (bit for bit) unshares the
+    // list.
+    for i in 0..children.len() {
+        let (x, y, ref fragment) = children[i];
         let (dx, dy) = offset_of(fragment.index);
-        *x += dx;
-        *y += dy;
+        let (nx, ny) = (x + dx, y + dy);
+        if nx.to_bits() != x.to_bits() || ny.to_bits() != y.to_bits() {
+            let placed = &mut children[i];
+            placed.0 = nx;
+            placed.1 = ny;
+        }
     }
 }
 
+/// The IFC's line layout, and whether a relatively positioned box sits
+/// below the container.
 fn layout_lines(
+    flat: &[FlatNodeInfo],
+    index: usize,
+    space: &ConstraintSpace,
+    floats: Option<LineFloats>,
+) -> Option<(InlineResult, bool)> {
+    let result = layout_lines_uncached(flat, index, space, floats)?;
+    let has_relative = flat[index + 1..flat[index].subtree_end.max(index + 1).min(flat.len())]
+        .iter()
+        .any(|node| node.style.position == Position::Relative);
+    Some((result, has_relative))
+}
+
+fn layout_lines_uncached(
     flat: &[FlatNodeInfo],
     index: usize,
     space: &ConstraintSpace,
@@ -2865,54 +3157,27 @@ fn layout_lines(
     let available = space.available_inline;
     let container = flat[index].style;
     let quirks = quirks_mode(flat);
-    let entries = collect_inlines(flat, index);
-    let children: Vec<usize> = entries
-        .iter()
-        .filter_map(|e| match *e {
-            InlineEntry::Leaf(c) => Some(c),
-            _ => None,
-        })
-        .collect();
-    let has_boxes = children.len() != entries.len();
-    // Each leaf's open tags before it (outer first) and close tags after it
-    // (inner first).
-    let mut opens: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
-    let mut closes: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
-    let mut aligned: Vec<Option<(usize, bool)>> = vec![None; children.len()];
-    // Each leaf's innermost inline box (its vertical-align parent).
-    let mut parents: Vec<Option<usize>> = vec![None; children.len()];
-    {
-        let mut leaf = 0;
-        let mut pending = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
-        for entry in &entries {
-            match *entry {
-                InlineEntry::Open(b) => {
-                    pending.push(b);
-                    stack.push(b);
-                }
-                InlineEntry::Leaf(c) => {
-                    opens[leaf] = std::mem::take(&mut pending);
-                    parents[leaf] = stack.last().copied();
-                    aligned[leaf] = stack
-                        .iter()
-                        .chain(std::iter::once(&c))
-                        .find_map(|&n| line_relative_align(flat[n].style).map(|top| (n, top)));
-                    leaf += 1;
-                }
-                InlineEntry::Close(b) => {
-                    if leaf == 0 {
-                        return super::bail("inline-empty-box");
-                    }
-                    closes[leaf - 1].push(b);
-                    stack.pop();
-                }
-            }
-        }
-        if !pending.is_empty() {
-            return super::bail("inline-unclosed");
-        }
-    }
+    // NGInlineNodeData: the IFC's items and inline structure depend on its
+    // content and styles, not on the space it is laid out in (atomic
+    // inlines aside), so a box whose subtree inputs are unchanged reuses
+    // them and only breaks lines again (a resize).
+    let fp = super::cache::retained_fp(flat, index);
+    let reused = fp.and_then(|fp| reuse_items(fp, index));
+    let prelude = match &reused {
+        Some((_, prelude)) => prelude.clone(),
+        None => std::rc::Rc::new(Prelude::build(flat, index)?),
+    };
+    let Prelude {
+        entry_count,
+        ref children,
+        ref opens,
+        ref closes,
+        ref aligned,
+        ref parents,
+        fragments,
+        any_tab,
+    } = *prelude;
+    let has_boxes = children.len() != entry_count;
     let start_edges = |boxes: &[usize]| -> f32 {
         boxes
             .iter()
@@ -2972,7 +3237,8 @@ fn layout_lines(
                     height: rect_height,
                     children: Default::default(),
                 },
-            )],
+            )]
+            .into(),
         });
     }
 
@@ -3040,7 +3306,7 @@ fn layout_lines(
                     max_line_width: 0.0,
                     last_baseline: LastBaseline::NoLines,
                     first_baseline: LastBaseline::NoLines,
-                    children: Vec::new(),
+                    children: Default::default(),
                 });
             }
             let ellipsis = text_intrinsic_size("\u{2026}", style).0;
@@ -3090,7 +3356,7 @@ fn layout_lines(
                 max_line_width: widest,
                 last_baseline: LastBaseline::At(ascent + single * (n - 1) as f32),
                 first_baseline: LastBaseline::At(ascent),
-                children: pieces,
+                children: pieces.into(),
             });
         }
         let lines = line_count as f32;
@@ -3118,7 +3384,8 @@ fn layout_lines(
                     height: inline_font_height(style),
                     children: Default::default(),
                 },
-            )],
+            )]
+            .into(),
         });
     }
 
@@ -3130,7 +3397,6 @@ fn layout_lines(
     // script gate rejects, resolves to level 0 throughout).
     // Visual-order fragments are placed in the given order (one line per
     // estimated line: a soft wrap here falls back below).
-    let fragments = children.iter().any(|&c| bidi_fragment(flat[c].style));
     let levels = if container.direction == TextDirection::Rtl && !fragments {
         leaf_bidi_levels(flat, &children, container).ok()?
     } else {
@@ -3142,13 +3408,7 @@ fn layout_lines(
     }
     // CollectInlines: group word pieces into authored runs and shape each
     // run once.
-    // NGInlineNodeData: the IFC's items depend on its content and styles,
-    // not on the space it is laid out in (atomic inlines aside), so a box
-    // whose subtree inputs are unchanged reuses them and only breaks lines
-    // again (a resize).
-    let fp = super::cache::retained_fp(flat, index);
-    let reused = fp.and_then(|fp| reuse_items(fp, index));
-    let mut items = if let Some(items) = reused {
+    let mut items = if let Some((items, _)) = reused {
         items
     } else {
         let mut items: Vec<InlineItem> = Vec::with_capacity(children.len());
@@ -3249,13 +3509,14 @@ fn layout_lines(
                     box_end,
                     aligned: aligned[k],
                     internal_break: false,
-                    atomic: Some((result.fragment, margin[3], margin[0])),
+                    atomic: Some(Box::new((result.fragment, margin[3], margin[0]))),
                     bidi: levels[k],
                     shift,
                     ascent,
                     descent: height - ascent,
                     content_ascent: 0.0,
                     font_height: 0.0,
+                    may_fallback: false,
                 });
                 run += 1;
                 start += 1;
@@ -3373,6 +3634,7 @@ fn layout_lines(
                     descent: height - baseline,
                     content_ascent: inline_font_content_ascent(style),
                     font_height: inline_font_height(style),
+                    may_fallback: may_fallback_grow(content, style),
                 });
                 if content != FORCED_BREAK && content.contains('\u{2028}') {
                     let whole = items.pop().expect("just pushed");
@@ -3384,10 +3646,11 @@ fn layout_lines(
         }
 
         mark_hanging_last(flat, &mut items);
+        let items = std::rc::Rc::new(items);
         if let Some(fp) = fp
             && items.iter().all(|item| item.atomic.is_none())
         {
-            keep_items(fp, index, &items);
+            keep_items(fp, index, &items, &prelude);
         }
         items
     };
@@ -3459,8 +3722,9 @@ fn layout_lines(
                 line_width_of(&probe) <= available + EPSILON
             });
             if let Some((a, b)) = split {
-                items[i] = a;
-                items.insert(i + 1, b);
+                let list = std::rc::Rc::make_mut(&mut items);
+                list[i] = a;
+                list.insert(i + 1, b);
                 items_generation += 1;
                 current.push(i);
                 lines.push(std::mem::take(&mut current));
@@ -3568,8 +3832,9 @@ fn layout_lines(
             // The line ends inside current[p]; its rest and the items after
             // it start the next line, which retries the overflowing item.
             let k = current[p];
-            items[k] = a;
-            items.insert(k + 1, b);
+            let list = std::rc::Rc::make_mut(&mut items);
+            list[k] = a;
+            list.insert(k + 1, b);
             items_generation += 1;
             let rest: Vec<usize> = std::iter::once(k + 1)
                 .chain(current[p + 1..].iter().map(|&r| r + 1))
@@ -3625,8 +3890,9 @@ fn layout_lines(
         matches!(&flat[items[*i].index].kind, ComponentKind::Text { content }
             if content.contains('\t'))
     };
-    if lines.iter().skip(1).flatten().any(has_tab)
-        || (floats.is_some() && lines.iter().flatten().any(has_tab))
+    if any_tab
+        && (lines.iter().skip(1).flatten().any(has_tab)
+            || (floats.is_some() && lines.iter().flatten().any(has_tab)))
     {
         return super::bail("text:tab-wrapped");
     }
@@ -3940,15 +4206,18 @@ fn layout_lines(
     let mut top = 0.0f32;
     let mut first_line_baseline = None;
     let mut last_line_baseline = None;
-    let mut out = Vec::with_capacity(items.len() + entries.len() - children.len());
+    let mut out = Vec::with_capacity(items.len() + entry_count - children.len());
     // (line, inline offset, width, baseline) of each placed item.
     // Keyed by leaf position: the first piece of a split leaf opens its
     // boxes, the last one closes them.
-    let mut placed: Vec<Option<(usize, f32, f32, f32)>> = vec![None; opens.len()];
-    let mut placed_last: Vec<Option<(usize, f32, f32, f32)>> = vec![None; opens.len()];
+    // (Only inline boxes read the placements.)
+    let slots = if has_boxes { opens.len() } else { 0 };
+    let mut placed: Vec<Option<(usize, f32, f32, f32)>> = vec![None; slots];
+    let mut placed_last: Vec<Option<(usize, f32, f32, f32)>> = vec![None; slots];
     // Every placed piece as (leaf position, line, offset, width, baseline):
     // a box split across lines spans the pieces of its leaves per line.
-    let mut placed_all: Vec<(usize, usize, f32, f32, f32)> = Vec::new();
+    let mut placed_all: Vec<(usize, usize, f32, f32, f32)> =
+        Vec::with_capacity(if has_boxes { items.len() } else { 0 });
     let lines_used = built.len();
     for (line_index, line) in built.into_iter().enumerate() {
         if floats.is_some() {
@@ -4000,13 +4269,15 @@ fn layout_lines(
                 continue;
             }
             let at = Some((line_index, offset + x, width, baseline));
-            placed[item.pos] = placed[item.pos].or(at);
-            placed_last[item.pos] = at;
-            placed_all.push((item.pos, line_index, offset + x, width, baseline));
+            if has_boxes {
+                placed[item.pos] = placed[item.pos].or(at);
+                placed_last[item.pos] = at;
+                placed_all.push((item.pos, line_index, offset + x, width, baseline));
+            }
             // The item's own baseline after its vertical-align shift (the
             // enclosing boxes stay on the unshifted one).
             let baseline = baseline + item.shift;
-            if let Some((fragment, margin_start, margin_top)) = &item.atomic {
+            if let Some((fragment, margin_start, margin_top)) = item.atomic.as_deref() {
                 out.push((
                     offset + x + item.box_start + margin_start,
                     baseline - item.ascent + margin_top,
@@ -4023,30 +4294,42 @@ fn layout_lines(
             // face grows a line-height: normal line, the rect is that line
             // box (NGLineHeightMetrics of the item) rather than the primary
             // font box, so the glyphs sit on the line's baseline.
-            let (content_ascent, font_height) = match flat[item.index].kind {
-                ComponentKind::Text { content }
-                    if item.ascent > item.content_ascent + EPSILON
-                        && fallback_grows_line(
-                            item.range.map_or(content, |(a, b)| &content[a..b]),
-                            flat[item.index].style,
-                        ) =>
-                {
-                    (item.ascent, item.ascent + item.descent)
-                }
-                _ => (item.content_ascent, item.font_height),
+            // (The item's own metrics are checked before its node is read.)
+            #[cfg(debug_assertions)]
+            if !item.may_fallback
+                && let ComponentKind::Text { content } = flat[item.index].kind
+            {
+                debug_assert!(!fallback_grows_line(
+                    item.range.map_or(content, |(a, b)| &content[a..b]),
+                    flat[item.index].style,
+                ));
+            }
+            let (content_ascent, font_height) = if item.may_fallback
+                && item.ascent > item.content_ascent + EPSILON
+                && let ComponentKind::Text { content } = flat[item.index].kind
+                && fallback_grows_line(
+                    item.range.map_or(content, |(a, b)| &content[a..b]),
+                    flat[item.index].style,
+                ) {
+                (item.ascent, item.ascent + item.descent)
+            } else {
+                (item.content_ascent, item.font_height)
             };
             out.push((
                 offset + x + item.box_start + e.margin_start,
                 baseline - content_ascent - e.top,
                 BoxFragment {
                     index: item.index,
-                    text_range: match (ellipsis_range, item.range, clamped, &flat[item.index].kind)
-                    {
-                        (Some(range), _, true, _) => Some(range),
-                        (None, None, true, ComponentKind::Text { content }) => {
-                            Some((0, content.len()))
+                    text_range: if !clamped {
+                        item.range
+                    } else {
+                        match (ellipsis_range, item.range, &flat[item.index].kind) {
+                            (Some(range), ..) => Some(range),
+                            (None, None, ComponentKind::Text { content }) => {
+                                Some((0, content.len()))
+                            }
+                            (_, range, _) => range,
                         }
-                        (_, range, ..) => range,
                     },
                     ellipsis: clamped,
                     vertical: false,
@@ -4169,7 +4452,7 @@ fn layout_lines(
     Some(InlineResult {
         lines_used,
         height: top,
-        children: out,
+        children: out.into(),
         last_baseline: last_line_baseline.map_or(LastBaseline::NoLines, LastBaseline::At),
         first_baseline: first_line_baseline.map_or(LastBaseline::NoLines, LastBaseline::At),
         max_line_width,

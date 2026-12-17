@@ -45,6 +45,19 @@ pub fn cssom_owner_ranges(text: &str, style: &Style) -> Vec<(u32, usize, usize)>
 }
 
 pub fn set_cssom_owner_ranges(style: &mut Style, text: &str, ranges: &[(u32, usize, usize)]) {
+    // Write only what changes: the map is usually shared with the parent's
+    // (large) theme map, and every write unshares (clones) it. An unchanged
+    // value, or removing an absent key, keeps it shared; a changed value is
+    // one overwrite instead of a remove plus an insert.
+    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    match cssom_owner_ranges_value(text, ranges) {
+        Some(value) => properties.insert_shared(CSSOM_OWNER_RANGES, &value),
+        None => properties.remove_shared(CSSOM_OWNER_RANGES),
+    }
+}
+
+/// The `CSSOM_OWNER_RANGES` value `set_cssom_owner_ranges` stores, if any.
+fn cssom_owner_ranges_value(text: &str, ranges: &[(u32, usize, usize)]) -> Option<String> {
     let records = ranges
         .iter()
         .filter(|(_, start, end)| {
@@ -55,19 +68,7 @@ pub fn set_cssom_owner_ranges(style: &mut Style, text: &str, ranges: &[(u32, usi
         })
         .map(|(owner, start, end)| format!("{owner},{start},{end}"))
         .collect::<Vec<_>>();
-    // Write only what changes: the map is usually shared with the parent's
-    // (large) theme map, and every write unshares (clones) it. An unchanged
-    // value, or removing an absent key, keeps it shared; a changed value is
-    // one overwrite instead of a remove plus an insert.
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
-    if records.is_empty() {
-        properties.remove_shared(CSSOM_OWNER_RANGES);
-        return;
-    }
-    properties.insert_shared(
-        CSSOM_OWNER_RANGES,
-        &format!("{:x}:{}", fingerprint(text), records.join(";")),
-    );
+    (!records.is_empty()).then(|| format!("{:x}:{}", fingerprint(text), records.join(";")))
 }
 
 pub fn cssom_box_owners(style: &Style) -> Vec<u32> {
@@ -355,6 +356,32 @@ pub fn append_source_fragment_ends(
 }
 
 pub fn set_fragment_ends(style: &mut Style, text: &str, ends: &[usize]) {
+    // As in set_cssom_owner_ranges: no write unless the value changes, so a
+    // shared theme map is not cloned just to remove and re-add the same key.
+    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    match fragment_ends_value(text, ends) {
+        Some(value) => {
+            properties.remove_shared(SOURCE_RUN);
+            properties.insert_shared(FRAGMENT_ENDS, &value);
+        }
+        None => properties.remove_shared(FRAGMENT_ENDS),
+    }
+}
+
+/// The `FRAGMENT_ENDS` value `set_fragment_ends` stores, if any.
+fn fragment_ends_value(text: &str, ends: &[usize]) -> Option<String> {
+    let ends = canonical_fragment_ends(text, ends)?;
+    let offsets = ends
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!("{:x}:{offsets}", fingerprint(text)))
+}
+
+/// The ends `set_fragment_ends` records for `text`: what `fragment_ends`
+/// then returns. `None` when there is at most one end (nothing is stored).
+fn canonical_fragment_ends(text: &str, ends: &[usize]) -> Option<Vec<usize>> {
     let mut ends = ends
         .iter()
         .copied()
@@ -365,25 +392,81 @@ pub fn set_fragment_ends(style: &mut Style, text: &str, ends: &[usize]) {
     if ends.last().copied() != Some(text.len()) && !text.is_empty() {
         ends.push(text.len());
     }
-    // As in set_cssom_owner_ranges: no write unless the value changes, so a
-    // shared theme map is not cloned just to remove and re-add the same key.
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
-    if ends.len() > 1 {
-        properties.remove_shared(SOURCE_RUN);
-        let offsets = ends
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        properties.insert_shared(FRAGMENT_ENDS, &format!("{:x}:{offsets}", fingerprint(text)));
-    } else {
-        properties.remove_shared(FRAGMENT_ENDS);
-    }
+    (ends.len() > 1).then_some(ends)
+}
+
+/// True when restamping `style` for `text` with `set_fragment_ends(.., ends)`
+/// and `set_cssom_owner_ranges(.., ranges)` changes nothing a reader of that
+/// text sees: `fragment_ends(text, ..)` returns the same ends (a value stamped
+/// for another text already reads as absent), and the owner ranges and
+/// source-run marker are stored unchanged.
+pub fn line_metadata_reads_unchanged(
+    style: &Style,
+    text: &str,
+    ends: &[usize],
+    ranges: &[(u32, usize, usize)],
+) -> bool {
+    let get = |key: &str| {
+        style
+            .custom_properties
+            .as_ref()
+            .and_then(|properties| properties.get(key))
+    };
+    let ends = canonical_fragment_ends(text, ends);
+    (ends.is_none() || get(SOURCE_RUN).is_none())
+        && fragment_ends(text, style) == ends
+        && get(CSSOM_OWNER_RANGES) == cssom_owner_ranges_value(text, ranges).as_deref()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn line_metadata_reads_unchanged_matches_restamped_style() {
+        let text = "one two";
+        let mut stale = Style::default();
+        set_fragment_ends(&mut stale, "other text", &[5, 10]);
+        assert!(line_metadata_reads_unchanged(
+            &stale,
+            text,
+            &[text.len()],
+            &[]
+        ));
+        let mut restamped = stale.clone();
+        set_fragment_ends(&mut restamped, text, &[text.len()]);
+        assert_eq!(fragment_ends(text, &stale), fragment_ends(text, &restamped));
+
+        let mut own = Style::default();
+        set_fragment_ends(&mut own, text, &[3, 7]);
+        assert!(line_metadata_reads_unchanged(&own, text, &[3, 7], &[]));
+        assert!(!line_metadata_reads_unchanged(&own, text, &[7], &[]));
+        assert!(!line_metadata_reads_unchanged(
+            &Style::default(),
+            text,
+            &[3, 7],
+            &[]
+        ));
+        own.custom_properties
+            .get_or_insert_with(Default::default)
+            .insert(SOURCE_RUN.into(), "1".into());
+        assert!(!line_metadata_reads_unchanged(&own, text, &[3, 7], &[]));
+
+        let mut owned = Style::default();
+        set_cssom_owner_ranges(&mut owned, text, &[(4, 0, 3)]);
+        assert!(line_metadata_reads_unchanged(
+            &owned,
+            text,
+            &[text.len()],
+            &[(4, 0, 3)]
+        ));
+        assert!(!line_metadata_reads_unchanged(
+            &owned,
+            text,
+            &[text.len()],
+            &[]
+        ));
+    }
 
     #[test]
     fn rewriting_unchanged_run_metadata_keeps_a_shared_map_shared() {

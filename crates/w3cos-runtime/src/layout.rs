@@ -3080,6 +3080,7 @@ fn auto_table_track_widths(component: &Component, percentage_basis: Option<f32>)
                     WSpacing::Ch(ch) => ch * component.style.ch_advance(),
                     WSpacing::Rem(rem) => rem * ROOT_FONT_SIZE,
                     WSpacing::Auto => 0.0,
+                    WSpacing::Px(value) => value,
                     other => other.resolve(&w3cos_std::safe_area::current()),
                 };
                 let inner_edges = if component.style.border_collapse {
@@ -4150,6 +4151,7 @@ pub(crate) fn resolve_spacing_for_layout(
         WSpacing::Vw(value) => value * viewport_w / 100.0,
         WSpacing::Vh(value) => value * viewport_h / 100.0,
         WSpacing::Auto => 0.0,
+        WSpacing::Px(value) => value,
         other => other.resolve(&w3cos_std::safe_area::current()),
     })
 }
@@ -4947,6 +4949,10 @@ pub struct LayoutResults {
     /// (NGPhysicalTextFragment), in fragment order. `layout_cache` holds the
     /// union rect for such a node; paint draws the pieces instead.
     pub text_fragments: Vec<crate::layout_ng::TextFragment>,
+    /// [`layout_slots`] for `layout_cache` (flat index -> its last entry),
+    /// when the producer built one. Valid while `layout_cache` keeps its
+    /// order and length.
+    pub(crate) layout_slots: Option<Vec<u32>>,
 }
 
 impl LayoutResults {
@@ -4957,6 +4963,7 @@ impl LayoutResults {
             clip_only_nodes: Vec::new(),
             scroll_ancestor: Vec::new(),
             text_fragments: Vec::new(),
+            layout_slots: None,
         }
     }
 }
@@ -5048,11 +5055,16 @@ impl LayoutEngine {
                     Some((layout_cache, text_fragments)) => {
                         // The legacy Taffy tree no longer matches this output.
                         self.tree_valid = false;
+                        // The flush's own entries: its flat index table
+                        // still holds.
+                        let slots = take_layout_slots(&layout_cache, flat.len())
+                            .unwrap_or_else(|| layout_slots(&layout_cache, flat.len()));
                         let (scrollable_nodes, clip_only_nodes, scroll_ancestor) =
-                            scroll_containers_from_layout(
+                            scroll_containers_with_slots(
                                 &layout_cache,
                                 flat,
                                 Some((viewport_w, viewport_h)),
+                                &slots,
                             );
                         trace_selected("ng", "default");
                         Ok(LayoutResults {
@@ -5061,6 +5073,7 @@ impl LayoutEngine {
                             clip_only_nodes,
                             scroll_ancestor,
                             text_fragments,
+                            layout_slots: Some(slots),
                         })
                     }
                     None => {
@@ -5229,6 +5242,7 @@ impl LayoutEngine {
                 clip_only_nodes: clip_only,
                 scroll_ancestor,
                 text_fragments: Vec::new(),
+                layout_slots: None,
             });
         }
 
@@ -5509,6 +5523,7 @@ impl LayoutEngine {
             clip_only_nodes: clip_only,
             scroll_ancestor,
             text_fragments: Vec::new(),
+            layout_slots: None,
         })
     }
 }
@@ -6253,6 +6268,7 @@ pub fn compute_with_scroll_details(
         clip_only_nodes: clip_only,
         scroll_ancestor,
         text_fragments: Vec::new(),
+        layout_slots: None,
     })
 }
 
@@ -20907,6 +20923,9 @@ fn refresh_scroll_container_rects(
 /// keeps it per structure (Blink keeps these bits on the LayoutObject).
 struct ScrollPlan {
     scroll_ancestor: Vec<Option<usize>>,
+    /// Per box: the scroll container whose extent it extends (its scroll
+    /// ancestor unless it is fixed), `u32::MAX` for none.
+    extent_ancestor: Vec<u32>,
     containers: Vec<(usize, bool)>,
     shifts: Vec<(usize, (f32, f32))>,
     columns: bool,
@@ -20940,7 +20959,8 @@ fn scroll_input(style: &w3cos_std::style::Style) -> ScrollInput {
         | u16::from(style.display.establishes_overflow_clip()) << 2
         | u16::from(establishes_column_context(style)) << 3
         | overflow(style.resolved_overflow_x()) << 4
-        | overflow(style.resolved_overflow_y()) << 6;
+        | overflow(style.resolved_overflow_y()) << 6
+        | u16::from(matches!(style.position, WPos::Fixed)) << 8;
     ScrollInput {
         flags,
         translate: (
@@ -20994,6 +21014,7 @@ fn build_scroll_plan(flat: &[FlatNodeInfo<'_>]) -> ScrollPlan {
     // `inherited[i]`: the scroll container that clips `i`'s children.
     let mut inherited: Vec<Option<usize>> = vec![None; flat.len()];
     let mut scroll_ancestor: Vec<Option<usize>> = vec![None; flat.len()];
+    let mut extent_ancestor = vec![u32::MAX; flat.len()];
     let mut containers = Vec::new();
     let mut shifts = Vec::new();
     // Translation accumulated from the transforms of the boxes between a box
@@ -21042,6 +21063,11 @@ fn build_scroll_plan(flat: &[FlatNodeInfo<'_>]) -> ScrollPlan {
             }
         }
         scroll_ancestor[index] = effective;
+        if !matches!(info.style.position, WPos::Fixed)
+            && let Some(clip) = effective
+        {
+            extent_ancestor[index] = clip as u32;
+        }
         inherited[index] = effective;
         let parent_shift = info
             .parent
@@ -21084,10 +21110,47 @@ fn build_scroll_plan(flat: &[FlatNodeInfo<'_>]) -> ScrollPlan {
     }
     ScrollPlan {
         scroll_ancestor,
+        extent_ancestor,
         containers,
         shifts,
         columns,
     }
+}
+
+/// Flat index -> its (last) entry in `layouts`, as a dense table
+/// (`u32::MAX`: none).
+pub(crate) fn layout_slots(layouts: &[(LayoutRect, usize)], len: usize) -> Vec<u32> {
+    let mut table = vec![u32::MAX; len];
+    for (slot, (_, index)) in layouts.iter().enumerate() {
+        if let Some(entry) = table.get_mut(*index) {
+            *entry = slot as u32;
+        }
+    }
+    table
+}
+
+thread_local! {
+    /// The LayoutNG flush's [`layout_slots`] for the entries it returned:
+    /// (entries pointer, entries length, flat length, table).
+    static LAYOUT_SLOTS: std::cell::RefCell<Option<(usize, usize, usize, Vec<u32>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Keep `slots` for the [`scroll_containers_from_layout`] call on these
+/// same entries.
+pub(crate) fn stash_layout_slots(layouts: &[(LayoutRect, usize)], len: usize, slots: Vec<u32>) {
+    LAYOUT_SLOTS.with(|slot| {
+        *slot.borrow_mut() = Some((layouts.as_ptr() as usize, layouts.len(), len, slots));
+    });
+}
+
+/// The stashed table, if it is for these entries. Only a caller holding
+/// the very entries the flush returned may use it (a copy can reuse their
+/// allocation).
+fn take_layout_slots(layouts: &[(LayoutRect, usize)], len: usize) -> Option<Vec<u32>> {
+    let (ptr, entries, flat_len, slots) = LAYOUT_SLOTS.with(|slot| slot.borrow_mut().take())?;
+    (ptr == layouts.as_ptr() as usize && entries == layouts.len() && flat_len == len)
+        .then_some(slots)
 }
 
 pub(crate) fn scroll_containers_from_layout(
@@ -21099,13 +21162,20 @@ pub(crate) fn scroll_containers_from_layout(
     Vec<(usize, LayoutRect)>,
     Vec<Option<usize>>,
 ) {
-    // Flat index -> its (last) entry in `layouts`, as a dense table.
-    let mut layout_slot = vec![u32::MAX; flat.len()];
-    for (slot, (_, index)) in layouts.iter().enumerate() {
-        if let Some(entry) = layout_slot.get_mut(*index) {
-            *entry = slot as u32;
-        }
-    }
+    scroll_containers_with_slots(layouts, flat, viewport, &layout_slots(layouts, flat.len()))
+}
+
+fn scroll_containers_with_slots(
+    layouts: &[(LayoutRect, usize)],
+    flat: &[FlatNodeInfo<'_>],
+    viewport: Option<(f32, f32)>,
+    layout_slot: &[u32],
+) -> (
+    Vec<(usize, LayoutRect, ScrollExtent)>,
+    Vec<(usize, LayoutRect)>,
+    Vec<Option<usize>>,
+) {
+    debug_assert_eq!(layout_slot, layout_slots(layouts, flat.len()));
     let slot_of = |index: usize| {
         layout_slot
             .get(index)
@@ -21137,12 +21207,7 @@ pub(crate) fn scroll_containers_from_layout(
             hidden_clip.push(hidden);
         }
     }
-    extend_scroll_extents_from_descendants(
-        shifted_layouts,
-        flat,
-        &plan.scroll_ancestor,
-        &mut scrollable,
-    );
+    extend_scroll_extents_planned(shifted_layouts, &plan.extent_ancestor, &mut scrollable);
     if plan.columns {
         extend_scroll_extents_from_overflow_columns(
             shifted_layouts,
@@ -21220,6 +21285,42 @@ fn extend_scroll_extents_from_overflow_columns(
         if extra > 0.0 {
             extent.max_x = extent.max_x.max(extra);
         }
+    }
+}
+
+/// `extend_scroll_extents_from_descendants` over a plan's precomputed
+/// extent ancestors (no style reads per box).
+fn extend_scroll_extents_planned(
+    layouts: &[(LayoutRect, usize)],
+    extent_ancestor: &[u32],
+    scrollable: &mut [(usize, LayoutRect, ScrollExtent)],
+) {
+    if scrollable.is_empty() {
+        return;
+    }
+    let mut scrollport_positions = vec![u32::MAX; extent_ancestor.len()];
+    for (position, (index, _, _)) in scrollable.iter().enumerate() {
+        if let Some(entry) = scrollport_positions.get_mut(*index) {
+            *entry = position as u32;
+        }
+    }
+    for (child, child_index) in layouts {
+        let Some(&scroll_index) = extent_ancestor.get(*child_index) else {
+            continue;
+        };
+        let Some(&position) = scrollport_positions.get(scroll_index as usize) else {
+            continue;
+        };
+        if position == u32::MAX {
+            continue;
+        }
+        let (_, scrollport, extent) = &mut scrollable[position as usize];
+        extent.max_x = extent
+            .max_x
+            .max(child.x + child.width - (scrollport.x + scrollport.width));
+        extent.max_y = extent
+            .max_y
+            .max(child.y + child.height - (scrollport.y + scrollport.height));
     }
 }
 
@@ -26407,6 +26508,7 @@ fn compute_absolute_rect(
         WSpacing::Vw(value) => value * viewport_w / 100.0,
         WSpacing::Vh(value) => value * viewport_h / 100.0,
         WSpacing::Auto => 0.0,
+        WSpacing::Px(value) => value,
         other => other.resolve(&w3cos_std::safe_area::current()),
     };
     let resolve_h = |d: WDim| {
@@ -26635,6 +26737,7 @@ fn positioned_percentage_border_box_size(
         WSpacing::Vw(value) => value * viewport_w / 100.0,
         WSpacing::Vh(value) => value * viewport_h / 100.0,
         WSpacing::Auto => 0.0,
+        WSpacing::Px(value) => value,
         other => other.resolve(&w3cos_std::safe_area::current()),
     };
     let content_width = style.width.resolve(
