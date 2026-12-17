@@ -911,31 +911,70 @@ fn layout_ng_requested_defaults_on_and_matches_the_runtime_rule() {
 /// each bucket in insertion order (lookup returns the first equal style).
 #[derive(Default)]
 struct SharedStyleIntern {
-    buckets: w3cos_std::fxhash::FxHashMap<u64, Vec<SharedStyle>>,
+    buckets: w3cos_std::fxhash::FxHashMap<u64, InternSlot>,
     len: usize,
+}
+
+/// One key's entries. Most keys hold a single style; keeping it inline
+/// avoids a heap block per distinct style in the table.
+enum InternSlot {
+    One(SharedStyle),
+    Many(Vec<SharedStyle>),
+}
+
+impl InternSlot {
+    fn as_slice(&self) -> &[SharedStyle] {
+        match self {
+            InternSlot::One(style) => std::slice::from_ref(style),
+            InternSlot::Many(styles) => styles,
+        }
+    }
 }
 
 impl SharedStyleIntern {
     fn find(&self, key: u64, style: &SharedStyle) -> Option<SharedStyle> {
         self.buckets
             .get(&key)?
+            .as_slice()
             .iter()
             .find(|known| known.as_ref() == style.as_ref())
             .cloned()
     }
 
     fn push(&mut self, key: u64, style: SharedStyle) {
-        self.buckets.entry(key).or_default().push(style);
+        use std::collections::hash_map::Entry;
+        match self.buckets.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(InternSlot::One(style));
+            }
+            Entry::Occupied(mut slot) => {
+                let slot = slot.get_mut();
+                match slot {
+                    InternSlot::One(first) => {
+                        let first = first.clone();
+                        *slot = InternSlot::Many(vec![first, style]);
+                    }
+                    InternSlot::Many(styles) => styles.push(style),
+                }
+            }
+        }
         self.len += 1;
     }
 
     /// Drop entries only the table still references.
     fn retain_shared(&mut self) {
         let mut len = 0;
-        self.buckets.retain(|_, bucket| {
-            bucket.retain(|style| std::sync::Arc::strong_count(style) > 1);
-            len += bucket.len();
-            !bucket.is_empty()
+        self.buckets.retain(|_, slot| match slot {
+            InternSlot::One(style) => {
+                let keep = std::sync::Arc::strong_count(style) > 1;
+                len += usize::from(keep);
+                keep
+            }
+            InternSlot::Many(styles) => {
+                styles.retain(|style| std::sync::Arc::strong_count(style) > 1);
+                len += styles.len();
+                !styles.is_empty()
+            }
         });
         self.len = len;
     }
@@ -945,7 +984,7 @@ impl SharedStyleIntern {
     }
 
     fn iter(&self) -> impl Iterator<Item = &SharedStyle> {
-        self.buckets.values().flatten()
+        self.buckets.values().flat_map(InternSlot::as_slice)
     }
 }
 
