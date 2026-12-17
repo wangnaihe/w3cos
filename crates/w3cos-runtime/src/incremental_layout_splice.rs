@@ -46,6 +46,24 @@ pub(super) fn debug_enabled() -> bool {
 /// proving the new rules leave the clean part of the tree alone.
 const APPENDED_RULE_CHECK_BUDGET: usize = 1 << 20;
 
+/// Only a whole re-lowered subtree picks up appended rules; nodes outside it
+/// keep their retained styles. Kept out of line: the common splice never
+/// sees a stylesheet change.
+#[cold]
+#[inline(never)]
+fn sheet_change_stays_in_plan(since: u64, plan: Option<&Plan>) -> bool {
+    let restyled = match plan {
+        Some(Plan {
+            kind: PlanKind::Subtree(_),
+            node,
+            ..
+        }) => vec![NodeId::from_u32(*node)],
+        Some(_) => return false,
+        None => Vec::new(),
+    };
+    appended_rules_stay_in_subtrees(since, &restyled)
+}
+
 /// The stylesheet changed since the retained tree was built. Splicing stays
 /// valid only when every change appended rules (no removal, no dependency
 /// flag change) and none of the new rules can match an element outside the
@@ -1417,21 +1435,8 @@ pub(super) fn try_splice(
         Ok(plan) => plan,
         Err(()) => return bail("no safe subtree root"),
     };
-    if sheet_changed {
-        // Only a whole re-lowered subtree picks up the new rules; nodes
-        // outside it keep their retained styles.
-        let restyled = match &plan {
-            Some(Plan {
-                kind: PlanKind::Subtree(_),
-                node,
-                ..
-            }) => vec![NodeId::from_u32(*node)],
-            Some(_) => return bail("precondition: stylesheet changed"),
-            None => Vec::new(),
-        };
-        if !appended_rules_stay_in_subtrees(cache.sheet_generation, &restyled) {
-            return bail("precondition: stylesheet changed");
-        }
+    if sheet_changed && !sheet_change_stays_in_plan(cache.sheet_generation, plan.as_ref()) {
+        return bail("precondition: stylesheet changed");
     }
     // Every mutation was off-document: the used boxes are unchanged.
     let Some(plan) = plan else {
