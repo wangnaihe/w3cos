@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12353168,
-          "text_bytes": 8233960,
-          "data_bytes": 3383205,
-          "readonly_data_bytes": 2751861,
-          "gzip_bytes": 5426457,
+          "total_bytes": 12364024,
+          "text_bytes": 8243496,
+          "data_bytes": 3381845,
+          "readonly_data_bytes": 2752941,
+          "gzip_bytes": 5431148,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): main head f63f9cf1. Measured by CI run 50027137429 (artifact size-audit-linkage-probes) on f63f9cf1, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12353168 bytes (+52088 vs previous baseline 12301080). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): #556 + #555 merged (main 1e0ab9ba then 99fc35d1) head 99fc35d1. Measured by CI run 50145930948 (artifact size-audit-linkage-probes) on 99fc35d1, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12364024 bytes (+10856 vs previous baseline 12353168). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,15 +42,15 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15863424,
-          "text_bytes": 10476696,
-          "data_bytes": 4449257,
-          "readonly_data_bytes": 3643909,
-          "gzip_bytes": 7021593,
+          "total_bytes": 15881968,
+          "text_bytes": 10492824,
+          "data_bytes": 4453597,
+          "readonly_data_bytes": 3646081,
+          "gzip_bytes": 7030387,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
-            "dynamic-js": 715764,
+            "dynamic-js": 715297,
             "gpu": 0,
             "host-keyring": 0,
             "host-tray": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): main head f63f9cf1. Measured by CI run 50027137429 (artifact size-audit-linkage-probes) on f63f9cf1, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15863424 bytes (+52536 vs previous baseline 15810888). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): #556 + #555 merged (main 1e0ab9ba then 99fc35d1) head 99fc35d1. Measured by CI run 50145930948 (artifact size-audit-linkage-probes) on 99fc35d1, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15881968 bytes (+18544 vs previous baseline 15863424). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
