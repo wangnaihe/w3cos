@@ -840,12 +840,7 @@ fn patch_and_compute(
         let old = located_style(key, &cache.component, id.as_u32());
         if old.is_none()
             && let Some(since) = hidden_since
-            && hidden_without_box(
-                &cache.component,
-                hosts.get_or_insert_with(|| retained_hosts(&cache.component)),
-                *id,
-                since,
-            )
+            && splice::hidden_without_box(&cache.component, &mut hosts, *id, since)
         {
             continue;
         }
@@ -1091,95 +1086,6 @@ fn patch_and_compute(
         remember_width(cache, node, bits, viewport_w, viewport_h, snaps);
     }
     true
-}
-
-fn retained_hosts(component: &Component) -> HashSet<u32> {
-    fn walk(component: &Component, hosts: &mut HashSet<u32>) {
-        if let Some(id) = host_id(component) {
-            hosts.insert(id);
-        }
-        for child in &component.children {
-            walk(child, hosts);
-        }
-    }
-    let mut hosts = HashSet::new();
-    walk(component, &mut hosts);
-    hosts
-}
-
-/// Whether dirty element `id`, absent from the retained tree `root`, had
-/// no box there and still has none. It must sit under a `display: none`
-/// element below a retained container whose children are all principal
-/// boxes of its own element children, so no absent child of that container
-/// was rendered inline or as `display: contents`.
-fn hidden_without_box(root: &Component, hosts: &HashSet<u32>, id: NodeId, since: u32) -> bool {
-    crate::dom::with_document(|document| hidden_in_document(document, root, hosts, id, since))
-}
-
-fn hidden_in_document(
-    document: &w3cos_dom::Document,
-    root: &Component,
-    hosts: &HashSet<u32>,
-    id: NodeId,
-    since: u32,
-) -> bool {
-    use w3cos_dom::node::NodeType;
-    // Sibling and `:has()` effects of a selector change reach boxes
-    // outside the hidden subtree.
-    if document.get_node(id).node_type != NodeType::Element
-        || document.selector_change_escaped_since(id, since)
-    {
-        return false;
-    }
-    let mut hidden = false;
-    let mut current = id;
-    while !hosts.contains(&current.as_u32()) {
-        let node = document.get_node(current);
-        if node.node_type != NodeType::Element {
-            return false;
-        }
-        hidden |= document.computed_style_for(current).display == Display::None;
-        let Some(parent) = node.parent else {
-            return false;
-        };
-        current = parent;
-    }
-    current != id
-        && hidden
-        && find_component(root, current.as_u32())
-            .is_some_and(|container| principal_children_only(document, container, current))
-}
-
-fn find_component(component: &Component, id: u32) -> Option<&Component> {
-    if host_id(component) == Some(id) {
-        return Some(component);
-    }
-    component
-        .children
-        .iter()
-        .find_map(|child| find_component(child, id))
-}
-
-/// Every child box of `container` is the principal box of one of its
-/// element children: an absent element child generated no box.
-fn principal_children_only(
-    document: &w3cos_dom::Document,
-    container: &Component,
-    id: NodeId,
-) -> bool {
-    let not_principal =
-        |display: Display| matches!(display, Display::Inline | Display::Contents | Display::None);
-    matches!(
-        container.kind,
-        ComponentKind::Root | ComponentKind::Column | ComponentKind::Row | ComponentKind::Box
-    ) && !not_principal(container.style.display)
-        && container.children.iter().all(|child| {
-            !not_principal(child.style.display)
-                && host_id(child).is_some_and(|host| {
-                    let node = document.get_node(NodeId::from_u32(host));
-                    node.parent == Some(id) && node.node_type == w3cos_dom::node::NodeType::Element
-                })
-        })
 }
 
 /// Patch `engine` with the styles a width-memo flush assigned without it.

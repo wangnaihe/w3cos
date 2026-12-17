@@ -2199,6 +2199,94 @@ pub(super) fn verify(viewport_w: f32, viewport_h: f32, node: u32) {
     );
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn hidden_without_box(
+    root: &Component,
+    hosts: &mut Option<std::collections::HashSet<u32>>,
+    id: NodeId,
+    since: u32,
+) -> bool {
+    let hosts = hosts.get_or_insert_with(|| retained_hosts(root));
+    crate::dom::with_document(|document| hidden_in_document(document, root, hosts, id, since))
+}
+
+fn retained_hosts(component: &Component) -> std::collections::HashSet<u32> {
+    fn walk(component: &Component, hosts: &mut std::collections::HashSet<u32>) {
+        if let Some(id) = super::host_id(component) {
+            hosts.insert(id);
+        }
+        for child in &component.children {
+            walk(child, hosts);
+        }
+    }
+    let mut hosts = std::collections::HashSet::new();
+    walk(component, &mut hosts);
+    hosts
+}
+
+fn hidden_in_document(
+    document: &w3cos_dom::Document,
+    root: &Component,
+    hosts: &std::collections::HashSet<u32>,
+    id: NodeId,
+    since: u32,
+) -> bool {
+    use w3cos_dom::node::NodeType;
+    if document.get_node(id).node_type != NodeType::Element
+        || document.selector_change_escaped_since(id, since)
+    {
+        return false;
+    }
+    let mut hidden = false;
+    let mut current = id;
+    while !hosts.contains(&current.as_u32()) {
+        let node = document.get_node(current);
+        if node.node_type != NodeType::Element {
+            return false;
+        }
+        hidden |= document.computed_style_for(current).display == Display::None;
+        let Some(parent) = node.parent else {
+            return false;
+        };
+        current = parent;
+    }
+    current != id
+        && hidden
+        && find_component(root, current.as_u32())
+            .is_some_and(|container| principal_children_only(document, container, current))
+}
+
+fn find_component(component: &Component, id: u32) -> Option<&Component> {
+    if super::host_id(component) == Some(id) {
+        return Some(component);
+    }
+    component
+        .children
+        .iter()
+        .find_map(|child| find_component(child, id))
+}
+
+fn principal_children_only(
+    document: &w3cos_dom::Document,
+    container: &Component,
+    id: NodeId,
+) -> bool {
+    let not_principal =
+        |display: Display| matches!(display, Display::Inline | Display::Contents | Display::None);
+    matches!(
+        container.kind,
+        ComponentKind::Root | ComponentKind::Column | ComponentKind::Row | ComponentKind::Box
+    ) && !not_principal(container.style.display)
+        && container.children.iter().all(|child| {
+            !not_principal(child.style.display)
+                && super::host_id(child).is_some_and(|host| {
+                    let node = document.get_node(NodeId::from_u32(host));
+                    node.parent == Some(id) && node.node_type == w3cos_dom::node::NodeType::Element
+                })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
