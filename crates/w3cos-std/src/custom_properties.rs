@@ -22,6 +22,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 /// The hasher every custom-property map is built with. `RandomState` is
@@ -72,6 +73,28 @@ struct Inner {
     map: Map,
     overlay: Option<Box<Overlay>>,
     fingerprint: OnceLock<u64>,
+    /// Key signature filter for `may_contain`: 0 when not computed,
+    /// otherwise `FILTER_READY` | the keys' bits. Reset by every write.
+    filter: AtomicU64,
+    /// Per-map answers of `memo_flag`: two bits per slot (known, value),
+    /// reset by every write like `filter`.
+    flags: AtomicU8,
+}
+
+const FILTER_READY: u64 = 1 << 63;
+
+/// One of 63 bits from a key's length and two of its bytes. `const` and
+/// inlined so a literal key's bit folds to a constant at the call site.
+#[inline]
+const fn key_bit(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let n = bytes.len();
+    let (last, mid) = if n == 0 {
+        (0, 0)
+    } else {
+        (bytes[n - 1] as u64, bytes[n / 2] as u64)
+    };
+    1 << (((n as u64) * 31 + last * 7 + mid) % 63)
 }
 
 impl Default for Inner {
@@ -89,6 +112,8 @@ impl Clone for Inner {
             map: self.map.clone(),
             overlay: self.overlay.clone(),
             fingerprint: self.known_fingerprint(),
+            filter: AtomicU64::new(self.filter.load(Relaxed)),
+            flags: AtomicU8::new(self.flags.load(Relaxed)),
         }
     }
 }
@@ -139,6 +164,8 @@ impl Inner {
             map: with_shared_state(map),
             overlay: None,
             fingerprint: OnceLock::new(),
+            filter: AtomicU64::new(0),
+            flags: AtomicU8::new(0),
         }
     }
 
@@ -408,6 +435,8 @@ impl CustomProperties {
                     base: base.clone(),
                 })),
                 fingerprint: base.known_fingerprint(),
+                filter: AtomicU64::new(0),
+                flags: AtomicU8::new(0),
             });
         }
         Arc::make_mut(&mut self.0)
@@ -420,6 +449,8 @@ impl CustomProperties {
         write: impl FnOnce(&mut Inner, &mut FingerprintDelta) -> R,
     ) -> R {
         let inner = self.writable();
+        *inner.filter.get_mut() = 0;
+        *inner.flags.get_mut() = 0;
         let known = inner.fingerprint.take();
         let mut delta = FingerprintDelta::default();
         let result = write(inner, &mut delta);
@@ -530,6 +561,53 @@ impl CustomProperties {
         self.edit_shared(property, "\u{0}remove", |properties| {
             properties.remove(property);
         });
+    }
+
+    /// The shared map's address: equal while both are alive means the same
+    /// map (see `ptr_eq`), for per-pass memos keyed by map.
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// False only when `key` is certainly absent (no hashing or probing):
+    /// layout probes absent `--w3cos-internal-*` markers on most boxes.
+    #[inline]
+    pub fn may_contain(&self, key: &str) -> bool {
+        let bit = key_bit(key);
+        let filter = self.0.filter.load(Relaxed);
+        if filter != 0 {
+            return filter & bit != 0;
+        }
+        self.may_contain_slow(bit)
+    }
+
+    #[cold]
+    fn may_contain_slow(&self, bit: u64) -> bool {
+        let filter = self
+            .0
+            .iter()
+            .fold(FILTER_READY, |bits, (key, _)| bits | key_bit(key));
+        self.0.filter.store(filter, Relaxed);
+        filter & bit != 0
+    }
+
+    /// A predicate over the whole map, computed once per shared map and
+    /// kept until it changes: callers that ask the same question of every
+    /// box sharing a map (Blink caches such bits on ComputedStyle) pay for
+    /// it once. `slot` (0..4) names the question; each caller owns one.
+    #[inline]
+    pub fn memo_flag(&self, slot: u32, compute: impl FnOnce(&Self) -> bool) -> bool {
+        debug_assert!(slot < 4);
+        let known = 1u8 << (2 * slot);
+        let flags = self.0.flags.load(Relaxed);
+        if flags & known != 0 {
+            return flags & (known << 1) != 0;
+        }
+        let value = compute(self);
+        self.0
+            .flags
+            .fetch_or(known | if value { known << 1 } else { 0 }, Relaxed);
+        value
     }
 
     /// Whether both values share one map allocation.
@@ -682,6 +760,9 @@ impl CustomProperties {
     }
 
     pub fn get(&self, property: &str) -> Option<&str> {
+        if !self.may_contain(property) {
+            return None;
+        }
         self.0.get_entry(property).map(|(_, value)| &**value)
     }
 
@@ -692,7 +773,7 @@ impl CustomProperties {
     }
 
     pub fn contains_key(&self, property: &str) -> bool {
-        self.0.get_entry(property).is_some()
+        self.may_contain(property) && self.0.get_entry(property).is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -1374,6 +1455,8 @@ mod tests {
             map: HashMap::with_hasher(shared_state()),
             overlay: fresh.0.overlay.clone(),
             fingerprint: OnceLock::new(),
+            filter: AtomicU64::new(0),
+            flags: AtomicU8::new(0),
         }));
         assert_eq!(rebuilt.0.fingerprint(), walked_fingerprint(&fresh));
         assert_eq!(rebuilt, fresh);
