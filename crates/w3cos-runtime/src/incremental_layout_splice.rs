@@ -896,12 +896,18 @@ fn style_differs_only_in_paint(old: &Style, fresh: &Style) -> bool {
     probe.background = old.background;
     probe.background_image.clone_from(&old.background_image);
     probe.background_size.clone_from(&old.background_size);
-    probe.background_position.clone_from(&old.background_position);
+    probe
+        .background_position
+        .clone_from(&old.background_position);
     probe.background_repeat.clone_from(&old.background_repeat);
     probe.background_origin.clone_from(&old.background_origin);
     probe.background_clip.clone_from(&old.background_clip);
-    probe.background_attachment.clone_from(&old.background_attachment);
-    probe.background_blend_mode.clone_from(&old.background_blend_mode);
+    probe
+        .background_attachment
+        .clone_from(&old.background_attachment);
+    probe
+        .background_blend_mode
+        .clone_from(&old.background_blend_mode);
     probe.color = old.color;
     probe.color_rgba = old.color_rgba;
     probe.border_color = old.border_color;
@@ -3531,7 +3537,10 @@ mod tests {
         let _ = take_bails();
         let before = splice_counts();
         // VS Code pattern: a new class rule plus the row that uses it.
-        w3cos_dom::stylesheet::register_rule(".zz-hit", &[("color", "red"), ("background", "#202020")]);
+        w3cos_dom::stylesheet::register_rule(
+            ".zz-hit",
+            &[("color", "red"), ("background", "#202020")],
+        );
         crate::dom::set_class_name(rows[3], "zz-hit");
         crate::dom::set_text_content(texts[3], "highlighted row");
         assert!(crate::incremental_layout::flush());
