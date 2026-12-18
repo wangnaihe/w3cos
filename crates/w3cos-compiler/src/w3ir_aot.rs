@@ -1185,6 +1185,28 @@ fn emit_completion_match(
 fn cannot_throw(instruction: &Instruction, plan: &EscapePlan) -> bool {
     match instruction {
         Instruction::LoadConstant { .. } => true,
+        // Object/array literals only clone their (already evaluated) parts;
+        // a non-empty object literal stringifies keys, which can throw.
+        Instruction::CreateObject { properties, .. } => properties.is_empty(),
+        Instruction::CreateArray { .. } => true,
+        // Initializing a non-numeric binding only clones/boxes the value and
+        // stores it in its cell; a numeric binding may convert via to_number.
+        Instruction::InitializeBinding { binding, .. } => {
+            !is_shared_number(binding.0) && num_binding_slot(plan, binding.0).is_none()
+        }
+        // Refreshing a per-iteration cell clones it into a fresh cell.
+        Instruction::RefreshBinding { .. } => true,
+        // typeof on a register never throws (an unresolvable name is already
+        // loaded as undefined).
+        Instruction::Unary {
+            operator: UnaryOperator::TypeOf,
+            ..
+        } => true,
+        // Strict equality (=== / !==) never invokes coercion or user code.
+        Instruction::Binary {
+            operator: BinaryOperator::StrictEqual | BinaryOperator::StrictNotEqual,
+            ..
+        } => true,
         Instruction::Move { dst, src } => {
             if num_slot(plan, dst.0).is_some() && num_slot(plan, src.0).is_some() {
                 true
@@ -1217,36 +1239,6 @@ fn emit_caught_stmt(
     )
 }
 
-fn emit_caught_value(
-    expr: &str,
-    dst_store: &str,
-    exception_target: Option<(w3cos_ir::Register, w3cos_ir::BlockId)>,
-    mode: EmissionMode,
-    plan: &EscapePlan,
-) -> String {
-    match exception_target {
-        None => match mode {
-            EmissionMode::Sync | EmissionMode::Async => emit_completion_match(
-                &format!("w3cos_core::catch_js(|| {expr})"),
-                dst_store,
-                None,
-                mode,
-                plan,
-            ),
-            EmissionMode::Generator | EmissionMode::AsyncGenerator => {
-                dst_store.replace("__w3cos_value", expr)
-            }
-        },
-        Some(_) => emit_completion_match(
-            &format!("w3cos_core::catch_js(|| {expr})"),
-            dst_store,
-            exception_target,
-            mode,
-            plan,
-        ),
-    }
-}
-
 fn is_call_like(instruction: &Instruction) -> bool {
     matches!(
         instruction,
@@ -1263,7 +1255,9 @@ fn handles_own_exceptions(instruction: &Instruction) -> bool {
     is_call_like(instruction)
         || matches!(
             instruction,
-            Instruction::LoadBinding { .. } | Instruction::StoreBinding { .. }
+            Instruction::LoadBinding { .. }
+                | Instruction::StoreBinding { .. }
+                | Instruction::GetProperty { .. }
         )
 }
 
@@ -4455,7 +4449,7 @@ fn match_appended_element(body: &[Instruction]) -> Option<AppendedShape> {
 
 fn stable_binding_expr(id: u32) -> String {
     format!(
-        "if let Some(getter) = __w3cos_cg_{id}.as_ref() {{ match w3cos_core::catch_js(|| getter.call_slice(w3cos_core::Value::Undefined, &[])) {{ Ok(__w3cos_value) => __w3cos_value, Err(__w3cos_exception) => {{ return Err(__w3cos_exception); }} }} }} else if let Some(cell) = __w3cos_cb_{id}.as_ref() {{ let binding = cell.borrow(); if binding.1 {{ binding.0.clone() }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }} }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }}"
+        "if let Some(getter) = __w3cos_cg_{id}.as_ref() {{ match getter.call_slice_completion(w3cos_core::Value::Undefined, &[]) {{ Ok(__w3cos_value) => __w3cos_value, Err(__w3cos_exception) => {{ return Err(__w3cos_exception); }} }} }} else if let Some(cell) = __w3cos_cb_{id}.as_ref() {{ let binding = cell.borrow(); if binding.1 {{ binding.0.clone() }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }} }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }}"
     )
 }
 
@@ -6892,7 +6886,7 @@ fn emit_instruction(
                 )
             } else {
                 format!(
-                    "if let Some(getter) = {getter} {{ match w3cos_core::catch_js(|| getter.call_slice(w3cos_core::Value::Undefined, &[])) {{ Ok(__w3cos_value) => {{ {dst_store} }} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
+                    "if let Some(getter) = {getter} {{ match getter.call_slice_completion(w3cos_core::Value::Undefined, &[]) {{ Ok(__w3cos_value) => {{ {dst_store} }} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
                 )
             }
         }
@@ -6955,7 +6949,7 @@ fn emit_instruction(
                 )
             } else {
                 format!(
-                    "if let Some(setter) = {setter} {{ if !setter.is_callable() {{ let __w3cos_exception = w3cos_core::intrinsics::type_error(\"captured binding is immutable\"); {propagate} }} let __w3cos_stored = {value_expr}; match w3cos_core::catch_js(|| setter.call_slice(w3cos_core::Value::Undefined, std::slice::from_ref(&__w3cos_stored))) {{ Ok(_) => {{}} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
+                    "if let Some(setter) = {setter} {{ if !setter.is_callable() {{ let __w3cos_exception = w3cos_core::intrinsics::type_error(\"captured binding is immutable\"); {propagate} }} let __w3cos_stored = {value_expr}; match setter.call_slice_completion(w3cos_core::Value::Undefined, std::slice::from_ref(&__w3cos_stored)) {{ Ok(_) => {{}} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
                 )
             }
         }
@@ -7043,19 +7037,41 @@ fn emit_instruction(
         ),
         Instruction::GetProperty { dst, object, key } => {
             if let Some(literal) = proven_strings.get(&key.0) {
-                format!(
-                    "self.registers[{}] = {}.get_property({literal:?});",
-                    register(*dst),
-                    emit_boxed_use(plan, object.0, last_uses.contains(&object.0)),
-                )
+                let obj = emit_boxed_use(plan, object.0, last_uses.contains(&object.0));
+                if exception_target.is_some() {
+                    emit_completion_match(
+                        &format!("{obj}.get_property_completion({literal:?})"),
+                        &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
+                        exception_target,
+                        mode,
+                        plan,
+                    )
+                } else {
+                    format!(
+                        "self.registers[{}] = {obj}.get_property({literal:?});",
+                        register(*dst)
+                    )
+                }
             } else {
                 let mut uses = ValueUseEmitter::new(plan, last_uses, [object.0, key.0]);
-                format!(
-                    "self.registers[{}] = w3cos_core::intrinsics::get_property(&{}, &{});",
-                    register(*dst),
-                    uses.emit(object.0),
-                    uses.emit(key.0)
-                )
+                let obj = uses.emit(object.0);
+                let key_expr = uses.emit(key.0);
+                if exception_target.is_some() {
+                    emit_completion_match(
+                        &format!(
+                            "w3cos_core::intrinsics::get_property_completion(&{obj}, &{key_expr})"
+                        ),
+                        &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
+                        exception_target,
+                        mode,
+                        plan,
+                    )
+                } else {
+                    format!(
+                        "self.registers[{}] = w3cos_core::intrinsics::get_property(&{obj}, &{key_expr});",
+                        register(*dst),
+                    )
+                }
             }
         }
         Instruction::DeleteProperty { dst, object, key } => {
@@ -7518,8 +7534,20 @@ fn emit_instruction(
             if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
                 return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
             }
-            emit_caught_value(
-                &expr,
+            if exception_target.is_none()
+                && matches!(mode, EmissionMode::Generator | EmissionMode::AsyncGenerator)
+            {
+                return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
+            }
+            // Same completion as catching construct_slice, without a per-site
+            // closure and its catch_unwind glue.
+            let completion = expr.replacen(
+                "w3cos_core::class::construct_slice(",
+                "w3cos_core::class::construct_slice_completion(",
+                1,
+            );
+            emit_completion_match(
+                &completion,
                 &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
                 exception_target,
                 mode,
@@ -10548,6 +10576,55 @@ fn main() {{
                     "call_completion_slice(&std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)"
                 ),
             "must not take a callee that is returned later: {generated}"
+        );
+    }
+
+    #[test]
+    fn try_region_uses_completion_helpers_and_skips_non_throwing_catch_js() {
+        let source = r#"
+            export function f(o, k, C, a, b) {
+                let captured = 1;
+                const reader = () => captured;
+                try {
+                    const empty = {};
+                    const arr = [a, b];
+                    const ty = typeof a;
+                    const eq = a === b;
+                    const neq = a !== b;
+                    const p1 = o.foo;
+                    const p2 = o[k];
+                    const inst = new C(a);
+                    captured = 2;
+                    return [empty, arr, ty, eq, neq, p1, p2, inst, reader(), captured];
+                } catch (e) {
+                    return e;
+                }
+            }
+        "#;
+        let module = crate::w3ir_lowering::lower_module(source, "app:///try_completion.mjs")
+            .expect("lower source");
+        let function = module
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("f"))
+            .expect("find function f");
+        let generated = generate_sync_function_from_module(&module, function, "try_completion_aot")
+            .expect("generate AOT");
+        assert!(
+            generated.contains(r#"get_property_completion("foo")"#),
+            "literal property read inside try should use get_property_completion: {generated}"
+        );
+        assert!(
+            generated.contains("w3cos_core::intrinsics::get_property_completion("),
+            "dynamic property read inside try should use intrinsics::get_property_completion: {generated}"
+        );
+        assert!(
+            generated.contains("w3cos_core::class::construct_slice_completion("),
+            "construct inside try should use construct_slice_completion: {generated}"
+        );
+        assert!(
+            !generated.contains("catch_js(|| { self.registers"),
+            "non-throwing statements and completion-handled reads should not emit catch_js: {generated}"
         );
     }
 

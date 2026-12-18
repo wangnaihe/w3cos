@@ -117,6 +117,13 @@ pub fn negate(value: &Value) -> Value {
     value.js_neg()
 }
 
+/// Dynamic-key property read as a completion: keeps the catch_unwind closure
+/// in core instead of duplicating one at every generated try-region read.
+#[inline(never)]
+pub fn get_property_completion(object: &Value, key: &Value) -> crate::Completion {
+    crate::catch_js(|| get_property(object, key))
+}
+
 pub fn get_property(object: &Value, key: &Value) -> Value {
     if let Some(index) = canonical_number_index(key) {
         if let Some(value) = crate::fast_collection_get(object, Some(index)) {
