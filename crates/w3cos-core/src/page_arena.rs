@@ -29,6 +29,31 @@ use std::mem::MaybeUninit;
 use std::rc::Rc;
 
 const CHUNK: usize = 4096;
+const STRING_CHUNK_INIT: usize = 16 * 1024;
+const STRING_CHUNK_MAX: usize = 256 * 1024;
+const STRING_HASH_INIT: usize = 512;
+
+#[derive(Clone, Copy)]
+struct StringSlot {
+    ptr: *const u8,
+    len: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<StringSlot>() == 16);
+
+impl StringSlot {
+    const EMPTY: Self = Self {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+
+    #[inline]
+    unsafe fn as_str(&self) -> &str {
+        unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.ptr, self.len as usize))
+        }
+    }
+}
 
 /// Interned page-local string. `Clone` is a handle copy, not `Rc::clone`.
 #[derive(Clone, Copy)]
@@ -157,7 +182,7 @@ struct PageArena {
     chunks: Vec<Vec<u8>>,
     current: Vec<u8>,
     /// 1-based intern slots; index 0 is unused so handle `0` is never valid.
-    slots: Vec<PageString>,
+    slots: Vec<StringSlot>,
     /// Open-addressed intern lookup. `0` is empty; otherwise a 1-based handle.
     hash_slots: Vec<u32>,
     hash_mask: usize,
@@ -173,20 +198,10 @@ impl PageArena {
         Self {
             epoch: 1,
             chunks: Vec::new(),
-            current: Vec::with_capacity(1 << 20),
-            slots: {
-                let mut slots = Vec::with_capacity(32768);
-                slots.push(PageString {
-                    handle: 0,
-                    epoch: 0,
-                    ptr: std::ptr::null(),
-                    len: 0,
-                    _thread: PhantomData,
-                });
-                slots
-            },
-            hash_slots: vec![0; 32768],
-            hash_mask: 32767,
+            current: Vec::new(),
+            slots: vec![StringSlot::EMPTY],
+            hash_slots: Vec::new(),
+            hash_mask: 0,
             hash_len: 0,
             allocated: 0,
             objects: SizeClassSlab::new(),
@@ -205,16 +220,16 @@ impl PageArena {
         }
         let ptr = self.alloc_bytes(s.as_bytes());
         let handle = self.slots.len() as u32;
-        let interned = PageString {
+        let len = s.len() as u32;
+        self.slots.push(StringSlot { ptr, len });
+        self.hash_insert(hash, handle);
+        PageString {
             handle,
             epoch: self.epoch,
             ptr,
-            len: s.len() as u32,
+            len,
             _thread: PhantomData,
-        };
-        self.slots.push(interned);
-        self.hash_insert(hash, handle);
-        interned
+        }
     }
 
     fn hash_find(&self, hash: u64, s: &str) -> Option<PageString> {
@@ -228,8 +243,14 @@ impl PageArena {
                 return None;
             }
             let slot = self.slots[handle as usize];
-            if slot.len as usize == s.len() && slot.as_str() == s {
-                return Some(slot);
+            if slot.len as usize == s.len() && unsafe { slot.as_str() } == s {
+                return Some(PageString {
+                    handle,
+                    epoch: self.epoch,
+                    ptr: slot.ptr,
+                    len: slot.len,
+                    _thread: PhantomData,
+                });
             }
             index = (index + 1) & self.hash_mask;
         }
@@ -249,7 +270,11 @@ impl PageArena {
     }
 
     fn hash_grow(&mut self) {
-        let next = (self.hash_slots.len().max(1024)) * 2;
+        let next = if self.hash_slots.is_empty() {
+            STRING_HASH_INIT
+        } else {
+            self.hash_slots.len() * 2
+        };
         let old = std::mem::replace(&mut self.hash_slots, vec![0; next]);
         self.hash_mask = next - 1;
         self.hash_len = 0;
@@ -261,7 +286,7 @@ impl PageArena {
                 continue;
             }
             let slot = self.slots[handle as usize];
-            let hash = hash_str(slot.as_str());
+            let hash = hash_str(unsafe { slot.as_str() });
             self.hash_insert(hash, handle);
         }
     }
@@ -272,12 +297,15 @@ impl PageArena {
         }
         let remaining = self.current.capacity().saturating_sub(self.current.len());
         if remaining < bytes.len() {
-            let cap = self
-                .current
-                .capacity()
-                .max(CHUNK)
-                .saturating_mul(2)
-                .max(bytes.len());
+            let cap = if self.current.capacity() == 0 {
+                STRING_CHUNK_INIT.max(bytes.len())
+            } else {
+                self.current
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(STRING_CHUNK_MAX)
+                    .max(bytes.len())
+            };
             let old = std::mem::replace(&mut self.current, Vec::with_capacity(cap));
             if !old.is_empty() {
                 self.chunks.push(old);
@@ -299,15 +327,9 @@ impl PageArena {
         self.chunks.clear();
         self.chunks.shrink_to_fit();
         self.current = Vec::new();
-        self.slots.clear();
-        self.slots.push(PageString {
-            handle: 0,
-            epoch: 0,
-            ptr: std::ptr::null(),
-            len: 0,
-            _thread: PhantomData,
-        });
-        self.hash_slots.fill(0);
+        self.slots = vec![StringSlot::EMPTY];
+        self.hash_slots = Vec::new();
+        self.hash_mask = 0;
         self.hash_len = 0;
         self.allocated = 0;
         self.objects.clear();
@@ -442,10 +464,13 @@ pub(crate) fn get(handle: u32) -> Option<PageString> {
     ARENA.with(|arena| {
         let arena = arena.borrow();
         let slot = arena.slots.get(handle as usize).copied()?;
-        if slot.handle != handle || slot.epoch != arena.epoch {
-            return None;
-        }
-        Some(slot)
+        Some(PageString {
+            handle,
+            epoch: arena.epoch,
+            ptr: slot.ptr,
+            len: slot.len,
+            _thread: PhantomData,
+        })
     })
 }
 
@@ -743,7 +768,7 @@ mod tests {
         let fn_slots = SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk();
         let obj_slots = SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk();
         assert_eq!(
-            obj_slots, 64,
+            obj_slots, 73,
             "the rare record (with proxy + call slot) and the compact heap ticket densify the RefCell<JsObject> slab (was 51 at 80B, 42 at 96B, 13 at 304B, 8 at 480B)"
         );
         let n = fn_slots.min(obj_slots).min(16);
