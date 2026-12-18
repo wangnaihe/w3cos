@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12364112,
-          "text_bytes": 8243432,
-          "data_bytes": 3381925,
-          "readonly_data_bytes": 2753213,
-          "gzip_bytes": 5431101,
+          "total_bytes": 12366568,
+          "text_bytes": 8245480,
+          "data_bytes": 3383941,
+          "readonly_data_bytes": 2753565,
+          "gzip_bytes": 5432037,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #564 (heap tickets, arena string slots, tiny-document reservations; port of #563) merged as main 634117ac; supersedes the unmerged post-#558 refresh. Measured by CI run 50251651349 (artifact size-audit-linkage-probes) on 634117ac, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12364112 bytes (-448 vs previous baseline 12364560). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): main 634117ac after PR #558 and PR #564 head 634117ac. Measured by CI run 50256561765 (artifact size-audit-linkage-probes) on 634117ac, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12366568 bytes (+2008 vs previous baseline 12364560). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15882248,
-          "text_bytes": 10492888,
-          "data_bytes": 4453541,
-          "readonly_data_bytes": 3646401,
-          "gzip_bytes": 7029795,
+          "total_bytes": 15884640,
+          "text_bytes": 10494872,
+          "data_bytes": 4455621,
+          "readonly_data_bytes": 3646753,
+          "gzip_bytes": 7030700,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #564 (heap tickets, arena string slots, tiny-document reservations; port of #563) merged as main 634117ac; supersedes the unmerged post-#558 refresh. Measured by CI run 50251651349 (artifact size-audit-linkage-probes) on 634117ac, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15882248 bytes (-320 vs previous baseline 15882568). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): main 634117ac after PR #558 and PR #564 head 634117ac. Measured by CI run 50256561765 (artifact size-audit-linkage-probes) on 634117ac, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15884640 bytes (+2072 vs previous baseline 15882568). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
