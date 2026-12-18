@@ -24,6 +24,15 @@ impl HeapKind {
             Self::Function => 2,
         }
     }
+
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Object,
+            1 => Self::Array,
+            _ => Self::Function,
+        }
+    }
 }
 
 /// A point-in-time view of estimated Core heap residency.
@@ -247,7 +256,9 @@ fn release_owner_slot(slot: u16) {
 }
 
 /// Byte counts above this are clamped (48-bit storage).
-const MAX_TRACKED_BYTES: usize = (1 << 48) - 1;
+const MAX_TRACKED_BYTES: usize = u32::MAX as usize;
+const CACHE_DIRTY_FLAG: u8 = 0x80;
+const KIND_MASK: u8 = 0x7F;
 
 /// Lifetime ticket embedded in a Core heap allocation.
 ///
@@ -255,16 +266,14 @@ const MAX_TRACKED_BYTES: usize = (1 << 48) - 1;
 /// kind, the client cache flag and one spare byte the payload may use for
 /// its own flags ([`Self::aux`]).
 pub(crate) struct HeapAllocation {
-    bytes_lo: std::cell::Cell<u32>,
-    bytes_hi: std::cell::Cell<u16>,
+    bytes: std::cell::Cell<u32>,
     owner: u16,
-    kind: HeapKind,
-    // Client-managed cache invalidation.
-    pub(crate) cache_dirty: std::cell::Cell<bool>,
+    /// Low 7 bits: HeapKind discriminant; bit 7: client cache_dirty flag.
+    kind_flags: std::cell::Cell<u8>,
     aux: std::cell::Cell<u8>,
 }
 
-const _: () = assert!(std::mem::size_of::<HeapAllocation>() == 12);
+const _: () = assert!(std::mem::size_of::<HeapAllocation>() == 8);
 
 impl HeapAllocation {
     pub(crate) fn new(kind: HeapKind, bytes: usize) -> Self {
@@ -274,18 +283,36 @@ impl HeapAllocation {
         GLOBAL_HEAP.with(|heap| heap.borrow_mut().allocate(kind, bytes));
         with_owner_slot(owner, |counters| counters.allocate(kind, bytes));
         Self {
-            bytes_lo: std::cell::Cell::new(bytes as u32),
-            bytes_hi: std::cell::Cell::new((bytes >> 32) as u16),
+            bytes: std::cell::Cell::new(bytes as u32),
             owner,
-            kind,
-            cache_dirty: std::cell::Cell::new(false),
+            kind_flags: std::cell::Cell::new(kind.index() as u8),
             aux: std::cell::Cell::new(0),
         }
     }
 
     #[inline]
+    fn kind(&self) -> HeapKind {
+        HeapKind::from_u8(self.kind_flags.get() & KIND_MASK)
+    }
+
+    #[inline]
+    pub(crate) fn cache_dirty(&self) -> bool {
+        self.kind_flags.get() & CACHE_DIRTY_FLAG != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_cache_dirty(&self, dirty: bool) {
+        let cur = self.kind_flags.get();
+        self.kind_flags.set(if dirty {
+            cur | CACHE_DIRTY_FLAG
+        } else {
+            cur & KIND_MASK
+        });
+    }
+
+    #[inline]
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes_lo.get() as usize | ((self.bytes_hi.get() as usize) << 32)
+        self.bytes.get() as usize
     }
 
     /// Spare byte for the payload's own flags (starts at 0).
@@ -305,8 +332,7 @@ impl HeapAllocation {
         if old_bytes == new_bytes {
             return;
         }
-        self.bytes_lo.set(new_bytes as u32);
-        self.bytes_hi.set((new_bytes >> 32) as u16);
+        self.bytes.set(new_bytes as u32);
         GLOBAL_HEAP.with(|heap| heap.borrow_mut().resize(old_bytes, new_bytes));
         with_owner_slot(self.owner, |counters| counters.resize(old_bytes, new_bytes));
     }
@@ -314,9 +340,10 @@ impl HeapAllocation {
 
 impl Drop for HeapAllocation {
     fn drop(&mut self) {
+        let kind = self.kind();
         let bytes = self.bytes();
-        let _ = GLOBAL_HEAP.try_with(|heap| heap.borrow_mut().deallocate(self.kind, bytes));
-        with_owner_slot(self.owner, |counters| counters.deallocate(self.kind, bytes));
+        let _ = GLOBAL_HEAP.try_with(|heap| heap.borrow_mut().deallocate(kind, bytes));
+        with_owner_slot(self.owner, |counters| counters.deallocate(kind, bytes));
         release_owner_slot(self.owner);
     }
 }
@@ -331,12 +358,11 @@ mod tests {
     fn cache_tracking_keeps_compact_allocation_headers() {
         // Catch a header regression on each tested target instead of relying
         // on unspecified Rust field layout or assuming x86_64 measurements.
-        assert_eq!(std::mem::size_of::<HeapAllocation>(), 12);
-        // The 12-byte ticket pads to two words next to the Vec header
-        // (was three words with the owner `Rc`).
+        assert_eq!(std::mem::size_of::<HeapAllocation>(), 8);
+        // The 8-byte ticket adds one word next to the Vec header.
         assert_eq!(
             std::mem::size_of::<crate::ArrayStorage>(),
-            std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<usize>() * 2
+            std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<usize>()
         );
     }
 

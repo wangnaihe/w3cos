@@ -790,7 +790,8 @@ fn column_flex_parent(style: &w3cos_std::style::Style) -> bool {
 /// Preallocated node page. Create loops of a few thousand elements (4k rows
 /// plus their text nodes) must not grow the slab, the dirty stamps, or the
 /// string arena. The page is not tens of thousands of empty slots.
-const PAGE_SLOTS: usize = 16384;
+const SMALL_DOC_THRESHOLD: usize = 5;
+const PAGE_SLOTS: usize = 8192;
 const PAGE_STRING_BYTES: usize = 1 << 18;
 
 fn remember_dirty(stamp: &mut Vec<u32>, epoch: u32, list: &mut Vec<NodeId>, id: NodeId) {
@@ -1690,20 +1691,24 @@ impl Document {
     // Node allocation + freelist
     // -----------------------------------------------------------------------
 
-    fn ensure_page(&mut self) {
-        if self.nodes.capacity() < PAGE_SLOTS {
-            let extra = PAGE_SLOTS - self.nodes.len();
+    fn ensure_page(&mut self, expected_nodes: usize) {
+        if expected_nodes < SMALL_DOC_THRESHOLD {
+            return;
+        }
+        let target = PAGE_SLOTS.max(expected_nodes);
+        if self.nodes.capacity() < target {
+            let extra = target - self.nodes.len();
             self.nodes.reserve(extra);
             self.styles.reserve(extra);
             self.layout_rects.get_mut().reserve(extra);
             self.scroll_offsets.reserve(extra);
             self.style_revisions.reserve(extra);
-            self.dirty.reserve(PAGE_SLOTS);
-            self.precise_dirty.reserve(PAGE_SLOTS);
+            self.dirty.reserve(target);
+            self.precise_dirty.reserve(target);
         }
-        if self.precise_stamp.len() < PAGE_SLOTS {
-            self.precise_stamp.resize(PAGE_SLOTS, 0);
-            self.scope_stamp.resize(PAGE_SLOTS, 0);
+        if self.precise_stamp.len() < target {
+            self.precise_stamp.resize(target, 0);
+            self.scope_stamp.resize(target, 0);
         }
         if self.page_strings.capacity() < PAGE_STRING_BYTES {
             self.page_strings.reserve(PAGE_STRING_BYTES);
@@ -1739,6 +1744,7 @@ impl Document {
         class_name: &str,
         text: &str,
     ) -> NodeId {
+        self.ensure_page(PAGE_SLOTS);
         let element = self.create_element(tag);
         if !id_value.is_empty() {
             element.set_attribute(self, "id", id_value);
@@ -2050,7 +2056,7 @@ impl Document {
     /// Reserve element and text slots together. The initial page is 16384;
     /// past that, growth doubles instead of copying the slab 128 nodes at a time.
     fn reserve_build_slots(&mut self, count: usize) {
-        self.ensure_page();
+        self.ensure_page(self.nodes.len().saturating_add(count));
         if self.free_list.len() >= count {
             return;
         }
@@ -2069,9 +2075,13 @@ impl Document {
     }
 
     fn alloc_node(&mut self, mut node: DomNode) -> NodeId {
-        self.ensure_page();
+        self.ensure_page(self.nodes.len().saturating_add(1));
         if self.free_list.is_empty() && self.nodes.len() == self.nodes.capacity() {
-            let extra = (self.nodes.capacity() / 2).max(512);
+            let extra = if self.nodes.len() < SMALL_DOC_THRESHOLD {
+                16
+            } else {
+                (self.nodes.capacity() / 2).max(512)
+            };
             self.nodes.reserve(extra);
             self.styles.reserve(extra);
             self.layout_rects.get_mut().reserve(extra);
@@ -2110,12 +2120,8 @@ impl Document {
             self.layout_rects.get_mut().push(DOMRect::zero());
             self.scroll_offsets.push((0.0, 0.0));
             self.style_revisions.push(style_revision);
-            // Update tag index. One reserve covers a page of the same tag.
-            let ids = self.tag_index.entry(tag).or_default();
-            if ids.capacity() < PAGE_SLOTS {
-                ids.reserve(PAGE_SLOTS);
-            }
-            ids.push(id);
+            // Update tag index on demand without reserving a full page per tag.
+            self.tag_index.entry(tag).or_default().push(id);
             id
         };
         id
@@ -2519,11 +2525,7 @@ impl Document {
             return;
         }
         let mut index = self.class_index.borrow_mut();
-        let ids = index.entry(*class).or_default();
-        if ids.capacity() < PAGE_SLOTS {
-            ids.reserve(PAGE_SLOTS);
-        }
-        ids.push(node_id);
+        index.entry(*class).or_default().push(node_id);
     }
 
     pub(crate) fn remove_from_class_index(&mut self, node_id: NodeId, class: &Atom) {
@@ -32735,6 +32737,32 @@ mod tree_mutation_tests {
                 .map(|element| element.id),
             Some(first)
         );
+    }
+
+    #[test]
+    fn tiny_document_and_indexes_do_not_eagerly_reserve_full_page() {
+        let mut doc = Document::new();
+        let html = doc.create_element("html");
+        let head = doc.create_element("head");
+        doc.append_child(NodeId(0), html.id);
+        doc.append_child(html.id, head.id);
+        assert_eq!(doc.nodes.len(), 4);
+        assert!(doc.nodes.capacity() < 64);
+        assert_eq!(doc.page_strings.capacity(), 0);
+        doc.add_to_class_index(html.id, &Atom::intern("worker-cls"));
+        let cls_cap = doc
+            .class_index
+            .borrow()
+            .get(&Atom::intern("worker-cls"))
+            .map(|v| v.capacity())
+            .unwrap_or(0);
+        assert!(cls_cap < 64);
+        let tag_cap = doc
+            .tag_index
+            .get(&Atom::intern("html"))
+            .map(|v| v.capacity())
+            .unwrap_or(0);
+        assert!(tag_cap < 64);
     }
 
     #[test]

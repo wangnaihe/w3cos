@@ -604,7 +604,7 @@ impl ArrayStorage {
     }
 
     pub(crate) fn refresh_heap_accounting(&self) {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.allocation.set_bytes(
             std::mem::size_of::<Self>().saturating_add(
                 self.values
@@ -615,11 +615,11 @@ impl ArrayStorage {
     }
 
     pub(crate) fn binary_cache_dirty(&self) -> bool {
-        self.allocation.cache_dirty.get()
+        self.allocation.cache_dirty()
     }
 
     pub(crate) fn mark_binary_cache_synced(&self) {
-        self.allocation.cache_dirty.set(false);
+        self.allocation.set_cache_dirty(false);
     }
 
     pub fn replace_values(&mut self, values: Vec<Value>) {
@@ -642,38 +642,38 @@ impl ArrayStorage {
     }
 
     pub(crate) fn pop(&mut self) -> Option<Value> {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.pop()
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> Value {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.remove(index)
     }
 
     pub(crate) fn split_off(&mut self, at: usize) -> Vec<Value> {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.split_off(at)
     }
 
     pub(crate) fn resize_with(&mut self, new_len: usize, f: impl FnMut() -> Value) {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.resize_with(new_len, f);
         self.refresh_heap_accounting();
     }
 
     pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.get_mut(index)
     }
 
     pub(crate) fn clear(&mut self) {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.clear();
     }
 
     pub(crate) fn reverse(&mut self) {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.reverse();
     }
 }
@@ -688,7 +688,7 @@ impl Deref for ArrayStorage {
 
 impl Extend<Value> for ArrayStorage {
     fn extend<T: IntoIterator<Item = Value>>(&mut self, iter: T) {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         self.values.extend(iter);
         self.refresh_heap_accounting();
     }
@@ -710,7 +710,7 @@ where
     I: SliceIndex<[Value]>,
 {
     fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        self.allocation.cache_dirty.set(true);
+        self.allocation.set_cache_dirty(true);
         &mut self.values[index]
     }
 }
