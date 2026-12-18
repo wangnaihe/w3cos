@@ -3362,6 +3362,7 @@ mod paint_layout_tests {
     }
 
     #[test]
+    #[cfg(feature = "cpu-render")]
     fn paint_reuses_fresh_layout_cache_without_rebuild() {
         if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
             return;
@@ -3396,6 +3397,7 @@ mod paint_layout_tests {
     }
 
     #[test]
+    #[cfg(feature = "cpu-render")]
     fn paint_reuses_layout_cache_after_paint_only_patch() {
         if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
             return;
@@ -3424,6 +3426,7 @@ mod paint_layout_tests {
     }
 
     #[test]
+    #[cfg(feature = "cpu-render")]
     fn paint_rebuilds_when_layout_cache_viewport_or_dirty_differs() {
         if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
             return;
