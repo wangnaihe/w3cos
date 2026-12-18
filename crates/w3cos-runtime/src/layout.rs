@@ -4940,6 +4940,7 @@ pub struct LayoutEngine {
     pub last_compute_layout_passes: u8,
 }
 
+#[derive(Clone)]
 pub struct LayoutResults {
     pub layout_cache: Vec<(LayoutRect, usize)>,
     pub scrollable_nodes: Vec<(usize, LayoutRect, ScrollExtent)>,
