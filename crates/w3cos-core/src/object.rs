@@ -1191,13 +1191,13 @@ mod tests {
         // PropertyMap stays as-is.
         assert_eq!(
             std::mem::size_of::<JsObject>(),
-            56,
-            "rare record + 16B heap ticket should keep JsObject at 56B (was 296)"
+            48,
+            "rare record + 8B heap ticket should keep JsObject at 48B (was 56)"
         );
         assert_eq!(
             std::mem::size_of::<RefCell<JsObject>>(),
-            64,
-            "RefCell<JsObject> should be 64B: 64 slots per 4K page-arena chunk (was 304)"
+            56,
+            "RefCell<JsObject> should be 56B: 73 slots per 4K page-arena chunk (was 64)"
         );
         assert!(
             empty.rare.is_none(),
@@ -1223,9 +1223,9 @@ mod tests {
 
     #[test]
     fn slot_payloads_fill_64_byte_page_arena_classes() {
-        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 64);
-        assert_eq!(std::mem::size_of::<crate::value::FunctionData>(), 64);
-        assert!(std::mem::size_of::<RefCell<crate::value::ArrayStorage>>() <= 56);
+        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 56);
+        assert_eq!(std::mem::size_of::<crate::value::FunctionData>(), 48);
+        assert!(std::mem::size_of::<RefCell<crate::value::ArrayStorage>>() <= 48);
     }
 
     #[test]

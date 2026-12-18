@@ -1844,19 +1844,42 @@ fn bump_number(cell: &Cell<Option<f64>>, addend: f64) -> Value {
 /// `HeapAllocation::aux` bit of a function whose own `prototype` slot still
 /// holds the placeholder (see [`FunctionData::get_property`]).
 const FUNCTION_AUX_PROTOTYPE_PENDING: u8 = 1;
+/// `HeapAllocation::aux` bit of a function that has an entry in [`FUNCTION_ACCESSORS`].
+const FUNCTION_AUX_HAS_ACCESSORS: u8 = 2;
+
+thread_local! {
+    /// Out-of-line accessor table for `Object.defineProperty(fn, key, { get, set })`,
+    /// keyed by the stable address of the [`FunctionData`] inside its `Rc` or
+    /// `PageArena` slab slot.
+    static FUNCTION_ACCESSORS: RefCell<
+        crate::fast_hash::FastMap<usize, HashMap<String, (Value, Value)>>,
+    > = RefCell::new(crate::fast_hash::FastMap::default());
+}
 
 pub struct FunctionData {
     body: FunctionBody,
     /// Own string-keyed data properties. Ordinary functions keep ≤4 inline
     /// (prototype, and often length/name) without a HashMap spill.
     props: RefCell<PropertyMap>,
-    /// `Object.defineProperty(fn, key, { get, set })` accessors (rare: boxed
-    /// so ordinary functions pay one pointer).
-    /// A `Cell` (taken and put back around each access) rather than a
-    /// `RefCell`: no JS runs while the map is out, and it keeps the slot one
-    /// word instead of two.
-    accessors: std::cell::Cell<Option<Box<HashMap<String, (Value, Value)>>>>,
     allocation: HeapAllocation,
+}
+
+const _: () = assert!(std::mem::size_of::<FunctionData>() == 48);
+const _: () = assert!(std::mem::size_of::<RefCell<ArrayStorage>>() <= 48);
+
+impl Drop for FunctionData {
+    fn drop(&mut self) {
+        if self.allocation.aux() & FUNCTION_AUX_HAS_ACCESSORS != 0 {
+            let addr = self as *const Self as usize;
+            let removed = FUNCTION_ACCESSORS
+                .try_with(|map| map.borrow_mut().remove(&addr))
+                .ok()
+                .flatten();
+            // Drop values after releasing the thread-local borrow so nested drops
+            // can safely re-enter `FUNCTION_ACCESSORS`.
+            drop(removed);
+        }
+    }
 }
 
 /// A callable JS function: interned page-local handle, or host `Rc`.
@@ -1950,7 +1973,6 @@ impl FunctionData {
         Self {
             body,
             props: RefCell::new(props),
-            accessors: std::cell::Cell::new(None),
             allocation,
         }
     }
@@ -2003,40 +2025,71 @@ impl FunctionData {
         }
     }
 
+    #[inline]
+    fn has_accessors(&self) -> bool {
+        self.allocation.aux() & FUNCTION_AUX_HAS_ACCESSORS != 0
+    }
+
     /// The `(getter, setter)` pair of an accessor property (each may be
     /// `Undefined`).
     pub fn accessor(&self, key: &str) -> Option<(Value, Value)> {
-        let accessors = self.accessors.take();
-        let pair = accessors
-            .as_ref()
-            .and_then(|accessors| accessors.get(key).cloned());
-        self.accessors.set(accessors);
-        pair
+        if !self.has_accessors() {
+            return None;
+        }
+        let addr = self as *const Self as usize;
+        FUNCTION_ACCESSORS.with(|table| {
+            table
+                .borrow()
+                .get(&addr)
+                .and_then(|accessors| accessors.get(key).cloned())
+        })
     }
 
     /// Install (or update one side of) an accessor property, replacing a
     /// data property of the same name.
     pub fn define_accessor(&self, key: &str, getter: Option<Value>, setter: Option<Value>) {
         self.delete_property(key);
-        let mut accessors = self.accessors.take().unwrap_or_default();
-        let entry = accessors
-            .entry(key.to_string())
-            .or_insert((Value::Undefined, Value::Undefined));
-        let old_getter = getter.map(|getter| std::mem::replace(&mut entry.0, getter));
-        let old_setter = setter.map(|setter| std::mem::replace(&mut entry.1, setter));
-        self.accessors.set(Some(accessors));
-        // Replaced values drop after the map is back in place.
-        drop((old_getter, old_setter));
+        let addr = self as *const Self as usize;
+        let replaced = FUNCTION_ACCESSORS.with(|table| {
+            let mut table = table.borrow_mut();
+            let accessors = table.entry(addr).or_default();
+            let entry = accessors
+                .entry(key.to_string())
+                .or_insert((Value::Undefined, Value::Undefined));
+            let old_getter = getter.map(|getter| std::mem::replace(&mut entry.0, getter));
+            let old_setter = setter.map(|setter| std::mem::replace(&mut entry.1, setter));
+            (old_getter, old_setter)
+        });
+        self.allocation
+            .set_aux(self.allocation.aux() | FUNCTION_AUX_HAS_ACCESSORS);
+        // Replaced values drop after releasing the thread-local borrow.
+        drop(replaced);
     }
 
     /// Drop an accessor property (a data definition replaces it).
     pub fn remove_accessor(&self, key: &str) -> bool {
-        let mut accessors = self.accessors.take();
-        let removed = accessors
-            .as_mut()
-            .and_then(|accessors| accessors.remove(key));
-        self.accessors.set(accessors);
-        removed.is_some()
+        if !self.has_accessors() {
+            return false;
+        }
+        let addr = self as *const Self as usize;
+        let (removed, now_empty) = FUNCTION_ACCESSORS.with(|table| {
+            let mut table = table.borrow_mut();
+            let removed = table
+                .get_mut(&addr)
+                .and_then(|accessors| accessors.remove(key));
+            let now_empty = table.get(&addr).is_some_and(HashMap::is_empty);
+            if now_empty {
+                table.remove(&addr);
+            }
+            (removed, now_empty)
+        });
+        if now_empty {
+            self.allocation
+                .set_aux(self.allocation.aux() & !FUNCTION_AUX_HAS_ACCESSORS);
+        }
+        let had = removed.is_some();
+        drop(removed);
+        had
     }
 
     pub fn call(&self, this: Value, args: Vec<Value>) -> Value {
