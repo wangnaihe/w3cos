@@ -3568,6 +3568,13 @@ impl Value {
         self.call_method(key, args.to_vec())
     }
 
+    /// Method call on a borrowed argument slice, as a completion: the
+    /// catch_unwind closure lives here once instead of at every generated call site.
+    #[inline(never)]
+    pub fn call_method_slice_completion(&self, key: &str, args: &[Value]) -> crate::Completion {
+        crate::catch_js(|| self.call_method_slice(key, args))
+    }
+
     pub fn is_iterable(&self) -> bool {
         if !self.get_property("__w3cos_symbol_iterator").is_undefined() {
             return true;
