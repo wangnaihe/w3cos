@@ -942,6 +942,9 @@ pub struct Document {
     /// `precise_stamp[id] == precise_epoch` means `id` is already in `precise_dirty`.
     precise_epoch: u32,
     precise_stamp: Vec<u32>,
+    /// `escape_stamp[id]` is the `precise_epoch` of the last selector change
+    /// on `id` that may restyle nodes outside its own subtree.
+    escape_stamp: Vec<u32>,
     /// Bumped whenever a `:has()` rule forced a document-wide restyle. A
     /// retained layout that saw an older value cannot splice.
     relational_fallbacks: u64,
@@ -1229,6 +1232,7 @@ impl Document {
             extent: std::cell::RefCell::new(ExtentCache::default()),
             precise_epoch: 1,
             precise_stamp: Vec::new(),
+            escape_stamp: Vec::new(),
             scope_epoch: 1,
             scope_stamp: Vec::new(),
             structure_generation: 0,
@@ -2690,9 +2694,31 @@ impl Document {
             };
             self.invalidate_style_subtree(invalidation_root);
         }
+        let escapes =
+            !matches!(scope, RelationalScope::Clean) || stylesheet::has_sibling_dependencies();
         self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
+        if escapes {
+            self.note_selector_escape(id);
+        }
         self.note_cascade_change();
+    }
+
+    fn note_selector_escape(&mut self, id: NodeId) {
+        let idx = id.0 as usize;
+        if self.escape_stamp.len() <= idx {
+            self.escape_stamp.resize(idx + 1, 0);
+        }
+        self.escape_stamp[idx] = self.precise_epoch;
+    }
+
+    /// Whether a selector change on `id` drained at or after `epoch` (a
+    /// [`Self::precise_drain_epoch`] value) may have restyled nodes outside
+    /// `id`'s subtree: following siblings or `:has()` anchors.
+    pub fn selector_change_escaped_since(&self, id: NodeId, epoch: u32) -> bool {
+        self.escape_stamp
+            .get(id.0 as usize)
+            .is_some_and(|stamp| *stamp != 0 && *stamp >= epoch)
     }
 
     /// Inline declarations cannot change selector matching, but inherited
@@ -2863,6 +2889,10 @@ impl Document {
 
     pub fn take_precise_dirty(&mut self) -> Vec<NodeId> {
         bump_dirty_epoch(&mut self.precise_epoch, &mut self.precise_stamp);
+        if self.precise_epoch == 1 {
+            // Wrapped: earlier stamps would compare as newer than any epoch.
+            self.escape_stamp.fill(0);
+        }
         std::mem::take(&mut self.precise_dirty)
     }
 

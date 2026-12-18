@@ -554,6 +554,8 @@ pub fn flush() -> bool {
     // A retained tree that only needs a structural splice skips the
     // document-wide definite-layout fingerprint below.
     let mut taken = None;
+    // The drain window `taken` covers when the splice attempt consumed it.
+    let mut window_start = None;
     let spliced = CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(cache) = slot.as_mut() else {
@@ -590,6 +592,7 @@ pub fn flush() -> bool {
                 crate::dom::with_document(|document| document.relational_fallback_count());
             return true;
         }
+        window_start = Some(before);
         taken = Some((after, dirty, after));
         false
     });
@@ -647,9 +650,21 @@ pub fn flush() -> bool {
             let ng_missed_dirty = !drain_complete
                 && !cache.engine.tree_valid()
                 && crate::layout_ng::mode() == crate::layout_ng::Mode::On;
+            // Mutations since this window opened are all in `dirty` only
+            // when no other consumer drained part of it.
+            let hidden_since = drain_complete
+                .then(|| window_start.unwrap_or(drain_before))
+                .filter(|since| *since <= drain_after);
             if !ng_missed_dirty
                 && !text_stale
-                && patch_and_compute(cache, &dirty, viewport_w, viewport_h, geometry_only)
+                && patch_and_compute(
+                    cache,
+                    &dirty,
+                    viewport_w,
+                    viewport_h,
+                    geometry_only,
+                    hidden_since,
+                )
             {
                 cache.cascade = cascade;
                 ok = true;
@@ -797,6 +812,7 @@ fn patch_and_compute(
     viewport_w: f32,
     viewport_h: f32,
     geometry_only: bool,
+    hidden_since: Option<u32>,
 ) -> bool {
     // A patch can restyle boxes in place; recount fragment owners lazily.
     cache.owner_counts = None;
@@ -824,20 +840,28 @@ fn patch_and_compute(
     let previous = (dirty.len() == 1)
         .then(|| located_style(key, &cache.component, dirty[0].as_u32()).cloned())
         .flatten();
+    let mut hosts = None;
     for id in dirty {
+        let old = located_style(key, &cache.component, id.as_u32());
+        if old.is_none()
+            && let Some(since) = hidden_since
+            && splice::hidden_without_box(&cache.component, &mut hosts, *id, since)
+        {
+            continue;
+        }
         let style = crate::dom::with_document(|document| document.computed_style_for(*id));
         if !style_patch_is_safe(&style) {
             return false;
         }
         if geometry_only {
-            let Some(old) = located_style(key, &cache.component, id.as_u32()).cloned() else {
+            let Some(old) = old.cloned() else {
                 return false;
             };
             if !geometry_only_change(&old, &style) {
                 return false;
             }
             paint_only &= local_paint_only(&old, &style);
-        } else if let Some(old) = located_style(key, &cache.component, id.as_u32()) {
+        } else if let Some(old) = old {
             if old.scroll_marker_group != ScrollMarkerGroup::None {
                 return false;
             }
@@ -846,6 +870,22 @@ fn patch_and_compute(
             paint_only = false;
         }
         styles.push((id.as_u32(), style));
+    }
+    if styles.is_empty() {
+        // Every dirty element had no box and still has none, and its
+        // selector effects stay inside its equally boxless subtree.
+        if cache.viewport_w_bits == viewport_w.to_bits()
+            && cache.viewport_h_bits == viewport_h.to_bits()
+        {
+            note_flush("hidden", 0, 0);
+            return true;
+        }
+        let ok = recompute(cache, viewport_w, viewport_h);
+        if ok {
+            cache.viewport_w_bits = viewport_w.to_bits();
+            cache.viewport_h_bits = viewport_h.to_bits();
+        }
+        return ok;
     }
     // A width memo holds every box's rects for one width of one node, so it
     // stays valid only while the edits since are width-only on that node.
@@ -3366,6 +3406,157 @@ mod paint_layout_tests {
                 (flat_host_id(info) == id).then_some(*rect)
             })
             .unwrap_or_else(|| panic!("node {id} has no layout rect"))
+    }
+
+    /// Layout rects after an incremental `flush`, and after a full one.
+    fn flushed_and_fresh(nodes: &[u32]) -> (Vec<(f32, f32, f32, f32)>, Vec<(f32, f32, f32, f32)>) {
+        let rects = || {
+            crate::dom::with_document(|document| {
+                nodes
+                    .iter()
+                    .map(|node| {
+                        let rect = document.get_layout_rect(NodeId::from_u32(*node));
+                        (rect.x, rect.y, rect.width, rect.height)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let incremental = rects();
+        invalidate();
+        assert!(flush());
+        (incremental, rects())
+    }
+
+    /// A flex column (outside the definite-layout fast path) holding a
+    /// visible box, a `display: none` box with a child, and another box.
+    fn hidden_pane() -> (u32, u32, u32, u32) {
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let column = crate::dom::create_element("div");
+        crate::dom::set_style_property(column, "display", "flex");
+        crate::dom::set_style_property(column, "flex-direction", "column");
+        crate::dom::append_child(crate::dom::body_id(), column);
+        let first = crate::dom::create_element("div");
+        crate::dom::set_style_property(first, "height", "10px");
+        crate::dom::append_child(column, first);
+        let hidden = crate::dom::create_element("div");
+        crate::dom::set_style_property(hidden, "display", "none");
+        crate::dom::append_child(column, hidden);
+        let child = crate::dom::create_element("div");
+        crate::dom::set_style_property(child, "height", "7px");
+        crate::dom::append_child(hidden, child);
+        let last = crate::dom::create_element("div");
+        crate::dom::set_style_property(last, "height", "10px");
+        crate::dom::append_child(column, last);
+        assert!(flush());
+        (first, hidden, child, last)
+    }
+
+    #[test]
+    fn hidden_element_edits_patch_without_rebuild() {
+        let (first, hidden, child, last) = hidden_pane();
+        crate::dom::set_style_property(hidden, "width", "40px");
+        crate::dom::set_style_property(child, "height", "30px");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[first, last]);
+        assert_eq!(incremental, fresh);
+        assert_eq!(fresh[1].1 - fresh[0].1, 10.0);
+
+        // A class change with no sibling or :has() rule stays inside the
+        // hidden subtree too.
+        let (_, hidden, _, _) = hidden_pane();
+        crate::stylesheet::register_rule(".open", &[("width", "40px")]);
+        crate::stylesheet::register_rule(".open > div", &[("height", "50px")]);
+        crate::dom::set_class_name(hidden, "open");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "hidden");
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn revealed_or_sibling_affecting_hidden_edits_relayout() {
+        // Showing the element needs a box: not skipped.
+        let (first, hidden, child, last) = hidden_pane();
+        crate::dom::set_style_property(hidden, "display", "block");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[first, hidden, child, last]);
+        assert_eq!(incremental, fresh);
+        assert_eq!(fresh[3].1 - fresh[0].1, 17.0);
+
+        // A sibling rule lets the hidden element's class restyle a box.
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".x + div", &[("height", "25px")]);
+        let (first, hidden, _, last) = {
+            crate::jsdom::set_viewport(320.0, 240.0);
+            let column = crate::dom::create_element("div");
+            crate::dom::set_style_property(column, "display", "flex");
+            crate::dom::set_style_property(column, "flex-direction", "column");
+            crate::dom::append_child(crate::dom::body_id(), column);
+            let boxes = ["10px", "", "10px"].map(|height| {
+                let node = crate::dom::create_element("div");
+                if height.is_empty() {
+                    crate::dom::set_style_property(node, "display", "none");
+                } else {
+                    crate::dom::set_style_property(node, "min-height", height);
+                }
+                crate::dom::append_child(column, node);
+                node
+            });
+            assert!(flush());
+            (boxes[0], boxes[1], (), boxes[2])
+        };
+        crate::dom::set_class_name(hidden, "x");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[first, last]);
+        assert_eq!(incremental, fresh);
+        assert_eq!(fresh[1].3, 25.0);
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn inline_or_text_sibling_absent_elements_still_rebuild() {
+        // An inline element is part of its parent's text run, so hiding it
+        // changes that run.
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let column = crate::dom::create_element("div");
+        crate::dom::set_style_property(column, "display", "flex");
+        crate::dom::set_style_property(column, "flex-direction", "column");
+        crate::dom::append_child(crate::dom::body_id(), column);
+        let paragraph = crate::dom::create_element("div");
+        crate::dom::set_style_property(paragraph, "width", "40px");
+        crate::dom::append_child(column, paragraph);
+        let text = crate::dom::create_text_node("aaaa ");
+        crate::dom::append_child(paragraph, text);
+        let link = crate::dom::create_element("a");
+        crate::dom::append_child(paragraph, link);
+        let label = crate::dom::create_text_node("bbbb cccc dddd eeee");
+        crate::dom::append_child(link, label);
+        let after = crate::dom::create_element("div");
+        crate::dom::set_style_property(after, "height", "10px");
+        crate::dom::append_child(column, after);
+        assert!(flush());
+        crate::dom::set_style_property(link, "display", "none");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[paragraph, after]);
+        assert_eq!(incremental, fresh);
+
+        // A hidden element beside text: the container's boxes are not all
+        // principal boxes of element children, so nothing is skipped.
+        let hidden = crate::dom::create_element("span");
+        crate::dom::set_style_property(hidden, "display", "none");
+        crate::dom::append_child(paragraph, hidden);
+        assert!(flush());
+        crate::dom::set_style_property(hidden, "width", "9px");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
     }
 
     #[test]
