@@ -24,6 +24,15 @@ impl HeapKind {
             Self::Function => 2,
         }
     }
+
+    #[inline]
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Object,
+            1 => Self::Array,
+            _ => Self::Function,
+        }
+    }
 }
 
 /// A point-in-time view of estimated Core heap residency.
@@ -247,25 +256,31 @@ fn release_owner_slot(slot: u16) {
 }
 
 /// Byte counts above this are clamped (48-bit storage).
-const MAX_TRACKED_BYTES: usize = (1 << 48) - 1;
+const MAX_TRACKED_BYTES: usize = u32::MAX as usize;
+const WATCHED_FLAG: u8 = 0x80;
+const KIND_MASK: u8 = 0x7F;
+
+thread_local! {
+    /// Out-of-line weak identities keyed by the stable address of the
+    /// [`HeapAllocation`] inside its `Rc` or `PageArena` slab slot.
+    static WATCH_IDS: RefCell<crate::fast_hash::FastMap<usize, u64>> =
+        RefCell::new(crate::fast_hash::FastMap::default());
+}
 
 /// Lifetime ticket embedded in a Core heap allocation.
 ///
-/// 16 bytes and 4-aligned: the 48-bit weak-identity id, the 48-bit byte
-/// estimate, the owner slot, the kind and one spare byte the payload may use
-/// for its own flags ([`Self::aux`]).
+/// 8 bytes and 4-aligned: the 32-bit byte estimate, the owner slot, the kind
+/// plus a bit indicating whether a weak identity was assigned in [`WATCH_IDS`],
+/// and one spare byte the payload may use for its own flags ([`Self::aux`]).
 pub(crate) struct HeapAllocation {
-    /// Low/high halves of the 48-bit weak-identity id (0 = never watched).
-    watch_lo: std::cell::Cell<u32>,
-    bytes_lo: std::cell::Cell<u32>,
-    watch_hi: std::cell::Cell<u16>,
-    bytes_hi: std::cell::Cell<u16>,
+    bytes: std::cell::Cell<u32>,
     owner: u16,
-    kind: HeapKind,
+    /// Low 7 bits: [`HeapKind`] discriminant; bit 7: has entry in [`WATCH_IDS`].
+    kind_flags: std::cell::Cell<u8>,
     aux: std::cell::Cell<u8>,
 }
 
-const _: () = assert!(std::mem::size_of::<HeapAllocation>() == 16);
+const _: () = assert!(std::mem::size_of::<HeapAllocation>() == 8);
 
 impl HeapAllocation {
     pub(crate) fn new(kind: HeapKind, bytes: usize) -> Self {
@@ -275,19 +290,26 @@ impl HeapAllocation {
         GLOBAL_HEAP.with(|heap| heap.borrow_mut().allocate(kind, bytes));
         with_owner_slot(owner, |counters| counters.allocate(kind, bytes));
         Self {
-            watch_lo: std::cell::Cell::new(0),
-            bytes_lo: std::cell::Cell::new(bytes as u32),
-            watch_hi: std::cell::Cell::new(0),
-            bytes_hi: std::cell::Cell::new((bytes >> 32) as u16),
+            bytes: std::cell::Cell::new(bytes as u32),
             owner,
-            kind,
+            kind_flags: std::cell::Cell::new(kind.index() as u8),
             aux: std::cell::Cell::new(0),
         }
     }
 
     #[inline]
+    fn kind(&self) -> HeapKind {
+        HeapKind::from_u8(self.kind_flags.get() & KIND_MASK)
+    }
+
+    #[inline]
+    fn addr(&self) -> usize {
+        self as *const Self as usize
+    }
+
+    #[inline]
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes_lo.get() as usize | ((self.bytes_hi.get() as usize) << 32)
+        self.bytes.get() as usize
     }
 
     /// Spare byte for the payload's own flags (starts at 0).
@@ -304,8 +326,14 @@ impl HeapAllocation {
     /// Stable weak identity already assigned to this allocation, if any.
     #[inline]
     pub(crate) fn existing_watch_id(&self) -> Option<u64> {
-        let id = u64::from(self.watch_lo.get()) | (u64::from(self.watch_hi.get()) << 32);
-        (id != 0).then_some(id)
+        if self.kind_flags.get() & WATCHED_FLAG == 0 {
+            return None;
+        }
+        let addr = self.addr();
+        WATCH_IDS
+            .try_with(|map| map.borrow().get(&addr).copied())
+            .ok()
+            .flatten()
     }
 
     /// Stable weak identity for WeakMap/WeakSet/WeakRef/FinalizationRegistry.
@@ -318,8 +346,11 @@ impl HeapAllocation {
             return id;
         }
         let id = crate::weak::next_watch_id();
-        self.watch_lo.set(id as u32);
-        self.watch_hi.set((id >> 32) as u16);
+        let addr = self.addr();
+        WATCH_IDS.with(|map| {
+            map.borrow_mut().insert(addr, id);
+        });
+        self.kind_flags.set(self.kind_flags.get() | WATCHED_FLAG);
         id
     }
 
@@ -329,8 +360,7 @@ impl HeapAllocation {
         if old_bytes == new_bytes {
             return;
         }
-        self.bytes_lo.set(new_bytes as u32);
-        self.bytes_hi.set((new_bytes >> 32) as u16);
+        self.bytes.set(new_bytes as u32);
         GLOBAL_HEAP.with(|heap| heap.borrow_mut().resize(old_bytes, new_bytes));
         with_owner_slot(self.owner, |counters| counters.resize(old_bytes, new_bytes));
     }
@@ -338,13 +368,21 @@ impl HeapAllocation {
 
 impl Drop for HeapAllocation {
     fn drop(&mut self) {
-        if let Some(id) = self.existing_watch_id() {
-            // Only records the id: never runs JS or touches weak tables here.
-            crate::weak::note_death(id);
+        if self.kind_flags.get() & WATCHED_FLAG != 0 {
+            let addr = self.addr();
+            if let Some(id) = WATCH_IDS
+                .try_with(|map| map.borrow_mut().remove(&addr))
+                .ok()
+                .flatten()
+            {
+                // Only records the id: never runs JS or touches weak tables here.
+                crate::weak::note_death(id);
+            }
         }
+        let kind = self.kind();
         let bytes = self.bytes();
-        let _ = GLOBAL_HEAP.try_with(|heap| heap.borrow_mut().deallocate(self.kind, bytes));
-        with_owner_slot(self.owner, |counters| counters.deallocate(self.kind, bytes));
+        let _ = GLOBAL_HEAP.try_with(|heap| heap.borrow_mut().deallocate(kind, bytes));
+        with_owner_slot(self.owner, |counters| counters.deallocate(kind, bytes));
         release_owner_slot(self.owner);
     }
 }
@@ -454,6 +492,45 @@ mod tests {
         crate::page_arena::reset();
         assert_eq!(first.snapshot().live_arrays, 0);
         assert_eq!(second.snapshot().live_arrays, 0);
-        assert_eq!(std::mem::size_of::<HeapAllocation>(), 16);
+        assert_eq!(std::mem::size_of::<HeapAllocation>(), 8);
+    }
+
+    #[test]
+    fn out_of_line_watch_id_and_function_accessors_clean_up_on_drop() {
+        crate::page_arena::reset();
+        let before_watch = WATCH_IDS.with(|m| m.borrow().len());
+        {
+            let obj = Value::object(HashMap::new());
+            let id = obj
+                .as_object()
+                .unwrap()
+                .borrow()
+                .heap_allocation()
+                .watch_id();
+            assert_ne!(id, 0);
+            assert_eq!(
+                obj.as_object()
+                    .unwrap()
+                    .borrow()
+                    .heap_allocation()
+                    .existing_watch_id(),
+                Some(id)
+            );
+            assert_eq!(WATCH_IDS.with(|m| m.borrow().len()), before_watch + 1);
+        }
+        assert_eq!(WATCH_IDS.with(|m| m.borrow().len()), before_watch);
+
+        // FunctionData out-of-line accessors round-trip and clean up on drop.
+        {
+            let f = Value::function(|_, _| Value::Undefined);
+            let getter = Value::function(|_, _| Value::Number(42.0));
+            let func = f.as_function().unwrap();
+            assert!(func.accessor("x").is_none());
+            func.define_accessor("x", Some(getter.clone()), None);
+            assert!(func.accessor("x").is_some());
+            assert!(func.remove_accessor("x"));
+            assert!(func.accessor("x").is_none());
+            func.define_accessor("y", Some(getter), None);
+        }
     }
 }
