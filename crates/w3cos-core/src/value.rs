@@ -2420,6 +2420,13 @@ impl Value {
     }
 
     /// Property access: `obj[key]` or `obj.key`.
+    /// Read a property as a completion: the catch_unwind closure lives here
+    /// once instead of at every generated property read inside a try region.
+    #[inline(never)]
+    pub fn get_property_completion(&self, key: &str) -> crate::Completion {
+        crate::catch_js(|| self.get_property(key))
+    }
+
     pub fn get_property(&self, key: &str) -> Value {
         // String length without the object/array/DOM probes and the
         // index parse below.
@@ -2945,6 +2952,13 @@ impl Value {
             }
             _ => Value::Undefined,
         }
+    }
+
+    /// Call as a completion: the catch_unwind closure lives here once instead
+    /// of at every generated captured-binding getter/setter site.
+    #[inline(never)]
+    pub fn call_slice_completion(&self, this: Value, args: &[Value]) -> crate::Completion {
+        crate::catch_js(|| self.call_slice(this, args))
     }
 
     /// Invoke a callable with borrowed arguments.
