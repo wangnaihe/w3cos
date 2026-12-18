@@ -773,9 +773,9 @@ pub struct Document {
     /// Identity in [`ChildListChange`] records (main).
     serial: u64,
     /// Interned equal computed styles (MPC sharing proxy for main tests).
-    /// Interned styles with their [`shared_style_key`]; the key is compared
-    /// before the full Style so the scan skips unequal styles cheaply.
-    shared_style_intern: RefCell<Vec<(u64, SharedStyle)>>,
+    /// Interned styles bucketed by [`shared_style_key`]; only styles with
+    /// an equal key are compared in full.
+    shared_style_intern: RefCell<SharedStyleIntern>,
     shared_style_intern_inserts: Cell<usize>,
     /// Distinct custom-property maps seen by [`Self::intern_shared_style`].
     custom_properties_intern: RefCell<Vec<w3cos_std::style::CustomProperties>>,
@@ -908,6 +908,87 @@ fn layout_ng_requested_defaults_on_and_matches_the_runtime_rule() {
     check(Some("1"), Some("0"), true);
 }
 
+/// The shared-style intern table: styles bucketed by [`shared_style_key`],
+/// each bucket in insertion order (lookup returns the first equal style).
+#[derive(Default)]
+struct SharedStyleIntern {
+    buckets: w3cos_std::fxhash::FxHashMap<u64, InternSlot>,
+    len: usize,
+}
+
+/// One key's entries. Most keys hold a single style; keeping it inline
+/// avoids a heap block per distinct style in the table.
+enum InternSlot {
+    One(SharedStyle),
+    Many(Vec<SharedStyle>),
+}
+
+impl InternSlot {
+    fn as_slice(&self) -> &[SharedStyle] {
+        match self {
+            InternSlot::One(style) => std::slice::from_ref(style),
+            InternSlot::Many(styles) => styles,
+        }
+    }
+}
+
+impl SharedStyleIntern {
+    fn find(&self, key: u64, style: &SharedStyle) -> Option<SharedStyle> {
+        self.buckets
+            .get(&key)?
+            .as_slice()
+            .iter()
+            .find(|known| known.as_ref() == style.as_ref())
+            .cloned()
+    }
+
+    fn push(&mut self, key: u64, style: SharedStyle) {
+        use std::collections::hash_map::Entry;
+        match self.buckets.entry(key) {
+            Entry::Vacant(slot) => {
+                slot.insert(InternSlot::One(style));
+            }
+            Entry::Occupied(mut slot) => {
+                let slot = slot.get_mut();
+                match slot {
+                    InternSlot::One(first) => {
+                        let first = first.clone();
+                        *slot = InternSlot::Many(vec![first, style]);
+                    }
+                    InternSlot::Many(styles) => styles.push(style),
+                }
+            }
+        }
+        self.len += 1;
+    }
+
+    /// Drop entries only the table still references.
+    fn retain_shared(&mut self) {
+        let mut len = 0;
+        self.buckets.retain(|_, slot| match slot {
+            InternSlot::One(style) => {
+                let keep = std::sync::Arc::strong_count(style) > 1;
+                len += usize::from(keep);
+                keep
+            }
+            InternSlot::Many(styles) => {
+                styles.retain(|style| std::sync::Arc::strong_count(style) > 1);
+                len += styles.len();
+                !styles.is_empty()
+            }
+        });
+        self.len = len;
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &SharedStyle> {
+        self.buckets.values().flat_map(InternSlot::as_slice)
+    }
+}
+
 /// Hash of a few cheap `Style` fields, used to skip unequal entries in the
 /// shared-style intern scan. Equal styles always get equal keys: every input
 /// is a field that `Style: PartialEq` compares (enum discriminants, colors,
@@ -947,6 +1028,9 @@ fn shared_style_key(style: &w3cos_std::style::Style) -> u64 {
     hasher.write_i32(style.z_index);
     hasher.write_i32(style.order);
     style.font_family.hash(&mut hasher);
+    // Each text node carries its own source run ("text:<id>"); without it
+    // every text style shared one key and the intern compared them all.
+    style.text_source_run.hash(&mut hasher);
     hasher.write_usize(
         style
             .custom_properties
@@ -989,22 +1073,19 @@ impl Document {
         self.canonicalize_custom_properties(&mut style);
         let key = shared_style_key(&style);
         let mut intern = self.shared_style_intern.borrow_mut();
-        if let Some((_, existing)) = intern
-            .iter()
-            .find(|(known, s)| *known == key && s.as_ref() == style.as_ref())
-        {
-            return existing.clone();
+        if let Some(existing) = intern.find(key, &style) {
+            return existing;
         }
         if intern.len() >= self.shared_style_intern_prune_at.get() {
             // Entries only the table still references can never be shared
             // again by an existing node; keeping them grows the table (and
             // this linear scan) with every distinct style the page ever
             // produced. Doubling the threshold keeps pruning amortized O(1).
-            intern.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
+            intern.retain_shared();
             self.shared_style_intern_prune_at
                 .set((intern.len() * 2).max(SHARED_STYLE_INTERN_MIN_PRUNE));
         }
-        intern.push((key, style.clone()));
+        intern.push(key, style.clone());
         self.shared_style_intern_inserts
             .set(self.shared_style_intern_inserts.get() + 1);
         style
@@ -1166,7 +1247,7 @@ impl Document {
                 c.set(n);
                 n
             }),
-            shared_style_intern: RefCell::new(Vec::new()),
+            shared_style_intern: RefCell::new(SharedStyleIntern::default()),
             shared_style_intern_inserts: Cell::new(0),
             custom_properties_intern: RefCell::new(Vec::new()),
             shared_style_intern_prune_at: Cell::new(SHARED_STYLE_INTERN_MIN_PRUNE),
@@ -13708,7 +13789,7 @@ impl Document {
         let mut maps = std::collections::HashSet::new();
         let mut custom_property_bytes = 0;
         let mut interned_unshared = 0;
-        for (_, style) in intern.iter() {
+        for style in intern.iter() {
             if std::sync::Arc::strong_count(style) == 1 {
                 interned_unshared += 1;
             }
@@ -34914,4 +34995,50 @@ fn add_internal_markers(
             properties.insert(property.to_string(), value.to_string());
         }
     });
+}
+
+#[cfg(test)]
+mod shared_style_intern_tests {
+    use super::{SharedStyleIntern, shared_style_key};
+    use std::sync::Arc;
+    use w3cos_std::style::Style;
+
+    fn run_style(run: &str) -> Style {
+        let mut style = Style::default();
+        w3cos_std::inline_text::set_source_run(&mut style, run);
+        style
+    }
+
+    #[test]
+    fn key_separates_text_source_runs_and_matches_equal_styles() {
+        let a = run_style("text:1");
+        let b = run_style("text:2");
+        assert_ne!(a, b);
+        assert_ne!(shared_style_key(&a), shared_style_key(&b));
+        assert_eq!(shared_style_key(&a), shared_style_key(&run_style("text:1")));
+    }
+
+    #[test]
+    fn buckets_find_the_first_equal_style_and_prune_unreferenced() {
+        let mut intern = SharedStyleIntern::default();
+        let first = Arc::new(run_style("text:1"));
+        let second = Arc::new(run_style("text:2"));
+        intern.push(shared_style_key(&first), first.clone());
+        intern.push(shared_style_key(&second), second.clone());
+        // A same-key collision with a different style is not returned.
+        intern.push(shared_style_key(&first), Arc::new(Style::default()));
+        assert_eq!(intern.len(), 3);
+        let probe = Arc::new(run_style("text:1"));
+        let found = intern
+            .find(shared_style_key(&probe), &probe)
+            .expect("interned");
+        assert!(Arc::ptr_eq(&found, &first));
+        drop(found);
+        intern.retain_shared();
+        assert_eq!(intern.len(), 2);
+        assert_eq!(intern.iter().count(), 2);
+        drop(second);
+        intern.retain_shared();
+        assert_eq!(intern.len(), 1);
+    }
 }
