@@ -2198,7 +2198,7 @@ impl Value {
         if self.live_dom_node().is_some() {
             return "object";
         }
-        if crate::bigint::get(self).is_some() {
+        if crate::bigint::is_bigint(self) {
             return "bigint";
         }
         match self.unpack() {
@@ -2361,7 +2361,7 @@ impl Value {
     }
     pub fn is_object(&self) -> bool {
         (self.live_dom_node().is_some() || self.object_ref_raw().is_some())
-            && crate::bigint::get(self).is_none()
+            && !crate::bigint::is_bigint(self)
     }
     pub fn is_array(&self) -> bool {
         self.as_array().is_some()
@@ -3786,7 +3786,7 @@ fn close_async_iterator_chain(
 
 fn is_iterator_object(value: &Value) -> bool {
     (value.is_object() || value.is_array() || value.is_function())
-        && crate::bigint::get(value).is_none()
+        && !crate::bigint::is_bigint(value)
 }
 
 /// A realm %TypeError% instance (prototype chain, `instanceof TypeError`,
@@ -4564,7 +4564,7 @@ impl Value {
     }
 
     pub fn js_ushr(&self, other: &Value) -> Value {
-        if crate::bigint::get(self).is_some() || crate::bigint::get(other).is_some() {
+        if crate::bigint::is_bigint(self) || crate::bigint::is_bigint(other) {
             crate::throw_value(type_error("BigInts have no unsigned right shift"));
         }
         let shift = (other.to_i32() as u32) & 0x1f;
