@@ -1165,6 +1165,45 @@ fn emit_exception_propagation(
     }
 }
 
+/// Rewrite a single self.registers[N] = <expr>; statement into an out-of-line
+/// w3cos_core::aot_slots::put_value(<expr>, &mut self.registers[N]); call so
+/// generated frames do not duplicate drop_in_place::<Value> and unwind pads
+/// at every register store.
+fn rewrite_single_reg_put(stmt: &str) -> String {
+    let trimmed = stmt.trim();
+    let Some(rest) = trimmed.strip_prefix("self.registers[") else {
+        return stmt.to_string();
+    };
+    let Some((index, expr_semi)) = rest.split_once("] = ") else {
+        return stmt.to_string();
+    };
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return stmt.to_string();
+    }
+    let Some(expr) = expr_semi.strip_suffix(';') else {
+        return stmt.to_string();
+    };
+    if expr.contains(';') || expr.contains('{') {
+        return stmt.to_string();
+    }
+    let indent_len = stmt.len() - stmt.trim_start().len();
+    let indent = &stmt[..indent_len];
+    format!("{indent}w3cos_core::aot_slots::put_value({expr}, &mut self.registers[{index}]);")
+}
+
+fn outline_register_puts(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.split_inclusive('\n') {
+        if let Some(body) = line.strip_suffix('\n') {
+            out.push_str(&rewrite_single_reg_put(body));
+            out.push('\n');
+        } else {
+            out.push_str(&rewrite_single_reg_put(line));
+        }
+    }
+    out
+}
+
 fn emit_completion_match(
     completion_expr: &str,
     dst_store: &str,
@@ -1172,6 +1211,7 @@ fn emit_completion_match(
     mode: EmissionMode,
     plan: &EscapePlan,
 ) -> String {
+    let dst_store = rewrite_single_reg_put(dst_store);
     format!(
         "match {completion_expr} {{ Ok(__w3cos_value) => {{ {dst_store} }} Err(__w3cos_exception) => {} }}",
         emit_exception_propagation(exception_target, mode, plan),
@@ -2596,6 +2636,7 @@ fn generate_sync_function_with_factories_inner(
                 &back_edges,
             )?
         };
+        let emitted = outline_register_puts(&emitted);
         if sync_blocks.len() == 1
             && *block_id == function.entry
             && exception_target.is_none()
@@ -2821,7 +2862,7 @@ fn generate_async_function_with_factories(
                     .map(|target| (region.exception, target))
             });
         blocks.push_str(&format!("                {} => {{\n", block.id.0));
-        blocks.push_str(&emit_block_instructions(
+        blocks.push_str(&outline_register_puts(&emit_block_instructions(
             &block.instructions,
             exception_target,
             function,
@@ -2832,7 +2873,7 @@ fn generate_async_function_with_factories(
             storage,
             &plan,
             &back_edges,
-        )?);
+        )?));
         blocks.push_str("                }\n");
     }
 
@@ -3079,7 +3120,7 @@ fn generate_generator_with_factories(
                     .map(|target| (region.exception, target))
             });
         blocks.push_str(&format!("                {} => {{\n", block.id.0));
-        blocks.push_str(&emit_block_instructions(
+        blocks.push_str(&outline_register_puts(&emit_block_instructions(
             &block.instructions,
             exception_target,
             function,
@@ -3090,7 +3131,7 @@ fn generate_generator_with_factories(
             storage,
             &plan,
             &back_edges,
-        )?);
+        )?));
         blocks.push_str("                }\n");
     }
 
@@ -3354,7 +3395,7 @@ fn generate_async_generator_with_factories(
                     .map(|target| (region.exception, target))
             });
         blocks.push_str(&format!("                {} => {{\n", block.id.0));
-        blocks.push_str(&emit_block_instructions(
+        blocks.push_str(&outline_register_puts(&emit_block_instructions(
             &block.instructions,
             exception_target,
             function,
@@ -3365,7 +3406,7 @@ fn generate_async_generator_with_factories(
             storage,
             &plan,
             &back_edges,
-        )?);
+        )?));
         blocks.push_str("                }\n");
     }
 
@@ -6859,7 +6900,7 @@ fn emit_instruction(
             let slot = val_binding_slot(plan, binding.0).unwrap();
             let propagate = emit_exception_propagation(exception_target, mode, plan);
             format!(
-                "match &self.val_bindings[{slot}] {{ Some(__w3cos_value) => {{ self.registers[{}] = __w3cos_value.clone(); }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}",
+                "match &self.val_bindings[{slot}] {{ Some(__w3cos_value) => {{ w3cos_core::aot_slots::put_value(__w3cos_value.clone(), &mut self.registers[{}]); }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}",
                 register(*dst)
             )
         }
@@ -6876,9 +6917,11 @@ fn emit_instruction(
             let getter = emit_capture_get(storage, binding.0);
             let cell = emit_binding_get(storage, binding.0);
             let propagate = emit_exception_propagation(exception_target, mode, plan);
-            let dst_store = format!("self.registers[{dst_reg}] = __w3cos_value;");
+            let dst_store = format!(
+                "w3cos_core::aot_slots::put_value(__w3cos_value, &mut self.registers[{dst_reg}]);"
+            );
             let local = format!(
-                "match {cell} {{ Some(cell) => {{ let binding = cell.borrow(); if binding.1 {{ self.registers[{dst_reg}] = binding.0.clone(); }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}"
+                "match {cell} {{ Some(cell) => {{ let binding = cell.borrow(); if binding.1 {{ w3cos_core::aot_slots::put_value(binding.0.clone(), &mut self.registers[{dst_reg}]); }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}"
             );
             if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
                 format!(
@@ -10394,7 +10437,7 @@ fn main() {{
             "last-use Move source must not clone: {generated}"
         );
         assert!(
-            generated.contains("self.registers[1] = std::mem::replace"),
+            generated.contains("self.registers[1] = std::mem::replace") || generated.contains("put_value(std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined), &mut self.registers[1])"),
             "Move destination should be assigned from the taken source: {generated}"
         );
     }
@@ -10518,7 +10561,7 @@ fn main() {{
             "GetProperty object that is live after the use must still clone: {generated}"
         );
         assert!(
-            generated.contains("self.registers[3] = std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)")
+            (generated.contains("self.registers[3] = std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)") || generated.contains("put_value(std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined), &mut self.registers[3])"))
                 || generated.contains("self.registers[3] = self.registers[0].clone()"),
             "later last use of the object may take or clone: {generated}"
         );
@@ -10625,6 +10668,33 @@ fn main() {{
         assert!(
             !generated.contains("catch_js(|| { self.registers"),
             "non-throwing statements and completion-handled reads should not emit catch_js: {generated}"
+        );
+    }
+
+    #[test]
+    fn outlines_register_puts_through_aot_slots_put_value() {
+        let source = r#"
+            export function f(a, b) {
+                const x = a + b;
+                return x;
+            }
+        "#;
+        let module = crate::w3ir_lowering::lower_module(source, "app:///put_value.mjs")
+            .expect("lower source");
+        let function = module
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("f"))
+            .expect("find function f");
+        let generated = generate_sync_function_from_module(&module, function, "put_value_aot")
+            .expect("generate AOT");
+        assert!(
+            generated.contains("w3cos_core::aot_slots::put_value("),
+            "expected out-of-line put_value for Value register stores: {generated}"
+        );
+        assert!(
+            !generated.contains("self.registers[0] = "),
+            "plain Value register store should be outlined through put_value: {generated}"
         );
     }
 

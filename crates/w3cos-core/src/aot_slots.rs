@@ -47,6 +47,17 @@ impl<T> SparseSlots<T> {
     }
 }
 
+/// Write a [crate::Value] into a frame register slot out of line.
+///
+/// Keeping *slot = value in one non-inlined function avoids duplicating
+/// drop_in_place::<Value> and its unwind landing pad at every generated
+/// register assignment in AOT frames. Argument order is (value, slot) so
+/// the RHS expression finishes borrowing self before slot is borrowed.
+#[inline(never)]
+pub fn put_value(value: crate::Value, slot: &mut crate::Value) {
+    *slot = value;
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
