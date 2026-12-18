@@ -838,6 +838,9 @@ fn patch_and_compute(
             }
             paint_only &= local_paint_only(&old, &style);
         } else if let Some(old) = located_style(key, &cache.component, id.as_u32()) {
+            if old.scroll_marker_group != ScrollMarkerGroup::None {
+                return false;
+            }
             paint_only &= local_paint_only(old, &style);
         } else {
             paint_only = false;
@@ -2274,6 +2277,7 @@ fn style_patch_is_safe(style: &w3cos_std::style::Style) -> bool {
     !matches!(style.height, Dimension::Percent(_))
         && style.float == Float::None
         && !is_table(style.display)
+        && style.scroll_marker_group == ScrollMarkerGroup::None
 }
 
 fn is_table(display: Display) -> bool {
