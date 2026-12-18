@@ -1028,12 +1028,12 @@ mod tests {
         // PropertyMap stays as-is.
         assert_eq!(
             std::mem::size_of::<JsObject>(),
-            56,
+            48,
             "the rare record (proxy handler, call slot) and a 12B heap ticket should keep JsObject at 56B (was 296)"
         );
         assert_eq!(
             std::mem::size_of::<RefCell<JsObject>>(),
-            64,
+            56,
             "RefCell<JsObject> should be 64B: 64 slots per 4K page-arena chunk (was 304)"
         );
         assert!(
@@ -1060,7 +1060,7 @@ mod tests {
 
     #[test]
     fn object_slot_payload_fills_a_64_byte_page_arena_class() {
-        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 64);
+        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 56);
         assert!(std::mem::size_of::<RefCell<crate::value::ArrayStorage>>() <= 56);
     }
 

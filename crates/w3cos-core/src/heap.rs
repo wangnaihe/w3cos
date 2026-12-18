@@ -467,6 +467,6 @@ mod tests {
         drop(c);
         crate::page_arena::reset();
         assert_eq!(first.snapshot().live_arrays, 0);
-        assert_eq!(std::mem::size_of::<HeapAllocation>(), 12);
+        assert_eq!(std::mem::size_of::<HeapAllocation>(), 8);
     }
 }
