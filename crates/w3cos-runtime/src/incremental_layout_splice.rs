@@ -1066,7 +1066,7 @@ fn solve(
     .map(|(rects, own, _)| (rects, own))
 }
 
-type ClientRectMap = std::collections::HashMap<u32, Vec<w3cos_dom::DOMRect>>;
+use super::ClientRectMap;
 
 /// The engine of the retained tree's full layout. A tree with out-of-flow
 /// boxes can fall back to the legacy engine under LayoutNG for a box outside
@@ -1102,7 +1102,7 @@ fn solve_with_client_rects(
         let published = if client_rects {
             super::client_rects_for(&flat, &layout_cache, &texts)
         } else {
-            ClientRectMap::new()
+            ClientRectMap::default()
         };
         return host_rects(&flat, &layout_cache).map(|(rects, own)| (rects, own, published));
     }
@@ -1121,7 +1121,7 @@ fn solve_with_client_rects(
     let published = if client_rects {
         super::client_rects_for(&flat, &results.layout_cache, &results.text_fragments)
     } else {
-        ClientRectMap::new()
+        ClientRectMap::default()
     };
     host_rects(&flat, &results.layout_cache).map(|(rects, own)| (rects, own, published))
 }
@@ -1944,6 +1944,24 @@ fn follower_shift(component: &Component, path: &[usize], dh: f32) -> Option<(Vec
     Some((shifted, grown))
 }
 
+/// Whether `try_style_subtree` gets past its first precondition.
+pub(super) fn style_subtree_may_apply(
+    cache: &Cache,
+    old: &Style,
+    new: &Style,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> bool {
+    subtree_relayout_enabled()
+        && cache.splice_ok
+        // The style path shifts followers without checking out-of-flow boxes.
+        && !cache.has_positioned
+        && cache.skip_projections
+        && cache.viewport_w_bits == viewport_w.to_bits()
+        && cache.viewport_h_bits == viewport_h.to_bits()
+        && origin_stable(old, new)
+}
+
 /// A geometry edit on one element. Lay out that element, or its flex/grid
 /// container when siblings share the formatting context, and translate the
 /// tail. Returns false when the result would not match a full solve.
@@ -1955,15 +1973,7 @@ pub(super) fn try_style_subtree(
     viewport_w: f32,
     viewport_h: f32,
 ) -> bool {
-    if !subtree_relayout_enabled()
-        || !cache.splice_ok
-        // The style path shifts followers without checking out-of-flow boxes.
-        || cache.has_positioned
-        || !cache.skip_projections
-        || cache.viewport_w_bits != viewport_w.to_bits()
-        || cache.viewport_h_bits != viewport_h.to_bits()
-        || !origin_stable(old, new)
-    {
+    if !style_subtree_may_apply(cache, old, new, viewport_w, viewport_h) {
         return bail("style precondition");
     }
     let Some(root_id) = host_id(&cache.component) else {

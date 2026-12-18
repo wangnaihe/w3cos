@@ -6,6 +6,10 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
+/// CSSOM fragment rects per owner node (read per owner, never in order: a
+/// fast hasher).
+pub(crate) type ClientRectMap = w3cos_std::fxhash::FxHashMap<u32, Vec<w3cos_dom::DOMRect>>;
+
 type FxHashSet<T> = std::collections::HashSet<T, w3cos_std::fxhash::FxBuildHasher>;
 
 use w3cos_dom::node::NodeId;
@@ -26,12 +30,165 @@ struct WidthMemo {
     width_bits: u32,
     viewport_w_bits: u32,
     viewport_h_bits: u32,
-    rects: Vec<(u32, f32, f32, f32, f32)>,
-    client_rects: HashMap<u32, Vec<w3cos_dom::DOMRect>>,
+    rects: std::rc::Rc<Vec<(u32, f32, f32, f32, f32)>>,
+    client_rects: MemoClientRects,
+}
+
+/// A width memo's CSSOM rects: the published map, or the layout they are
+/// built from on first read (shared, not copied, per memo).
+#[derive(Clone)]
+enum MemoClientRects {
+    Map(std::rc::Rc<ClientRectMap>),
+    Pending(std::rc::Rc<PendingClientRects>),
+}
+
+impl MemoClientRects {
+    /// Entries held for the memory stats: published rects, or the pending
+    /// layouts they are built from.
+    fn len(&self) -> usize {
+        match self {
+            Self::Map(map) => map.len(),
+            Self::Pending(pending) => pending.layouts.len(),
+        }
+    }
+}
+
+/// The tree the last flush laid out, with its preorder flat view kept
+/// across relayouts that do not edit it (Blink keeps its LayoutObjects
+/// across a resize instead of rebuilding them).
+struct RetainedTree {
+    /// `pre_flatten_keyed(root, key)`. It borrows the nodes under `root`, so
+    /// any edit (`DerefMut`) drops it first, as does dropping the tree.
+    flat: Option<((u64, u64), Vec<crate::layout::FlatNodeInfo<'static>>)>,
+    /// Owned like a `Box` (freed in `Drop`), but kept as a raw pointer so
+    /// moving the tree does not reassert unique access over the nodes the
+    /// flat view borrows.
+    root: std::ptr::NonNull<Component>,
+}
+
+impl RetainedTree {
+    fn new(component: Component) -> Self {
+        Self {
+            flat: None,
+            root: std::ptr::NonNull::from(Box::leak(Box::new(component))),
+        }
+    }
+
+    /// The tree and its flat view under structure `key`, flattened only when
+    /// the tree was edited (or the key changed) since the last call.
+    fn flat(&mut self, key: (u64, u64)) -> (&Component, &[crate::layout::FlatNodeInfo<'_>]) {
+        // SAFETY: `root` is the live allocation this tree owns; only
+        // `deref_mut` hands out unique access, and it drops `flat` first.
+        let root: &Component = unsafe { self.root.as_ref() };
+        if self.flat.as_ref().is_none_or(|(at, _)| *at != key) {
+            let flat = crate::layout::pre_flatten_keyed(root, Some(key));
+            // SAFETY: the entries borrow nodes of `*root`, which outlive
+            // them: `flat` is cleared before any edit and before the free.
+            let flat = unsafe {
+                std::mem::transmute::<
+                    Vec<crate::layout::FlatNodeInfo<'_>>,
+                    Vec<crate::layout::FlatNodeInfo<'static>>,
+                >(flat)
+            };
+            self.flat = Some((key, flat));
+        } else {
+            // (A fresh flatten installs it; the kept view skips that.)
+            crate::layout::install_font_unit_provider();
+        }
+        let flat = &self.flat.as_ref().expect("flat view").1;
+        (root, flat)
+    }
+}
+
+impl RetainedTree {
+    /// Run `edit` on the box at `path` (child positions from the root),
+    /// keeping the flat view. `edit` may change the box's own fields but
+    /// not its children. The walk reaches the box through raw pointers and
+    /// each child list's buffer pointer (`Vec::as_mut_ptr` makes no slice
+    /// reference), so only the boxes on the path were accessed uniquely:
+    /// their entries are rebuilt, every other entry stays valid.
+    fn edit_at(&mut self, path: &[u32], edit: impl FnOnce(&mut Component)) -> bool {
+        let indices = self.flat.as_ref().and_then(|(_, flat)| {
+            let mut indices = Vec::with_capacity(path.len() + 1);
+            let mut index = 0;
+            indices.push(index);
+            for &at in path {
+                let end = flat.get(index)?.subtree_end;
+                let mut child = index + 1;
+                for _ in 0..at {
+                    child = flat.get(child).filter(|_| child < end)?.subtree_end;
+                }
+                if child >= end {
+                    return None;
+                }
+                index = child;
+                indices.push(index);
+            }
+            Some(indices)
+        });
+        let Some(indices) = indices else {
+            return component_at_mut(self, path).map(edit).is_some();
+        };
+        let mut nodes = Vec::with_capacity(indices.len());
+        let mut node = self.root.as_ptr();
+        // SAFETY: the flat view mirrors the tree (it is dropped on any other
+        // edit), so `path` names live boxes: `indices` found each step
+        // inside its parent's subtree. No reference to a child list's
+        // elements is made, only to the boxes on the path.
+        unsafe {
+            nodes.push(node);
+            for &at in path {
+                node = (*node).children.as_mut_ptr().add(at as usize);
+                nodes.push(node);
+            }
+            let children = ((*node).children.as_ptr(), (*node).children.len());
+            edit(&mut *node);
+            if children != ((*node).children.as_ptr(), (*node).children.len()) {
+                // (Not an in-place restyle: flatten again.)
+                self.flat = None;
+                return true;
+            }
+            let flat = &mut self.flat.as_mut().expect("flat view").1;
+            for (&index, &node) in indices.iter().zip(&nodes) {
+                let node: &'static Component = &*node;
+                let entry = &mut flat[index];
+                entry.component = Some(node);
+                entry.kind = &node.kind;
+                entry.style = node.style.as_style();
+                entry.on_click = &node.on_click;
+                entry.sticky_counter_signal = node.sticky_counter_signal;
+            }
+        }
+        true
+    }
+}
+
+impl std::ops::Deref for RetainedTree {
+    type Target = Component;
+    fn deref(&self) -> &Component {
+        // SAFETY: see `flat`.
+        unsafe { self.root.as_ref() }
+    }
+}
+
+impl std::ops::DerefMut for RetainedTree {
+    fn deref_mut(&mut self) -> &mut Component {
+        self.flat = None;
+        // SAFETY: the flat view (the only other borrow) was just dropped.
+        unsafe { self.root.as_mut() }
+    }
+}
+
+impl Drop for RetainedTree {
+    fn drop(&mut self) {
+        self.flat = None;
+        // SAFETY: `root` came from `Box::leak` in `new` and is freed once.
+        drop(unsafe { Box::from_raw(self.root.as_ptr()) });
+    }
 }
 
 struct Cache {
-    component: Component,
+    component: RetainedTree,
     engine: LayoutEngine,
     /// `Document::layout_generation`. Repaint-only text does not bump it.
     structure: u64,
@@ -42,7 +199,7 @@ struct Cache {
     cascade: u64,
     viewport_w_bits: u32,
     viewport_h_bits: u32,
-    node_ids: Vec<u32>,
+    node_ids: HostIds,
     /// Full rect snapshots keyed by one node's px width. Repeat flushes of
     /// the same width restore the rects instead of solving Taffy again.
     width_memos: Vec<WidthMemo>,
@@ -127,8 +284,7 @@ thread_local! {
     static CACHE: RefCell<Option<Cache>> = const { RefCell::new(None) };
     static LAST_FLUSH: std::cell::Cell<(&'static str, u32, u32)> =
         const { std::cell::Cell::new(("none", 0, 0)) };
-    static CLIENT_RECTS: RefCell<HashMap<u32, Vec<w3cos_dom::DOMRect>>> =
-        RefCell::new(HashMap::new());
+    static CLIENT_RECTS: RefCell<ClientRectMap> = RefCell::new(Default::default());
     /// Box-tree mode: the structure key of the patch flush publishing now.
     static CLIENT_KEY: std::cell::Cell<Option<(u64, u64)>> = const { std::cell::Cell::new(None) };
     /// Box-tree mode: which boxes can publish CSSOM rects, kept across the
@@ -137,6 +293,83 @@ thread_local! {
     static TEXT_RECTS_STAMP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Nodes restyled in place since `CLIENT_PLAN` was refreshed.
     static CLIENT_RESTYLED: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    /// A retained flush's CSSOM rect inputs, not yet published.
+    static CLIENT_PENDING: RefCell<Option<std::rc::Rc<PendingClientRects>>> = const { RefCell::new(None) };
+}
+
+/// The layout a retained flush produced, kept so its CSSOM rects are built
+/// on the first read instead of on every flush (Blink also computes
+/// `getClientRects()` on demand from the current fragments). The retained
+/// component it was laid out from stays unchanged until the next flush,
+/// which either publishes the map whole or settles this first.
+struct PendingClientRects {
+    /// The patch flush's structure key (`None`: a viewport recompute,
+    /// published without the box-tree plan).
+    key: Option<(u64, u64)>,
+    layouts: Vec<(crate::layout::LayoutRect, usize)>,
+    texts: Vec<crate::layout_ng::TextFragment>,
+}
+
+fn defer_client_rects(
+    key: Option<(u64, u64)>,
+    layouts: Vec<(crate::layout::LayoutRect, usize)>,
+    texts: Vec<crate::layout_ng::TextFragment>,
+) {
+    CLIENT_PENDING.with(|slot| {
+        *slot.borrow_mut() = Some(std::rc::Rc::new(PendingClientRects {
+            key,
+            layouts,
+            texts,
+        }))
+    });
+}
+
+fn drop_pending_client_rects() {
+    CLIENT_PENDING.with(|slot| drop(slot.borrow_mut().take()));
+}
+
+/// The deferred rects, shared (for a width memo).
+fn pending_client_rects() -> Option<std::rc::Rc<PendingClientRects>> {
+    CLIENT_PENDING.with(|slot| slot.borrow().clone())
+}
+
+/// Defer to rects a width memo kept unbuilt (its tree is the current one).
+fn restore_pending_client_rects(pending: std::rc::Rc<PendingClientRects>) {
+    CLIENT_PENDING.with(|slot| *slot.borrow_mut() = Some(pending));
+}
+
+fn client_rects_pending() -> bool {
+    CLIENT_PENDING.with(|slot| slot.borrow().is_some())
+}
+
+/// Publish the deferred rects of `component`, the retained tree the
+/// deferring flush laid out (call before anything edits it).
+fn settle_client_rects(component: &Component) {
+    let Some(pending) = CLIENT_PENDING.with(|slot| slot.borrow_mut().take()) else {
+        return;
+    };
+    let flat = crate::layout::pre_flatten_keyed(
+        component,
+        pending.key.filter(|_| crate::layout_ng::box_tree_enabled()),
+    );
+    CLIENT_KEY.with(|key| key.set(pending.key));
+    let published = client_rects_for(&flat, &pending.layouts, &pending.texts);
+    CLIENT_KEY.with(|key| key.set(None));
+    CLIENT_RECTS.with(|rects| *rects.borrow_mut() = published);
+}
+
+/// Settle deferred rects against the retained tree, outside a flush.
+fn settle_client_rects_from_cache() {
+    if !client_rects_pending() {
+        return;
+    }
+    CACHE.with(|slot| {
+        if let Ok(slot) = slot.try_borrow()
+            && let Some(cache) = slot.as_ref()
+        {
+            settle_client_rects(&cache.component);
+        }
+    });
 }
 
 /// The boxes `client_rects_for` can publish rects for (a split-inline
@@ -298,14 +531,17 @@ pub fn layout_cache_stats() -> LayoutCacheStats {
 }
 
 pub(crate) fn client_rects(node: u32) -> Option<Vec<w3cos_dom::DOMRect>> {
+    settle_client_rects_from_cache();
     CLIENT_RECTS.with(|rects| rects.borrow().get(&node).cloned())
 }
 
-fn client_rect_snapshot() -> HashMap<u32, Vec<w3cos_dom::DOMRect>> {
+fn client_rect_snapshot() -> ClientRectMap {
+    settle_client_rects_from_cache();
     CLIENT_RECTS.with(|rects| rects.borrow().clone())
 }
 
-fn restore_client_rects(rects: HashMap<u32, Vec<w3cos_dom::DOMRect>>) {
+fn restore_client_rects(rects: ClientRectMap) {
+    drop_pending_client_rects();
     CLIENT_RECTS.with(|current| *current.borrow_mut() = rects);
 }
 
@@ -347,6 +583,7 @@ fn phase_log_enabled() -> bool {
 pub fn invalidate() {
     CACHE.with(|cache| *cache.borrow_mut() = None);
     PAINT.with(|cache| *cache.borrow_mut() = None);
+    drop_pending_client_rects();
     CLIENT_RECTS.with(|rects| rects.borrow_mut().clear());
     PAINT_REUSE.with(|kind| kind.set(PaintReuse::None));
     #[cfg(any(feature = "skia", feature = "cpu-render"))]
@@ -401,6 +638,8 @@ pub fn flush() -> bool {
             taken = Some((after, dirty, after));
             return false;
         }
+        // A splice edits the published map in place.
+        settle_client_rects(&cache.component);
         if splice::try_splice(cache, &dirty, viewport_w, viewport_h) {
             cache.structure = layout_gen;
             cache.cascade = cascade;
@@ -547,7 +786,16 @@ fn rebuild(
         })
         .collect::<Vec<_>>();
     let t4 = std::time::Instant::now();
-    let snaps = write_rects(&flat, &results.layout_cache, &results.text_fragments);
+    let snaps = if crate::layout_ng::mode() == crate::layout_ng::Mode::On
+        && std::env::var_os("W3COS_SPLICE_VERIFY").is_none()
+    {
+        // CSSOM rects on first read, as for a patch flush or a recompute.
+        let snaps = host_rect_snaps(&flat, &results.layout_cache);
+        defer_client_rects(None, results.layout_cache, results.text_fragments);
+        snaps
+    } else {
+        write_rects(&flat, &results.layout_cache, &results.text_fragments)
+    };
     let t5 = std::time::Instant::now();
     let width_memos = memos_for_tree(&component, layout_gen, viewport_w, viewport_h, snaps);
     let (splice_ok, has_positioned) = splice::tree_splice_flags(&component);
@@ -580,12 +828,12 @@ fn rebuild(
         measure_text,
         node_ids_stale: false,
         owner_counts: None,
-        component,
+        component: RetainedTree::new(component),
         engine,
         structure: layout_gen,
         source_structure: structure,
         cascade,
-        node_ids,
+        node_ids: node_ids.into(),
         width_memos,
         engine_pending: Vec::new(),
         viewport_w_bits: viewport_w.to_bits(),
@@ -690,8 +938,16 @@ fn patch_and_compute(
             located_style(key, &cache.component, *id)
                 .is_none_or(|old| !ng_lowering_stable(old, style))
         });
+    // The subtree path below edits the published map in place: settle it
+    // while the retained tree is still the one it was laid out from.
+    if styles.len() == 1
+        && let Some(old) = previous.as_ref()
+        && splice::style_subtree_may_apply(cache, old, &styles[0].1, viewport_w, viewport_h)
+    {
+        settle_client_rects(&cache.component);
+    }
     for (id, style) in &styles {
-        if !assign_located(key, &mut cache.component, *id, style) {
+        if !assign_retained(key, &mut cache.component, *id, style) {
             return false;
         }
     }
@@ -709,7 +965,10 @@ fn patch_and_compute(
                 .extend(styles.iter().map(|(id, _)| *id));
         }
         restore_rects(&rects);
-        restore_client_rects(client_rects);
+        match client_rects {
+            MemoClientRects::Map(map) => restore_client_rects((*map).clone()),
+            MemoClientRects::Pending(pending) => restore_pending_client_rects(pending),
+        }
         cache.viewport_w_bits = viewport_w.to_bits();
         cache.viewport_h_bits = viewport_h.to_bits();
         note_flush("memo", 0, 0);
@@ -736,10 +995,17 @@ fn patch_and_compute(
     }
     let phase = phase_log_enabled();
     let flatten_started = std::time::Instant::now();
-    let flat = crate::layout::pre_flatten_keyed(
-        &cache.component,
-        crate::layout_ng::box_tree_enabled().then_some((cache.structure, cache.source_structure)),
-    );
+    let fresh;
+    let (component, flat) = if crate::layout_ng::box_tree_enabled() {
+        // (See `recompute`.)
+        crate::layout_ng::forget_walk_fingerprints();
+        cache
+            .component
+            .flat((cache.structure, cache.source_structure))
+    } else {
+        fresh = pre_flatten(&cache.component);
+        (&*cache.component, &fresh[..])
+    };
     let flatten_us = flatten_started.elapsed().as_micros();
     if cache.node_ids_stale {
         cache.node_ids = flat.iter().map(flat_host_id).collect();
@@ -750,10 +1016,10 @@ fn patch_and_compute(
     if flat.len() != cache.node_ids.len() {
         return false;
     }
-    configure_engine(&mut cache.engine, &cache.component);
+    configure_engine(&mut cache.engine, component);
     if !patch_pending(
         &mut cache.engine,
-        &cache.component,
+        component,
         &cache.node_ids,
         &mut cache.engine_pending,
         viewport_w,
@@ -777,19 +1043,47 @@ fn patch_and_compute(
         }
     }
     let compute_started = std::time::Instant::now();
-    crate::layout_ng::set_patch_hint(Some((&flat, (cache.structure, cache.source_structure))));
+    crate::layout_ng::set_patch_hint(Some((flat, (cache.structure, cache.source_structure))));
     let computed = cache
         .engine
-        .compute(&cache.component, &flat, viewport_w, viewport_h);
+        .compute(component, &flat, viewport_w, viewport_h);
     crate::layout_ng::set_patch_hint(None);
-    let Ok(results) = computed else {
+    let Ok(mut results) = computed else {
         return false;
     };
     let compute_us = compute_started.elapsed().as_micros();
     let write_started = std::time::Instant::now();
-    CLIENT_KEY.with(|key| key.set(Some((cache.structure, cache.source_structure))));
-    let snaps = write_rects(&flat, &results.layout_cache, &results.text_fragments);
-    CLIENT_KEY.with(|key| key.set(None));
+    // Publish CSSOM rects on first read, unless this flush snapshots them
+    // now (a width memo) or a verifier compares them.
+    let client_key = (cache.structure, cache.source_structure);
+    // (A width memo keeps the deferred inputs; the legacy path, whose
+    // memos outlive other edits, keeps a built map.)
+    let width_memo = single_px_width(&styles).is_some();
+    let snaps = if (!width_memo || ng) && std::env::var_os("W3COS_SPLICE_VERIFY").is_none() {
+        let snaps = if width_memo {
+            host_rect_snaps_by_ids(&flat, &cache.node_ids, &results.layout_cache)
+        } else {
+            if !lazy_dom_rects() {
+                write_host_rects(&cache.node_ids, &results.layout_cache);
+            }
+            Vec::new()
+        };
+        let slots = results.layout_slots.take();
+        defer_client_rects(
+            Some(client_key),
+            results.layout_cache,
+            results.text_fragments,
+        );
+        if !width_memo && lazy_dom_rects() {
+            publish_host_rects(&cache.node_ids, slots);
+        }
+        snaps
+    } else {
+        CLIENT_KEY.with(|key| key.set(Some(client_key)));
+        let snaps = write_rects(&flat, &results.layout_cache, &results.text_fragments);
+        CLIENT_KEY.with(|key| key.set(None));
+        snaps
+    };
     let write_us = write_started.elapsed().as_micros();
     if phase {
         eprintln!(
@@ -834,19 +1128,33 @@ fn patch_pending(
 }
 
 fn recompute(cache: &mut Cache, viewport_w: f32, viewport_h: f32) -> bool {
-    let flat = pre_flatten(&cache.component);
+    // The tree is the one the last flush laid out (no box was restyled):
+    // as a patch flush with nothing to patch, keep the per-box data held
+    // under its structure key (Blink keeps its LayoutObjects on resize).
+    let key = (cache.structure, cache.source_structure);
+    let box_tree = crate::layout_ng::box_tree_enabled();
+    let fresh;
+    let (component, flat) = if box_tree {
+        // The flat view outlives this flush: nothing may take it for the
+        // one an earlier flush's eligibility walk left behind.
+        crate::layout_ng::forget_walk_fingerprints();
+        cache.component.flat(key)
+    } else {
+        fresh = pre_flatten(&cache.component);
+        (&*cache.component, &fresh[..])
+    };
     if cache.node_ids_stale {
         cache.node_ids = flat.iter().map(flat_host_id).collect();
         cache.engine.invalidate();
         cache.engine_pending.clear();
         cache.node_ids_stale = false;
     }
-    configure_engine(&mut cache.engine, &cache.component);
+    configure_engine(&mut cache.engine, component);
     if !cache.engine_pending.is_empty()
         && (flat.len() != cache.node_ids.len()
             || !patch_pending(
                 &mut cache.engine,
-                &cache.component,
+                component,
                 &cache.node_ids,
                 &mut cache.engine_pending,
                 viewport_w,
@@ -855,16 +1163,42 @@ fn recompute(cache: &mut Cache, viewport_w: f32, viewport_h: f32) -> bool {
     {
         return false;
     }
-    let Ok(results) = cache
+    if box_tree && flat.len() == cache.node_ids.len() {
+        crate::layout_ng::set_patch_hint(Some((flat, key)));
+    }
+    let computed = cache
         .engine
-        .compute(&cache.component, &flat, viewport_w, viewport_h)
-    else {
+        .compute(component, &flat, viewport_w, viewport_h);
+    crate::layout_ng::set_patch_hint(None);
+    let Ok(mut results) = computed else {
         return false;
     };
-    write_rects(&flat, &results.layout_cache, &results.text_fragments);
     // A changed column count needs a tree rebuild so overflow-column
     // scroll geometry and ::column::scroll-marker siblings stay in sync.
-    !sync_column_scroll_marker_counts(&flat, &results.layout_cache, (viewport_w, viewport_h))
+    let resync =
+        sync_column_scroll_marker_counts(flat, &results.layout_cache, (viewport_w, viewport_h));
+    if crate::layout_ng::mode() == crate::layout_ng::Mode::On
+        && std::env::var_os("W3COS_SPLICE_VERIFY").is_none()
+    {
+        // CSSOM rects on first read, as for a patch flush.
+        let lazy = lazy_dom_rects() && flat.len() == cache.node_ids.len();
+        if flat.len() == cache.node_ids.len() {
+            debug_assert!(node_ids_match(flat, &cache.node_ids));
+            if !lazy {
+                write_host_rects(&cache.node_ids, &results.layout_cache);
+            }
+        } else {
+            let _ = host_rect_snaps(flat, &results.layout_cache);
+        }
+        let slots = results.layout_slots.take();
+        defer_client_rects(None, results.layout_cache, results.text_fragments);
+        if lazy {
+            publish_host_rects(&cache.node_ids, slots);
+        }
+    } else {
+        write_rects(flat, &results.layout_cache, &results.text_fragments);
+    }
+    !resync
 }
 
 fn write_rects(
@@ -873,6 +1207,14 @@ fn write_rects(
     text_fragments: &[crate::layout_ng::TextFragment],
 ) -> Vec<(u32, f32, f32, f32, f32)> {
     publish_client_rects(flat, layouts, text_fragments);
+    host_rect_snaps(flat, layouts)
+}
+
+/// Store each host box's layout rect on its DOM node; returns them.
+fn host_rect_snaps(
+    flat: &[crate::layout::FlatNodeInfo<'_>],
+    layouts: &[(crate::layout::LayoutRect, usize)],
+) -> Vec<(u32, f32, f32, f32, f32)> {
     let mut snaps = Vec::with_capacity(layouts.len());
     crate::dom::with_document_mut(|document| {
         for (rect, index) in layouts {
@@ -893,6 +1235,42 @@ fn write_rects(
         }
     });
     snaps
+}
+
+/// [`host_rect_snaps`] reading the host ids the cache keeps per flat
+/// index (`flat_host_id`) instead of each entry's component.
+fn host_rect_snaps_by_ids(
+    flat: &[crate::layout::FlatNodeInfo<'_>],
+    node_ids: &[u32],
+    layouts: &[(crate::layout::LayoutRect, usize)],
+) -> Vec<(u32, f32, f32, f32, f32)> {
+    if node_ids.len() != flat.len() {
+        return host_rect_snaps(flat, layouts);
+    }
+    debug_assert!(node_ids_match(flat, node_ids));
+    let mut snaps = Vec::with_capacity(layouts.len());
+    crate::dom::with_document_mut(|document| {
+        for (rect, index) in layouts {
+            let Some(&node_id) = node_ids.get(*index) else {
+                continue;
+            };
+            if node_id == u32::MAX {
+                continue;
+            }
+            snaps.push((node_id, rect.x, rect.y, rect.width, rect.height));
+            document.set_layout_rect(
+                NodeId::from_u32(node_id),
+                w3cos_dom::DOMRect::new(rect.x, rect.y, rect.width, rect.height),
+            );
+        }
+    });
+    snaps
+}
+
+fn node_ids_match(flat: &[crate::layout::FlatNodeInfo<'_>], node_ids: &[u32]) -> bool {
+    flat.iter()
+        .zip(node_ids)
+        .all(|(info, &id)| flat_host_id(info) == id)
 }
 
 fn split_inline_owner(info: &crate::layout::FlatNodeInfo<'_>) -> Option<u32> {
@@ -965,6 +1343,7 @@ fn publish_client_rects(
     layouts: &[(crate::layout::LayoutRect, usize)],
     ng_text: &[crate::layout_ng::TextFragment],
 ) {
+    drop_pending_client_rects();
     let published = client_rects_for(flat, layouts, ng_text);
     CLIENT_RECTS.with(|rects| *rects.borrow_mut() = published);
 }
@@ -1008,12 +1387,13 @@ pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u
 /// by (`dx`, `dy`), and every rect of a `shifted` owner moves down by `dh`.
 pub(super) fn splice_client_rects(
     removed: impl Iterator<Item = u32>,
-    inserted: HashMap<u32, Vec<w3cos_dom::DOMRect>>,
+    inserted: ClientRectMap,
     dx: f32,
     dy: f32,
     shifted: impl Iterator<Item = u32>,
     dh: f32,
 ) {
+    debug_assert!(!client_rects_pending());
     CLIENT_RECTS.with(|rects| {
         let mut rects = rects.borrow_mut();
         for owner in removed {
@@ -1136,14 +1516,14 @@ pub(super) fn client_rects_for(
     flat: &[crate::layout::FlatNodeInfo<'_>],
     layouts: &[(crate::layout::LayoutRect, usize)],
     ng_text: &[crate::layout_ng::TextFragment],
-) -> HashMap<u32, Vec<w3cos_dom::DOMRect>> {
+) -> ClientRectMap {
     let mut by_index = vec![None; flat.len()];
     for (rect, index) in layouts {
         if let Some(slot) = by_index.get_mut(*index) {
             *slot = Some(*rect);
         }
     }
-    let mut published: HashMap<u32, Vec<w3cos_dom::DOMRect>> = HashMap::new();
+    let mut published = ClientRectMap::default();
     // (Per-owner bookkeeping, read per owner: a fast hasher, no order.)
     let mut owners_with_inline_fragments: FxHashSet<u32> = FxHashSet::default();
     let mut first_fragment_is_block: w3cos_std::fxhash::FxHashMap<u32, bool> = Default::default();
@@ -1358,7 +1738,7 @@ pub(super) fn client_rects_for(
         let width_bits = line_box.width.to_bits();
         let replay =
             |rects: &[TextLineRect],
-             published: &mut HashMap<u32, Vec<w3cos_dom::DOMRect>>,
+             published: &mut ClientRectMap,
              owners_with_inline_fragments: &mut FxHashSet<u32>,
              first_fragment_is_block: &mut w3cos_std::fxhash::FxHashMap<u32, bool>,
              last_fragment_is_block: &mut w3cos_std::fxhash::FxHashMap<u32, bool>| {
@@ -1642,8 +2022,11 @@ fn remember_width(
         width_bits: bits,
         viewport_w_bits,
         viewport_h_bits,
-        rects,
-        client_rects: client_rect_snapshot(),
+        rects: std::rc::Rc::new(rects),
+        client_rects: pending_client_rects().map_or_else(
+            || MemoClientRects::Map(std::rc::Rc::new(client_rect_snapshot())),
+            MemoClientRects::Pending,
+        ),
     });
 }
 
@@ -1659,6 +2042,15 @@ fn memos_for_tree(
     nodes.truncate(8);
     let viewport_w_bits = viewport_w.to_bits();
     let viewport_h_bits = viewport_h.to_bits();
+    if nodes.is_empty() {
+        return Vec::new();
+    }
+    let rects = std::rc::Rc::new(rects);
+    // (A rebuild that deferred its rects keeps them unbuilt here too.)
+    let client_rects = pending_client_rects().map_or_else(
+        || MemoClientRects::Map(std::rc::Rc::new(client_rect_snapshot())),
+        MemoClientRects::Pending,
+    );
     nodes
         .into_iter()
         .map(|(node, width_bits)| WidthMemo {
@@ -1668,7 +2060,7 @@ fn memos_for_tree(
             viewport_w_bits,
             viewport_h_bits,
             rects: rects.clone(),
-            client_rects: client_rect_snapshot(),
+            client_rects: client_rects.clone(),
         })
         .collect()
 }
@@ -1864,6 +2256,22 @@ fn assign_located(
     };
     assign_style_here(found, id, style);
     true
+}
+
+/// [`assign_located`] on the retained tree, keeping its flat view.
+fn assign_retained(
+    key: (u64, u64),
+    tree: &mut RetainedTree,
+    id: u32,
+    style: &w3cos_std::style::Style,
+) -> bool {
+    if !crate::layout_ng::box_tree_enabled() {
+        return assign_located(key, tree, id, style);
+    }
+    let Some(path) = style_path(key, tree, id) else {
+        return false;
+    };
+    tree.edit_at(&path, |found| assign_style_here(found, id, style))
 }
 
 fn assign_style_here(component: &mut Component, id: u32, style: &w3cos_std::style::Style) {
@@ -2589,6 +2997,188 @@ fn write_host_rects(node_ids: &[u32], layouts: &[(crate::layout::LayoutRect, usi
                 w3cos_dom::DOMRect::new(rect.x, rect.y, rect.width, rect.height),
             );
         }
+    });
+}
+
+/// A flush's DOM host id per flat index (`u32::MAX` for none), with its
+/// hosts grouped by DOM id on first use.
+struct HostIds {
+    ids: Vec<u32>,
+    groups: std::cell::OnceCell<std::rc::Rc<HostGroups>>,
+}
+
+/// The flat indices of each DOM host id (CSR: `members[starts[g]..starts[g
+/// + 1]]` are the flat indices of `ids[g]`, ascending).
+struct HostGroups {
+    ids: Vec<u32>,
+    starts: Vec<u32>,
+    members: Vec<u32>,
+}
+
+impl From<Vec<u32>> for HostIds {
+    fn from(ids: Vec<u32>) -> Self {
+        Self {
+            ids,
+            groups: std::cell::OnceCell::new(),
+        }
+    }
+}
+
+impl FromIterator<u32> for HostIds {
+    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {
+        Vec::from_iter(iter).into()
+    }
+}
+
+impl std::ops::Deref for HostIds {
+    type Target = [u32];
+
+    fn deref(&self) -> &[u32] {
+        &self.ids
+    }
+}
+
+impl HostIds {
+    fn groups(&self) -> &std::rc::Rc<HostGroups> {
+        self.groups.get_or_init(|| {
+            let mut pairs = self
+                .ids
+                .iter()
+                .enumerate()
+                .filter(|(_, id)| **id != u32::MAX)
+                .map(|(index, id)| (*id, index as u32))
+                .collect::<Vec<_>>();
+            pairs.sort_unstable();
+            let mut groups = HostGroups {
+                ids: Vec::new(),
+                starts: Vec::new(),
+                members: Vec::with_capacity(pairs.len()),
+            };
+            for (id, index) in pairs {
+                if groups.ids.last() != Some(&id) {
+                    groups.ids.push(id);
+                    groups.starts.push(groups.members.len() as u32);
+                }
+                groups.members.push(index);
+            }
+            groups.starts.push(groups.members.len() as u32);
+            std::rc::Rc::new(groups)
+        })
+    }
+}
+
+impl HostGroups {
+    /// Each host's last entry in `slots` (u32::MAX: no entry), as
+    /// [`write_host_rects`] leaves it: the latest write of a DOM id wins.
+    fn last_slots<'a>(&'a self, slots: &'a [u32]) -> impl Iterator<Item = (u32, u32)> + 'a {
+        self.ids.iter().enumerate().map(move |(group, id)| {
+            let members =
+                &self.members[self.starts[group] as usize..self.starts[group + 1] as usize];
+            let last = members
+                .iter()
+                .map(|index| slots[*index as usize])
+                .filter(|slot| *slot != u32::MAX)
+                .max()
+                .unwrap_or(u32::MAX);
+            (*id, last)
+        })
+    }
+}
+
+/// A retained flush stores DOM layout rects on their first read instead
+/// of on every flush; on unless `W3COS_LAZY_DOM_RECTS=0`.
+fn lazy_dom_rects() -> bool {
+    static LAZY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LAZY.get_or_init(|| std::env::var_os("W3COS_LAZY_DOM_RECTS").is_none_or(|v| v != "0"))
+}
+
+/// A retained flush's host rects, stored when the document first reads one.
+struct LazyHostRects {
+    groups: std::rc::Rc<HostGroups>,
+    slots: Vec<u32>,
+    pending: std::rc::Rc<PendingClientRects>,
+}
+
+impl w3cos_dom::document::PendingLayoutRects for LazyHostRects {
+    fn for_each(&self, f: &mut dyn FnMut(NodeId, w3cos_dom::DOMRect)) {
+        for (id, slot) in self.groups.last_slots(&self.slots) {
+            if let Some((rect, _)) = self.pending.layouts.get(slot as usize) {
+                f(
+                    NodeId::from_u32(id),
+                    w3cos_dom::DOMRect::new(rect.x, rect.y, rect.width, rect.height),
+                );
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// The last deferred host rects: their groups and which groups they
+    /// write (a later flush writing the same ones supersedes them).
+    static LAST_HOST_DEFER: RefCell<Option<(usize, Vec<u64>)>> = const { RefCell::new(None) };
+}
+
+/// [`write_host_rects`] for the flush whose rects were just deferred
+/// (`defer_client_rects`), stored on first read.
+fn publish_host_rects(node_ids: &HostIds, slots: Option<Vec<u32>>) {
+    let Some(pending) = pending_client_rects() else {
+        return;
+    };
+    let Some(slots) = slots.filter(|slots| slots.len() == node_ids.len()) else {
+        LAST_HOST_DEFER.with(|last| *last.borrow_mut() = None);
+        write_host_rects(node_ids, &pending.layouts);
+        return;
+    };
+    debug_assert_eq!(
+        slots,
+        crate::layout::layout_slots(&pending.layouts, node_ids.len())
+    );
+    let groups = node_ids.groups().clone();
+    let mut written = vec![0u64; groups.ids.len().div_ceil(64)];
+    for (group, (_, slot)) in groups.last_slots(&slots).enumerate() {
+        if slot != u32::MAX {
+            written[group / 64] |= 1 << (group % 64);
+        }
+    }
+    let key = std::rc::Rc::as_ptr(&groups) as usize;
+    let supersedes = LAST_HOST_DEFER.with(|last| {
+        let mut last = last.borrow_mut();
+        let same = last
+            .as_ref()
+            .is_some_and(|(prev, bits)| *prev == key && *bits == written);
+        *last = Some((key, written));
+        same
+    });
+    let lazy = LazyHostRects {
+        groups,
+        slots,
+        pending,
+    };
+    #[cfg(debug_assertions)]
+    {
+        // The final rect per node, as `write_host_rects` stores them.
+        let mut eager = HashMap::new();
+        for (rect, index) in &lazy.pending.layouts {
+            if let Some(&id) = node_ids.get(*index)
+                && id != u32::MAX
+            {
+                eager.insert(id, *rect);
+            }
+        }
+        let mut deferred = HashMap::new();
+        w3cos_dom::document::PendingLayoutRects::for_each(&lazy, &mut |id, rect| {
+            deferred.insert(id.as_u32(), (rect.x, rect.y, rect.width, rect.height));
+        });
+        debug_assert_eq!(eager.len(), deferred.len());
+        for (id, rect) in eager {
+            debug_assert_eq!(
+                deferred.get(&id),
+                Some(&(rect.x, rect.y, rect.width, rect.height))
+            );
+        }
+    }
+    crate::dom::with_document_mut(|document| {
+        document.defer_layout_rects(Box::new(lazy), supersedes)
     });
 }
 
@@ -3375,5 +3965,101 @@ mod paint_layout_tests {
             w3cos_std::color::Color::from_css("purple").expect("purple")
         );
         assert_ne!(directed_style.direction, first_style.direction);
+    }
+}
+
+#[cfg(test)]
+mod retained_tree_tests {
+    use super::RetainedTree;
+    use w3cos_std::Component;
+    use w3cos_std::style::{Dimension, Style};
+
+    type Entry = (
+        usize,
+        u64,
+        usize,
+        usize,
+        usize,
+        Option<usize>,
+        Option<usize>,
+        usize,
+    );
+
+    fn entries(flat: &[crate::layout::FlatNodeInfo<'_>]) -> Vec<Entry> {
+        flat.iter()
+            .map(|info| {
+                (
+                    info.component.map_or(0, |c| c as *const Component as usize),
+                    info.stable_id,
+                    info.kind as *const _ as usize,
+                    info.style as *const _ as usize,
+                    info.on_click as *const _ as usize,
+                    info.sticky_counter_signal,
+                    info.parent,
+                    info.subtree_end,
+                )
+            })
+            .collect()
+    }
+
+    fn fresh(tree: &RetainedTree, key: (u64, u64)) -> Vec<Entry> {
+        entries(&crate::layout::pre_flatten_keyed(tree, Some(key)))
+    }
+
+    fn sized(width: f32) -> Style {
+        Style {
+            width: Dimension::Px(width),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn retained_flat_view_follows_every_edit() {
+        let key = (7, 9);
+        let mut tree = RetainedTree::new(Component::column(
+            Style::default(),
+            vec![
+                Component::row(
+                    Style::default(),
+                    vec![
+                        Component::text("a", Style::default()),
+                        Component::text("b", Style::default()),
+                    ],
+                ),
+                Component::column(
+                    Style::default(),
+                    vec![Component::text("c", Style::default())],
+                ),
+            ],
+        ));
+        let kept = tree.flat(key).1.as_ptr() as usize;
+        assert_eq!(entries(tree.flat(key).1), fresh(&tree, key));
+        assert_eq!(tree.flat(key).1.as_ptr() as usize, kept);
+
+        // An in-place restyle keeps the view and rebuilds the path entries.
+        assert!(tree.edit_at(&[1, 0], |node| node.style = sized(5.0).into()));
+        let (_, flat) = tree.flat(key);
+        assert_eq!(flat.as_ptr() as usize, kept);
+        assert_eq!(flat[5].style.width, Dimension::Px(5.0));
+        assert_eq!(entries(flat), fresh(&tree, key));
+        assert!(tree.edit_at(&[], |node| node.style = sized(9.0).into()));
+        assert_eq!(entries(tree.flat(key).1), fresh(&tree, key));
+
+        // A path the tree does not have edits nothing.
+        assert!(!tree.edit_at(&[0, 2], |node| node.style = sized(1.0).into()));
+        assert_eq!(entries(tree.flat(key).1), fresh(&tree, key));
+
+        // An edit of the children, by either route, flattens again.
+        assert!(tree.edit_at(&[0], |node| {
+            node.children.push(Component::text("d", Style::default()))
+        }));
+        assert_eq!(tree.flat(key).1.len(), 7);
+        assert_eq!(entries(tree.flat(key).1), fresh(&tree, key));
+        tree.children[1].children.clear();
+        assert_eq!(tree.flat(key).1.len(), 6);
+        assert_eq!(entries(tree.flat(key).1), fresh(&tree, key));
+
+        // A new structure key flattens again.
+        assert_eq!(entries(tree.flat((7, 10)).1), fresh(&tree, (7, 10)));
     }
 }
