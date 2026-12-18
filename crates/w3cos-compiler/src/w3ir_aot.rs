@@ -1178,6 +1178,30 @@ fn emit_completion_match(
     )
 }
 
+/// Instructions whose emitted statement only stores a constant or moves a
+/// register without a conversion. Inside a try region they were still wrapped
+/// in a per-site catch_js closure, which costs a closure, catch_unwind glue and
+/// landing pads although nothing in them can throw a JS exception.
+fn cannot_throw(instruction: &Instruction, plan: &EscapePlan) -> bool {
+    match instruction {
+        Instruction::LoadConstant { .. } => true,
+        Instruction::Move { dst, src } => {
+            if num_slot(plan, dst.0).is_some() && num_slot(plan, src.0).is_some() {
+                true
+            } else if known_bool(plan, dst.0) && known_bool(plan, src.0) {
+                true
+            } else if (num_slot(plan, src.0).is_some() || known_bool(plan, src.0))
+                && val_slot(plan, dst.0).is_some()
+            {
+                true
+            } else {
+                !(num_slot(plan, dst.0).is_some() || known_bool(plan, dst.0))
+            }
+        }
+        _ => false,
+    }
+}
+
 fn emit_caught_stmt(
     stmt: &str,
     exception_target: Option<(w3cos_ir::Register, w3cos_ir::BlockId)>,
@@ -4153,6 +4177,8 @@ fn emit_block_instructions(
         let line = if exception_target.is_some()
             && !is_direct_control_flow(instruction, mode)
             && !handles_own_exceptions(instruction)
+            && !cannot_throw(instruction, plan)
+            && !emitted.trim().is_empty()
         {
             emit_caught_stmt(emitted, exception_target, plan)
         } else {
@@ -7411,8 +7437,17 @@ fn emit_instruction(
                 if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
                     return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
                 }
-                emit_caught_value(
-                    &expr,
+                if exception_target.is_none()
+                    && matches!(mode, EmissionMode::Generator | EmissionMode::AsyncGenerator)
+                {
+                    return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
+                }
+                // Same completion as catching call_method_slice, without a
+                // per-site closure and its catch_unwind glue.
+                let completion =
+                    expr.replacen(".call_method_slice(", ".call_method_slice_completion(", 1);
+                emit_completion_match(
+                    &completion,
                     &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
                     exception_target,
                     mode,
