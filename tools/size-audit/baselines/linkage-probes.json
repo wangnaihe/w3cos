@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12363896,
-          "text_bytes": 8243368,
-          "data_bytes": 3381957,
-          "readonly_data_bytes": 2753053,
-          "gzip_bytes": 5430947,
+          "total_bytes": 12364560,
+          "text_bytes": 8243752,
+          "data_bytes": 3381581,
+          "readonly_data_bytes": 2753317,
+          "gzip_bytes": 5431425,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #559 (paint reuse layout cache) head 04ab5201. Measured by CI run 50217841561 (artifact size-audit-linkage-probes) on 04ab5201, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12363896 bytes (-128 vs previous baseline 12364024). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #561 (bigint::get fast path) head 1cdaaddf. Measured by CI run 50228255508 (artifact size-audit-linkage-probes) on 1cdaaddf, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12364560 bytes (+664 vs previous baseline 12363896). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15881840,
-          "text_bytes": 10492696,
-          "data_bytes": 4453709,
-          "readonly_data_bytes": 3646193,
-          "gzip_bytes": 7029964,
+          "total_bytes": 15882568,
+          "text_bytes": 10493144,
+          "data_bytes": 4453309,
+          "readonly_data_bytes": 3646489,
+          "gzip_bytes": 7030297,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #559 (paint reuse layout cache) head 04ab5201. Measured by CI run 50217841561 (artifact size-audit-linkage-probes) on 04ab5201, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15881840 bytes (-128 vs previous baseline 15881968). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #561 (bigint::get fast path) head 1cdaaddf. Measured by CI run 50228255508 (artifact size-audit-linkage-probes) on 1cdaaddf, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15882568 bytes (+728 vs previous baseline 15881840). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
