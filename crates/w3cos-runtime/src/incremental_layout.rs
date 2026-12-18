@@ -2074,6 +2074,8 @@ fn geometry_only_change(old: &w3cos_std::style::Style, new: &w3cos_std::style::S
         && old.direction == new.direction
         && old.writing_mode == new.writing_mode
         && old.logical_overrides == new.logical_overrides
+        && old.scroll_marker_group == ScrollMarkerGroup::None
+        && new.scroll_marker_group == ScrollMarkerGroup::None
 }
 
 /// A style edit after which the element's lowered children are unchanged.
