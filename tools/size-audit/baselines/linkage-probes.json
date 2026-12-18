@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12364560,
-          "text_bytes": 8243752,
-          "data_bytes": 3381581,
-          "readonly_data_bytes": 2753317,
-          "gzip_bytes": 5431425,
+          "total_bytes": 12366952,
+          "text_bytes": 8245800,
+          "data_bytes": 3383661,
+          "readonly_data_bytes": 2753669,
+          "gzip_bytes": 5432073,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #561 (bigint::get fast path) head 1cdaaddf. Measured by CI run 50228255508 (artifact size-audit-linkage-probes) on 1cdaaddf, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12364560 bytes (+664 vs previous baseline 12363896). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #558 (skip hidden subtree dirty nodes) head 687856a5. Measured by CI run 50242393650 (artifact size-audit-linkage-probes) on 687856a5, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12366952 bytes (+2392 vs previous baseline 12364560). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15882568,
-          "text_bytes": 10493144,
-          "data_bytes": 4453309,
-          "readonly_data_bytes": 3646489,
-          "gzip_bytes": 7030297,
+          "total_bytes": 15885024,
+          "text_bytes": 10495192,
+          "data_bytes": 4455325,
+          "readonly_data_bytes": 3646841,
+          "gzip_bytes": 7031243,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #561 (bigint::get fast path) head 1cdaaddf. Measured by CI run 50228255508 (artifact size-audit-linkage-probes) on 1cdaaddf, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15882568 bytes (+728 vs previous baseline 15881840). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): PR #558 (skip hidden subtree dirty nodes) head 687856a5. Measured by CI run 50242393650 (artifact size-audit-linkage-probes) on 687856a5, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15885024 bytes (+2456 vs previous baseline 15882568). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
