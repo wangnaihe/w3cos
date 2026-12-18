@@ -2555,6 +2555,7 @@ pub fn with_paint_layout<R>(
 /// Reuse the geometry cache's retained component tree and NG layout results
 /// when no mutation happened since the last `flush`, skipping both
 /// `to_component_tree` and `LayoutEngine::compute`.
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn try_adopt_layout_cache(
