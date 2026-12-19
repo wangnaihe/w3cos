@@ -130,6 +130,13 @@ pub fn construct(class_value: &Value, args: Vec<Value>) -> Value {
 
 /// `new X(...)` with borrowed arguments. The fast hook sees the slice; the
 /// ordinary path copies only when it has to call a host constructor.
+/// Construct on a borrowed argument slice, as a completion: the catch_unwind
+/// closure lives here once instead of at every generated construct site.
+#[inline(never)]
+pub fn construct_slice_completion(class_value: &Value, args: &[Value]) -> crate::Completion {
+    crate::catch_js(|| construct_slice(class_value, args))
+}
+
 pub fn construct_slice(class_value: &Value, args: &[Value]) -> Value {
     if let Some(hook) = FAST_CONSTRUCT.get()
         && let Some(value) = hook(class_value, args)
