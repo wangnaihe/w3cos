@@ -640,7 +640,7 @@ thread_local! {
     pub(crate) static PAINT_CLIENT_LAZY_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// `W3COS_PAINT_CLIENT_LAZY` (off by default, `=1` on, `=verify`): a
+/// `W3COS_PAINT_CLIENT_LAZY` (on by default, `=0` off, `=verify`): a
 /// paint-tree relayout (`sync_paint_cache`) defers its CSSOM fragment rects
 /// to the first read, as the flush paths do (Blink answers
 /// `getClientRects()` from the fragments on demand). `verify` also builds
@@ -652,9 +652,9 @@ fn paint_client_lazy_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_PAINT_CLIENT_LAZY").as_deref() {
-            Ok("1") | Ok("true") => 1,
+            Ok("0") | Ok("false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
