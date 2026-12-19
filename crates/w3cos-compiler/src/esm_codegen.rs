@@ -9884,7 +9884,9 @@ export function main() { return total; }"#,
         assert!(
             code.contains("__init_w3ir_0(")
                 && !code.contains("__init_w3ir_1(")
-                && code.contains("capture_getters.get")
+                && (code.contains("capture_getters.get")
+                    || code.contains("slot_ref(&self.capture_getters")
+                    || code.contains("slot_cloned(&self.capture_getters"))
                 && !code.contains("W3IR module-init chunk"),
             "module-init closure must compile through W3IR: {code}"
         );

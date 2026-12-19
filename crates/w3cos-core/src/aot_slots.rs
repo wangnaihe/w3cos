@@ -379,6 +379,49 @@ pub fn init_captures_sparse(
     }
 }
 
+/// Look up an optional Value slot by index out of line.
+///
+/// Replaces per-site .get(i).and_then(|slot| slot.as_ref()) calls, avoiding
+/// a unique anonymous closure type and Option::and_then monomorphization at
+/// every LoadBinding/StoreBinding/CreateClosure site.
+#[inline(never)]
+pub fn slot_ref(slots: &[Option<crate::Value>], index: usize) -> Option<&crate::Value> {
+    slots.get(index).and_then(Option::as_ref)
+}
+
+/// Clone an optional Value slot by index out of line.
+#[inline(never)]
+pub fn slot_cloned(slots: &[Option<crate::Value>], index: usize) -> Option<crate::Value> {
+    slots.get(index).and_then(Option::as_ref).cloned()
+}
+
+/// Look up an optional shared binding cell by index out of line.
+#[inline(never)]
+pub fn binding_ref(
+    slots: &[Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>],
+    index: usize,
+) -> Option<&std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>> {
+    slots.get(index).and_then(Option::as_ref)
+}
+
+/// Clone an optional shared binding cell by index out of line.
+#[inline(never)]
+pub fn binding_cloned(
+    slots: &[Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>],
+    index: usize,
+) -> Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>> {
+    slots.get(index).and_then(Option::as_ref).cloned()
+}
+
+/// Read a shared numeric capture cell by binding id out of line.
+#[inline(never)]
+pub fn num_cell_get(
+    cells: &std::collections::HashMap<u32, std::rc::Rc<std::cell::Cell<Option<f64>>>>,
+    binding: u32,
+) -> Option<f64> {
+    cells.get(&binding).and_then(|cell| cell.get())
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -533,5 +576,29 @@ mod tests {
                 .call(crate::Value::Undefined, Vec::new()),
             crate::Value::Number(3.5)
         );
+    }
+
+    #[test]
+    fn slot_lookup_helpers_read_and_clone_safely() {
+        let vals = [None, Some(crate::Value::Number(42.0))];
+        assert!(super::slot_ref(&vals, 0).is_none());
+        assert_eq!(super::slot_ref(&vals, 1), Some(&crate::Value::Number(42.0)));
+        assert!(super::slot_ref(&vals, 9).is_none());
+        assert_eq!(
+            super::slot_cloned(&vals, 1),
+            Some(crate::Value::Number(42.0))
+        );
+
+        let cell = std::rc::Rc::new(std::cell::RefCell::new((crate::Value::Number(7.0), true)));
+        let cells = [Some(std::rc::Rc::clone(&cell)), None];
+        assert!(super::binding_ref(&cells, 0).is_some());
+        assert!(super::binding_ref(&cells, 1).is_none());
+        assert!(super::binding_ref(&cells, 5).is_none());
+        assert!(super::binding_cloned(&cells, 0).is_some());
+
+        let mut num_cells = std::collections::HashMap::new();
+        num_cells.insert(3, std::rc::Rc::new(std::cell::Cell::new(Some(1.25))));
+        assert_eq!(super::num_cell_get(&num_cells, 3), Some(1.25));
+        assert_eq!(super::num_cell_get(&num_cells, 9), None);
     }
 }
