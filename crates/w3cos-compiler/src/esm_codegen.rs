@@ -30,22 +30,37 @@ fn json_value_expr(value: &serde_json::Value) -> String {
         serde_json::Value::String(value) => {
             format!("w3cos_core::Value::from({value:?})")
         }
-        serde_json::Value::Array(values) => format!(
-            "w3cos_core::Value::array(vec![{}])",
-            values
-                .iter()
-                .map(json_value_expr)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        serde_json::Value::Object(values) => format!(
-            "w3cos_core::Value::object(::std::collections::HashMap::from([{}]))",
-            values
-                .iter()
-                .map(|(key, value)| format!("({key:?}.to_string(), {})", json_value_expr(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        serde_json::Value::Array(values) => {
+            if values.is_empty() {
+                "w3cos_core::aot_slots::empty_array()".to_string()
+            } else {
+                format!(
+                    "w3cos_core::aot_slots::array_from_elements(&mut [{}])",
+                    values
+                        .iter()
+                        .map(json_value_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        serde_json::Value::Object(values) => {
+            if values.is_empty() {
+                "w3cos_core::aot_slots::empty_object()".to_string()
+            } else {
+                format!(
+                    "w3cos_core::aot_slots::object_from_entries(&mut [{}])",
+                    values
+                        .iter()
+                        .map(|(key, value)| format!(
+                            "(w3cos_core::Value::from({key:?}), {})",
+                            json_value_expr(value)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
     }
 }
 
@@ -78,22 +93,14 @@ fn emit_runtime_imports(module: &BundledModule) -> String {
     for import in &module.runtime_imports {
         let base = runtime_import_fn_name(module, &import.local);
         let specifier = &import.specifier;
-        let missing_module =
-            format!("ReferenceError: runtime module `{specifier}` is not registered");
-        let value = if import.imported == "*" {
-            format!(
-                "w3cos_core::module_registry::namespace({specifier:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_module:?})))"
-            )
+        let body = if import.imported == "*" {
+            format!("w3cos_core::aot_slots::require_runtime_namespace({specifier:?})")
         } else {
             let imported = &import.imported;
-            let missing_export =
-                format!("SyntaxError: module `{specifier}` has no export `{imported}`");
-            format!(
-                "w3cos_core::module_registry::export({specifier:?}, {imported:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_export:?}))).read()"
-            )
+            format!("w3cos_core::aot_slots::require_runtime_export({specifier:?}, {imported:?})")
         };
         out.push_str(&format!(
-            "    pub fn {base}_get() -> w3cos_core::Value {{\n        let __evaluation = w3cos_core::module_registry::evaluate({specifier:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_module:?})));\n        if let Some(w3cos_core::promise::PromiseStatus::Rejected(__reason)) = w3cos_core::promise::status(&__evaluation) {{ w3cos_core::throw_value(__reason); }}\n        {value}\n    }}\n"
+            "    pub fn {base}_get() -> w3cos_core::Value {{\n        {body}\n    }}\n"
         ));
     }
     out
@@ -1505,7 +1512,7 @@ fn module_init_capture_map(
         Ok("w3cos_core::AotCaptureMap::new()".into())
     } else {
         Ok(cached_capture_map(&format!(
-            "w3cos_core::AotCaptureMap::from([{}])",
+            "w3cos_core::aot_slots::capture_map(&mut [{}])",
             entries.join(", ")
         )))
     }
@@ -2924,7 +2931,7 @@ fn generator_capture_map_with_synthetic(
             {
                 LAST_CAPTURES_SNAPSHOT_FUNCTIONS.with(|flag| flag.set(true));
                 return Some(format!(
-                    "({}, w3cos_core::AotCapture::Cell(::std::rc::Rc::new(::std::cell::RefCell::new(({load}, true)))))",
+                    "({}, w3cos_core::aot_slots::capture_cell({load}))",
                     capture.0
                 ));
             }
@@ -2958,7 +2965,10 @@ fn generator_capture_map_with_synthetic(
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    let map = format!("w3cos_core::AotCaptureMap::from([{}])", entries.join(", "));
+    let map = format!(
+        "w3cos_core::aot_slots::capture_map(&mut [{}])",
+        entries.join(", ")
+    );
     Some(if stateful.get() {
         map
     } else {
@@ -9966,8 +9976,8 @@ export function main() {
         );
         let code = generate_with_bodies(&bundle);
         assert!(
-            code.contains("RefCell::new((stable_value(), true))")
-                && code.contains("RefCell::new((swapped_value(), true))"),
+            code.contains("aot_slots::capture_cell(stable_value())")
+                && code.contains("aot_slots::capture_cell(swapped_value())"),
             "never-reassigned declarations are captured as constant slots: {code}"
         );
 
@@ -10400,8 +10410,7 @@ export function main() {{
         let bundle = EsmBundle::build(&parsed, &resolver, &entry);
         assert!(bundle.is_fully_resolved(), "{:?}", bundle.unresolved);
         let code = generate_with_bodies(&bundle);
-        assert!(code.contains("module_registry::evaluate(\"runtime:dynamic\")"));
-        assert!(code.contains("module_registry::export(\"runtime:dynamic\", \"value\")"));
+        assert!(code.contains("aot_slots::require_runtime_export(\"runtime:dynamic\", \"value\")"));
         assert!(
             !code.contains("w3cos_vm") && !code.contains("w3cos_ir"),
             "generated AOT must depend only on Core ABI"
