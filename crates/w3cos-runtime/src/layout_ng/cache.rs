@@ -154,6 +154,9 @@ impl Drop for PassGuard {
                 {
                     retain(pass);
                 }
+                if top_level && super::inline::lines_retain_enabled() {
+                    super::inline::note_lines_pass_end();
+                }
                 if let Some(pass) = pass.as_ref()
                     && stats_enabled()
                 {

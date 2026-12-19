@@ -2501,8 +2501,23 @@ pub(super) fn note_lines_document(serial: u64) {
         if doc.get() != serial {
             doc.set(serial);
             RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
+            RETAINED_LINES_PASSES.with(|passes| passes.set(0));
         }
     });
+}
+
+/// A top-level pass of the current document ended. Line layouts are only
+/// retained from the document's second pass on: nothing laid out in its
+/// first pass can be found again before a second pass, so a cold build
+/// (one pass per document) neither keys nor stores them.
+pub(super) fn note_lines_pass_end() {
+    RETAINED_LINES_PASSES.with(|passes| passes.set(passes.get().saturating_add(1)));
+}
+
+/// Whether the current document has finished a pass, so retained line
+/// layouts can exist or be used later.
+fn lines_retain_active() -> bool {
+    RETAINED_LINES_PASSES.with(|passes| passes.get() > 0)
 }
 
 pub(super) fn clear_items() {
@@ -3710,11 +3725,14 @@ fn layout_lines(
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<(InlineResult, bool)> {
-    let retain = lines_retain_mode();
+    let retain = if lines_retain_mode() != 0 && lines_retain_active() {
+        lines_retain_mode()
+    } else {
+        0
+    };
     let key = if floats.is_none() && space.line_clamp.is_none() {
         let fp = if retain != 0 {
             super::cache::retained_subtree_key(flat, index)
-                .map(|fp| lowered_lines_key(flat, index, space, fp))
         } else {
             super::cache::retained_fp(flat, index)
         };
@@ -3735,10 +3753,19 @@ fn layout_lines(
     {
         return Some(hit);
     }
-    let retain = lines_retain_mode();
     // Only without floats: their line opportunities depend on the
     // exclusion space, which the fingerprint does not name.
-    if let (true, Some((_, _, fp, _, width))) = (retain != 0 && floats.is_none(), key)
+    // The lowered key is only needed for the cross-pass table: skip it
+    // while that table is empty (every cold first pass).
+    let retain_fp = if let (true, Some((_, _, sub, _, width))) =
+        (retain != 0 && floats.is_none(), key)
+        && retained_lines_present()
+    {
+        Some(lowered_lines_key(flat, index, space, sub))
+    } else {
+        None
+    };
+    if let (Some(fp), Some((_, _, _, _, width))) = (retain_fp, key)
         && let Some(hit) = retained_lines_get(fp, width, index, quirks_mode(flat))
     {
         if retain == 2 {
@@ -3770,7 +3797,8 @@ fn layout_lines(
             lines.insert(key, (result.clone(), has_relative));
         });
         if retain != 0 && floats.is_none() {
-            let (_, _, fp, _, width) = key;
+            let (_, _, sub, _, width) = key;
+            let fp = retain_fp.unwrap_or_else(|| lowered_lines_key(flat, index, space, sub));
             retained_lines_put(fp, width, index, quirks_mode(flat), &result, has_relative);
         }
     }
@@ -3829,11 +3857,56 @@ struct RetainedLines {
     has_relative: bool,
 }
 
+/// The line layouts kept for one IFC key: one width inline (the common
+/// case, no heap allocation), more widths in a Vec.
+enum RetainedSlot {
+    One(RetainedLines),
+    Many(Vec<RetainedLines>),
+}
+
+impl RetainedSlot {
+    fn entries(&self) -> &[RetainedLines] {
+        match self {
+            RetainedSlot::One(entry) => std::slice::from_ref(entry),
+            RetainedSlot::Many(entries) => entries,
+        }
+    }
+
+    fn entries_mut(&mut self) -> &mut [RetainedLines] {
+        match self {
+            RetainedSlot::One(entry) => std::slice::from_mut(entry),
+            RetainedSlot::Many(entries) => entries,
+        }
+    }
+
+    /// Appends `entry` as the newest width, dropping the oldest one when
+    /// the slot already holds RETAINED_LINES_WIDTHS widths.
+    fn push(&mut self, entry: RetainedLines) {
+        match self {
+            RetainedSlot::One(_) => {
+                let RetainedSlot::One(first) =
+                    std::mem::replace(self, RetainedSlot::Many(Vec::new()))
+                else {
+                    unreachable!()
+                };
+                *self = RetainedSlot::Many(vec![first, entry]);
+            }
+            RetainedSlot::Many(entries) => {
+                if entries.len() >= RETAINED_LINES_WIDTHS {
+                    entries.remove(0);
+                }
+                entries.push(entry);
+            }
+        }
+    }
+}
+
 thread_local! {
-    static RETAINED_LINES: std::cell::RefCell<w3cos_std::fxhash::FxHashMap<u64, Vec<RetainedLines>>> =
+    static RETAINED_LINES: std::cell::RefCell<w3cos_std::fxhash::FxHashMap<u64, RetainedSlot>> =
         Default::default();
     pub(super) static RETAINED_LINES_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static RETAINED_LINES_DOC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RETAINED_LINES_PASSES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     pub(super) static LINES_RETAIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -3872,9 +3945,18 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
             .wrapping_add(0x9e37_79b9_7f4a_7c15)
     }
     fn dimension(d: Dimension) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = w3cos_std::fxhash::FxHasher::default();
-        std::mem::discriminant(&d).hash(&mut hasher);
+        let tag = match d {
+            Dimension::Auto => 0,
+            Dimension::Px(_) => 1,
+            Dimension::Percent(_) => 2,
+            Dimension::Rem(_) => 3,
+            Dimension::Em(_) => 4,
+            Dimension::Ch(_) => 5,
+            Dimension::Vw(_) => 6,
+            Dimension::Vh(_) => 7,
+            Dimension::Lh(_) => 8,
+            Dimension::Calc { .. } => 9,
+        };
         let bits = match d {
             Dimension::Auto => 0,
             Dimension::Px(v)
@@ -3889,16 +3971,37 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
                 u64::from(percent.to_bits()) | (u64::from(px.to_bits()) << 32)
             }
         };
-        mix(hasher.finish(), bits)
+        mix(tag, bits)
     }
     let end = flat[index].subtree_end.max(index + 1).min(flat.len());
     let mut h = mix(fp, end as u64 - index as u64);
-    for (offset, node) in flat[index..end].iter().enumerate() {
+    // Boxes other than the IFC itself only matter when lowering may have
+    // written to them: a width or min-width of their own, or custom
+    // properties (the markers live there).
+    let root = flat[index].style;
+    h = mix(h, dimension(root.width));
+    h = mix(h, dimension(root.min_width));
+    h = mix(
+        h,
+        u64::from(has_marker(root, LINE_WIDTH_MARKER))
+            | (u64::from(has_marker(root, w3cos_std::inline_text::CSSOM_OWNER_RANGES)) << 1),
+    );
+    for (offset, node) in flat[index + 1..end].iter().enumerate() {
         let style = node.style;
+        if style.custom_properties.is_none()
+            && matches!(style.width, Dimension::Auto)
+            && matches!(style.min_width, Dimension::Auto)
+        {
+            continue;
+        }
         let marked = has_marker(style, LINE_WIDTH_MARKER);
         let owners = has_marker(style, w3cos_std::inline_text::CSSOM_OWNER_RANGES);
-        if offset == 0 || marked || owners || !matches!(style.width, Dimension::Auto) {
-            h = mix(h, offset as u64);
+        if marked
+            || owners
+            || !matches!(style.width, Dimension::Auto)
+            || !matches!(style.min_width, Dimension::Auto)
+        {
+            h = mix(h, offset as u64 + 1);
             h = mix(h, dimension(style.width));
             h = mix(h, dimension(style.min_width));
             h = mix(h, u64::from(marked) | (u64::from(owners) << 1));
@@ -3913,6 +4016,13 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
     h.max(1)
 }
 
+/// Whether any line layout is retained at all. While none is (every cold
+/// first pass of a fresh document), a lookup cannot hit, so the lowered
+/// key is not computed for it.
+fn retained_lines_present() -> bool {
+    RETAINED_LINES.with(|lines| !lines.borrow().is_empty())
+}
+
 fn retained_lines_get(
     fp: u64,
     width: u32,
@@ -3923,6 +4033,7 @@ fn retained_lines_get(
         let lines = lines.borrow();
         let entry = lines
             .get(&fp)?
+            .entries()
             .iter()
             .find(|entry| entry.width == width && entry.quirks == quirks)?;
         let mut result = entry.result.clone();
@@ -3944,8 +4055,19 @@ fn retained_lines_put(
         if lines.len() >= RETAINED_LINES_MAX && !lines.contains_key(&fp) {
             lines.clear();
         }
-        let entries = lines.entry(fp).or_default();
-        if let Some(entry) = entries
+        let new_entry = |result: &InlineResult| RetainedLines {
+            base: index,
+            width,
+            quirks,
+            result: result.clone(),
+            has_relative,
+        };
+        let Some(slot) = lines.get_mut(&fp) else {
+            lines.insert(fp, RetainedSlot::One(new_entry(result)));
+            return;
+        };
+        if let Some(entry) = slot
+            .entries_mut()
             .iter_mut()
             .find(|entry| entry.width == width && entry.quirks == quirks)
         {
@@ -3954,16 +4076,7 @@ fn retained_lines_put(
             entry.has_relative = has_relative;
             return;
         }
-        if entries.len() >= RETAINED_LINES_WIDTHS {
-            entries.remove(0);
-        }
-        entries.push(RetainedLines {
-            base: index,
-            width,
-            quirks,
-            result: result.clone(),
-            has_relative,
-        });
+        slot.push(new_entry(result));
     });
 }
 
