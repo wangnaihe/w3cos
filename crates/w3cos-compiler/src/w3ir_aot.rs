@@ -392,14 +392,13 @@ fn emit_num_cells(ids: &HashSet<u32>) -> (String, String, String) {
     }
     let mut ordered = ids.iter().copied().collect::<Vec<_>>();
     ordered.sort_unstable();
-    let mut local = String::from(
-        "    let mut num_cells: std::collections::HashMap<u32, std::rc::Rc<std::cell::Cell<Option<f64>>>> = std::collections::HashMap::new();\n",
-    );
-    for id in ordered {
-        local.push_str(&format!(
-            "    num_cells.insert({id}, std::rc::Rc::new(std::cell::Cell::new(None)));\n"
-        ));
-    }
+    let ids_lit = ordered
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let local =
+        format!("    let num_cells = w3cos_core::aot_slots::new_num_cells(&[{ids_lit}]);\n");
     (
         "    num_cells: std::collections::HashMap<u32, std::rc::Rc<std::cell::Cell<Option<f64>>>>,\n"
             .into(),
@@ -1805,7 +1804,7 @@ fn emit_registers_init(n: u32) -> String {
     if (n as usize) <= INLINE_REGISTERS {
         format!("        registers: [const {{ w3cos_core::Value::Undefined }}; {n}],\n")
     } else {
-        format!("        registers: vec![w3cos_core::Value::Undefined; {n}],\n")
+        format!("        registers: w3cos_core::aot_slots::undefined_registers({n}),\n")
     }
 }
 
@@ -1834,7 +1833,9 @@ fn emit_bindings_new(storage: SlotStorage) -> String {
     match storage {
         SlotStorage::Dense(len) if len <= INLINE_FRAME => inline_bindings_new(len),
         SlotStorage::Packed(_, len) => inline_bindings_new(len as usize),
-        SlotStorage::Dense(len) => format!("    let mut bindings = vec![None; {len}];\n"),
+        SlotStorage::Dense(len) => {
+            format!("    let mut bindings = w3cos_core::aot_slots::empty_binding_slots({len});\n")
+        }
         SlotStorage::Map(ids) => format!(
             "    let mut bindings = w3cos_core::SparseSlots::new(&{});\n",
             slot_ids_literal(ids)
@@ -1860,7 +1861,7 @@ fn emit_capture_init(storage: SlotStorage) -> String {
                 "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    w3cos_core::aot_slots::init_captures_packed(__captures, &{ids_lit}, &mut bindings, &mut capture_getters, &mut capture_setters);\n"
             )
         }
-        SlotStorage::Dense(_) => "    let mut capture_getters = vec![None; bindings.len()];\n    let mut capture_setters = vec![None; bindings.len()];\n    w3cos_core::aot_slots::init_captures_dense(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n".to_string(),
+        SlotStorage::Dense(_) => "    let mut capture_getters = w3cos_core::aot_slots::empty_capture_slots(bindings.len());\n    let mut capture_setters = w3cos_core::aot_slots::empty_capture_slots(bindings.len());\n    w3cos_core::aot_slots::init_captures_dense(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n".to_string(),
         SlotStorage::Map(ids) => format!(
             "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    w3cos_core::aot_slots::init_captures_sparse(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n",
             ids = slot_ids_literal(ids)
@@ -1943,11 +1944,11 @@ fn emit_binding_store_value(storage: SlotStorage, id: u32, rust_expr: &str) -> S
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
             format!(
-                "if let Some(slot) = self.bindings.get_mut({index}) {{ *slot = Some(std::rc::Rc::new(std::cell::RefCell::new({rust_expr}))); }}"
+                "w3cos_core::aot_slots::store_binding_cell(&mut self.bindings, {index}, {rust_expr});"
             )
         }
         SlotStorage::Map(_) => format!(
-            "self.bindings.insert({id}, std::rc::Rc::new(std::cell::RefCell::new({rust_expr})));"
+            "w3cos_core::aot_slots::store_binding_cell_sparse(&mut self.bindings, {id}, {rust_expr});"
         ),
     }
 }
@@ -3220,10 +3221,7 @@ struct {type_name} {{
 
 impl {type_name} {{
     fn result(value: w3cos_core::Value, done: bool) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("value".to_string(), value),
-            ("done".to_string(), w3cos_core::Value::Bool(done)),
-        ]))
+        w3cos_core::aot_slots::iter_result(value, done)
     }}
 
     fn delegate_step(
@@ -3539,10 +3537,7 @@ struct {type_name} {{
 
 impl {type_name} {{
     fn result(value: w3cos_core::Value, done: bool) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("value".to_string(), value),
-            ("done".to_string(), w3cos_core::Value::Bool(done)),
-        ]))
+        w3cos_core::aot_slots::iter_result(value, done)
     }}
 
     fn awaited(
@@ -3551,13 +3546,7 @@ impl {type_name} {{
         resume_block: u32,
         reject_block: u32,
     ) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("__w3cos_async_generator_await".to_string(), w3cos_core::Value::Bool(true)),
-            ("value".to_string(), value),
-            ("dst".to_string(), w3cos_core::Value::Number(dst as f64)),
-            ("resume".to_string(), w3cos_core::Value::Number(resume_block as f64)),
-            ("reject".to_string(), w3cos_core::Value::Number(reject_block as f64)),
-        ]))
+        w3cos_core::aot_slots::async_gen_awaited(value, dst, resume_block, reject_block)
     }}
 
     fn delegated(
@@ -3565,12 +3554,7 @@ impl {type_name} {{
         suspension: u32,
         action: u8,
     ) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("__w3cos_async_generator_delegate".to_string(), w3cos_core::Value::Bool(true)),
-            ("value".to_string(), value),
-            ("suspension".to_string(), w3cos_core::Value::Number(suspension as f64)),
-            ("action".to_string(), w3cos_core::Value::Number(action as f64)),
-        ]))
+        w3cos_core::aot_slots::async_gen_delegated(value, suspension, action)
     }}
 
     fn delegate_call(
@@ -7557,7 +7541,7 @@ fn emit_instruction(
             let specifier = module_specifier
                 .ok_or_else(|| anyhow!("import.meta AOT emission requires its W3IR module"))?;
             format!(
-                "self.registers[{}] = w3cos_core::Value::object(std::collections::HashMap::from([(\"url\".to_string(), w3cos_core::Value::string({specifier:?}))]));",
+                "self.registers[{}] = w3cos_core::aot_slots::import_meta_object({specifier:?});",
                 register(*dst)
             )
         }
@@ -9271,7 +9255,7 @@ fn main() {{
             "increment listener should update the shared cell without a frame: {generated}"
         );
         assert!(
-            generated.contains("num_cells.insert("),
+            generated.contains("w3cos_core::aot_slots::new_num_cells(&["),
             "outer frame should allocate the shared cell once: {generated}"
         );
     }
@@ -9310,7 +9294,7 @@ fn main() {{
         match slot_storage(add) {
             SlotStorage::Dense(_) => {
                 assert!(
-                    add_generated.contains("vec![None;")
+                    add_generated.contains("aot_slots::empty_binding_slots(")
                         || add_generated.contains("[const { None };"),
                     "dense 0..n BindingIds should index a compact slot array: {add_generated}"
                 );
@@ -9331,7 +9315,7 @@ fn main() {{
         match slot_storage(inner) {
             SlotStorage::Dense(_) => {
                 assert!(
-                    inner_generated.contains("vec![None;")
+                    inner_generated.contains("aot_slots::empty_binding_slots(")
                         || inner_generated.contains("[const { None };"),
                     "unexpected dense inner captures: {inner_generated}"
                 );
@@ -9342,7 +9326,8 @@ fn main() {{
                     "large sparse captured BindingIds must use compact sparse slots: {inner_generated}"
                 );
                 assert!(
-                    !inner_generated.contains("vec![None;"),
+                    !inner_generated.contains("aot_slots::empty_binding_slots(")
+                        && !inner_generated.contains("vec![None;"),
                     "sparse inner must not switch captures to Vec: {inner_generated}"
                 );
             }
@@ -10289,7 +10274,7 @@ fn main() {{
         );
         assert!(
             val_len == Some(0)
-                || generated.contains("vec![w3cos_core::Value::Undefined; 0]")
+                || generated.contains("undefined_registers(0)")
                 || !generated.contains("self.registers["),
             "unboxed number arithmetic must not keep Value slots; val_len={val_len:?} ir={ir_count}: {generated}"
         );
@@ -10622,9 +10607,13 @@ fn main() {{
     }
 
     fn parse_undefined_vec_len(generated: &str) -> Option<u32> {
-        parse_vec_len(generated, "registers: vec![w3cos_core::Value::Undefined; ")
-            .or_else(|| parse_vec_len(generated, "registers: vec![Value::Undefined; "))
-            .or_else(|| parse_vec_len(generated, "registers: [w3cos_core::Value; "))
+        parse_vec_len(
+            generated,
+            "registers: w3cos_core::aot_slots::undefined_registers(",
+        )
+        .or_else(|| parse_vec_len(generated, "registers: vec![w3cos_core::Value::Undefined; "))
+        .or_else(|| parse_vec_len(generated, "registers: vec![Value::Undefined; "))
+        .or_else(|| parse_vec_len(generated, "registers: [w3cos_core::Value; "))
     }
 
     fn parse_vec_len(generated: &str, prefix: &str) -> Option<u32> {
