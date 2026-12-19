@@ -58,6 +58,118 @@ pub fn put_value(value: crate::Value, slot: &mut crate::Value) {
     *slot = value;
 }
 
+/// Build the (getter, setter) accessor pair for a shared numeric capture cell
+/// out of line so every AOT function that unpacks AotCapture::Number reuses
+/// one pair of closure types instead of monomorphizing two per function.
+#[inline(never)]
+pub fn number_capture_accessors(
+    cell: &std::rc::Rc<std::cell::Cell<Option<f64>>>,
+) -> (crate::Value, crate::Value) {
+    let getter_cell = std::rc::Rc::clone(cell);
+    let setter_cell = std::rc::Rc::clone(cell);
+    let getter = crate::Value::function(move |_, _| match getter_cell.get() {
+        Some(n) => crate::Value::Number(n),
+        None => crate::Value::Undefined,
+    });
+    let setter = crate::Value::function(move |_, arguments| {
+        let next = arguments
+            .first()
+            .map(|value| value.to_number())
+            .unwrap_or(f64::NAN);
+        setter_cell.set(Some(next));
+        crate::Value::Undefined
+    });
+    (getter, setter)
+}
+
+#[inline(never)]
+fn weak_ref_getter(target: crate::Value) -> crate::Value {
+    let weak = crate::intrinsics::construct(&crate::weak::weak_ref_class(), vec![target]);
+    crate::Value::function(move |_, _| weak.call_method("deref", Vec::new()))
+}
+
+/// Forward one parent capture or binding cell into a nested closure's capture
+/// map out of line.
+///
+/// Keeping const-cell getter creation, weak-ref deref getter creation, and
+/// missing-capture throwing here avoids monomorphizing new Value::function
+/// closures and unwind pads at every CreateClosure instruction.
+#[inline(never)]
+pub fn nest_capture(
+    out: &mut crate::AotCaptureMap,
+    capture_id: u32,
+    getter: Option<crate::Value>,
+    setter: Option<crate::Value>,
+    cell: Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>,
+    mutable: bool,
+    weaken: bool,
+) {
+    if let Some(getter) = getter {
+        let setter = setter.unwrap_or(crate::Value::Undefined);
+        if weaken {
+            let target = getter.call(crate::Value::Undefined, Vec::new());
+            if target.is_object() || target.is_array() || target.is_function() {
+                out.insert(
+                    capture_id,
+                    crate::AotCapture::Accessors(weak_ref_getter(target), crate::Value::Undefined),
+                );
+                return;
+            }
+        }
+        out.insert(capture_id, crate::AotCapture::Accessors(getter, setter));
+    } else if let Some(cell) = cell {
+        if mutable {
+            if weaken {
+                let target = cell.borrow().0.clone();
+                if target.is_object() || target.is_array() || target.is_function() {
+                    out.insert(
+                        capture_id,
+                        crate::AotCapture::Accessors(
+                            weak_ref_getter(target),
+                            crate::Value::Undefined,
+                        ),
+                    );
+                    return;
+                }
+            }
+            out.insert(capture_id, crate::AotCapture::Cell(cell));
+        } else {
+            let const_cell = std::rc::Rc::clone(&cell);
+            let const_getter = crate::Value::function(move |_, _| {
+                let binding = const_cell.borrow();
+                if binding.1 {
+                    binding.0.clone()
+                } else {
+                    crate::throw_value(crate::intrinsics::reference_error(
+                        "binding is not initialized",
+                    ))
+                }
+            });
+            if weaken {
+                let target = const_getter.call(crate::Value::Undefined, Vec::new());
+                if target.is_object() || target.is_array() || target.is_function() {
+                    out.insert(
+                        capture_id,
+                        crate::AotCapture::Accessors(
+                            weak_ref_getter(target),
+                            crate::Value::Undefined,
+                        ),
+                    );
+                    return;
+                }
+            }
+            out.insert(
+                capture_id,
+                crate::AotCapture::Accessors(const_getter, crate::Value::Undefined),
+            );
+        }
+    } else {
+        crate::throw_value(crate::intrinsics::reference_error(
+            "missing nested generator capture",
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -74,5 +186,46 @@ mod tests {
         assert_eq!(slots.insert(5, "x"), None);
         assert!(slots.get(&5).is_none());
         assert!(slots.get(&977).is_none());
+    }
+
+    #[test]
+    fn nest_capture_forwards_mutable_cell_and_const_accessor() {
+        let cell = std::rc::Rc::new(std::cell::RefCell::new((crate::Value::Number(7.0), true)));
+        let mut out = crate::AotCaptureMap::new();
+        super::nest_capture(
+            &mut out,
+            1,
+            None,
+            None,
+            Some(std::rc::Rc::clone(&cell)),
+            true,
+            false,
+        );
+        assert!(matches!(out.get(&1), Some(crate::AotCapture::Cell(_))));
+
+        super::nest_capture(&mut out, 2, None, None, Some(cell), false, false);
+        match out.get(&2) {
+            Some(crate::AotCapture::Accessors(getter, setter)) => {
+                assert_eq!(*setter, crate::Value::Undefined);
+                assert_eq!(
+                    getter.call(crate::Value::Undefined, Vec::new()),
+                    crate::Value::Number(7.0)
+                );
+            }
+            _ => panic!("expected const accessor capture"),
+        }
+
+        let obj = crate::Value::object(std::collections::HashMap::new());
+        obj.set_property("k", crate::Value::Number(42.0));
+        let weak_cell = std::rc::Rc::new(std::cell::RefCell::new((obj.clone(), true)));
+        super::nest_capture(&mut out, 3, None, None, Some(weak_cell), true, true);
+        match out.get(&3) {
+            Some(crate::AotCapture::Accessors(getter, setter)) => {
+                assert_eq!(*setter, crate::Value::Undefined);
+                let derefed = getter.call(crate::Value::Undefined, Vec::new());
+                assert_eq!(derefed.get_property("k"), crate::Value::Number(42.0));
+            }
+            _ => panic!("expected weakened accessor capture"),
+        }
     }
 }
