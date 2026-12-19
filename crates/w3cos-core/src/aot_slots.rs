@@ -58,6 +58,105 @@ pub fn put_value(value: crate::Value, slot: &mut crate::Value) {
     *slot = value;
 }
 
+/// Initialize a non-escaping value-binding slot out of line.
+#[inline(never)]
+pub fn init_val_binding(value: crate::Value, slot: &mut Option<crate::Value>) {
+    *slot = Some(value);
+}
+
+/// Read an initialized non-escaping value-binding slot into a frame register
+/// out of line, returning a TDZ ReferenceError when uninitialized.
+#[inline(never)]
+pub fn load_val_binding(
+    slot: &Option<crate::Value>,
+    dst: &mut crate::Value,
+) -> Result<(), crate::Value> {
+    match slot {
+        Some(value) => {
+            *dst = value.clone();
+            Ok(())
+        }
+        None => Err(crate::intrinsics::reference_error(
+            "binding is not initialized",
+        )),
+    }
+}
+
+/// Update an initialized non-escaping value-binding slot out of line,
+/// returning a TDZ ReferenceError when uninitialized.
+#[inline(never)]
+pub fn store_val_binding(
+    value: crate::Value,
+    slot: &mut Option<crate::Value>,
+) -> Result<(), crate::Value> {
+    match slot {
+        Some(existing) => {
+            *existing = value;
+            Ok(())
+        }
+        None => Err(crate::intrinsics::reference_error(
+            "binding is not initialized",
+        )),
+    }
+}
+
+/// Read a captured or shared-cell binding into a frame register out of line.
+#[inline(never)]
+pub fn load_binding_slot(
+    getter: Option<&crate::Value>,
+    cell: Option<&std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>,
+    dst: &mut crate::Value,
+) -> Result<(), crate::Value> {
+    if let Some(getter) = getter {
+        let value = getter.call_slice_completion(crate::Value::Undefined, &[])?;
+        *dst = value;
+        Ok(())
+    } else if let Some(cell) = cell {
+        let binding = cell.borrow();
+        if binding.1 {
+            *dst = binding.0.clone();
+            Ok(())
+        } else {
+            Err(crate::intrinsics::reference_error(
+                "binding is not initialized",
+            ))
+        }
+    } else {
+        Err(crate::intrinsics::reference_error(
+            "binding is not initialized",
+        ))
+    }
+}
+
+/// Write a captured or shared-cell binding out of line.
+#[inline(never)]
+pub fn store_binding_slot(
+    value: crate::Value,
+    setter: Option<&crate::Value>,
+    cell: Option<&std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>,
+) -> Result<(), crate::Value> {
+    if let Some(setter) = setter {
+        if !setter.is_callable() {
+            return Err(crate::intrinsics::type_error(
+                "captured binding is immutable",
+            ));
+        }
+        setter.call_slice_completion(crate::Value::Undefined, std::slice::from_ref(&value))?;
+        Ok(())
+    } else if let Some(binding) = cell {
+        let mut binding = binding.borrow_mut();
+        if !binding.1 {
+            return Err(crate::intrinsics::reference_error(
+                "binding is not initialized",
+            ));
+        }
+        binding.0 = value;
+        Ok(())
+    } else {
+        Err(crate::intrinsics::reference_error("missing binding"))
+    }
+}
+
 /// Build the (getter, setter) accessor pair for a shared numeric capture cell
 /// out of line so every AOT function that unpacks AotCapture::Number reuses
 /// one pair of closure types instead of monomorphizing two per function.
@@ -227,5 +326,39 @@ mod tests {
             }
             _ => panic!("expected weakened accessor capture"),
         }
+    }
+
+    #[test]
+    fn binding_slot_helpers_enforce_tdz_immutability_and_updates() {
+        let mut slot = None;
+        let mut dst = crate::Value::Undefined;
+        assert!(super::load_val_binding(&slot, &mut dst).is_err());
+        assert!(super::store_val_binding(crate::Value::Number(1.0), &mut slot).is_err());
+
+        super::init_val_binding(crate::Value::Number(10.0), &mut slot);
+        assert!(super::load_val_binding(&slot, &mut dst).is_ok());
+        assert_eq!(dst, crate::Value::Number(10.0));
+        assert!(super::store_val_binding(crate::Value::Number(20.0), &mut slot).is_ok());
+        assert!(super::load_val_binding(&slot, &mut dst).is_ok());
+        assert_eq!(dst, crate::Value::Number(20.0));
+
+        let uninit = std::rc::Rc::new(std::cell::RefCell::new((crate::Value::Undefined, false)));
+        assert!(super::load_binding_slot(None, Some(&uninit), &mut dst).is_err());
+        assert!(super::store_binding_slot(crate::Value::Number(1.0), None, Some(&uninit)).is_err());
+        assert!(
+            super::store_binding_slot(
+                crate::Value::Number(1.0),
+                Some(&crate::Value::Undefined),
+                None
+            )
+            .is_err()
+        );
+
+        let cell = std::rc::Rc::new(std::cell::RefCell::new((crate::Value::Number(5.0), true)));
+        assert!(super::load_binding_slot(None, Some(&cell), &mut dst).is_ok());
+        assert_eq!(dst, crate::Value::Number(5.0));
+        assert!(super::store_binding_slot(crate::Value::Number(9.0), None, Some(&cell)).is_ok());
+        assert!(super::load_binding_slot(None, Some(&cell), &mut dst).is_ok());
+        assert_eq!(dst, crate::Value::Number(9.0));
     }
 }

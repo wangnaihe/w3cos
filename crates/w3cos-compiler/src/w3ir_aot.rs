@@ -6888,7 +6888,7 @@ fn emit_instruction(
             let slot = val_binding_slot(plan, binding.0).unwrap();
             let propagate = emit_exception_propagation(exception_target, mode, plan);
             format!(
-                "match &self.val_bindings[{slot}] {{ Some(__w3cos_value) => {{ w3cos_core::aot_slots::put_value(__w3cos_value.clone(), &mut self.registers[{}]); }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}",
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::load_val_binding(&self.val_bindings[{slot}], &mut self.registers[{}]) {{ {propagate} }}",
                 register(*dst)
             )
         }
@@ -6905,21 +6905,9 @@ fn emit_instruction(
             let getter = emit_capture_get(storage, binding.0);
             let cell = emit_binding_get(storage, binding.0);
             let propagate = emit_exception_propagation(exception_target, mode, plan);
-            let dst_store = format!(
-                "w3cos_core::aot_slots::put_value(__w3cos_value, &mut self.registers[{dst_reg}]);"
-            );
-            let local = format!(
-                "match {cell} {{ Some(cell) => {{ let binding = cell.borrow(); if binding.1 {{ w3cos_core::aot_slots::put_value(binding.0.clone(), &mut self.registers[{dst_reg}]); }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}"
-            );
-            if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
-                format!(
-                    "if let Some(getter) = {getter} {{ let __w3cos_value = getter.call_slice(w3cos_core::Value::Undefined, &[]); {dst_store} }} else {{ {local} }}"
-                )
-            } else {
-                format!(
-                    "if let Some(getter) = {getter} {{ match getter.call_slice_completion(w3cos_core::Value::Undefined, &[]) {{ Ok(__w3cos_value) => {{ {dst_store} }} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
-                )
-            }
+            format!(
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::load_binding_slot({getter}, {cell}, &mut self.registers[{dst_reg}]) {{ {propagate} }}"
+            )
         }
         Instruction::InitializeBinding { binding, value } if is_shared_number(binding.0) => {
             emit_shared_number_store(plan, binding.0, value.0)
@@ -6928,9 +6916,9 @@ fn emit_instruction(
             if val_binding_slot(plan, binding.0).is_some() =>
         {
             format!(
-                "self.val_bindings[{}] = Some({});",
-                val_binding_slot(plan, binding.0).unwrap(),
-                emit_boxed_value(plan, value.0)
+                "w3cos_core::aot_slots::init_val_binding({}, &mut self.val_bindings[{}]);",
+                emit_boxed_value(plan, value.0),
+                val_binding_slot(plan, binding.0).unwrap()
             )
         }
         Instruction::InitializeBinding { binding, value }
@@ -6957,7 +6945,7 @@ fn emit_instruction(
             let slot = val_binding_slot(plan, binding.0).unwrap();
             let propagate = emit_exception_propagation(exception_target, mode, plan);
             format!(
-                "let __w3cos_stored = {}; match &mut self.val_bindings[{slot}] {{ Some(__w3cos_slot) => {{ *__w3cos_slot = __w3cos_stored; }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}",
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::store_val_binding({}, &mut self.val_bindings[{slot}]) {{ {propagate} }}",
                 emit_boxed_value(plan, value.0)
             )
         }
@@ -6971,18 +6959,9 @@ fn emit_instruction(
             let cell = emit_binding_get(storage, binding.0);
             let value_expr = emit_boxed_value(plan, value.0);
             let propagate = emit_exception_propagation(exception_target, mode, plan);
-            let local = format!(
-                "if let Some(binding) = {cell} {{ let mut binding = binding.borrow_mut(); if !binding.1 {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} binding.0 = {value_expr}; }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"missing binding\"); {propagate} }}"
-            );
-            if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
-                format!(
-                    "if let Some(setter) = {setter} {{ if !setter.is_callable() {{ let __w3cos_exception = w3cos_core::intrinsics::type_error(\"captured binding is immutable\"); {propagate} }} let __w3cos_stored = {value_expr}; setter.call_slice(w3cos_core::Value::Undefined, std::slice::from_ref(&__w3cos_stored)); }} else {{ {local} }}"
-                )
-            } else {
-                format!(
-                    "if let Some(setter) = {setter} {{ if !setter.is_callable() {{ let __w3cos_exception = w3cos_core::intrinsics::type_error(\"captured binding is immutable\"); {propagate} }} let __w3cos_stored = {value_expr}; match setter.call_slice_completion(w3cos_core::Value::Undefined, std::slice::from_ref(&__w3cos_stored)) {{ Ok(_) => {{}} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
-                )
-            }
+            format!(
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::store_binding_slot({value_expr}, {setter}, {cell}) {{ {propagate} }}"
+            )
         }
         Instruction::RefreshBinding { binding }
             if num_binding_slot(plan, binding.0).is_some()
