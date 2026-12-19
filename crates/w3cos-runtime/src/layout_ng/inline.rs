@@ -3847,7 +3847,7 @@ fn has_relative_below(flat: &[FlatNodeInfo], index: usize) -> bool {
         .any(|node| node.style.position == Position::Relative)
 }
 
-/// W3COS_IFC_LINES_RETAIN=1 or verify (off by default): an IFC's line
+/// W3COS_IFC_LINES_RETAIN (on by default, =0 off, =verify): an IFC's line
 /// layout outlives the top-level pass that made it. It is found again by
 /// the subtree fingerprint of the retained layout cache, which names the
 /// IFC's content, styles, fonts, stylesheet and document (an edited IFC
@@ -3868,9 +3868,9 @@ fn lines_retain_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_IFC_LINES_RETAIN").ok().as_deref() {
-            Some("1") => 1,
+            Some("0") | Some("false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
