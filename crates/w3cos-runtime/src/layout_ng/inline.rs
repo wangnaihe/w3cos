@@ -2532,6 +2532,15 @@ fn lines_retain_active() -> bool {
     RETAINED_LINES_PASSES.with(|passes| passes.get() > 0)
 }
 
+/// Drop cross-pass retained IFC line layouts (e.g. on document reset),
+/// freeing the old document's fragments before the next document builds.
+pub(super) fn clear_retained_lines() {
+    RETAINED_LINES_DOC.with(|doc| doc.set(0));
+    RETAINED_LINES_PASSES.with(|passes| passes.set(0));
+    PASS0_LINES.with(|pass0| pass0.borrow_mut().1.clear());
+    RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
+}
+
 pub(super) fn clear_items() {
     LINES.with(|lines| lines.borrow_mut().clear());
     PASS0_LINES.with(|pass0| pass0.borrow_mut().1.clear());

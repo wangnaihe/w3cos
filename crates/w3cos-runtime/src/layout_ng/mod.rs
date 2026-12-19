@@ -1777,3 +1777,8 @@ pub(crate) fn verify(
 mod inline_tests;
 #[cfg(test)]
 mod tests;
+
+/// Drop cross-pass retained IFC line layouts when the document is reset.
+pub(crate) fn clear_retained_lines() {
+    inline::clear_retained_lines();
+}

@@ -156,6 +156,11 @@ impl Drop for PassGuard {
                 }
                 if top_level && super::inline::lines_retain_enabled() {
                     super::inline::note_lines_pass_end();
+                    PASS_SUBTREE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        slot.0 = 0;
+                        slot.1 = 0;
+                    });
                 }
                 if let Some(pass) = pass.as_ref()
                     && stats_enabled()
@@ -1044,21 +1049,25 @@ thread_local! {
     /// Subtree keys of the current pass's tree (without the parent's own
     /// input that the fingerprint mixes in), kept while the IFC line
     /// retention is on.
-    static PASS_SUBTREE: std::cell::RefCell<Option<(usize, usize, Vec<u64>)>> =
-        const { std::cell::RefCell::new(None) };
+    static PASS_SUBTREE: std::cell::RefCell<(usize, usize, Vec<u64>)> =
+        const { std::cell::RefCell::new((0, 0, Vec::new())) };
 }
 
 fn keep_pass_subtree(flat: &[FlatNodeInfo], subtree: &[u64], known_sub: &[bool]) {
     if !super::inline::lines_retain_enabled() || subtree.len() != flat.len() {
         return;
     }
-    let keys = subtree
-        .iter()
-        .zip(known_sub)
-        .map(|(&h, &ok)| if ok { h.max(1) } else { 0 })
-        .collect();
     PASS_SUBTREE.with(|slot| {
-        *slot.borrow_mut() = Some((flat.as_ptr() as usize, flat.len(), keys));
+        let mut slot = slot.borrow_mut();
+        slot.0 = flat.as_ptr() as usize;
+        slot.1 = flat.len();
+        slot.2.clear();
+        slot.2.extend(
+            subtree
+                .iter()
+                .zip(known_sub)
+                .map(|(&h, &ok)| if ok { h.max(1) } else { 0 }),
+        );
     });
 }
 
@@ -1067,15 +1076,12 @@ fn keep_pass_subtree(flat: &[FlatNodeInfo], subtree: &[u64], known_sub: &[bool])
 /// change when an ancestor is restyled (a container's width, say) while
 /// nothing in the subtree changes.
 pub(super) fn retained_subtree_key(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
-    // The pass computed fingerprints (else nothing is retained).
-    with_pass(flat, index, |pass| !pass.fp.is_empty()).filter(|&b| b)?;
     PASS_SUBTREE.with(|slot| {
         let slot = slot.borrow();
-        let (ptr, len, keys) = slot.as_ref()?;
-        if *ptr != flat.as_ptr() as usize || *len != flat.len() {
+        if slot.0 != flat.as_ptr() as usize || slot.1 != flat.len() {
             return None;
         }
-        keys.get(index).copied().filter(|&k| k != 0)
+        slot.2.get(index).copied().filter(|&k| k != 0)
     })
 }
 
