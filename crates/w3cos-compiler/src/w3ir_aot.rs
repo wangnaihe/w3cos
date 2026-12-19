@@ -2691,9 +2691,7 @@ fn generate_sync_function_with_factories_inner(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -2703,29 +2701,27 @@ fn generate_sync_function_with_factories_inner(
             // Only reachable in a Number-parameter entry: the caller passes
             // exactly `parameters.len()` Number values.
             number_parameter_initializers.push_str(&format!(
-                "    __w3cos_frame.num_bindings[{slot}] = __args.get({index}).map_or(f64::NAN, |value| value.to_number());\n"
+                "    __w3cos_frame.num_bindings[{slot}] = w3cos_core::aot_slots::arg_number(__args, {index});\n"
             ));
             continue;
         }
         if let Some(slot) = val_binding_slot(&plan, binding.0) {
             val_initializers.push_str(&format!(
-                "    val_bindings[{slot}] = Some(__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined));\n"
+                "    val_bindings[{slot}] = Some(w3cos_core::aot_slots::arg_value(__args, {index}));\n"
             ));
             continue;
         }
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -2733,7 +2729,7 @@ fn generate_sync_function_with_factories_inner(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -2744,7 +2740,7 @@ fn generate_sync_function_with_factories_inner(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
     let (num_cells_field, num_cells_local, num_cells_init) = emit_num_cells(&shared);
@@ -2788,7 +2784,7 @@ pub fn {rust_name}(
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-    {rust_name}__result(__this, __args, __captures).unwrap_or_else(|__w3cos_exception| w3cos_core::throw_value(__w3cos_exception))
+    w3cos_core::aot_slots::unwrap_or_throw({rust_name}__result(__this, __args, __captures))
 }}
 "#,
         fast_prefix_result = fast_prefix.replace(
@@ -2867,9 +2863,7 @@ fn generate_async_function_with_factories(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -2877,16 +2871,14 @@ fn generate_async_function_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -2894,7 +2886,7 @@ fn generate_async_function_with_factories(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -2903,7 +2895,7 @@ fn generate_async_function_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
 
@@ -3172,9 +3164,7 @@ fn generate_generator_with_factories(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -3182,16 +3172,14 @@ fn generate_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -3199,7 +3187,7 @@ fn generate_generator_with_factories(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -3208,7 +3196,7 @@ fn generate_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
 
@@ -3485,9 +3473,7 @@ fn generate_async_generator_with_factories(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -3495,16 +3481,14 @@ fn generate_async_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -3512,7 +3496,7 @@ fn generate_async_generator_with_factories(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -3521,7 +3505,7 @@ fn generate_async_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
 

@@ -4026,7 +4026,9 @@ export const readSize = ({height: h, width: w = 10}) => h + w;"#,
         );
         assert!(
             code.contains("synchronous function identity compiled from W3IR")
-                && code.contains("__args.get(0).cloned()")
+                && (code.contains("__args.get(0).cloned()")
+                    || code.contains("arg_value(__args, 0)")
+                    || code.contains("new_arg_binding_cell(__args, 0)"))
                 && code.contains("identity_set(value: w3cos_core::Value)"),
             "top-level arrows should lower to callable W3IR functions: {code}"
         );
