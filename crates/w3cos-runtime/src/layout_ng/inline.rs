@@ -2494,6 +2494,7 @@ pub(super) fn retire_items() {
 
 pub(super) fn clear_items() {
     LINES.with(|lines| lines.borrow_mut().clear());
+    RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
     ITEMS.with(|items| *items.borrow_mut() = Default::default());
 }
 
@@ -3696,8 +3697,14 @@ fn layout_lines(
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<(InlineResult, bool)> {
+    let retain = lines_retain_mode();
     let key = if floats.is_none() && space.line_clamp.is_none() {
-        super::cache::retained_fp(flat, index).map(|fp| {
+        let fp = if retain != 0 {
+            super::cache::retained_subtree_key(flat, index)
+        } else {
+            super::cache::retained_fp(flat, index)
+        };
+        fp.map(|fp| {
             (
                 flat.as_ptr() as usize,
                 flat.len(),
@@ -3714,10 +3721,25 @@ fn layout_lines(
     {
         return Some(hit);
     }
+    let retain = lines_retain_mode();
+    // Only without floats: their line opportunities depend on the
+    // exclusion space, which the fingerprint does not name.
+    if let (true, Some((_, _, fp, _, width))) = (retain != 0 && floats.is_none(), key)
+        && let Some(hit) = retained_lines_get(fp, width, index, quirks_mode(flat))
+    {
+        if retain == 2 {
+            let fresh = layout_lines_uncached(flat, index, space, floats)?;
+            let has_relative = has_relative_below(flat, index);
+            verify_retained_lines(index, &hit, &(fresh.clone(), has_relative));
+            ifc_lines_retain_hit();
+            return Some((fresh, has_relative));
+        }
+        ifc_lines_retain_hit();
+        LINES_RETAIN_HITS.with(|hits| hits.set(hits.get() + 1));
+        return Some(hit);
+    }
     let result = layout_lines_uncached(flat, index, space, floats)?;
-    let has_relative = flat[index + 1..flat[index].subtree_end.max(index + 1).min(flat.len())]
-        .iter()
-        .any(|node| node.style.position == Position::Relative);
+    let has_relative = has_relative_below(flat, index);
     fn holds_atomic(flat: &[FlatNodeInfo], children: &[(f32, f32, BoxFragment)]) -> bool {
         children.iter().any(|(_, _, fragment)| {
             is_atomic_inline(flat, fragment.index) || holds_atomic(flat, &fragment.children)
@@ -3733,8 +3755,190 @@ fn layout_lines(
             }
             lines.insert(key, (result.clone(), has_relative));
         });
+        if retain != 0 && floats.is_none() {
+            let (_, _, fp, _, width) = key;
+            retained_lines_put(fp, width, index, quirks_mode(flat), &result, has_relative);
+        }
     }
     Some((result, has_relative))
+}
+
+fn has_relative_below(flat: &[FlatNodeInfo], index: usize) -> bool {
+    flat[index + 1..flat[index].subtree_end.max(index + 1).min(flat.len())]
+        .iter()
+        .any(|node| node.style.position == Position::Relative)
+}
+
+/// W3COS_IFC_LINES_RETAIN=1 or verify (off by default): an IFC's line
+/// layout outlives the top-level pass that made it. It is found again by
+/// the subtree fingerprint of the retained layout cache, which names the
+/// IFC's content, styles, fonts, stylesheet and document (an edited IFC
+/// misses), plus the available inline size and the quirks mode. Blink keeps
+/// the last NGLayoutResult, line boxes included, on the LayoutBox until it
+/// needs layout again, so a resize back to an earlier width can reuse the
+/// lines laid out at that width. At most RETAINED_LINES_WIDTHS widths are
+/// kept per IFC and RETAINED_LINES_MAX IFCs in all.
+pub(super) fn lines_retain_enabled() -> bool {
+    lines_retain_mode() != 0
+}
+
+fn lines_retain_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = LINES_RETAIN_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_IFC_LINES_RETAIN").ok().as_deref() {
+            Some("1") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static LINES_RETAIN_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+const RETAINED_LINES_WIDTHS: usize = 4;
+const RETAINED_LINES_MAX: usize = 1 << 14;
+
+struct RetainedLines {
+    /// The IFC's flat index when the result was made.
+    base: usize,
+    width: u32,
+    quirks: bool,
+    result: InlineResult,
+    has_relative: bool,
+}
+
+thread_local! {
+    static RETAINED_LINES: std::cell::RefCell<w3cos_std::fxhash::FxHashMap<u64, Vec<RetainedLines>>> =
+        Default::default();
+    pub(super) static RETAINED_LINES_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static LINES_RETAIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Called once per retained hit (and per verified hit), so a profile can
+/// count hits.
+#[inline(never)]
+fn ifc_lines_retain_hit() {}
+
+/// Indices inside a line layout are flat indices of its tree; the same
+/// subtree laid out delta slots away moves every index by delta.
+fn shift_inline_indices(result: &mut InlineResult, delta: isize) {
+    fn walk(children: &mut super::FragmentChildren, delta: isize) {
+        for (_, _, fragment) in children.iter_mut() {
+            fragment.index = (fragment.index as isize + delta) as usize;
+            walk(&mut fragment.children, delta);
+        }
+    }
+    if delta != 0 {
+        walk(&mut result.children, delta);
+    }
+}
+
+fn retained_lines_get(
+    fp: u64,
+    width: u32,
+    index: usize,
+    quirks: bool,
+) -> Option<(InlineResult, bool)> {
+    RETAINED_LINES.with(|lines| {
+        let lines = lines.borrow();
+        let entry = lines
+            .get(&fp)?
+            .iter()
+            .find(|entry| entry.width == width && entry.quirks == quirks)?;
+        let mut result = entry.result.clone();
+        shift_inline_indices(&mut result, index as isize - entry.base as isize);
+        Some((result, entry.has_relative))
+    })
+}
+
+fn retained_lines_put(
+    fp: u64,
+    width: u32,
+    index: usize,
+    quirks: bool,
+    result: &InlineResult,
+    has_relative: bool,
+) {
+    RETAINED_LINES.with(|lines| {
+        let mut lines = lines.borrow_mut();
+        if lines.len() >= RETAINED_LINES_MAX && !lines.contains_key(&fp) {
+            lines.clear();
+        }
+        let entries = lines.entry(fp).or_default();
+        if let Some(entry) = entries
+            .iter_mut()
+            .find(|entry| entry.width == width && entry.quirks == quirks)
+        {
+            entry.base = index;
+            entry.result = result.clone();
+            entry.has_relative = has_relative;
+            return;
+        }
+        if entries.len() >= RETAINED_LINES_WIDTHS {
+            entries.remove(0);
+        }
+        entries.push(RetainedLines {
+            base: index,
+            width,
+            quirks,
+            result: result.clone(),
+            has_relative,
+        });
+    });
+}
+
+/// Debug prints floats by value, so -0.0 and 0.0 would compare equal;
+/// compare their bits instead.
+fn inline_result_bits(r: &InlineResult) -> String {
+    fn walk(children: &super::FragmentChildren, out: &mut String) {
+        use std::fmt::Write as _;
+        for (x, y, fragment) in children.iter() {
+            let _ = write!(
+                out,
+                "({:x},{:x},{}:{:?}:{:?}:{}:{}:{:?})",
+                x.to_bits(),
+                y.to_bits(),
+                fragment.index,
+                fragment.text_range,
+                fragment.ellipsis,
+                fragment.width.to_bits(),
+                fragment.height.to_bits(),
+                fragment.vertical
+            );
+            walk(&fragment.children, out);
+        }
+    }
+    let mut out = format!(
+        "{:x} {:?} {:?} {:x} {}",
+        r.height.to_bits(),
+        r.last_baseline,
+        r.first_baseline,
+        r.max_line_width.to_bits(),
+        r.lines_used
+    );
+    walk(&r.children, &mut out);
+    out
+}
+
+fn verify_retained_lines(index: usize, hit: &(InlineResult, bool), fresh: &(InlineResult, bool)) {
+    let (a, b) = (inline_result_bits(&hit.0), inline_result_bits(&fresh.0));
+    if a != b || hit.1 != fresh.1 {
+        RETAINED_LINES_MISMATCHES.with(|count| count.set(count.get() + 1));
+        eprintln!(
+            "[ifc-lines-retain] verify mismatch at box #{index}: retained {a} relative {} fresh {b} relative {}",
+            hit.1, fresh.1
+        );
+    } else {
+        w3cos_dom::verify_hit!("W3COS_IFC_LINES_RETAIN");
+    }
 }
 
 fn layout_lines_uncached(

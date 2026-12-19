@@ -3229,3 +3229,120 @@ fn text_objects_pieces_match_word_boxes() {
     assert!(words.iter().any(|rect| rect.y > 0.0), "the run wraps");
     assert_eq!(pieces, words);
 }
+
+/// W3COS_IFC_LINES_RETAIN: line layouts kept across passes give exactly the
+/// fresh layout, across a width cycle (1000 -> 800 -> 1000), after the tree
+/// shifts the IFCs down, and miss after a text or style edit.
+#[test]
+fn ifc_lines_retain_matches_fresh_layout() {
+    use crate::html_parser_host::InertParserScriptHost;
+    use crate::html_parser_state::StreamingDocumentParser;
+    use std::rc::Rc;
+
+    let mut html = String::from(
+        r#"<!DOCTYPE html><body style="margin:0"><div id="lead"></div><div id="chat" style="width:1000px">"#,
+    );
+    for i in 0..12 {
+        html.push_str(&format!(
+            r#"<div style="margin:4px 0"><span>message {i} the layout engine paints a frame when text changes and every box moves to its new line position while glyphs keep their shape</span></div>"#
+        ));
+    }
+    html.push_str("</div></body>");
+    let parse = |html: &str| {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        let mut parser = StreamingDocumentParser::new_with_script_host(
+            Rc::new(InertParserScriptHost),
+            "http://localhost/ifc-lines.html",
+        )
+        .expect("parser");
+        parser.write(html).expect("html");
+        parser.finish().expect("finish");
+    };
+    let id = |name: &str| crate::dom::get_element_by_id(name).expect("element");
+    // Lay out with the kept layout results dropped, so every step lays its
+    // IFCs out again and reaches the kept line layouts (the kept layout
+    // results of a flush would otherwise answer the step).
+    let layout = || {
+        cache::forget_retained_layouts_for_test();
+        let tree = crate::dom::to_component_tree();
+        let flat = pre_flatten(&tree);
+        layout_tree_with_text(&tree, &flat, 1280.0, 720.0).expect("ng")
+    };
+    let hits = || inline::LINES_RETAIN_HITS.with(std::cell::Cell::get);
+    let run = |mode: u8| {
+        inline::LINES_RETAIN_OVERRIDE.with(|m| m.set(Some(mode)));
+        parse(&html);
+        cache::clear_retained();
+        inline::LINES_RETAIN_HITS.with(|h| h.set(0));
+        let chat = id("chat");
+        let lead = id("lead");
+        let mut out = Vec::new();
+        let mut hit_counts = Vec::new();
+        let mut step = |f: &dyn Fn()| {
+            f();
+            let before = hits();
+            let r = layout();
+            out.push(r);
+            hit_counts.push(hits() - before);
+        };
+        step(&|| {});
+        step(&|| {
+            crate::dom::set_style_property(chat, "width", "800px");
+            crate::incremental_layout::flush();
+        });
+        step(&|| {
+            crate::dom::set_style_property(chat, "width", "1000px");
+            crate::incremental_layout::flush();
+        });
+        step(&|| {
+            crate::dom::set_style_property(chat, "width", "800px");
+            crate::incremental_layout::flush();
+        });
+        // Shift every IFC down by inserting blocks before the chat.
+        step(&|| {
+            crate::dom::with_document_mut(|document| {
+                let lead = w3cos_dom::NodeId::from_u32(lead);
+                for _ in 0..3 {
+                    let div = document.create_element("div");
+                    let text = document.create_text_node("lead");
+                    document.append_child(div.id, text.id);
+                    document.append_child(lead, div.id);
+                }
+            });
+        });
+        // Style edit: the edited IFCs must lay out afresh.
+        step(&|| {
+            crate::dom::set_style_property(chat, "font-size", "24px");
+            crate::incremental_layout::flush();
+        });
+        step(&|| {
+            crate::dom::set_style_property(chat, "width", "1000px");
+            crate::incremental_layout::flush();
+        });
+        inline::LINES_RETAIN_OVERRIDE.with(|m| m.set(None));
+        (out, hit_counts)
+    };
+    let off = run(0);
+    let on = run(1);
+    let verify = run(2);
+    assert_eq!(off.0, on.0, "retained line layouts match fresh ones");
+    assert_eq!(off.0, verify.0, "verify mode matches");
+    assert_eq!(
+        inline::RETAINED_LINES_MISMATCHES.with(std::cell::Cell::get),
+        0,
+        "verify mismatches"
+    );
+    assert!(
+        off.1.iter().all(|&h| h == 0),
+        "off mode keeps nothing: {:?}",
+        off.1
+    );
+    assert!(on.1[2] > 0, "back at 1000px hits: {:?}", on.1);
+    assert!(on.1[3] > 0, "back at 800px hits: {:?}", on.1);
+    assert!(on.1[4] > 0, "shifted IFCs hit: {:?}", on.1);
+    assert_ne!(off.0[1], off.0[2], "the width change rewraps");
+    assert_ne!(off.0[4], off.0[5], "the font-size edit changes the layout");
+    crate::dom::reset_document();
+}

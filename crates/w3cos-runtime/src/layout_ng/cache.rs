@@ -1037,6 +1037,45 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     (block, inline, grid)
 }
 
+thread_local! {
+    /// Subtree keys of the current pass's tree (without the parent's own
+    /// input that the fingerprint mixes in), kept while the IFC line
+    /// retention is on.
+    static PASS_SUBTREE: std::cell::RefCell<Option<(usize, usize, Vec<u64>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn keep_pass_subtree(flat: &[FlatNodeInfo], subtree: &[u64], known_sub: &[bool]) {
+    if !super::inline::lines_retain_enabled() || subtree.len() != flat.len() {
+        return;
+    }
+    let keys = subtree
+        .iter()
+        .zip(known_sub)
+        .map(|(&h, &ok)| if ok { h.max(1) } else { 0 })
+        .collect();
+    PASS_SUBTREE.with(|slot| {
+        *slot.borrow_mut() = Some((flat.as_ptr() as usize, flat.len(), keys));
+    });
+}
+
+/// The subtree key of `index` (its own inputs and those below it, not its
+/// parent's), if it is retainable. Unlike the fingerprint it does not
+/// change when an ancestor is restyled (a container's width, say) while
+/// nothing in the subtree changes.
+pub(super) fn retained_subtree_key(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
+    // The pass computed fingerprints (else nothing is retained).
+    with_pass(flat, index, |pass| !pass.fp.is_empty()).filter(|&b| b)?;
+    PASS_SUBTREE.with(|slot| {
+        let slot = slot.borrow();
+        let (ptr, len, keys) = slot.as_ref()?;
+        if *ptr != flat.as_ptr() as usize || *len != flat.len() {
+            return None;
+        }
+        keys.get(index).copied().filter(|&k| k != 0)
+    })
+}
+
 /// The fingerprint of `index`'s subtree inputs in this top-level pass, if
 /// it has one (for inputs kept across flushes outside this module).
 pub(super) fn retained_fp(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
@@ -1191,6 +1230,13 @@ fn retain(pass: &mut Pass) {
 /// Past this many retained entries a small pass replaces them instead of
 /// adding to them (bounds what unused entries can hold on to).
 const RETAINED_MERGE_MAX: usize = 1 << 18;
+
+/// Test helper: drop the kept layout results only, so the next layout lays
+/// its boxes out again while kept IFC line layouts stay.
+#[cfg(test)]
+pub(super) fn forget_retained_layouts_for_test() {
+    RETAINED.with(|retained| retained.borrow_mut().layouts.clear());
+}
 
 /// Drop every retained result.
 #[allow(dead_code)]
@@ -1372,6 +1418,7 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
                 // only the restyled nodes' styles patched in place.
                 let fp = patch_fingerprints(flat, m, &ids, salt, &revision);
                 publish_subtree_keys(flat, &m.subtree, &m.known_sub);
+                keep_pass_subtree(flat, &m.subtree, &m.known_sub);
                 m.epoch = h.epoch;
                 RESTYLED.with(|ids| ids.borrow_mut().clear());
                 let memo = memo.take();
@@ -1446,6 +1493,7 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
         }
         let (subtree, known_sub, fp) = subtree_fingerprints(flat, &own, known);
         publish_subtree_keys(flat, &subtree, &known_sub);
+        keep_pass_subtree(flat, &subtree, &known_sub);
         if keep {
             RESTYLED.with(|ids| ids.borrow_mut().clear());
             if box_tree_enabled() {
