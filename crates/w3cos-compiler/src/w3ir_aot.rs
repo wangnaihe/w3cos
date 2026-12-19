@@ -367,12 +367,12 @@ fn emit_number_bump_prefix(function: &Function) -> String {
 fn emit_shared_number_load(plan: &EscapePlan, dst: u32, binding: u32) -> String {
     if let Some(slot) = num_slot(plan, dst) {
         format!(
-            "self.num_regs[{slot}] = self.num_cells.get(&{binding}).and_then(|cell| cell.get()).unwrap_or(f64::NAN);"
+            "self.num_regs[{slot}] = w3cos_core::aot_slots::num_cell_get(&self.num_cells, {binding}).unwrap_or(f64::NAN);"
         )
     } else {
         let register = val_index(plan, dst);
         format!(
-            "self.registers[{register}] = match self.num_cells.get(&{binding}).and_then(|cell| cell.get()) {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }};"
+            "self.registers[{register}] = match w3cos_core::aot_slots::num_cell_get(&self.num_cells, {binding}) {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }};"
         )
     }
 }
@@ -556,6 +556,9 @@ fn promoted_binding_leaks(code: &str, plan: &EscapePlan, storage: SlotStorage) -
             patterns.push(format!(" bindings[{index}]"));
             patterns.push(format!("capture_getters.get({index})"));
             patterns.push(format!("capture_setters.get({index})"));
+            patterns.push(format!("&self.bindings, {index})"));
+            patterns.push(format!("&self.capture_getters, {index})"));
+            patterns.push(format!("&self.capture_setters, {index})"));
         }
         patterns
             .iter()
@@ -1879,7 +1882,7 @@ fn emit_capture_get(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_getters.get({index}).and_then(|slot| slot.as_ref())")
+            format!("w3cos_core::aot_slots::slot_ref(&self.capture_getters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_getters.get(&{id})"),
     }
@@ -1889,7 +1892,7 @@ fn emit_capture_get_cloned(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_getters.get({index}).and_then(|slot| slot.clone())")
+            format!("w3cos_core::aot_slots::slot_cloned(&self.capture_getters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_getters.get(&{id}).cloned()"),
     }
@@ -1899,7 +1902,7 @@ fn emit_capture_setter_get(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_setters.get({index}).and_then(|slot| slot.as_ref())")
+            format!("w3cos_core::aot_slots::slot_ref(&self.capture_setters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_setters.get(&{id})"),
     }
@@ -1909,7 +1912,7 @@ fn emit_capture_setter_get_cloned(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_setters.get({index}).and_then(|slot| slot.clone())")
+            format!("w3cos_core::aot_slots::slot_cloned(&self.capture_setters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_setters.get(&{id}).cloned()"),
     }
@@ -1919,7 +1922,7 @@ fn emit_binding_get(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.bindings.get({index}).and_then(|slot| slot.as_ref())")
+            format!("w3cos_core::aot_slots::binding_ref(&self.bindings, {index})")
         }
         SlotStorage::Map(_) => format!("self.bindings.get(&{id})"),
     }
@@ -1929,7 +1932,7 @@ fn emit_binding_get_cloned(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.bindings.get({index}).and_then(|slot| slot.clone())")
+            format!("w3cos_core::aot_slots::binding_cloned(&self.bindings, {index})")
         }
         SlotStorage::Map(_) => format!("self.bindings.get(&{id}).cloned()"),
     }
@@ -5461,7 +5464,9 @@ fn binding_number_expr(plan: &EscapePlan, binding: u32) -> String {
     if let Some(slot) = num_binding_slot(plan, binding) {
         format!("self.num_bindings[{slot}]")
     } else if is_shared_number(binding) {
-        format!("self.num_cells.get(&{binding}).and_then(|cell| cell.get()).unwrap_or(f64::NAN)")
+        format!(
+            "w3cos_core::aot_slots::num_cell_get(&self.num_cells, {binding}).unwrap_or(f64::NAN)"
+        )
     } else {
         format!("({}).to_number()", stable_binding_expr(binding))
     }
