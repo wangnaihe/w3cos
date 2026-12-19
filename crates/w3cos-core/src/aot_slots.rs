@@ -734,6 +734,68 @@ pub fn require_runtime_export(specifier: &str, imported: &str) -> crate::Value {
         .read()
 }
 
+/// Wrap a zero-argument getter function pointer in a JS [crate::Value] out of line.
+///
+/// Coercing non-capturing getters (`fn() -> Value`) through one non-generic helper
+/// avoids per-site `Value::function::<F>` / `Rc<dyn Fn>` / vtable monomorphizations.
+#[inline(never)]
+pub fn getter_fn(f: fn() -> crate::Value) -> crate::Value {
+    crate::Value::function(move |_, _| f())
+}
+
+/// Wrap a single-value setter function pointer in a JS [crate::Value] out of line.
+#[inline(never)]
+pub fn setter_fn(f: fn(crate::Value) -> crate::Value) -> crate::Value {
+    crate::Value::function(move |_, arguments| {
+        f(arguments
+            .first()
+            .cloned()
+            .unwrap_or(crate::Value::Undefined))
+    })
+}
+
+/// Wrap an args-only function pointer in a JS [crate::Value] out of line.
+#[inline(never)]
+pub fn args_fn(f: fn(Vec<crate::Value>) -> crate::Value) -> crate::Value {
+    crate::Value::function(move |_, arguments| f(arguments))
+}
+
+/// Wrap a `(this, args)` function pointer in a JS [crate::Value] out of line.
+#[inline(never)]
+pub fn call_fn(f: fn(crate::Value, Vec<crate::Value>) -> crate::Value) -> crate::Value {
+    crate::Value::function(move |this, arguments| f(this, arguments))
+}
+
+/// Wrap a `(this, args)` function pointer and tag its AOT code entry out of line.
+#[inline(never)]
+pub fn call_fn_with_code_entry(
+    f: fn(crate::Value, Vec<crate::Value>) -> crate::Value,
+    code_entry: usize,
+) -> crate::Value {
+    let wrapper = call_fn(f);
+    if let Some(func) = wrapper.as_function() {
+        func.set_code_entry(code_entry);
+    }
+    wrapper
+}
+
+/// Set a JS function value's `name` and `length` metadata out of line and return it.
+#[inline(never)]
+pub fn set_fn_name_length(value: crate::Value, name: &'static str, length: u32) -> crate::Value {
+    if let Some(func) = value.as_function() {
+        func.set_name_and_length(name, length);
+    }
+    value
+}
+
+/// Set `name` and `length` metadata on a function stored in a register slot out of line.
+#[inline(never)]
+pub fn set_slot_fn_name_length(slot: &crate::Value, name: &'static str, length: u32) {
+    if let Some(func) = slot.as_function() {
+        func.set_name_and_length(name, length);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -1048,5 +1110,62 @@ mod tests {
         );
         assert_eq!(dg.get_property("suspension"), crate::Value::Number(6.0));
         assert_eq!(dg.get_property("action"), crate::Value::Number(1.0));
+    }
+
+    #[test]
+    fn function_wrapper_and_metadata_helpers_preserve_semantics() {
+        fn get_seven() -> crate::Value {
+            crate::Value::Number(7.0)
+        }
+        fn echo_one(v: crate::Value) -> crate::Value {
+            v
+        }
+        fn count_args(args: Vec<crate::Value>) -> crate::Value {
+            crate::Value::Number(args.len() as f64)
+        }
+        fn add_this(this: crate::Value, args: Vec<crate::Value>) -> crate::Value {
+            let a = this.to_number();
+            let b = args.first().map(|v| v.to_number()).unwrap_or(0.0);
+            crate::Value::Number(a + b)
+        }
+
+        let g = super::getter_fn(get_seven);
+        assert_eq!(
+            g.call(crate::Value::Undefined, vec![]),
+            crate::Value::Number(7.0)
+        );
+
+        let s = super::setter_fn(echo_one);
+        assert_eq!(
+            s.call(crate::Value::Undefined, vec![crate::Value::Number(9.0)]),
+            crate::Value::Number(9.0)
+        );
+        assert_eq!(
+            s.call(crate::Value::Undefined, vec![]),
+            crate::Value::Undefined
+        );
+
+        let a = super::args_fn(count_args);
+        assert_eq!(
+            a.call(
+                crate::Value::Undefined,
+                vec![crate::Value::Number(1.0), crate::Value::Number(2.0)]
+            ),
+            crate::Value::Number(2.0)
+        );
+
+        let c = super::call_fn_with_code_entry(add_this, 1234);
+        let c = super::set_fn_name_length(c, "add", 1);
+        assert_eq!(c.get_property("name"), crate::Value::string("add"));
+        assert_eq!(c.get_property("length"), crate::Value::Number(1.0));
+        assert_eq!(
+            c.call(crate::Value::Number(3.0), vec![crate::Value::Number(4.0)]),
+            crate::Value::Number(7.0)
+        );
+
+        let c2 = super::call_fn(add_this);
+        super::set_slot_fn_name_length(&c2, "slot_add", 2);
+        assert_eq!(c2.get_property("name"), crate::Value::string("slot_add"));
+        assert_eq!(c2.get_property("length"), crate::Value::Number(2.0));
     }
 }

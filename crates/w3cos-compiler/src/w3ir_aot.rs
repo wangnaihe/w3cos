@@ -2370,7 +2370,7 @@ fn emit_closure_name_and_length(nested: FunctionId, dst: usize) -> String {
             .get(&nested)
             .map(|(name, length)| {
                 format!(
-                    " if let Some(__w3cos_f) = self.registers[{dst}].as_function() {{ __w3cos_f.set_name_and_length({name:?}, {length}); }}"
+                    " w3cos_core::aot_slots::set_slot_fn_name_length(&self.registers[{dst}], {name:?}, {length});"
                 )
             })
             .unwrap_or_default()
