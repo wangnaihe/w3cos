@@ -269,6 +269,116 @@ pub fn nest_capture(
     }
 }
 
+/// Populate dense/inline binding and capture accessor slices from a closure's
+/// capture map out of line.
+///
+/// Outlining the capture-unpacking loop avoids emitting a per-function loop,
+/// AotCapture match, and Rc/Value clone + drop glue in every generated
+/// Frame::new.
+#[inline(never)]
+pub fn init_captures_dense(
+    captures: &crate::AotCaptureMap,
+    bindings: &mut [Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>],
+    capture_getters: &mut [Option<crate::Value>],
+    capture_setters: &mut [Option<crate::Value>],
+) {
+    for (binding, capture) in captures.iter() {
+        let index = *binding as usize;
+        match capture {
+            crate::AotCapture::Accessors(getter, setter) => {
+                if let Some(slot) = capture_getters.get_mut(index) {
+                    *slot = Some(getter.clone());
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(setter.clone());
+                }
+            }
+            crate::AotCapture::Cell(cell) => {
+                if let Some(slot) = bindings.get_mut(index) {
+                    *slot = Some(std::rc::Rc::clone(cell));
+                }
+            }
+            crate::AotCapture::Number(cell) => {
+                let (getter, setter) = number_capture_accessors(cell);
+                if let Some(slot) = capture_getters.get_mut(index) {
+                    *slot = Some(getter);
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(setter);
+                }
+            }
+        }
+    }
+}
+
+/// Populate packed inline binding and capture accessor slices from a closure's
+/// capture map using a compact ids table out of line.
+#[inline(never)]
+pub fn init_captures_packed(
+    captures: &crate::AotCaptureMap,
+    ids: &[u32],
+    bindings: &mut [Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>],
+    capture_getters: &mut [Option<crate::Value>],
+    capture_setters: &mut [Option<crate::Value>],
+) {
+    for (binding, capture) in captures.iter() {
+        let Some(index) = ids.iter().position(|id| id == binding) else {
+            continue;
+        };
+        match capture {
+            crate::AotCapture::Accessors(getter, setter) => {
+                if let Some(slot) = capture_getters.get_mut(index) {
+                    *slot = Some(getter.clone());
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(setter.clone());
+                }
+            }
+            crate::AotCapture::Cell(cell) => {
+                if let Some(slot) = bindings.get_mut(index) {
+                    *slot = Some(std::rc::Rc::clone(cell));
+                }
+            }
+            crate::AotCapture::Number(cell) => {
+                let (getter, setter) = number_capture_accessors(cell);
+                if let Some(slot) = capture_getters.get_mut(index) {
+                    *slot = Some(getter);
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(setter);
+                }
+            }
+        }
+    }
+}
+
+/// Populate sparse binding and capture accessor tables from a closure's
+/// capture map out of line.
+#[inline(never)]
+pub fn init_captures_sparse(
+    captures: &crate::AotCaptureMap,
+    bindings: &mut SparseSlots<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>,
+    capture_getters: &mut SparseSlots<crate::Value>,
+    capture_setters: &mut SparseSlots<crate::Value>,
+) {
+    for (binding, capture) in captures.iter() {
+        match capture {
+            crate::AotCapture::Accessors(getter, setter) => {
+                capture_getters.insert(*binding, getter.clone());
+                capture_setters.insert(*binding, setter.clone());
+            }
+            crate::AotCapture::Cell(cell) => {
+                bindings.insert(*binding, std::rc::Rc::clone(cell));
+            }
+            crate::AotCapture::Number(cell) => {
+                let (getter, setter) = number_capture_accessors(cell);
+                capture_getters.insert(*binding, getter);
+                capture_setters.insert(*binding, setter);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -360,5 +470,68 @@ mod tests {
         assert!(super::store_binding_slot(crate::Value::Number(9.0), None, Some(&cell)).is_ok());
         assert!(super::load_binding_slot(None, Some(&cell), &mut dst).is_ok());
         assert_eq!(dst, crate::Value::Number(9.0));
+    }
+
+    #[test]
+    fn init_captures_helpers_unpack_dense_packed_and_sparse() {
+        let cell = std::rc::Rc::new(std::cell::RefCell::new((crate::Value::Number(11.0), true)));
+        let num_cell = std::rc::Rc::new(std::cell::Cell::new(Some(3.5)));
+        let getter = crate::Value::function(|_, _| crate::Value::Number(99.0));
+        let setter = crate::Value::Undefined;
+        let mut captures = crate::AotCaptureMap::new();
+        captures.insert(0, crate::AotCapture::Cell(std::rc::Rc::clone(&cell)));
+        captures.insert(2, crate::AotCapture::Accessors(getter, setter));
+        captures.insert(5, crate::AotCapture::Number(std::rc::Rc::clone(&num_cell)));
+
+        // Dense
+        let mut d_bindings = [const { None }; 6];
+        let mut d_getters = [const { None }; 6];
+        let mut d_setters = [const { None }; 6];
+        super::init_captures_dense(&captures, &mut d_bindings, &mut d_getters, &mut d_setters);
+        assert!(d_bindings[0].is_some());
+        assert!(d_getters[2].is_some());
+        assert_eq!(
+            d_getters[5]
+                .as_ref()
+                .unwrap()
+                .call(crate::Value::Undefined, Vec::new()),
+            crate::Value::Number(3.5)
+        );
+
+        // Packed
+        let mut p_bindings = [const { None }; 3];
+        let mut p_getters = [const { None }; 3];
+        let mut p_setters = [const { None }; 3];
+        super::init_captures_packed(
+            &captures,
+            &[0, 2, 5],
+            &mut p_bindings,
+            &mut p_getters,
+            &mut p_setters,
+        );
+        assert!(p_bindings[0].is_some());
+        assert!(p_getters[1].is_some());
+        assert_eq!(
+            p_getters[2]
+                .as_ref()
+                .unwrap()
+                .call(crate::Value::Undefined, Vec::new()),
+            crate::Value::Number(3.5)
+        );
+
+        // Sparse
+        let mut s_bindings = SparseSlots::new(&[0, 2, 5]);
+        let mut s_getters = SparseSlots::new(&[0, 2, 5]);
+        let mut s_setters = SparseSlots::new(&[0, 2, 5]);
+        super::init_captures_sparse(&captures, &mut s_bindings, &mut s_getters, &mut s_setters);
+        assert!(s_bindings.get(&0).is_some());
+        assert!(s_getters.get(&2).is_some());
+        assert_eq!(
+            s_getters
+                .get(&5)
+                .unwrap()
+                .call(crate::Value::Undefined, Vec::new()),
+            crate::Value::Number(3.5)
+        );
     }
 }
