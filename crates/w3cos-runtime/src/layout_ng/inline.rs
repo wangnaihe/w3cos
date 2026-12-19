@@ -2492,6 +2492,19 @@ pub(super) fn retire_items() {
     });
 }
 
+/// The document whose IFC line layouts `RETAINED_LINES` holds. A new
+/// document (every cold build) cannot reuse them: its fingerprints carry
+/// its serial, so the previous document's entries are only dead weight
+/// (held fragment allocations, a larger map).
+pub(super) fn note_lines_document(serial: u64) {
+    RETAINED_LINES_DOC.with(|doc| {
+        if doc.get() != serial {
+            doc.set(serial);
+            RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
+        }
+    });
+}
+
 pub(super) fn clear_items() {
     LINES.with(|lines| lines.borrow_mut().clear());
     RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
@@ -3701,6 +3714,7 @@ fn layout_lines(
     let key = if floats.is_none() && space.line_clamp.is_none() {
         let fp = if retain != 0 {
             super::cache::retained_subtree_key(flat, index)
+                .map(|fp| lowered_lines_key(flat, index, space, fp))
         } else {
             super::cache::retained_fp(flat, index)
         };
@@ -3819,6 +3833,7 @@ thread_local! {
     static RETAINED_LINES: std::cell::RefCell<w3cos_std::fxhash::FxHashMap<u64, Vec<RetainedLines>>> =
         Default::default();
     pub(super) static RETAINED_LINES_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RETAINED_LINES_DOC: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static LINES_RETAIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -3839,6 +3854,63 @@ fn shift_inline_indices(result: &mut InlineResult, delta: isize) {
     if delta != 0 {
         walk(&mut result.children, delta);
     }
+}
+
+/// The retained line layouts are found by the subtree key, which follows
+/// DOM nodes and their style revisions. Lowering also writes inputs of
+/// its own onto the lowered boxes without a style change: a sole text
+/// leaf of a fixed-width block becomes a `text-line-width` paragraph
+/// (`width: 100%`, `--w3cos-internal-text-line-width`), which can appear
+/// one flush after the width edit that causes it. Mix those lowered
+/// inputs of the IFC's boxes, and the space flags the line layout reads
+/// besides the available inline size, into the key.
+fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpace, fp: u64) -> u64 {
+    fn mix(h: u64, v: u64) -> u64 {
+        (h ^ v)
+            .wrapping_mul(0x100_0000_01b3)
+            .rotate_left(29)
+            .wrapping_add(0x9e37_79b9_7f4a_7c15)
+    }
+    fn dimension(d: Dimension) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = w3cos_std::fxhash::FxHasher::default();
+        std::mem::discriminant(&d).hash(&mut hasher);
+        let bits = match d {
+            Dimension::Auto => 0,
+            Dimension::Px(v)
+            | Dimension::Percent(v)
+            | Dimension::Rem(v)
+            | Dimension::Em(v)
+            | Dimension::Ch(v)
+            | Dimension::Vw(v)
+            | Dimension::Vh(v)
+            | Dimension::Lh(v) => u64::from(v.to_bits()),
+            Dimension::Calc { percent, px } => {
+                u64::from(percent.to_bits()) | (u64::from(px.to_bits()) << 32)
+            }
+        };
+        mix(hasher.finish(), bits)
+    }
+    let end = flat[index].subtree_end.max(index + 1).min(flat.len());
+    let mut h = mix(fp, end as u64 - index as u64);
+    for (offset, node) in flat[index..end].iter().enumerate() {
+        let style = node.style;
+        let marked = has_marker(style, LINE_WIDTH_MARKER);
+        let owners = has_marker(style, w3cos_std::inline_text::CSSOM_OWNER_RANGES);
+        if offset == 0 || marked || owners || !matches!(style.width, Dimension::Auto) {
+            h = mix(h, offset as u64);
+            h = mix(h, dimension(style.width));
+            h = mix(h, dimension(style.min_width));
+            h = mix(h, u64::from(marked) | (u64::from(owners) << 1));
+        }
+    }
+    h = mix(
+        h,
+        u64::from(space.percent_unresolved)
+            | (u64::from(space.rtl) << 1)
+            | (u64::from(space.cyclic_percent_auto) << 2),
+    );
+    h.max(1)
 }
 
 fn retained_lines_get(

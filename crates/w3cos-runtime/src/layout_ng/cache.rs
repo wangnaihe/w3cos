@@ -1391,6 +1391,7 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
             // Web fonts that finish loading change text metrics.
             crate::font_face::FontRegistry::global().revision(),
         );
+        super::inline::note_lines_document(document.serial());
         let revision = |id: u32| document.style_revision(w3cos_dom::NodeId::from_u32(id));
         // A box with neither a DOM node nor a split-inline owner (and not a
         // text leaf, whose style is its parent's) has a style no revision
