@@ -2480,7 +2480,18 @@ fn keep_items(
 /// each such flush cost more than the splice. (A fingerprint names its
 /// inputs, so an entry no box has any more is only unused.)
 pub(super) fn retire_items() {
-    LINES.with(|lines| lines.borrow_mut().clear());
+    LINES.with(|lines| {
+        let mut lines = lines.borrow_mut();
+        if lines_retain_mode() != 0 && !lines_retain_active() && !lines.is_empty() {
+            PASS0_LINES.with(|pass0| {
+                let mut pass0 = pass0.borrow_mut();
+                pass0.1.clear();
+                std::mem::swap(&mut *lines, &mut pass0.1);
+            });
+        } else {
+            lines.clear();
+        }
+    });
     ITEMS.with(|items| {
         let mut items = items.borrow_mut();
         let [current, last] = &mut *items;
@@ -2501,6 +2512,7 @@ pub(super) fn note_lines_document(serial: u64) {
         if doc.get() != serial {
             doc.set(serial);
             RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
+            PASS0_LINES.with(|pass0| pass0.borrow_mut().1.clear());
             RETAINED_LINES_PASSES.with(|passes| passes.set(0));
         }
     });
@@ -2522,7 +2534,9 @@ fn lines_retain_active() -> bool {
 
 pub(super) fn clear_items() {
     LINES.with(|lines| lines.borrow_mut().clear());
+    PASS0_LINES.with(|pass0| pass0.borrow_mut().1.clear());
     RETAINED_LINES.with(|lines| lines.borrow_mut().clear());
+    RETAINED_LINES_PASSES.with(|passes| passes.set(0));
     ITEMS.with(|items| *items.borrow_mut() = Default::default());
 }
 
@@ -3711,8 +3725,16 @@ thread_local! {
     /// then layout), and the line box layout does not read the block size
     /// (NGInlineNode reuses its line boxes when only the block constraints
     /// change).
-    static LINES: std::cell::RefCell<w3cos_std::fxhash::FxHashMap<LinesKey, (InlineResult, bool)>> =
-        Default::default();
+    static LINES: std::cell::RefCell<
+        w3cos_std::fxhash::FxHashMap<LinesKey, (InlineResult, bool, u64)>,
+    > = Default::default();
+    /// Pass 0's `LINES` table (plus its quirks flag) held until either a
+    /// second pass on the same document promotes it into `RETAINED_LINES`
+    /// or a new document drops it.
+    static PASS0_LINES: std::cell::RefCell<(
+        bool,
+        w3cos_std::fxhash::FxHashMap<LinesKey, (InlineResult, bool, u64)>,
+    )> = Default::default();
 }
 
 /// `layout_lines_uncached`, reusing this pass's result for an IFC without
@@ -3725,11 +3747,8 @@ fn layout_lines(
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<(InlineResult, bool)> {
-    let retain = if lines_retain_mode() != 0 && lines_retain_active() {
-        lines_retain_mode()
-    } else {
-        0
-    };
+    let retain = lines_retain_mode();
+    let active = retain != 0 && lines_retain_active();
     let key = if floats.is_none() && space.line_clamp.is_none() {
         let fp = if retain != 0 {
             super::cache::retained_subtree_key(flat, index)
@@ -3749,19 +3768,19 @@ fn layout_lines(
         None
     };
     if let Some(key) = key
-        && let Some(hit) = LINES.with(|lines| lines.borrow().get(&key).cloned())
+        && let Some((result, has_relative, _)) =
+            LINES.with(|lines| lines.borrow().get(&key).cloned())
     {
-        return Some(hit);
+        return Some((result, has_relative));
     }
     // Only without floats: their line opportunities depend on the
     // exclusion space, which the fingerprint does not name.
-    // The lowered key is only needed for the cross-pass table: skip it
-    // while that table is empty (every cold first pass).
-    let retain_fp = if let (true, Some((_, _, sub, _, width))) =
-        (retain != 0 && floats.is_none(), key)
-        && retained_lines_present()
-    {
-        Some(lowered_lines_key(flat, index, space, sub))
+    // On pass 0 (`!active`), `RETAINED_LINES` is never touched; pass 0's
+    // `LINES` table is swapped into `PASS0_LINES` on retire and promoted
+    // into `RETAINED_LINES` lazily if a second pass runs on the same doc.
+    let retain_fp = if let (true, Some((_, _, sub, _, _))) = (active && floats.is_none(), key) {
+        promote_pass0_lines();
+        retained_lines_present().then(|| lowered_lines_key(flat, index, space, sub))
     } else {
         None
     };
@@ -3789,14 +3808,22 @@ fn layout_lines(
     if let Some(key) = key
         && !holds_atomic(flat, &result.children)
     {
+        let pass0_fp = if retain != 0 && !active && floats.is_none() {
+            lowered_lines_key(flat, index, space, key.2)
+        } else {
+            0
+        };
         LINES.with(|lines| {
             let mut lines = lines.borrow_mut();
+            if pass0_fp != 0 && lines.is_empty() {
+                PASS0_LINES.with(|pass0| pass0.borrow_mut().0 = quirks_mode(flat));
+            }
             if lines.len() > 1 << 16 {
                 lines.clear();
             }
-            lines.insert(key, (result.clone(), has_relative));
+            lines.insert(key, (result.clone(), has_relative, pass0_fp));
         });
-        if retain != 0 && floats.is_none() {
+        if active && floats.is_none() {
             let (_, _, sub, _, width) = key;
             let fp = retain_fp.unwrap_or_else(|| lowered_lines_key(flat, index, space, sub));
             retained_lines_put(fp, width, index, quirks_mode(flat), &result, has_relative);
@@ -3978,13 +4005,28 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
     // Boxes other than the IFC itself only matter when lowering may have
     // written to them: a width or min-width of their own, or custom
     // properties (the markers live there).
+    const PROPERTY_MEMO_LINE_WIDTH: u32 = 2;
+    const PROPERTY_MEMO_CSSOM_OWNERS: u32 = 3;
+    #[inline]
+    fn memo_marker(style: &Style, slot: u32, key: &str) -> bool {
+        style.custom_properties.as_ref().is_some_and(|props| {
+            props.memo_flag(slot, |map| map.may_contain(key) && map.contains_key(key))
+        })
+    }
     let root = flat[index].style;
     h = mix(h, dimension(root.width));
     h = mix(h, dimension(root.min_width));
     h = mix(
         h,
-        u64::from(has_marker(root, LINE_WIDTH_MARKER))
-            | (u64::from(has_marker(root, w3cos_std::inline_text::CSSOM_OWNER_RANGES)) << 1),
+        u64::from(memo_marker(
+            root,
+            PROPERTY_MEMO_LINE_WIDTH,
+            LINE_WIDTH_MARKER,
+        )) | (u64::from(memo_marker(
+            root,
+            PROPERTY_MEMO_CSSOM_OWNERS,
+            w3cos_std::inline_text::CSSOM_OWNER_RANGES,
+        )) << 1),
     );
     for (offset, node) in flat[index + 1..end].iter().enumerate() {
         let style = node.style;
@@ -3994,8 +4036,12 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
         {
             continue;
         }
-        let marked = has_marker(style, LINE_WIDTH_MARKER);
-        let owners = has_marker(style, w3cos_std::inline_text::CSSOM_OWNER_RANGES);
+        let marked = memo_marker(style, PROPERTY_MEMO_LINE_WIDTH, LINE_WIDTH_MARKER);
+        let owners = memo_marker(
+            style,
+            PROPERTY_MEMO_CSSOM_OWNERS,
+            w3cos_std::inline_text::CSSOM_OWNER_RANGES,
+        );
         if marked
             || owners
             || !matches!(style.width, Dimension::Auto)
@@ -4042,6 +4088,67 @@ fn retained_lines_get(
     })
 }
 
+fn promote_pass0_lines() {
+    PASS0_LINES.with(|pass0| {
+        let mut pass0 = pass0.borrow_mut();
+        if pass0.1.is_empty() {
+            return;
+        }
+        let quirks = pass0.0;
+        RETAINED_LINES.with(|retained| {
+            let mut retained = retained.borrow_mut();
+            for ((_, _, _, index, width), (result, has_relative, fp)) in pass0.1.drain() {
+                if fp == 0 {
+                    continue;
+                }
+                retained_lines_insert(
+                    &mut retained,
+                    fp,
+                    width,
+                    index,
+                    quirks,
+                    result,
+                    has_relative,
+                );
+            }
+        });
+    });
+}
+
+fn retained_lines_insert(
+    lines: &mut w3cos_std::fxhash::FxHashMap<u64, RetainedSlot>,
+    fp: u64,
+    width: u32,
+    index: usize,
+    quirks: bool,
+    result: InlineResult,
+    has_relative: bool,
+) {
+    if lines.len() >= RETAINED_LINES_MAX && !lines.contains_key(&fp) {
+        lines.clear();
+    }
+    let entry = RetainedLines {
+        base: index,
+        width,
+        quirks,
+        result,
+        has_relative,
+    };
+    let Some(slot) = lines.get_mut(&fp) else {
+        lines.insert(fp, RetainedSlot::One(entry));
+        return;
+    };
+    if let Some(existing) = slot
+        .entries_mut()
+        .iter_mut()
+        .find(|existing| existing.width == width && existing.quirks == quirks)
+    {
+        *existing = entry;
+        return;
+    }
+    slot.push(entry);
+}
+
 fn retained_lines_put(
     fp: u64,
     width: u32,
@@ -4052,31 +4159,15 @@ fn retained_lines_put(
 ) {
     RETAINED_LINES.with(|lines| {
         let mut lines = lines.borrow_mut();
-        if lines.len() >= RETAINED_LINES_MAX && !lines.contains_key(&fp) {
-            lines.clear();
-        }
-        let new_entry = |result: &InlineResult| RetainedLines {
-            base: index,
+        retained_lines_insert(
+            &mut lines,
+            fp,
             width,
+            index,
             quirks,
-            result: result.clone(),
+            result.clone(),
             has_relative,
-        };
-        let Some(slot) = lines.get_mut(&fp) else {
-            lines.insert(fp, RetainedSlot::One(new_entry(result)));
-            return;
-        };
-        if let Some(entry) = slot
-            .entries_mut()
-            .iter_mut()
-            .find(|entry| entry.width == width && entry.quirks == quirks)
-        {
-            entry.base = index;
-            entry.result = result.clone();
-            entry.has_relative = has_relative;
-            return;
-        }
-        slot.push(new_entry(result));
+        );
     });
 }
 
