@@ -902,6 +902,52 @@ fn try_tail_in(
     })
 }
 
+/// Whether two styles of a splice root differ only in properties that never
+/// move a box: colors, backgrounds, shadows, outlines, opacity and pointer
+/// behaviour. The root's own placement in its parent then stays the same,
+/// and the fresh subtree carries the new (and inherited) paint values.
+/// Callers test `old == fresh` first; this out-of-line part (it clones a
+/// `Style`) only runs for a root whose style changed.
+#[cold]
+#[inline(never)]
+fn style_differs_only_in_paint(old: &Style, fresh: &Style) -> bool {
+    let mut probe = fresh.clone();
+    probe.background = old.background;
+    probe.background_image.clone_from(&old.background_image);
+    probe.background_size.clone_from(&old.background_size);
+    probe
+        .background_position
+        .clone_from(&old.background_position);
+    probe.background_repeat.clone_from(&old.background_repeat);
+    probe.background_origin.clone_from(&old.background_origin);
+    probe.background_clip.clone_from(&old.background_clip);
+    probe
+        .background_attachment
+        .clone_from(&old.background_attachment);
+    probe
+        .background_blend_mode
+        .clone_from(&old.background_blend_mode);
+    probe.color = old.color;
+    probe.color_rgba = old.color_rgba;
+    probe.border_color = old.border_color;
+    probe.border_current_color = old.border_current_color;
+    probe.border_top_color = old.border_top_color;
+    probe.border_right_color = old.border_right_color;
+    probe.border_bottom_color = old.border_bottom_color;
+    probe.border_left_color = old.border_left_color;
+    probe.opacity = old.opacity;
+    probe.box_shadow.clone_from(&old.box_shadow);
+    probe.box_shadows.clone_from(&old.box_shadows);
+    probe.text_shadows.clone_from(&old.text_shadows);
+    probe.outline_width = old.outline_width;
+    probe.outline_color = old.outline_color;
+    probe.outline_style = old.outline_style;
+    probe.cursor = old.cursor;
+    probe.pointer_events = old.pointer_events;
+    probe.user_select = old.user_select;
+    probe == *old
+}
+
 fn try_candidate(
     cache: &Cache,
     document: &w3cos_dom::document::Document,
@@ -927,7 +973,7 @@ fn try_candidate(
     }
     splice_ancestor_levels(&cache.component, &path)?;
     let fresh = document.to_component_subtree(NodeId::from_u32(node));
-    if fresh.style != old.style
+    if (old.style != fresh.style && !style_differs_only_in_paint(&old.style, &fresh.style))
         || host_id(&fresh) != Some(node)
         || !tree_is_spliceable_with_owners(&fresh)
         || !edge_blocks_margin_collapse(&fresh, true)
@@ -3593,5 +3639,44 @@ mod tests {
         assert_eq!(sheet::appended_rules_since(flagged), Some(len + 4..len + 5));
         sheet::clear_owner(42);
         assert_eq!(sheet::appended_rules_since(flagged), None);
+    }
+
+    #[test]
+    fn class_rule_recoloring_the_spliced_row_still_splices() {
+        let (_panel, rows, texts) = positioned_panel(5, None);
+        let _ = take_bails();
+        let before = splice_counts();
+        // VS Code pattern: a new class rule plus the row that uses it.
+        w3cos_dom::stylesheet::register_rule(
+            ".zz-hit",
+            &[("color", "red"), ("background", "#202020")],
+        );
+        crate::dom::set_class_name(rows[3], "zz-hit");
+        crate::dom::set_text_content(texts[3], "highlighted row");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("recolored row");
+        assert_eq!(splice_counts().0 - before.0, 1, "{:?}", take_bails());
+    }
+
+    #[test]
+    fn class_rule_resizing_the_row_root_falls_back() {
+        let (_panel, rows, texts) = positioned_panel(5, None);
+        let _ = take_bails();
+        w3cos_dom::stylesheet::register_rule(".zz-wide", &[("margin-left", "11px")]);
+        crate::dom::set_class_name(rows[1], "zz-wide");
+        crate::dom::set_text_content(texts[1], "moved row");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("row margin from a class rule");
+    }
+
+    #[test]
+    fn inline_color_on_a_row_with_a_text_edit_splices() {
+        let (_panel, rows, texts) = positioned_panel(5, None);
+        let before = splice_counts();
+        crate::dom::set_style_property(rows[2], "color", "blue");
+        crate::dom::set_text_content(texts[2], "blue row");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("inline row color");
+        assert_eq!(splice_counts().0 - before.0, 1, "{:?}", take_bails());
     }
 }
