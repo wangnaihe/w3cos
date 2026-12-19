@@ -7164,15 +7164,24 @@ fn emit_instruction(
                 emit_boxed_value(plan, name.0)
             )
         }
-        Instruction::CreateArray { dst, elements } => format!(
-            "self.registers[{}] = w3cos_core::Value::array(vec![{}]);",
-            register(*dst),
-            elements
-                .iter()
-                .map(|element| emit_boxed_value(plan, element.0))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Instruction::CreateArray { dst, elements } => {
+            if elements.is_empty() {
+                format!(
+                    "self.registers[{}] = w3cos_core::aot_slots::empty_array();",
+                    register(*dst)
+                )
+            } else {
+                format!(
+                    "self.registers[{}] = w3cos_core::aot_slots::array_from_elements(&mut [{}]);",
+                    register(*dst),
+                    elements
+                        .iter()
+                        .map(|element| emit_boxed_value(plan, element.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
         Instruction::AppendArrayElement { array, value } => format!(
             "w3cos_core::intrinsics::append_array_element(&{}, {});",
             emit_boxed_value(plan, array.0),
@@ -7205,14 +7214,14 @@ fn emit_instruction(
         ),
         Instruction::CreateObject { dst, properties } => {
             let object = if properties.is_empty() {
-                "w3cos_core::Value::object(std::collections::HashMap::new())".into()
+                "w3cos_core::aot_slots::empty_object()".into()
             } else {
                 format!(
-                    "w3cos_core::Value::object(std::collections::HashMap::from([{}]))",
+                    "w3cos_core::aot_slots::object_from_entries(&mut [{}])",
                     properties
                         .iter()
                         .map(|(key, value)| format!(
-                            "({}.to_js_string(), {})",
+                            "({}, {})",
                             emit_boxed_value(plan, key.0),
                             emit_boxed_value(plan, value.0)
                         ))
@@ -7429,7 +7438,7 @@ fn emit_instruction(
                 reads.extend(arguments.iter().map(|argument| argument.0));
                 let mut uses = ValueUseEmitter::new(plan, last_uses, reads);
                 let expr = format!(
-                    "w3cos_core::intrinsics::call_method_completion(&{}, &{}, vec![{}])",
+                    "w3cos_core::aot_slots::call_method_completion_slice(&{}, &{}, &mut [{}])",
                     uses.emit(object.0),
                     uses.emit(key.0),
                     emit_arguments_from(&mut uses, arguments)
@@ -9093,24 +9102,25 @@ fn main() {{
         let generated = generate_sync_function_from_module(&module, function, "build_aot").unwrap();
 
         assert!(
-            generated.contains("w3cos_core::Value::object"),
-            "object literals must intern through Value::object: {generated}"
+            (generated.contains("w3cos_core::aot_slots::empty_object()")
+                || generated.contains("w3cos_core::aot_slots::object_from_entries(&mut [")),
+            "object literals must intern through aot_slots::object_from_entries: {generated}"
         );
         assert!(
-            generated.contains("w3cos_core::Value::array"),
-            "array literals must intern through Value::array: {generated}"
+            generated.contains("w3cos_core::aot_slots::array_from_elements(&mut ["),
+            "array literals must intern through aot_slots::array_from_elements: {generated}"
         );
         assert!(
             !generated.contains("Value::Object(") && !generated.contains("Value::Array("),
             "object/array literals must not emit Value::Object/Array(Rc::new(...)): {generated}"
         );
         assert!(
-            generated.contains("w3cos_core::Value::object(std::collections::HashMap::new())"),
-            "empty object literals must intern via Value::object(HashMap::new()): {generated}"
+            generated.contains("w3cos_core::aot_slots::empty_object()"),
+            "empty object literals must construct via aot_slots::empty_object(): {generated}"
         );
         assert!(
-            generated.contains("w3cos_core::Value::array(vec!["),
-            "array literals must intern via Value::array(vec![...]): {generated}"
+            generated.contains("w3cos_core::aot_slots::array_from_elements(&mut ["),
+            "array literals must construct via aot_slots::array_from_elements(&mut [...]): {generated}"
         );
         assert!(!generated.contains("w3cos_vm"));
         assert!(!generated.contains("w3cos_ir"));

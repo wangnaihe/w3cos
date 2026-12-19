@@ -502,6 +502,63 @@ pub fn new_rest_binding_cell(
     std::rc::Rc::new(std::cell::RefCell::new((array, true)))
 }
 
+/// Construct an empty JS object out of line so every {} literal does not
+/// inline HashMap::new() + Value::object + HashMap drop glue.
+#[inline(never)]
+pub fn empty_object() -> crate::Value {
+    crate::Value::object(std::collections::HashMap::new())
+}
+
+/// Construct a JS object from a slice of (key, value) pairs out of line.
+///
+/// Replaces per-arity HashMap::from([(String, Value); N]) + array::IntoIter
+/// monomorphizations and per-key to_js_string() String drop glue across all
+/// generated object literals.
+#[inline(never)]
+pub fn object_from_entries(entries: &mut [(crate::Value, crate::Value)]) -> crate::Value {
+    let mut map = std::collections::HashMap::with_capacity(entries.len());
+    for (key, value) in entries.iter_mut() {
+        let name = key.to_js_string();
+        let val = std::mem::replace(value, crate::Value::Undefined);
+        map.insert(name, val);
+    }
+    crate::Value::object(map)
+}
+
+/// Construct an empty JS array out of line.
+#[inline(never)]
+pub fn empty_array() -> crate::Value {
+    crate::Value::array(Vec::new())
+}
+
+/// Construct a JS array from a mutable slice of elements out of line.
+///
+/// Replaces per-arity vec![...] box_new/into_vec monomorphizations at every
+/// generated array literal while moving elements out without extra clones.
+#[inline(never)]
+pub fn array_from_elements(elements: &mut [crate::Value]) -> crate::Value {
+    let mut vec = Vec::with_capacity(elements.len());
+    for element in elements.iter_mut() {
+        vec.push(std::mem::replace(element, crate::Value::Undefined));
+    }
+    crate::Value::array(vec)
+}
+
+/// Invoke a dynamic-key method completion from a mutable argument slice out
+/// of line, avoiding per-arity vec![...] monomorphizations at CallMethod sites.
+#[inline(never)]
+pub fn call_method_completion_slice(
+    object: &crate::Value,
+    key: &crate::Value,
+    arguments: &mut [crate::Value],
+) -> Result<crate::Value, crate::Value> {
+    let mut args = Vec::with_capacity(arguments.len());
+    for arg in arguments.iter_mut() {
+        args.push(std::mem::replace(arg, crate::Value::Undefined));
+    }
+    crate::intrinsics::call_method_completion(object, key, args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -715,5 +772,36 @@ mod tests {
             empty_rest.borrow().0.get_property("length"),
             crate::Value::Number(0.0)
         );
+    }
+
+    #[test]
+    fn literal_and_method_slice_helpers_preserve_values_and_order() {
+        let empty = super::empty_object();
+        assert!(empty.is_object());
+        let mut entries = [
+            (crate::Value::string("a"), crate::Value::Number(1.0)),
+            (crate::Value::Number(2.0), crate::Value::string("two")),
+            (crate::Value::string("a"), crate::Value::Number(3.0)),
+        ];
+        let obj = super::object_from_entries(&mut entries);
+        assert_eq!(obj.get_property("a"), crate::Value::Number(3.0));
+        assert_eq!(obj.get_property("2"), crate::Value::string("two"));
+
+        let empty_arr = super::empty_array();
+        assert_eq!(empty_arr.get_property("length"), crate::Value::Number(0.0));
+        let mut elems = [crate::Value::Number(10.0), crate::Value::Number(20.0)];
+        let arr = super::array_from_elements(&mut elems);
+        assert_eq!(arr.get_property("length"), crate::Value::Number(2.0));
+        assert_eq!(arr.get_property("1"), crate::Value::Number(20.0));
+
+        let mut push_args = [crate::Value::Number(30.0)];
+        let res = super::call_method_completion_slice(
+            &arr,
+            &crate::Value::string("push"),
+            &mut push_args,
+        )
+        .unwrap();
+        assert_eq!(res, crate::Value::Number(3.0));
+        assert_eq!(arr.get_property("2"), crate::Value::Number(30.0));
     }
 }

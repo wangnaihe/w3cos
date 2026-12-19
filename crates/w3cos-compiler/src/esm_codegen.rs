@@ -3826,7 +3826,9 @@ export function boot() { return <App />; }"#,
         assert!(
             code.contains("synchronous function App compiled from W3IR")
                 && code.contains("w3cos_core::Value::string(\"main\")")
-                && code.contains("w3cos_core::Value::object"),
+                && (code.contains("w3cos_core::Value::object")
+                    || code.contains("w3cos_core::aot_slots::empty_object()")
+                    || code.contains("w3cos_core::aot_slots::object_from_entries(")),
             "default function body must be lowered: {code}"
         );
         assert!(
