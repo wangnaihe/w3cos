@@ -1847,7 +1847,7 @@ fn inline_bindings_new(len: usize) -> String {
 
 fn emit_number_capture_slots(index: &str) -> String {
     format!(
-        "w3cos_core::AotCapture::Number(cell) => {{\n                let __w3cos_number = std::rc::Rc::clone(cell);\n                let __w3cos_number_set = std::rc::Rc::clone(cell);\n                if let Some(slot) = capture_getters.get_mut({index}) {{ *slot = Some(w3cos_core::Value::function(move |_, _| match __w3cos_number.get() {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }})); }}\n                if let Some(slot) = capture_setters.get_mut({index}) {{ *slot = Some(w3cos_core::Value::function(move |_, arguments| {{ let next = arguments.first().map(|value| value.to_number()).unwrap_or(f64::NAN); __w3cos_number_set.set(Some(next)); w3cos_core::Value::Undefined }})); }}\n            }}"
+        "w3cos_core::AotCapture::Number(cell) => {{\n                let (__w3cos_getter, __w3cos_setter) = w3cos_core::aot_slots::number_capture_accessors(cell);\n                if let Some(slot) = capture_getters.get_mut({index}) {{ *slot = Some(__w3cos_getter); }}\n                if let Some(slot) = capture_setters.get_mut({index}) {{ *slot = Some(__w3cos_setter); }}\n            }}"
     )
 }
 
@@ -1884,7 +1884,7 @@ fn emit_capture_init(storage: SlotStorage) -> String {
             )
         }
         SlotStorage::Map(ids) => format!(
-            "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    for (binding, capture) in __captures.iter() {{\n        match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                capture_getters.insert(*binding, getter.clone());\n                capture_setters.insert(*binding, setter.clone());\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                bindings.insert(*binding, std::rc::Rc::clone(cell));\n            }}\n            w3cos_core::AotCapture::Number(cell) => {{\n                let __w3cos_number = std::rc::Rc::clone(cell);\n                let __w3cos_number_set = std::rc::Rc::clone(cell);\n                capture_getters.insert(*binding, w3cos_core::Value::function(move |_, _| match __w3cos_number.get() {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }}));\n                capture_setters.insert(*binding, w3cos_core::Value::function(move |_, arguments| {{ let next = arguments.first().map(|value| value.to_number()).unwrap_or(f64::NAN); __w3cos_number_set.set(Some(next)); w3cos_core::Value::Undefined }}));\n            }}\n        }}\n    }}\n",
+            "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    for (binding, capture) in __captures.iter() {{\n        match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                capture_getters.insert(*binding, getter.clone());\n                capture_setters.insert(*binding, setter.clone());\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                bindings.insert(*binding, std::rc::Rc::clone(cell));\n            }}\n            w3cos_core::AotCapture::Number(cell) => {{\n                let (__w3cos_getter, __w3cos_setter) = w3cos_core::aot_slots::number_capture_accessors(cell);\n                capture_getters.insert(*binding, __w3cos_getter);\n                capture_setters.insert(*binding, __w3cos_setter);\n            }}\n        }}\n    }}\n",
             ids = slot_ids_literal(ids)
         ),
     }
@@ -6712,18 +6712,6 @@ fn is_direct_control_flow(instruction: &Instruction, mode: EmissionMode) -> bool
     )
 }
 
-fn emit_capture_pair_store(capture_id: u32, weaken: bool) -> String {
-    let live = format!(
-        "__w3cos_nested_captures.insert({capture_id}, w3cos_core::AotCapture::Accessors(__w3cos_pair.0, __w3cos_pair.1));"
-    );
-    if !weaken {
-        return live;
-    }
-    format!(
-        "let __w3cos_target = __w3cos_pair.0.call(w3cos_core::Value::Undefined, Vec::new()); if __w3cos_target.is_object() || __w3cos_target.is_array() || __w3cos_target.is_function() {{ let __w3cos_weak = w3cos_core::intrinsics::construct(&w3cos_core::weak::weak_ref_class(), vec![__w3cos_target]); let __w3cos_getter = w3cos_core::Value::function(move |_, _| __w3cos_weak.call_method(\"deref\", Vec::new())); __w3cos_nested_captures.insert({capture_id}, w3cos_core::AotCapture::Accessors(__w3cos_getter, w3cos_core::Value::Undefined)); }} else {{ {live} }}"
-    )
-}
-
 thread_local! {
     /// Module-entry binding id -> bundled Rust name of a never-reassigned,
     /// ordinary synchronous function declaration of the module being
@@ -7310,30 +7298,11 @@ fn emit_instruction(
             for capture in &ordered_captures {
                 let mutable = binding_is_mutable(function, capture.0);
                 let weaken = back_edges.weak_captures.contains(&(*nested, *capture));
-                let const_getter = "let getter = { let cell = std::rc::Rc::clone(&cell); w3cos_core::Value::function(move |_, _| { let binding = cell.borrow(); if binding.1 { binding.0.clone() } else { w3cos_core::throw_value(w3cos_core::intrinsics::reference_error(\"binding is not initialized\")) } }) }; let __w3cos_pair = (getter, w3cos_core::Value::Undefined);";
-                let cell_store = if mutable {
-                    if weaken {
-                        format!(
-                            "let __w3cos_target = cell.borrow().0.clone(); if __w3cos_target.is_object() || __w3cos_target.is_array() || __w3cos_target.is_function() {{ let __w3cos_weak = w3cos_core::intrinsics::construct(&w3cos_core::weak::weak_ref_class(), vec![__w3cos_target]); let __w3cos_getter = w3cos_core::Value::function(move |_, _| __w3cos_weak.call_method(\"deref\", Vec::new())); __w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Accessors(__w3cos_getter, w3cos_core::Value::Undefined)); }} else {{ __w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Cell(cell)); }}",
-                            capture.0, capture.0
-                        )
-                    } else {
-                        format!(
-                            "__w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Cell(cell));",
-                            capture.0
-                        )
-                    }
-                } else {
-                    format!(
-                        "{const_getter} {}",
-                        emit_capture_pair_store(capture.0, weaken)
-                    )
-                };
                 let adapter = format!(
-                    "if let Some(getter) = {} {{ let __w3cos_pair = (getter, {}.unwrap_or(w3cos_core::Value::Undefined)); {} }} else if let Some(cell) = {} {{ {cell_store} }} else {{ return w3cos_core::throw_value(w3cos_core::intrinsics::reference_error(\"missing nested generator capture\")); }}; ",
+                    "w3cos_core::aot_slots::nest_capture(&mut __w3cos_nested_captures, {}, {}, {}, {}, {mutable}, {weaken}); ",
+                    capture.0,
                     emit_capture_get_cloned(storage, capture.0),
                     emit_capture_setter_get_cloned(storage, capture.0),
-                    emit_capture_pair_store(capture.0, weaken),
                     emit_binding_get_cloned(storage, capture.0),
                 );
                 if is_shared_number(capture.0) {
@@ -9464,12 +9433,13 @@ fn main() {{
             .unwrap();
         let generated = generate_sync_function_from_module(&module, outer, "outer_aot").unwrap();
         assert!(
-            generated.contains("AotCapture::Cell(cell)"),
-            "outer let must be shared as a cell: {generated}"
+            generated.contains("w3cos_core::aot_slots::nest_capture(")
+                && generated.contains(", true, false)"),
+            "outer let must be forwarded as a mutable cell: {generated}"
         );
         assert!(
-            !generated.contains("let __w3cos_pair = (getter, w3cos_core::Value::Undefined)"),
-            "re-capturing a let must not freeze the cell: {generated}"
+            !generated.contains("Value::function(move |_, _|"),
+            "CreateClosure should not monomorphize inline capture closures: {generated}"
         );
     }
 
