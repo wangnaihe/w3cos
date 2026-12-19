@@ -422,6 +422,86 @@ pub fn num_cell_get(
     cells.get(&binding).and_then(|cell| cell.get())
 }
 
+/// Unwrap a completion-returning AOT function result or throw its JS
+/// exception out of line.
+///
+/// Replaces per-function .unwrap_or_else(|e| throw_value(e)) wrappers,
+/// avoiding a unique closure type and Result::unwrap_or_else monomorphization
+/// for every generated AOT function.
+#[inline(never)]
+pub fn unwrap_or_throw(result: Result<crate::Value, crate::Value>) -> crate::Value {
+    match result {
+        Ok(value) => value,
+        Err(exception) => crate::throw_value(exception),
+    }
+}
+
+/// Read an argument by index out of line, defaulting to Value::Undefined.
+#[inline(never)]
+pub fn arg_value(args: &[crate::Value], index: usize) -> crate::Value {
+    args.get(index).cloned().unwrap_or(crate::Value::Undefined)
+}
+
+/// Read a numeric argument by index out of line, defaulting to f64::NAN.
+#[inline(never)]
+pub fn arg_number(args: &[crate::Value], index: usize) -> f64 {
+    args.get(index).map_or(f64::NAN, |value| value.to_number())
+}
+
+/// Allocate a shared binding cell out of line.
+#[inline(never)]
+pub fn new_binding_cell(
+    value: crate::Value,
+    initialized: bool,
+) -> std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>> {
+    std::rc::Rc::new(std::cell::RefCell::new((value, initialized)))
+}
+
+/// Allocate an undefined shared binding cell out of line.
+#[inline(never)]
+pub fn new_undef_binding_cell(
+    initialized: bool,
+) -> std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>> {
+    std::rc::Rc::new(std::cell::RefCell::new((
+        crate::Value::Undefined,
+        initialized,
+    )))
+}
+
+/// Allocate a parameter binding cell from an argument slice out of line.
+#[inline(never)]
+pub fn new_arg_binding_cell(
+    args: &[crate::Value],
+    index: usize,
+) -> std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>> {
+    let value = args.get(index).cloned().unwrap_or(crate::Value::Undefined);
+    std::rc::Rc::new(std::cell::RefCell::new((value, true)))
+}
+
+/// Allocate an arguments-array binding cell from an argument slice out of line.
+#[inline(never)]
+pub fn new_arguments_binding_cell(
+    args: &[crate::Value],
+) -> std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>> {
+    let array = crate::intrinsics::create_array(args.to_vec());
+    std::rc::Rc::new(std::cell::RefCell::new((array, true)))
+}
+
+/// Allocate a rest-parameter array binding cell from an argument slice out of line.
+#[inline(never)]
+pub fn new_rest_binding_cell(
+    args: &[crate::Value],
+    skip: usize,
+) -> std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>> {
+    let rest = if skip < args.len() {
+        args[skip..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let array = crate::intrinsics::create_array(rest);
+    std::rc::Rc::new(std::cell::RefCell::new((array, true)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -600,5 +680,40 @@ mod tests {
         num_cells.insert(3, std::rc::Rc::new(std::cell::Cell::new(Some(1.25))));
         assert_eq!(super::num_cell_get(&num_cells, 3), Some(1.25));
         assert_eq!(super::num_cell_get(&num_cells, 9), None);
+    }
+
+    #[test]
+    fn entry_and_binding_cell_helpers_match_inline_semantics() {
+        assert_eq!(
+            super::unwrap_or_throw(Ok(crate::Value::Number(5.0))),
+            crate::Value::Number(5.0)
+        );
+        let args = [crate::Value::Number(10.0), crate::Value::Number(20.0)];
+        assert_eq!(super::arg_value(&args, 0), crate::Value::Number(10.0));
+        assert_eq!(super::arg_value(&args, 5), crate::Value::Undefined);
+        assert_eq!(super::arg_number(&args, 1), 20.0);
+        assert!(super::arg_number(&args, 5).is_nan());
+
+        let undef = super::new_undef_binding_cell(false);
+        assert_eq!(*undef.borrow(), (crate::Value::Undefined, false));
+        let param = super::new_arg_binding_cell(&args, 1);
+        assert_eq!(*param.borrow(), (crate::Value::Number(20.0), true));
+        let custom = super::new_binding_cell(crate::Value::Bool(true), true);
+        assert_eq!(*custom.borrow(), (crate::Value::Bool(true), true));
+        let all_args = super::new_arguments_binding_cell(&args);
+        assert_eq!(
+            all_args.borrow().0.get_property("length"),
+            crate::Value::Number(2.0)
+        );
+        let rest = super::new_rest_binding_cell(&args, 1);
+        assert_eq!(
+            rest.borrow().0.get_property("length"),
+            crate::Value::Number(1.0)
+        );
+        let empty_rest = super::new_rest_binding_cell(&args, 5);
+        assert_eq!(
+            empty_rest.borrow().0.get_property("length"),
+            crate::Value::Number(0.0)
+        );
     }
 }
