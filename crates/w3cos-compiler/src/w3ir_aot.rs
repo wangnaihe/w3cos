@@ -1800,7 +1800,7 @@ fn emit_registers_field(n: u32) -> String {
 
 fn emit_registers_init(n: u32) -> String {
     if (n as usize) <= INLINE_REGISTERS {
-        "        registers: std::array::from_fn(|_| w3cos_core::Value::Undefined),\n".to_string()
+        format!("        registers: [const {{ w3cos_core::Value::Undefined }}; {n}],\n")
     } else {
         format!("        registers: vec![w3cos_core::Value::Undefined; {n}],\n")
     }
@@ -1841,50 +1841,25 @@ fn emit_bindings_new(storage: SlotStorage) -> String {
 
 fn inline_bindings_new(len: usize) -> String {
     format!(
-        "    let mut bindings: [Option<std::rc::Rc<std::cell::RefCell<(w3cos_core::Value, bool)>>>; {len}] = std::array::from_fn(|_| None);\n"
-    )
-}
-
-fn emit_number_capture_slots(index: &str) -> String {
-    format!(
-        "w3cos_core::AotCapture::Number(cell) => {{\n                let (__w3cos_getter, __w3cos_setter) = w3cos_core::aot_slots::number_capture_accessors(cell);\n                if let Some(slot) = capture_getters.get_mut({index}) {{ *slot = Some(__w3cos_getter); }}\n                if let Some(slot) = capture_setters.get_mut({index}) {{ *slot = Some(__w3cos_setter); }}\n            }}"
-    )
-}
-
-fn emit_capture_match_body(index: &str) -> String {
-    let number = emit_number_capture_slots(index);
-    format!(
-        "match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                if let Some(slot) = capture_getters.get_mut({index}) {{ *slot = Some(getter.clone()); }}\n                if let Some(slot) = capture_setters.get_mut({index}) {{ *slot = Some(setter.clone()); }}\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                if let Some(slot) = bindings.get_mut({index}) {{ *slot = Some(std::rc::Rc::clone(cell)); }}\n            }}\n            {number}\n        }}"
+        "    let mut bindings: [Option<std::rc::Rc<std::cell::RefCell<(w3cos_core::Value, bool)>>>; {len}] = [const {{ None }}; {len}];\n"
     )
 }
 
 fn emit_capture_init(storage: SlotStorage) -> String {
     match storage {
-        SlotStorage::Dense(len) if len <= INLINE_FRAME => {
-            let body = emit_capture_match_body("index");
-            format!(
-                "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    for (binding, capture) in __captures.iter() {{\n        let index = *binding as usize;\n        {body}\n    }}\n"
-            )
-        }
+        SlotStorage::Dense(len) if len <= INLINE_FRAME => format!(
+            "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    w3cos_core::aot_slots::init_captures_dense(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n"
+        ),
         SlotStorage::Packed(ids, len) => {
             let len = len as usize;
-            let mut arms = String::new();
-            for (index, id) in ids.iter().take(len).enumerate() {
-                arms.push_str(&format!("{id} => {index}usize,\n"));
-            }
-            let body = emit_capture_match_body("index");
+            let ids_lit = slot_ids_literal(&ids[..len]);
             format!(
-                "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    for (binding, capture) in __captures.iter() {{\n        let index = match *binding {{\n            {arms}            _ => continue,\n        }};\n        {body}\n    }}\n"
+                "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    w3cos_core::aot_slots::init_captures_packed(__captures, &{ids_lit}, &mut bindings, &mut capture_getters, &mut capture_setters);\n"
             )
         }
-        SlotStorage::Dense(_) => {
-            let number = emit_number_capture_slots("index");
-            format!(
-                "    let mut capture_getters = vec![None; bindings.len()];\n    let mut capture_setters = vec![None; bindings.len()];\n    for (binding, capture) in __captures.iter() {{\n        let index = *binding as usize;\n        match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                if let Some(slot) = capture_getters.get_mut(index) {{ *slot = Some(getter.clone()); }}\n                if let Some(slot) = capture_setters.get_mut(index) {{ *slot = Some(setter.clone()); }}\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                if let Some(slot) = bindings.get_mut(index) {{ *slot = Some(std::rc::Rc::clone(cell)); }}\n            }}\n            {number}\n        }}\n    }}\n"
-            )
-        }
+        SlotStorage::Dense(_) => "    let mut capture_getters = vec![None; bindings.len()];\n    let mut capture_setters = vec![None; bindings.len()];\n    w3cos_core::aot_slots::init_captures_dense(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n".to_string(),
         SlotStorage::Map(ids) => format!(
-            "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    for (binding, capture) in __captures.iter() {{\n        match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                capture_getters.insert(*binding, getter.clone());\n                capture_setters.insert(*binding, setter.clone());\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                bindings.insert(*binding, std::rc::Rc::clone(cell));\n            }}\n            w3cos_core::AotCapture::Number(cell) => {{\n                let (__w3cos_getter, __w3cos_setter) = w3cos_core::aot_slots::number_capture_accessors(cell);\n                capture_getters.insert(*binding, __w3cos_getter);\n                capture_setters.insert(*binding, __w3cos_setter);\n            }}\n        }}\n    }}\n",
+            "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    w3cos_core::aot_slots::init_captures_sparse(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n",
             ids = slot_ids_literal(ids)
         ),
     }
@@ -2682,8 +2657,8 @@ fn generate_sync_function_with_factories_inner(
     let mut val_initializers = String::new();
     if plan.n_val_bindings > 0 {
         val_initializers.push_str(&format!(
-            "    let mut val_bindings: [Option<w3cos_core::Value>; {}] = std::array::from_fn(|_| None);\n",
-            plan.n_val_bindings
+            "    let mut val_bindings: [Option<w3cos_core::Value>; {n}] = [const {{ None }}; {n}];\n",
+            n = plan.n_val_bindings
         ));
     }
     let parameter_ids = function
@@ -9337,7 +9312,7 @@ fn main() {{
             SlotStorage::Dense(_) => {
                 assert!(
                     add_generated.contains("vec![None;")
-                        || add_generated.contains("std::array::from_fn"),
+                        || add_generated.contains("[const { None };"),
                     "dense 0..n BindingIds should index a compact slot array: {add_generated}"
                 );
             }
@@ -9349,7 +9324,7 @@ fn main() {{
             }
             SlotStorage::Packed(_, _) => {
                 assert!(
-                    add_generated.contains("std::array::from_fn"),
+                    add_generated.contains("[const { None };"),
                     "small sparse add should pack slots: {add_generated}"
                 );
             }
@@ -9358,7 +9333,7 @@ fn main() {{
             SlotStorage::Dense(_) => {
                 assert!(
                     inner_generated.contains("vec![None;")
-                        || inner_generated.contains("std::array::from_fn"),
+                        || inner_generated.contains("[const { None };"),
                     "unexpected dense inner captures: {inner_generated}"
                 );
             }
@@ -9374,9 +9349,9 @@ fn main() {{
             }
             SlotStorage::Packed(_, _) => {
                 assert!(
-                    inner_generated.contains("std::array::from_fn")
-                        && inner_generated.contains("AotCapture::Cell"),
-                    "a small captured binding should share the parent cell: {inner_generated}"
+                    inner_generated.contains("[const { None };")
+                        && inner_generated.contains("w3cos_core::aot_slots::init_captures_packed("),
+                    "a small captured binding should unpack captures through init_captures_packed: {inner_generated}"
                 );
                 assert!(
                     !inner_generated.contains("std::collections::HashMap<"),
