@@ -103,6 +103,181 @@ pub struct EsmModuleState {
     )>,
 }
 
+/// Thread-local handle for one generated ESM module's lazily boxed state.
+pub type EsmStateKey = &'static std::thread::LocalKey<std::cell::OnceCell<Box<EsmModuleState>>>;
+
+#[inline(never)]
+pub fn esm_site_value(
+    state_key: EsmStateKey,
+    index: usize,
+    init: &mut dyn FnMut() -> Value,
+) -> Value {
+    if let Some(value) = state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .site_cache
+            .borrow()
+            .0
+            .get(index)
+            .and_then(|slot| slot.clone())
+    }) {
+        return value;
+    }
+    let value = init();
+    state_key.with(|state| {
+        let mut cache = state.get_or_init(Default::default).site_cache.borrow_mut();
+        if cache.0.len() <= index {
+            cache.0.resize(index + 1, None);
+        }
+        cache.0[index] = Some(value.clone());
+    });
+    value
+}
+
+#[inline(never)]
+pub fn esm_site_captures(
+    state_key: EsmStateKey,
+    index: usize,
+    init: &mut dyn FnMut() -> crate::AotCaptureMap,
+) -> Rc<crate::AotCaptureMap> {
+    if let Some(map) = state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .site_cache
+            .borrow()
+            .1
+            .get(index)
+            .and_then(|slot| slot.clone())
+    }) {
+        return map;
+    }
+    let map = Rc::new(init());
+    state_key.with(|state| {
+        let mut cache = state.get_or_init(Default::default).site_cache.borrow_mut();
+        if cache.1.len() <= index {
+            cache.1.resize(index + 1, None);
+        }
+        cache.1[index] = Some(Rc::clone(&map));
+    });
+    map
+}
+
+#[inline(never)]
+pub fn esm_get(state_key: EsmStateKey, key: &'static str) -> Option<Value> {
+    state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .values
+            .borrow()
+            .get(key)
+            .cloned()
+    })
+}
+
+#[inline(never)]
+pub fn esm_set(state_key: EsmStateKey, key: &'static str, value: Value) {
+    state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .values
+            .borrow_mut()
+            .insert(key, value);
+    });
+}
+
+#[inline(never)]
+pub fn esm_get_or_init(
+    state_key: EsmStateKey,
+    key: &'static str,
+    init: &mut dyn FnMut() -> Value,
+) -> Value {
+    if let Some(value) = esm_get(state_key, key) {
+        return value;
+    }
+    let value = init();
+    esm_set(state_key, key, value.clone());
+    value
+}
+
+#[inline(never)]
+pub fn esm_declare_binding(state_key: EsmStateKey, key: &'static str, initialized: bool) {
+    state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .bindings
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| {
+                if initialized {
+                    BindingCell::initialized(Value::Undefined)
+                } else {
+                    BindingCell::uninitialized()
+                }
+            });
+    });
+}
+
+#[inline(never)]
+pub fn esm_binding(state_key: EsmStateKey, key: &'static str) -> BindingCell {
+    state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .bindings
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(BindingCell::uninitialized)
+            .clone()
+    })
+}
+
+#[inline(never)]
+pub fn esm_read_binding(state_key: EsmStateKey, key: &'static str) -> Value {
+    esm_binding(state_key, key).read_named(key)
+}
+
+#[inline(never)]
+pub fn esm_site_binding(state_key: EsmStateKey, index: usize, key: &'static str) -> BindingCell {
+    if let Some(cell) = state_key.with(|state| {
+        state
+            .get_or_init(Default::default)
+            .site_cache
+            .borrow()
+            .2
+            .get(index)
+            .and_then(|slot| slot.clone())
+    }) {
+        return cell;
+    }
+    let cell = esm_binding(state_key, key);
+    state_key.with(|state| {
+        let mut cache = state.get_or_init(Default::default).site_cache.borrow_mut();
+        if cache.2.len() <= index {
+            cache.2.resize(index + 1, None);
+        }
+        cache.2[index] = Some(cell.clone());
+    });
+    cell
+}
+
+#[inline(never)]
+pub fn esm_write_binding(state_key: EsmStateKey, key: &'static str, value: Value) -> Value {
+    esm_binding(state_key, key).initialize_or_set(value)
+}
+
+#[inline(never)]
+pub fn esm_flag_replace(state_key: EsmStateKey, key: &'static str, value: bool) -> bool {
+    state_key.with(|state| {
+        let mut flags = state.get_or_init(Default::default).flags.borrow_mut();
+        let previous = flags.contains(key);
+        if value {
+            flags.insert(key);
+        } else {
+            flags.remove(key);
+        }
+        previous
+    })
+}
+
 #[derive(Clone)]
 pub struct ExportBinding {
     getter: Value,
@@ -792,5 +967,51 @@ mod tests {
         }
         assert_eq!(calls.get(), 1);
         clear();
+    }
+
+    #[test]
+    fn shared_esm_state_helpers_cache_values_bindings_and_flags() {
+        std::thread_local! {
+            static STATE: std::cell::OnceCell<Box<super::EsmModuleState>> =
+                const { std::cell::OnceCell::new() };
+        }
+        let mut init_calls = 0usize;
+        let v1 = super::esm_get_or_init(&STATE, "k", &mut || {
+            init_calls += 1;
+            Value::Number(11.0)
+        });
+        let v2 = super::esm_get_or_init(&STATE, "k", &mut || {
+            init_calls += 1;
+            Value::Number(99.0)
+        });
+        assert_eq!(v1, Value::Number(11.0));
+        assert_eq!(v2, Value::Number(11.0));
+        assert_eq!(init_calls, 1);
+
+        super::esm_declare_binding(&STATE, "x", false);
+        assert!(!super::esm_binding(&STATE, "x").is_initialized());
+        super::esm_write_binding(&STATE, "x", Value::Number(42.0));
+        assert_eq!(super::esm_read_binding(&STATE, "x"), Value::Number(42.0));
+        assert_eq!(
+            super::esm_site_binding(&STATE, 0, "x").read_named("x"),
+            Value::Number(42.0)
+        );
+
+        assert!(!super::esm_flag_replace(&STATE, "once", true));
+        assert!(super::esm_flag_replace(&STATE, "once", false));
+        assert!(!super::esm_flag_replace(&STATE, "once", false));
+
+        let mut site_calls = 0usize;
+        let sv1 = super::esm_site_value(&STATE, 2, &mut || {
+            site_calls += 1;
+            Value::Number(3.0)
+        });
+        let sv2 = super::esm_site_value(&STATE, 2, &mut || {
+            site_calls += 1;
+            Value::Number(4.0)
+        });
+        assert_eq!(sv1, Value::Number(3.0));
+        assert_eq!(sv2, Value::Number(3.0));
+        assert_eq!(site_calls, 1);
     }
 }

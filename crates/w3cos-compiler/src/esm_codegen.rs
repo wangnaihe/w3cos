@@ -522,7 +522,7 @@ fn generate_module_with_bodies(
     // so inline maps would cost each thread ~300 bytes per module even when
     // the thread never runs it.
     out.push_str(
-        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    fn __w3cos_esm_state<R>(f: impl FnOnce(&w3cos_core::module_registry::EsmModuleState) -> R) -> R { __W3COS_ESM_STATE.with(|state| f(state.get_or_init(Default::default))) }\n    #[allow(dead_code)]\n    fn __w3cos_site_value(index: usize, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_state(|state| state.site_cache.borrow().0.get(index).and_then(|slot| slot.clone())) { return value; } let value = init(); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.0.len() <= index { cache.0.resize(index + 1, None); } cache.0[index] = Some(value.clone()); }); value }\n    #[allow(dead_code)]\n    fn __w3cos_site_captures(index: usize, init: impl FnOnce() -> w3cos_core::AotCaptureMap) -> ::std::rc::Rc<w3cos_core::AotCaptureMap> { if let Some(map) = __w3cos_esm_state(|state| state.site_cache.borrow().1.get(index).and_then(|slot| slot.clone())) { return map; } let map = ::std::rc::Rc::new(init()); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.1.len() <= index { cache.1.resize(index + 1, None); } cache.1[index] = Some(::std::rc::Rc::clone(&map)); }); map }\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { __w3cos_esm_state(|state| state.values.borrow().get(key).cloned()) }\n    fn __w3cos_esm_get_or_init(key: &'static str, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_get(key) { return value; } let value = init(); __w3cos_esm_set(key, value.clone()); value }\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { __w3cos_esm_state(|state| { state.values.borrow_mut().insert(key, value); }); }\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { __w3cos_esm_state(|state| { state.bindings.borrow_mut().entry(key).or_insert_with(|| if initialized { w3cos_core::module_registry::BindingCell::initialized(w3cos_core::Value::Undefined) } else { w3cos_core::module_registry::BindingCell::uninitialized() }); }); }\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { __w3cos_esm_state(|state| state.bindings.borrow_mut().entry(key).or_insert_with(w3cos_core::module_registry::BindingCell::uninitialized).clone()) }\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { __w3cos_esm_binding(key).read_named(key) }\n    #[allow(dead_code)]\n    fn __w3cos_site_binding(index: usize, key: &'static str) -> w3cos_core::module_registry::BindingCell { if let Some(cell) = __w3cos_esm_state(|state| state.site_cache.borrow().2.get(index).and_then(|slot| slot.clone())) { return cell; } let cell = __w3cos_esm_binding(key); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.2.len() <= index { cache.2.resize(index + 1, None); } cache.2[index] = Some(cell.clone()); }); cell }\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { __w3cos_esm_binding(key).initialize_or_set(value) }\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { __w3cos_esm_state(|state| { let mut flags = state.flags.borrow_mut(); let previous = flags.contains(key); if value { flags.insert(key); } else { flags.remove(key); } previous }) }\n",
+        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    #[allow(dead_code)]\n    #[inline(always)]\n    fn __w3cos_site_value(index: usize, init: &mut dyn FnMut() -> w3cos_core::Value) -> w3cos_core::Value { w3cos_core::module_registry::esm_site_value(&__W3COS_ESM_STATE, index, init) }\n    #[allow(dead_code)]\n    #[inline(always)]\n    fn __w3cos_site_captures(index: usize, init: &mut dyn FnMut() -> w3cos_core::AotCaptureMap) -> ::std::rc::Rc<w3cos_core::AotCaptureMap> { w3cos_core::module_registry::esm_site_captures(&__W3COS_ESM_STATE, index, init) }\n    #[inline(always)]\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { w3cos_core::module_registry::esm_get(&__W3COS_ESM_STATE, key) }\n    #[inline(always)]\n    fn __w3cos_esm_get_or_init(key: &'static str, init: &mut dyn FnMut() -> w3cos_core::Value) -> w3cos_core::Value { w3cos_core::module_registry::esm_get_or_init(&__W3COS_ESM_STATE, key, init) }\n    #[inline(always)]\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { w3cos_core::module_registry::esm_set(&__W3COS_ESM_STATE, key, value) }\n    #[inline(always)]\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { w3cos_core::module_registry::esm_declare_binding(&__W3COS_ESM_STATE, key, initialized) }\n    #[inline(always)]\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { w3cos_core::module_registry::esm_binding(&__W3COS_ESM_STATE, key) }\n    #[inline(always)]\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { w3cos_core::module_registry::esm_read_binding(&__W3COS_ESM_STATE, key) }\n    #[allow(dead_code)]\n    #[inline(always)]\n    fn __w3cos_site_binding(index: usize, key: &'static str) -> w3cos_core::module_registry::BindingCell { w3cos_core::module_registry::esm_site_binding(&__W3COS_ESM_STATE, index, key) }\n    #[inline(always)]\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { w3cos_core::module_registry::esm_write_binding(&__W3COS_ESM_STATE, key, value) }\n    #[inline(always)]\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { w3cos_core::module_registry::esm_flag_replace(&__W3COS_ESM_STATE, key, value) }\n",
     );
     let namespace_names: HashSet<String> = module
         .namespace_imports
@@ -1383,7 +1383,10 @@ fn module_init_external_bindings(
 /// every invocation of a function that reads a module global, and the
 /// arena keeps them (no tracing GC).
 fn cached_stateless_function(function: &str) -> String {
-    format!("__w3cos_site_value({}, || {function})", next_site_index())
+    format!(
+        "__w3cos_site_value({}, &mut || {function})",
+        next_site_index()
+    )
 }
 
 /// Call-site cache slot. All sites of a module share one thread-local
@@ -1513,7 +1516,10 @@ fn module_init_capture_map(
 /// cached `Rc<AotCaptureMap>`, so `&(...)` borrows the shared map). Building it per
 /// call hashed and allocated a HashMap on every invocation.
 fn cached_capture_map(map: &str) -> String {
-    format!("(*__w3cos_site_captures({}, || {map}))", next_site_index())
+    format!(
+        "(*__w3cos_site_captures({}, &mut || {map}))",
+        next_site_index()
+    )
 }
 
 /// One emission chunk of a module init, in source order.
@@ -2357,7 +2363,7 @@ fn emit_w3ir_generator_symbol(
     };
     let value_body = named_function_value(items, &symbol.original_name, value_body);
     output.push_str(&format!(
-        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, || {value_body})\n    }}\n",
+        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, &mut || {value_body})\n    }}\n",
         symbol.bundled_name,
         format!("{}:value", symbol.bundled_name),
     ));
@@ -2431,7 +2437,7 @@ fn emit_w3ir_async_symbol(
         symbol.original_name, symbol.bundled_name, symbol.bundled_name,
     ));
     output.push_str(&format!(
-        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, || w3cos_core::Value::function(move |__this, __args| {}_call(__this, __args)))\n    }}\n",
+        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, &mut || w3cos_core::Value::function(move |__this, __args| {}_call(__this, __args)))\n    }}\n",
         symbol.bundled_name,
         format!("{}:value", symbol.bundled_name),
         symbol.bundled_name,
@@ -2555,7 +2561,7 @@ fn emit_w3ir_sync_symbol(
     };
     let value_body = named_function_value(items, &symbol.original_name, value_body);
     output.push_str(&format!(
-        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, || {value_body})\n    }}\n",
+        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, &mut || {value_body})\n    }}\n",
         symbol.bundled_name,
         format!("{}:value", symbol.bundled_name),
     ));
