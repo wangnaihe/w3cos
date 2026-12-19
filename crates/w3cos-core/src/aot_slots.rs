@@ -796,6 +796,530 @@ pub fn set_slot_fn_name_length(slot: &crate::Value, name: &'static str, length: 
     }
 }
 
+/// Outcome of one synchronous step of an AOT-compiled `async` function frame.
+pub enum AsyncOutcome {
+    Await {
+        value: crate::Value,
+        dst: u32,
+        resume: u32,
+        reject: u32,
+    },
+    Complete(crate::Value),
+}
+
+/// Generated AOT `async` function frame driven by [run_async_frame].
+///
+/// Implementing this trait lets every `async` function share one non-generic
+/// promise/await driver instead of emitting three monomorphized
+/// `Value::function` closures and an inline `drive` method per function.
+pub trait AotAsyncFrame {
+    fn run(&mut self) -> Result<AsyncOutcome, crate::Value>;
+    fn resume_await(&mut self, dst: usize, block: u32, value: crate::Value);
+}
+
+#[inline(never)]
+fn drive_async_frame(
+    frame: std::rc::Rc<std::cell::RefCell<dyn AotAsyncFrame>>,
+    resolve: crate::Value,
+    reject: crate::Value,
+) {
+    loop {
+        let outcome = match crate::catch_js_result(|| frame.borrow_mut().run()) {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                reject.call(crate::Value::Undefined, vec![reason]);
+                return;
+            }
+        };
+        match outcome {
+            AsyncOutcome::Complete(value) => {
+                resolve.call(crate::Value::Undefined, vec![value]);
+                return;
+            }
+            AsyncOutcome::Await {
+                value,
+                dst,
+                resume,
+                reject: reject_block,
+            } => {
+                let dst = dst as usize;
+                let awaited = crate::intrinsics::await_value(&value);
+                if let Some(crate::promise::PromiseStatus::Fulfilled(ready)) =
+                    crate::promise::status(&awaited)
+                {
+                    frame.borrow_mut().resume_await(dst, resume, ready);
+                    continue;
+                }
+                let fulfilled_frame = std::rc::Rc::clone(&frame);
+                let fulfilled_resolve = resolve.clone();
+                let fulfilled_reject = reject.clone();
+                let on_fulfilled = crate::Value::function(move |_, arguments| {
+                    let ready = arguments
+                        .first()
+                        .cloned()
+                        .unwrap_or(crate::Value::Undefined);
+                    fulfilled_frame
+                        .borrow_mut()
+                        .resume_await(dst, resume, ready);
+                    drive_async_frame(
+                        std::rc::Rc::clone(&fulfilled_frame),
+                        fulfilled_resolve.clone(),
+                        fulfilled_reject.clone(),
+                    );
+                    crate::Value::Undefined
+                });
+                let rejected_frame = std::rc::Rc::clone(&frame);
+                let rejected_resolve = resolve.clone();
+                let rejected_reject = reject.clone();
+                let on_rejected = crate::Value::function(move |_, arguments| {
+                    let reason = arguments
+                        .first()
+                        .cloned()
+                        .unwrap_or(crate::Value::Undefined);
+                    rejected_frame
+                        .borrow_mut()
+                        .resume_await(dst, reject_block, reason);
+                    drive_async_frame(
+                        std::rc::Rc::clone(&rejected_frame),
+                        rejected_resolve.clone(),
+                        rejected_reject.clone(),
+                    );
+                    crate::Value::Undefined
+                });
+                crate::intrinsics::call_method(
+                    &awaited,
+                    &crate::Value::string("then"),
+                    vec![on_fulfilled, on_rejected],
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Start driving an AOT `async` function frame and return its result Promise.
+#[inline(never)]
+pub fn run_async_frame(frame: std::rc::Rc<std::cell::RefCell<dyn AotAsyncFrame>>) -> crate::Value {
+    crate::intrinsics::promise_new(vec![crate::Value::function(move |_, arguments| {
+        let resolve = arguments
+            .first()
+            .cloned()
+            .unwrap_or(crate::Value::Undefined);
+        let reject = arguments.get(1).cloned().unwrap_or(crate::Value::Undefined);
+        drive_async_frame(std::rc::Rc::clone(&frame), resolve, reject);
+        crate::Value::Undefined
+    })])
+}
+
+/// Generated AOT synchronous generator frame wrapped by [new_generator_object].
+pub trait AotGeneratorFrame {
+    fn resume(&mut self, kind: u8, input: crate::Value) -> crate::Value;
+}
+
+/// Construct a JS generator object (`next`/`return`/`throw`/`Symbol.iterator`)
+/// backed by an AOT generator frame without monomorphizing closures per generator.
+#[inline(never)]
+pub fn new_generator_object(
+    frame: std::rc::Rc<std::cell::RefCell<dyn AotGeneratorFrame>>,
+) -> crate::Value {
+    let generator = crate::Value::object(std::collections::HashMap::new());
+    for (name, kind) in [("next", 0_u8), ("return", 1_u8), ("throw", 2_u8)] {
+        let frame = std::rc::Rc::clone(&frame);
+        generator.set_property(
+            name,
+            crate::Value::function(move |_, arguments| {
+                let input = arguments
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::Value::Undefined);
+                frame.borrow_mut().resume(kind, input)
+            }),
+        );
+    }
+    let iterable = generator.clone();
+    generator.set_property(
+        "__w3cos_symbol_iterator",
+        crate::Value::function(move |_, _| iterable.clone()),
+    );
+    generator
+}
+
+/// Invoke a delegated iterator method (`next`/`return`/`throw`) for `yield*`
+/// in an AOT synchronous generator.
+#[inline(never)]
+pub fn generator_delegate_step(
+    iterator: &crate::Value,
+    method: &str,
+    arguments: Vec<crate::Value>,
+) -> Option<crate::Value> {
+    let method = iterator.get_property(method);
+    if method.is_nullish() {
+        return None;
+    }
+    if !method.is_callable() {
+        crate::throw_value(crate::Value::string(
+            "TypeError: delegated iterator method is not callable",
+        ));
+    }
+    let result = method.call(iterator.clone(), arguments);
+    if !result.is_object() && !result.is_function() {
+        crate::throw_value(crate::Value::string(
+            "TypeError: delegated iterator result is not an object",
+        ));
+    }
+    Some(result)
+}
+
+/// Invoke a delegated iterator method (`next`/`return`/`throw`) for `yield*`
+/// in an AOT async generator.
+#[inline(never)]
+pub fn async_generator_delegate_call(
+    iterator: &crate::Value,
+    method: &str,
+    arguments: Vec<crate::Value>,
+) -> Result<Option<crate::Value>, crate::Value> {
+    let method = iterator.get_property(method);
+    if method.is_nullish() {
+        return Ok(None);
+    }
+    if !method.is_callable() {
+        return Err(crate::Value::string(
+            "TypeError: delegated iterator method is not callable",
+        ));
+    }
+    match crate::catch_js(|| method.call(iterator.clone(), arguments)) {
+        Ok(value) => Ok(Some(value)),
+        Err(value) => Err(value),
+    }
+}
+
+/// Generated AOT async-generator frame driven by [new_async_generator_object].
+pub trait AotAsyncGeneratorFrame {
+    fn resume(&mut self, kind: u8, input: crate::Value) -> crate::Value;
+    fn resume_await(&mut self, dst: usize, block: u32, value: crate::Value);
+    fn reject_yield(&mut self, suspension: u32, reason: crate::Value);
+    fn complete_delegate(&mut self, suspension: u32, action: u8, value: crate::Value);
+    fn set_suspended_delegate(&mut self, suspension: u32);
+    fn suspended_yield_id(&self) -> Option<u32>;
+    fn set_completed(&mut self);
+}
+
+struct AsyncGeneratorRequest {
+    kind: u8,
+    input: crate::Value,
+    resolve: crate::Value,
+    reject: crate::Value,
+}
+
+struct AsyncGeneratorQueue {
+    queue: std::collections::VecDeque<AsyncGeneratorRequest>,
+    active: Option<AsyncGeneratorRequest>,
+}
+
+#[derive(Clone)]
+struct AsyncGeneratorDriver {
+    frame: std::rc::Rc<std::cell::RefCell<dyn AotAsyncGeneratorFrame>>,
+    queue: std::rc::Rc<std::cell::RefCell<AsyncGeneratorQueue>>,
+}
+
+impl AsyncGeneratorDriver {
+    #[inline(never)]
+    fn settle_active(&self, fulfilled: bool, value: crate::Value) {
+        let request = self.queue.borrow_mut().active.take();
+        if let Some(request) = request {
+            let callback = if fulfilled {
+                request.resolve
+            } else {
+                request.reject
+            };
+            callback.call(crate::Value::Undefined, vec![value]);
+        }
+        self.drive();
+    }
+
+    #[inline(never)]
+    fn continue_active(&self) {
+        match crate::catch_js(|| self.frame.borrow_mut().resume(0, crate::Value::Undefined)) {
+            Ok(outcome) => self.handle(outcome),
+            Err(reason) => {
+                self.frame.borrow_mut().set_completed();
+                self.settle_active(false, reason);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn handle(&self, outcome: crate::Value) {
+        if outcome
+            .get_property("__w3cos_async_generator_delegate")
+            .to_bool()
+        {
+            let suspension = outcome.get_property("suspension").to_number() as u32;
+            let action = outcome.get_property("action").to_number() as u8;
+            let fulfilled_driver = self.clone();
+            let on_fulfilled = crate::Value::function(move |_, arguments| {
+                let result = arguments
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::Value::Undefined);
+                if !result.is_object() && !result.is_function() {
+                    fulfilled_driver.frame.borrow_mut().reject_yield(
+                        suspension,
+                        crate::Value::string(
+                            "TypeError: delegated iterator result is not an object",
+                        ),
+                    );
+                    fulfilled_driver.continue_active();
+                    return crate::Value::Undefined;
+                }
+                if action == 3 {
+                    fulfilled_driver.frame.borrow_mut().complete_delegate(
+                        suspension,
+                        action,
+                        crate::Value::Undefined,
+                    );
+                    fulfilled_driver.continue_active();
+                    return crate::Value::Undefined;
+                }
+                let value = result.get_property("value");
+                if result.get_property("done").to_bool() {
+                    fulfilled_driver
+                        .frame
+                        .borrow_mut()
+                        .complete_delegate(suspension, action, value);
+                    fulfilled_driver.continue_active();
+                } else {
+                    let yielded_driver = fulfilled_driver.clone();
+                    let on_yielded = crate::Value::function(move |_, arguments| {
+                        let value = arguments
+                            .first()
+                            .cloned()
+                            .unwrap_or(crate::Value::Undefined);
+                        yielded_driver
+                            .frame
+                            .borrow_mut()
+                            .set_suspended_delegate(suspension);
+                        yielded_driver.settle_active(true, iter_result(value, false));
+                        crate::Value::Undefined
+                    });
+                    let rejected_yield_driver = fulfilled_driver.clone();
+                    let on_yield_rejected = crate::Value::function(move |_, arguments| {
+                        let reason = arguments
+                            .first()
+                            .cloned()
+                            .unwrap_or(crate::Value::Undefined);
+                        rejected_yield_driver
+                            .frame
+                            .borrow_mut()
+                            .reject_yield(suspension, reason);
+                        rejected_yield_driver.continue_active();
+                        crate::Value::Undefined
+                    });
+                    let awaited = crate::intrinsics::await_value(&value);
+                    crate::intrinsics::call_method(
+                        &awaited,
+                        &crate::Value::string("then"),
+                        vec![on_yielded, on_yield_rejected],
+                    );
+                }
+                crate::Value::Undefined
+            });
+            let rejected_driver = self.clone();
+            let on_rejected = crate::Value::function(move |_, arguments| {
+                let reason = arguments
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::Value::Undefined);
+                rejected_driver
+                    .frame
+                    .borrow_mut()
+                    .reject_yield(suspension, reason);
+                rejected_driver.continue_active();
+                crate::Value::Undefined
+            });
+            let awaited = crate::intrinsics::await_value(&crate::intrinsics::get_property(
+                &outcome,
+                &crate::Value::string("value"),
+            ));
+            crate::intrinsics::call_method(
+                &awaited,
+                &crate::Value::string("then"),
+                vec![on_fulfilled, on_rejected],
+            );
+            return;
+        }
+
+        if outcome
+            .get_property("__w3cos_async_generator_await")
+            .to_bool()
+        {
+            let dst = outcome.get_property("dst").to_number() as usize;
+            let resume_block = outcome.get_property("resume").to_number() as u32;
+            let reject_block = outcome.get_property("reject").to_number() as u32;
+            let fulfilled_driver = self.clone();
+            let on_fulfilled = crate::Value::function(move |_, arguments| {
+                let value = arguments
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::Value::Undefined);
+                fulfilled_driver
+                    .frame
+                    .borrow_mut()
+                    .resume_await(dst, resume_block, value);
+                fulfilled_driver.continue_active();
+                crate::Value::Undefined
+            });
+            let rejected_driver = self.clone();
+            let on_rejected = crate::Value::function(move |_, arguments| {
+                let reason = arguments
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::Value::Undefined);
+                rejected_driver
+                    .frame
+                    .borrow_mut()
+                    .resume_await(dst, reject_block, reason);
+                rejected_driver.continue_active();
+                crate::Value::Undefined
+            });
+            let awaited = crate::intrinsics::await_value(&crate::intrinsics::get_property(
+                &outcome,
+                &crate::Value::string("value"),
+            ));
+            crate::intrinsics::call_method(
+                &awaited,
+                &crate::Value::string("then"),
+                vec![on_fulfilled, on_rejected],
+            );
+            return;
+        }
+
+        let done = outcome.get_property("done").to_bool();
+        let value = outcome.get_property("value");
+        let fulfilled_driver = self.clone();
+        let on_fulfilled = crate::Value::function(move |_, arguments| {
+            let value = arguments
+                .first()
+                .cloned()
+                .unwrap_or(crate::Value::Undefined);
+            fulfilled_driver.settle_active(true, iter_result(value, done));
+            crate::Value::Undefined
+        });
+        let rejected_driver = self.clone();
+        let on_rejected = crate::Value::function(move |_, arguments| {
+            let reason = arguments
+                .first()
+                .cloned()
+                .unwrap_or(crate::Value::Undefined);
+            if done {
+                rejected_driver.frame.borrow_mut().set_completed();
+                rejected_driver.settle_active(false, reason);
+            } else {
+                let Some(suspension) = rejected_driver.frame.borrow().suspended_yield_id() else {
+                    rejected_driver.settle_active(false, reason);
+                    return crate::Value::Undefined;
+                };
+                rejected_driver
+                    .frame
+                    .borrow_mut()
+                    .reject_yield(suspension, reason);
+                rejected_driver.continue_active();
+            }
+            crate::Value::Undefined
+        });
+        let awaited = crate::intrinsics::await_value(&value);
+        crate::intrinsics::call_method(
+            &awaited,
+            &crate::Value::string("then"),
+            vec![on_fulfilled, on_rejected],
+        );
+    }
+
+    #[inline(never)]
+    fn drive(&self) {
+        let request = {
+            let mut q = self.queue.borrow_mut();
+            if q.active.is_some() {
+                return;
+            }
+            let Some(request) = q.queue.pop_front() else {
+                return;
+            };
+            let kind = request.kind;
+            let input = request.input.clone();
+            q.active = Some(request);
+            (kind, input)
+        };
+        match crate::catch_js(|| self.frame.borrow_mut().resume(request.0, request.1)) {
+            Ok(outcome) => self.handle(outcome),
+            Err(reason) => {
+                self.frame.borrow_mut().set_completed();
+                self.settle_active(false, reason);
+            }
+        }
+    }
+
+    #[inline(never)]
+    fn enqueue(&self, kind: u8, input: crate::Value) -> crate::Value {
+        let driver = self.clone();
+        crate::intrinsics::promise_new(vec![crate::Value::function(move |_, arguments| {
+            let resolve = arguments
+                .first()
+                .cloned()
+                .unwrap_or(crate::Value::Undefined);
+            let reject = arguments.get(1).cloned().unwrap_or(crate::Value::Undefined);
+            driver
+                .queue
+                .borrow_mut()
+                .queue
+                .push_back(AsyncGeneratorRequest {
+                    kind,
+                    input: input.clone(),
+                    resolve,
+                    reject,
+                });
+            driver.drive();
+            crate::Value::Undefined
+        })])
+    }
+}
+
+/// Construct a JS async-generator object (`next`/`return`/`throw`/`Symbol.asyncIterator`)
+/// backed by an AOT async-generator frame without monomorphizing closures or
+/// duplicating the promise/queue driver per async generator.
+#[inline(never)]
+pub fn new_async_generator_object(
+    frame: std::rc::Rc<std::cell::RefCell<dyn AotAsyncGeneratorFrame>>,
+) -> crate::Value {
+    let driver = AsyncGeneratorDriver {
+        frame,
+        queue: std::rc::Rc::new(std::cell::RefCell::new(AsyncGeneratorQueue {
+            queue: std::collections::VecDeque::new(),
+            active: None,
+        })),
+    };
+    let generator = crate::Value::object(std::collections::HashMap::new());
+    for (name, kind) in [("next", 0_u8), ("return", 1_u8), ("throw", 2_u8)] {
+        let driver = driver.clone();
+        generator.set_property(
+            name,
+            crate::Value::function(move |_, arguments| {
+                let input = arguments
+                    .first()
+                    .cloned()
+                    .unwrap_or(crate::Value::Undefined);
+                driver.enqueue(kind, input)
+            }),
+        );
+    }
+    let iterable = generator.clone();
+    generator.set_property(
+        "__w3cos_symbol_async_iterator",
+        crate::Value::function(move |_, _| iterable.clone()),
+    );
+    generator
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -1167,5 +1691,70 @@ mod tests {
         super::set_slot_fn_name_length(&c2, "slot_add", 2);
         assert_eq!(c2.get_property("name"), crate::Value::string("slot_add"));
         assert_eq!(c2.get_property("length"), crate::Value::Number(2.0));
+    }
+
+    #[test]
+    fn async_and_generator_drivers_preserve_semantics() {
+        struct CountingAsync {
+            step: u8,
+            got: crate::Value,
+        }
+        impl super::AotAsyncFrame for CountingAsync {
+            fn run(&mut self) -> Result<super::AsyncOutcome, crate::Value> {
+                match self.step {
+                    0 => Ok(super::AsyncOutcome::Await {
+                        value: crate::intrinsics::promise_resolve(vec![crate::Value::Number(21.0)]),
+                        dst: 0,
+                        resume: 1,
+                        reject: 2,
+                    }),
+                    1 => Ok(super::AsyncOutcome::Complete(crate::Value::Number(
+                        self.got.to_number() * 2.0,
+                    ))),
+                    _ => Err(self.got.clone()),
+                }
+            }
+            fn resume_await(&mut self, _dst: usize, block: u32, value: crate::Value) {
+                self.got = value;
+                self.step = block as u8;
+            }
+        }
+        let promise =
+            super::run_async_frame(std::rc::Rc::new(std::cell::RefCell::new(CountingAsync {
+                step: 0,
+                got: crate::Value::Undefined,
+            })));
+        assert!(matches!(
+            crate::promise::status(&promise),
+            Some(crate::promise::PromiseStatus::Fulfilled(v)) if v == crate::Value::Number(42.0)
+        ));
+
+        struct SimpleGen(f64);
+        impl super::AotGeneratorFrame for SimpleGen {
+            fn resume(&mut self, kind: u8, input: crate::Value) -> crate::Value {
+                if kind == 1 {
+                    return super::iter_result(input, true);
+                }
+                self.0 += 1.0;
+                super::iter_result(crate::Value::Number(self.0), false)
+            }
+        }
+        let generator =
+            super::new_generator_object(std::rc::Rc::new(std::cell::RefCell::new(SimpleGen(0.0))));
+        let r1 = generator
+            .get_property("next")
+            .call(generator.clone(), vec![]);
+        assert_eq!(r1.get_property("value"), crate::Value::Number(1.0));
+        assert_eq!(r1.get_property("done"), crate::Value::Bool(false));
+        let iter_self = generator
+            .get_property("__w3cos_symbol_iterator")
+            .call(generator.clone(), vec![]);
+        assert_eq!(
+            iter_self
+                .get_property("return")
+                .call(iter_self.clone(), vec![crate::Value::Number(9.0)])
+                .get_property("done"),
+            crate::Value::Bool(true)
+        );
     }
 }

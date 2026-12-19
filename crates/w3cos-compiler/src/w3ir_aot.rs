@@ -2902,24 +2902,14 @@ fn generate_async_function_with_factories(
 
     Ok(format!(
         r#"
-enum {type_name}Outcome {{
-    Await {{
-        value: w3cos_core::Value,
-        dst: u32,
-        resume: u32,
-        reject: u32,
-    }},
-    Complete(w3cos_core::Value),
-}}
-
 struct {type_name} {{
 {registers_field}
 {num_field}{slot_fields}    block: u32,
 }}
 
 impl {type_name} {{
-    fn completed(value: w3cos_core::Value) -> {type_name}Outcome {{
-        {type_name}Outcome::Complete(value)
+    fn completed(value: w3cos_core::Value) -> w3cos_core::aot_slots::AsyncOutcome {{
+        w3cos_core::aot_slots::AsyncOutcome::Complete(value)
     }}
 
     fn awaited(
@@ -2927,16 +2917,18 @@ impl {type_name} {{
         dst: u32,
         resume_block: u32,
         reject_block: u32,
-    ) -> {type_name}Outcome {{
-        {type_name}Outcome::Await {{
+    ) -> w3cos_core::aot_slots::AsyncOutcome {{
+        w3cos_core::aot_slots::AsyncOutcome::Await {{
             value,
             dst,
             resume: resume_block,
             reject: reject_block,
         }}
     }}
+}}
 
-    fn run(&mut self) -> Result<{type_name}Outcome, w3cos_core::Value> {{
+impl w3cos_core::aot_slots::AotAsyncFrame for {type_name} {{
+    fn run(&mut self) -> Result<w3cos_core::aot_slots::AsyncOutcome, w3cos_core::Value> {{
         'drive: loop {{
             match self.block {{
 {blocks}                _ => return Err(
@@ -2946,82 +2938,9 @@ impl {type_name} {{
         }}
     }}
 
-    fn drive(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        resolve: w3cos_core::Value,
-        reject: w3cos_core::Value,
-    ) {{
-        let outcome = match w3cos_core::catch_js_result(|| frame.borrow_mut().run()) {{
-            Ok(outcome) => outcome,
-            Err(reason) => {{
-                reject.call(w3cos_core::Value::Undefined, vec![reason]);
-                return;
-            }}
-        }};
-        match outcome {{
-            {type_name}Outcome::Complete(value) => {{
-                resolve.call(w3cos_core::Value::Undefined, vec![value]);
-            }}
-            {type_name}Outcome::Await {{
-                value,
-                dst,
-                resume,
-                reject: reject_block,
-            }} => {{
-                let dst = dst as usize;
-                let awaited = w3cos_core::intrinsics::await_value(&value);
-                if let Some(w3cos_core::promise::PromiseStatus::Fulfilled(ready)) =
-                    w3cos_core::promise::status(&awaited)
-                {{
-                    {{
-                        let mut frame = frame.borrow_mut();
-                        frame.registers[dst] = ready;
-                        frame.block = resume;
-                    }}
-                    Self::drive(frame, resolve, reject);
-                    return;
-                }}
-                let fulfilled_frame = std::rc::Rc::clone(&frame);
-                let fulfilled_resolve = resolve.clone();
-                let fulfilled_reject = reject.clone();
-                let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-                    {{
-                        let mut frame = fulfilled_frame.borrow_mut();
-                        frame.registers[dst] =
-                            arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        frame.block = resume;
-                    }}
-                    Self::drive(
-                        std::rc::Rc::clone(&fulfilled_frame),
-                        fulfilled_resolve.clone(),
-                        fulfilled_reject.clone(),
-                    );
-                    w3cos_core::Value::Undefined
-                }});
-                let rejected_frame = std::rc::Rc::clone(&frame);
-                let rejected_resolve = resolve.clone();
-                let rejected_reject = reject.clone();
-                let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                    {{
-                        let mut frame = rejected_frame.borrow_mut();
-                        frame.registers[dst] =
-                            arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        frame.block = reject_block;
-                    }}
-                    Self::drive(
-                        std::rc::Rc::clone(&rejected_frame),
-                        rejected_resolve.clone(),
-                        rejected_reject.clone(),
-                    );
-                    w3cos_core::Value::Undefined
-                }});
-                w3cos_core::intrinsics::call_method(
-                    &awaited,
-                    &w3cos_core::Value::string("then"),
-                    vec![on_fulfilled, on_rejected],
-                );
-            }}
-        }}
+    fn resume_await(&mut self, dst: usize, block: u32, value: w3cos_core::Value) {{
+        self.registers[dst] = value;
+        self.block = block;
     }}
 }}
 
@@ -3030,19 +2949,13 @@ pub fn {rust_name}(
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    let frame = std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
+{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    w3cos_core::aot_slots::run_async_frame(std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
 {registers_init}
 {num_init}        bindings,
         capture_getters,
         capture_setters,
         block: {entry},
-    }}));
-    w3cos_core::intrinsics::promise_new(vec![w3cos_core::Value::function(move |_, arguments| {{
-        let resolve = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-        let reject = arguments.get(1).cloned().unwrap_or(w3cos_core::Value::Undefined);
-        {type_name}::drive(std::rc::Rc::clone(&frame), resolve, reject);
-        w3cos_core::Value::Undefined
-    }})])
+    }})))
 }}
 "#,
         registers_field = emit_registers_field(plan.n_val),
@@ -3229,22 +3142,7 @@ impl {type_name} {{
         method: &str,
         arguments: Vec<w3cos_core::Value>,
     ) -> Option<w3cos_core::Value> {{
-        let method = iterator.get_property(method);
-        if method.is_nullish() {{
-            return None;
-        }}
-        if !method.is_callable() {{
-            return w3cos_core::throw_value(
-                w3cos_core::Value::string("TypeError: delegated iterator method is not callable")
-            );
-        }}
-        let result = method.call(iterator.clone(), arguments);
-        if !result.is_object() && !result.is_function() {{
-            return w3cos_core::throw_value(
-                w3cos_core::Value::string("TypeError: delegated iterator result is not an object")
-            );
-        }}
-        Some(result)
+        w3cos_core::aot_slots::generator_delegate_step(iterator, method, arguments)
     }}
 
     fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
@@ -3293,12 +3191,18 @@ impl {type_name} {{
     }}
 }}
 
+impl w3cos_core::aot_slots::AotGeneratorFrame for {type_name} {{
+    fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
+        Self::resume(self, kind, input)
+    }}
+}}
+
 pub fn {rust_name}(
     __this: w3cos_core::Value,
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    let frame = std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
+{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    w3cos_core::aot_slots::new_generator_object(std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
         state: {type_name}State::Start,
 {registers_init}
 {num_init}        bindings,
@@ -3306,21 +3210,7 @@ pub fn {rust_name}(
         capture_setters,
         delegate_iterator: None,
         block: {entry},
-    }}));
-    let generator = w3cos_core::Value::object(std::collections::HashMap::new());
-    for (name, kind) in [("next", 0_u8), ("return", 1_u8), ("throw", 2_u8)] {{
-        let frame = std::rc::Rc::clone(&frame);
-        generator.set_property(name, w3cos_core::Value::function(move |_, arguments| {{
-            let input = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            frame.borrow_mut().resume(kind, input)
-        }}));
-    }}
-    let iterable = generator.clone();
-    generator.set_property(
-        "__w3cos_symbol_iterator",
-        w3cos_core::Value::function(move |_, _| iterable.clone()),
-    );
-    generator
+    }})))
 }}
 "#,
         registers_field = emit_registers_field(plan.n_val),
@@ -3344,7 +3234,6 @@ fn generate_async_generator_with_factories(
     let slot_fields = emit_slot_fields(storage);
     let slot_bindings_new = emit_bindings_new(storage);
     let slot_capture_init = emit_capture_init(storage);
-    let request_name = format!("{type_name}Request");
 
     let mut blocks = String::new();
     for block in &function.blocks {
@@ -3519,20 +3408,11 @@ enum {type_name}State {{
     Completed,
 }}
 
-struct {request_name} {{
-    kind: u8,
-    input: w3cos_core::Value,
-    resolve: w3cos_core::Value,
-    reject: w3cos_core::Value,
-}}
-
 struct {type_name} {{
     state: {type_name}State,
 {registers_field}
 {num_field}{slot_fields}    delegate_iterator: Option<w3cos_core::Value>,
     block: u32,
-    queue: std::collections::VecDeque<{request_name}>,
-    active: Option<{request_name}>,
 }}
 
 impl {type_name} {{
@@ -3562,19 +3442,7 @@ impl {type_name} {{
         method: &str,
         arguments: Vec<w3cos_core::Value>,
     ) -> Result<Option<w3cos_core::Value>, w3cos_core::Value> {{
-        let method = iterator.get_property(method);
-        if method.is_nullish() {{
-            return Ok(None);
-        }}
-        if !method.is_callable() {{
-            return Err(w3cos_core::Value::string(
-                "TypeError: delegated iterator method is not callable"
-            ));
-        }}
-        match w3cos_core::catch_js(|| method.call(iterator.clone(), arguments)) {{
-            Ok(value) => Ok(Some(value)),
-            Err(value) => Err(value),
-        }}
+        w3cos_core::aot_slots::async_generator_delegate_call(iterator, method, arguments)
     }}
 
     fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
@@ -3644,257 +3512,40 @@ impl {type_name} {{
         }}
     }}
 
-    fn settle_active(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        fulfilled: bool,
-        value: w3cos_core::Value,
-    ) {{
-        let request = frame.borrow_mut().active.take();
-        if let Some(request) = request {{
-            let callback = if fulfilled {{ request.resolve }} else {{ request.reject }};
-            callback.call(w3cos_core::Value::Undefined, vec![value]);
-        }}
-        Self::drive(frame);
+}}
+
+impl w3cos_core::aot_slots::AotAsyncGeneratorFrame for {type_name} {{
+    fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
+        Self::resume(self, kind, input)
     }}
 
-    fn handle(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        outcome: w3cos_core::Value,
-    ) {{
-        if outcome
-            .get_property("__w3cos_async_generator_delegate")
-            .to_bool()
-        {{
-            let suspension = outcome.get_property("suspension").to_number() as u32;
-            let action = outcome.get_property("action").to_number() as u8;
-            let fulfilled_frame = std::rc::Rc::clone(&frame);
-            let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-                let result = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                if !result.is_object() && !result.is_function() {{
-                    fulfilled_frame.borrow_mut().reject_yield(
-                        suspension,
-                        w3cos_core::Value::string(
-                            "TypeError: delegated iterator result is not an object"
-                        ),
-                    );
-                    Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                    return w3cos_core::Value::Undefined;
-                }}
-                if action == 3 {{
-                    fulfilled_frame.borrow_mut().complete_delegate(
-                        suspension,
-                        action,
-                        w3cos_core::Value::Undefined,
-                    );
-                    Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                    return w3cos_core::Value::Undefined;
-                }}
-                let value = result.get_property("value");
-                if result.get_property("done").to_bool() {{
-                    fulfilled_frame
-                        .borrow_mut()
-                        .complete_delegate(suspension, action, value);
-                    Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                }} else {{
-                    let yielded_frame = std::rc::Rc::clone(&fulfilled_frame);
-                    let on_yielded = w3cos_core::Value::function(move |_, arguments| {{
-                        let value = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        yielded_frame.borrow_mut().state =
-                            {type_name}State::SuspendedDelegate(suspension);
-                        Self::settle_active(
-                            std::rc::Rc::clone(&yielded_frame),
-                            true,
-                            Self::result(value, false),
-                        );
-                        w3cos_core::Value::Undefined
-                    }});
-                    let rejected_yield_frame = std::rc::Rc::clone(&fulfilled_frame);
-                    let on_yield_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                        let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        rejected_yield_frame
-                            .borrow_mut()
-                            .reject_yield(suspension, reason);
-                        Self::continue_active(std::rc::Rc::clone(&rejected_yield_frame));
-                        w3cos_core::Value::Undefined
-                    }});
-                    let awaited = w3cos_core::intrinsics::await_value(&value);
-                    w3cos_core::intrinsics::call_method(
-                        &awaited,
-                        &w3cos_core::Value::string("then"),
-                        vec![on_yielded, on_yield_rejected],
-                    );
-                }}
-                w3cos_core::Value::Undefined
-            }});
-            let rejected_frame = std::rc::Rc::clone(&frame);
-            let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                rejected_frame.borrow_mut().reject_yield(suspension, reason);
-                Self::continue_active(std::rc::Rc::clone(&rejected_frame));
-                w3cos_core::Value::Undefined
-            }});
-            let awaited = w3cos_core::intrinsics::await_value(
-                &w3cos_core::intrinsics::get_property(
-                    &outcome,
-                    &w3cos_core::Value::string("value"),
-                ),
-            );
-            w3cos_core::intrinsics::call_method(
-                &awaited,
-                &w3cos_core::Value::string("then"),
-                vec![on_fulfilled, on_rejected],
-            );
-            return;
-        }}
-
-        if outcome
-            .get_property("__w3cos_async_generator_await")
-            .to_bool()
-        {{
-            let dst = outcome.get_property("dst").to_number() as usize;
-            let resume_block = outcome.get_property("resume").to_number() as u32;
-            let reject_block = outcome.get_property("reject").to_number() as u32;
-            let fulfilled_frame = std::rc::Rc::clone(&frame);
-            let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-                let value = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                {{
-                    let mut frame = fulfilled_frame.borrow_mut();
-                    frame.registers[dst] = value;
-                    frame.block = resume_block;
-                    frame.state = {type_name}State::Ready;
-                }}
-                Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                w3cos_core::Value::Undefined
-            }});
-            let rejected_frame = std::rc::Rc::clone(&frame);
-            let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                {{
-                    let mut frame = rejected_frame.borrow_mut();
-                    frame.registers[dst] = reason;
-                    frame.block = reject_block;
-                    frame.state = {type_name}State::Ready;
-                }}
-                Self::continue_active(std::rc::Rc::clone(&rejected_frame));
-                w3cos_core::Value::Undefined
-            }});
-            let awaited = w3cos_core::intrinsics::await_value(
-                &w3cos_core::intrinsics::get_property(
-                    &outcome,
-                    &w3cos_core::Value::string("value"),
-                ),
-            );
-            w3cos_core::intrinsics::call_method(
-                &awaited,
-                &w3cos_core::Value::string("then"),
-                vec![on_fulfilled, on_rejected],
-            );
-            return;
-        }}
-
-        let done = outcome.get_property("done").to_bool();
-        let value = outcome.get_property("value");
-        let fulfilled_frame = std::rc::Rc::clone(&frame);
-        let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-            let value = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            Self::settle_active(
-                std::rc::Rc::clone(&fulfilled_frame),
-                true,
-                Self::result(value, done),
-            );
-            w3cos_core::Value::Undefined
-        }});
-        let rejected_frame = std::rc::Rc::clone(&frame);
-        let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-            let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            if done {{
-                rejected_frame.borrow_mut().state = {type_name}State::Completed;
-                Self::settle_active(
-                    std::rc::Rc::clone(&rejected_frame),
-                    false,
-                    reason,
-                );
-            }} else {{
-                let suspension = match rejected_frame.borrow().state {{
-                    {type_name}State::Suspended(suspension) => suspension,
-                    _ => {{
-                        Self::settle_active(
-                            std::rc::Rc::clone(&rejected_frame),
-                            false,
-                            reason,
-                        );
-                        return w3cos_core::Value::Undefined;
-                    }}
-                }};
-                rejected_frame.borrow_mut().reject_yield(suspension, reason);
-                Self::continue_active(std::rc::Rc::clone(&rejected_frame));
-            }}
-            w3cos_core::Value::Undefined
-        }});
-        let awaited = w3cos_core::intrinsics::await_value(&value);
-        w3cos_core::intrinsics::call_method(
-            &awaited,
-            &w3cos_core::Value::string("then"),
-            vec![on_fulfilled, on_rejected],
-        );
+    fn resume_await(&mut self, dst: usize, block: u32, value: w3cos_core::Value) {{
+        self.registers[dst] = value;
+        self.block = block;
+        self.state = {type_name}State::Ready;
     }}
 
-    fn continue_active(frame: std::rc::Rc<std::cell::RefCell<Self>>) {{
-        match w3cos_core::catch_js(|| {{
-            frame
-                .borrow_mut()
-                .resume(0, w3cos_core::Value::Undefined)
-        }}) {{
-            Ok(outcome) => Self::handle(frame, outcome),
-            Err(reason) => {{
-                frame.borrow_mut().state = {type_name}State::Completed;
-                Self::settle_active(frame, false, reason);
-            }}
+    fn reject_yield(&mut self, suspension: u32, reason: w3cos_core::Value) {{
+        Self::reject_yield(self, suspension, reason);
+    }}
+
+    fn complete_delegate(&mut self, suspension: u32, action: u8, value: w3cos_core::Value) {{
+        Self::complete_delegate(self, suspension, action, value);
+    }}
+
+    fn set_suspended_delegate(&mut self, suspension: u32) {{
+        self.state = {type_name}State::SuspendedDelegate(suspension);
+    }}
+
+    fn suspended_yield_id(&self) -> Option<u32> {{
+        match self.state {{
+            {type_name}State::Suspended(suspension) => Some(suspension),
+            _ => None,
         }}
     }}
 
-    fn drive(frame: std::rc::Rc<std::cell::RefCell<Self>>) {{
-        let request = {{
-            let mut frame = frame.borrow_mut();
-            if frame.active.is_some() {{
-                return;
-            }}
-            let Some(request) = frame.queue.pop_front() else {{
-                return;
-            }};
-            let kind = request.kind;
-            let input = request.input.clone();
-            frame.active = Some(request);
-            (kind, input)
-        }};
-        match w3cos_core::catch_js(|| {{
-            frame.borrow_mut().resume(request.0, request.1)
-        }}) {{
-            Ok(outcome) => Self::handle(frame, outcome),
-            Err(reason) => {{
-                frame.borrow_mut().state = {type_name}State::Completed;
-                Self::settle_active(frame, false, reason);
-            }}
-        }}
-    }}
-
-    fn enqueue(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        kind: u8,
-        input: w3cos_core::Value,
-    ) -> w3cos_core::Value {{
-        w3cos_core::intrinsics::promise_new(vec![w3cos_core::Value::function(move |_, arguments| {{
-            let resolve = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            let reject = arguments.get(1).cloned().unwrap_or(w3cos_core::Value::Undefined);
-            frame.borrow_mut().queue.push_back({request_name} {{
-                kind,
-                input: input.clone(),
-                resolve,
-                reject,
-            }});
-            Self::drive(std::rc::Rc::clone(&frame));
-            w3cos_core::Value::Undefined
-        }})])
+    fn set_completed(&mut self) {{
+        self.state = {type_name}State::Completed;
     }}
 }}
 
@@ -3903,7 +3554,7 @@ pub fn {rust_name}(
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    let frame = std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
+{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    w3cos_core::aot_slots::new_async_generator_object(std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
         state: {type_name}State::Start,
 {registers_init}
 {num_init}        bindings,
@@ -3911,23 +3562,7 @@ pub fn {rust_name}(
         capture_setters,
         delegate_iterator: None,
         block: {entry},
-        queue: std::collections::VecDeque::new(),
-        active: None,
-    }}));
-    let generator = w3cos_core::Value::object(std::collections::HashMap::new());
-    for (name, kind) in [("next", 0_u8), ("return", 1_u8), ("throw", 2_u8)] {{
-        let frame = std::rc::Rc::clone(&frame);
-        generator.set_property(name, w3cos_core::Value::function(move |_, arguments| {{
-            let input = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            {type_name}::enqueue(std::rc::Rc::clone(&frame), kind, input)
-        }}));
-    }}
-    let iterable = generator.clone();
-    generator.set_property(
-        "__w3cos_symbol_async_iterator",
-        w3cos_core::Value::function(move |_, _| iterable.clone()),
-    );
-    generator
+    }})))
 }}
 "#,
         registers_field = emit_registers_field(plan.n_val),
@@ -8167,14 +7802,12 @@ fn main() {{
             .clone();
         let generated =
             generate_async_function_from_module(&module, &function, "calculate_aot").unwrap();
-        assert!(generated.contains("Outcome::Await"));
-        assert!(generated.contains("Outcome::Complete"));
-        assert!(generated.contains("w3cos_core::promise::PromiseStatus::Fulfilled"));
+        assert!(generated.contains("w3cos_core::aot_slots::AsyncOutcome::Await"));
+        assert!(generated.contains("w3cos_core::aot_slots::AsyncOutcome::Complete"));
+        assert!(generated.contains("w3cos_core::aot_slots::AotAsyncFrame"));
+        assert!(generated.contains("w3cos_core::aot_slots::run_async_frame"));
         assert!(!generated.contains("__w3cos_async_function_await"));
         assert!(!generated.contains("__w3cos_async_function_complete"));
-        assert!(generated.contains("w3cos_core::intrinsics::await_value"));
-        assert!(generated.contains("w3cos_core::intrinsics::promise_new"));
-        assert!(generated.contains("w3cos_core::intrinsics::call_method"));
         assert!(!generated.contains("w3cos_core::promise::resolve"));
         assert!(!generated.contains(".call_method(\"then\""));
         assert!(!generated.contains("w3cos_vm"));
