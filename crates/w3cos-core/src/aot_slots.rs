@@ -559,6 +559,181 @@ pub fn call_method_completion_slice(
     crate::intrinsics::call_method_completion(object, key, args)
 }
 
+/// Construct an [crate::AotCaptureMap] from a mutable slice of `(id, capture)` pairs out of line.
+///
+/// Moving entries out of `&mut [(u32, AotCapture)]` via `mem::replace` avoids per-arity
+/// `HashMap::from([(u32, AotCapture); N])` / `array::IntoIter` monomorphizations at every
+/// generated closure or module capture site.
+#[inline(never)]
+pub fn capture_map(entries: &mut [(u32, crate::AotCapture)]) -> crate::AotCaptureMap {
+    let mut map = crate::AotCaptureMap::with_capacity(entries.len());
+    for (id, capture) in entries.iter_mut() {
+        let taken = std::mem::replace(
+            capture,
+            crate::AotCapture::Accessors(crate::Value::Undefined, crate::Value::Undefined),
+        );
+        map.insert(*id, taken);
+    }
+    map
+}
+
+/// Wrap an initial [crate::Value] in a shared `AotCapture::Cell` out of line.
+#[inline(never)]
+pub fn capture_cell(value: crate::Value) -> crate::AotCapture {
+    crate::AotCapture::Cell(std::rc::Rc::new(std::cell::RefCell::new((value, true))))
+}
+
+/// Allocate a heap-backed register bank filled with `Value::Undefined` out of line.
+#[inline(never)]
+pub fn undefined_registers(len: usize) -> Vec<crate::Value> {
+    vec![crate::Value::Undefined; len]
+}
+
+/// Allocate a dense binding-slot vector filled with `None` out of line.
+#[inline(never)]
+pub fn empty_binding_slots(
+    len: usize,
+) -> Vec<Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>> {
+    vec![None; len]
+}
+
+/// Allocate a dense capture-accessor slot vector filled with `None` out of line.
+#[inline(never)]
+pub fn empty_capture_slots(len: usize) -> Vec<Option<crate::Value>> {
+    vec![None; len]
+}
+
+/// Store a freshly boxed binding cell into a dense binding-slot slice out of line.
+#[inline(never)]
+pub fn store_binding_cell(
+    bindings: &mut [Option<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>],
+    index: usize,
+    value: (crate::Value, bool),
+) {
+    if let Some(slot) = bindings.get_mut(index) {
+        *slot = Some(std::rc::Rc::new(std::cell::RefCell::new(value)));
+    }
+}
+
+/// Store a freshly boxed binding cell into sparse binding slots out of line.
+#[inline(never)]
+pub fn store_binding_cell_sparse(
+    bindings: &mut SparseSlots<std::rc::Rc<std::cell::RefCell<(crate::Value, bool)>>>,
+    id: u32,
+    value: (crate::Value, bool),
+) {
+    bindings.insert(id, std::rc::Rc::new(std::cell::RefCell::new(value)));
+}
+
+/// Allocate a `num_cells` map for shared unboxed numeric bindings out of line.
+#[inline(never)]
+pub fn new_num_cells(
+    ids: &[u32],
+) -> std::collections::HashMap<u32, std::rc::Rc<std::cell::Cell<Option<f64>>>> {
+    let mut map = std::collections::HashMap::with_capacity(ids.len());
+    for &id in ids {
+        map.insert(id, std::rc::Rc::new(std::cell::Cell::new(None)));
+    }
+    map
+}
+
+/// Construct an `import.meta` object `{ url }` out of line.
+#[inline(never)]
+pub fn import_meta_object(url: &str) -> crate::Value {
+    let mut map = std::collections::HashMap::with_capacity(1);
+    map.insert("url".to_string(), crate::Value::string(url));
+    crate::Value::object(map)
+}
+
+/// Construct an iterator result object `{ value, done }` out of line.
+#[inline(never)]
+pub fn iter_result(value: crate::Value, done: bool) -> crate::Value {
+    let mut map = std::collections::HashMap::with_capacity(2);
+    map.insert("value".to_string(), value);
+    map.insert("done".to_string(), crate::Value::Bool(done));
+    crate::Value::object(map)
+}
+
+/// Construct an async-generator await suspension descriptor out of line.
+#[inline(never)]
+pub fn async_gen_awaited(
+    value: crate::Value,
+    dst: u32,
+    resume_block: u32,
+    reject_block: u32,
+) -> crate::Value {
+    let mut map = std::collections::HashMap::with_capacity(5);
+    map.insert(
+        "__w3cos_async_generator_await".to_string(),
+        crate::Value::Bool(true),
+    );
+    map.insert("value".to_string(), value);
+    map.insert("dst".to_string(), crate::Value::Number(dst as f64));
+    map.insert(
+        "resume".to_string(),
+        crate::Value::Number(resume_block as f64),
+    );
+    map.insert(
+        "reject".to_string(),
+        crate::Value::Number(reject_block as f64),
+    );
+    crate::Value::object(map)
+}
+
+/// Construct an async-generator yield* delegation descriptor out of line.
+#[inline(never)]
+pub fn async_gen_delegated(value: crate::Value, suspension: u32, action: u8) -> crate::Value {
+    let mut map = std::collections::HashMap::with_capacity(4);
+    map.insert(
+        "__w3cos_async_generator_delegate".to_string(),
+        crate::Value::Bool(true),
+    );
+    map.insert("value".to_string(), value);
+    map.insert(
+        "suspension".to_string(),
+        crate::Value::Number(suspension as f64),
+    );
+    map.insert("action".to_string(), crate::Value::Number(action as f64));
+    crate::Value::object(map)
+}
+
+fn evaluate_runtime_module_or_throw(specifier: &str) {
+    let evaluation = crate::module_registry::evaluate(specifier).unwrap_or_else(|| {
+        crate::throw_value(crate::Value::from(format!(
+            "ReferenceError: runtime module `{specifier}` is not registered"
+        )))
+    });
+    if let Some(crate::promise::PromiseStatus::Rejected(reason)) =
+        crate::promise::status(&evaluation)
+    {
+        crate::throw_value(reason);
+    }
+}
+
+/// Evaluate a runtime module and return its namespace object out of line.
+#[inline(never)]
+pub fn require_runtime_namespace(specifier: &str) -> crate::Value {
+    evaluate_runtime_module_or_throw(specifier);
+    crate::module_registry::namespace(specifier).unwrap_or_else(|| {
+        crate::throw_value(crate::Value::from(format!(
+            "ReferenceError: runtime module `{specifier}` is not registered"
+        )))
+    })
+}
+
+/// Evaluate a runtime module and read a named export out of line.
+#[inline(never)]
+pub fn require_runtime_export(specifier: &str, imported: &str) -> crate::Value {
+    evaluate_runtime_module_or_throw(specifier);
+    crate::module_registry::export(specifier, imported)
+        .unwrap_or_else(|| {
+            crate::throw_value(crate::Value::from(format!(
+                "SyntaxError: module `{specifier}` has no export `{imported}`"
+            )))
+        })
+        .read()
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -803,5 +978,75 @@ mod tests {
         .unwrap();
         assert_eq!(res, crate::Value::Number(3.0));
         assert_eq!(arr.get_property("2"), crate::Value::Number(30.0));
+    }
+
+    #[test]
+    fn capture_map_frame_and_descriptor_helpers_preserve_semantics() {
+        let mut caps = [
+            (2, super::capture_cell(crate::Value::Number(7.0))),
+            (
+                5,
+                crate::AotCapture::Accessors(crate::Value::Number(1.0), crate::Value::Undefined),
+            ),
+        ];
+        let map = super::capture_map(&mut caps);
+        assert_eq!(map.len(), 2);
+        match map.get(&2) {
+            Some(crate::AotCapture::Cell(cell)) => {
+                assert_eq!(cell.borrow().0, crate::Value::Number(7.0));
+                assert!(cell.borrow().1);
+            }
+            _ => panic!("unexpected cell capture"),
+        }
+
+        let regs = super::undefined_registers(4);
+        assert_eq!(regs.len(), 4);
+        assert!(regs.iter().all(|v| *v == crate::Value::Undefined));
+
+        let mut dense = super::empty_binding_slots(3);
+        super::store_binding_cell(&mut dense, 1, (crate::Value::string("hi"), true));
+        assert_eq!(
+            dense[1].as_ref().unwrap().borrow().0,
+            crate::Value::string("hi")
+        );
+        assert_eq!(super::empty_capture_slots(2).len(), 2);
+
+        let mut sparse = super::SparseSlots::new(&[10, 20]);
+        super::store_binding_cell_sparse(&mut sparse, 20, (crate::Value::Number(9.0), false));
+        assert_eq!(
+            sparse.get(&20).unwrap().borrow().0,
+            crate::Value::Number(9.0)
+        );
+
+        let num_cells = super::new_num_cells(&[3, 8]);
+        assert_eq!(num_cells.len(), 2);
+        assert_eq!(num_cells[&3].get(), None);
+
+        let meta = super::import_meta_object("file:///app.js");
+        assert_eq!(
+            meta.get_property("url"),
+            crate::Value::string("file:///app.js")
+        );
+
+        let res = super::iter_result(crate::Value::Number(42.0), true);
+        assert_eq!(res.get_property("value"), crate::Value::Number(42.0));
+        assert_eq!(res.get_property("done"), crate::Value::Bool(true));
+
+        let aw = super::async_gen_awaited(crate::Value::Number(1.0), 2, 3, 4);
+        assert_eq!(
+            aw.get_property("__w3cos_async_generator_await"),
+            crate::Value::Bool(true)
+        );
+        assert_eq!(aw.get_property("dst"), crate::Value::Number(2.0));
+        assert_eq!(aw.get_property("resume"), crate::Value::Number(3.0));
+        assert_eq!(aw.get_property("reject"), crate::Value::Number(4.0));
+
+        let dg = super::async_gen_delegated(crate::Value::Number(5.0), 6, 1);
+        assert_eq!(
+            dg.get_property("__w3cos_async_generator_delegate"),
+            crate::Value::Bool(true)
+        );
+        assert_eq!(dg.get_property("suspension"), crate::Value::Number(6.0));
+        assert_eq!(dg.get_property("action"), crate::Value::Number(1.0));
     }
 }
