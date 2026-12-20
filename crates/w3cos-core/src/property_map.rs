@@ -433,8 +433,15 @@ impl ShapedBuf {
     fn push(&mut self, value: Value) {
         let (len, cap) = (self.header().len as usize, self.header().cap as usize);
         if len == cap {
-            // Double from 1 (1, 2, 4, 8, ...): small objects stay exact.
-            let new_cap = cap.max(1).saturating_mul(2).max(len + 1);
+            // Exact for 1..=4, then ~1.5x (6, 9, 13, 19, 28, 42, 64) to cut
+            // power-of-two capacity slack on medium objects.
+            let new_cap = if cap < 4 {
+                cap + 1
+            } else {
+                cap.saturating_add(cap >> 1)
+                    .min(MAX_SHAPE_KEYS)
+                    .max(len + 1)
+            };
             assert!(new_cap <= u32::MAX as usize, "shaped slot capacity");
             let new_layout = Self::layout(new_cap);
             // Safety: `self.0` was allocated with `layout(cap)`; the header
@@ -646,9 +653,10 @@ impl Clone for PropertyStore {
 #[derive(Clone)]
 struct DictStore {
     entries: Vec<(JsString, Value)>,
-    /// Positions into `entries`, hashed by key. Empty while
-    /// `entries.len() <= DICT_LINEAR` (lookups scan instead).
-    index: hashbrown::HashTable<u32>,
+    /// Positions into `entries`, hashed by key. Boxed on demand only once
+    /// `entries.len() > DICT_LINEAR` so small dictionaries pay one pointer
+    /// instead of an inline `HashTable` header.
+    index: Option<Box<hashbrown::HashTable<u32>>>,
     has_index_key: bool,
 }
 
@@ -665,7 +673,7 @@ impl DictStore {
     fn from_entries(entries: Vec<(JsString, Value)>, has_index_key: bool) -> Self {
         let mut dict = Self {
             entries,
-            index: hashbrown::HashTable::new(),
+            index: None,
             has_index_key,
         };
         if dict.entries.len() > DICT_LINEAR {
@@ -681,10 +689,11 @@ impl DictStore {
 
     fn rebuild_index(&mut self) {
         let Self { entries, index, .. } = self;
-        index.clear();
-        index.reserve(entries.len(), |&i| key_hash(entries[i as usize].0.as_str()));
+        let table = index.get_or_insert_with(|| Box::new(hashbrown::HashTable::new()));
+        table.clear();
+        table.reserve(entries.len(), |&i| key_hash(entries[i as usize].0.as_str()));
         for (i, (key, _)) in entries.iter().enumerate() {
-            index.insert_unique(key_hash(key.as_str()), i as u32, |&j| {
+            table.insert_unique(key_hash(key.as_str()), i as u32, |&j| {
                 key_hash(entries[j as usize].0.as_str())
             });
         }
@@ -692,10 +701,10 @@ impl DictStore {
 
     #[inline]
     fn position(&self, key: &str) -> Option<usize> {
-        if self.index.is_empty() {
+        let Some(index) = self.index.as_deref() else {
             return self.entries.iter().position(|(k, _)| k.as_str() == key);
-        }
-        self.index
+        };
+        index
             .find(key_hash(key), |&i| {
                 self.entries[i as usize].0.as_str() == key
             })
@@ -717,10 +726,17 @@ impl DictStore {
     /// Append a key known to be absent.
     fn push(&mut self, key: JsString, value: Value) {
         let i = self.entries.len();
+        let cap = self.entries.capacity();
+        if i == cap {
+            // Exact for 1..=4 (small objects that fell back to dictionary
+            // mode after MAX_SHAPES), then ~1.5x to curb Vec doubling slack.
+            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
+            self.entries.reserve_exact(extra);
+        }
         let hash = key_hash(key.as_str());
         self.entries.push((key, value));
-        if !self.index.is_empty() {
-            let Self { entries, index, .. } = self;
+        if let Some(index) = self.index.as_deref_mut() {
+            let entries = &self.entries;
             index.insert_unique(hash, i as u32, |&j| {
                 key_hash(entries[j as usize].0.as_str())
             });
@@ -732,37 +748,38 @@ impl DictStore {
     fn remove(&mut self, key: &str) -> Option<Value> {
         let pos = self.position(key)?;
         let (_, value) = self.entries.remove(pos);
-        if !self.index.is_empty() {
-            if self.entries.len() <= DICT_LINEAR {
-                self.index = hashbrown::HashTable::new();
-            } else {
-                let pos = pos as u32;
-                self.index.retain(|i| {
-                    if *i == pos {
-                        return false;
-                    }
-                    if *i > pos {
-                        *i -= 1;
-                    }
-                    true
-                });
-            }
+        if self.entries.len() <= DICT_LINEAR {
+            self.index = None;
+        } else if let Some(index) = self.index.as_deref_mut() {
+            let pos = pos as u32;
+            index.retain(|i| {
+                if *i == pos {
+                    return false;
+                }
+                if *i > pos {
+                    *i -= 1;
+                }
+                true
+            });
         }
         Some(value)
     }
 
     fn heap_bytes(&self) -> usize {
+        let index_bytes = self.index.as_deref().map_or(0, |index| {
+            std::mem::size_of::<hashbrown::HashTable<u32>>().saturating_add(
+                index
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<u32>() + 1),
+            )
+        });
         std::mem::size_of::<Self>()
             .saturating_add(
                 self.entries
                     .capacity()
                     .saturating_mul(std::mem::size_of::<(JsString, Value)>()),
             )
-            .saturating_add(
-                self.index
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<u32>() + 1),
-            )
+            .saturating_add(index_bytes)
     }
 }
 
@@ -1478,16 +1495,31 @@ mod tests {
     fn shaped_buffers_grow_clone_and_convert_without_losing_values() {
         let names: Vec<String> = (0..40).map(|i| format!("sb_key_{i}")).collect();
         let mut map = PropertyMap::new();
+        let mut expected_cap = 0usize;
         for (i, name) in names.iter().enumerate() {
             map.insert_str(name, Value::string(&format!("v{i}")));
             assert_eq!(map.len(), i + 1);
             assert!(map.is_compact());
-            let cap = (i + 1).next_power_of_two();
+            if expected_cap < i + 1 {
+                expected_cap = if expected_cap < 4 {
+                    expected_cap + 1
+                } else {
+                    expected_cap
+                        .saturating_add(expected_cap >> 1)
+                        .min(MAX_SHAPE_KEYS)
+                        .max(i + 1)
+                };
+            }
             assert_eq!(
                 map.heap_bytes(),
-                std::mem::size_of::<ShapedHeader>() + cap * std::mem::size_of::<Value>()
+                std::mem::size_of::<ShapedHeader>() + expected_cap * std::mem::size_of::<Value>()
             );
         }
+        assert!(
+            std::mem::size_of::<DictStore>() <= 40,
+            "DictStore should box its HashTable on demand: got {} bytes",
+            std::mem::size_of::<DictStore>()
+        );
         let copy = map.clone();
         // Overwrite in place, then leave the shape tree.
         map.insert_str("sb_key_3", Value::Number(3.0));
