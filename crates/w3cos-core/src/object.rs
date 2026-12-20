@@ -10,10 +10,10 @@ type FastMap<K, V> = FxHashMap<K, V>;
 type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
 use crate::heap::{HeapAllocation, HeapKind};
-use crate::js_string::JsString;
+use crate::js_string::{JsString, SharedKey};
 use crate::property_map::PropertyMap;
 use crate::proxy::ProxyHandler;
-use crate::value::{FunctionData, JsObjectRef, Value};
+use crate::value::{CompactObjectRef, FunctionData, Value};
 
 #[derive(Clone)]
 pub(crate) enum PrivateElement {
@@ -107,7 +107,7 @@ impl PrivateElements {
 
 /// Own keys marked non-enumerable, boxed on first insert.
 #[derive(Clone, Default)]
-pub(crate) struct KeySet(Option<Box<FastSet<crate::js_string::JsString>>>);
+pub(crate) struct KeySet(Option<Box<FastSet<SharedKey>>>);
 
 impl KeySet {
     pub(crate) fn contains(&self, key: &str) -> bool {
@@ -119,7 +119,7 @@ impl KeySet {
         // prototype, method names) share one allocation and survive reset.
         self.0
             .get_or_insert_with(Default::default)
-            .insert(crate::js_string::JsString::heap_shared(key))
+            .insert(SharedKey::new(key))
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
@@ -130,14 +130,14 @@ impl KeySet {
         self.0.as_ref().is_none_or(|set| set.is_empty())
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &crate::js_string::JsString> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &SharedKey> {
         self.0.iter().flat_map(|set| set.iter())
     }
 
     fn boxed_bytes(&self) -> usize {
         self.0
             .as_ref()
-            .map_or(0, |_| std::mem::size_of::<FastSet<String>>())
+            .map_or(0, |_| std::mem::size_of::<FastSet<SharedKey>>())
     }
 }
 
@@ -234,12 +234,15 @@ const AUX_HAS_BIGINT: u8 = 1 << 1;
 pub struct JsObject {
     /// Own string-keyed data properties. Empty is heap-free; ≤4 stay inline.
     pub(crate) properties: PropertyMap,
-    pub(crate) prototype: Option<JsObjectRef>,
+    pub(crate) prototype: Option<CompactObjectRef>,
     /// Lazily boxed rare state: class / private / enumerability fields, the
     /// proxy handler and the call slot. `None` on ordinary objects.
     pub(crate) rare: Option<Box<RareObjectData>>,
     heap_allocation: HeapAllocation,
 }
+
+const _: () = assert!(std::mem::size_of::<JsObject>() == 32);
+const _: () = assert!(std::mem::size_of::<RefCell<JsObject>>() == 40);
 
 impl JsObject {
     /// Kept in the heap ticket's spare byte so `JsObject` has no padding
@@ -561,10 +564,10 @@ impl JsObject {
         if self.own_getter(key).is_some() {
             return Value::Undefined;
         }
-        if let Some(ref proto) = self.prototype {
-            if proto.is_live() {
-                return proto.borrow().get_direct(key);
-            }
+        if let Some(ref proto) = self.prototype
+            && let Some(val) = proto.with_borrowed(|p| p.get_direct(key))
+        {
+            return val;
         }
         Value::Undefined
     }
@@ -619,7 +622,9 @@ impl JsObject {
     pub fn may_have_getter_properties(&self) -> bool {
         self.has_getter_properties()
             || self.prototype.as_ref().is_some_and(|prototype| {
-                prototype.is_live() && prototype.borrow().may_have_getter_properties()
+                prototype
+                    .with_borrowed(|p| p.may_have_getter_properties())
+                    .unwrap_or(false)
             })
     }
 
@@ -638,10 +643,10 @@ impl JsObject {
         if self.properties.contains_key(key) {
             return true;
         }
-        if let Some(ref proto) = self.prototype {
-            if proto.is_live() {
-                return proto.borrow().has_direct(key);
-            }
+        if let Some(ref proto) = self.prototype
+            && let Some(found) = proto.with_borrowed(|p| p.has_direct(key))
+        {
+            return found;
         }
         false
     }
@@ -804,10 +809,12 @@ impl JsObject {
         {
             return None;
         }
-        Some(match &self.prototype {
-            Some(proto) if proto.is_live() => proto.as_value(),
-            _ => Value::Null,
-        })
+        Some(
+            self.prototype
+                .as_ref()
+                .and_then(CompactObjectRef::as_value)
+                .unwrap_or(Value::Null),
+        )
     }
 
     /// `[[GetPrototypeOf]]`.
@@ -818,10 +825,10 @@ impl JsObject {
                 return trap(&target);
             }
         }
-        match &self.prototype {
-            Some(proto) if proto.is_live() => proto.as_value(),
-            _ => Value::Null,
-        }
+        self.prototype
+            .as_ref()
+            .and_then(CompactObjectRef::as_value)
+            .unwrap_or(Value::Null)
     }
 
     /// `[[SetPrototypeOf]]`.
@@ -836,16 +843,14 @@ impl JsObject {
     }
 
     fn set_prototype_direct(&mut self, proto: &Value) -> bool {
-        match proto {
-            _ if proto.as_object().is_some() => {
-                self.prototype = Some(proto.as_object().expect("object"));
-                true
-            }
-            _ if proto.is_null() => {
-                self.prototype = None;
-                true
-            }
-            _ => false,
+        if let Some(object) = proto.as_object() {
+            self.prototype = Some(CompactObjectRef::from_ref(object));
+            true
+        } else if proto.is_null() {
+            self.prototype = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -1042,7 +1047,7 @@ mod tests {
         .as_object()
         .expect("object prototype");
         let mut obj = JsObject::new();
-        obj.prototype = Some(prototype);
+        obj.prototype = Some(CompactObjectRef::from_ref(prototype));
         obj.set_direct(
             "__w3cos_getter_length",
             Value::function(|_, _| Value::Number(1.0)),
@@ -1183,13 +1188,13 @@ mod tests {
         // PropertyMap stays as-is.
         assert_eq!(
             std::mem::size_of::<JsObject>(),
-            48,
-            "the rare record (proxy handler, call slot) and a 12B heap ticket should keep JsObject at 56B (was 296)"
+            32,
+            "compact prototype + rare record + compact heap ticket should keep JsObject at 32B (was 48)"
         );
         assert_eq!(
             std::mem::size_of::<RefCell<JsObject>>(),
-            56,
-            "RefCell<JsObject> should be 64B: 64 slots per 4K page-arena chunk (was 304)"
+            40,
+            "RefCell<JsObject> should be 40B: 102 slots per 4K page-arena chunk (was 56)"
         );
         assert!(
             empty.rare.is_none(),
@@ -1215,7 +1220,7 @@ mod tests {
 
     #[test]
     fn object_slot_payload_fills_a_64_byte_page_arena_class() {
-        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 56);
+        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 40);
         assert!(std::mem::size_of::<RefCell<crate::value::ArrayStorage>>() <= 56);
     }
 
@@ -1331,7 +1336,9 @@ mod tests {
         let parent_rc = Rc::new(RefCell::new(parent));
 
         let mut child = JsObject::new();
-        child.prototype = Some(JsObjectRef::from_host(parent_rc));
+        child.prototype = Some(CompactObjectRef::from_ref(
+            crate::value::JsObjectRef::from_host(parent_rc),
+        ));
         child.set_direct("own", Value::Number(1.0));
 
         assert_eq!(child.get_direct("own").to_number(), 1.0);

@@ -282,10 +282,10 @@ pub fn init_captures_dense(
     capture_getters: &mut [Option<crate::Value>],
     capture_setters: &mut [Option<crate::Value>],
 ) {
-    for (binding, capture) in captures.iter() {
-        let index = *binding as usize;
+    for (binding, capture) in captures.iter_refs() {
+        let index = binding as usize;
         match capture {
-            crate::AotCapture::Accessors(getter, setter) => {
+            crate::value::AotCaptureRef::Accessors(getter, setter) => {
                 if let Some(slot) = capture_getters.get_mut(index) {
                     *slot = Some(getter.clone());
                 }
@@ -293,13 +293,14 @@ pub fn init_captures_dense(
                     *slot = Some(setter.clone());
                 }
             }
-            crate::AotCapture::Cell(cell) => {
+            crate::value::AotCaptureRef::Cell(_) => {
                 if let Some(slot) = bindings.get_mut(index) {
-                    *slot = Some(std::rc::Rc::clone(cell));
+                    *slot = capture.clone_cell();
                 }
             }
-            crate::AotCapture::Number(cell) => {
-                let (getter, setter) = number_capture_accessors(cell);
+            crate::value::AotCaptureRef::Number(_) => {
+                let cell = capture.clone_number().expect("number capture");
+                let (getter, setter) = number_capture_accessors(&cell);
                 if let Some(slot) = capture_getters.get_mut(index) {
                     *slot = Some(getter);
                 }
@@ -321,12 +322,12 @@ pub fn init_captures_packed(
     capture_getters: &mut [Option<crate::Value>],
     capture_setters: &mut [Option<crate::Value>],
 ) {
-    for (binding, capture) in captures.iter() {
-        let Some(index) = ids.iter().position(|id| id == binding) else {
+    for (binding, capture) in captures.iter_refs() {
+        let Some(index) = ids.iter().position(|&id| id == binding) else {
             continue;
         };
         match capture {
-            crate::AotCapture::Accessors(getter, setter) => {
+            crate::value::AotCaptureRef::Accessors(getter, setter) => {
                 if let Some(slot) = capture_getters.get_mut(index) {
                     *slot = Some(getter.clone());
                 }
@@ -334,13 +335,14 @@ pub fn init_captures_packed(
                     *slot = Some(setter.clone());
                 }
             }
-            crate::AotCapture::Cell(cell) => {
+            crate::value::AotCaptureRef::Cell(_) => {
                 if let Some(slot) = bindings.get_mut(index) {
-                    *slot = Some(std::rc::Rc::clone(cell));
+                    *slot = capture.clone_cell();
                 }
             }
-            crate::AotCapture::Number(cell) => {
-                let (getter, setter) = number_capture_accessors(cell);
+            crate::value::AotCaptureRef::Number(_) => {
+                let cell = capture.clone_number().expect("number capture");
+                let (getter, setter) = number_capture_accessors(&cell);
                 if let Some(slot) = capture_getters.get_mut(index) {
                     *slot = Some(getter);
                 }
@@ -361,19 +363,20 @@ pub fn init_captures_sparse(
     capture_getters: &mut SparseSlots<crate::Value>,
     capture_setters: &mut SparseSlots<crate::Value>,
 ) {
-    for (binding, capture) in captures.iter() {
+    for (binding, capture) in captures.iter_refs() {
         match capture {
-            crate::AotCapture::Accessors(getter, setter) => {
-                capture_getters.insert(*binding, getter.clone());
-                capture_setters.insert(*binding, setter.clone());
+            crate::value::AotCaptureRef::Accessors(getter, setter) => {
+                capture_getters.insert(binding, getter.clone());
+                capture_setters.insert(binding, setter.clone());
             }
-            crate::AotCapture::Cell(cell) => {
-                bindings.insert(*binding, std::rc::Rc::clone(cell));
+            crate::value::AotCaptureRef::Cell(_) => {
+                bindings.insert(binding, capture.clone_cell().expect("cell capture"));
             }
-            crate::AotCapture::Number(cell) => {
-                let (getter, setter) = number_capture_accessors(cell);
-                capture_getters.insert(*binding, getter);
-                capture_setters.insert(*binding, setter);
+            crate::value::AotCaptureRef::Number(_) => {
+                let cell = capture.clone_number().expect("number capture");
+                let (getter, setter) = number_capture_accessors(&cell);
+                capture_getters.insert(binding, getter);
+                capture_setters.insert(binding, setter);
             }
         }
     }
@@ -1446,7 +1449,7 @@ mod tests {
         super::nest_capture(&mut out, 2, None, None, Some(cell), false, false);
         match out.get(&2) {
             Some(crate::AotCapture::Accessors(getter, setter)) => {
-                assert_eq!(*setter, crate::Value::Undefined);
+                assert_eq!(setter, crate::Value::Undefined);
                 assert_eq!(
                     getter.call(crate::Value::Undefined, Vec::new()),
                     crate::Value::Number(7.0)
@@ -1461,7 +1464,7 @@ mod tests {
         super::nest_capture(&mut out, 3, None, None, Some(weak_cell), true, true);
         match out.get(&3) {
             Some(crate::AotCapture::Accessors(getter, setter)) => {
-                assert_eq!(*setter, crate::Value::Undefined);
+                assert_eq!(setter, crate::Value::Undefined);
                 let derefed = getter.call(crate::Value::Undefined, Vec::new());
                 assert_eq!(derefed.get_property("k"), crate::Value::Number(42.0));
             }
