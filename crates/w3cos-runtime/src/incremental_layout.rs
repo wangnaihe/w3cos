@@ -292,6 +292,72 @@ thread_local! {
     pub(super) static CSSOM_OWNER_INDEX_RANGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+/// `W3COS_OWNER_COUNTS_RETAIN` (off by default, `=1`/`=true` on, `=verify`):
+/// keep `cache.owner_counts` across in-place style patches when the incoming
+/// styles carry none of the internal CSSOM owner custom properties
+/// (`assign_style_here` preserves existing owner metadata on patched boxes).
+/// `=verify` recounts the whole tree on each retained hit and logs
+/// `[owner-counts-retain] verify mismatch` if the retained map differs.
+pub(super) fn owner_counts_retain_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = OWNER_COUNTS_RETAIN_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_OWNER_COUNTS_RETAIN").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static OWNER_COUNTS_RETAIN_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    pub(super) static OWNER_COUNTS_RETAIN_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static OWNER_COUNTS_RETAIN_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn style_has_cssom_owner_props(style: &w3cos_std::style::Style) -> bool {
+    style.custom_properties.as_ref().is_some_and(|properties| {
+        properties.contains_key(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
+            || properties.contains_key(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
+            || properties.contains_key(w3cos_std::inline_text::CSSOM_BOX_OWNERS)
+    })
+}
+
+pub(super) fn owner_counts_for(cache: &mut Cache) -> &HashMap<u32, u32> {
+    if cache.owner_counts.is_some() {
+        let mode = owner_counts_retain_mode();
+        if mode != 0 {
+            #[cfg(test)]
+            OWNER_COUNTS_RETAIN_HITS.with(|n| n.set(n.get() + 1));
+            if mode == 2 {
+                w3cos_dom::verify_hit!("W3COS_OWNER_COUNTS_RETAIN");
+                let mut fresh = HashMap::new();
+                collect_cssom_owners(&cache.component, &mut fresh);
+                if cache.owner_counts.as_ref() != Some(&fresh) {
+                    eprintln!(
+                        "[owner-counts-retain] verify mismatch: retained={} fresh={}",
+                        cache.owner_counts.as_ref().map_or(0, HashMap::len),
+                        fresh.len()
+                    );
+                    #[cfg(test)]
+                    OWNER_COUNTS_RETAIN_MISMATCHES.with(|n| n.set(n.get() + 1));
+                    cache.owner_counts = Some(fresh);
+                }
+            }
+        }
+    }
+    cache.owner_counts.get_or_insert_with(|| {
+        let mut counts = HashMap::new();
+        collect_cssom_owners(&cache.component, &mut counts);
+        counts
+    })
+}
+
 /// The host id of each box by preorder index (`u32::MAX` for none).
 pub(super) fn preorder_hosts_of(root: &Component) -> Vec<u32> {
     fn walk(component: &Component, hosts: &mut Vec<u32>) {
@@ -1342,8 +1408,12 @@ fn patch_and_compute(
     viewport_h: f32,
     geometry_only: bool,
 ) -> bool {
-    // A patch can restyle boxes in place; recount fragment owners lazily.
-    cache.owner_counts = None;
+    // A patch can restyle boxes in place; recount fragment owners lazily
+    // unless W3COS_OWNER_COUNTS_RETAIN keeps the existing counts when no
+    // incoming style carries internal CSSOM owner custom properties.
+    if cache.owner_counts.is_some() && owner_counts_retain_mode() == 0 {
+        cache.owner_counts = None;
+    }
     if dirty.is_empty() {
         // A cascade change with no dirty box can restyle descendants. Rebuild.
         if geometry_only {
@@ -1378,6 +1448,9 @@ fn patch_and_compute(
             return false;
         }
         let style = crate::dom::with_document(|document| document.computed_style_for(*id));
+        if cache.owner_counts.is_some() && style_has_cssom_owner_props(&style) {
+            cache.owner_counts = None;
+        }
         if !style_patch_is_safe(&style) {
             return false;
         }

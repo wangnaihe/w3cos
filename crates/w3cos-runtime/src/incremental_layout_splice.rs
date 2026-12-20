@@ -2472,11 +2472,7 @@ fn try_splice_with(
         if client.is_none() || roots_own || ancestors_own {
             return bail("cssom owner shape");
         }
-        let totals = cache.owner_counts.get_or_insert_with(|| {
-            let mut counts = std::collections::HashMap::new();
-            super::collect_cssom_owners(&cache.component, &mut counts);
-            counts
-        });
+        let totals = super::owner_counts_for(cache);
         let total = |owner: &u32| totals.get(owner).copied().unwrap_or(0);
         if old_owners
             .iter()
@@ -4530,11 +4526,7 @@ pub(super) fn try_style_subtree(
     // produced, so leave a tree with any fragment owner to the style splice,
     // which republishes per owner (or bails to a full layout).
     if style_subtree_owners_guard() {
-        let totals = cache.owner_counts.get_or_insert_with(|| {
-            let mut counts = std::collections::HashMap::new();
-            super::collect_cssom_owners(&cache.component, &mut counts);
-            counts
-        });
+        let totals = super::owner_counts_for(cache);
         if !totals.is_empty() {
             return bail("style cssom owners");
         }
@@ -4671,6 +4663,7 @@ pub(super) fn try_style_subtree(
         // background edit is still paint-only.
         crate::layout_ng::forget_patch_memo();
         at_path_mut(&mut cache.component, &solve_path).children = relowered.children;
+        cache.owner_counts = None;
     }
     cache.engine.invalidate();
     cache.engine_pending.clear();
@@ -5567,6 +5560,117 @@ mod tests {
             }
         }
         assert_eq!(CSSOM_OWNER_INDEX_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
+    /// `W3COS_OWNER_COUNTS_RETAIN`: in-place style toggles keep `owner_counts`
+    /// across style-splices without recounting the whole tree, and `verify`
+    /// confirms exact equivalence with a fresh `collect_cssom_owners` walk.
+    #[test]
+    fn owner_counts_retain_hits_across_in_place_style_toggles() {
+        use crate::incremental_layout::{
+            OWNER_COUNTS_RETAIN_HITS, OWNER_COUNTS_RETAIN_MISMATCHES, OWNER_COUNTS_RETAIN_OVERRIDE,
+        };
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                OWNER_COUNTS_RETAIN_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        for mode in [0u8, 2, 1] {
+            OWNER_COUNTS_RETAIN_OVERRIDE.with(|m| m.set(Some(mode)));
+            OWNER_COUNTS_RETAIN_HITS.with(|n| n.set(0));
+            OWNER_COUNTS_RETAIN_MISMATCHES.with(|n| n.set(0));
+            let _ = markdown_chat_page(32);
+            assert_matches_full(&format!("retain mode {mode} initial"));
+            assert_client_rects_match_full(&format!("retain mode {mode} initial rects"));
+            let chat = crate::dom::children(crate::dom::body_id())[0];
+            let msg = crate::dom::children(chat)[2];
+            for step in 0..8 {
+                let pad = if step % 2 == 0 { "18px" } else { "8px" };
+                crate::dom::set_style_property(msg, "padding-top", pad);
+                assert!(crate::incremental_layout::flush());
+                assert_matches_full(&format!("retain mode {mode} step {step}"));
+                assert_client_rects_match_full(&format!("retain mode {mode} step {step} rects"));
+            }
+            let hits = OWNER_COUNTS_RETAIN_HITS.with(std::cell::Cell::get);
+            if mode == 0 {
+                assert_eq!(hits, 0, "mode 0 must not hit retained owner_counts");
+            } else {
+                assert!(
+                    hits >= 6,
+                    "mode {mode}: expected retained owner_counts hits across toggles, got {hits}"
+                );
+            }
+            assert_eq!(
+                OWNER_COUNTS_RETAIN_MISMATCHES.with(std::cell::Cell::get),
+                0,
+                "mode {mode}: verify mismatch"
+            );
+        }
+    }
+
+    /// `W3COS_OWNER_COUNTS_RETAIN=verify`: interleaving in-place style toggles
+    /// with display changes, structural appends/removals, and text edits keeps
+    /// `owner_counts` exact with zero verify mismatches.
+    #[test]
+    fn owner_counts_retain_invalidates_on_structural_and_display_changes() {
+        use crate::incremental_layout::{
+            OWNER_COUNTS_RETAIN_MISMATCHES, OWNER_COUNTS_RETAIN_OVERRIDE,
+        };
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                OWNER_COUNTS_RETAIN_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        OWNER_COUNTS_RETAIN_OVERRIDE.with(|m| m.set(Some(2)));
+        OWNER_COUNTS_RETAIN_MISMATCHES.with(|n| n.set(0));
+        let streams = markdown_chat_page(16);
+        let chat = crate::dom::children(crate::dom::body_id())[0];
+        let msg1 = crate::dom::children(chat)[1];
+        let msg2 = crate::dom::children(chat)[2];
+        crate::dom::set_style_property(msg1, "padding-top", "20px");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after style toggle 1");
+        assert_client_rects_match_full("after style toggle 1 rects");
+        crate::dom::set_style_property(msg2, "display", "none");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after display none");
+        assert_client_rects_match_full("after display none rects");
+        crate::dom::set_style_property(msg2, "display", "flex");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after display flex");
+        assert_client_rects_match_full("after display flex rects");
+        let extra = crate::dom::create_element("div");
+        crate::dom::set_style_property(extra, "display", "flex");
+        let code = crate::dom::create_element("code");
+        let txt = crate::dom::create_text_node("extra_code()");
+        crate::dom::append_child(code, txt);
+        crate::dom::append_child(extra, code);
+        crate::dom::append_child(chat, extra);
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after append");
+        assert_client_rects_match_full("after append rects");
+        crate::dom::set_style_property(msg1, "padding-top", "10px");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after style toggle 2");
+        assert_client_rects_match_full("after style toggle 2 rects");
+        let (_p, tail) = streams[0];
+        crate::dom::set_text_content(tail, " updated text content for streaming");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after text edit");
+        assert_client_rects_match_full("after text edit rects");
+        crate::dom::remove_child(chat, extra);
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after remove");
+        assert_client_rects_match_full("after remove rects");
+        crate::dom::set_style_property(msg1, "padding-top", "16px");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("after style toggle 3");
+        assert_client_rects_match_full("after style toggle 3 rects");
+        assert_eq!(OWNER_COUNTS_RETAIN_MISMATCHES.with(std::cell::Cell::get), 0);
     }
 
     #[test]
