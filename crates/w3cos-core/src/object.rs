@@ -1451,9 +1451,9 @@ mod tests {
         let parent_rc = Rc::new(RefCell::new(parent));
 
         let mut child = JsObject::new();
-        child.prototype = Some(CompactObjectRef::from_ref(JsObjectRef::from_host(
-            parent_rc,
-        )));
+        child.prototype = Some(CompactObjectRef::from_ref(
+            crate::value::JsObjectRef::from_host(parent_rc),
+        ));
         child.set_direct("own", Value::Number(1.0));
 
         assert_eq!(child.get_direct("own").to_number(), 1.0);
