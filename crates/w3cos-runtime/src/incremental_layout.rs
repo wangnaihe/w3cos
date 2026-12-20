@@ -292,7 +292,7 @@ thread_local! {
     pub(super) static CSSOM_OWNER_INDEX_RANGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// `W3COS_OWNER_COUNTS_RETAIN` (off by default, `=1`/`=true` on, `=verify`):
+/// `W3COS_OWNER_COUNTS_RETAIN` (on by default, `=0`/`=false` off, `=verify`):
 /// keep `cache.owner_counts` across in-place style patches when the incoming
 /// styles carry none of the internal CSSOM owner custom properties
 /// (`assign_style_here` preserves existing owner metadata on patched boxes).
@@ -306,9 +306,9 @@ pub(super) fn owner_counts_retain_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_OWNER_COUNTS_RETAIN").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
