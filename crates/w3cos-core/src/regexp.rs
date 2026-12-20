@@ -629,7 +629,7 @@ type RegexKey = (String, String);
 /// of KiB, so the cache is bounded by recency instead of holding every
 /// pattern a long session ever ran: when full, the least recently used
 /// quarter is dropped (a dropped pattern simply recompiles on its next use).
-const REGEX_CACHE_LIMIT: usize = 256;
+const REGEX_CACHE_LIMIT: usize = 64;
 
 struct RegexCacheEntry {
     program: Option<Arc<Regex>>,
@@ -745,8 +745,16 @@ fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
     } else {
         format!("(?{modifiers}:{source})")
     };
-    Regex::new(&pattern).ok()
+    fancy_regex::RegexBuilder::new(&pattern)
+        .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT)
+        .build()
+        .ok()
 }
+
+/// Per-regex lazy DFA cache budget (default in regex-automata is 2 MiB per
+/// compiled program). Keeping it at 64 KiB avoids multi-MiB DFA tables across
+/// cached startup regexes while still accelerating hot patterns.
+const REGEX_DELEGATE_DFA_SIZE_LIMIT: usize = 64 << 10;
 
 fn exec_pattern(input: &str, source: &str, flags: &str) -> Value {
     exec_pattern_with_receiver(&Value::Undefined, input, source, flags)
