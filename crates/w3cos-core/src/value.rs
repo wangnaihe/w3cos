@@ -913,6 +913,149 @@ pub(crate) enum WeakJsArray {
     Host(Weak<RefCell<ArrayStorage>>),
 }
 
+/// 8-byte compact reference to a JS object for `JsObject::prototype`.
+///
+/// Packs either a host `Rc<RefCell<JsObject>>` (aligned heap pointer, bit 0 == 0)
+/// or an interned page-arena `(handle, epoch)` (bit 0 == 1) into one `NonZeroU64`,
+/// so `Option<CompactObjectRef>` is 8 bytes instead of 24-byte `Option<JsObjectRef>`.
+#[repr(transparent)]
+pub(crate) struct CompactObjectRef(std::num::NonZeroU64);
+
+const _: () = assert!(std::mem::size_of::<Option<CompactObjectRef>>() == 8);
+
+impl CompactObjectRef {
+    #[inline]
+    pub(crate) fn from_ref(object: JsObjectRef) -> Self {
+        let object = std::mem::ManuallyDrop::new(object);
+        match object.repr {
+            JsObjectRepr::Interned { handle, epoch, .. } => {
+                debug_assert!(epoch < (1u32 << 31), "page epoch overflow");
+                let bits = ((handle as u64) << 32) | (((epoch as u64) << 1) | 1);
+                // Safety: bit 0 is set, so `bits` is non-zero.
+                Self(unsafe { std::num::NonZeroU64::new_unchecked(bits) })
+            }
+            JsObjectRepr::Host(ref rc) => {
+                // Move ownership of the `Rc` out of the `ManuallyDrop` wrapper.
+                let rc = unsafe { std::ptr::read(rc) };
+                let ptr = Rc::into_raw(rc) as usize as u64;
+                debug_assert!(ptr != 0 && (ptr & 1) == 0);
+                // Safety: `Rc::into_raw` is non-null.
+                Self(unsafe { std::num::NonZeroU64::new_unchecked(ptr) })
+            }
+        }
+    }
+
+    #[inline]
+    fn raw_cell(&self) -> Option<*const RefCell<crate::JsObject>> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            Some(bits as usize as *const RefCell<crate::JsObject>)
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            crate::page_arena::object_ptr(handle)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_borrowed<R>(&self, f: impl FnOnce(&crate::JsObject) -> R) -> Option<R> {
+        let ptr = self.raw_cell()?;
+        // Safety: `self` owns a strong count on the host `Rc` or live arena slot.
+        let cell = unsafe { &*ptr };
+        Some(f(&cell.borrow()))
+    }
+
+    #[inline]
+    pub(crate) fn with_try_borrowed<R>(
+        &self,
+        f: impl FnOnce(&crate::JsObject) -> Option<R>,
+    ) -> Option<R> {
+        let ptr = self.raw_cell()?;
+        let cell = unsafe { &*ptr };
+        let guard = cell.try_borrow().ok()?;
+        f(&guard)
+    }
+
+    #[inline]
+    pub(crate) fn as_value(&self) -> Option<Value> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            // Safety: `self` holds one strong `Rc` count.
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                Some(Value::Object(Rc::from_raw(ptr)))
+            }
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            crate::page_arena::object_ptr(handle)?;
+            crate::page_arena::retain(crate::page_arena::SlotKind::Object, handle);
+            Some(Value::Imm(Immediate::from_object_handle(handle)))
+        }
+    }
+
+    #[cfg(feature = "leak-detector")]
+    pub(crate) fn to_ref(&self) -> Option<JsObjectRef> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                Some(JsObjectRef::from_host(Rc::from_raw(ptr)))
+            }
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            crate::page_arena::get_object(handle)
+        }
+    }
+}
+
+impl Clone for CompactObjectRef {
+    #[inline]
+    fn clone(&self) -> Self {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            unsafe { Rc::increment_strong_count(ptr) };
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch == crate::page_arena::current_epoch() {
+                let handle = (bits >> 32) as u32;
+                crate::page_arena::retain(crate::page_arena::SlotKind::Object, handle);
+            }
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for CompactObjectRef {
+    #[inline]
+    fn drop(&mut self) {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            drop(unsafe { Rc::from_raw(ptr) });
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch == crate::page_arena::current_epoch() {
+                let handle = (bits >> 32) as u32;
+                crate::page_arena::release(crate::page_arena::SlotKind::Object, handle);
+            }
+        }
+    }
+}
+
 impl Drop for JsObjectRef {
     #[inline]
     fn drop(&mut self) {
@@ -1504,13 +1647,162 @@ pub enum AotCapture {
     Number(Rc<Cell<Option<f64>>>),
 }
 
+/// Borrowed view of a capture entry stored inside [`AotCaptureMap`].
+pub enum AotCaptureRef<'a> {
+    Accessors(&'a Value, &'a Value),
+    Cell(*const RefCell<(Value, bool)>),
+    Number(*const Cell<Option<f64>>),
+}
+
+impl<'a> AotCaptureRef<'a> {
+    #[inline]
+    pub fn clone_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
+        let Self::Cell(ptr) = *self else {
+            return None;
+        };
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    #[inline]
+    pub fn clone_number(&self) -> Option<Rc<Cell<Option<f64>>>> {
+        let Self::Number(ptr) = *self else {
+            return None;
+        };
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+}
+
+const PACKED_TAG_MASK: usize = 0b11;
+const PACKED_TAG_CELL: usize = 0b00;
+const PACKED_TAG_NUMBER: usize = 0b01;
+const PACKED_TAG_ACCESSORS: usize = 0b10;
+
+/// 8-byte tagged `Rc` representation of [`AotCapture`].
+///
+/// `AotCapture::Accessors(Value, Value)` is 40 bytes inline, which used to
+/// bloat every `(u32, AotCapture)` slot to 48 bytes even though almost all
+/// captures are 8-byte `Cell` or `Number` `Rc`s. Tagging the three aligned
+/// `Rc` pointers packs every capture into 8 bytes (and shares accessor pairs
+/// across nested closures via `Rc::clone`).
+#[repr(transparent)]
+struct PackedCapture(std::num::NonZeroUsize);
+
+const _: () = assert!(std::mem::size_of::<PackedCapture>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::align_of::<RefCell<(Value, bool)>>() >= 4);
+const _: () = assert!(std::mem::align_of::<Cell<Option<f64>>>() >= 4);
+const _: () = assert!(std::mem::align_of::<(Value, Value)>() >= 4);
+
+impl PackedCapture {
+    #[inline]
+    fn from_capture(capture: AotCapture) -> Self {
+        let (ptr, tag) = match capture {
+            AotCapture::Cell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CELL),
+            AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
+            AotCapture::Accessors(get, set) => (
+                Rc::into_raw(Rc::new((get, set))) as usize,
+                PACKED_TAG_ACCESSORS,
+            ),
+        };
+        debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
+        Self(unsafe { std::num::NonZeroUsize::new_unchecked(ptr | tag) })
+    }
+
+    #[inline]
+    fn tag(&self) -> usize {
+        self.0.get() & PACKED_TAG_MASK
+    }
+
+    #[inline]
+    fn ptr_addr(&self) -> usize {
+        self.0.get() & !PACKED_TAG_MASK
+    }
+
+    #[inline]
+    fn as_ref(&self) -> AotCaptureRef<'_> {
+        let addr = self.ptr_addr();
+        match self.tag() {
+            PACKED_TAG_CELL => AotCaptureRef::Cell(addr as *const RefCell<(Value, bool)>),
+            PACKED_TAG_NUMBER => AotCaptureRef::Number(addr as *const Cell<Option<f64>>),
+            PACKED_TAG_ACCESSORS => {
+                let pair = unsafe { &*(addr as *const (Value, Value)) };
+                AotCaptureRef::Accessors(&pair.0, &pair.1)
+            }
+            _ => unreachable!("invalid PackedCapture tag"),
+        }
+    }
+
+    #[inline]
+    fn into_capture(self) -> AotCapture {
+        let this = std::mem::ManuallyDrop::new(self);
+        let addr = this.ptr_addr();
+        match this.tag() {
+            PACKED_TAG_CELL => {
+                AotCapture::Cell(unsafe { Rc::from_raw(addr as *const RefCell<(Value, bool)>) })
+            }
+            PACKED_TAG_NUMBER => {
+                AotCapture::Number(unsafe { Rc::from_raw(addr as *const Cell<Option<f64>>) })
+            }
+            PACKED_TAG_ACCESSORS => {
+                let rc = unsafe { Rc::from_raw(addr as *const (Value, Value)) };
+                match Rc::try_unwrap(rc) {
+                    Ok((get, set)) => AotCapture::Accessors(get, set),
+                    Err(rc) => AotCapture::Accessors(rc.0.clone(), rc.1.clone()),
+                }
+            }
+            _ => unreachable!("invalid PackedCapture tag"),
+        }
+    }
+
+    #[inline]
+    fn to_capture(&self) -> AotCapture {
+        self.clone().into_capture()
+    }
+}
+
+impl Clone for PackedCapture {
+    #[inline]
+    fn clone(&self) -> Self {
+        let addr = self.ptr_addr();
+        unsafe {
+            match self.tag() {
+                PACKED_TAG_CELL => {
+                    Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
+                }
+                PACKED_TAG_NUMBER => Rc::increment_strong_count(addr as *const Cell<Option<f64>>),
+                PACKED_TAG_ACCESSORS => Rc::increment_strong_count(addr as *const (Value, Value)),
+                _ => unreachable!("invalid PackedCapture tag"),
+            }
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for PackedCapture {
+    #[inline]
+    fn drop(&mut self) {
+        let addr = self.ptr_addr();
+        unsafe {
+            match self.tag() {
+                PACKED_TAG_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
+                PACKED_TAG_NUMBER => drop(Rc::from_raw(addr as *const Cell<Option<f64>>)),
+                PACKED_TAG_ACCESSORS => drop(Rc::from_raw(addr as *const (Value, Value))),
+                _ => unreachable!("invalid PackedCapture tag"),
+            }
+        }
+    }
+}
+
 /// Capture environment for an AOT-emitted nested function factory.
 ///
-/// Keys are W3IR binding ids. A closure captures only a handful of
-/// bindings, so this is a small vector searched linearly instead of a
-/// `HashMap`: no `RandomState`, no power-of-two bucket table and no rehash as
-/// it fills. The first few inserts grow the buffer one slot at a time so a
-/// closure that captures one binding holds exactly one entry.
+/// Keys are W3IR binding ids. Stored as a single thin allocation holding
+/// `CaptureHeader` (8B), `cap` `PackedCapture` values (8B each), and `cap`
+/// `u32` keys (4B each) — 12 bytes per slot instead of 48.
 #[repr(C)]
 struct CaptureHeader {
     len: u32,
@@ -1518,27 +1810,27 @@ struct CaptureHeader {
 }
 
 const _: () =
-    assert!(std::mem::size_of::<CaptureHeader>() % std::mem::align_of::<(u32, AotCapture)>() == 0);
+    assert!(std::mem::size_of::<CaptureHeader>() % std::mem::align_of::<PackedCapture>() == 0);
 
 /// Owning thin pointer to a [`CaptureHeader`] followed by `cap` trailing
-/// `(u32, AotCapture)` slots in a single heap allocation.
+/// `PackedCapture` slots and `cap` trailing `u32` keys in one allocation.
 #[repr(transparent)]
 struct ThinCaptureBuf(std::ptr::NonNull<CaptureHeader>);
 
 impl ThinCaptureBuf {
     fn layout(cap: usize) -> std::alloc::Layout {
-        let slots = std::alloc::Layout::array::<(u32, AotCapture)>(cap).expect("capture layout");
-        std::alloc::Layout::new::<CaptureHeader>()
-            .extend(slots)
-            .expect("capture header layout")
-            .0
-            .pad_to_align()
+        let values = std::alloc::Layout::array::<PackedCapture>(cap).expect("capture value layout");
+        let keys = std::alloc::Layout::array::<u32>(cap).expect("capture key layout");
+        let (layout, _) = std::alloc::Layout::new::<CaptureHeader>()
+            .extend(values)
+            .expect("capture header+values layout");
+        let (layout, _) = layout.extend(keys).expect("capture keys layout");
+        layout.pad_to_align()
     }
 
     fn with_capacity(cap: usize) -> Self {
         assert!(cap > 0 && cap <= u32::MAX as usize, "capture capacity");
         let layout = Self::layout(cap);
-        // Safety: non-zero-sized layout (holds CaptureHeader + cap slots).
         let raw = unsafe { std::alloc::alloc(layout) }.cast::<CaptureHeader>();
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
             std::alloc::handle_alloc_error(layout);
@@ -1568,18 +1860,33 @@ impl ThinCaptureBuf {
     }
 
     #[inline]
-    fn slots_ptr(&self) -> *mut (u32, AotCapture) {
-        unsafe { self.0.as_ptr().add(1).cast::<(u32, AotCapture)>() }
+    fn values_ptr(&self) -> *mut PackedCapture {
+        unsafe { self.0.as_ptr().add(1).cast::<PackedCapture>() }
     }
 
     #[inline]
-    fn as_slice(&self) -> &[(u32, AotCapture)] {
-        unsafe { std::slice::from_raw_parts(self.slots_ptr(), self.len()) }
+    fn keys_ptr_for(base: *mut CaptureHeader, cap: usize) -> *mut u32 {
+        unsafe { base.add(1).cast::<PackedCapture>().add(cap).cast::<u32>() }
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [(u32, AotCapture)] {
-        unsafe { std::slice::from_raw_parts_mut(self.slots_ptr(), self.len()) }
+    fn keys_ptr(&self) -> *mut u32 {
+        Self::keys_ptr_for(self.0.as_ptr(), self.cap())
+    }
+
+    #[inline]
+    fn keys_slice(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.keys_ptr(), self.len()) }
+    }
+
+    #[inline]
+    fn values_slice(&self) -> &[PackedCapture] {
+        unsafe { std::slice::from_raw_parts(self.values_ptr(), self.len()) }
+    }
+
+    #[inline]
+    fn values_mut_slice(&mut self) -> &mut [PackedCapture] {
+        unsafe { std::slice::from_raw_parts_mut(self.values_ptr(), self.len()) }
     }
 
     fn realloc_to(&mut self, new_cap: usize) {
@@ -1587,11 +1894,20 @@ impl ThinCaptureBuf {
         if new_cap == old_cap {
             return;
         }
+        let len = self.len();
         assert!(
-            new_cap > 0 && new_cap >= self.len() && new_cap <= u32::MAX as usize,
+            new_cap > 0 && new_cap >= len && new_cap <= u32::MAX as usize,
             "capture realloc capacity"
         );
         let new_layout = Self::layout(new_cap);
+        if new_cap < old_cap {
+            // Move keys down into the smaller layout before shrinking.
+            unsafe {
+                let src = Self::keys_ptr_for(self.0.as_ptr(), old_cap);
+                let dst = Self::keys_ptr_for(self.0.as_ptr(), new_cap);
+                std::ptr::copy(src, dst, len);
+            }
+        }
         let raw = unsafe {
             std::alloc::realloc(
                 self.0.as_ptr().cast(),
@@ -1604,12 +1920,20 @@ impl ThinCaptureBuf {
             std::alloc::handle_alloc_error(new_layout);
         };
         self.0 = ptr;
+        if new_cap > old_cap {
+            // Move keys up to their new offset after growing.
+            unsafe {
+                let src = Self::keys_ptr_for(self.0.as_ptr(), old_cap);
+                let dst = Self::keys_ptr_for(self.0.as_ptr(), new_cap);
+                std::ptr::copy(src, dst, len);
+            }
+        }
         unsafe {
             self.0.as_mut().cap = new_cap as u32;
         }
     }
 
-    fn push(&mut self, entry: (u32, AotCapture)) {
+    fn push(&mut self, key: u32, value: PackedCapture) {
         let len = self.len();
         let cap = self.cap();
         if len == cap {
@@ -1621,20 +1945,23 @@ impl ThinCaptureBuf {
             self.realloc_to(new_cap);
         }
         unsafe {
-            self.slots_ptr().add(len).write(entry);
+            self.values_ptr().add(len).write(value);
+            self.keys_ptr().add(len).write(key);
             self.0.as_mut().len = (len + 1) as u32;
         }
     }
 
-    fn swap_remove(&mut self, index: usize) -> (u32, AotCapture) {
+    fn swap_remove(&mut self, index: usize) -> PackedCapture {
         let len = self.len();
         assert!(index < len, "capture swap_remove out of bounds");
         let last = len - 1;
         unsafe {
-            let slots = self.slots_ptr();
-            let removed = slots.add(index).read();
+            let values = self.values_ptr();
+            let keys = self.keys_ptr();
+            let removed = values.add(index).read();
             if index != last {
-                slots.add(index).write(slots.add(last).read());
+                values.add(index).write(values.add(last).read());
+                keys.add(index).write(keys.add(last).read());
             }
             self.0.as_mut().len = last as u32;
             removed
@@ -1650,7 +1977,7 @@ impl Drop for ThinCaptureBuf {
     fn drop(&mut self) {
         let cap = self.cap();
         unsafe {
-            std::ptr::drop_in_place(self.as_mut_slice() as *mut [(u32, AotCapture)]);
+            std::ptr::drop_in_place(self.values_mut_slice() as *mut [PackedCapture]);
             std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap));
         }
     }
@@ -1660,8 +1987,8 @@ impl Clone for ThinCaptureBuf {
     fn clone(&self) -> Self {
         let len = self.len();
         let mut out = Self::with_capacity(len.max(1));
-        for entry in self.as_slice() {
-            out.push(entry.clone());
+        for (&key, val) in self.keys_slice().iter().zip(self.values_slice().iter()) {
+            out.push(key, val.clone());
         }
         out
     }
@@ -1703,18 +2030,6 @@ impl AotCaptureMap {
         }
     }
 
-    #[inline]
-    fn as_slice(&self) -> &[(u32, AotCapture)] {
-        self.buf.as_ref().map_or(&[], ThinCaptureBuf::as_slice)
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [(u32, AotCapture)] {
-        self.buf
-            .as_mut()
-            .map_or(&mut [], ThinCaptureBuf::as_mut_slice)
-    }
-
     pub fn len(&self) -> usize {
         self.buf.as_ref().map_or(0, ThinCaptureBuf::len)
     }
@@ -1744,36 +2059,44 @@ impl AotCaptureMap {
     }
 
     fn position(&self, key: u32) -> Option<usize> {
-        self.as_slice().iter().position(|(id, _)| *id == key)
+        self.buf
+            .as_ref()?
+            .keys_slice()
+            .iter()
+            .position(|&id| id == key)
     }
 
     /// Same contract as `HashMap::insert`: returns the replaced capture.
     pub fn insert(&mut self, key: u32, capture: AotCapture) -> Option<AotCapture> {
+        let packed = PackedCapture::from_capture(capture);
         if let Some(index) = self.position(key) {
-            return Some(std::mem::replace(
-                &mut self.as_mut_slice()[index].1,
-                capture,
-            ));
+            let prev = std::mem::replace(
+                &mut self.buf.as_mut().unwrap().values_mut_slice()[index],
+                packed,
+            );
+            return Some(prev.into_capture());
         }
         let buf = self
             .buf
             .get_or_insert_with(|| ThinCaptureBuf::with_capacity(1));
-        buf.push((key, capture));
+        buf.push(key, packed);
         None
     }
 
-    pub fn get(&self, key: &u32) -> Option<&AotCapture> {
-        self.as_slice()
-            .iter()
-            .find(|(id, _)| id == key)
-            .map(|(_, capture)| capture)
+    pub fn get_ref(&self, key: &u32) -> Option<AotCaptureRef<'_>> {
+        let index = self.position(*key)?;
+        Some(self.buf.as_ref()?.values_slice()[index].as_ref())
     }
 
-    pub fn get_mut(&mut self, key: &u32) -> Option<&mut AotCapture> {
-        self.as_mut_slice()
-            .iter_mut()
-            .find(|(id, _)| id == key)
-            .map(|(_, capture)| capture)
+    /// Same lookup as the HashMap get this replaced, returning an owned
+    /// clone of the stored capture (w3cos-cranelift reads captures this way).
+    pub fn get(&self, key: &u32) -> Option<AotCapture> {
+        self.get_cloned(key)
+    }
+
+    pub fn get_cloned(&self, key: &u32) -> Option<AotCapture> {
+        let index = self.position(*key)?;
+        Some(self.buf.as_ref()?.values_slice()[index].to_capture())
     }
 
     pub fn contains_key(&self, key: &u32) -> bool {
@@ -1782,21 +2105,24 @@ impl AotCaptureMap {
 
     pub fn remove(&mut self, key: &u32) -> Option<AotCapture> {
         let index = self.position(*key)?;
-        Some(self.buf.as_mut()?.swap_remove(index).1)
+        Some(self.buf.as_mut()?.swap_remove(index).into_capture())
     }
 
-    /// Iterates in insertion order. Callers must not rely on any order,
-    /// as with the `HashMap` this replaced.
-    pub fn iter(&self) -> impl Iterator<Item = (&u32, &AotCapture)> {
-        self.as_slice().iter().map(|(id, capture)| (id, capture))
+    pub fn iter_refs(&self) -> impl Iterator<Item = (u32, AotCaptureRef<'_>)> {
+        let (keys, values) = match &self.buf {
+            Some(buf) => (buf.keys_slice(), buf.values_slice()),
+            None => (&[][..], &[][..]),
+        };
+        keys.iter()
+            .copied()
+            .zip(values.iter().map(PackedCapture::as_ref))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
-        self.as_slice().iter().map(|(id, _)| id)
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &AotCapture> {
-        self.as_slice().iter().map(|(_, capture)| capture)
+        self.buf
+            .as_ref()
+            .map_or(&[][..], ThinCaptureBuf::keys_slice)
+            .iter()
     }
 
     pub fn shrink_to_fit(&mut self) {
@@ -1808,15 +2134,6 @@ impl AotCaptureMap {
         {
             buf.realloc_to(len);
         }
-    }
-}
-
-impl std::ops::Index<&u32> for AotCaptureMap {
-    type Output = AotCapture;
-
-    fn index(&self, key: &u32) -> &AotCapture {
-        self.get(key)
-            .expect("AotCaptureMap: no capture for binding id")
     }
 }
 
@@ -1842,18 +2159,6 @@ impl Extend<(u32, AotCapture)> for AotCaptureMap {
         for (key, capture) in iter {
             self.insert(key, capture);
         }
-    }
-}
-
-impl<'a> IntoIterator for &'a AotCaptureMap {
-    type Item = (&'a u32, &'a AotCapture);
-    type IntoIter = std::iter::Map<
-        std::slice::Iter<'a, (u32, AotCapture)>,
-        fn(&'a (u32, AotCapture)) -> (&'a u32, &'a AotCapture),
-    >;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.as_slice().iter().map(|(id, capture)| (id, capture))
     }
 }
 
@@ -2097,9 +2402,98 @@ fn bump_number(cell: &Cell<Option<f64>>, addend: f64) -> Value {
 /// call-slots.
 /// `HeapAllocation::aux` bit of a function whose own `prototype` slot still
 /// holds the placeholder (see [`FunctionData::get_property`]).
-const FUNCTION_AUX_PROTOTYPE_PENDING: u8 = 1;
+const FUNCTION_AUX_PROTOTYPE_PENDING: u8 = 1 << 0;
 /// `HeapAllocation::aux` bit of a function that has an entry in [`FUNCTION_ACCESSORS`].
-const FUNCTION_AUX_HAS_ACCESSORS: u8 = 2;
+const FUNCTION_AUX_HAS_ACCESSORS: u8 = 1 << 1;
+/// `HeapAllocation::aux` bits 2..=3: 2-bit discriminant of [`FunctionBodyPayload`].
+const FUNCTION_AUX_BODY_SHIFT: u8 = 2;
+const FUNCTION_AUX_BODY_MASK: u8 = 0b11 << FUNCTION_AUX_BODY_SHIFT;
+const FUNCTION_BODY_DYN: u8 = 0;
+const FUNCTION_BODY_AOT: u8 = 1;
+const FUNCTION_BODY_BUMP: u8 = 2;
+/// `HeapAllocation::aux` bits 4..=7: 4-bit `RefCell`-equivalent borrow count
+/// for `FunctionData::props` (0 = unborrowed, 1..=14 = shared, 15 = mutable).
+const FUNCTION_AUX_BORROW_SHIFT: u8 = 4;
+const FUNCTION_AUX_BORROW_MASK: u8 = 0x0F << FUNCTION_AUX_BORROW_SHIFT;
+const FUNCTION_BORROW_MUT: u8 = 0x0F;
+
+#[repr(C)]
+union FunctionBodyPayload {
+    dyn_fn: std::mem::ManuallyDrop<Box<dyn HostFn>>,
+    aot: std::mem::ManuallyDrop<(AotFactory, AotCaptureMap)>,
+    bump: std::mem::ManuallyDrop<(Rc<Cell<Option<f64>>>, f64)>,
+}
+
+const _: () = assert!(std::mem::size_of::<FunctionBodyPayload>() == 16);
+
+enum FunctionBodyRef<'a> {
+    Dyn(&'a dyn HostFn),
+    Aot {
+        factory: AotFactory,
+        captures: &'a AotCaptureMap,
+    },
+    Bump {
+        cell: &'a Rc<Cell<Option<f64>>>,
+        addend: f64,
+    },
+}
+
+struct FunctionPropsRef<'a> {
+    data: &'a FunctionData,
+}
+
+impl std::ops::Deref for FunctionPropsRef<'_> {
+    type Target = PropertyMap;
+    #[inline]
+    fn deref(&self) -> &PropertyMap {
+        unsafe { &*self.data.props.get() }
+    }
+}
+
+impl Drop for FunctionPropsRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let aux = self.data.allocation.aux();
+        let count = (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT;
+        debug_assert!(count > 0 && count < FUNCTION_BORROW_MUT);
+        self.data.allocation.set_aux(
+            (aux & !FUNCTION_AUX_BORROW_MASK) | ((count - 1) << FUNCTION_AUX_BORROW_SHIFT),
+        );
+    }
+}
+
+struct FunctionPropsRefMut<'a> {
+    data: &'a FunctionData,
+}
+
+impl std::ops::Deref for FunctionPropsRefMut<'_> {
+    type Target = PropertyMap;
+    #[inline]
+    fn deref(&self) -> &PropertyMap {
+        unsafe { &*self.data.props.get() }
+    }
+}
+
+impl std::ops::DerefMut for FunctionPropsRefMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut PropertyMap {
+        unsafe { &mut *self.data.props.get() }
+    }
+}
+
+impl Drop for FunctionPropsRefMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let aux = self.data.allocation.aux();
+        debug_assert_eq!(
+            (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT,
+            FUNCTION_BORROW_MUT
+        );
+        self.data
+            .allocation
+            .set_aux(aux & !FUNCTION_AUX_BORROW_MASK);
+    }
+}
 
 thread_local! {
     /// Out-of-line accessor table for `Object.defineProperty(fn, key, { get, set })`,
@@ -2111,15 +2505,69 @@ thread_local! {
 }
 
 pub struct FunctionData {
-    body: FunctionBody,
-    /// Own string-keyed data properties. Ordinary functions keep ≤4 inline
-    /// (prototype, and often length/name) without a HashMap spill.
-    props: RefCell<PropertyMap>,
+    body: FunctionBodyPayload,
+    /// Own string-keyed data properties. Borrow state lives in `allocation.aux`.
+    props: std::cell::UnsafeCell<PropertyMap>,
     allocation: HeapAllocation,
 }
 
-const _: () = assert!(std::mem::size_of::<FunctionData>() == 48);
+const _: () = assert!(std::mem::size_of::<FunctionData>() == 32);
 const _: () = assert!(std::mem::size_of::<RefCell<ArrayStorage>>() <= 48);
+
+impl FunctionData {
+    #[inline]
+    fn body_tag(&self) -> u8 {
+        (self.allocation.aux() & FUNCTION_AUX_BODY_MASK) >> FUNCTION_AUX_BODY_SHIFT
+    }
+
+    #[inline]
+    fn body_ref(&self) -> FunctionBodyRef<'_> {
+        unsafe {
+            match self.body_tag() {
+                FUNCTION_BODY_DYN => FunctionBodyRef::Dyn(&**self.body.dyn_fn),
+                FUNCTION_BODY_AOT => FunctionBodyRef::Aot {
+                    factory: self.body.aot.0,
+                    captures: &self.body.aot.1,
+                },
+                FUNCTION_BODY_BUMP => FunctionBodyRef::Bump {
+                    cell: &self.body.bump.0,
+                    addend: self.body.bump.1,
+                },
+                _ => unreachable!("invalid FunctionBody tag"),
+            }
+        }
+    }
+
+    #[inline]
+    fn try_borrow_props(&self) -> Option<FunctionPropsRef<'_>> {
+        let aux = self.allocation.aux();
+        let count = (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT;
+        if count >= FUNCTION_BORROW_MUT - 1 {
+            return None;
+        }
+        self.allocation.set_aux(
+            (aux & !FUNCTION_AUX_BORROW_MASK) | ((count + 1) << FUNCTION_AUX_BORROW_SHIFT),
+        );
+        Some(FunctionPropsRef { data: self })
+    }
+
+    #[inline]
+    fn borrow_props(&self) -> FunctionPropsRef<'_> {
+        self.try_borrow_props()
+            .expect("FunctionData::props already mutably borrowed")
+    }
+
+    #[inline]
+    fn borrow_props_mut(&self) -> FunctionPropsRefMut<'_> {
+        let aux = self.allocation.aux();
+        let count = (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT;
+        assert_eq!(count, 0, "FunctionData::props already borrowed");
+        self.allocation.set_aux(
+            (aux & !FUNCTION_AUX_BORROW_MASK) | (FUNCTION_BORROW_MUT << FUNCTION_AUX_BORROW_SHIFT),
+        );
+        FunctionPropsRefMut { data: self }
+    }
+}
 
 impl Drop for FunctionData {
     fn drop(&mut self) {
@@ -2132,6 +2580,14 @@ impl Drop for FunctionData {
             // Drop values after releasing the thread-local borrow so nested drops
             // can safely re-enter `FUNCTION_ACCESSORS`.
             drop(removed);
+        }
+        unsafe {
+            match self.body_tag() {
+                FUNCTION_BODY_DYN => std::mem::ManuallyDrop::drop(&mut self.body.dyn_fn),
+                FUNCTION_BODY_AOT => std::mem::ManuallyDrop::drop(&mut self.body.aot),
+                FUNCTION_BODY_BUMP => std::mem::ManuallyDrop::drop(&mut self.body.bump),
+                _ => unreachable!("invalid FunctionBody tag"),
+            }
         }
     }
 }
@@ -2221,10 +2677,30 @@ impl FunctionData {
             HeapKind::Function,
             function_heap_bytes(&props, captures_ref),
         );
-        allocation.set_aux(FUNCTION_AUX_PROTOTYPE_PENDING);
+        let (body_tag, payload) = match body {
+            FunctionBody::Dyn(inner) => (
+                FUNCTION_BODY_DYN,
+                FunctionBodyPayload {
+                    dyn_fn: std::mem::ManuallyDrop::new(inner),
+                },
+            ),
+            FunctionBody::Aot { factory, captures } => (
+                FUNCTION_BODY_AOT,
+                FunctionBodyPayload {
+                    aot: std::mem::ManuallyDrop::new((factory, captures)),
+                },
+            ),
+            FunctionBody::Bump { cell, addend } => (
+                FUNCTION_BODY_BUMP,
+                FunctionBodyPayload {
+                    bump: std::mem::ManuallyDrop::new((cell, addend)),
+                },
+            ),
+        };
+        allocation.set_aux(FUNCTION_AUX_PROTOTYPE_PENDING | (body_tag << FUNCTION_AUX_BODY_SHIFT));
         Self {
-            body,
-            props: RefCell::new(props),
+            body: payload,
+            props: std::cell::UnsafeCell::new(props),
             allocation,
         }
     }
@@ -2254,7 +2730,7 @@ impl FunctionData {
         }
         self.clear_prototype_pending();
         let prototype = Value::function_prototype();
-        let mut props = self.props.borrow_mut();
+        let mut props = self.borrow_props_mut();
         // Replaces the placeholder in place when one was reserved; otherwise
         // the map is empty and `prototype` becomes its first key.
         props.insert(JsString::intern("prototype"), prototype);
@@ -2345,20 +2821,20 @@ impl FunctionData {
     }
 
     pub fn call(&self, this: Value, args: Vec<Value>) -> Value {
-        match &self.body {
-            FunctionBody::Dyn(inner) => inner.invoke(this, args),
-            FunctionBody::Aot { factory, captures } => factory(this, &args, captures),
-            FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
+        match self.body_ref() {
+            FunctionBodyRef::Dyn(inner) => inner.invoke(this, args),
+            FunctionBodyRef::Aot { factory, captures } => factory(this, &args, captures),
+            FunctionBodyRef::Bump { cell, addend } => bump_number(cell, addend),
         }
     }
 
     /// Invoke without allocating an argument vector. Host closures still
     /// collect a `Vec`; AOT factories receive the slice directly.
     pub fn call_slice(&self, this: Value, args: &[Value]) -> Value {
-        match &self.body {
-            FunctionBody::Dyn(inner) => inner.invoke(this, args.to_vec()),
-            FunctionBody::Aot { factory, captures } => factory(this, args, captures),
-            FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
+        match self.body_ref() {
+            FunctionBodyRef::Dyn(inner) => inner.invoke(this, args.to_vec()),
+            FunctionBodyRef::Aot { factory, captures } => factory(this, args, captures),
+            FunctionBodyRef::Bump { cell, addend } => bump_number(cell, addend),
         }
     }
 
@@ -2366,12 +2842,12 @@ impl FunctionData {
         if key == "prototype" && self.prototype_pending() {
             self.materialize_prototype();
         }
-        if let Some(value) = self.props.borrow().get(key).cloned() {
+        if let Some(value) = self.borrow_props().get(key).cloned() {
             return value;
         }
         if matches!(key, "name" | "length")
-            && let FunctionBody::Aot { factory, .. } = &self.body
-            && let Some((name, length, _)) = aot_function_meta(*factory)
+            && let FunctionBodyRef::Aot { factory, .. } = self.body_ref()
+            && let Some((name, length, _)) = aot_function_meta(factory)
         {
             return if key == "name" {
                 Value::string(name)
@@ -2385,29 +2861,28 @@ impl FunctionData {
     /// Ordinary (constructor-capable) AOT function without a `prototype` yet.
     fn wants_lazy_prototype(&self) -> bool {
         !self.prototype_pending()
-            && !self.props.borrow().contains_key("prototype")
-            && matches!(&self.body, FunctionBody::Aot { factory, .. }
-                if aot_function_meta(*factory).is_some_and(|(_, _, constructor)| constructor))
+            && !self.borrow_props().contains_key("prototype")
+            && matches!(self.body_ref(), FunctionBodyRef::Aot { factory, .. }
+                if aot_function_meta(factory).is_some_and(|(_, _, constructor)| constructor))
     }
 
     pub fn has_own_property(&self, key: &str) -> bool {
         (key == "prototype" && self.prototype_pending())
-            || self.props.borrow().contains_key(key)
+            || self.borrow_props().contains_key(key)
             || self.accessor(key).is_some()
             || (matches!(key, "name" | "length")
-                && matches!(&self.body, FunctionBody::Aot { factory, .. } if aot_function_meta(*factory).is_some()))
+                && matches!(self.body_ref(), FunctionBodyRef::Aot { factory, .. } if aot_function_meta(factory).is_some()))
     }
 
     /// Ordinary `function` (not arrow / method / host): `super(...)` from a
     /// derived class runs its body on the instance.
     pub(crate) fn is_ordinary_constructor(&self) -> bool {
-        match &self.body {
-            FunctionBody::Aot { factory, .. } => {
-                aot_function_meta(*factory).is_some_and(|(_, _, constructor)| constructor)
+        match self.body_ref() {
+            FunctionBodyRef::Aot { factory, .. } => {
+                aot_function_meta(factory).is_some_and(|(_, _, constructor)| constructor)
             }
             _ => self
-                .props
-                .borrow()
+                .borrow_props()
                 .get(crate::class::FUNCTION_CONSTRUCTOR_MARKER)
                 .is_some_and(Value::to_bool),
         }
@@ -2415,31 +2890,31 @@ impl FunctionData {
 
     pub fn keys(&self) -> Vec<String> {
         // `name` / `length` are non-enumerable on functions.
-        let props = self.props.borrow();
+        let props = self.borrow_props();
         // A virtual `prototype` is the only own key (see `finish`).
         if self.prototype_is_virtual(&props) {
             return vec!["prototype".to_string()];
         }
         props
             .keys()
-            .filter(|key| {
+            .filter(|&key| {
                 !matches!(
-                    key.as_str(),
+                    key,
                     "name" | "length" | crate::class::FUNCTION_CONSTRUCTOR_MARKER
                 )
             })
-            .map(|key| key.as_str().to_string())
+            .map(str::to_string)
             .collect()
     }
 
     /// True when props have not spilled to HashMap (empty or ≤INLINE_CAP inline).
     #[cfg(test)]
     pub(crate) fn props_is_compact(&self) -> bool {
-        self.props.borrow().is_compact()
+        self.borrow_props().is_compact()
     }
 
     pub fn set_property(&self, key: &str, value: Value) {
-        let mut props = self.props.borrow_mut();
+        let mut props = self.borrow_props_mut();
         if key == "prototype" {
             // Replaces a reserved placeholder in place, or becomes the first
             // key of the still-empty map: the eager position either way.
@@ -2456,7 +2931,7 @@ impl FunctionData {
         if key == "prototype" {
             self.clear_prototype_pending();
         }
-        let mut props = self.props.borrow_mut();
+        let mut props = self.borrow_props_mut();
         props.remove(key);
         self.allocation
             .set_bytes(function_heap_bytes(&props, self.captures_for_heap()));
@@ -2464,9 +2939,9 @@ impl FunctionData {
 
     #[inline]
     fn captures_for_heap(&self) -> Option<&AotCaptureMap> {
-        match &self.body {
-            FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures),
+        match self.body_ref() {
+            FunctionBodyRef::Dyn(_) | FunctionBodyRef::Bump { .. } => None,
+            FunctionBodyRef::Aot { captures, .. } => Some(captures),
         }
     }
 
@@ -2521,8 +2996,8 @@ impl Clone for JsFunction {
 
 impl JsFunction {
     pub fn aot_factory_address(&self) -> Option<usize> {
-        match &self.data().body {
-            FunctionBody::Aot { factory, .. } => Some(*factory as usize),
+        match self.data().body_ref() {
+            FunctionBodyRef::Aot { factory, .. } => Some(factory as usize),
             _ => None,
         }
     }
@@ -3420,11 +3895,9 @@ impl Value {
                     return None;
                 }
                 let proto = object.prototype.as_ref()?;
-                if !proto.is_live() {
-                    return None;
-                }
-                let proto = proto.try_borrow().ok()?;
-                proto.properties.slot_if_shape(proto_shape, slot)?.clone()
+                proto.with_try_borrowed(|proto| {
+                    proto.properties.slot_if_shape(proto_shape, slot).cloned()
+                })?
             };
             // `undefined` may need the accessor fallback of the generic path.
             (!value.is_undefined()).then_some(value)
@@ -3446,11 +3919,8 @@ impl Value {
                 return None;
             }
             let proto = object.prototype.as_ref()?;
-            if !proto.is_live() {
-                return None;
-            }
-            let proto = proto.try_borrow().ok()?;
-            let (proto_shape, slot) = proto.properties.shaped_slot(key)?;
+            let (proto_shape, slot) =
+                proto.with_try_borrowed(|proto| proto.properties.shaped_slot(key))?;
             ic.store(shape, proto_shape, slot);
             Some(())
         });
@@ -3621,7 +4091,7 @@ impl Value {
     /// `({}).hasOwnProperty`, `({}).constructor === Object`).
     pub fn object_literal(props: HashMap<String, Value>) -> Self {
         let mut object = crate::JsObject::from_map(props);
-        object.prototype = crate::builtins::object_prototype_ref();
+        object.prototype = crate::builtins::object_prototype_ref().map(CompactObjectRef::from_ref);
         Self::arena_object(object)
     }
 
@@ -3630,7 +4100,7 @@ impl Value {
     /// invalidate inline caches.
     pub fn object_with_prototype(prototype: &Value, props: HashMap<String, Value>) -> Self {
         let mut object = crate::JsObject::from_map(props);
-        object.prototype = prototype.as_object();
+        object.prototype = prototype.as_object().map(CompactObjectRef::from_ref);
         Self::arena_object(object)
     }
 
@@ -3638,14 +4108,15 @@ impl Value {
     /// once the page's `Object` exists (see `object_prototype_ref_if_built`).
     pub(crate) fn function_prototype() -> Self {
         let mut object = crate::JsObject::from_map(HashMap::new());
-        object.prototype = crate::builtins::object_prototype_ref_if_built();
+        object.prototype =
+            crate::builtins::object_prototype_ref_if_built().map(CompactObjectRef::from_ref);
         Self::arena_object(object)
     }
 
     /// Non-escaping object literal; see [`Self::local_object`].
     pub fn local_object_literal(props: HashMap<String, Value>) -> Self {
         let mut object = crate::JsObject::from_map(props);
-        object.prototype = crate::builtins::object_prototype_ref();
+        object.prototype = crate::builtins::object_prototype_ref().map(CompactObjectRef::from_ref);
         Value::Object(Rc::new(RefCell::new(object)))
     }
 
@@ -5992,12 +6463,13 @@ mod tests {
         fn factory(_this: Value, _args: &[Value], captures: &AotCaptureMap) -> Value {
             Value::Number(captures.len() as f64)
         }
-        assert_eq!(std::mem::size_of::<FunctionBody>(), 24);
-        assert_eq!(std::mem::size_of::<FunctionData>(), 48);
+        assert_eq!(std::mem::size_of::<FunctionBodyPayload>(), 16);
+        assert_eq!(std::mem::size_of::<FunctionData>(), 32);
         assert_eq!(std::mem::size_of::<AotCaptureMap>(), 8);
+        assert_eq!(std::mem::size_of::<PackedCapture>(), 8);
         let empty = FunctionData::from_aot(factory, AotCaptureMap::new());
-        match &empty.body {
-            FunctionBody::Aot { captures, .. } => {
+        match empty.body_ref() {
+            FunctionBodyRef::Aot { captures, .. } => {
                 assert!(captures.is_empty());
                 assert_eq!(captures.capacity(), 0);
             }
@@ -6011,8 +6483,8 @@ mod tests {
             AotCapture::Number(Rc::new(std::cell::Cell::new(Some(1.0)))),
         );
         let full = FunctionData::from_aot(factory, map);
-        match &full.body {
-            FunctionBody::Aot { captures, .. } => {
+        match full.body_ref() {
+            FunctionBodyRef::Aot { captures, .. } => {
                 assert_eq!(captures.len(), 1);
                 assert_eq!(captures.capacity(), 1, "from_aot trims slack");
             }
@@ -8002,12 +8474,12 @@ mod tests {
         // still reports its own `prototype`.
         let func = Value::function(|_, _| Value::Undefined);
         let js = func.as_function().expect("function");
-        assert!(js.data().props.borrow().is_empty());
-        assert_eq!(js.data().props.borrow().heap_bytes(), 0);
+        assert!(js.data().borrow_props().is_empty());
+        assert_eq!(js.data().borrow_props().heap_bytes(), 0);
         assert!(js.has_own_property("prototype"));
         assert_eq!(js.keys(), vec!["prototype".to_string()]);
         let host = FunctionData::new(|_, _| Value::Undefined);
-        assert!(host.props.borrow().is_empty());
+        assert!(host.borrow_props().is_empty());
         assert!(host.has_own_property("prototype"));
         assert!(!host.has_own_property("missing"));
         assert_eq!(host.keys(), vec!["prototype".to_string()]);
@@ -8092,7 +8564,7 @@ mod tests {
         let read_js = read.as_function().expect("function");
         let prototype = read.get_property("prototype");
         assert!(prototype.is_object());
-        assert_eq!(read_js.data().props.borrow().len(), 1);
+        assert_eq!(read_js.data().borrow_props().len(), 1);
         assert!(prototype.strict_eq(&read.get_property("prototype")));
         crate::page_arena::reset();
     }
@@ -8100,8 +8572,8 @@ mod tests {
     #[test]
     fn aot_capture_map_keeps_hash_map_semantics_with_exact_small_buffers() {
         let number = |n: f64| AotCapture::Accessors(Value::Number(n), Value::Undefined);
-        let read = |map: &AotCaptureMap, id: u32| match map.get(&id) {
-            Some(AotCapture::Accessors(getter, _)) => Some(getter.to_number()),
+        let read = |map: &AotCaptureMap, id: u32| match map.get_ref(&id) {
+            Some(AotCaptureRef::Accessors(getter, _)) => Some(getter.to_number()),
             _ => None,
         };
         let mut map = AotCaptureMap::new();
@@ -8119,7 +8591,10 @@ mod tests {
         let mut ids = map.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
         assert_eq!(ids, vec![3, 9]);
-        assert!(matches!(map[&3], AotCapture::Accessors(..)));
+        assert!(matches!(
+            map.get_ref(&3),
+            Some(AotCaptureRef::Accessors(..))
+        ));
         for id in 10..40 {
             map.insert(id, number(f64::from(id)));
         }
@@ -8135,7 +8610,8 @@ mod tests {
         crate::page_arena::reset();
         fn factory(this: Value, args: &[Value], captures: &AotCaptureMap) -> Value {
             assert!(this.is_undefined());
-            let AotCapture::Accessors(getter, _) = captures.get(&7).expect("capture 7") else {
+            let AotCaptureRef::Accessors(getter, _) = captures.get_ref(&7).expect("capture 7")
+            else {
                 panic!("accessor capture");
             };
             let capture = getter.call(Value::Undefined, Vec::new());
@@ -8415,33 +8891,39 @@ pub(crate) mod leak_edges {
         /// Pushes the visible strong edges; returns `true` when the function
         /// is a native closure whose captures cannot be enumerated.
         pub(crate) fn leak_edges(&self, out: &mut Vec<(String, LeakTarget)>) -> bool {
-            if let Ok(props) = self.props.try_borrow() {
+            if let Some(props) = self.try_borrow_props() {
                 for key in props.keys() {
-                    if let Some(value) = props.get(key.as_str()) {
-                        push_value(out, format!(".{}", key.as_str()), value);
+                    if let Some(value) = props.get(key) {
+                        push_value(out, format!(".{key}"), value);
                     }
                 }
             }
-            match &self.body {
-                FunctionBody::Dyn(_) => true,
-                FunctionBody::Bump { .. } => false,
-                FunctionBody::Aot { captures, .. } => {
+            match self.body_ref() {
+                FunctionBodyRef::Dyn(_) => true,
+                FunctionBodyRef::Bump { .. } => false,
+                FunctionBodyRef::Aot { captures, .. } => {
                     let mut ids = captures.keys().copied().collect::<Vec<_>>();
                     ids.sort_unstable();
                     for id in ids {
-                        match &captures[&id] {
-                            AotCapture::Cell(cell) => out.push((
-                                format!("capture#{id}"),
-                                LeakTarget::HostCell(
-                                    Rc::as_ptr(cell),
-                                    Rc::strong_count(cell) as u32,
-                                ),
-                            )),
-                            AotCapture::Accessors(getter, setter) => {
+                        match captures.get_ref(&id).expect("capture id") {
+                            AotCaptureRef::Cell(cell_ptr) => {
+                                let cell = captures
+                                    .get_ref(&id)
+                                    .and_then(|c| c.clone_cell())
+                                    .expect("cell");
+                                out.push((
+                                    format!("capture#{id}"),
+                                    LeakTarget::HostCell(
+                                        cell_ptr,
+                                        (Rc::strong_count(&cell) - 1) as u32,
+                                    ),
+                                ));
+                            }
+                            AotCaptureRef::Accessors(getter, setter) => {
                                 push_value(out, format!("capture#{id}.get"), getter);
                                 push_value(out, format!("capture#{id}.set"), setter);
                             }
-                            AotCapture::Number(_) => {}
+                            AotCaptureRef::Number(_) => {}
                         }
                     }
                     false
@@ -8451,16 +8933,14 @@ pub(crate) mod leak_edges {
 
         pub(crate) fn leak_label(&self) -> String {
             let name = self
-                .props
-                .try_borrow()
-                .ok()
+                .try_borrow_props()
                 .and_then(|props| props.get("name").and_then(|name| name.as_js_string()))
                 .map(|name| name.as_str().to_string())
                 .unwrap_or_default();
-            let kind = match &self.body {
-                FunctionBody::Dyn(_) => "native closure",
-                FunctionBody::Aot { .. } => "AOT function",
-                FunctionBody::Bump { .. } => "AOT counter function",
+            let kind = match self.body_ref() {
+                FunctionBodyRef::Dyn(_) => "native closure",
+                FunctionBodyRef::Aot { .. } => "AOT function",
+                FunctionBodyRef::Bump { .. } => "AOT counter function",
             };
             if name.is_empty() {
                 kind.to_string()
