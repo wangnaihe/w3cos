@@ -1766,8 +1766,64 @@ pub type AotFactory = fn(Value, &[Value], &AotCaptureMap) -> Value;
 /// `name` / `length` of AOT functions, keyed by factory. Generated code
 /// registers each factory once (behind a `Once`), so creating a closure stays
 /// allocation-free and the metadata is only consulted when read.
-static AOT_FUNCTION_META: std::sync::Mutex<Option<HashMap<usize, (&'static str, u32, bool)>>> =
-    std::sync::Mutex::new(None);
+/// One registered factory. 32 bytes, the same as a `HashMap` entry,
+/// and stored in a plain `Vec` that is sorted lazily, so there is no bucket
+/// table, control bytes or power-of-two capacity slack after a lookup.
+struct AotFunctionMetaEntry {
+    factory: usize,
+    name: &'static str,
+    length: u32,
+    constructor: bool,
+}
+
+#[derive(Default)]
+struct AotFunctionMetaTable {
+    entries: Vec<AotFunctionMetaEntry>,
+    sorted: bool,
+}
+
+impl AotFunctionMetaTable {
+    fn register(
+        &mut self,
+        factory: AotFactory,
+        name: &'static str,
+        length: u32,
+        constructor: bool,
+    ) {
+        self.entries.push(AotFunctionMetaEntry {
+            factory: factory as usize,
+            name,
+            length,
+            constructor,
+        });
+        self.sorted = false;
+    }
+
+    fn get(&mut self, factory: AotFactory) -> Option<(&'static str, u32, bool)> {
+        if !self.sorted {
+            self.entries.sort_unstable_by_key(|entry| entry.factory);
+            // Generated code registers each factory behind a `Once`, so a
+            // factory repeats only with identical metadata; keep one entry.
+            self.entries.dedup_by_key(|entry| entry.factory);
+            self.entries.shrink_to_fit();
+            self.sorted = true;
+        }
+        let key = factory as usize;
+        self.entries
+            .binary_search_by_key(&key, |entry| entry.factory)
+            .ok()
+            .map(|index| {
+                let entry = &self.entries[index];
+                (entry.name, entry.length, entry.constructor)
+            })
+    }
+}
+
+static AOT_FUNCTION_META: std::sync::Mutex<AotFunctionMetaTable> =
+    std::sync::Mutex::new(AotFunctionMetaTable {
+        entries: Vec::new(),
+        sorted: true,
+    });
 
 pub fn register_aot_function_meta(
     factory: AotFactory,
@@ -1778,16 +1834,11 @@ pub fn register_aot_function_meta(
     AOT_FUNCTION_META
         .lock()
         .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(factory as usize, (name, length, constructor));
+        .register(factory, name, length, constructor);
 }
 
 fn aot_function_meta(factory: AotFactory) -> Option<(&'static str, u32, bool)> {
-    AOT_FUNCTION_META
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|map| map.get(&(factory as usize)).copied())
+    AOT_FUNCTION_META.lock().unwrap().get(factory)
 }
 
 /// Object-safe call surface for host closures.

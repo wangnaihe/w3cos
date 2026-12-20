@@ -212,6 +212,27 @@ pub(crate) enum IntegrityLevel {
 }
 
 /// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
+/// `HeapAllocation::aux` bit: the object has private brands in
+/// [`SIDE_PRIVATE_BRANDS`] instead of a `Box<RareObjectData>`.
+const AUX_SIDE_BRANDS: u8 = 2;
+
+thread_local! {
+    /// Private brands of objects whose only rare state is those brands, keyed
+    /// by the object's address. Class instances that never gain other rare
+    /// state (non-enumerable keys, private elements, integrity, proxies, call
+    /// slots, pending initializers) skip the 64-byte `RareObjectData` box.
+    /// The first other rare use moves the brands into a real rare record.
+    static SIDE_PRIVATE_BRANDS: RefCell<FastMap<usize, BrandSet>> = RefCell::new(FastMap::default());
+}
+
+impl Drop for JsObject {
+    fn drop(&mut self) {
+        if self.heap_allocation.aux() & AUX_SIDE_BRANDS != 0 {
+            let key = std::ptr::from_ref(self) as usize;
+            let _ = SIDE_PRIVATE_BRANDS.try_with(|side| side.borrow_mut().remove(&key));
+        }
+    }
+}
 const AUX_HAS_GETTER: u8 = 1;
 
 /// A JavaScript-like dynamic object with string-keyed properties,
@@ -374,9 +395,52 @@ impl JsObject {
     /// Allocate rare class / private / enumerability state on first use.
     pub(crate) fn ensure_rare(&mut self) -> &mut RareObjectData {
         if self.rare.is_none() {
-            self.rare = Some(Box::new(RareObjectData::default()));
+            let mut rare = RareObjectData::default();
+            if self.heap_allocation.aux() & AUX_SIDE_BRANDS != 0 {
+                let key = std::ptr::from_ref(&*self) as usize;
+                if let Some(brands) =
+                    SIDE_PRIVATE_BRANDS.with(|side| side.borrow_mut().remove(&key))
+                {
+                    rare.private_brands = brands;
+                }
+                self.heap_allocation
+                    .set_aux(self.heap_allocation.aux() & !AUX_SIDE_BRANDS);
+            }
+            self.rare = Some(Box::new(rare));
         }
         self.rare.as_mut().expect("rare just allocated")
+    }
+
+    /// Records that this object was branded by the class whose brand is
+    /// `brand`. Objects without other rare state keep the brands in a side
+    /// table rather than allocating a `RareObjectData`.
+    pub(crate) fn add_private_brand(&mut self, brand: u64) {
+        if let Some(rare) = self.rare.as_mut() {
+            rare.private_brands.insert(brand);
+            return;
+        }
+        let key = std::ptr::from_ref(&*self) as usize;
+        SIDE_PRIVATE_BRANDS.with(|side| {
+            side.borrow_mut().entry(key).or_default().insert(brand);
+        });
+        self.heap_allocation
+            .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
+    }
+
+    /// Whether [`Self::add_private_brand`] recorded `brand` on this object.
+    pub(crate) fn has_private_brand(&self, brand: u64) -> bool {
+        if let Some(rare) = self.rare.as_ref() {
+            return rare.private_brands.contains(&brand);
+        }
+        if self.heap_allocation.aux() & AUX_SIDE_BRANDS == 0 {
+            return false;
+        }
+        let key = std::ptr::from_ref(self) as usize;
+        SIDE_PRIVATE_BRANDS.with(|side| {
+            side.borrow()
+                .get(&key)
+                .is_some_and(|brands| brands.contains(&brand))
+        })
     }
 
     fn own_key_enumerable(&self, key: &str) -> bool {
