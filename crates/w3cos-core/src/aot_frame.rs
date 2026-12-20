@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::value::AotCaptureRef;
 use crate::{AotCapture, AotCaptureMap, Value, catch_js, intrinsics};
 
 /// `$result?` for generated frames, without a panic location per site.
@@ -338,24 +339,26 @@ pub fn bind_captures<G, S, B>(
     S: Slots<Value> + ?Sized,
     B: Slots<BindingCell> + ?Sized,
 {
-    for (binding, capture) in captures.iter() {
+    for (binding, capture) in captures.iter_refs() {
         let key = if ids.is_empty() {
-            *binding
+            binding
         } else {
-            match ids.iter().position(|id| id == binding) {
+            match ids.iter().position(|&id| id == binding) {
                 Some(index) => index as u32,
                 None => continue,
             }
         };
         match capture {
-            AotCapture::Accessors(getter, setter) => {
+            AotCaptureRef::Accessors(getter, setter) => {
                 getters.put(key, getter.clone());
                 setters.put(key, setter.clone());
             }
-            AotCapture::Cell(cell) => bindings.put(key, Rc::clone(cell)),
-            AotCapture::Number(cell) => {
-                let number = Rc::clone(cell);
-                let number_set = Rc::clone(cell);
+            AotCaptureRef::Cell(_) => {
+                bindings.put(key, capture.clone_cell().expect("cell capture"));
+            }
+            AotCaptureRef::Number(_) => {
+                let number = capture.clone_number().expect("number capture");
+                let number_set = Rc::clone(&number);
                 getters.put(
                     key,
                     Value::function(move |_, _| match number.get() {

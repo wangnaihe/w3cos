@@ -1523,12 +1523,12 @@ mod tests {
         let fn_slots = SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk();
         let obj_slots = SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk();
         assert_eq!(
-            obj_slots, 73,
-            "the rare record (with proxy + call slot) and the 8B heap ticket densify the RefCell<JsObject> slab (was 64 at 64B)"
+            obj_slots, 102,
+            "compact prototype + rare record + 8B heap ticket densify the RefCell<JsObject> slab (was 73 at 56B)"
         );
         assert_eq!(
-            fn_slots, 85,
-            "48B FunctionData packs 85 slots per 4K chunk (was 64)"
+            fn_slots, 128,
+            "32B FunctionData packs 128 slots per 4K chunk (was 85 at 48B)"
         );
         let n = fn_slots.min(obj_slots).min(16);
         assert!(n >= 8);

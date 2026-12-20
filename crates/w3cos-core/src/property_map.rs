@@ -30,7 +30,7 @@ use crate::fast_hash::FastMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use crate::js_string::JsString;
+use crate::js_string::{JsString, SharedKey};
 use crate::value::Value;
 
 /// Own keys before an object leaves the shape tree for dictionary mode.
@@ -89,14 +89,14 @@ fn index_key_value(key: &str) -> Option<u32> {
 /// shape's `&[JsString]` view of `slots[..its len]` stays valid while later
 /// shapes append past it.
 struct KeyBuf {
-    slots: Box<[UnsafeCell<MaybeUninit<JsString>>]>,
+    slots: Box<[UnsafeCell<MaybeUninit<SharedKey>>]>,
     len: Cell<usize>,
 }
 
 impl KeyBuf {
-    fn with_prefix(prefix: &[JsString], capacity: usize) -> Rc<Self> {
+    fn with_prefix(prefix: &[SharedKey], capacity: usize) -> Rc<Self> {
         debug_assert!(capacity >= prefix.len());
-        let slots: Box<[UnsafeCell<MaybeUninit<JsString>>]> = (0..capacity)
+        let slots: Box<[UnsafeCell<MaybeUninit<SharedKey>>]> = (0..capacity)
             .map(|_| UnsafeCell::new(MaybeUninit::uninit()))
             .collect();
         let buf = Self {
@@ -111,7 +111,7 @@ impl KeyBuf {
     }
 
     /// Writes the next slot. `Err` when the buffer is full.
-    fn try_push(&self, key: JsString) -> Result<(), JsString> {
+    fn try_push(&self, key: SharedKey) -> Result<(), SharedKey> {
         let len = self.len.get();
         let Some(slot) = self.slots.get(len) else {
             return Err(key);
@@ -124,11 +124,11 @@ impl KeyBuf {
     }
 
     #[inline]
-    fn prefix(&self, len: usize) -> &[JsString] {
+    fn prefix(&self, len: usize) -> &[SharedKey] {
         assert!(len <= self.len.get(), "key view past the written slots");
         // Safety: `UnsafeCell<MaybeUninit<T>>` has `T`'s layout, slots below
         // `self.len` are initialised and are never written again.
-        unsafe { std::slice::from_raw_parts(self.slots.as_ptr().cast::<JsString>(), len) }
+        unsafe { std::slice::from_raw_parts(self.slots.as_ptr().cast::<SharedKey>(), len) }
     }
 }
 
@@ -141,11 +141,14 @@ impl Drop for KeyBuf {
     }
 }
 
-/// Most shapes have zero or one child, so the list grows one slot at a time
-/// while small and the (rare) hash form is boxed to keep `Shape` compact.
+/// Most shapes have zero or one child: `Empty` and `One` stay inline with
+/// zero heap allocation, and multi-child lists / hash tables are boxed so
+/// `Shape` stays compact.
 enum Transitions {
-    Few(Vec<(JsString, Rc<Shape>)>),
-    Many(Box<FastMap<JsString, Rc<Shape>>>),
+    Empty,
+    One(SharedKey, Rc<Shape>),
+    Few(Box<Vec<(SharedKey, Rc<Shape>)>>),
+    Many(Box<FastMap<SharedKey, Rc<Shape>>>),
 }
 
 /// A hidden class: an ordered own-key list shared by many objects.
@@ -158,7 +161,7 @@ pub(crate) struct Shape {
     key_len: u32,
     /// Key -> slot for shapes wider than [`LINEAR_SCAN`], built on first use.
     /// Boxed: few shapes ever build one, and every shape pays the inline size.
-    index: OnceCell<Box<FastMap<JsString, u32>>>,
+    index: OnceCell<Box<FastMap<SharedKey, u32>>>,
     /// Linear lookups served while `index` is still unbuilt.
     linear_scans: Cell<u8>,
     /// Any key is a canonical array index (enumeration must reorder).
@@ -178,13 +181,13 @@ impl Shape {
             linear_scans: Cell::new(0),
             has_index_key: false,
             has_marker_key: false,
-            transitions: RefCell::new(Transitions::Few(Vec::new())),
+            transitions: RefCell::new(Transitions::Empty),
         }
     }
 
     /// Insertion-ordered own keys.
     #[inline]
-    pub(crate) fn keys(&self) -> &[JsString] {
+    pub(crate) fn keys(&self) -> &[SharedKey] {
         self.key_buf.prefix(self.key_len as usize)
     }
 
@@ -235,6 +238,8 @@ impl Shape {
             return false;
         };
         match &*transitions {
+            Transitions::Empty => false,
+            Transitions::One(k, _) => k.as_str() == key,
             Transitions::Few(list) => list.iter().any(|(k, _)| k.as_str() == key),
             Transitions::Many(map) => map.contains_key(key),
         }
@@ -245,6 +250,8 @@ impl Shape {
         {
             let transitions = self.transitions.borrow();
             let found = match &*transitions {
+                Transitions::Empty => None,
+                Transitions::One(k, shape) => (k.as_str() == key).then(|| Rc::clone(shape)),
                 Transitions::Few(list) => list
                     .iter()
                     .find(|(k, _)| k.as_str() == key)
@@ -266,7 +273,7 @@ impl Shape {
         if count > MAX_SHAPES {
             return None;
         }
-        let key = JsString::heap_shared(key);
+        let key = SharedKey::new(key);
         // Extend this chain's buffer when this shape is its tip; otherwise
         // (a branch, or a full buffer) copy the prefix into a new one.
         let shares = self.key_buf.len.get() == self.key_len as usize
@@ -276,7 +283,7 @@ impl Shape {
         } else {
             let capacity = (self.key_len as usize + 1)
                 .next_power_of_two()
-                .clamp(4, MAX_SHAPE_KEYS);
+                .clamp(2, MAX_SHAPE_KEYS);
             let buf = KeyBuf::with_prefix(self.keys(), capacity);
             buf.try_push(key.clone())
                 .unwrap_or_else(|_| unreachable!("a new buffer has room for the key"));
@@ -290,19 +297,31 @@ impl Shape {
             key_len: self.key_len + 1,
             index: OnceCell::new(),
             linear_scans: Cell::new(0),
-            transitions: RefCell::new(Transitions::Few(Vec::new())),
+            transitions: RefCell::new(Transitions::Empty),
         });
         let mut transitions = self.transitions.borrow_mut();
         match &mut *transitions {
+            Transitions::Empty => {
+                *transitions = Transitions::One(key, Rc::clone(&child));
+            }
+            Transitions::One(_, _) => {
+                let Transitions::One(prev_key, prev_shape) =
+                    std::mem::replace(&mut *transitions, Transitions::Empty)
+                else {
+                    unreachable!()
+                };
+                let mut list = Vec::with_capacity(2);
+                list.push((prev_key, prev_shape));
+                list.push((key, Rc::clone(&child)));
+                *transitions = Transitions::Few(Box::new(list));
+            }
             Transitions::Few(list) => {
-                // Grow 1, 2, 4, 8 instead of `Vec`'s minimum of four: a
-                // chain shape almost always gets exactly one child.
                 if list.len() == list.capacity() {
                     list.reserve_exact(list.len().max(1));
                 }
                 list.push((key, Rc::clone(&child)));
                 if list.len() > LINEAR_TRANSITIONS {
-                    let map = std::mem::take(list).into_iter().collect();
+                    let map = std::mem::take(&mut **list).into_iter().collect();
                     *transitions = Transitions::Many(Box::new(map));
                 }
             }
@@ -598,7 +617,7 @@ impl PropertyStore {
         let (shape, slots) = buf.into_parts();
         let mut entries = Vec::with_capacity(slots.len() + 1);
         for (key, value) in shape.keys().iter().zip(slots) {
-            entries.push((key.clone(), value));
+            entries.push((key.to_js_string(), value));
         }
         let dict = Self::dict(Box::new(DictStore::from_entries(
             entries,
@@ -944,7 +963,6 @@ impl PropertyMap {
         }
         // Fall back to a scan when accessor prefixes may be present.
         self.keys().any(|candidate| {
-            let candidate = candidate.as_str();
             candidate.strip_prefix(first_prefix) == Some(key)
                 || candidate.strip_prefix(second_prefix) == Some(key)
         })
@@ -1048,16 +1066,16 @@ impl PropertyMap {
         if !has_index {
             return base;
         }
-        let mut indexed: Vec<(u32, &JsString)> = Vec::new();
-        let mut named: Vec<&JsString> = Vec::with_capacity(self.len());
+        let mut indexed: Vec<(u32, &str)> = Vec::new();
+        let mut named: Vec<&str> = Vec::with_capacity(self.len());
         for key in base {
-            match index_key_value(key.as_str()) {
+            match index_key_value(key) {
                 Some(index) => indexed.push((index, key)),
                 None => named.push(key),
             }
         }
         indexed.sort_by_key(|(index, _)| *index);
-        let mut ordered: Vec<&JsString> = indexed.into_iter().map(|(_, key)| key).collect();
+        let mut ordered: Vec<&str> = indexed.into_iter().map(|(_, key)| key).collect();
         ordered.extend(named);
         PropertyMapKeys::Ordered(ordered.into_iter())
     }
@@ -1073,11 +1091,11 @@ impl PropertyMap {
         }
     }
 
-    pub(crate) fn any_key(&self, mut f: impl FnMut(&JsString) -> bool) -> bool {
+    pub(crate) fn any_key(&self, mut f: impl FnMut(&str) -> bool) -> bool {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => false,
-            Some(StoreRef::Shaped { shape, .. }) => shape.keys().iter().any(&mut f),
-            Some(StoreRef::Dict(dict)) => dict.entries.iter().any(|(key, _)| f(key)),
+            Some(StoreRef::Shaped { shape, .. }) => shape.keys().iter().any(|key| f(key.as_str())),
+            Some(StoreRef::Dict(dict)) => dict.entries.iter().any(|(key, _)| f(key.as_str())),
         }
     }
 }
@@ -1089,19 +1107,19 @@ impl Default for PropertyMap {
 }
 
 pub(crate) enum PropertyMapKeys<'a> {
-    Plain(std::slice::Iter<'a, JsString>),
+    Plain(std::slice::Iter<'a, SharedKey>),
     Entries(std::slice::Iter<'a, (JsString, Value)>),
-    Ordered(std::vec::IntoIter<&'a JsString>),
+    Ordered(std::vec::IntoIter<&'a str>),
 }
 
 impl<'a> Iterator for PropertyMapKeys<'a> {
-    type Item = &'a JsString;
+    type Item = &'a str;
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            PropertyMapKeys::Plain(iter) => iter.next(),
-            PropertyMapKeys::Entries(iter) => iter.next().map(|(key, _)| key),
+            PropertyMapKeys::Plain(iter) => iter.next().map(SharedKey::as_str),
+            PropertyMapKeys::Entries(iter) => iter.next().map(|(key, _)| key.as_str()),
             PropertyMapKeys::Ordered(iter) => iter.next(),
         }
     }
@@ -1118,10 +1136,13 @@ mod tests {
         let root = root_shape();
         let child = root.transition("compact-probe-a").unwrap();
         let grandchild = child.transition("compact-probe-b").unwrap();
-        // A chain shape with a single child holds a one-slot list.
+        // A chain shape with a single child stays inline with zero heap allocation.
         match &*child.transitions.borrow() {
-            Transitions::Few(list) => assert_eq!((list.len(), list.capacity()), (1, 1)),
-            Transitions::Many(_) => panic!("one child stays a list"),
+            Transitions::One(key, next) => {
+                assert_eq!(key.as_str(), "compact-probe-b");
+                assert!(Rc::ptr_eq(next, &grandchild));
+            }
+            _ => panic!("one child stays inline"),
         }
         assert_eq!(grandchild.keys().len(), 2);
         let sibling = child.transition("compact-probe-c").unwrap();
@@ -1135,7 +1156,7 @@ mod tests {
     use super::*;
 
     fn keys(map: &PropertyMap) -> Vec<String> {
-        map.keys().map(|k| k.as_str().to_string()).collect()
+        map.keys().map(str::to_string).collect()
     }
 
     fn build(keys: &[&str]) -> PropertyMap {
@@ -1182,7 +1203,7 @@ mod tests {
         }
         // Every shape sees exactly its own prefix of keys.
         for (len, shape) in chain.iter().enumerate() {
-            let keys: Vec<&str> = shape.keys().iter().map(JsString::as_str).collect();
+            let keys: Vec<&str> = shape.keys().iter().map(SharedKey::as_str).collect();
             let expected: Vec<&str> = names[..len].iter().map(String::as_str).collect();
             assert_eq!(keys, expected);
             assert_eq!(shape.lookup(&names[0]), (len > 0).then_some(0));
@@ -1197,7 +1218,7 @@ mod tests {
         // and leaves the original chain untouched.
         let branch = chain[2].transition("chain_share_branch").expect("budget");
         assert!(!Rc::ptr_eq(&branch.key_buf, &chain[2].key_buf));
-        let branch_keys: Vec<&str> = branch.keys().iter().map(JsString::as_str).collect();
+        let branch_keys: Vec<&str> = branch.keys().iter().map(SharedKey::as_str).collect();
         assert_eq!(
             branch_keys,
             vec![names[0].as_str(), names[1].as_str(), "chain_share_branch"]
