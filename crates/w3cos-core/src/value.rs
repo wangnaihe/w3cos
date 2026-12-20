@@ -1572,6 +1572,23 @@ impl<F: for<'a> Fn(Value, &'a [Value]) -> Value> HostSliceFn for F {
     }
 }
 
+/// The capture map of an AOT body; a shared empty map when nothing was captured.
+#[inline]
+fn aot_captures_ref(captures: &Option<Box<AotCaptureMap>>) -> &AotCaptureMap {
+    match captures {
+        Some(captures) => captures.as_ref(),
+        // The thread-local empty map is never mutated and lives until the
+        // thread exits; AotCaptureMap is thread-confined (Rc), so a shared
+        // reference to it cannot escape the thread.
+        None => EMPTY_AOT_CAPTURES.with(|empty| unsafe { &**empty }),
+    }
+}
+
+thread_local! {
+    static EMPTY_AOT_CAPTURES: *const AotCaptureMap =
+        Box::into_raw(Box::new(AotCaptureMap { entries: Vec::new() }));
+}
+
 enum FunctionBody {
     Dyn(Box<dyn HostFn>),
     /// Host callable that can consume borrowed arguments without first
@@ -1579,7 +1596,9 @@ enum FunctionBody {
     DynSlice(Box<dyn HostSliceFn>),
     Aot {
         factory: AotFactory,
-        captures: Box<AotCaptureMap>,
+        /// None for a closure that captures nothing, so it pays no
+        /// Box allocation (most AOT methods / accessors capture nothing).
+        captures: Option<Box<AotCaptureMap>>,
     },
     /// `hits = hits + k` with no other reads. The call ignores `this` and
     /// arguments, which that shape does not observe.
@@ -1682,7 +1701,11 @@ impl FunctionData {
     pub fn from_aot(factory: AotFactory, captures: AotCaptureMap) -> Self {
         Self::finish(FunctionBody::Aot {
             factory,
-            captures: Box::new(captures),
+            captures: if captures.is_empty() && captures.capacity() == 0 {
+                None
+            } else {
+                Some(Box::new(captures))
+            },
         })
     }
 
@@ -1694,7 +1717,7 @@ impl FunctionData {
     fn finish(body: FunctionBody) -> Self {
         let captures_ref = match &body {
             FunctionBody::Dyn(_) | FunctionBody::DynSlice(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
+            FunctionBody::Aot { captures, .. } => Some(aot_captures_ref(captures)),
         };
         let props = PropertyMap::new();
         // Ordinary JavaScript function objects own a prototype object. The
@@ -1755,7 +1778,9 @@ impl FunctionData {
         match &self.body {
             FunctionBody::Dyn(inner) => inner.invoke(this, args),
             FunctionBody::DynSlice(inner) => inner.invoke(this, &args),
-            FunctionBody::Aot { factory, captures } => factory(this, &args, captures),
+            FunctionBody::Aot { factory, captures } => {
+                factory(this, &args, aot_captures_ref(captures))
+            }
             FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
         }
     }
@@ -1767,7 +1792,9 @@ impl FunctionData {
         match &self.body {
             FunctionBody::Dyn(inner) => inner.invoke(this, args.to_vec()),
             FunctionBody::DynSlice(inner) => inner.invoke(this, args),
-            FunctionBody::Aot { factory, captures } => factory(this, args, captures),
+            FunctionBody::Aot { factory, captures } => {
+                factory(this, args, aot_captures_ref(captures))
+            }
             FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
         }
     }
@@ -1897,7 +1924,7 @@ impl FunctionData {
     fn captures_for_heap(&self) -> Option<&AotCaptureMap> {
         match &self.body {
             FunctionBody::Dyn(_) | FunctionBody::DynSlice(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
+            FunctionBody::Aot { captures, .. } => Some(aot_captures_ref(captures)),
         }
     }
 
