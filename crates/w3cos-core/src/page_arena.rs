@@ -33,25 +33,51 @@ const STRING_CHUNK_INIT: usize = 16 * 1024;
 const STRING_CHUNK_MAX: usize = 256 * 1024;
 const STRING_HASH_INIT: usize = 512;
 
+/// Compact 8-byte intern-table slot stored inside [`PageArena::slots`].
+///
+/// Normal bump-chunk strings pack `(chunk_idx: u16, offset: u24, len: u24)`
+/// into one `u64` (half the size of `(ptr, len)`). Strings longer than 16 MiB
+/// or past 65,534 chunks spill to `PageArena::large_slots` with
+/// `chunk_idx == u16::MAX`.
 #[derive(Clone, Copy)]
-struct StringSlot {
-    ptr: *const u8,
-    len: u32,
-}
+#[repr(transparent)]
+struct StringSlot(u64);
 
-const _: () = assert!(std::mem::size_of::<StringSlot>() == 16);
+const _: () = assert!(std::mem::size_of::<StringSlot>() == 8);
 
 impl StringSlot {
-    const EMPTY: Self = Self {
-        ptr: std::ptr::null(),
-        len: 0,
-    };
+    const EMPTY: Self = Self(0);
+    const LARGE_CHUNK_TAG: u64 = u16::MAX as u64;
+    const FIELD_MASK: u64 = 0x00FF_FFFF;
 
     #[inline]
-    unsafe fn as_str(&self) -> &str {
-        unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.ptr, self.len as usize))
+    fn inline(chunk_idx: usize, offset: usize, len: usize) -> Self {
+        debug_assert!(chunk_idx < u16::MAX as usize);
+        debug_assert!(offset <= Self::FIELD_MASK as usize);
+        debug_assert!(len <= Self::FIELD_MASK as usize);
+        Self(((chunk_idx as u64) << 48) | ((offset as u64) << 24) | (len as u64))
+    }
+
+    #[inline]
+    fn large(large_idx: usize) -> Self {
+        debug_assert!(large_idx <= u32::MAX as usize);
+        Self((Self::LARGE_CHUNK_TAG << 48) | (large_idx as u64))
+    }
+
+    #[inline]
+    fn resolve(self, chunks: &[Vec<u8>], large_slots: &[(*const u8, u32)]) -> (*const u8, u32) {
+        if self.0 == 0 {
+            return ("".as_ptr(), 0);
         }
+        let chunk_tag = self.0 >> 48;
+        if chunk_tag == Self::LARGE_CHUNK_TAG {
+            return large_slots[(self.0 & 0xFFFF_FFFF) as usize];
+        }
+        let offset = ((self.0 >> 24) & Self::FIELD_MASK) as usize;
+        let len = (self.0 & Self::FIELD_MASK) as u32;
+        // Safety: `offset..offset+len` was written into `chunks[chunk_tag]`.
+        let ptr = unsafe { chunks[chunk_tag as usize].as_ptr().add(offset) };
+        (ptr, len)
     }
 }
 
@@ -180,7 +206,8 @@ impl<T> Drop for SizeClassSlab<T> {
 struct PageArena {
     epoch: u32,
     chunks: Vec<Vec<u8>>,
-    current: Vec<u8>,
+    /// Spill table for rare strings >= 16 MiB or past 65,534 chunks.
+    large_slots: Vec<(*const u8, u32)>,
     /// 1-based intern slots; index 0 is unused so handle `0` is never valid.
     slots: Vec<StringSlot>,
     /// Open-addressed intern lookup. `0` is empty; otherwise a 1-based handle.
@@ -198,7 +225,7 @@ impl PageArena {
         Self {
             epoch: 1,
             chunks: Vec::new(),
-            current: Vec::new(),
+            large_slots: Vec::new(),
             slots: vec![StringSlot::EMPTY],
             hash_slots: Vec::new(),
             hash_mask: 0,
@@ -210,18 +237,30 @@ impl PageArena {
         }
     }
 
+    #[inline]
+    fn slot_str(&self, slot: StringSlot) -> &str {
+        let (ptr, len) = slot.resolve(&self.chunks, &self.large_slots);
+        // Safety: `slot` points into `self`'s active bump chunks.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize)) }
+    }
+
     fn intern(&mut self, s: &str) -> PageString {
         let hash = hash_str(s);
         if let Some(existing) = self.hash_find(hash, s) {
             return existing;
         }
-        if self.hash_slots.is_empty() || (self.hash_len + 1) * 10 >= self.hash_slots.len() * 7 {
+        if self.hash_slots.is_empty() || (self.hash_len + 1) * 10 >= self.hash_slots.len() * 8 {
             self.hash_grow();
         }
-        let ptr = self.alloc_bytes(s.as_bytes());
+        let (slot, ptr) = self.alloc_bytes(s.as_bytes());
         let handle = self.slots.len() as u32;
         let len = s.len() as u32;
-        self.slots.push(StringSlot { ptr, len });
+        if self.slots.len() == self.slots.capacity() {
+            let cap = self.slots.capacity();
+            let extra = if cap < 64 { 64 } else { cap >> 1 };
+            self.slots.reserve_exact(extra);
+        }
+        self.slots.push(slot);
         self.hash_insert(hash, handle);
         PageString {
             handle,
@@ -243,12 +282,17 @@ impl PageArena {
                 return None;
             }
             let slot = self.slots[handle as usize];
-            if slot.len as usize == s.len() && unsafe { slot.as_str() } == s {
+            let (ptr, len) = slot.resolve(&self.chunks, &self.large_slots);
+            if len as usize == s.len()
+                && unsafe {
+                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize))
+                } == s
+            {
                 return Some(PageString {
                     handle,
                     epoch: self.epoch,
-                    ptr: slot.ptr,
-                    len: slot.len,
+                    ptr,
+                    len,
                     _thread: PhantomData,
                 });
             }
@@ -286,37 +330,49 @@ impl PageArena {
                 continue;
             }
             let slot = self.slots[handle as usize];
-            let hash = hash_str(unsafe { slot.as_str() });
+            let hash = hash_str(self.slot_str(slot));
             self.hash_insert(hash, handle);
         }
     }
 
-    fn alloc_bytes(&mut self, bytes: &[u8]) -> *const u8 {
+    fn alloc_bytes(&mut self, bytes: &[u8]) -> (StringSlot, *const u8) {
         if bytes.is_empty() {
-            return "".as_ptr();
+            return (StringSlot::EMPTY, "".as_ptr());
         }
-        let remaining = self.current.capacity().saturating_sub(self.current.len());
-        if remaining < bytes.len() {
-            let cap = if self.current.capacity() == 0 {
-                STRING_CHUNK_INIT.max(bytes.len())
-            } else {
-                self.current
+        let need_new = self
+            .chunks
+            .last()
+            .is_none_or(|cur| cur.capacity().saturating_sub(cur.len()) < bytes.len());
+        if need_new {
+            let cap = match self.chunks.last() {
+                None => STRING_CHUNK_INIT.max(bytes.len()),
+                Some(cur) => cur
                     .capacity()
                     .saturating_mul(2)
                     .min(STRING_CHUNK_MAX)
-                    .max(bytes.len())
+                    .max(bytes.len()),
             };
-            let old = std::mem::replace(&mut self.current, Vec::with_capacity(cap));
-            if !old.is_empty() {
-                self.chunks.push(old);
-            }
+            self.chunks.push(Vec::with_capacity(cap));
         }
-        let start = self.current.len();
-        self.current.extend_from_slice(bytes);
+        let chunk_idx = self.chunks.len() - 1;
+        let cur = self.chunks.last_mut().expect("chunk just ensured");
+        let start = cur.len();
+        cur.extend_from_slice(bytes);
         self.allocated = self.allocated.saturating_add(bytes.len());
-        // Safety: `current` is never reallocated after bytes are handed out;
-        // a too-small chunk is retired into `chunks` instead of growing.
-        unsafe { self.current.as_ptr().add(start) }
+        // Safety: chunks are never reallocated after bytes are handed out;
+        // a too-small chunk is left intact and a new chunk is appended.
+        let ptr = unsafe { cur.as_ptr().add(start) };
+        let slot = if chunk_idx < u16::MAX as usize
+            && start <= StringSlot::FIELD_MASK as usize
+            && bytes.len() <= StringSlot::FIELD_MASK as usize
+        {
+            StringSlot::inline(chunk_idx, start, bytes.len())
+        } else {
+            let large_idx = self.large_slots.len();
+            self.large_slots.push((ptr, bytes.len() as u32));
+            StringSlot::large(large_idx)
+        };
+        (slot, ptr)
     }
 
     fn reset(&mut self) {
@@ -326,7 +382,8 @@ impl PageArena {
         }
         self.chunks.clear();
         self.chunks.shrink_to_fit();
-        self.current = Vec::new();
+        self.large_slots.clear();
+        self.large_slots.shrink_to_fit();
         self.slots = vec![StringSlot::EMPTY];
         self.hash_slots = Vec::new();
         self.hash_mask = 0;
@@ -464,11 +521,12 @@ pub(crate) fn get(handle: u32) -> Option<PageString> {
     ARENA.with(|arena| {
         let arena = arena.borrow();
         let slot = arena.slots.get(handle as usize).copied()?;
+        let (ptr, len) = slot.resolve(&arena.chunks, &arena.large_slots);
         Some(PageString {
             handle,
             epoch: arena.epoch,
-            ptr: slot.ptr,
-            len: slot.len,
+            ptr,
+            len,
             _thread: PhantomData,
         })
     })
