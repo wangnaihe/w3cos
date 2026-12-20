@@ -52,6 +52,10 @@ impl BrandSet {
         self.0.capacity()
     }
 
+    fn is_empty_runtime(&self) -> bool {
+        self.0.is_empty()
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
@@ -103,15 +107,19 @@ impl PrivateElements {
 
 /// Own keys marked non-enumerable, boxed on first insert.
 #[derive(Clone, Default)]
-pub(crate) struct KeySet(Option<Box<FastSet<String>>>);
+pub(crate) struct KeySet(Option<Box<FastSet<crate::js_string::JsString>>>);
 
 impl KeySet {
     pub(crate) fn contains(&self, key: &str) -> bool {
         self.0.as_ref().is_some_and(|set| set.contains(key))
     }
 
-    pub(crate) fn insert(&mut self, key: String) -> bool {
-        self.0.get_or_insert_with(Default::default).insert(key)
+    pub(crate) fn insert(&mut self, key: &str) -> bool {
+        // Shared heap string: equal keys on many objects (constructor,
+        // prototype, method names) share one allocation and survive reset.
+        self.0
+            .get_or_insert_with(Default::default)
+            .insert(crate::js_string::JsString::heap_shared(key))
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
@@ -122,7 +130,7 @@ impl KeySet {
         self.0.as_ref().is_none_or(|set| set.is_empty())
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &crate::js_string::JsString> {
         self.0.iter().flat_map(|set| set.iter())
     }
 
@@ -416,6 +424,41 @@ impl JsObject {
             self.rare = Some(Box::new(rare));
         }
         self.rare.as_mut().expect("rare just allocated")
+    }
+
+    /// Releases construction-only rare state once a derived-class instance
+    /// initializer has run: drops an empty cold record and, when the rare
+    /// record then holds nothing but private brands, moves those brands back
+    /// to the side table and drops the rare record.
+    pub(crate) fn release_construction_state(&mut self) {
+        let Some(rare) = self.rare.as_mut() else {
+            return;
+        };
+        if let Some(cold) = rare.cold.as_ref() {
+            let empty = cold.pending_class_initializers.is_empty()
+                && cold.proxy_handler.is_none()
+                && cold.call_slot.is_none();
+            if !empty {
+                return;
+            }
+            rare.cold = None;
+        }
+        let only_brands = rare.class_brand.is_none()
+            && rare.private_elements.0.is_none()
+            && rare.non_enumerable.0.is_none()
+            && self.heap_allocation.aux() & AUX_HAS_GETTER == 0;
+        if !only_brands {
+            return;
+        }
+        let rare = self.rare.take().expect("rare checked above");
+        if !rare.private_brands.is_empty_runtime() {
+            let key = std::ptr::from_ref(&*self) as usize;
+            SIDE_PRIVATE_BRANDS.with(|side| {
+                side.borrow_mut().insert(key, rare.private_brands);
+            });
+            self.heap_allocation
+                .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
+        }
     }
 
     /// Records that this object was branded by the class whose brand is
@@ -742,7 +785,7 @@ impl JsObject {
                         rare.non_enumerable.remove(key);
                     }
                 } else {
-                    self.ensure_rare().non_enumerable.insert(key.to_string());
+                    self.ensure_rare().non_enumerable.insert(key);
                 }
             }
             self.refresh_heap_accounting();
@@ -878,7 +921,11 @@ impl JsObject {
             let non_enumerable_bytes = rare
                 .non_enumerable
                 .iter()
-                .map(|key| key.capacity())
+                .map(|key| {
+                    // Each heap key owns its bytes plus the Rc header; shared
+                    // keys are counted once per set (an upper bound).
+                    key.as_str().len() + 2 * std::mem::size_of::<usize>()
+                })
                 .fold(rare.non_enumerable.boxed_bytes(), usize::saturating_add);
             rare_bytes = std::mem::size_of::<RareObjectData>()
                 .saturating_add(pending_bytes)
@@ -944,9 +991,7 @@ mod tests {
         assert!(size <= 64, "RareObjectData grew to {size} bytes");
         let mut obj = JsObject::new();
         obj.ensure_rare().private_brands.insert(5);
-        obj.ensure_rare()
-            .non_enumerable
-            .insert("hidden".to_string());
+        obj.ensure_rare().non_enumerable.insert("hidden");
         let rare = obj.rare.as_ref().unwrap();
         assert!(
             rare.cold.is_none(),
@@ -1204,10 +1249,7 @@ mod tests {
                 .is_some_and(|slot| Rc::ptr_eq(slot, &call))
         );
         // Later rare state keeps the call slot.
-        callable
-            .ensure_rare()
-            .non_enumerable
-            .insert("hidden".to_string());
+        callable.ensure_rare().non_enumerable.insert("hidden");
         assert!(callable.call_slot().is_some());
         // A trap target snapshot keeps the call slot but never the handler.
         let mut both = JsObject::with_call_slot(HashMap::new(), Rc::clone(&call));
