@@ -71,14 +71,23 @@ thread_local! {
     /// State registry keyed by the id stored under [`STATE_KEY`].
     static PROMISE_STATES: RefCell<HashMap<u64, Weak<RefCell<PromiseState>>>> =
         RefCell::new(HashMap::new());
+    /// Strong state ownership for Promise objects, keyed by the `JsObject`'s
+    /// stable address and removed immediately in `JsObject::drop`.
+    static PROMISE_OWNER: RefCell<HashMap<usize, Rc<RefCell<PromiseState>>>> =
+        RefCell::new(HashMap::default());
+    /// Shared host `Promise.prototype` carrying `then`, `catch`, `finally` so
+    /// individual Promise instances allocate zero closures and zero own props.
+    static PROMISE_PROTO: RefCell<Option<Value>> = const { RefCell::new(None) };
     static NEXT_PROMISE_ID: Cell<u64> = const { Cell::new(1) };
     /// Registry size at which the next sweep of dead entries runs.
     static PROMISE_SWEEP_AT: Cell<usize> = const { Cell::new(PROMISE_SWEEP_MIN) };
 }
 
 /// Smallest registry size that triggers a sweep of dead entries.
+#[cfg_attr(not(test), allow(dead_code))]
 const PROMISE_SWEEP_MIN: usize = 1024;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn register_state(state: Rc<RefCell<PromiseState>>) -> u64 {
     let id = NEXT_PROMISE_ID.with(|counter| {
         let id = counter.get();
@@ -101,10 +110,24 @@ fn register_state(state: Rc<RefCell<PromiseState>>) -> u64 {
     id
 }
 
+/// Drop the owned `PromiseState` when its wrapper `JsObject` is dropped.
+pub(crate) fn drop_owned_state(addr: usize) {
+    let removed = PROMISE_OWNER
+        .try_with(|owner| owner.borrow_mut().remove(&addr))
+        .ok()
+        .flatten();
+    drop(removed);
+}
+
 /// The shared state behind `value`, when `value` is one of our promises.
 fn state_of(value: &Value) -> Option<Rc<RefCell<PromiseState>>> {
     if let Some(object) = value.as_object() {
-        if let Some(id) = object.borrow().get_direct(STATE_KEY).as_number() {
+        let borrowed = object.borrow();
+        if borrowed.has_promise_state() {
+            let addr = std::ptr::from_ref(&*borrowed) as usize;
+            return PROMISE_OWNER.with(|owner| owner.borrow().get(&addr).cloned());
+        }
+        if let Some(id) = borrowed.get_direct(STATE_KEY).as_number() {
             return PROMISE_STATES
                 .with(|registry| registry.borrow().get(&(id as u64)).and_then(Weak::upgrade));
         }
@@ -303,14 +326,88 @@ fn subscribe(
 
 // ── Value construction ─────────────────────────────────────────────────
 
-/// Wrap a state in its JS-facing `Value::Object` (methods as own props).
+fn promise_prototype() -> Value {
+    PROMISE_PROTO.with(|cell| {
+        if let Some(proto) = cell.borrow().as_ref() {
+            return proto.clone();
+        }
+        let proto = Value::Object(Rc::new(RefCell::new(crate::JsObject::new())));
+        proto.set_property(
+            "then",
+            Value::Function(Rc::new(crate::FunctionData::new(proto_then))),
+        );
+        proto.set_property(
+            "catch",
+            Value::Function(Rc::new(crate::FunctionData::new(proto_catch))),
+        );
+        proto.set_property(
+            "finally",
+            Value::Function(Rc::new(crate::FunctionData::new(proto_finally))),
+        );
+        *cell.borrow_mut() = Some(proto.clone());
+        proto
+    })
+}
+
+fn proto_then(this: Value, args: Vec<Value>) -> Value {
+    let Some(state) = state_of(&this) else {
+        return reject(vec![js_error(
+            "TypeError: Promise.prototype.then called on non-Promise",
+        )]);
+    };
+    let on_fulfilled = args.first().cloned().unwrap_or(Value::Undefined);
+    let on_rejected = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let next_state = subscribe(&state, on_fulfilled, on_rejected);
+    promise_value_from_state(&next_state)
+}
+
+fn proto_catch(this: Value, args: Vec<Value>) -> Value {
+    let Some(state) = state_of(&this) else {
+        return reject(vec![js_error(
+            "TypeError: Promise.prototype.catch called on non-Promise",
+        )]);
+    };
+    let on_rejected = args.first().cloned().unwrap_or(Value::Undefined);
+    let next_state = subscribe(&state, Value::Undefined, on_rejected);
+    promise_value_from_state(&next_state)
+}
+
+fn proto_finally(this: Value, args: Vec<Value>) -> Value {
+    let Some(state) = state_of(&this) else {
+        return reject(vec![js_error(
+            "TypeError: Promise.prototype.finally called on non-Promise",
+        )]);
+    };
+    let callback = args.first().cloned().unwrap_or(Value::Undefined);
+    let on_fulfilled = {
+        let callback = callback.clone();
+        Value::function(move |_, args| {
+            callback.call(Value::Undefined, vec![]);
+            args.first().cloned().unwrap_or(Value::Undefined)
+        })
+    };
+    let on_rejected = Value::function(move |_, args| {
+        callback.call(Value::Undefined, vec![]);
+        crate::throw_value(args.first().cloned().unwrap_or(Value::Undefined));
+    });
+    let next_state = subscribe(&state, on_fulfilled, on_rejected);
+    promise_value_from_state(&next_state)
+}
+
+/// Wrap a state in its JS-facing `Value::Object` inheriting shared
+/// `Promise.prototype` methods (`then`/`catch`/`finally`), with zero own
+/// properties and zero per-instance closures.
 fn promise_value_from_state(state: &Rc<RefCell<PromiseState>>) -> Value {
-    let id = register_state(state.clone());
     let promise = Value::object(HashMap::new());
-    promise.set_property(STATE_KEY, Value::Number(id as f64));
-    promise.set_property("then", make_then(state.clone()));
-    promise.set_property("catch", make_catch(state.clone()));
-    promise.set_property("finally", make_finally(state.clone()));
+    crate::class::set_prototype_of(&promise, &promise_prototype());
+    if let Some(object) = promise.as_object() {
+        let borrowed = object.borrow();
+        let addr = std::ptr::from_ref(&*borrowed) as usize;
+        borrowed.mark_promise_state();
+        PROMISE_OWNER.with(|owner| {
+            owner.borrow_mut().insert(addr, Rc::clone(state));
+        });
+    }
     promise
 }
 
@@ -325,45 +422,6 @@ fn make_reject(state: Rc<RefCell<PromiseState>>) -> Value {
     Value::function(move |_, args| {
         reject_state(&state, args.first().cloned().unwrap_or(Value::Undefined));
         Value::Undefined
-    })
-}
-
-fn make_then(state: Rc<RefCell<PromiseState>>) -> Value {
-    Value::function(move |_, args| {
-        let on_fulfilled = args.first().cloned().unwrap_or(Value::Undefined);
-        let on_rejected = args.get(1).cloned().unwrap_or(Value::Undefined);
-        let next_state = subscribe(&state, on_fulfilled, on_rejected);
-        promise_value_from_state(&next_state)
-    })
-}
-
-fn make_catch(state: Rc<RefCell<PromiseState>>) -> Value {
-    Value::function(move |_, args| {
-        let on_rejected = args.first().cloned().unwrap_or(Value::Undefined);
-        let next_state = subscribe(&state, Value::Undefined, on_rejected);
-        promise_value_from_state(&next_state)
-    })
-}
-
-fn make_finally(state: Rc<RefCell<PromiseState>>) -> Value {
-    Value::function(move |_, args| {
-        let callback = args.first().cloned().unwrap_or(Value::Undefined);
-        // On both paths run the callback and then pass the original
-        // settlement through; a throwing callback rejects via the reaction
-        // runner's `catch_unwind`.
-        let on_fulfilled = {
-            let callback = callback.clone();
-            Value::function(move |_, args| {
-                callback.call(Value::Undefined, vec![]);
-                args.first().cloned().unwrap_or(Value::Undefined)
-            })
-        };
-        let on_rejected = Value::function(move |_, args| {
-            callback.call(Value::Undefined, vec![]);
-            crate::throw_value(args.first().cloned().unwrap_or(Value::Undefined));
-        });
-        let next_state = subscribe(&state, on_fulfilled, on_rejected);
-        promise_value_from_state(&next_state)
     })
 }
 
