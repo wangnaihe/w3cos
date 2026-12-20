@@ -1183,14 +1183,7 @@ pub(crate) fn array_slot_value(value: Value) -> Value {
 fn function_heap_bytes(props: &PropertyMap, captures: Option<&AotCaptureMap>) -> usize {
     let mut bytes = std::mem::size_of::<FunctionData>().saturating_add(props.heap_bytes());
     if let Some(captures) = captures {
-        // Box<AotCaptureMap> payload (the Box word itself sits in FunctionData).
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<AotCaptureMap>())
-            .saturating_add(
-                captures
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u32, AotCapture)>()),
-            );
+        bytes = bytes.saturating_add(captures.heap_bytes());
     }
     bytes
 }
@@ -1309,9 +1302,177 @@ pub enum AotCapture {
 /// `HashMap`: no `RandomState`, no power-of-two bucket table and no rehash as
 /// it fills. The first few inserts grow the buffer one slot at a time so a
 /// closure that captures one binding holds exactly one entry.
-#[derive(Clone, Default)]
+#[repr(C)]
+struct CaptureHeader {
+    len: u32,
+    cap: u32,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<CaptureHeader>() % std::mem::align_of::<(u32, AotCapture)>() == 0);
+
+/// Owning thin pointer to a [`CaptureHeader`] followed by `cap` trailing
+/// `(u32, AotCapture)` slots in a single heap allocation.
+#[repr(transparent)]
+struct ThinCaptureBuf(std::ptr::NonNull<CaptureHeader>);
+
+impl ThinCaptureBuf {
+    fn layout(cap: usize) -> std::alloc::Layout {
+        let slots = std::alloc::Layout::array::<(u32, AotCapture)>(cap).expect("capture layout");
+        std::alloc::Layout::new::<CaptureHeader>()
+            .extend(slots)
+            .expect("capture header layout")
+            .0
+            .pad_to_align()
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        assert!(cap > 0 && cap <= u32::MAX as usize, "capture capacity");
+        let layout = Self::layout(cap);
+        let raw = unsafe { std::alloc::alloc(layout) }.cast::<CaptureHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        unsafe {
+            ptr.as_ptr().write(CaptureHeader {
+                len: 0,
+                cap: cap as u32,
+            });
+        }
+        Self(ptr)
+    }
+
+    #[inline]
+    fn header(&self) -> &CaptureHeader {
+        unsafe { self.0.as_ref() }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.header().len as usize
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.header().cap as usize
+    }
+
+    #[inline]
+    fn slots_ptr(&self) -> *mut (u32, AotCapture) {
+        unsafe { self.0.as_ptr().add(1).cast::<(u32, AotCapture)>() }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(u32, AotCapture)] {
+        unsafe { std::slice::from_raw_parts(self.slots_ptr(), self.len()) }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(u32, AotCapture)] {
+        unsafe { std::slice::from_raw_parts_mut(self.slots_ptr(), self.len()) }
+    }
+
+    fn realloc_to(&mut self, new_cap: usize) {
+        let old_cap = self.cap();
+        if new_cap == old_cap {
+            return;
+        }
+        assert!(
+            new_cap > 0 && new_cap >= self.len() && new_cap <= u32::MAX as usize,
+            "capture realloc capacity"
+        );
+        let new_layout = Self::layout(new_cap);
+        let raw = unsafe {
+            std::alloc::realloc(
+                self.0.as_ptr().cast(),
+                Self::layout(old_cap),
+                new_layout.size(),
+            )
+        }
+        .cast::<CaptureHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(new_layout);
+        };
+        self.0 = ptr;
+        unsafe {
+            self.0.as_mut().cap = new_cap as u32;
+        }
+    }
+
+    fn push(&mut self, entry: (u32, AotCapture)) {
+        let len = self.len();
+        let cap = self.cap();
+        if len == cap {
+            let new_cap = if cap < AotCaptureMap::EXACT_GROWTH {
+                cap + 1
+            } else {
+                cap.saturating_add(cap >> 1).max(len + 1)
+            };
+            self.realloc_to(new_cap);
+        }
+        unsafe {
+            self.slots_ptr().add(len).write(entry);
+            self.0.as_mut().len = (len + 1) as u32;
+        }
+    }
+
+    fn swap_remove(&mut self, index: usize) -> (u32, AotCapture) {
+        let len = self.len();
+        assert!(index < len, "capture swap_remove out of bounds");
+        let last = len - 1;
+        unsafe {
+            let slots = self.slots_ptr();
+            let removed = slots.add(index).read();
+            if index != last {
+                slots.add(index).write(slots.add(last).read());
+            }
+            self.0.as_mut().len = last as u32;
+            removed
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        Self::layout(self.cap()).size()
+    }
+}
+
+impl Drop for ThinCaptureBuf {
+    fn drop(&mut self) {
+        let cap = self.cap();
+        unsafe {
+            std::ptr::drop_in_place(self.as_mut_slice() as *mut [(u32, AotCapture)]);
+            std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap));
+        }
+    }
+}
+
+impl Clone for ThinCaptureBuf {
+    fn clone(&self) -> Self {
+        let len = self.len();
+        let mut out = Self::with_capacity(len.max(1));
+        for entry in self.as_slice() {
+            out.push(entry.clone());
+        }
+        out
+    }
+}
+
+#[derive(Default)]
 pub struct AotCaptureMap {
-    entries: Vec<(u32, AotCapture)>,
+    buf: Option<ThinCaptureBuf>,
+}
+
+const _: () = assert!(std::mem::size_of::<AotCaptureMap>() == std::mem::size_of::<usize>());
+
+impl Clone for AotCaptureMap {
+    fn clone(&self) -> Self {
+        match &self.buf {
+            Some(buf) if buf.len() > 0 => Self {
+                buf: Some(buf.clone()),
+            },
+            _ => Self::new(),
+        }
+    }
 }
 
 impl AotCaptureMap {
@@ -1319,55 +1480,87 @@ impl AotCaptureMap {
     const EXACT_GROWTH: usize = 4;
 
     pub const fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
+        Self { buf: None }
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(capacity),
+        if capacity == 0 {
+            Self::new()
+        } else {
+            Self {
+                buf: Some(ThinCaptureBuf::with_capacity(capacity)),
+            }
         }
     }
 
+    #[inline]
+    fn as_slice(&self) -> &[(u32, AotCapture)] {
+        self.buf.as_ref().map_or(&[], ThinCaptureBuf::as_slice)
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [(u32, AotCapture)] {
+        self.buf
+            .as_mut()
+            .map_or(&mut [], ThinCaptureBuf::as_mut_slice)
+    }
+
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.buf.as_ref().map_or(0, ThinCaptureBuf::len)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn capacity(&self) -> usize {
-        self.entries.capacity()
+        self.buf.as_ref().map_or(0, ThinCaptureBuf::cap)
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        let needed = self.len().saturating_add(additional);
+        match &mut self.buf {
+            Some(buf) if needed > buf.cap() => buf.realloc_to(needed),
+            Some(_) => {}
+            None => self.buf = Some(ThinCaptureBuf::with_capacity(needed)),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.buf.as_ref().map_or(0, ThinCaptureBuf::heap_bytes)
     }
 
     fn position(&self, key: u32) -> Option<usize> {
-        self.entries.iter().position(|(id, _)| *id == key)
+        self.as_slice().iter().position(|(id, _)| *id == key)
     }
 
     /// Same contract as `HashMap::insert`: returns the replaced capture.
     pub fn insert(&mut self, key: u32, capture: AotCapture) -> Option<AotCapture> {
         if let Some(index) = self.position(key) {
-            return Some(std::mem::replace(&mut self.entries[index].1, capture));
+            return Some(std::mem::replace(
+                &mut self.as_mut_slice()[index].1,
+                capture,
+            ));
         }
-        let len = self.entries.len();
-        if len == self.entries.capacity() && len < Self::EXACT_GROWTH {
-            self.entries.reserve_exact(1);
-        }
-        self.entries.push((key, capture));
+        let buf = self
+            .buf
+            .get_or_insert_with(|| ThinCaptureBuf::with_capacity(1));
+        buf.push((key, capture));
         None
     }
 
     pub fn get(&self, key: &u32) -> Option<&AotCapture> {
-        self.entries
+        self.as_slice()
             .iter()
             .find(|(id, _)| id == key)
             .map(|(_, capture)| capture)
     }
 
     pub fn get_mut(&mut self, key: &u32) -> Option<&mut AotCapture> {
-        self.entries
+        self.as_mut_slice()
             .iter_mut()
             .find(|(id, _)| id == key)
             .map(|(_, capture)| capture)
@@ -1379,25 +1572,32 @@ impl AotCaptureMap {
 
     pub fn remove(&mut self, key: &u32) -> Option<AotCapture> {
         let index = self.position(*key)?;
-        Some(self.entries.swap_remove(index).1)
+        Some(self.buf.as_mut()?.swap_remove(index).1)
     }
 
     /// Iterates in insertion order. Callers must not rely on any order,
     /// as with the `HashMap` this replaced.
     pub fn iter(&self) -> impl Iterator<Item = (&u32, &AotCapture)> {
-        self.entries.iter().map(|(id, capture)| (id, capture))
+        self.as_slice().iter().map(|(id, capture)| (id, capture))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
-        self.entries.iter().map(|(id, _)| id)
+        self.as_slice().iter().map(|(id, _)| id)
     }
 
     pub fn values(&self) -> impl Iterator<Item = &AotCapture> {
-        self.entries.iter().map(|(_, capture)| capture)
+        self.as_slice().iter().map(|(_, capture)| capture)
     }
 
     pub fn shrink_to_fit(&mut self) {
-        self.entries.shrink_to_fit();
+        let len = self.len();
+        if len == 0 {
+            self.buf = None;
+        } else if let Some(buf) = self.buf.as_mut()
+            && buf.cap() > len
+        {
+            buf.realloc_to(len);
+        }
     }
 }
 
@@ -1443,7 +1643,7 @@ impl<'a> IntoIterator for &'a AotCaptureMap {
     >;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter().map(|(id, capture)| (id, capture))
+        self.as_slice().iter().map(|(id, capture)| (id, capture))
     }
 }
 
@@ -1572,23 +1772,6 @@ impl<F: for<'a> Fn(Value, &'a [Value]) -> Value> HostSliceFn for F {
     }
 }
 
-/// The capture map of an AOT body; a shared empty map when nothing was captured.
-#[inline]
-fn aot_captures_ref(captures: &Option<Box<AotCaptureMap>>) -> &AotCaptureMap {
-    match captures {
-        Some(captures) => captures.as_ref(),
-        // The thread-local empty map is never mutated and lives until the
-        // thread exits; AotCaptureMap is thread-confined (Rc), so a shared
-        // reference to it cannot escape the thread.
-        None => EMPTY_AOT_CAPTURES.with(|empty| unsafe { &**empty }),
-    }
-}
-
-thread_local! {
-    static EMPTY_AOT_CAPTURES: *const AotCaptureMap =
-        Box::into_raw(Box::new(AotCaptureMap { entries: Vec::new() }));
-}
-
 enum FunctionBody {
     Dyn(Box<dyn HostFn>),
     /// Host callable that can consume borrowed arguments without first
@@ -1596,9 +1779,9 @@ enum FunctionBody {
     DynSlice(Box<dyn HostSliceFn>),
     Aot {
         factory: AotFactory,
-        /// None for a closure that captures nothing, so it pays no
-        /// Box allocation (most AOT methods / accessors capture nothing).
-        captures: Option<Box<AotCaptureMap>>,
+        /// Single-word thin capture buffer: `None` when empty (0 heap bytes),
+        /// or one exact-sized header + slots allocation when non-empty.
+        captures: AotCaptureMap,
     },
     /// `hits = hits + k` with no other reads. The call ignores `this` and
     /// arguments, which that shape does not observe.
@@ -1698,15 +1881,9 @@ impl FunctionData {
     /// No `Box<dyn Fn>`: the factory is a thin fn pointer and captures live in
     /// one owned map borrowed on each call.
     #[inline(never)]
-    pub fn from_aot(factory: AotFactory, captures: AotCaptureMap) -> Self {
-        Self::finish(FunctionBody::Aot {
-            factory,
-            captures: if captures.is_empty() && captures.capacity() == 0 {
-                None
-            } else {
-                Some(Box::new(captures))
-            },
-        })
+    pub fn from_aot(factory: AotFactory, mut captures: AotCaptureMap) -> Self {
+        captures.shrink_to_fit();
+        Self::finish(FunctionBody::Aot { factory, captures })
     }
 
     pub fn from_bump(cell: Rc<Cell<Option<f64>>>, addend: f64) -> Self {
@@ -1717,7 +1894,7 @@ impl FunctionData {
     fn finish(body: FunctionBody) -> Self {
         let captures_ref = match &body {
             FunctionBody::Dyn(_) | FunctionBody::DynSlice(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(aot_captures_ref(captures)),
+            FunctionBody::Aot { captures, .. } => Some(captures),
         };
         let props = PropertyMap::new();
         // Ordinary JavaScript function objects own a prototype object. The
@@ -1778,9 +1955,7 @@ impl FunctionData {
         match &self.body {
             FunctionBody::Dyn(inner) => inner.invoke(this, args),
             FunctionBody::DynSlice(inner) => inner.invoke(this, &args),
-            FunctionBody::Aot { factory, captures } => {
-                factory(this, &args, aot_captures_ref(captures))
-            }
+            FunctionBody::Aot { factory, captures } => factory(this, &args, captures),
             FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
         }
     }
@@ -1792,9 +1967,7 @@ impl FunctionData {
         match &self.body {
             FunctionBody::Dyn(inner) => inner.invoke(this, args.to_vec()),
             FunctionBody::DynSlice(inner) => inner.invoke(this, args),
-            FunctionBody::Aot { factory, captures } => {
-                factory(this, args, aot_captures_ref(captures))
-            }
+            FunctionBody::Aot { factory, captures } => factory(this, args, captures),
             FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
         }
     }
@@ -1924,7 +2097,7 @@ impl FunctionData {
     fn captures_for_heap(&self) -> Option<&AotCaptureMap> {
         match &self.body {
             FunctionBody::Dyn(_) | FunctionBody::DynSlice(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(aot_captures_ref(captures)),
+            FunctionBody::Aot { captures, .. } => Some(captures),
         }
     }
 
