@@ -67,8 +67,8 @@ struct RetainedTree {
     hosts: Option<Vec<u32>>,
     /// `W3COS_CSSOM_OWNER_INDEX`: each box's own CSSOM fragment owners by
     /// preorder index (what [`collect_cssom_owners`] counts for the box
-    /// alone), kept and dropped with `preorder`; also dropped by an
-    /// in-place restyle (the markers live in the style).
+    /// alone), kept and dropped with `preorder`; an in-place restyle patches
+    /// the edited box's entry in place (or drops if it cannot confirm).
     owners: Option<CssomOwnerIndex>,
 }
 
@@ -140,12 +140,9 @@ impl RetainedTree {
         self.hosts = Some(hosts);
     }
 
-    /// Take the preorder CSSOM owner index (built when missing).
-    fn take_owners(&mut self) -> CssomOwnerIndex {
-        match self.owners.take() {
-            Some(owners) => owners,
-            None => preorder_owners_of(self),
-        }
+    /// Take the kept preorder CSSOM owner index without building one.
+    fn take_existing_owners(&mut self) -> Option<CssomOwnerIndex> {
+        self.owners.take()
     }
 
     fn put_owners(&mut self, owners: CssomOwnerIndex) {
@@ -179,18 +176,38 @@ impl RetainedTree {
         });
         let Some(indices) = indices else {
             // An in-place restyle keeps the preorder sizes (only the child
-            // lists decide them).
+            // lists decide them), and keeps `owners` when the edited box's
+            // own CSSOM owner markers are unchanged.
             let preorder = self.preorder.take();
             let hosts = self.hosts.take();
-            self.owners = None;
+            let owners = self.owners.take();
             let kept = component_at_mut(self, path).map(|node| {
                 let children = (node.children.as_ptr(), node.children.len());
+                let before_owners = owners.is_some().then(|| node_cssom_owners(node));
                 edit(node);
-                children == (node.children.as_ptr(), node.children.len())
+                let children_kept = children == (node.children.as_ptr(), node.children.len());
+                let owners_kept = children_kept
+                    && before_owners.is_some_and(|before| before == node_cssom_owners(node));
+                (children_kept, owners_kept)
             });
-            if kept == Some(true) {
-                self.preorder = preorder;
-                self.hosts = hosts;
+            if let Some((children_kept, owners_kept)) = kept {
+                if children_kept {
+                    self.preorder = preorder;
+                    self.hosts = hosts;
+                }
+                if owners_kept {
+                    self.owners = owners;
+                    #[cfg(test)]
+                    CSSOM_OWNER_INDEX_RETAINED_EDITS.with(|n| n.set(n.get() + 1));
+                    if cssom_owner_index_mode() == 2 {
+                        w3cos_dom::verify_hit!("W3COS_CSSOM_OWNER_INDEX");
+                        if self.owners.as_ref() != Some(&preorder_owners_of(self)) {
+                            CSSOM_OWNER_INDEX_MISMATCHES.with(|n| n.set(n.get() + 1));
+                            eprintln!("[cssom-owner-index-verify] mismatch after edit_at");
+                            self.owners = None;
+                        }
+                    }
+                }
             }
             return kept.is_some();
         };
@@ -200,22 +217,23 @@ impl RetainedTree {
         // edit), so `path` names live boxes: `indices` found each step
         // inside its parent's subtree. No reference to a child list's
         // elements is made, only to the boxes on the path.
-        unsafe {
+        let (edited_owners, flat_len) = unsafe {
             nodes.push(node);
             for &at in path {
                 node = (*node).children.as_mut_ptr().add(at as usize);
                 nodes.push(node);
             }
             let children = ((*node).children.as_ptr(), (*node).children.len());
-            self.owners = None;
             edit(&mut *node);
             if children != ((*node).children.as_ptr(), (*node).children.len()) {
                 // (Not an in-place restyle: flatten again.)
                 self.flat = None;
                 self.preorder = None;
                 self.hosts = None;
+                self.owners = None;
                 return true;
             }
+            let edited_owners = self.owners.is_some().then(|| node_cssom_owners(&*node));
             let flat = &mut self.flat.as_mut().expect("flat view").1;
             for (&index, &node) in indices.iter().zip(&nodes) {
                 let node: &'static Component = &*node;
@@ -225,6 +243,25 @@ impl RetainedTree {
                 entry.style = node.style.as_style();
                 entry.on_click = &node.on_click;
                 entry.sticky_counter_signal = node.sticky_counter_signal;
+            }
+            (edited_owners, flat.len())
+        };
+        if let Some(node_owners) = edited_owners {
+            let idx = *indices.last().expect("indices non-empty");
+            if let Some(owners) = self.owners.as_mut().filter(|o| o.len() == flat_len) {
+                owners[idx] = node_owners;
+                #[cfg(test)]
+                CSSOM_OWNER_INDEX_RETAINED_EDITS.with(|n| n.set(n.get() + 1));
+                if cssom_owner_index_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_CSSOM_OWNER_INDEX");
+                    if self.owners.as_ref() != Some(&preorder_owners_of(self)) {
+                        CSSOM_OWNER_INDEX_MISMATCHES.with(|n| n.set(n.get() + 1));
+                        eprintln!("[cssom-owner-index-verify] mismatch after edit_at");
+                        self.owners = None;
+                    }
+                }
+            } else {
+                self.owners = None;
             }
         }
         true
@@ -290,6 +327,8 @@ thread_local! {
 thread_local! {
     pub(super) static CSSOM_OWNER_INDEX_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     pub(super) static CSSOM_OWNER_INDEX_RANGED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    pub(super) static CSSOM_OWNER_INDEX_RETAINED_EDITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// `W3COS_OWNER_COUNTS_RETAIN` (on by default, `=0`/`=false` off, `=verify`):

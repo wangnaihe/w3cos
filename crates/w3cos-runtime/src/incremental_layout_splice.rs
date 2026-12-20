@@ -1861,7 +1861,9 @@ pub(super) fn try_splice(
     // commit updates them; any other commit drops them.
     let mut preorder = Some(cache.component.take_preorder());
     let mut hosts = (super::preorder_hosts_mode() != 0).then(|| cache.component.take_hosts());
-    let mut owners = (super::cssom_owner_index_mode() != 0).then(|| cache.component.take_owners());
+    let mut owners = (super::cssom_owner_index_mode() != 0)
+        .then(|| cache.component.take_existing_owners())
+        .flatten();
     let spliced = try_splice_with(
         cache,
         dirty,
@@ -2285,13 +2287,16 @@ fn try_splice_with(
     let mut shift_spans: Option<Vec<(usize, usize)>> = None;
     // The preorder ranges of the boxes the splice only moves (the tree here
     // is still the one the sizes describe).
+    let mut commit_span: Option<(Vec<usize>, usize, usize)> = None;
+    let want_owners = super::cssom_owner_index_mode() != 0 && !rebase;
     let moved_spans = match preorder.as_deref() {
-        Some(sizes) if dh != 0.0 && (hosts.is_some() || owners.is_some()) => {
+        Some(sizes) if dh != 0.0 && (hosts.is_some() || want_owners) => {
             let (keep, removed) = match &commit {
                 PlanKind::Children { keep, removed, .. } => (*keep, *removed),
                 _ => (0, 0),
             };
-            let (starts, _, removed_end) = preorder_span(sizes, &plan.path, keep, removed);
+            let (mut starts, removed_start, removed_end) =
+                preorder_span(sizes, &plan.path, keep, removed);
             let end = |start: usize| start + sizes[start] as usize;
             let mut ranges = Vec::new();
             if matches!(commit, PlanKind::Children { .. }) {
@@ -2303,6 +2308,17 @@ fn try_splice_with(
                 if !is_row_flex(parent) {
                     ranges.push((end(starts[depth + 1]), end(starts[depth])));
                 }
+            }
+            match &commit {
+                PlanKind::Children { .. } => {
+                    commit_span = Some((starts, removed_start, removed_end));
+                }
+                PlanKind::Subtree(_) if !plan.path.is_empty() => {
+                    let sub_start = starts.pop().expect("non-empty path");
+                    let sub_end = end(sub_start);
+                    commit_span = Some((starts, sub_start, sub_end));
+                }
+                _ => {}
             }
             Some(merged_ranges(&ranges))
         }
@@ -2324,7 +2340,14 @@ fn try_splice_with(
         }
         _ => None,
     };
-    // `W3COS_CSSOM_OWNER_INDEX`: the moved boxes' owners from the index.
+    // `W3COS_CSSOM_OWNER_INDEX`: build the index lazily only when a splice
+    // actually has moved boxes whose owners we need, then read them by range.
+    if want_owners
+        && owners.is_none()
+        && moved_spans.as_ref().is_some_and(|spans| !spans.is_empty())
+    {
+        *owners = Some(super::preorder_owners_of(&cache.component));
+    }
     let owners_by_range = match (preorder.as_deref(), owners.as_deref(), moved_spans.as_ref()) {
         (Some(sizes), Some(index), Some(spans)) if !rebase && index.len() == sizes.len() => {
             let mut counts = std::collections::HashMap::new();
@@ -2661,9 +2684,13 @@ fn try_splice_with(
             match plan.path.split_last() {
                 Some((&at, parent)) if preorder_tail_keep() => {
                     if let Some(sizes) = preorder.as_mut() {
-                        splice_hosts(hosts, sizes, parent, at, 1, std::slice::from_ref(&fresh));
-                        splice_owners(owners, sizes, parent, at, 1, std::slice::from_ref(&fresh));
-                        splice_preorder(sizes, parent, at, 1, std::slice::from_ref(&fresh));
+                        let (starts, removed_start, removed_end) = commit_span
+                            .take()
+                            .unwrap_or_else(|| preorder_span(sizes, parent, at, 1));
+                        let slice = std::slice::from_ref(&fresh);
+                        splice_hosts_span(hosts, sizes.len(), removed_start, removed_end, slice);
+                        splice_owners_span(owners, sizes.len(), removed_start, removed_end, slice);
+                        splice_preorder_span(sizes, &starts, removed_start, removed_end, slice);
                     }
                 }
                 _ => {
@@ -2678,9 +2705,11 @@ fn try_splice_with(
             if preorder_tail_keep() {
                 if let Some(sizes) = preorder.as_mut() {
                     let removed = target.children.len() - keep;
-                    splice_hosts(hosts, sizes, &plan.path, keep, removed, &tail);
-                    splice_owners(owners, sizes, &plan.path, keep, removed, &tail);
-                    splice_preorder(sizes, &plan.path, keep, removed, &tail);
+                    let (starts, removed_start, removed_end) =
+                        preorder_span(sizes, &plan.path, keep, removed);
+                    splice_hosts_span(hosts, sizes.len(), removed_start, removed_end, &tail);
+                    splice_owners_span(owners, sizes.len(), removed_start, removed_end, &tail);
+                    splice_preorder_span(sizes, &starts, removed_start, removed_end, &tail);
                 }
             } else {
                 *preorder = None;
@@ -2697,9 +2726,12 @@ fn try_splice_with(
         } => {
             CHILD_SPLICES.with(|count| count.set(count.get() + 1));
             if let Some(sizes) = preorder.as_mut() {
-                splice_hosts(hosts, sizes, &plan.path, keep, removed, &inserted);
-                splice_owners(owners, sizes, &plan.path, keep, removed, &inserted);
-                splice_preorder(sizes, &plan.path, keep, removed, &inserted);
+                let (starts, removed_start, removed_end) = commit_span
+                    .take()
+                    .unwrap_or_else(|| preorder_span(sizes, &plan.path, keep, removed));
+                splice_hosts_span(hosts, sizes.len(), removed_start, removed_end, &inserted);
+                splice_owners_span(owners, sizes.len(), removed_start, removed_end, &inserted);
+                splice_preorder_span(sizes, &starts, removed_start, removed_end, &inserted);
             }
             target.children.splice(keep..keep + removed, inserted);
         }
@@ -2816,44 +2848,40 @@ fn preorder_tail_keep() -> bool {
 }
 
 /// Update preorder `sizes` (still describing the old tree) for replacing
-/// children `keep..keep + removed` of the box at `path` with `inserted`.
-fn splice_preorder(
+/// the preorder span `removed_start..removed_end` under `starts` with `inserted`.
+fn splice_preorder_span(
     sizes: &mut Vec<u32>,
-    path: &[usize],
-    keep: usize,
-    removed: usize,
+    starts: &[usize],
+    removed_start: usize,
+    removed_end: usize,
     inserted: &[Component],
 ) {
-    let (starts, removed_start, removed_end) = preorder_span(sizes, path, keep, removed);
     let mut fresh = Vec::new();
     for item in inserted {
         fresh.extend(super::preorder_sizes_of(item));
     }
     let delta = fresh.len() as i64 - (removed_end - removed_start) as i64;
     sizes.splice(removed_start..removed_end, fresh);
-    for start in starts {
+    for &start in starts {
         sizes[start] = (sizes[start] as i64 + delta) as u32;
     }
 }
 
-/// [`splice_preorder`] for the kept host ids; `sizes` still describe the
-/// old tree (call it first).
-fn splice_hosts(
+/// [`splice_preorder_span`] for the kept host ids.
+fn splice_hosts_span(
     hosts: &mut Option<Vec<u32>>,
-    sizes: &[u32],
-    path: &[usize],
-    keep: usize,
-    removed: usize,
+    expected_len: usize,
+    removed_start: usize,
+    removed_end: usize,
     inserted: &[Component],
 ) {
     let Some(ids) = hosts.as_mut() else {
         return;
     };
-    if ids.len() != sizes.len() {
+    if ids.len() != expected_len {
         *hosts = None;
         return;
     }
-    let (_, removed_start, removed_end) = preorder_span(sizes, path, keep, removed);
     let mut fresh = Vec::new();
     for item in inserted {
         fresh.extend(super::preorder_hosts_of(item));
@@ -2861,23 +2889,21 @@ fn splice_hosts(
     ids.splice(removed_start..removed_end, fresh);
 }
 
-/// [`splice_hosts`] for the CSSOM owner index.
-fn splice_owners(
+/// [`splice_hosts_span`] for the CSSOM owner index.
+fn splice_owners_span(
     owners: &mut Option<super::CssomOwnerIndex>,
-    sizes: &[u32],
-    path: &[usize],
-    keep: usize,
-    removed: usize,
+    expected_len: usize,
+    removed_start: usize,
+    removed_end: usize,
     inserted: &[Component],
 ) {
     let Some(index) = owners.as_mut() else {
         return;
     };
-    if index.len() != sizes.len() {
+    if index.len() != expected_len {
         *owners = None;
         return;
     }
-    let (_, removed_start, removed_end) = preorder_span(sizes, path, keep, removed);
     let mut fresh = Vec::new();
     for item in inserted {
         fresh.extend(super::preorder_owners_of(item));
@@ -5560,6 +5586,67 @@ mod tests {
             }
         }
         assert_eq!(CSSOM_OWNER_INDEX_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
+    /// `W3COS_CSSOM_OWNER_INDEX`: in-place style toggles retain and patch the
+    /// preorder CSSOM owner index across `RetainedTree::edit_at` without
+    /// rebuilding the whole tree, and `verify` confirms exact equality.
+    #[test]
+    fn cssom_owner_index_retained_across_in_place_style_toggles() {
+        use crate::incremental_layout::{
+            CSSOM_OWNER_INDEX_MISMATCHES, CSSOM_OWNER_INDEX_OVERRIDE, CSSOM_OWNER_INDEX_RANGED,
+            CSSOM_OWNER_INDEX_RETAINED_EDITS,
+        };
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                CSSOM_OWNER_INDEX_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        for mode in [0u8, 2, 1] {
+            CSSOM_OWNER_INDEX_OVERRIDE.with(|m| m.set(Some(mode)));
+            CSSOM_OWNER_INDEX_RANGED.with(|n| n.set(0));
+            CSSOM_OWNER_INDEX_RETAINED_EDITS.with(|n| n.set(0));
+            CSSOM_OWNER_INDEX_MISMATCHES.with(|n| n.set(0));
+            let _ = markdown_chat_page(32);
+            assert_matches_full(&format!("owner index toggle mode {mode} initial"));
+            assert_client_rects_match_full(&format!(
+                "owner index toggle mode {mode} initial rects"
+            ));
+            let chat = crate::dom::children(crate::dom::body_id())[0];
+            let msg = crate::dom::children(chat)[0];
+            for step in 0..8 {
+                let pad = if step % 2 == 0 { "18px" } else { "8px" };
+                crate::dom::set_style_property(msg, "padding-top", pad);
+                assert!(crate::incremental_layout::flush());
+                assert_matches_full(&format!("owner index toggle mode {mode} step {step}"));
+                assert_client_rects_match_full(&format!(
+                    "owner index toggle mode {mode} step {step} rects"
+                ));
+            }
+            let kept = crate::incremental_layout::preorder_sizes_mode() != 0;
+            let ranged = CSSOM_OWNER_INDEX_RANGED.with(std::cell::Cell::get);
+            let retained = CSSOM_OWNER_INDEX_RETAINED_EDITS.with(std::cell::Cell::get);
+            if mode == 0 {
+                assert_eq!(ranged, 0);
+                assert_eq!(retained, 0);
+            } else if kept {
+                assert!(
+                    ranged >= 6,
+                    "mode {mode}: expected ranged hits, got {ranged}"
+                );
+                assert!(
+                    retained >= 6,
+                    "mode {mode}: expected retained edit_at hits, got {retained}"
+                );
+            }
+            assert_eq!(
+                CSSOM_OWNER_INDEX_MISMATCHES.with(std::cell::Cell::get),
+                0,
+                "mode {mode}: verify mismatch"
+            );
+        }
     }
 
     /// `W3COS_OWNER_COUNTS_RETAIN`: in-place style toggles keep `owner_counts`
