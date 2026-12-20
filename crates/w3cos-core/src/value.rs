@@ -1864,11 +1864,30 @@ impl<F: Fn(Value, Vec<Value>) -> Value> HostFn for F {
 /// Host / DOM / capture-adapter closures keep [`FunctionBody::Dyn`]. AOT
 /// `CreateClosure` uses [`FunctionBody::Aot`] so the page slab holds a fn
 /// pointer + captures without an extra `Box<dyn Fn>` allocation per closure.
+/// The capture map of an AOT body; a shared empty map when nothing was captured.
+#[inline]
+fn aot_captures_ref(captures: &Option<Box<AotCaptureMap>>) -> &AotCaptureMap {
+    match captures {
+        Some(captures) => captures.as_ref(),
+        // The thread-local empty map is never mutated and lives until the
+        // thread exits; AotCaptureMap is thread-confined (Rc), so a shared
+        // reference to it cannot escape the thread.
+        None => EMPTY_AOT_CAPTURES.with(|empty| unsafe { &**empty }),
+    }
+}
+
+thread_local! {
+    static EMPTY_AOT_CAPTURES: *const AotCaptureMap =
+        Box::into_raw(Box::new(AotCaptureMap { entries: Vec::new() }));
+}
+
 enum FunctionBody {
     Dyn(Box<dyn HostFn>),
     Aot {
         factory: AotFactory,
-        captures: Box<AotCaptureMap>,
+        /// None for a closure that captures nothing, so it pays no
+        /// Box allocation (most AOT methods / accessors capture nothing).
+        captures: Option<Box<AotCaptureMap>>,
     },
     /// `hits = hits + k` with no other reads. The call ignores `this` and
     /// arguments, which that shape does not observe.
@@ -1982,10 +2001,12 @@ impl FunctionData {
     /// one owned map borrowed on each call.
     #[inline(never)]
     pub fn from_aot(factory: AotFactory, captures: AotCaptureMap) -> Self {
-        Self::finish(FunctionBody::Aot {
-            factory,
-            captures: Box::new(captures),
-        })
+        let captures = if captures.is_empty() && captures.capacity() == 0 {
+            None
+        } else {
+            Some(Box::new(captures))
+        };
+        Self::finish(FunctionBody::Aot { factory, captures })
     }
 
     pub fn from_bump(cell: Rc<Cell<Option<f64>>>, addend: f64) -> Self {
@@ -1996,7 +2017,7 @@ impl FunctionData {
     fn finish(body: FunctionBody) -> Self {
         let captures_ref = match &body {
             FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
+            FunctionBody::Aot { captures, .. } => Some(aot_captures_ref(captures)),
         };
         let props = PropertyMap::new();
         // Ordinary JavaScript function objects own a prototype object. The
@@ -2146,7 +2167,9 @@ impl FunctionData {
     pub fn call(&self, this: Value, args: Vec<Value>) -> Value {
         match &self.body {
             FunctionBody::Dyn(inner) => inner.invoke(this, args),
-            FunctionBody::Aot { factory, captures } => factory(this, &args, captures),
+            FunctionBody::Aot { factory, captures } => {
+                factory(this, &args, aot_captures_ref(captures))
+            }
             FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
         }
     }
@@ -2156,7 +2179,9 @@ impl FunctionData {
     pub fn call_slice(&self, this: Value, args: &[Value]) -> Value {
         match &self.body {
             FunctionBody::Dyn(inner) => inner.invoke(this, args.to_vec()),
-            FunctionBody::Aot { factory, captures } => factory(this, args, captures),
+            FunctionBody::Aot { factory, captures } => {
+                factory(this, args, aot_captures_ref(captures))
+            }
             FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
         }
     }
@@ -2265,7 +2290,7 @@ impl FunctionData {
     fn captures_for_heap(&self) -> Option<&AotCaptureMap> {
         match &self.body {
             FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
+            FunctionBody::Aot { captures, .. } => Some(aot_captures_ref(captures)),
         }
     }
 
@@ -5787,6 +5812,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wave2_empty_aot_captures_are_not_boxed() {
+        fn factory(_this: Value, _args: &[Value], captures: &AotCaptureMap) -> Value {
+            Value::Number(captures.len() as f64)
+        }
+        assert_eq!(std::mem::size_of::<FunctionBody>(), 24);
+        assert_eq!(std::mem::size_of::<FunctionData>(), 48);
+        let empty = FunctionData::from_aot(factory, AotCaptureMap::new());
+        match &empty.body {
+            FunctionBody::Aot { captures, .. } => assert!(captures.is_none()),
+            _ => panic!("AOT body"),
+        }
+        assert_eq!(empty.call(Value::Undefined, Vec::new()), Value::Number(0.0));
+        assert_eq!(empty.call_slice(Value::Undefined, &[]), Value::Number(0.0));
+        let mut map = AotCaptureMap::new();
+        map.insert(
+            3,
+            AotCapture::Number(Rc::new(std::cell::Cell::new(Some(1.0)))),
+        );
+        let full = FunctionData::from_aot(factory, map);
+        match &full.body {
+            FunctionBody::Aot { captures, .. } => {
+                assert_eq!(captures.as_ref().map(|c| c.len()), Some(1))
+            }
+            _ => panic!("AOT body"),
+        }
+        assert_eq!(full.call(Value::Undefined, Vec::new()), Value::Number(1.0));
+    }
+
     fn function_accessors_round_trip_and_release_replaced_values() {
         let getter_payload = Rc::new(RefCell::new(ArrayStorage::new(Vec::new())));
         let function = FunctionData::new(|_, _| Value::Undefined);
@@ -8192,6 +8245,7 @@ pub(crate) mod leak_edges {
                 FunctionBody::Dyn(_) => true,
                 FunctionBody::Bump { .. } => false,
                 FunctionBody::Aot { captures, .. } => {
+                    let captures = aot_captures_ref(captures);
                     let mut ids = captures.keys().copied().collect::<Vec<_>>();
                     ids.sort_unstable();
                     for id in ids {
