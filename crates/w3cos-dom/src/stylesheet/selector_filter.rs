@@ -129,7 +129,11 @@ impl Drop for StyleRecalcScope<'_> {
 pub(crate) struct AncestorBloom(u128);
 
 impl AncestorBloom {
-    pub(super) fn for_rule(chain: &[CompoundSelector], combinators: &[Combinator]) -> Self {
+    pub(super) fn for_rule<'c>(
+        chain: impl Into<super::ChainRef<'c>>,
+        combinators: &[Combinator],
+    ) -> Self {
+        let chain: super::ChainRef<'_> = chain.into();
         let mut bloom = Self::default();
         let mut index = chain.len().saturating_sub(1);
         while index > 0 {
@@ -149,11 +153,12 @@ impl AncestorBloom {
 
     /// Requirements on the ancestor chain of the element matching
     /// `chain[position]`.
-    pub(super) fn for_compound_at(
-        chain: &[CompoundSelector],
+    pub(super) fn for_compound_at<'c>(
+        chain: impl Into<super::ChainRef<'c>>,
         combinators: &[Combinator],
         position: usize,
     ) -> Self {
+        let chain: super::ChainRef<'_> = chain.into();
         let mut bloom = Self::default();
         let mut index = position;
         while index > 0 {

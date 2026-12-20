@@ -351,7 +351,7 @@ fn run_pending_class_initializer(this: &Value, receiver: &Value) {
 fn install_private_brand(receiver: &Value, brand: u64) {
     if let Some(object) = receiver.as_object() {
         let mut object = object.borrow_mut();
-        object.ensure_rare().private_brands.insert(brand);
+        object.add_private_brand(brand);
         object.refresh_heap_accounting();
     }
 }
@@ -371,13 +371,9 @@ fn require_private_brand(receiver: &Value, brand: &Value, name: &str) -> u64 {
     let Some(brand_id) = brand_id(brand) else {
         private_brand_error(name)
     };
-    let has_brand = receiver.as_object().is_some_and(|object| {
-        object
-            .borrow()
-            .rare
-            .as_ref()
-            .is_some_and(|rare| rare.private_brands.contains(&brand_id))
-    });
+    let has_brand = receiver
+        .as_object()
+        .is_some_and(|object| object.borrow().has_private_brand(brand_id));
     if !has_brand {
         private_brand_error(name);
     }
@@ -521,13 +517,9 @@ pub fn has_private(receiver: &Value, brand: &Value) -> bool {
     let Some(brand_id) = brand_id(brand) else {
         return false;
     };
-    receiver.as_object().is_some_and(|object| {
-        object
-            .borrow()
-            .rare
-            .as_ref()
-            .is_some_and(|rare| rare.private_brands.contains(&brand_id))
-    })
+    receiver
+        .as_object()
+        .is_some_and(|object| object.borrow().has_private_brand(brand_id))
 }
 
 /// `super.method(...)` in an instance method: look up `name` on the parent

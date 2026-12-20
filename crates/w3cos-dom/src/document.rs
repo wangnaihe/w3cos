@@ -724,7 +724,10 @@ pub struct Document {
     /// Active `<a href="#...">` markers of `scroll-target-group` containers
     /// (`:target-current`), sorted. Re-chosen after every layout.
     target_current: Vec<NodeId>,
-    computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
+    // Boxed: `CachedComputedStyle` is over 2 KiB, so inline table slots would
+    // cost the doubled hashbrown capacity in full; boxed values keep the
+    // spare bucket space to one pointer per slot.
+    computed_style_cache: RefCell<HashMap<NodeId, Box<CachedComputedStyle>>>,
     /// Generated-content declarations per (node, ::before/::after), valid for
     /// the node's style revision and the stylesheet generation, like
     /// `computed_style_cache`. Component lowering asks for them on every
@@ -6139,7 +6142,7 @@ impl Document {
         }
         self.computed_style_cache.borrow_mut().insert(
             id,
-            CachedComputedStyle {
+            Box::new(CachedComputedStyle {
                 node_revision,
                 stylesheet_generation,
                 inherited_style: inherited.cloned(),
@@ -6150,7 +6153,7 @@ impl Document {
                     stamp
                 },
                 inherited_link: STYLE_LINK_UNKNOWN,
-            },
+            }),
         );
         style
     }
