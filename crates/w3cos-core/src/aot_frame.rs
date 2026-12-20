@@ -443,6 +443,7 @@ pub fn nest_captures<G, S, B>(
     S: Slots<Value> + ?Sized,
     B: Slots<BindingCell> + ?Sized,
 {
+    nested.reserve_exact(entries.len());
     for &(capture_id, key, flags) in entries {
         nest_capture_with(
             nested,
