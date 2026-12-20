@@ -206,8 +206,8 @@ struct CachedCascadeDeclarations {
 struct CachedComputedStyle {
     node_revision: u64,
     stylesheet_generation: u64,
-    inherited_style: Option<w3cos_std::style::Style>,
-    style: w3cos_std::style::Style,
+    inherited_style: Option<SharedStyle>,
+    style: SharedStyle,
     /// Identity of this entry. A recompute stores a new entry and stamp.
     stamp: u64,
     /// Stamp of the parent entry whose style `inherited_style` equals, as
@@ -724,10 +724,12 @@ pub struct Document {
     /// Active `<a href="#...">` markers of `scroll-target-group` containers
     /// (`:target-current`), sorted. Re-chosen after every layout.
     target_current: Vec<NodeId>,
-    // Boxed: `CachedComputedStyle` is over 2 KiB, so inline table slots would
-    // cost the doubled hashbrown capacity in full; boxed values keep the
-    // spare bucket space to one pointer per slot.
-    computed_style_cache: RefCell<HashMap<NodeId, Box<CachedComputedStyle>>>,
+    computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
+    /// Weak deduplication pool for `computed_style_cache` entries (separate
+    /// from `shared_style_intern` so cached styles do not affect component
+    /// style sharing counts and drop as soon as cache entries are evicted).
+    computed_style_pool: RefCell<Vec<(u64, std::sync::Weak<w3cos_std::style::Style>)>>,
+    computed_style_pool_prune_at: Cell<usize>,
     /// Generated-content declarations per (node, ::before/::after), valid for
     /// the node's style revision and the stylesheet generation, like
     /// `computed_style_cache`. Component lowering asks for them on every
@@ -1013,6 +1015,27 @@ impl Document {
         style
     }
 
+    fn intern_cached_style(&self, style: &w3cos_std::style::Style) -> SharedStyle {
+        let key = shared_style_key(style);
+        let mut pool = self.computed_style_pool.borrow_mut();
+        for (known, weak) in pool.iter() {
+            if *known == key
+                && let Some(existing) = weak.upgrade()
+                && existing.as_ref() == style
+            {
+                return existing;
+            }
+        }
+        if pool.len() >= self.computed_style_pool_prune_at.get() {
+            pool.retain(|(_, w)| w.strong_count() > 0);
+            self.computed_style_pool_prune_at
+                .set((pool.len() * 2).max(SHARED_STYLE_INTERN_MIN_PRUNE));
+        }
+        let shared = std::sync::Arc::new(style.clone());
+        pool.push((key, std::sync::Arc::downgrade(&shared)));
+        shared
+    }
+
     /// Point `style` at the one shared copy of an equal custom-property map.
     ///
     /// Every element inherits the root's (often hundreds of) `--*` variables,
@@ -1133,6 +1156,8 @@ impl Document {
             target_current: Vec::new(),
             focus_visible: false,
             computed_style_cache: RefCell::new(HashMap::new()),
+            computed_style_pool: RefCell::new(Vec::new()),
+            computed_style_pool_prune_at: Cell::new(SHARED_STYLE_INTERN_MIN_PRUNE),
             pseudo_declaration_cache: RefCell::new(HashMap::new()),
             cascade_declaration_cache: RefCell::new(HashMap::new()),
             computed_style_stamp_clock: Cell::new(STYLE_LINK_ROOT),
@@ -3878,27 +3903,27 @@ impl Document {
             cache.get(&id).and_then(|cached| {
                 (cached.node_revision == node_revision
                     && cached.stylesheet_generation == stylesheet_generation
-                    && cached.inherited_style.as_ref() == inherited)
+                    && cached.inherited_style.as_deref() == inherited)
                     .then(|| {
                         // Equal by content but not by allocation: the next
                         // lookup would repeat the full variable compare.
                         let relink = match (
                             cached
                                 .inherited_style
-                                .as_ref()
+                                .as_deref()
                                 .and_then(|style| style.custom_properties.as_ref()),
                             inherited.and_then(|style| style.custom_properties.as_ref()),
                         ) {
                             (Some(old), Some(new)) => !old.ptr_eq(new),
                             _ => false,
                         };
-                        (cached.style.clone(), relink)
+                        ((*cached.style).clone(), relink)
                     })
             })
         };
         if let Some((style, relink)) = hit {
             if relink && let Some(cached) = self.computed_style_cache.borrow_mut().get_mut(&id) {
-                cached.inherited_style = inherited.cloned();
+                cached.inherited_style = inherited.map(|s| std::sync::Arc::new(s.clone()));
             }
             #[cfg(test)]
             self.computed_style_cache_hits
@@ -6140,20 +6165,22 @@ impl Document {
         {
             *own = previous;
         }
+        let shared_inherited = inherited.map(|s| self.intern_cached_style(s));
+        let shared_style = self.intern_cached_style(&style);
         self.computed_style_cache.borrow_mut().insert(
             id,
-            Box::new(CachedComputedStyle {
+            CachedComputedStyle {
                 node_revision,
                 stylesheet_generation,
-                inherited_style: inherited.cloned(),
-                style: style.clone(),
+                inherited_style: shared_inherited,
+                style: shared_style,
                 stamp: {
                     let stamp = self.computed_style_stamp_clock.get() + 1;
                     self.computed_style_stamp_clock.set(stamp);
                     stamp
                 },
                 inherited_link: STYLE_LINK_UNKNOWN,
-            }),
+            },
         );
         style
     }
@@ -6217,7 +6244,7 @@ impl Document {
             parent = entry.stamp;
         }
         Some(std::cell::Ref::map(cache, |cache| {
-            &cache.get(&id).expect("style cache entry").style
+            cache.get(&id).expect("style cache entry").style.as_ref()
         }))
     }
 
@@ -6286,7 +6313,7 @@ impl Document {
             self.computed_style_cache_hits
                 .set(self.computed_style_cache_hits.get() + 1);
         }
-        last.map(|entry| entry.style.clone())
+        last.map(|entry| (*entry.style).clone())
     }
 
     /// Record that each entry along a just-resolved chain inherited from the
@@ -13722,10 +13749,14 @@ impl Document {
             }
         }
         let computed_cache = self.computed_style_cache.borrow();
-        let computed_style_cache_styles = computed_cache
-            .values()
-            .map(|entry| 1 + usize::from(entry.inherited_style.is_some()))
-            .sum::<usize>();
+        let mut cached_style_addrs = HashSet::new();
+        for entry in computed_cache.values() {
+            cached_style_addrs.insert(std::sync::Arc::as_ptr(&entry.style) as usize);
+            if let Some(inherited) = entry.inherited_style.as_ref() {
+                cached_style_addrs.insert(std::sync::Arc::as_ptr(inherited) as usize);
+            }
+        }
+        let computed_style_cache_styles = cached_style_addrs.len();
         DocumentMemoryStats {
             live_nodes: self.node_count(),
             node_slots: self.nodes.len(),

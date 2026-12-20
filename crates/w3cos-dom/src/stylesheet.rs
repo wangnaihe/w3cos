@@ -480,8 +480,8 @@ struct Rule {
     /// allocation (Code-OSS repeats a few thousand distinct compounds tens of
     /// thousands of times).
     chain: SelectorChain,
-    combinators: Vec<Combinator>,
-    declarations: Vec<(String, String)>,
+    combinators: Box<[Combinator]>,
+    declarations: Rc<[(Box<str>, Box<str>)]>,
     specificity: u32,
     order: u32,
     /// `None` identifies process/application styles registered by native AOT.
@@ -491,7 +491,7 @@ struct Rule {
     document_root: Option<NodeId>,
     /// Pseudo-elements participate in their own cascade and never style the
     /// originating element's principal box.
-    pseudo_element: Option<String>,
+    pseudo_element: Option<Box<str>>,
     /// Required features on the target's ancestor chain. This is only a
     /// no-false-negative prefilter; the complete matcher remains authoritative.
     ancestor_filter: AncestorBloom,
@@ -674,7 +674,7 @@ pub fn appended_rules_may_match(
                 || rule
                     .declarations
                     .iter()
-                    .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                    .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
             {
                 return true;
             }
@@ -819,7 +819,7 @@ const CONTAINER_QUERY_MARKER: &str = "__w3cos_container_query";
 fn rule_has_container_query(rule: &Rule) -> bool {
     rule.declarations
         .iter()
-        .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+        .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
 }
 
 /// Register a stylesheet rule. Comma-separated selector groups are split into
@@ -978,6 +978,10 @@ fn register_parsed_rules(
     let added = RULES.with(|rules| {
         let mut rules = rules.borrow_mut();
         let initial_len = rules.rules.len();
+        let shared_declarations: Rc<[(Box<str>, Box<str>)]> = declarations
+            .iter()
+            .map(|(p, v)| (Box::from(*p), Box::from(*v)))
+            .collect();
         for (chain, combinators, pseudo_element) in parsed {
             let specificity = chain.iter().map(CompoundSelector::specificity).sum();
             let ancestor_filter = AncestorBloom::for_rule(&chain, &combinators);
@@ -985,16 +989,13 @@ fn register_parsed_rules(
             rules.push(Rule {
                 origin,
                 chain: SelectorChain::intern(chain),
-                combinators,
-                declarations: declarations
-                    .iter()
-                    .map(|(p, v)| (p.to_string(), v.to_string()))
-                    .collect(),
+                combinators: combinators.into_boxed_slice(),
+                declarations: Rc::clone(&shared_declarations),
                 specificity,
                 order,
                 owner,
                 document_root,
-                pseudo_element,
+                pseudo_element: pseudo_element.map(String::into_boxed_str),
                 ancestor_filter,
             });
         }
@@ -1221,10 +1222,10 @@ pub fn matching_declarations_for_context(
         matched.sort_by_key(|rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (prop, value) in &rule.declarations {
-                if prop != CONTAINER_QUERY_MARKER {
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
-                    let declaration = (prop.clone(), value.to_string(), rule.specificity);
+                    let declaration = (prop.to_string(), value.to_string(), rule.specificity);
                     buckets[cascade_rank(rule.origin, is_important)].push(declaration);
                 }
             }
@@ -1447,7 +1448,7 @@ pub(crate) fn matching_cascade_declarations_with_stability(
                     && rule
                         .declarations
                         .iter()
-                        .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                        .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                 {
                     stable = false;
                 }
@@ -1468,19 +1469,19 @@ pub(crate) fn matching_cascade_declarations_with_stability(
                     && rule
                         .declarations
                         .iter()
-                        .filter(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                        .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                         .all(|(_, query)| container_query_matches(&rules, document, node, query))
             })
             .collect();
         matched.sort_by_key(|rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (prop, value) in &rule.declarations {
-                if prop != CONTAINER_QUERY_MARKER {
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
                     let declaration = CascadeDeclaration {
                         origin: rule.origin,
-                        property: prop.clone(),
+                        property: prop.to_string(),
                         value: value.to_string(),
                         specificity: rule.specificity,
                         important: is_important,
@@ -1527,7 +1528,7 @@ pub fn matching_pseudo_declarations_with_stability(
                 if rule
                     .declarations
                     .iter()
-                    .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                    .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                 {
                     stable = false;
                 }
@@ -1546,17 +1547,17 @@ pub fn matching_pseudo_declarations_with_stability(
                 ) && rule
                     .declarations
                     .iter()
-                    .filter(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                    .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                     .all(|(_, query)| container_query_matches(&rules, document, node, query))
             })
             .collect();
         matched.sort_by_key(|rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (property, value) in &rule.declarations {
-                if property != CONTAINER_QUERY_MARKER {
+            for (property, value) in rule.declarations.iter() {
+                if property.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
-                    let declaration = (property.clone(), value.to_string(), rule.specificity);
+                    let declaration = (property.to_string(), value.to_string(), rule.specificity);
                     buckets[cascade_rank(rule.origin, is_important)].push(declaration);
                 }
             }
@@ -4768,7 +4769,7 @@ mod tests {
 /// unchanged. Interned compounds are held weakly in the pool, so removing
 /// rules releases compounds that no rule references any more.
 #[derive(Debug, Clone, Default)]
-struct SelectorChain(Vec<Rc<CompoundSelector>>);
+struct SelectorChain(Box<[Rc<CompoundSelector>]>);
 
 thread_local! {
     /// Hash of a compound to the interned copies with that hash. Keys hold no
