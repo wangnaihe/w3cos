@@ -1308,9 +1308,8 @@ struct CaptureHeader {
     cap: u32,
 }
 
-const _: () = assert!(
-    std::mem::size_of::<CaptureHeader>() % std::mem::align_of::<(u32, AotCapture)>() == 0
-);
+const _: () =
+    assert!(std::mem::size_of::<CaptureHeader>() % std::mem::align_of::<(u32, AotCapture)>() == 0);
 
 /// Owning thin pointer to a [`CaptureHeader`] followed by `cap` trailing
 /// `(u32, AotCapture)` slots in a single heap allocation.
@@ -1541,9 +1540,14 @@ impl AotCaptureMap {
     /// Same contract as `HashMap::insert`: returns the replaced capture.
     pub fn insert(&mut self, key: u32, capture: AotCapture) -> Option<AotCapture> {
         if let Some(index) = self.position(key) {
-            return Some(std::mem::replace(&mut self.as_mut_slice()[index].1, capture));
+            return Some(std::mem::replace(
+                &mut self.as_mut_slice()[index].1,
+                capture,
+            ));
         }
-        let buf = self.buf.get_or_insert_with(|| ThinCaptureBuf::with_capacity(1));
+        let buf = self
+            .buf
+            .get_or_insert_with(|| ThinCaptureBuf::with_capacity(1));
         buf.push((key, capture));
         None
     }
