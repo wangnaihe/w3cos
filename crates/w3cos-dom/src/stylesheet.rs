@@ -117,7 +117,7 @@ impl SelectorContext {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AttributeSelector {
     Present(String),
     Equals(String, String, bool),
@@ -128,7 +128,7 @@ enum AttributeSelector {
     Substring(String, String, bool),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PseudoClass {
     FirstChild,
     LastChild,
@@ -173,7 +173,7 @@ enum Combinator {
 }
 
 /// A single compound selector (no combinators), e.g. `div.item#main`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct CompoundSelector {
     universal: bool,
     any_namespace: bool,
@@ -420,7 +420,10 @@ fn attribute_value_contains(actual: &str, expected: &str, insensitive: bool) -> 
 struct Rule {
     origin: StylesheetOrigin,
     /// Compounds left-to-right; `combinators[i]` links `chain[i]` to `chain[i+1]`.
-    chain: Vec<CompoundSelector>,
+    /// Compounds are interned: equal compounds of different rules share one
+    /// allocation (Code-OSS repeats a few thousand distinct compounds tens of
+    /// thousands of times).
+    chain: SelectorChain,
     combinators: Vec<Combinator>,
     declarations: Vec<(String, String)>,
     specificity: u32,
@@ -785,7 +788,7 @@ fn register_parsed_rules(
             let order = rules.rules.len() as u32;
             rules.push(Rule {
                 origin,
-                chain,
+                chain: SelectorChain::intern(chain),
                 combinators,
                 declarations: declarations
                     .iter()
@@ -1579,15 +1582,16 @@ pub fn selector_matches_node_relative_to_scope(
     }))
 }
 
-fn matches_chain_node(
+fn matches_chain_node<'c>(
     document: &Document,
     node: NodeId,
-    chain: &[CompoundSelector],
+    chain: impl Into<ChainRef<'c>>,
     combinators: &[Combinator],
     index: usize,
     target_id: Option<&str>,
     scope: Option<NodeId>,
 ) -> bool {
+    let chain: ChainRef<'_> = chain.into();
     if document.get_node(node).node_type != NodeType::Element
         || !compound_matches_node(document, node, &chain[index], target_id)
     {
@@ -2249,12 +2253,13 @@ fn rule_matches(rule: &Rule, ctx: &SelectorContext, ancestors: &[SelectorContext
     selector_chain_matches_context(&rule.chain, &rule.combinators, ctx, ancestors)
 }
 
-fn selector_chain_matches_context(
-    chain: &[CompoundSelector],
+fn selector_chain_matches_context<'c>(
+    chain: impl Into<ChainRef<'c>>,
     combinators: &[Combinator],
     ctx: &SelectorContext,
     ancestors: &[SelectorContext],
 ) -> bool {
+    let chain: ChainRef<'_> = chain.into();
     let Some(subject) = chain.last() else {
         return false;
     };
@@ -4267,5 +4272,146 @@ mod tests {
         assert!(
             matching_pseudo_declarations_for_node(&document, target.id, "::first-line").is_empty()
         );
+    }
+}
+
+/// A rule's compound chain whose compounds are interned per thread.
+///
+/// Indexing and iteration hand out `&CompoundSelector`, so matching code is
+/// unchanged. Interned compounds are held weakly in the pool, so removing
+/// rules releases compounds that no rule references any more.
+#[derive(Debug, Clone, Default)]
+struct SelectorChain(Vec<Rc<CompoundSelector>>);
+
+thread_local! {
+    /// Hash of a compound to the interned copies with that hash. Keys hold no
+    /// compound data of their own, and dead entries are pruned as they are met.
+    static COMPOUND_POOL: RefCell<std::collections::HashMap<u64, Vec<std::rc::Weak<CompoundSelector>>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+impl SelectorChain {
+    fn intern(chain: Vec<CompoundSelector>) -> Self {
+        use std::hash::BuildHasher;
+        Self(
+            chain
+                .into_iter()
+                .map(|compound| {
+                    COMPOUND_POOL.with(|pool| {
+                        let mut pool = pool.borrow_mut();
+                        let hash = pool.hasher().hash_one(&compound);
+                        let bucket = pool.entry(hash).or_default();
+                        let mut found = None;
+                        bucket.retain(|weak| match weak.upgrade() {
+                            Some(shared) => {
+                                if found.is_none() && *shared == compound {
+                                    found = Some(shared);
+                                }
+                                true
+                            }
+                            None => false,
+                        });
+                        if let Some(shared) = found {
+                            return shared;
+                        }
+                        let shared = Rc::new(compound);
+                        bucket.push(Rc::downgrade(&shared));
+                        shared
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> Vec<CompoundSelector> {
+        self.0.iter().map(|compound| (**compound).clone()).collect()
+    }
+}
+
+impl SelectorChain {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn last(&self) -> Option<&CompoundSelector> {
+        self.0.last().map(|compound| &**compound)
+    }
+
+    fn get(&self, index: usize) -> Option<&CompoundSelector> {
+        self.0.get(index).map(|compound| &**compound)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &CompoundSelector> {
+        self.0.iter().map(|compound| &**compound)
+    }
+}
+
+/// Borrowed selector chain: either a freshly parsed chain or an interned
+/// rule chain. Lets the matchers take both without copying.
+#[derive(Clone, Copy)]
+enum ChainRef<'a> {
+    Plain(&'a [CompoundSelector]),
+    Interned(&'a SelectorChain),
+}
+
+impl<'a> From<&'a [CompoundSelector]> for ChainRef<'a> {
+    fn from(chain: &'a [CompoundSelector]) -> Self {
+        Self::Plain(chain)
+    }
+}
+
+impl<'a> From<&'a Vec<CompoundSelector>> for ChainRef<'a> {
+    fn from(chain: &'a Vec<CompoundSelector>) -> Self {
+        Self::Plain(chain)
+    }
+}
+
+impl<'a> From<&'a SelectorChain> for ChainRef<'a> {
+    fn from(chain: &'a SelectorChain) -> Self {
+        Self::Interned(chain)
+    }
+}
+
+impl<'a> ChainRef<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Plain(chain) => chain.len(),
+            Self::Interned(chain) => chain.len(),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<&'a CompoundSelector> {
+        match self {
+            Self::Plain(chain) => chain.get(index),
+            Self::Interned(chain) => chain.get(index),
+        }
+    }
+
+    fn last(self) -> Option<&'a CompoundSelector> {
+        match self {
+            Self::Plain(chain) => chain.last(),
+            Self::Interned(chain) => chain.last(),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ChainRef<'_> {
+    type Output = CompoundSelector;
+
+    fn index(&self, index: usize) -> &CompoundSelector {
+        self.get(index).expect("selector chain index out of bounds")
+    }
+}
+
+impl std::ops::Index<usize> for SelectorChain {
+    type Output = CompoundSelector;
+
+    fn index(&self, index: usize) -> &CompoundSelector {
+        &self.0[index]
     }
 }
