@@ -2088,6 +2088,12 @@ impl AotCaptureMap {
         Some(self.buf.as_ref()?.values_slice()[index].as_ref())
     }
 
+    /// Same lookup as the HashMap get this replaced, returning an owned
+    /// clone of the stored capture (w3cos-cranelift reads captures this way).
+    pub fn get(&self, key: &u32) -> Option<AotCapture> {
+        self.get_cloned(key)
+    }
+
     pub fn get_cloned(&self, key: &u32) -> Option<AotCapture> {
         let index = self.position(*key)?;
         Some(self.buf.as_ref()?.values_slice()[index].to_capture())
