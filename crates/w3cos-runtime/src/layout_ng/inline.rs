@@ -3586,15 +3586,214 @@ pub(super) fn block_text_measure_style(style: &Style) -> std::borrow::Cow<'_, St
 /// Content height and last baseline of a block-level text leaf.
 pub(super) fn block_text_layout(content: &str, width: f32, style: &Style) -> (f32, LastBaseline) {
     let style = &*block_text_measure_style(style);
+    let mode = block_text_memo_mode();
+    if mode != 0 {
+        return block_text_layout_memo(content, width, style, mode == 2);
+    }
     let (height, single, ascent) = paragraph_height(content, width, style, style, false);
-    (
-        height,
-        if single {
-            LastBaseline::At(ascent)
-        } else {
-            LastBaseline::Unknown
+    (height, block_text_baseline(single, ascent))
+}
+
+/// W3COS_BLOCK_TEXT_MEMO (off by default, =1 on, =verify): the paragraph
+/// height and baseline of a block-level text leaf, remembered by its text
+/// and the style its lines are measured with (Blink keeps the last
+/// NGLayoutResult of a block on the LayoutBox, and a text run keeps its
+/// shape result).  A resize that lays the leaf out again at a width it had
+/// before, or at any width at least as wide as one where it was one line
+/// without a forced break, reuses the earlier result.  At most
+/// BLOCK_TEXT_MEMO_WIDTHS widths are kept per leaf and BLOCK_TEXT_MEMO_MAX
+/// leaves in all; everything is dropped when the registered fonts change.
+fn block_text_memo_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = BLOCK_TEXT_MEMO_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_BLOCK_TEXT_MEMO").ok().as_deref() {
+            Some("1") | Some("true") => 1,
+            Some("verify") => 2,
+            _ => 0,
         },
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static BLOCK_TEXT_MEMO_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+const BLOCK_TEXT_MEMO_WIDTHS: usize = 4;
+const BLOCK_TEXT_MEMO_MAX: usize = 16_384;
+
+/// One remembered result: (width bits, height, single line, ascent).
+type BlockTextWidth = (u32, f32, bool, f32);
+
+struct BlockTextEntry {
+    content: Box<str>,
+    style: Style,
+    /// The narrowest width at which the leaf was one line without a forced
+    /// break (NaN when none): every wider width gives the same line.
+    fit_width: f32,
+    single: (f32, f32),
+    widths: [BlockTextWidth; BLOCK_TEXT_MEMO_WIDTHS],
+    len: u8,
+    next: u8,
+}
+
+struct BlockTextMemo {
+    fonts: u64,
+    entries: usize,
+    map: w3cos_std::fxhash::FxHashMap<u64, Vec<BlockTextEntry>>,
+}
+
+thread_local! {
+    static BLOCK_TEXT_MEMO: std::cell::RefCell<Option<BlockTextMemo>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn block_text_baseline(single: bool, ascent: f32) -> LastBaseline {
+    if single {
+        LastBaseline::At(ascent)
+    } else {
+        LastBaseline::Unknown
+    }
+}
+
+/// The remembered result of (content, style) at width, if any.
+fn block_text_memo_lookup(
+    content: &str,
+    width: f32,
+    style: &Style,
+    fonts: u64,
+    hash: u64,
+) -> Option<(f32, LastBaseline)> {
+    BLOCK_TEXT_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let memo = memo.as_mut()?;
+        if memo.fonts != fonts {
+            memo.fonts = fonts;
+            memo.entries = 0;
+            memo.map.clear();
+            return None;
+        }
+        let entry = memo
+            .map
+            .get(&hash)?
+            .iter()
+            .find(|entry| &*entry.content == content && entry.style == *style)?;
+        if width >= entry.fit_width {
+            let (height, ascent) = entry.single;
+            return Some((height, LastBaseline::At(ascent)));
+        }
+        let bits = width.to_bits();
+        entry.widths[..entry.len as usize]
+            .iter()
+            .find(|&&(w, ..)| w == bits)
+            .map(|&(_, height, single, ascent)| (height, block_text_baseline(single, ascent)))
+    })
+}
+
+/// Remembers a freshly computed result of (content, style) at width.
+fn block_text_memo_store(
+    content: &str,
+    width: f32,
+    style: &Style,
+    fonts: u64,
+    hash: u64,
+    result: (f32, bool, f32),
+) {
+    let (height, single, ascent) = result;
+    let fits = single && !has_forced_break(content, style);
+    BLOCK_TEXT_MEMO.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        let memo = memo.get_or_insert_with(|| BlockTextMemo {
+            fonts,
+            entries: 0,
+            map: Default::default(),
+        });
+        if memo.fonts != fonts || memo.entries >= BLOCK_TEXT_MEMO_MAX {
+            memo.fonts = fonts;
+            memo.entries = 0;
+            memo.map.clear();
+        }
+        let bucket = memo.map.entry(hash).or_default();
+        let found = bucket
+            .iter_mut()
+            .find(|entry| &*entry.content == content && entry.style == *style);
+        let entry = match found {
+            Some(entry) => entry,
+            None => {
+                bucket.push(BlockTextEntry {
+                    content: content.into(),
+                    style: style.clone(),
+                    fit_width: f32::NAN,
+                    single: (0.0, 0.0),
+                    widths: [(0, 0.0, false, 0.0); BLOCK_TEXT_MEMO_WIDTHS],
+                    len: 0,
+                    next: 0,
+                });
+                memo.entries += 1;
+                bucket.last_mut().expect("just pushed")
+            }
+        };
+        if fits {
+            if !(width >= entry.fit_width) {
+                entry.fit_width = width;
+            }
+            entry.single = (height, ascent);
+            return;
+        }
+        let bits = width.to_bits();
+        if entry.widths[..entry.len as usize]
+            .iter()
+            .any(|&(w, ..)| w == bits)
+        {
+            return;
+        }
+        if (entry.len as usize) < BLOCK_TEXT_MEMO_WIDTHS {
+            entry.widths[entry.len as usize] = (bits, height, single, ascent);
+            entry.len += 1;
+        } else {
+            entry.widths[entry.next as usize] = (bits, height, single, ascent);
+            entry.next = (entry.next + 1) % BLOCK_TEXT_MEMO_WIDTHS as u8;
+        }
+    });
+}
+
+fn block_text_layout_memo(
+    content: &str,
+    width: f32,
+    style: &Style,
+    verify: bool,
+) -> (f32, LastBaseline) {
+    let fonts = crate::font_face::FontRegistry::global().revision();
+    let hash = content_hash(content, style.font_size);
+    if let Some((height, baseline)) = block_text_memo_lookup(content, width, style, fonts, hash) {
+        if verify {
+            let (fresh_height, fresh_single, fresh_ascent) =
+                paragraph_height(content, width, style, style, false);
+            let fresh = block_text_baseline(fresh_single, fresh_ascent);
+            let bits = |b: LastBaseline| match b {
+                LastBaseline::At(v) => Some(v.to_bits()),
+                _ => None,
+            };
+            if height.to_bits() != fresh_height.to_bits() || bits(baseline) != bits(fresh) {
+                eprintln!(
+                    "[block-text-memo] verify mismatch: memo ({:?}, {:?}) fresh ({:?}, {:?}) width {:?} content {:?}",
+                    height, baseline, fresh_height, fresh, width, content
+                );
+            } else {
+                w3cos_dom::verify_hit!("W3COS_BLOCK_TEXT_MEMO");
+            }
+            return (fresh_height, fresh);
+        }
+        return (height, baseline);
+    }
+    let result = paragraph_height(content, width, style, style, false);
+    block_text_memo_store(content, width, style, fonts, hash, result);
+    (result.0, block_text_baseline(result.1, result.2))
 }
 
 /// NGInlineLayoutAlgorithm for an S2a container of content width

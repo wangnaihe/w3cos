@@ -3346,3 +3346,209 @@ fn ifc_lines_retain_matches_fresh_layout() {
     assert_ne!(off.0[4], off.0[5], "the font-size edit changes the layout");
     crate::dom::reset_document();
 }
+
+/// W3COS_BLOCK_TEXT_MEMO: remembered block text leaf results equal fresh
+/// ones: single lines across widths, wrapped widths revisited
+/// (1000 -> 800 -> 1000), forced breaks, unbreakable overflowing lines,
+/// style changes and a font revision change.
+#[test]
+fn block_text_memo_matches_fresh_layout() {
+    let _ahem = AhemGuard::new();
+    let base = Style {
+        font_family: Some("Ahem".into()),
+        font_size: 20.0,
+        line_height: 1.0,
+        ..Style::default()
+    };
+    let words = "one two three four five six seven eight nine ten eleven twelve";
+    let long = "supercalifragilisticexpialidocious";
+    let cases: Vec<(&str, Style)> = vec![
+        (words, base.clone()),
+        (long, base.clone()),
+        ("", base.clone()),
+        ("   ", base.clone()),
+        ("short", base.clone()),
+        (
+            "first line\nsecond line is longer than the first",
+            Style {
+                white_space: WhiteSpace::Pre,
+                ..base.clone()
+            },
+        ),
+        (
+            "first line\nsecond line wraps around when narrow enough",
+            Style {
+                white_space: WhiteSpace::PreLine,
+                ..base.clone()
+            },
+        ),
+        (
+            words,
+            Style {
+                white_space: WhiteSpace::NoWrap,
+                ..base.clone()
+            },
+        ),
+        (
+            words,
+            Style {
+                line_height: 2.0,
+                ..base.clone()
+            },
+        ),
+        (
+            words,
+            Style {
+                font_size: 24.0,
+                ..base.clone()
+            },
+        ),
+        (
+            words,
+            Style {
+                letter_spacing: 3.0,
+                ..base.clone()
+            },
+        ),
+        (
+            words,
+            Style {
+                word_break: w3cos_std::style::WordBreak::BreakAll,
+                ..base.clone()
+            },
+        ),
+        (
+            words,
+            Style {
+                text_indent: w3cos_std::style::Dimension::Px(40.0),
+                ..base.clone()
+            },
+        ),
+    ];
+    let widths = [
+        1000.0f32, 1280.0, 800.0, 1280.0, 1000.0, 300.0, 120.0, 40.0, 0.0, 120.0, 300.0, 800.0,
+    ];
+    let bits = |(h, b): (f32, LastBaseline)| {
+        (
+            h.to_bits(),
+            match b {
+                LastBaseline::At(v) => Some(v.to_bits()),
+                _ => None,
+            },
+        )
+    };
+    let run = |mode: u8| {
+        inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(Some(mode)));
+        let mut out = Vec::new();
+        for (content, style) in &cases {
+            for &w in &widths {
+                out.push(bits(inline::block_text_layout(content, w, style)));
+            }
+        }
+        out
+    };
+    let off = run(0);
+    let on = run(1);
+    let again = run(1);
+    let verify = run(2);
+    inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(None));
+    assert_eq!(off, on, "memoized block text equals fresh");
+    assert_eq!(off, again, "memoized block text equals fresh on reuse");
+    assert_eq!(off, verify, "verify mode equals fresh");
+    // The cases really differ by width and style.
+    let per = widths.len();
+    assert_ne!(off[2], off[7], "800 vs 120 wraps the words");
+    assert_ne!(off[0], off[8 * per], "line-height change");
+    assert_ne!(off[0], off[9 * per], "font-size change");
+}
+
+/// The single-line result is reused at every width at least as wide as a
+/// width where the leaf was one line, and wrapped results at widths seen
+/// before.
+#[test]
+fn block_text_memo_cross_width_hits() {
+    let _ahem = AhemGuard::new();
+    let style = Style {
+        font_family: Some("Ahem".into()),
+        font_size: 20.0,
+        line_height: 1.0,
+        ..Style::default()
+    };
+    inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(Some(1)));
+    let text = "alpha beta gamma delta";
+    let wide = inline::block_text_layout(text, 1000.0, &style);
+    assert!(matches!(wide.1, LastBaseline::At(_)));
+    let wider = inline::block_text_layout(text, 1280.0, &style);
+    assert_eq!(wide.0.to_bits(), wider.0.to_bits());
+    let narrow = inline::block_text_layout(text, 90.0, &style);
+    assert!(matches!(narrow.1, LastBaseline::Unknown), "wraps at 90");
+    let narrow_again = inline::block_text_layout(text, 90.0, &style);
+    assert_eq!(narrow.0.to_bits(), narrow_again.0.to_bits());
+    let back = inline::block_text_layout(text, 1000.0, &style);
+    assert_eq!(wide.0.to_bits(), back.0.to_bits());
+    // An unbreakable overflowing line stays one line at any width.
+    let long = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz";
+    let a = inline::block_text_layout(long, 100.0, &style);
+    let b = inline::block_text_layout(long, 60.0, &style);
+    inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(Some(0)));
+    let fa = inline::block_text_layout(long, 100.0, &style);
+    let fb = inline::block_text_layout(long, 60.0, &style);
+    inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(None));
+    assert_eq!(a.0.to_bits(), fa.0.to_bits());
+    assert_eq!(b.0.to_bits(), fb.0.to_bits());
+}
+
+/// A font revision change drops the remembered block text results: a leaf
+/// measured before and after registering and removing a face equals the
+/// fresh result.
+#[test]
+fn block_text_memo_font_revision_invalidation() {
+    let _ahem = AhemGuard::new();
+    let style = Style {
+        font_family: Some("Ahem".into()),
+        font_size: 20.0,
+        line_height: 1.0,
+        ..Style::default()
+    };
+    let text = "alpha beta gamma delta epsilon zeta";
+    let widths = [1000.0f32, 150.0, 90.0, 1000.0, 150.0];
+    let run = |mode: u8| {
+        inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(Some(mode)));
+        let mut out = Vec::new();
+        let before = crate::font_face::FontRegistry::global().revision();
+        for &w in &widths {
+            out.push(inline::block_text_layout(text, w, &style).0.to_bits());
+        }
+        let bytes = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/layout_ng/testdata/Ahem.ttf"
+        ))
+        .expect("Ahem fixture");
+        let registry = crate::font_face::FontRegistry::global();
+        registry
+            .register_for_owner(
+                AHEM_OWNER ^ 0x55,
+                crate::font_face::FontFace {
+                    family: "AhemOther".into(),
+                    src: crate::font_face::FontSource::Bytes(bytes),
+                    ..Default::default()
+                },
+            )
+            .expect("register");
+        assert_ne!(before, registry.revision(), "registration bumps revision");
+        for &w in &widths {
+            out.push(inline::block_text_layout(text, w, &style).0.to_bits());
+        }
+        registry.clear_owner(AHEM_OWNER ^ 0x55);
+        for &w in &widths {
+            out.push(inline::block_text_layout(text, w, &style).0.to_bits());
+        }
+        out
+    };
+    let off = run(0);
+    let on = run(1);
+    let verify = run(2);
+    inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(None));
+    assert_eq!(off, on);
+    assert_eq!(off, verify);
+}
