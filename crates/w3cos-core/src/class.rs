@@ -341,6 +341,9 @@ fn run_pending_class_initializer(this: &Value, receiver: &Value) {
             .and_then(|rare| rare.cold.as_mut()?.pending_class_initializers.pop())
     });
     if let Some((brand, class, initializer)) = pending {
+        if let Some(object) = this.as_object() {
+            object.borrow_mut().release_construction_state();
+        }
         install_private_brand(receiver, brand);
         if !initializer.is_undefined() {
             initializer.call(receiver.clone(), vec![class]);

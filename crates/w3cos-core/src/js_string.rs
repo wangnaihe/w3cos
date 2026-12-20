@@ -1,8 +1,9 @@
 use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::page_arena;
 
@@ -74,6 +75,42 @@ impl JsString {
     /// `page_arena::reset` (unlike [`Self::intern`]).
     pub fn heap(s: impl AsRef<str>) -> Self {
         Self(Repr::Heap(Rc::new(s.as_ref().to_string())))
+    }
+
+    /// [`Self::heap`] that shares one `Rc<String>` between equal strings on
+    /// this thread (shape keys, non-enumerable key sets). The pool holds only
+    /// weak references, so a string is freed with its last user; dead slots are
+    /// purged when the table has doubled since the last purge.
+    pub(crate) fn heap_shared(s: &str) -> Self {
+        use std::hash::BuildHasher;
+        fn hash_of(s: &str) -> u64 {
+            let h = rustc_hash::FxBuildHasher.hash_one(s);
+            if h == 0 { 1 } else { h }
+        }
+        thread_local! {
+            static POOL: RefCell<(hashbrown::HashTable<(u64, Weak<String>)>, usize)> =
+                RefCell::new((hashbrown::HashTable::new(), 64));
+        }
+        let rc = POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let (table, next_purge) = &mut *pool;
+            let hash = hash_of(s);
+            if let Some((_, weak)) = table.find(hash, |(h, w)| {
+                *h == hash && w.upgrade().is_some_and(|rc| rc.as_str() == s)
+            }) && let Some(rc) = weak.upgrade()
+            {
+                return rc;
+            }
+            if table.len() >= *next_purge {
+                table.retain(|(_, w)| w.strong_count() > 0);
+                *next_purge = (table.len() * 2).max(64);
+            }
+            let rc = Rc::new(s.to_string());
+            let weak = Rc::downgrade(&rc);
+            table.insert_unique(hash, (hash, weak), |(h, _)| *h);
+            rc
+        });
+        Self(Repr::Heap(rc))
     }
 
     /// [`Self::heap`] without copying an already-owned buffer.
@@ -333,5 +370,30 @@ mod tests {
     fn js_string_is_two_words_on_64bit() {
         assert_eq!(std::mem::size_of::<JsString>(), 16);
         assert_eq!(std::mem::align_of::<JsString>(), 8);
+    }
+}
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+
+    #[test]
+    fn heap_shared_shares_equal_strings_and_releases_dead_ones() {
+        let a = JsString::heap_shared("wave2-shared-key");
+        let b = JsString::heap_shared("wave2-shared-key");
+        assert!(a.ptr_eq(&b));
+        assert_eq!(a.as_str(), "wave2-shared-key");
+        let c = JsString::heap_shared("wave2-other-key");
+        assert!(!a.ptr_eq(&c));
+        drop(a);
+        drop(b);
+        let d = JsString::heap_shared("wave2-shared-key");
+        assert_eq!(d.heap_strong_count(), Some(1));
+        // Churn many distinct keys so dead weak slots get purged.
+        for i in 0..500 {
+            let _ = JsString::heap_shared(&format!("wave2-churn-{i}"));
+        }
+        let e = JsString::heap_shared("wave2-shared-key");
+        assert!(d.ptr_eq(&e));
     }
 }

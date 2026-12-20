@@ -266,7 +266,7 @@ impl Shape {
         if count > MAX_SHAPES {
             return None;
         }
-        let key = JsString::heap(key);
+        let key = JsString::heap_shared(key);
         // Extend this chain's buffer when this shape is its tip; otherwise
         // (a branch, or a full buffer) copy the prefix into a new one.
         let shares = self.key_buf.len.get() == self.key_len as usize
