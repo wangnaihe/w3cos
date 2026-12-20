@@ -30,7 +30,8 @@ pub fn parse(args: Vec<Value>) -> Value {
             vec![Value::string(&format!("{error} in JSON"))],
         )),
     };
-    let value = from_json(&parsed);
+    let obj_proto = crate::builtins::object_value().get_property("prototype");
+    let value = from_json(&parsed, &obj_proto);
     let reviver = args.get(1).cloned().unwrap_or(Value::Undefined);
     if reviver.is_function() {
         return walk_reviver(&reviver, "", value);
@@ -38,23 +39,23 @@ pub fn parse(args: Vec<Value>) -> Value {
     value
 }
 
-fn from_json(json: &serde_json::Value) -> Value {
+fn from_json(json: &serde_json::Value, obj_proto: &Value) -> Value {
     match json {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(b) => Value::Bool(*b),
         serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
-        serde_json::Value::String(s) => Value::from(s.clone()),
-        serde_json::Value::Array(items) => Value::array(items.iter().map(from_json).collect()),
+        serde_json::Value::String(s) => Value::string(s),
+        serde_json::Value::Array(items) => {
+            Value::array(items.iter().map(|v| from_json(v, obj_proto)).collect())
+        }
         serde_json::Value::Object(map) => {
-            let value = Value::object(
+            let props = crate::property_map::PropertyMap::from_ordered_str_entries(
+                map.len(),
                 map.iter()
-                    .map(|(key, value)| (key.clone(), from_json(value)))
-                    .collect::<HashMap<_, _>>(),
+                    .map(|(key, value)| (key.as_str(), from_json(value, obj_proto))),
             );
-            crate::class::set_prototype_of(
-                &value,
-                &crate::builtins::object_value().get_property("prototype"),
-            );
+            let value = Value::object_from_property_map(props);
+            crate::class::set_prototype_of(&value, obj_proto);
             value
         }
     }

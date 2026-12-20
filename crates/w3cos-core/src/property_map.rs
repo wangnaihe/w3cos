@@ -35,6 +35,10 @@ use crate::value::Value;
 
 /// Own keys before an object leaves the shape tree for dictionary mode.
 pub const MAX_SHAPE_KEYS: usize = 64;
+/// Bulk-constructed objects (e.g. JSON maps) wider than this skip the shape
+/// tree and go straight to an exact-sized dictionary so one-off wide JSON
+/// tables do not exhaust `MAX_SHAPES` for hot classes.
+const MAX_BULK_SHAPE_KEYS: usize = 16;
 /// Shapes one thread may create before new transitions go to dictionary mode.
 pub const MAX_SHAPES: usize = 1 << 15;
 /// Prefix of internal property names (`__w3cos_getter_k`, `__w3cos_setter_k`).
@@ -808,6 +812,59 @@ impl PropertyMap {
         Self { inner: None }
     }
 
+    /// Build directly from an iterator of already-ordered `(&str, Value)` pairs
+    /// (e.g. `serde_json::Map`), avoiding intermediate `HashMap`s and keeping
+    /// wide one-off tables out of the shared shape tree.
+    pub(crate) fn from_ordered_str_entries<'a>(
+        len: usize,
+        iter: impl IntoIterator<Item = (&'a str, Value)>,
+    ) -> Self {
+        let mut out = Self::new();
+        if len == 0 {
+            return out;
+        }
+        if len > MAX_BULK_SHAPE_KEYS {
+            let mut entries = Vec::with_capacity(len);
+            let mut has_index_key = false;
+            for (key, value) in iter {
+                has_index_key |= is_index_key(key);
+                entries.push((JsString::intern(key), value));
+            }
+            out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+                entries,
+                has_index_key,
+            ))));
+            return out;
+        }
+        let mut shape = Some(root_shape());
+        let mut pairs: Vec<(&'a str, Value)> = Vec::with_capacity(len);
+        for (key, value) in iter {
+            if let Some(current) = shape {
+                shape = current.transition(key);
+            }
+            pairs.push((key, value));
+        }
+        if let Some(shape) = shape {
+            let mut buf = ShapedBuf::with_capacity(shape, pairs.len());
+            for (_, value) in pairs {
+                buf.push(value);
+            }
+            out.inner = Some(PropertyStore::shaped(buf));
+            return out;
+        }
+        let mut entries = Vec::with_capacity(pairs.len());
+        let mut has_index_key = false;
+        for (key, value) in pairs {
+            has_index_key |= is_index_key(key);
+            entries.push((JsString::intern(key), value));
+        }
+        out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+            entries,
+            has_index_key,
+        ))));
+        out
+    }
+
     pub(crate) fn from_interned_hashmap(mut map: HashMap<JsString, Value>) -> Self {
         let mut out = Self::new();
         if map.is_empty() {
@@ -817,6 +874,20 @@ impl PropertyMap {
         // (deterministic, and shared by every literal with the same keys).
         let mut order: Vec<JsString> = map.keys().cloned().collect();
         order.sort();
+        if order.len() > MAX_BULK_SHAPE_KEYS {
+            let mut has_index_key = false;
+            let mut entries = Vec::with_capacity(order.len());
+            for key in order {
+                has_index_key |= is_index_key(key.as_str());
+                let value = map.remove(&key).expect("key from order");
+                entries.push((key, value));
+            }
+            out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+                entries,
+                has_index_key,
+            ))));
+            return out;
+        }
         let mut slots = Vec::with_capacity(order.len());
         let mut shape = Some(root_shape());
         for key in &order {
