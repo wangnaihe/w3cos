@@ -298,7 +298,7 @@ pub(super) fn preorder_owners_of(root: &Component) -> CssomOwnerIndex {
     owners
 }
 
-/// `W3COS_CSSOM_OWNER_INDEX=1|verify` (off by default; only read under
+/// `W3COS_CSSOM_OWNER_INDEX` (on by default, `=0`/`=false` off, `=verify`; only read under
 /// `W3COS_PREORDER_SIZES`): the CSSOM owners of the boxes a splice only
 /// moves are read from a preorder index kept with the retained tree
 /// instead of walking those subtrees and parsing their markers (Blink
@@ -312,9 +312,9 @@ pub(super) fn cssom_owner_index_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_CSSOM_OWNER_INDEX").as_deref() {
-            Ok("1") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
