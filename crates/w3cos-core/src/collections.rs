@@ -63,10 +63,10 @@ type SetValues = Vec<SetEntry>;
 
 thread_local! {
     /// Map registries keyed by the id stored under [`MAP_STATE_KEY`].
-    static MAP_STATES: RefCell<HashMap<u64, Rc<RefCell<MapEntries>>>> =
-        RefCell::new(HashMap::new());
-    static SET_STATES: RefCell<HashMap<u64, Rc<RefCell<SetValues>>>> =
-        RefCell::new(HashMap::new());
+    static MAP_STATES: RefCell<crate::fast_hash::FastMap<u64, Rc<RefCell<MapEntries>>>> =
+        RefCell::new(crate::fast_hash::FastMap::default());
+    static SET_STATES: RefCell<crate::fast_hash::FastMap<u64, Rc<RefCell<SetValues>>>> =
+        RefCell::new(crate::fast_hash::FastMap::default());
     /// Class-value singletons (built once per thread so prototype identity —
     /// and therefore `instanceof` — is stable across references).
     static MAP_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
@@ -158,17 +158,33 @@ fn set_index(values: &SetValues, item: &Value) -> Option<usize> {
 
 // ── Map ──────────────────────────────────────────────────────────────────
 
+/// Grow a collection backing vector 1-by-1 while small (< 4) and ~1.5x above
+/// that, curbing 0 -> 4 and 2x capacity slack on small/medium Maps and Sets.
+#[inline]
+fn push_compact<T>(vec: &mut Vec<T>, item: T) {
+    let len = vec.len();
+    let cap = vec.capacity();
+    if len == cap {
+        let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
+        vec.reserve_exact(extra);
+    }
+    vec.push(item);
+}
+
 /// `Map.prototype.set` core: overwrite in place (position unchanged) or
 /// append (insertion order preserved).
 fn map_set(entries: &Rc<RefCell<MapEntries>>, key: Value, value: Value) {
     let mut entries = entries.borrow_mut();
     match find_index(&entries, &key) {
         Some(index) => entries[index].value = value,
-        None => entries.push(MapEntry {
-            key,
-            value,
-            active: true,
-        }),
+        None => push_compact(
+            &mut entries,
+            MapEntry {
+                key,
+                value,
+                active: true,
+            },
+        ),
     }
 }
 
@@ -251,21 +267,57 @@ fn map_proto_delete(this: Value, args: Vec<Value>) -> Value {
         return Value::Bool(false);
     };
     let key = args.first().cloned().unwrap_or(Value::Undefined);
-    let mut entries = entries.borrow_mut();
-    match find_index(&entries, &key) {
-        Some(index) => {
-            entries[index].active = false;
-            Value::Bool(true)
+    // Drop evicted values outside the borrow so nested destructors stay reentrancy-safe.
+    let evicted = {
+        let mut borrowed = entries.borrow_mut();
+        match find_index(&borrowed, &key) {
+            Some(index) => {
+                borrowed[index].active = false;
+                let old_key = std::mem::replace(&mut borrowed[index].key, Value::Undefined);
+                let old_val = std::mem::replace(&mut borrowed[index].value, Value::Undefined);
+                if Rc::strong_count(&entries) == 2 && borrowed.len() >= 8 {
+                    let active = borrowed.iter().filter(|e| e.active).count();
+                    if active * 2 <= borrowed.len() {
+                        borrowed.retain(|e| e.active);
+                        if borrowed.capacity() > borrowed.len().saturating_mul(4)
+                            && borrowed.capacity() > 16
+                        {
+                            let target = borrowed.len().max(4);
+                            borrowed.shrink_to(target);
+                        }
+                    }
+                }
+                Some((old_key, old_val))
+            }
+            None => None,
         }
-        None => Value::Bool(false),
-    }
+    };
+    Value::Bool(evicted.is_some())
 }
 
 fn map_proto_clear(this: Value, _args: Vec<Value>) -> Value {
     if let Some(entries) = map_state_of(&this) {
-        for entry in entries.borrow_mut().iter_mut() {
-            entry.active = false;
-        }
+        let dropped = if Rc::strong_count(&entries) == 2 {
+            let mut borrowed = entries.borrow_mut();
+            std::mem::take(&mut *borrowed)
+        } else {
+            let mut borrowed = entries.borrow_mut();
+            let mut out = Vec::new();
+            for entry in borrowed.iter_mut() {
+                if entry.active {
+                    entry.active = false;
+                    let key = std::mem::replace(&mut entry.key, Value::Undefined);
+                    let value = std::mem::replace(&mut entry.value, Value::Undefined);
+                    out.push(MapEntry {
+                        key,
+                        value,
+                        active: false,
+                    });
+                }
+            }
+            out
+        };
+        drop(dropped);
     }
     Value::Undefined
 }
@@ -374,10 +426,13 @@ fn map_proto_size(this: Value, _args: Vec<Value>) -> Value {
 fn set_add(values: &Rc<RefCell<SetValues>>, item: Value) {
     let mut values = values.borrow_mut();
     if set_index(&values, &item).is_none() {
-        values.push(SetEntry {
-            value: item,
-            active: true,
-        });
+        push_compact(
+            &mut values,
+            SetEntry {
+                value: item,
+                active: true,
+            },
+        );
     }
 }
 
@@ -434,21 +489,53 @@ fn set_proto_delete(this: Value, args: Vec<Value>) -> Value {
         return Value::Bool(false);
     };
     let item = args.first().cloned().unwrap_or(Value::Undefined);
-    let mut values = values.borrow_mut();
-    match set_index(&values, &item) {
-        Some(index) => {
-            values[index].active = false;
-            Value::Bool(true)
+    let evicted = {
+        let mut borrowed = values.borrow_mut();
+        match set_index(&borrowed, &item) {
+            Some(index) => {
+                borrowed[index].active = false;
+                let old = std::mem::replace(&mut borrowed[index].value, Value::Undefined);
+                if Rc::strong_count(&values) == 2 && borrowed.len() >= 8 {
+                    let active = borrowed.iter().filter(|e| e.active).count();
+                    if active * 2 <= borrowed.len() {
+                        borrowed.retain(|e| e.active);
+                        if borrowed.capacity() > borrowed.len().saturating_mul(4)
+                            && borrowed.capacity() > 16
+                        {
+                            let target = borrowed.len().max(4);
+                            borrowed.shrink_to(target);
+                        }
+                    }
+                }
+                Some(old)
+            }
+            None => None,
         }
-        None => Value::Bool(false),
-    }
+    };
+    Value::Bool(evicted.is_some())
 }
 
 fn set_proto_clear(this: Value, _args: Vec<Value>) -> Value {
     if let Some(values) = set_state_of(&this) {
-        for entry in values.borrow_mut().iter_mut() {
-            entry.active = false;
-        }
+        let dropped = if Rc::strong_count(&values) == 2 {
+            let mut borrowed = values.borrow_mut();
+            std::mem::take(&mut *borrowed)
+        } else {
+            let mut borrowed = values.borrow_mut();
+            let mut out = Vec::new();
+            for entry in borrowed.iter_mut() {
+                if entry.active {
+                    entry.active = false;
+                    let value = std::mem::replace(&mut entry.value, Value::Undefined);
+                    out.push(SetEntry {
+                        value,
+                        active: false,
+                    });
+                }
+            }
+            out
+        };
+        drop(dropped);
     }
     Value::Undefined
 }
@@ -746,6 +833,48 @@ mod tests {
     /// Drain an iterator result into a comma-joined string.
     fn drained(iterator: &Value) -> String {
         Value::array(iterator.iter().collect()).to_js_string()
+    }
+
+    #[test]
+    fn map_and_set_delete_and_clear_release_values_immediately() {
+        let map = crate::class::construct(&map_class(), vec![]);
+        let marker = Rc::new(());
+        let weak = Rc::downgrade(&marker);
+        {
+            let m = Rc::clone(&marker);
+            let val = Value::function(move |_, _| {
+                let _ = &m;
+                Value::Undefined
+            });
+            map.call_method("set", vec![Value::string("k"), val]);
+            assert_eq!(
+                map.call_method("delete", vec![Value::string("k")]),
+                Value::Bool(true)
+            );
+        }
+        drop(marker);
+        assert!(
+            weak.upgrade().is_none(),
+            "Map.delete must drop evicted value immediately"
+        );
+
+        let set = crate::class::construct(&set_class(), vec![]);
+        let marker2 = Rc::new(());
+        let weak2 = Rc::downgrade(&marker2);
+        {
+            let m = Rc::clone(&marker2);
+            let val = Value::function(move |_, _| {
+                let _ = &m;
+                Value::Undefined
+            });
+            set.call_method("add", vec![val]);
+            set.call_method("clear", vec![]);
+        }
+        drop(marker2);
+        assert!(
+            weak2.upgrade().is_none(),
+            "Set.clear must drop evicted values immediately"
+        );
     }
 
     #[test]
