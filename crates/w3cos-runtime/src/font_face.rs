@@ -1150,27 +1150,35 @@ impl FontRegistry {
         style.font_kerning.hash(&mut meta);
         style.font_feature_kern.hash(&mut meta);
         let meta = meta.finish();
-        if let Some(hit) = MEMO.with(|memo| {
-            let memo = memo.borrow();
-            (memo.0 == revision)
-                .then(|| memo.2.get(&meta).and_then(|texts| texts.get(text)).copied())
-                .flatten()
-        }) {
+        const MAX_MEMO_ENTRIES: usize = 4_096;
+        const MAX_MEMO_TEXT_BYTES: usize = 256;
+        if text.len() <= MAX_MEMO_TEXT_BYTES
+            && let Some(hit) = MEMO.with(|memo| {
+                let memo = memo.borrow();
+                (memo.0 == revision)
+                    .then(|| memo.2.get(&meta).and_then(|texts| texts.get(text)).copied())
+                    .flatten()
+            })
+        {
             return hit;
         }
         let key = self.cascade_cache_key_uncached(style, text);
         // A font load during resolution bumps the revision; storing under the
         // old one makes the next lookup recompute.
-        MEMO.with(|memo| {
-            let mut memo = memo.borrow_mut();
-            if memo.0 != revision || memo.1 > 65_536 {
-                memo.0 = revision;
-                memo.1 = 0;
-                memo.2.clear();
-            }
-            memo.1 += 1;
-            memo.2.entry(meta).or_default().insert(text.to_owned(), key);
-        });
+        if text.len() <= MAX_MEMO_TEXT_BYTES {
+            MEMO.with(|memo| {
+                let mut memo = memo.borrow_mut();
+                if memo.0 != revision || memo.1 >= MAX_MEMO_ENTRIES {
+                    memo.0 = revision;
+                    memo.1 = 0;
+                    memo.2.clear();
+                }
+                let inner = memo.2.entry(meta).or_default();
+                if inner.insert(text.to_owned(), key).is_none() {
+                    memo.1 += 1;
+                }
+            });
+        }
         key
     }
 

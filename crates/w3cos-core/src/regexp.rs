@@ -629,7 +629,7 @@ type RegexKey = (String, String);
 /// of KiB, so the cache is bounded by recency instead of holding every
 /// pattern a long session ever ran: when full, the least recently used
 /// quarter is dropped (a dropped pattern simply recompiles on its next use).
-const REGEX_CACHE_LIMIT: usize = 2048;
+const REGEX_CACHE_LIMIT: usize = 256;
 
 struct RegexCacheEntry {
     program: Option<Arc<Regex>>,
