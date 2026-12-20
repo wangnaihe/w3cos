@@ -5118,8 +5118,8 @@ export function main() {
             .unwrap();
         let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
         let code = generate_with_bodies(&bundle);
-        assert!(code.contains("__w3cos_async_generator_await"));
-        assert!(code.contains("__w3cos_symbol_async_iterator"));
+        assert!(code.contains("w3cos_core::aot_slots::async_gen_awaited"));
+        assert!(code.contains("w3cos_core::aot_slots::new_async_generator_object"));
         assert!(!code.contains("W3IR AOT generator emission failed"));
         assert!(!code.contains("w3cos_vm"));
         assert!(!code.contains("w3cos_ir"));
@@ -10234,7 +10234,7 @@ export function main() { return local + value; }"#,
         assert!(bundle.is_fully_resolved(), "{:?}", bundle.unresolved);
         let code = generate_with_bodies(&bundle);
         assert!(
-            code.contains("w3cos_core::intrinsics::await_value(")
+            code.contains("w3cos_core::aot_slots::run_async_frame(")
                 && code.contains("init-evaluation")
                 && code.contains("pub fn run_entry() -> w3cos_core::Value { run_entry_async() }")
                 && !code.contains("W3IR module-init chunk"),
@@ -10319,7 +10319,7 @@ export function main() { reached = "main"; return value; }"#,
         assert!(bundle.is_fully_resolved(), "{:?}", bundle.unresolved);
         let code = generate_with_bodies(&bundle);
         assert!(
-            code.contains("w3cos_core::intrinsics::await_value(")
+            code.contains("w3cos_core::aot_slots::run_async_frame(")
                 && code.contains("w3cos_core::intrinsics::promise_reject")
                 && !code.contains("W3IR module-init chunk"),
             "rejected native top-level await must stay on W3IR/Core: {code}"
