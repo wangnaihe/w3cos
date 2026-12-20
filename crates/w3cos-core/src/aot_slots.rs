@@ -1320,6 +1320,96 @@ pub fn new_async_generator_object(
     generator
 }
 
+/// Build an ESM namespace object (`import * as ns from ...`) from a static
+/// `(exported_name, getter)` table without emitting per-property `HashMap::insert`,
+/// `.to_string()`, or `getter_fn` call boilerplate.
+#[inline(never)]
+pub fn namespace_object(entries: &[(&str, fn() -> crate::Value)]) -> crate::Value {
+    let mut props = std::collections::HashMap::with_capacity(entries.len());
+    for &(name, getter) in entries {
+        let mut key = String::with_capacity("__w3cos_getter_".len() + name.len());
+        key.push_str("__w3cos_getter_");
+        key.push_str(name);
+        props.insert(key, getter_fn(getter));
+    }
+    crate::Value::object(props)
+}
+
+/// Build an ESM shared-export table for `module_registry::register_deferred`
+/// from a static `(exported_name, getter, optional_setter)` slice.
+#[inline(never)]
+pub fn shared_exports(
+    entries: &[(
+        &str,
+        fn() -> crate::Value,
+        Option<fn(crate::Value) -> crate::Value>,
+    )],
+) -> std::collections::HashMap<String, crate::module_registry::ExportBinding> {
+    let mut exports = std::collections::HashMap::with_capacity(entries.len());
+    for &(name, getter, setter) in entries {
+        let setter_val = match setter {
+            Some(setter) => setter_fn(setter),
+            None => crate::Value::Undefined,
+        };
+        exports.insert(
+            name.to_string(),
+            crate::module_registry::ExportBinding::new(getter_fn(getter), setter_val),
+        );
+    }
+    exports
+}
+
+/// Shared getter returning `Value::Undefined` for unlowered namespace exports.
+pub fn undefined_value() -> crate::Value {
+    crate::Value::Undefined
+}
+
+/// Register a deferred native ESM module with an async evaluator (`fn() -> Value`),
+/// avoiding a monomorphized `Value::function<F>` per module.
+#[inline(never)]
+pub fn register_shared_module(
+    specifier: &str,
+    exports: fn() -> std::collections::HashMap<String, crate::module_registry::ExportBinding>,
+    init: fn() -> crate::Value,
+) {
+    crate::module_registry::register_deferred(specifier, exports, Some(getter_fn(init)));
+}
+
+/// Register a deferred native ESM module with a synchronous evaluator (`fn()`),
+/// avoiding both a per-module closure thunk and a `Value::function<F>` monomorphization.
+#[inline(never)]
+pub fn register_shared_module_sync(
+    specifier: &str,
+    exports: fn() -> std::collections::HashMap<String, crate::module_registry::ExportBinding>,
+    init: fn(),
+) {
+    crate::module_registry::register_deferred(
+        specifier,
+        exports,
+        Some(crate::Value::function(move |_, _| {
+            init();
+            crate::Value::Undefined
+        })),
+    );
+}
+
+/// Chain a non-capturing fulfillment callback onto a Promise via `.then(...)`,
+/// avoiding per-step `Value::function<F>` and `vec![...]` boilerplate.
+#[inline(never)]
+pub fn promise_then_fn(promise: &crate::Value, on_fulfilled: fn() -> crate::Value) -> crate::Value {
+    crate::intrinsics::call_method(
+        promise,
+        &crate::Value::string("then"),
+        vec![getter_fn(on_fulfilled)],
+    )
+}
+
+/// Construct an AOT function value with an empty capture map out of line.
+#[inline(never)]
+pub fn aot_function_empty(factory: crate::AotFactory) -> crate::Value {
+    crate::Value::aot_function(factory, crate::AotCaptureMap::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -1756,5 +1846,41 @@ mod tests {
                 .get_property("done"),
             crate::Value::Bool(true)
         );
+    }
+
+    #[test]
+    fn module_tables_and_empty_closures_preserve_semantics() {
+        fn get_one() -> crate::Value {
+            crate::Value::Number(1.0)
+        }
+        fn set_noop(_v: crate::Value) -> crate::Value {
+            crate::Value::Undefined
+        }
+        fn empty_factory(
+            _this: crate::Value,
+            _args: &[crate::Value],
+            _captures: &crate::AotCaptureMap,
+        ) -> crate::Value {
+            crate::Value::Number(7.0)
+        }
+
+        let ns = super::namespace_object(&[("one", get_one)]);
+        assert_eq!(ns.get_property("one"), crate::Value::Number(1.0));
+
+        let exports =
+            super::shared_exports(&[("a", get_one, None), ("b", get_one, Some(set_noop))]);
+        assert_eq!(exports.len(), 2);
+        assert!(exports.contains_key("a"));
+        assert!(exports.contains_key("b"));
+
+        let f = super::aot_function_empty(empty_factory);
+        assert_eq!(
+            f.call(crate::Value::Undefined, vec![]),
+            crate::Value::Number(7.0)
+        );
+
+        let p = crate::intrinsics::promise_resolve(vec![crate::Value::Undefined]);
+        let chained = super::promise_then_fn(&p, get_one);
+        assert!(chained.is_object() || chained.is_function());
     }
 }

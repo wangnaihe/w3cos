@@ -6893,6 +6893,12 @@ fn emit_instruction(
                     "self.registers[{}] = if let Some(cell) = self.num_cells.get(&{binding}).cloned() {{ w3cos_core::Value::number_bump(cell, {addend:?}) }} else {slow};",
                     register(*dst)
                 )
+            } else if ordered_captures.is_empty() {
+                format!(
+                    "self.registers[{}] = w3cos_core::aot_slots::aot_function_empty({factory});{}",
+                    register(*dst),
+                    emit_closure_name_and_length(*nested, register(*dst) as usize)
+                )
             } else {
                 format!(
                     "let mut __w3cos_nested_captures = w3cos_core::AotCaptureMap::new(); {adapters} self.registers[{}] = w3cos_core::Value::aot_function({factory}, __w3cos_nested_captures);{}",
@@ -8764,8 +8770,8 @@ fn main() {{
         let generated = generate_sync_function_from_module(&module, function, "build_aot").unwrap();
 
         assert!(
-            generated.contains("w3cos_core::Value::aot_function("),
-            "CreateClosure must intern through Value::aot_function: {generated}"
+            generated.contains("w3cos_core::aot_slots::aot_function_empty("),
+            "zero-capture CreateClosure must intern through aot_slots::aot_function_empty: {generated}"
         );
         assert!(
             !generated.contains("Value::function(move |__this, __args|"),
@@ -8815,8 +8821,11 @@ fn main() {{
         assert!(generated.contains("__w3cos_setter_"));
         assert!(generated.contains("w3cos_core::intrinsics::add"));
         assert!(
-            generated.matches("w3cos_core::Value::aot_function").count() >= 3,
-            "object methods/accessors must emit aot_function CreateClosure: {generated}"
+            generated
+                .matches("w3cos_core::aot_slots::aot_function_empty(")
+                .count()
+                >= 3,
+            "zero-capture object methods/accessors must emit aot_function_empty CreateClosure: {generated}"
         );
         assert!(!generated.contains("w3cos_vm"));
         assert!(!generated.contains("w3cos_ir"));
