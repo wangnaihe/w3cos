@@ -1318,7 +1318,7 @@ impl AotCaptureMap {
     /// Entries up to this count grow the buffer by exactly one slot.
     const EXACT_GROWTH: usize = 4;
 
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             entries: Vec::new(),
         }
