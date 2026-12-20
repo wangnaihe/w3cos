@@ -77,7 +77,7 @@ thread_local! {
         RefCell::new(HashMap::default());
     /// Shared host `Promise.prototype` carrying `then`, `catch`, `finally` so
     /// individual Promise instances allocate zero closures and zero own props.
-    static PROMISE_PROTO: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static PROMISE_PROTO: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
     static NEXT_PROMISE_ID: Cell<u64> = const { Cell::new(1) };
     /// Registry size at which the next sweep of dead entries runs.
     static PROMISE_SWEEP_AT: Cell<usize> = const { Cell::new(PROMISE_SWEEP_MIN) };
@@ -327,8 +327,11 @@ fn subscribe(
 // ── Value construction ─────────────────────────────────────────────────
 
 fn promise_prototype() -> Value {
+    let epoch = crate::page_arena::current_epoch();
     PROMISE_PROTO.with(|cell| {
-        if let Some(proto) = cell.borrow().as_ref() {
+        if let Some((cached_epoch, proto)) = cell.borrow().as_ref()
+            && *cached_epoch == epoch
+        {
             return proto.clone();
         }
         let proto = Value::Object(Rc::new(RefCell::new(crate::JsObject::new())));
@@ -344,7 +347,7 @@ fn promise_prototype() -> Value {
             "finally",
             Value::Function(Rc::new(crate::FunctionData::new(proto_finally))),
         );
-        *cell.borrow_mut() = Some(proto.clone());
+        *cell.borrow_mut() = Some((epoch, proto.clone()));
         proto
     })
 }
