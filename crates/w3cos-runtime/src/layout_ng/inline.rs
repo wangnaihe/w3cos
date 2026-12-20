@@ -3594,7 +3594,7 @@ pub(super) fn block_text_layout(content: &str, width: f32, style: &Style) -> (f3
     (height, block_text_baseline(single, ascent))
 }
 
-/// W3COS_BLOCK_TEXT_MEMO (off by default, =1 on, =verify): the paragraph
+/// W3COS_BLOCK_TEXT_MEMO (on by default, =0 off, =verify): the paragraph
 /// height and baseline of a block-level text leaf, remembered by its text
 /// and the style its lines are measured with (Blink keeps the last
 /// NGLayoutResult of a block on the LayoutBox, and a text run keeps its
@@ -3611,9 +3611,9 @@ fn block_text_memo_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_BLOCK_TEXT_MEMO").ok().as_deref() {
-            Some("1") | Some("true") => 1,
+            Some("0") | Some("false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
