@@ -81,12 +81,12 @@ impl JsString {
     /// this thread (shape keys, non-enumerable key sets). The pool holds only
     /// weak references, so a string is freed with its last user; dead slots are
     /// purged when the table has doubled since the last purge.
-    pub(crate) fn heap_shared(s: &str) -> Self {
+    pub(crate) fn heap_shared_rc(s: &str) -> Rc<String> {
         thread_local! {
             static POOL: RefCell<(std::collections::HashMap<Rc<str>, Weak<String>>, usize)> =
                 RefCell::new((std::collections::HashMap::default(), 64));
         }
-        let rc = POOL.with(|pool| {
+        POOL.with(|pool| {
             let mut pool = pool.borrow_mut();
             let (table, next_purge) = &mut *pool;
             if let Some(weak) = table.get(s)
@@ -101,8 +101,11 @@ impl JsString {
             let rc = Rc::new(s.to_string());
             table.insert(Rc::from(s), Rc::downgrade(&rc));
             rc
-        });
-        Self(Repr::Heap(rc))
+        })
+    }
+
+    pub(crate) fn heap_shared(s: &str) -> Self {
+        Self(Repr::Heap(Self::heap_shared_rc(s)))
     }
 
     /// [`Self::heap`] without copying an already-owned buffer.
@@ -253,6 +256,64 @@ impl From<&String> for JsString {
 impl From<JsString> for String {
     fn from(value: JsString) -> Self {
         value.as_str().to_string()
+    }
+}
+
+/// 8-byte shared heap key string for non-enumerable key sets (half the size of
+/// 16-byte `JsString`).
+#[derive(Clone)]
+#[repr(transparent)]
+pub(crate) struct SharedKey(Rc<String>);
+
+const _: () = assert!(std::mem::size_of::<SharedKey>() == std::mem::size_of::<usize>());
+
+impl SharedKey {
+    #[inline]
+    pub(crate) fn new(s: &str) -> Self {
+        Self(JsString::heap_shared_rc(s))
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Deref for SharedKey {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Borrow<str> for SharedKey {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq for SharedKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SharedKey {}
+
+impl Hash for SharedKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for SharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
     }
 }
 
