@@ -175,6 +175,12 @@ pub fn render_scroll_damage(
     clip_masks: &mut ClipMaskCache,
 ) -> bool {
     let all_copy_safe = scroll_damages.iter().all(|&(scroll_idx, delta_y)| {
+        // The backing store can only copy whole rows. After a fractional
+        // physical scroll, rounding the new glyph origins need not agree
+        // with copying the entire old frame by round(delta_y).
+        if !delta_y.is_finite() || delta_y.fract() != 0.0 {
+            return false;
+        }
         let rect = scrollable
             .iter()
             .find(|(idx, _, _)| *idx == scroll_idx)
@@ -2862,6 +2868,91 @@ fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia
     pb.quad_to(x, y, x + r, y);
     pb.close();
     pb.finish()
+}
+
+#[cfg(test)]
+mod fractional_scroll_tests {
+    use super::*;
+    use crate::layout::ScrollExtent;
+
+    #[test]
+    fn fractional_physical_scroll_repaints_but_integer_net_delta_still_reuses() {
+        let viewport = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            width: 100.0,
+            height: 80.0,
+        };
+        let scroll_style = Style {
+            background: Color::WHITE,
+            ..Style::default()
+        };
+        let text = ComponentKind::Text {
+            content: "g".into(),
+        };
+        let text_style = Style {
+            color: Color::BLACK,
+            ..Style::default()
+        };
+        let nodes = [
+            (0, viewport, &ComponentKind::Box, &scroll_style),
+            (
+                1,
+                LayoutRect {
+                    x: 8.0,
+                    y: 21.25,
+                    width: 20.0,
+                    height: 20.0,
+                },
+                &text,
+                &text_style,
+            ),
+        ];
+        let extents = [(
+            0,
+            viewport,
+            ScrollExtent {
+                max_y: 40.0,
+                max_x: 0.0,
+            },
+        )];
+        let font = crate::layout::layout_font();
+        let inputs = HashMap::new();
+        let mut cache = ClipMaskCache::default();
+        let mut original = Pixmap::new(100, 80).unwrap();
+        render_frame(
+            &mut original,
+            &nodes,
+            font,
+            &[None, Some((0.0, 0.0, viewport))],
+            &inputs,
+            None,
+            &mut cache,
+        );
+        assert!(original.pixels().iter().any(|pixel| pixel.red() < 128));
+        for (delta, expected_reuse) in [(2.0, true), (0.75 + 1.25, true), (1.5, false)] {
+            let scrolled = [None, Some((0.0, delta, viewport))];
+            let mut actual = original.clone();
+            let mut fresh = original.clone();
+            let reused = render_scroll_damage(
+                &mut actual,
+                &nodes,
+                font,
+                &scrolled,
+                &inputs,
+                None,
+                &[(0, delta)],
+                &extents,
+                &[None, Some(0)],
+                &mut cache,
+            );
+            render_frame(
+                &mut fresh, &nodes, font, &scrolled, &inputs, None, &mut cache,
+            );
+            assert_eq!(reused, expected_reuse, "physical delta {delta}");
+            assert!(actual.data() == fresh.data(), "physical delta {delta}");
+        }
+    }
 }
 
 #[cfg(test)]
