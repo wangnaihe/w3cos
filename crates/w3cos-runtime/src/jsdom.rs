@@ -9686,7 +9686,7 @@ fn scroll_element_into_view(node: u32, options: Value) {
 
 struct ScrollSizeEntry {
     node: u32,
-    epoch: u64,
+    epoch: (u64, u64),
     size: (f64, f64),
 }
 
@@ -9705,17 +9705,22 @@ fn forced_scroll_size(node: u32) -> (f64, f64) {
     if dom::is_document_dirty() {
         let _ = crate::incremental_layout::flush();
     }
+    // A structural splice can remove the last overflowing child without
+    // writing any surviving rect. Its extent still changed.
+    let epoch = |document: &w3cos_dom::document::Document| {
+        (document.geometry_epoch(), document.layout_generation())
+    };
     let read = || {
         dom::with_document(|document| {
             let element = Element::new(NodeId::from_u32(node));
             (
-                document.geometry_epoch(),
+                epoch(document),
                 element.scroll_width(document) as f64,
                 element.scroll_height(document) as f64,
             )
         })
     };
-    let epoch_now = dom::with_document(|document| document.geometry_epoch());
+    let epoch_now = dom::with_document(epoch);
     if let Some(hit) = SCROLL_SIZES.with(|cache| {
         cache
             .borrow()

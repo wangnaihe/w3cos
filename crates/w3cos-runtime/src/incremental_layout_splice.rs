@@ -2620,6 +2620,82 @@ mod tests {
     }
 
     #[test]
+    fn scroll_height_tracks_tail_append_and_removal_after_splice() {
+        for nested in [false, true] {
+            crate::dom::reset_document();
+            crate::incremental_layout::invalidate();
+            let chat = crate::dom::create_element("div");
+            style(
+                chat,
+                &[
+                    ("width", "300px"),
+                    ("height", "120px"),
+                    ("overflow", "auto"),
+                ],
+            );
+            crate::dom::append_child(crate::dom::body_id(), chat);
+            let parent = if nested {
+                let reply = crate::dom::create_element("div");
+                style(
+                    reply,
+                    &[("padding-bottom", "2px"), ("margin-bottom", "8px")],
+                );
+                crate::dom::append_child(chat, reply);
+                reply
+            } else {
+                chat
+            };
+            let row = |height: &str, margin: &str| {
+                let id = crate::dom::create_element("div");
+                style(id, &[("height", height), ("margin-bottom", margin)]);
+                crate::dom::append_child(parent, id);
+                id
+            };
+            row("200px", "4px");
+            row("200px", "8px");
+            let element = crate::jsdom::element_value(chat);
+            let get = || element.get_property("scrollHeight").to_number();
+            let initial = get();
+            let before = splice_counts().1;
+            let tail = row("100px", "16px");
+            let append = get();
+            let appended = splice_counts().1 - before;
+            // Fresh LayoutNG read on the same authored tree; independent of
+            // the incremental getter's retained rects and scroll size memo.
+            crate::incremental_layout::invalidate();
+            crate::jsdom::invalidate_scroll_size_cache();
+            assert!(crate::incremental_layout::flush());
+            let append_fresh = get();
+            let before_remove = splice_counts().1;
+            crate::dom::remove_child(parent, tail);
+            let remove = get();
+            let removed = splice_counts().1 - before_remove;
+            // Programmatic scroll dirties the scroller. Check it only after
+            // recording the real getter-first splice, so it cannot steer it.
+            element.set_property("scrollTop", w3cos_core::Value::Number(100_000.0));
+            let clamp = element.get_property("scrollTop").to_number();
+            element.set_property("scrollTop", w3cos_core::Value::Number(0.0));
+            assert_eq!(clamp, remove - 120.0, "nested={nested} scrollTop clamp");
+            crate::incremental_layout::invalidate();
+            crate::jsdom::invalidate_scroll_size_cache();
+            assert!(crate::incremental_layout::flush());
+            let remove_fresh = get();
+            assert_eq!(append, append_fresh, "nested={nested} append");
+            assert_eq!(remove, remove_fresh, "nested={nested} remove");
+            assert_eq!(initial, remove, "nested={nested} returns to initial");
+            assert!(
+                append > initial && initial > 120.0,
+                "nested={nested} nonempty overflow"
+            );
+            assert_eq!(
+                (appended, removed),
+                (1, 1),
+                "nested={nested} actual tail splices"
+            );
+        }
+    }
+
+    #[test]
     fn replaced_tail_blocks_match_full_layout() {
         let (chat, reply) = chat_page();
         let mut tail: Option<u32> = None;
