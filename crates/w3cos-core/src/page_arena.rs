@@ -134,7 +134,7 @@ impl PageString {
 const INDEX_BITS: u32 = 24;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
 /// A saturated strong count pins the slot until [`reset`].
-const PINNED: u32 = u32::MAX;
+const PINNED: u32 = 0x7FFF;
 
 #[inline]
 fn encode_handle(idx: usize, generation: u32) -> u32 {
@@ -157,53 +157,65 @@ fn decode_handle(handle: u32) -> Option<(usize, u32)> {
 /// updates them through the published [`FAST`] pointer without borrowing
 /// the arena, so they must tolerate shared access.
 const META_INIT_BIT: u32 = 1 << 31;
-const META_GEN_MASK: u32 = !META_INIT_BIT;
+const META_STRONG_SHIFT: u32 = 16;
+const META_STRONG_MASK: u32 = PINNED << META_STRONG_SHIFT;
+const META_GEN_MASK: u32 = 0xFFFF;
 
+/// Packed 4-byte slot metadata: bit 31 = init, bits 16..30 = 15-bit strong
+/// refcount (PINNED = 0x7FFF saturates until reset), bits 0..15 = 16-bit generation.
 #[derive(Default)]
 struct SlotMeta {
-    /// Strong references: `Value` handles plus resolved `JsObjectRef` /
-    /// `JsArrayRef` / `JsFunction` handles. Weak references do not count.
-    strong: Cell<u32>,
-    /// Low 31 bits: generation bumped when the strong count reaches zero
-    /// (weak references store the full 31-bit value; handles store its low byte).
-    /// Bit 31 (`META_INIT_BIT`): payload is initialized (live, or dead but not yet dropped).
-    gen_init: Cell<u32>,
+    packed: Cell<u32>,
 }
 
-const _: () = assert!(std::mem::size_of::<SlotMeta>() == 8);
+const _: () = assert!(std::mem::size_of::<SlotMeta>() == 4);
 
 impl SlotMeta {
+    #[inline(always)]
+    fn strong(&self) -> u32 {
+        (self.packed.get() >> META_STRONG_SHIFT) & PINNED
+    }
+
+    #[inline(always)]
+    fn set_strong(&self, strong: u32) {
+        debug_assert!(strong <= PINNED);
+        let cur = self.packed.get();
+        self.packed
+            .set((cur & !META_STRONG_MASK) | ((strong & PINNED) << META_STRONG_SHIFT));
+    }
+
     /// Live (counted) and its generation byte matches the handle's.
     #[inline(always)]
     fn is_live(&self, generation_byte: u32) -> bool {
-        self.strong.get() > 0 && (self.gen_init.get() & 0xFF) == generation_byte
+        let cur = self.packed.get();
+        (cur & META_STRONG_MASK) != 0 && (cur & 0xFF) == generation_byte
     }
 
     #[inline(always)]
     fn generation(&self) -> u32 {
-        self.gen_init.get() & META_GEN_MASK
+        self.packed.get() & META_GEN_MASK
     }
 
     #[inline(always)]
     fn is_init(&self) -> bool {
-        self.gen_init.get() & META_INIT_BIT != 0
+        self.packed.get() & META_INIT_BIT != 0
     }
 
     #[inline(always)]
     fn set_init(&self, init: bool) {
-        let cur = self.gen_init.get();
-        self.gen_init.set(if init {
+        let cur = self.packed.get();
+        self.packed.set(if init {
             cur | META_INIT_BIT
         } else {
-            cur & META_GEN_MASK
+            cur & !META_INIT_BIT
         });
     }
 
     #[inline(always)]
     fn bump_generation(&self) {
-        let cur = self.gen_init.get();
+        let cur = self.packed.get();
         let next_gen = cur.wrapping_add(1) & META_GEN_MASK;
-        self.gen_init.set((cur & META_INIT_BIT) | next_gen);
+        self.packed.set((cur & !META_GEN_MASK) | next_gen);
     }
 }
 
@@ -345,6 +357,11 @@ impl<T> SizeClassSlab<T> {
                 if idx / Self::slots_per_chunk() == self.chunks.len() {
                     self.chunks.push(Self::new_chunk());
                 }
+                if self.meta.len() == self.meta.capacity() {
+                    let cap = self.meta.capacity();
+                    let extra = (cap >> 2).max(Self::slots_per_chunk() * 4);
+                    self.meta.reserve_exact(extra);
+                }
                 self.meta.push(SlotMeta::default());
                 self.publish();
                 idx
@@ -354,7 +371,7 @@ impl<T> SizeClassSlab<T> {
         // `begin_drop` and returned by `finish_drop`).
         unsafe { self.slot_ptr(idx).write(value) };
         let meta = &self.meta[idx];
-        meta.strong.set(1);
+        meta.set_strong(1);
         meta.set_init(true);
         self.live += 1;
         Ok(encode_handle(idx, meta.generation()))
@@ -390,9 +407,9 @@ impl<T> SizeClassSlab<T> {
             return false;
         };
         let meta = &self.meta[idx];
-        let strong = meta.strong.get();
+        let strong = meta.strong();
         if strong != PINNED {
-            meta.strong.set(strong + 1);
+            meta.set_strong(strong + 1);
         }
         true
     }
@@ -404,11 +421,11 @@ impl<T> SizeClassSlab<T> {
     fn release(&mut self, handle: u32) -> Option<usize> {
         let idx = self.live_index(handle)?;
         let meta = &self.meta[idx];
-        let strong = meta.strong.get();
+        let strong = meta.strong();
         if strong == PINNED {
             return None;
         }
-        meta.strong.set(strong - 1);
+        meta.set_strong(strong - 1);
         if strong > 1 {
             return None;
         }
@@ -421,7 +438,7 @@ impl<T> SizeClassSlab<T> {
     /// slot is not reusable until [`Self::finish_drop`].
     fn begin_drop(&mut self, idx: usize) -> Option<*mut T> {
         let meta = self.meta.get(idx)?;
-        if meta.strong.get() != 0 || !meta.is_init() {
+        if meta.strong() != 0 || !meta.is_init() {
             return None;
         }
         meta.set_init(false);
@@ -430,9 +447,14 @@ impl<T> SizeClassSlab<T> {
 
     fn finish_drop(&mut self, idx: usize) {
         if let Some(meta) = self.meta.get(idx)
-            && meta.strong.get() == 0
+            && meta.strong() == 0
             && !meta.is_init()
         {
+            if self.free.len() == self.free.capacity() {
+                let cap = self.free.capacity();
+                let extra = (cap >> 2).max(64);
+                self.free.reserve_exact(extra);
+            }
             self.free.push(idx as u32);
         }
     }
@@ -848,7 +870,7 @@ impl PageArena {
 
     #[cfg(test)]
     fn strong_count(&self, kind: SlotKind, handle: u32) -> Option<u32> {
-        let meta = |slab_meta: &[SlotMeta], idx: usize| slab_meta[idx].strong.get();
+        let meta = |slab_meta: &[SlotMeta], idx: usize| slab_meta[idx].strong();
         match kind {
             SlotKind::Object => self
                 .objects
@@ -1077,9 +1099,9 @@ pub(crate) fn retain(kind: SlotKind, handle: u32) {
     RC_OPS.with(|ops| ops[0].set(ops[0].get() + 1));
     let fast = FAST.try_with(|fast| match fast[kind as usize].live(handle) {
         Some(meta) => {
-            let strong = meta.strong.get();
+            let strong = meta.strong();
             if strong != PINNED {
-                meta.strong.set(strong + 1);
+                meta.set_strong(strong + 1);
             }
             true
         }
@@ -1113,9 +1135,9 @@ pub(crate) fn release(kind: SlotKind, handle: u32) {
     // slow path under the arena borrow.
     let fast = FAST.try_with(|fast| match fast[kind as usize].live(handle) {
         Some(meta) => {
-            let strong = meta.strong.get();
+            let strong = meta.strong();
             if strong > 1 && strong != PINNED {
-                meta.strong.set(strong - 1);
+                meta.set_strong(strong - 1);
                 true
             } else {
                 false
@@ -1377,14 +1399,14 @@ pub(crate) fn scan_live_slots() -> Vec<LiveSlot> {
         wrap: impl Fn(*const T) -> Payload,
     ) {
         for (index, meta) in slab.meta.iter().enumerate() {
-            if meta.strong.get() == 0 || !meta.is_init() {
+            if meta.strong() == 0 || !meta.is_init() {
                 continue;
             }
             out.push(LiveSlot {
                 kind: slab.kind,
                 index,
                 generation: meta.generation(),
-                strong: meta.strong.get(),
+                strong: meta.strong(),
                 payload: wrap(slab.slot_ptr(index) as *const T),
             });
         }
