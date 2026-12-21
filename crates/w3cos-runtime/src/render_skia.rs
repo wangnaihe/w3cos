@@ -10604,7 +10604,7 @@ pub(crate) fn css_font_runs<'a>(
     runs
 }
 
-/// `W3COS_GLYPH_PAGE=1|verify` (default off). Blink keeps per-font glyph
+/// `W3COS_GLYPH_PAGE` (on by default, `=0`/`=false` off, `=verify`). Blink keeps per-font glyph
 /// pages (`GlyphPage`, one cmap lookup per page rather than per character);
 /// here the primary face's ASCII page is kept as a coverage mask so an ASCII
 /// run the primary fully maps skips the per-character cmap. `verify` also
@@ -10616,9 +10616,9 @@ fn glyph_page_mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("W3COS_GLYPH_PAGE").as_deref() {
-        Ok("1") => 1,
+        Ok("0" | "false") => 0,
         Ok("verify") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
