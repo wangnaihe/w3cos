@@ -1618,6 +1618,38 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// `W3COS_TEXT_SLOTS_REUSE`: when a paint splice replay provides `PaintChanges`
+/// with `texts_sorted`, reuse unchanged nodes' `TextSlots` (and `fragment_nodes`
+/// / `vertical_text`) from the previous frame and binary-search `fragments`
+/// only for dirty (`changed` | `moved`) index ranges.
+/// Off by default; `1` / `true` enables reuse; `verify` runs both paths and
+/// reports any mismatch (`[text-slots-reuse-verify]`).
+pub(crate) fn text_slots_reuse_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEXT_SLOTS_REUSE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_TEXT_SLOTS_REUSE").as_deref() {
+            Ok("1") | Ok("true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEXT_SLOTS_REUSE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static TEXT_SLOTS_REUSE_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     /// (nodes copied, nodes appended, verify mismatches) since start.
     static APPEND_REUSE_STATS: std::cell::Cell<(u64, u64, u64)> =
@@ -4390,6 +4422,352 @@ impl PaintArtifact {
                 *flag = true;
             }
         }
+    }
+
+    /// Install LayoutNG's text pieces, reusing untouched slots from `prev`
+    /// when `W3COS_TEXT_SLOTS_REUSE` is enabled and `changes` describes a
+    /// sorted splice replay on top of `prev`.
+    pub(crate) fn set_text_fragments_reusing(
+        &mut self,
+        fragments: &[crate::layout_ng::TextFragment],
+        prev: Option<&PaintArtifact>,
+        changes: Option<&crate::incremental_layout::PaintChanges>,
+    ) {
+        let reuse_mode = text_slots_reuse_mode();
+        if reuse_mode == 0 {
+            self.set_text_fragments(fragments, prev.map(|p| &p.text_fragments));
+            return;
+        }
+        if reuse_mode == 1 {
+            if let (Some(prev), Some(changes)) = (prev, changes)
+                && self.try_set_text_fragments_reusing(fragments, prev, changes)
+            {
+                return;
+            }
+            self.set_text_fragments(fragments, prev.map(|p| &p.text_fragments));
+            return;
+        }
+        w3cos_dom::verify_hit!("W3COS_TEXT_SLOTS_REUSE");
+        if let (Some(prev), Some(changes)) = (prev, changes)
+            && self.try_set_text_fragments_reusing(fragments, prev, changes)
+        {
+            let fast_slots = std::mem::take(&mut self.text_fragments);
+            let fast_nodes = std::mem::take(&mut self.fragment_nodes);
+            let fast_vertical = std::mem::take(&mut self.vertical_text);
+            self.set_text_fragments(fragments, Some(&prev.text_fragments));
+            if fast_slots != self.text_fragments
+                || fast_nodes != self.fragment_nodes
+                || fast_vertical != self.vertical_text
+            {
+                TEXT_SLOTS_REUSE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                let first = (0..fast_slots.len().max(self.text_fragments.len()))
+                    .find(|&index| fast_slots.get(index) != self.text_fragments.get(index));
+                eprintln!(
+                    "[text-slots-reuse-verify] mismatch: slot {first:?} fast={:?} base={:?} nodes_eq={} vert_eq={}",
+                    first.and_then(|index| fast_slots.get(index)),
+                    first.and_then(|index| self.text_fragments.get(index)),
+                    fast_nodes == self.fragment_nodes,
+                    fast_vertical == self.vertical_text,
+                );
+            } else {
+                self.text_fragments = fast_slots;
+                self.fragment_nodes = fast_nodes;
+                self.vertical_text = fast_vertical;
+            }
+            return;
+        }
+        self.set_text_fragments(fragments, prev.map(|p| &p.text_fragments));
+    }
+
+    fn map_old_index(segments: &[(u32, i64)], index: usize, prev_len: usize) -> Option<usize> {
+        let pos = segments.partition_point(|&(from, _)| (from as usize) <= index);
+        let &(_, offset) = segments.get(pos.checked_sub(1)?)?;
+        let old = index as i64 + offset;
+        (0..prev_len as i64).contains(&old).then_some(old as usize)
+    }
+
+    fn line_start_node_unchanged(
+        &self,
+        index: usize,
+        prev: &PaintArtifact,
+        segments: &[(u32, i64)],
+    ) -> bool {
+        let Some(old_index) = Self::map_old_index(segments, index, prev.nodes.len()) else {
+            return false;
+        };
+        let new_node = &self.nodes[index];
+        let old_node = &prev.nodes[old_index];
+        let new_inline = new_node.style.display == Display::Inline;
+        let old_inline = old_node.style.display == Display::Inline;
+        if new_inline != old_inline {
+            return false;
+        }
+        let same_parent = match (new_node.parent, old_node.parent) {
+            (None, None) => true,
+            (Some(np), Some(op)) => Self::map_old_index(segments, np, prev.nodes.len()) == Some(op),
+            _ => false,
+        };
+        if !same_parent {
+            return false;
+        }
+        if !new_inline {
+            let new_x = self
+                .rect_by_index
+                .get(index)
+                .copied()
+                .flatten()
+                .map(|r| r.x.to_bits());
+            let old_x = prev
+                .rect_by_index
+                .get(old_index)
+                .copied()
+                .flatten()
+                .map(|r| r.x.to_bits());
+            if new_x != old_x {
+                return false;
+            }
+            let new_bl = new_node
+                .style
+                .border_left_width()
+                .unwrap_or(new_node.style.border_width());
+            let old_bl = old_node
+                .style
+                .border_left_width()
+                .unwrap_or(old_node.style.border_width());
+            if new_bl.to_bits() != old_bl.to_bits() {
+                return false;
+            }
+            if new_node.style.padding_left_length().to_bits()
+                != old_node.style.padding_left_length().to_bits()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn try_set_text_fragments_reusing(
+        &mut self,
+        fragments: &[crate::layout_ng::TextFragment],
+        prev: &PaintArtifact,
+        changes: &crate::incremental_layout::PaintChanges,
+    ) -> bool {
+        if fragments.is_empty() {
+            self.text_fragments = TextSlots::default();
+            self.vertical_text.clear();
+            self.fragment_nodes.clear();
+            return true;
+        }
+        if paint_text_share_mode() != 1 {
+            return false;
+        }
+        let len = self.nodes.len();
+        if !changes.started
+            || !changes.texts_sorted
+            || changes.len != len
+            || changes.base_len != prev.nodes.len()
+            || prev.text_fragments.len() != prev.nodes.len()
+            || !prev.vertical_text.is_empty()
+            || changes.segments.is_empty()
+        {
+            return false;
+        }
+
+        let mut dirty: Vec<(u32, u32)> =
+            Vec::with_capacity(changes.changed.len() + changes.moved.len());
+        for &(a, b) in changes.changed.iter().chain(&changes.moved) {
+            let a = (a as usize).min(len) as u32;
+            let b = (b as usize).min(len) as u32;
+            if a < b {
+                dirty.push((a, b));
+            }
+        }
+        crate::incremental_layout::normalize_ranges(&mut dirty);
+        let dirty_count: usize = dirty.iter().map(|&(a, b)| (b - a) as usize).sum();
+        if dirty_count * 2 >= len {
+            return false;
+        }
+
+        // Verify no dirty node with untouched descendants changed its
+        // `inline_line_start` geometry, display, or parent mapping.
+        // In preorder, a node in `[a, b)` has a descendant outside `[a, b)`
+        // iff it lies on the parent chain of `b`.
+        for &(a, b) in &dirty {
+            let (a, b) = (a as usize, b as usize);
+            if b < len {
+                let mut parent = self.nodes[b].parent;
+                while let Some(anc) = parent {
+                    if anc < a {
+                        break;
+                    }
+                    if !self.line_start_node_unchanged(anc, prev, &changes.segments) {
+                        return false;
+                    }
+                    parent = self.nodes[anc].parent;
+                }
+            }
+        }
+
+        let identity_segments =
+            len == prev.nodes.len() && changes.segments.iter().all(|&(_, offset)| offset == 0);
+        let mut slots: Vec<Option<std::rc::Rc<TextPieces>>> = if identity_segments {
+            prev.text_fragments.0.clone()
+        } else {
+            let mut out = vec![None; len];
+            for (k, &(from, offset)) in changes.segments.iter().enumerate() {
+                let from = from as usize;
+                let to = changes
+                    .segments
+                    .get(k + 1)
+                    .map_or(len, |&(next, _)| next as usize)
+                    .min(len);
+                if from >= to {
+                    continue;
+                }
+                let old_start = from as i64 + offset;
+                let old_end = to as i64 + offset;
+                if old_start >= 0 && old_end <= prev.nodes.len() as i64 {
+                    out[from..to].clone_from_slice(
+                        &prev.text_fragments.0[old_start as usize..old_end as usize],
+                    );
+                } else {
+                    for index in from..to {
+                        if crate::incremental_layout::ranges_contain(&dirty, index) {
+                            continue;
+                        }
+                        let old = index as i64 + offset;
+                        if (0..prev.nodes.len() as i64).contains(&old) {
+                            out[index] = prev.text_fragments.0[old as usize].clone();
+                        } else {
+                            return false;
+                        }
+                    }
+                }
+            }
+            out
+        };
+
+        self.vertical_text.clear();
+        let same_bits = |a: LayoutRect, b: LayoutRect| {
+            a.x.to_bits() == b.x.to_bits()
+                && a.y.to_bits() == b.y.to_bits()
+                && a.width.to_bits() == b.width.to_bits()
+                && a.height.to_bits() == b.height.to_bits()
+        };
+        let mut parent_cache: Option<(usize, Option<f32>)> = None;
+        let mut frag_cursor = 0usize;
+        for &(start, end) in &dirty {
+            let (start, end) = (start as usize, end as usize);
+            slots[start..end].fill(None);
+            let lo = frag_cursor
+                + fragments[frag_cursor..].partition_point(|fragment| fragment.index < start);
+            let hi = lo + fragments[lo..].partition_point(|fragment| fragment.index < end);
+            frag_cursor = hi;
+            let mut at = lo;
+            while at < hi {
+                let index = fragments[at].index;
+                let mut run_end = at + 1;
+                while run_end < hi && fragments[run_end].index == index {
+                    run_end += 1;
+                }
+                let run = &fragments[at..run_end];
+                at = run_end;
+                if run.iter().any(|fragment| fragment.vertical) {
+                    if self.vertical_text.is_empty() {
+                        self.vertical_text = vec![false; len];
+                    }
+                    self.vertical_text[index] = true;
+                }
+                let is_inline = self.nodes[index].style.display == Display::Inline;
+                let mut line_start: Option<Option<f32>> = None;
+                let kept = prev
+                    .text_fragments
+                    .0
+                    .get(index)
+                    .and_then(Option::as_ref)
+                    .filter(|old| {
+                        old.len() == run.len()
+                            && if is_inline {
+                                old.iter().zip(run).all(|((rect, text), fragment)| {
+                                    same_bits(*rect, fragment.rect)
+                                        && match line_start_trim_cached(
+                                            &self.nodes,
+                                            &self.rect_by_index,
+                                            index,
+                                            fragment,
+                                            &mut line_start,
+                                            &mut parent_cache,
+                                        ) {
+                                            Some(trim) => text.as_str() == trim,
+                                            None => *text == fragment.text,
+                                        }
+                                })
+                            } else {
+                                old.iter().zip(run).all(|((rect, text), fragment)| {
+                                    same_bits(*rect, fragment.rect) && *text == fragment.text
+                                })
+                            }
+                    });
+                slots[index] = Some(match kept {
+                    Some(old) => old.clone(),
+                    None => {
+                        if is_inline {
+                            run.iter()
+                                .map(|fragment| {
+                                    let text = match line_start_trim_cached(
+                                        &self.nodes,
+                                        &self.rect_by_index,
+                                        index,
+                                        fragment,
+                                        &mut line_start,
+                                        &mut parent_cache,
+                                    ) {
+                                        Some(trim) => trim.into(),
+                                        None => fragment.text.clone(),
+                                    };
+                                    (fragment.rect, text)
+                                })
+                                .collect()
+                        } else {
+                            run.iter()
+                                .map(|fragment| (fragment.rect, fragment.text.clone()))
+                                .collect()
+                        }
+                    }
+                });
+            }
+        }
+
+        let fragment_nodes_unchanged = identity_segments
+            && dirty.iter().all(|&(start, end)| {
+                let lo = prev.fragment_nodes.partition_point(|&i| i < start);
+                let hi = lo + prev.fragment_nodes[lo..].partition_point(|&i| i < end);
+                let old_slice = &prev.fragment_nodes[lo..hi];
+                let mut cur = 0usize;
+                for index in start as usize..end as usize {
+                    if slots[index].is_some() {
+                        if old_slice.get(cur) != Some(&(index as u32)) {
+                            return false;
+                        }
+                        cur += 1;
+                    }
+                }
+                cur == old_slice.len()
+            });
+        if fragment_nodes_unchanged {
+            self.fragment_nodes = prev.fragment_nodes.clone();
+        } else {
+            self.fragment_nodes.clear();
+            self.fragment_nodes.extend(
+                slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.is_some())
+                    .map(|(index, _)| index as u32),
+            );
+        }
+        self.text_fragments = TextSlots(slots);
+        true
     }
 
     /// A virtual word piece at its line start, trimmed: the same trim as
@@ -8893,6 +9271,191 @@ mod tests {
             LINE_START_TRIM_MEMO_MISMATCHES.with(std::cell::Cell::get),
             before
         );
+    }
+
+    #[test]
+    fn text_slots_reuse_covers_untouched_touched_ancestor_interleaved_and_shift() {
+        let make_block = |pad_left: f32| {
+            let mut style = Style::default();
+            style.display = Display::Block;
+            style.padding.left = w3cos_std::style::Spacing::Px(pad_left);
+            style
+        };
+        let inline = Style {
+            display: Display::Inline,
+            ..Style::default()
+        };
+        let node = |kind, style: &Style, parent| PaintNode {
+            kind,
+            style: style.clone().into(),
+            parent,
+            sticky_counter_signal: None,
+        };
+        let text = |content: &str| ComponentKind::Text {
+            content: content.into(),
+        };
+        let r = |x: f32, y: f32| LayoutRect {
+            x,
+            y,
+            width: 40.0,
+            height: 20.0,
+        };
+        let piece = |index, x, y, content: &str, virtual_words| crate::layout_ng::TextFragment {
+            index,
+            start: 0,
+            end: content.len(),
+            rect: r(x, y),
+            text: content.into(),
+            virtual_words,
+            vertical: false,
+        };
+        let build = |pad_left: f32, root_x: f32, extra_node: bool| {
+            let blk = make_block(pad_left);
+            let mut nodes = vec![
+                node(ComponentKind::Column, &blk, None),
+                node(text("a"), &inline, Some(0)),
+                node(text("b"), &inline, Some(0)),
+                node(text("c"), &inline, Some(0)),
+                node(text("d"), &inline, Some(0)),
+                node(text("e"), &inline, Some(0)),
+            ];
+            let mut rects = vec![
+                (r(root_x, 0.0), 0),
+                (r(root_x + pad_left, 0.0), 1),
+                (r(root_x + pad_left, 20.0), 2),
+                (r(root_x + pad_left, 40.0), 3),
+                (r(root_x + pad_left, 60.0), 4),
+                (r(root_x + pad_left, 80.0), 5),
+            ];
+            if extra_node {
+                nodes.insert(3, node(text("ins"), &inline, Some(0)));
+                rects = (0..nodes.len())
+                    .map(|i| {
+                        let x = if i == 0 { root_x } else { root_x + pad_left };
+                        (r(x, (i as f32) * 20.0), i)
+                    })
+                    .collect();
+            }
+            PaintArtifact::build(nodes, &rects, 1)
+        };
+        let run = |mode: u8,
+                   mut a: PaintArtifact,
+                   frags: &[crate::layout_ng::TextFragment],
+                   prev: Option<&PaintArtifact>,
+                   changes: Option<&crate::incremental_layout::PaintChanges>| {
+            TEXT_SLOTS_REUSE_OVERRIDE.with(|m| m.set(Some(mode)));
+            a.set_text_fragments_reusing(frags, prev, changes);
+            TEXT_SLOTS_REUSE_OVERRIDE.with(|m| m.set(None));
+            a
+        };
+
+        let frags0 = vec![
+            piece(1, 10.0, 0.0, " one", true),
+            piece(2, 10.0, 20.0, " two", true),
+            piece(3, 10.0, 40.0, " three", true),
+            piece(4, 10.0, 60.0, " four", true),
+            piece(5, 10.0, 80.0, " five", true),
+        ];
+        let prev = run(0, build(10.0, 0.0, false), &frags0, None, None);
+
+        // 1. Untouched reuse + touched node invalidation
+        let mut frags1 = frags0.clone();
+        frags1[4] = piece(5, 10.0, 80.0, " five-updated", true);
+        let ch1 = crate::incremental_layout::PaintChanges {
+            started: true,
+            len: 6,
+            base_len: 6,
+            changed: vec![(0, 1), (5, 6)],
+            moved: vec![],
+            segments: vec![(0, 0)],
+            texts_sorted: true,
+            generation: 2,
+        };
+        let base1 = run(0, build(10.0, 0.0, false), &frags1, Some(&prev), Some(&ch1));
+        let fast1 = run(1, build(10.0, 0.0, false), &frags1, Some(&prev), Some(&ch1));
+        assert_eq!(fast1.text_fragments, base1.text_fragments);
+        assert_eq!(fast1.fragment_nodes(), base1.fragment_nodes());
+        assert!(std::rc::Rc::ptr_eq(
+            prev.text_fragments.0[1].as_ref().unwrap(),
+            fast1.text_fragments.0[1].as_ref().unwrap(),
+        ));
+        assert!(!std::rc::Rc::ptr_eq(
+            prev.text_fragments.0[5].as_ref().unwrap(),
+            fast1.text_fragments.0[5].as_ref().unwrap(),
+        ));
+        let m0 = TEXT_SLOTS_REUSE_MISMATCHES.with(std::cell::Cell::get);
+        let ver1 = run(2, build(10.0, 0.0, false), &frags1, Some(&prev), Some(&ch1));
+        assert_eq!(ver1.text_fragments, base1.text_fragments);
+        assert_eq!(TEXT_SLOTS_REUSE_MISMATCHES.with(std::cell::Cell::get), m0);
+
+        // 2. Ancestor geometry change invalidation (root padding_left changed 10 -> 20)
+        let base2 = run(0, build(20.0, 0.0, false), &frags0, Some(&prev), Some(&ch1));
+        let fast2 = run(1, build(20.0, 0.0, false), &frags0, Some(&prev), Some(&ch1));
+        assert_eq!(fast2.text_fragments, base2.text_fragments);
+        assert_eq!(
+            fast2.text_fragments.get(1).unwrap()[0].1.as_str(),
+            " one",
+            "line_start moved to 20.0 so x=10.0 must no longer trim"
+        );
+        let ver2 = run(2, build(20.0, 0.0, false), &frags0, Some(&prev), Some(&ch1));
+        assert_eq!(ver2.text_fragments, base2.text_fragments);
+        assert_eq!(TEXT_SLOTS_REUSE_MISMATCHES.with(std::cell::Cell::get), m0);
+
+        // 3. Interleaved (unsorted) fragments: texts_sorted == false falls back cleanly
+        let interleaved = vec![
+            piece(1, 10.0, 0.0, " one", true),
+            piece(5, 10.0, 80.0, " five", true),
+            piece(1, 50.0, 0.0, " split", true),
+        ];
+        let mut ch3 = ch1.clone();
+        ch3.texts_sorted = false;
+        let base3 = run(
+            0,
+            build(10.0, 0.0, false),
+            &interleaved,
+            Some(&prev),
+            Some(&ch3),
+        );
+        let fast3 = run(
+            1,
+            build(10.0, 0.0, false),
+            &interleaved,
+            Some(&prev),
+            Some(&ch3),
+        );
+        assert_eq!(fast3.text_fragments, base3.text_fragments);
+        assert_eq!(fast3.fragment_nodes(), base3.fragment_nodes());
+
+        // 4. Index shift (node inserted at 3): segments remap untouched tail 4..7 -> old 3..6
+        let frags4 = vec![
+            piece(1, 10.0, 0.0, " one", true),
+            piece(2, 10.0, 20.0, " two", true),
+            piece(3, 10.0, 40.0, " inserted", true),
+            piece(4, 10.0, 40.0, " three", true),
+            piece(5, 10.0, 60.0, " four", true),
+            piece(6, 10.0, 80.0, " five", true),
+        ];
+        let ch4 = crate::incremental_layout::PaintChanges {
+            started: true,
+            len: 7,
+            base_len: 6,
+            changed: vec![(0, 1), (3, 4)],
+            moved: vec![],
+            segments: vec![(0, 0), (4, -1)],
+            texts_sorted: true,
+            generation: 2,
+        };
+        let base4 = run(0, build(10.0, 0.0, true), &frags4, Some(&prev), Some(&ch4));
+        let fast4 = run(1, build(10.0, 0.0, true), &frags4, Some(&prev), Some(&ch4));
+        assert_eq!(fast4.text_fragments, base4.text_fragments);
+        assert_eq!(fast4.fragment_nodes(), base4.fragment_nodes());
+        assert!(std::rc::Rc::ptr_eq(
+            prev.text_fragments.0[3].as_ref().unwrap(),
+            fast4.text_fragments.0[4].as_ref().unwrap(),
+        ));
+        let ver4 = run(2, build(10.0, 0.0, true), &frags4, Some(&prev), Some(&ch4));
+        assert_eq!(ver4.text_fragments, base4.text_fragments);
+        assert_eq!(TEXT_SLOTS_REUSE_MISMATCHES.with(std::cell::Cell::get), m0);
     }
 
     #[test]

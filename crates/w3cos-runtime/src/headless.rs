@@ -695,11 +695,20 @@ fn finish_headless_frame(
     RETAINED_PAINT.with(|slot| {
         // Last frame's pieces, for nodes whose pieces did not change.
         let retained = slot.try_borrow().ok();
-        let prev = retained
-            .as_ref()
-            .and_then(|retained| retained.as_ref())
-            .map(|retained| &retained.artifact.text_fragments);
-        artifact.set_text_fragments(&layout_results.text_fragments, prev);
+        let prev_retained = retained.as_ref().and_then(|retained| retained.as_ref());
+        let text_changes = prev_retained.and_then(|retained| {
+            let now = crate::incremental_layout::paint_layout_generation();
+            changes.as_ref().filter(|changes| {
+                changes.generation == now
+                    && retained.layout_generation + 1 == now
+                    && changes.len == flat.len()
+            })
+        });
+        artifact.set_text_fragments_reusing(
+            &layout_results.text_fragments,
+            prev_retained.map(|retained| &retained.artifact),
+            text_changes,
+        );
     });
     artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
     if cull_mode == 2 {

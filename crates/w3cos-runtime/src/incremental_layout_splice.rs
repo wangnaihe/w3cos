@@ -3504,11 +3504,16 @@ pub(super) fn replay_paint_splices(
         let verify = incremental && paint_splice_incremental_verify();
         let mut shadow = verify.then(|| layouts.clone());
         let mut lazy = LazyLayoutShifts::default();
+        let mut all_shifted_after = true;
         for entry in entries {
             let Some(geometry) = paint_splice_geometry(root, entry, sizes.as_deref(), verify)
             else {
                 return Some((false, 0));
             };
+            all_shifted_after &= geometry
+                .shifted
+                .iter()
+                .all(|&(a, _)| a >= geometry.region_end);
             changes = changes.and_then(|mut changes| {
                 let inserted = entry
                     .inserted
@@ -3531,6 +3536,7 @@ pub(super) fn replay_paint_splices(
         lazy.flush(layouts);
         let changes = changes.map(|mut changes| {
             changes.generation = crate::incremental_layout::paint_layout_generation();
+            changes.texts_sorted = all_shifted_after && *texts_sorted == Some(true);
             changes
         });
         LAST_PAINT_CHANGES.with(|slot| *slot.borrow_mut() = changes);
@@ -3626,6 +3632,9 @@ pub(crate) struct PaintChanges {
     /// `(first index now, offset)` pieces, the box at `i` was at
     /// `i + offset` of the piece holding `i` (empty: no splice yet).
     pub(crate) segments: Vec<(u32, i64)>,
+    /// Whether `results.text_fragments` is known sorted by box index after
+    /// this replay (`W3COS_TEXT_SLOTS_REUSE`).
+    pub(crate) texts_sorted: bool,
 }
 
 /// Sort and merge `[start, end)` ranges in place (adjacent ones join).
@@ -3781,6 +3790,7 @@ pub(crate) fn paint_changes_wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("W3COS_PAINT_CHANGES_VERIFY").is_ok_and(|v| v == "1"))
         || crate::paint_artifact::paint_touched_mode() != 0
+        || crate::paint_artifact::text_slots_reuse_mode() != 0
 }
 
 /// The changes of the last paint replay, without taking them.
