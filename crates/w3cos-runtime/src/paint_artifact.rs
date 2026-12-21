@@ -1622,7 +1622,8 @@ thread_local! {
 /// with `texts_sorted`, reuse unchanged nodes' `TextSlots` (and `fragment_nodes`
 /// / `vertical_text`) from the previous frame and binary-search `fragments`
 /// only for dirty (`changed` | `moved`) index ranges.
-/// Off by default; `1` / `true` enables reuse; `verify` runs both paths and
+/// On by default (unset or unparsed); `0` / `false` runs the full rescan
+/// baseline; `1` / `true` enables reuse; `verify` runs both paths and
 /// reports any mismatch (`[text-slots-reuse-verify]`).
 pub(crate) fn text_slots_reuse_mode() -> u8 {
     #[cfg(test)]
@@ -1632,9 +1633,9 @@ pub(crate) fn text_slots_reuse_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_TEXT_SLOTS_REUSE").as_deref() {
-            Ok("1") | Ok("true") => 1,
+            Ok("0") | Ok("false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
