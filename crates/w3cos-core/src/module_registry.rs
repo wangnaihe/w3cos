@@ -201,19 +201,26 @@ pub fn esm_get_or_init(
 
 #[inline(never)]
 pub fn esm_declare_binding(state_key: EsmStateKey, key: &'static str, initialized: bool) {
+    esm_declare_bindings(state_key, &[(key, initialized)]);
+}
+
+#[inline(never)]
+pub fn esm_declare_bindings(state_key: EsmStateKey, entries: &[(&'static str, bool)]) {
+    if entries.is_empty() {
+        return;
+    }
     state_key.with(|state| {
-        state
-            .get_or_init(Default::default)
-            .bindings
-            .borrow_mut()
-            .entry(key)
-            .or_insert_with(|| {
+        let mut bindings = state.get_or_init(Default::default).bindings.borrow_mut();
+        bindings.reserve(entries.len());
+        for &(key, initialized) in entries {
+            bindings.entry(key).or_insert_with(|| {
                 if initialized {
                     BindingCell::initialized(Value::Undefined)
                 } else {
                     BindingCell::uninitialized()
                 }
             });
+        }
     });
 }
 

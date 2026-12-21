@@ -1735,7 +1735,7 @@ impl Clone for AotCaptureMap {
 impl AotCaptureMap {
     const EXACT_GROWTH: usize = 4;
 
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { buf: None }
     }
 

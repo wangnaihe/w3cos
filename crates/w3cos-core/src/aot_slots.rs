@@ -1413,6 +1413,15 @@ pub fn aot_function_empty(factory: crate::AotFactory) -> crate::Value {
     crate::Value::aot_function(factory, crate::AotCaptureMap::new())
 }
 
+/// Construct an AOT function value by cloning a shared capture map out of line.
+#[inline(never)]
+pub fn aot_function_from_ref(
+    factory: crate::AotFactory,
+    captures: &crate::AotCaptureMap,
+) -> crate::Value {
+    crate::Value::aot_function(factory, captures.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::SparseSlots;
@@ -1879,6 +1888,12 @@ mod tests {
         let f = super::aot_function_empty(empty_factory);
         assert_eq!(
             f.call(crate::Value::Undefined, vec![]),
+            crate::Value::Number(7.0)
+        );
+        const EMPTY: crate::AotCaptureMap = crate::AotCaptureMap::new();
+        let f2 = super::aot_function_from_ref(empty_factory, &EMPTY);
+        assert_eq!(
+            f2.call(crate::Value::Undefined, vec![]),
             crate::Value::Number(7.0)
         );
 
