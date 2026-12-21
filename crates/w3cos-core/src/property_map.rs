@@ -26,7 +26,6 @@ use std::cell::{Cell, OnceCell, RefCell, UnsafeCell};
 use std::collections::HashMap;
 use std::mem::MaybeUninit;
 
-use crate::fast_hash::FastMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -148,60 +147,105 @@ impl Drop for KeyBuf {
 /// Most shapes have zero or one child: `Empty` and `One` stay inline with
 /// zero heap allocation, and multi-child lists / hash tables are boxed so
 /// `Shape` stays compact.
+/// Child transitions keyed by each child's final own key (`child.last_key()`),
+/// avoiding duplicate `SharedKey` storage in every transition slot.
 enum Transitions {
     Empty,
-    One(SharedKey, Rc<Shape>),
-    Few(Box<Vec<(SharedKey, Rc<Shape>)>>),
-    Many(Box<FastMap<SharedKey, Rc<Shape>>>),
+    One(Rc<Shape>),
+    Few(Box<Vec<Rc<Shape>>>),
+    Many(Box<hashbrown::HashTable<Rc<Shape>>>),
 }
+
+const SHAPE_KEY_LEN_MASK: u32 = 0xFF;
+const SHAPE_SCANS_SHIFT: u32 = 8;
+const SHAPE_SCANS_MASK: u32 = 0xFF << SHAPE_SCANS_SHIFT;
+const SHAPE_HAS_INDEX_BIT: u32 = 1 << 16;
+const SHAPE_HAS_MARKER_BIT: u32 = 1 << 17;
 
 /// A hidden class: an ordered own-key list shared by many objects.
 pub(crate) struct Shape {
     id: ShapeId,
+    /// Packed `key_len: u8 | (linear_scans: u8 << 8) | flags`.
+    meta: Cell<u32>,
     /// Insertion-ordered own keys are `key_buf[..key_len]`; slot `i` of an
     /// object holds key `i`. The buffer may be shared with descendants.
     key_buf: Rc<KeyBuf>,
-    /// At most [`MAX_SHAPE_KEYS`]; `u32` packs it next to `id`.
-    key_len: u32,
-    /// Key -> slot for shapes wider than [`LINEAR_SCAN`], built on first use.
-    /// Boxed: few shapes ever build one, and every shape pays the inline size.
-    index: OnceCell<Box<FastMap<SharedKey, u32>>>,
-    /// Linear lookups served while `index` is still unbuilt.
-    linear_scans: Cell<u8>,
-    /// Any key is a canonical array index (enumeration must reorder).
-    has_index_key: bool,
-    /// Any key is an internal `__w3cos_` marker (accessor halves etc.).
-    has_marker_key: bool,
+    /// Key -> slot index (`u8`, since `MAX_SHAPE_KEYS <= 64`) for shapes wider
+    /// than [`LINEAR_SCAN`], built on first use.
+    index: OnceCell<Box<hashbrown::HashTable<u8>>>,
     transitions: RefCell<Transitions>,
 }
 
+const _: () = assert!(std::mem::size_of::<Shape>() == 48);
+
 impl Shape {
+    fn pack_meta(key_len: usize, has_index_key: bool, has_marker_key: bool) -> u32 {
+        debug_assert!(key_len <= MAX_SHAPE_KEYS && MAX_SHAPE_KEYS <= u8::MAX as usize);
+        (key_len as u32)
+            | (u32::from(has_index_key) * SHAPE_HAS_INDEX_BIT)
+            | (u32::from(has_marker_key) * SHAPE_HAS_MARKER_BIT)
+    }
+
     fn root() -> Self {
         Self {
             id: ROOT_SHAPE_ID,
+            meta: Cell::new(Self::pack_meta(0, false, false)),
             key_buf: KeyBuf::with_prefix(&[], 0),
-            key_len: 0,
             index: OnceCell::new(),
-            linear_scans: Cell::new(0),
-            has_index_key: false,
-            has_marker_key: false,
             transitions: RefCell::new(Transitions::Empty),
         }
+    }
+
+    #[inline]
+    fn key_len(&self) -> usize {
+        (self.meta.get() & SHAPE_KEY_LEN_MASK) as usize
+    }
+
+    #[inline]
+    fn has_index_key(&self) -> bool {
+        self.meta.get() & SHAPE_HAS_INDEX_BIT != 0
+    }
+
+    #[inline]
+    fn has_marker_key(&self) -> bool {
+        self.meta.get() & SHAPE_HAS_MARKER_BIT != 0
+    }
+
+    #[inline]
+    fn linear_scans(&self) -> u8 {
+        ((self.meta.get() & SHAPE_SCANS_MASK) >> SHAPE_SCANS_SHIFT) as u8
+    }
+
+    #[inline]
+    fn set_linear_scans(&self, scans: u8) {
+        let cur = self.meta.get();
+        self.meta
+            .set((cur & !SHAPE_SCANS_MASK) | (u32::from(scans) << SHAPE_SCANS_SHIFT));
     }
 
     /// Insertion-ordered own keys.
     #[inline]
     pub(crate) fn keys(&self) -> &[SharedKey] {
-        self.key_buf.prefix(self.key_len as usize)
+        self.key_buf.prefix(self.key_len())
+    }
+
+    /// The final key added by this non-root shape (its incoming transition label).
+    #[inline]
+    fn last_key(&self) -> &str {
+        let keys = self.keys();
+        keys[keys.len() - 1].as_str()
     }
 
     #[inline]
     pub(crate) fn lookup(&self, key: &str) -> Option<usize> {
-        if self.key_len as usize <= LINEAR_SCAN {
+        if self.key_len() <= LINEAR_SCAN {
             return self.linear_lookup(key);
         }
+        let keys = self.keys();
         if let Some(index) = self.index.get() {
-            return index.get(key).map(|&i| i as usize);
+            return index
+                .find(key_hash(key), |&i| keys[i as usize].as_str() == key)
+                .map(|&i| i as usize);
         }
         // Most shapes past LINEAR_SCAN are transient prefixes of one wide
         // object being filled key by key (a class prototype, a constructor
@@ -212,22 +256,22 @@ impl Shape {
         if self.transitions_on(key) {
             return None;
         }
-        let scans = self.linear_scans.get();
+        let scans = self.linear_scans();
         if scans < INDEX_AFTER_SCANS {
-            self.linear_scans.set(scans + 1);
+            self.set_linear_scans(scans + 1);
             return self.linear_lookup(key);
         }
-        self.index
-            .get_or_init(|| {
-                Box::new(
-                    self.keys()
-                        .iter()
-                        .enumerate()
-                        .map(|(i, k)| (k.clone(), i as u32))
-                        .collect(),
-                )
-            })
-            .get(key)
+        let index = self.index.get_or_init(|| {
+            let mut table = hashbrown::HashTable::with_capacity(keys.len());
+            for (i, k) in keys.iter().enumerate() {
+                table.insert_unique(key_hash(k.as_str()), i as u8, |&j| {
+                    key_hash(keys[j as usize].as_str())
+                });
+            }
+            Box::new(table)
+        });
+        index
+            .find(key_hash(key), |&i| keys[i as usize].as_str() == key)
             .map(|&i| i as usize)
     }
 
@@ -243,9 +287,11 @@ impl Shape {
         };
         match &*transitions {
             Transitions::Empty => false,
-            Transitions::One(k, _) => k.as_str() == key,
-            Transitions::Few(list) => list.iter().any(|(k, _)| k.as_str() == key),
-            Transitions::Many(map) => map.contains_key(key),
+            Transitions::One(shape) => shape.last_key() == key,
+            Transitions::Few(list) => list.iter().any(|shape| shape.last_key() == key),
+            Transitions::Many(table) => table
+                .find(key_hash(key), |shape| shape.last_key() == key)
+                .is_some(),
         }
     }
 
@@ -255,18 +301,21 @@ impl Shape {
             let transitions = self.transitions.borrow();
             let found = match &*transitions {
                 Transitions::Empty => None,
-                Transitions::One(k, shape) => (k.as_str() == key).then(|| Rc::clone(shape)),
+                Transitions::One(shape) => (shape.last_key() == key).then(|| Rc::clone(shape)),
                 Transitions::Few(list) => list
                     .iter()
-                    .find(|(k, _)| k.as_str() == key)
-                    .map(|(_, shape)| Rc::clone(shape)),
-                Transitions::Many(map) => map.get(key).cloned(),
+                    .find(|shape| shape.last_key() == key)
+                    .map(Rc::clone),
+                Transitions::Many(table) => table
+                    .find(key_hash(key), |shape| shape.last_key() == key)
+                    .map(Rc::clone),
             };
             if found.is_some() {
                 return found;
             }
         }
-        if self.key_len as usize >= MAX_SHAPE_KEYS {
+        let key_len = self.key_len();
+        if key_len >= MAX_SHAPE_KEYS {
             return None;
         }
         let count = SHAPE_COUNT.with(|count| {
@@ -280,14 +329,12 @@ impl Shape {
         let key = SharedKey::new(key);
         // Extend this chain's buffer when this shape is its tip; otherwise
         // (a branch, or a full buffer) copy the prefix into a new one.
-        let shares = self.key_buf.len.get() == self.key_len as usize
-            && self.key_buf.try_push(key.clone()).is_ok();
+        let shares =
+            self.key_buf.len.get() == key_len && self.key_buf.try_push(key.clone()).is_ok();
         let key_buf = if shares {
             Rc::clone(&self.key_buf)
         } else {
-            let capacity = (self.key_len as usize + 1)
-                .next_power_of_two()
-                .clamp(2, MAX_SHAPE_KEYS);
+            let capacity = (key_len + 1).next_power_of_two().clamp(2, MAX_SHAPE_KEYS);
             let buf = KeyBuf::with_prefix(self.keys(), capacity);
             buf.try_push(key.clone())
                 .unwrap_or_else(|_| unreachable!("a new buffer has room for the key"));
@@ -295,42 +342,49 @@ impl Shape {
         };
         let child = Rc::new(Shape {
             id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
-            has_index_key: self.has_index_key || is_index_key(key.as_str()),
-            has_marker_key: self.has_marker_key || key.as_str().starts_with(MARKER_PREFIX),
+            meta: Cell::new(Self::pack_meta(
+                key_len + 1,
+                self.has_index_key() || is_index_key(key.as_str()),
+                self.has_marker_key() || key.as_str().starts_with(MARKER_PREFIX),
+            )),
             key_buf,
-            key_len: self.key_len + 1,
             index: OnceCell::new(),
-            linear_scans: Cell::new(0),
             transitions: RefCell::new(Transitions::Empty),
         });
         let mut transitions = self.transitions.borrow_mut();
         match &mut *transitions {
             Transitions::Empty => {
-                *transitions = Transitions::One(key, Rc::clone(&child));
+                *transitions = Transitions::One(Rc::clone(&child));
             }
-            Transitions::One(_, _) => {
-                let Transitions::One(prev_key, prev_shape) =
+            Transitions::One(_) => {
+                let Transitions::One(prev_shape) =
                     std::mem::replace(&mut *transitions, Transitions::Empty)
                 else {
                     unreachable!()
                 };
                 let mut list = Vec::with_capacity(2);
-                list.push((prev_key, prev_shape));
-                list.push((key, Rc::clone(&child)));
+                list.push(prev_shape);
+                list.push(Rc::clone(&child));
                 *transitions = Transitions::Few(Box::new(list));
             }
             Transitions::Few(list) => {
                 if list.len() == list.capacity() {
                     list.reserve_exact(list.len().max(1));
                 }
-                list.push((key, Rc::clone(&child)));
+                list.push(Rc::clone(&child));
                 if list.len() > LINEAR_TRANSITIONS {
-                    let map = std::mem::take(&mut **list).into_iter().collect();
-                    *transitions = Transitions::Many(Box::new(map));
+                    let entries = std::mem::take(&mut **list);
+                    let mut table = hashbrown::HashTable::with_capacity(entries.len());
+                    for shape in entries {
+                        let hash = key_hash(shape.last_key());
+                        table.insert_unique(hash, shape, |s| key_hash(s.last_key()));
+                    }
+                    *transitions = Transitions::Many(Box::new(table));
                 }
             }
-            Transitions::Many(map) => {
-                map.insert(key, Rc::clone(&child));
+            Transitions::Many(table) => {
+                let hash = key_hash(child.last_key());
+                table.insert_unique(hash, Rc::clone(&child), |s| key_hash(s.last_key()));
             }
         }
         Some(child)
@@ -625,7 +679,7 @@ impl PropertyStore {
         }
         let dict = Self::dict(Box::new(DictStore::from_entries(
             entries,
-            shape.has_index_key,
+            shape.has_index_key(),
         )));
         unsafe { std::ptr::write(self, dict) };
     }
@@ -1127,7 +1181,7 @@ impl PropertyMap {
                 None => (PropertyMapKeys::Plain([].iter()), false),
                 Some(StoreRef::Shaped { shape, .. }) => (
                     PropertyMapKeys::Plain(shape.keys().iter()),
-                    shape.has_index_key,
+                    shape.has_index_key(),
                 ),
                 Some(StoreRef::Dict(dict)) => (
                     PropertyMapKeys::Entries(dict.entries.iter()),
@@ -1157,7 +1211,7 @@ impl PropertyMap {
     pub(crate) fn may_have_marker_key(&self) -> bool {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => false,
-            Some(StoreRef::Shaped { shape, .. }) => shape.has_marker_key,
+            Some(StoreRef::Shaped { shape, .. }) => shape.has_marker_key(),
             Some(StoreRef::Dict(_)) => true,
         }
     }
@@ -1203,14 +1257,14 @@ mod tests {
         // id and key_len share a word; the key index and the hashed
         // transition table are boxed because few shapes ever build them.
         let size = std::mem::size_of::<Shape>();
-        assert!(size <= 64, "Shape grew to {size} bytes");
+        assert!(size <= 48, "Shape grew to {size} bytes");
         let root = root_shape();
         let child = root.transition("compact-probe-a").unwrap();
         let grandchild = child.transition("compact-probe-b").unwrap();
         // A chain shape with a single child stays inline with zero heap allocation.
         match &*child.transitions.borrow() {
-            Transitions::One(key, next) => {
-                assert_eq!(key.as_str(), "compact-probe-b");
+            Transitions::One(next) => {
+                assert_eq!(next.last_key(), "compact-probe-b");
                 assert!(Rc::ptr_eq(next, &grandchild));
             }
             _ => panic!("one child stays inline"),

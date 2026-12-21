@@ -99,6 +99,10 @@ fn blur_alpha_full(alpha: &mut [u8], width: u32, height: u32, sigma: f32, edge: 
         for (pixel, sample) in alpha.iter_mut().zip(src.iter()) {
             *pixel = sample.round().clamp(0.0, 255.0) as u8;
         }
+        if scratch.capacity() > 16_384 {
+            scratch.clear();
+            scratch.shrink_to_fit();
+        }
     });
 }
 
@@ -268,6 +272,10 @@ fn blur_premultiplied_full(pixels: &mut [u8], width: u32, height: u32, sigma: f3
         convolve_rgba(dst, src, width, height, &weights, false, edge);
         for (pixel, sample) in pixels.iter_mut().zip(src.iter()) {
             *pixel = sample.round().clamp(0.0, 255.0) as u8;
+        }
+        if scratch.capacity() > 16_384 {
+            scratch.clear();
+            scratch.shrink_to_fit();
         }
     });
 }

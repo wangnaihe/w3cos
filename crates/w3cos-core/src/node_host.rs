@@ -218,10 +218,17 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 /// trailing odd digit.
 pub(crate) fn hex_decode(text: &str) -> Vec<u8> {
     let digit = |byte: u8| (byte as char).to_digit(16);
-    text.as_bytes()
-        .chunks_exact(2)
-        .map_while(|pair| Some((digit(pair[0])? << 4 | digit(pair[1])?) as u8))
-        .collect()
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else {
+            break;
+        };
+        out.push(((hi << 4) | lo) as u8);
+    }
+    if out.len() < out.capacity() {
+        out.shrink_to_fit();
+    }
+    out
 }
 
 fn millis(time: io::Result<SystemTime>) -> f64 {
