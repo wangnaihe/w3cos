@@ -1586,6 +1586,38 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+/// `W3COS_LINE_START_TRIM_MEMO`: hoist `Display::Inline` and lazily memoize
+/// `inline_line_start` per fragment run (plus last resolved block ancestor
+/// across runs) inside [`PaintArtifact::text_slots`].
+/// `0` / `false` / unset (default) runs the unmemoized baseline;
+/// `1` / `true` enables memoization; `verify` runs both and reports any
+/// difference (`[line-start-trim-memo-verify]`).
+pub(crate) fn line_start_trim_memo_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = LINE_START_TRIM_MEMO_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_LINE_START_TRIM_MEMO").as_deref() {
+            Ok("1") | Ok("true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LINE_START_TRIM_MEMO_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static LINE_START_TRIM_MEMO_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 thread_local! {
     /// (nodes copied, nodes appended, verify mismatches) since start.
     static APPEND_REUSE_STATS: std::cell::Cell<(u64, u64, u64)> =
@@ -2528,6 +2560,67 @@ fn inline_line_start(
                 .unwrap_or(parent_style.border_width())
             + parent_style.padding_left_length(),
     )
+}
+
+fn inline_line_start_cached(
+    nodes: &[PaintNode],
+    rect_by_index: &[Option<LayoutRect>],
+    index: usize,
+    cache: &mut Option<(usize, Option<f32>)>,
+) -> Option<f32> {
+    let mut parent = nodes[index].parent?;
+    while nodes[parent].style.display == Display::Inline {
+        let Some(ancestor) = nodes[parent].parent else {
+            break;
+        };
+        parent = ancestor;
+    }
+    if let Some((cached_parent, cached_start)) = *cache {
+        if cached_parent == parent {
+            return cached_start;
+        }
+    }
+    let start = rect_by_index
+        .get(parent)
+        .copied()
+        .flatten()
+        .and_then(|parent_rect| {
+            let parent_style = &nodes.get(parent)?.style;
+            Some(
+                parent_rect.x
+                    + parent_style
+                        .border_left_width()
+                        .unwrap_or(parent_style.border_width())
+                    + parent_style.padding_left_length(),
+            )
+        });
+    *cache = Some((parent, start));
+    start
+}
+
+#[inline(always)]
+fn line_start_trim_cached<'f>(
+    nodes: &[PaintNode],
+    rect_by_index: &[Option<LayoutRect>],
+    index: usize,
+    fragment: &'f crate::layout_ng::TextFragment,
+    line_start: &mut Option<Option<f32>>,
+    parent_cache: &mut Option<(usize, Option<f32>)>,
+) -> Option<&'f str> {
+    if fragment.virtual_words && fragment.text.starts_with_html_space() {
+        let start = *line_start.get_or_insert_with(|| {
+            inline_line_start_cached(nodes, rect_by_index, index, parent_cache)
+        });
+        start
+            .filter(|&start| (fragment.rect.x - start).abs() <= 0.01)
+            .map(|_| {
+                fragment
+                    .text
+                    .trim_start_matches([' ', '\t', '\n', '\r', '\u{000c}'])
+            })
+    } else {
+        None
+    }
 }
 
 fn trim_collapsible_inline_whitespace_at_line_start(
@@ -4321,6 +4414,34 @@ impl PaintArtifact {
         fragments: &[crate::layout_ng::TextFragment],
         prev: Option<&TextSlots>,
     ) -> TextSlots {
+        match line_start_trim_memo_mode() {
+            0 => self.text_slots_baseline(fragments, prev),
+            1 => self.text_slots_memo(fragments, prev),
+            _ => {
+                w3cos_dom::verify_hit!("W3COS_LINE_START_TRIM_MEMO");
+                let memo = self.text_slots_memo(fragments, prev);
+                let baseline = self.text_slots_baseline(fragments, prev);
+                if memo != baseline {
+                    LINE_START_TRIM_MEMO_MISMATCHES.with(|n| n.set(n.get() + 1));
+                    let first = (0..memo.len().max(baseline.len()))
+                        .find(|&index| memo.get(index) != baseline.get(index));
+                    eprintln!(
+                        "[line-start-trim-memo-verify] mismatch: node {first:?} memo {:?} baseline {:?}",
+                        first.and_then(|index| memo.get(index)),
+                        first.and_then(|index| baseline.get(index)),
+                    );
+                    return baseline;
+                }
+                memo
+            }
+        }
+    }
+
+    fn text_slots_baseline(
+        &self,
+        fragments: &[crate::layout_ng::TextFragment],
+        prev: Option<&TextSlots>,
+    ) -> TextSlots {
         let len = self.nodes.len();
         let piece = |fragment: &crate::layout_ng::TextFragment| {
             let text = match self.line_start_trim(fragment) {
@@ -4375,6 +4496,128 @@ impl PaintArtifact {
                     .cloned()
                     .chain(run.iter().map(piece))
                     .collect(),
+            });
+        }
+        TextSlots(slots)
+    }
+
+    fn text_slots_memo(
+        &self,
+        fragments: &[crate::layout_ng::TextFragment],
+        prev: Option<&TextSlots>,
+    ) -> TextSlots {
+        let len = self.nodes.len();
+        let same_bits = |a: LayoutRect, b: LayoutRect| {
+            a.x.to_bits() == b.x.to_bits()
+                && a.y.to_bits() == b.y.to_bits()
+                && a.width.to_bits() == b.width.to_bits()
+                && a.height.to_bits() == b.height.to_bits()
+        };
+        let mut slots: Vec<Option<std::rc::Rc<TextPieces>>> = vec![None; len];
+        let mut parent_cache: Option<(usize, Option<f32>)> = None;
+        let mut at = 0;
+        while at < fragments.len() {
+            let index = fragments[at].index;
+            let mut end = at + 1;
+            while end < fragments.len() && fragments[end].index == index {
+                end += 1;
+            }
+            let run = &fragments[at..end];
+            at = end;
+            if index >= len {
+                continue;
+            }
+            let is_inline = self.nodes[index].style.display == Display::Inline;
+            let mut line_start: Option<Option<f32>> = None;
+            slots[index] = Some(match slots[index].take() {
+                None => {
+                    let kept = prev
+                        .and_then(|prev| prev.0.get(index))
+                        .and_then(Option::as_ref)
+                        .filter(|old| {
+                            old.len() == run.len()
+                                && if is_inline {
+                                    old.iter().zip(run).all(|((rect, text), fragment)| {
+                                        same_bits(*rect, fragment.rect)
+                                            && match line_start_trim_cached(
+                                                &self.nodes,
+                                                &self.rect_by_index,
+                                                index,
+                                                fragment,
+                                                &mut line_start,
+                                                &mut parent_cache,
+                                            ) {
+                                                Some(trim) => text.as_str() == trim,
+                                                None => *text == fragment.text,
+                                            }
+                                    })
+                                } else {
+                                    old.iter().zip(run).all(|((rect, text), fragment)| {
+                                        same_bits(*rect, fragment.rect) && *text == fragment.text
+                                    })
+                                }
+                        });
+                    match kept {
+                        Some(old) => old.clone(),
+                        None => {
+                            if is_inline {
+                                run.iter()
+                                    .map(|fragment| {
+                                        let text = match line_start_trim_cached(
+                                            &self.nodes,
+                                            &self.rect_by_index,
+                                            index,
+                                            fragment,
+                                            &mut line_start,
+                                            &mut parent_cache,
+                                        ) {
+                                            Some(trim) => trim.into(),
+                                            None => fragment.text.clone(),
+                                        };
+                                        (fragment.rect, text)
+                                    })
+                                    .collect()
+                            } else {
+                                run.iter()
+                                    .map(|fragment| (fragment.rect, fragment.text.clone()))
+                                    .collect()
+                            }
+                        }
+                    }
+                }
+                // The node's pieces are split by another node's: append in
+                // fragment order.
+                Some(earlier) => {
+                    if is_inline {
+                        earlier
+                            .iter()
+                            .cloned()
+                            .chain(run.iter().map(|fragment| {
+                                let text = match line_start_trim_cached(
+                                    &self.nodes,
+                                    &self.rect_by_index,
+                                    index,
+                                    fragment,
+                                    &mut line_start,
+                                    &mut parent_cache,
+                                ) {
+                                    Some(trim) => trim.into(),
+                                    None => fragment.text.clone(),
+                                };
+                                (fragment.rect, text)
+                            }))
+                            .collect()
+                    } else {
+                        earlier
+                            .iter()
+                            .cloned()
+                            .chain(
+                                run.iter()
+                                    .map(|fragment| (fragment.rect, fragment.text.clone())),
+                            )
+                            .collect()
+                    }
+                }
             });
         }
         TextSlots(slots)
@@ -8500,6 +8743,154 @@ mod tests {
         let _ = set(2, &d_in, Some(&c));
         assert_eq!(
             PAINT_TEXT_SHARE_MISMATCHES.with(std::cell::Cell::get),
+            before
+        );
+    }
+
+    #[test]
+    fn line_start_trim_memo_matches_baseline() {
+        let mut block_style = Style::default();
+        block_style.display = Display::Block;
+        block_style.set_border_left_width(Some(2.0));
+        block_style.padding.left = w3cos_std::style::Spacing::Px(8.0);
+        let mut block2_style = Style::default();
+        block2_style.display = Display::Block;
+        block2_style.padding.left = w3cos_std::style::Spacing::Px(4.0);
+        let inline = Style {
+            display: Display::Inline,
+            ..Style::default()
+        };
+        let node = |kind, style: &Style, parent| PaintNode {
+            kind,
+            style: style.clone().into(),
+            parent,
+            sticky_counter_signal: None,
+        };
+        let text = |content: &str| ComponentKind::Text {
+            content: content.into(),
+        };
+        let r = |x: f32, y: f32| LayoutRect {
+            x,
+            y,
+            width: 40.0,
+            height: 20.0,
+        };
+        // Node 0: block container (line_start = 10.0 + 2.0 + 8.0 = 20.0)
+        // Node 1: inline text under node 0
+        // Node 2: inline wrapper (<strong>) under node 0
+        // Node 3: inline text under node 2 (same resolved block ancestor 0)
+        // Node 4: inline text sibling under node 0 (same block ancestor 0)
+        // Node 5: non-inline (block) text node (never trimmed)
+        // Node 6: second block container (line_start = 100.0 + 4.0 = 104.0)
+        // Node 7: inline text under node 6
+        let artifact = || {
+            let nodes = vec![
+                node(ComponentKind::Box, &block_style, None),
+                node(text("one two three"), &inline, Some(0)),
+                node(ComponentKind::Box, &inline, Some(0)),
+                node(text(" bold"), &inline, Some(2)),
+                node(text(" tail"), &inline, Some(0)),
+                node(text(" block"), &block_style, Some(0)),
+                node(ComponentKind::Box, &block2_style, None),
+                node(text(" next"), &inline, Some(6)),
+            ];
+            let cache = [
+                (r(10.0, 0.0), 0),
+                (r(20.0, 0.0), 1),
+                (r(60.0, 0.0), 2),
+                (r(60.0, 0.0), 3),
+                (r(20.0, 20.0), 4),
+                (r(20.0, 40.0), 5),
+                (r(100.0, 60.0), 6),
+                (r(104.0, 60.0), 7),
+            ];
+            PaintArtifact::build(nodes, &cache, 1)
+        };
+        let piece = |index, x, y, text: &str, virtual_words: bool| crate::layout_ng::TextFragment {
+            virtual_words,
+            index,
+            start: 0,
+            end: text.len(),
+            rect: r(x, y),
+            text: text.into(),
+            vertical: false,
+        };
+        let fragments = [
+            // Inline run with first word (no leading space), mid-line space word, line-start space word, and non-virtual space word
+            piece(1, 20.0, 0.0, "one", true),
+            piece(1, 50.0, 0.0, " two", true),
+            piece(1, 20.0, 20.0, "  three", true),
+            piece(1, 20.0, 40.0, " four", false),
+            // Nested inline under same block parent 0: at line start (trimmed) and mid-line (kept)
+            piece(3, 20.0, 60.0, "\tbold", true),
+            piece(3, 60.0, 60.0, " mid", true),
+            // Sibling inline under same block parent 0
+            piece(4, 20.005, 80.0, " tail", true),
+            // Non-inline node at block line_start x=20.0: must NOT be trimmed
+            piece(5, 20.0, 100.0, " block", true),
+            // Second block container (x=104.0): cache must miss and trim at 104.0, not 20.0
+            piece(7, 20.0, 120.0, " wrong-x", true),
+            piece(7, 104.0, 140.0, " right-x", true),
+            // Split run for node 1
+            piece(1, 20.0, 160.0, " split", true),
+        ];
+        let run_mode =
+            |mode, frags: &[crate::layout_ng::TextFragment], prev: Option<&TextSlots>| {
+                LINE_START_TRIM_MEMO_OVERRIDE.with(|m| m.set(Some(mode)));
+                let mut a = artifact();
+                a.set_text_fragments(frags, prev);
+                LINE_START_TRIM_MEMO_OVERRIDE.with(|m| m.set(None));
+                a.text_fragments
+            };
+        let base = run_mode(0, &fragments, None);
+        let memo = run_mode(1, &fragments, None);
+        assert_eq!(memo, base);
+        assert_eq!(
+            memo.get(1)
+                .map(|p| p.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()),
+            Some(vec!["one", " two", "three", " four", "split"]),
+        );
+        assert_eq!(
+            memo.get(3)
+                .map(|p| p.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()),
+            Some(vec!["bold", " mid"]),
+        );
+        assert_eq!(
+            memo.get(4)
+                .map(|p| p.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()),
+            Some(vec!["tail"]),
+        );
+        assert_eq!(
+            memo.get(5)
+                .map(|p| p.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()),
+            Some(vec![" block"]),
+        );
+        assert_eq!(
+            memo.get(7)
+                .map(|p| p.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>()),
+            Some(vec![" wrong-x", "right-x"]),
+        );
+        // Reuse via prev (unsplit runs) + verify mode
+        let unsplit = &fragments[..fragments.len() - 1];
+        let prev_base = run_mode(0, unsplit, None);
+        let prev_memo = run_mode(1, unsplit, None);
+        assert_eq!(prev_memo, prev_base);
+        let reused_memo = run_mode(1, unsplit, Some(&prev_memo));
+        let reused_base = run_mode(0, unsplit, Some(&prev_base));
+        assert_eq!(reused_memo, reused_base);
+        assert!(std::rc::Rc::ptr_eq(
+            prev_memo.0[1].as_ref().expect("node 1"),
+            reused_memo.0[1].as_ref().expect("node 1"),
+        ));
+        assert!(std::rc::Rc::ptr_eq(
+            prev_memo.0[5].as_ref().expect("node 5"),
+            reused_memo.0[5].as_ref().expect("node 5"),
+        ));
+        let before = LINE_START_TRIM_MEMO_MISMATCHES.with(std::cell::Cell::get);
+        let verified = run_mode(2, &fragments, Some(&prev_memo));
+        assert_eq!(verified, base);
+        assert_eq!(
+            LINE_START_TRIM_MEMO_MISMATCHES.with(std::cell::Cell::get),
             before
         );
     }
