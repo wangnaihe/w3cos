@@ -1385,13 +1385,15 @@ pub enum AotCapture {
 }
 
 /// Borrowed view of a capture entry stored inside [`AotCaptureMap`].
-pub enum AotCaptureRef<'a> {
-    Accessors(&'a Value, &'a Value),
+pub enum AotCaptureRef {
+    /// Getter / setter pair, cloned out of the stored capture (an inline
+    /// getter-only capture has no pair allocation to borrow from).
+    Accessors(Value, Value),
     Cell(*const RefCell<(Value, bool)>),
     Number(*const Cell<Option<f64>>),
 }
 
-impl<'a> AotCaptureRef<'a> {
+impl AotCaptureRef {
     #[inline]
     pub fn clone_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
         let Self::Cell(ptr) = *self else {
@@ -1419,6 +1421,18 @@ const PACKED_TAG_MASK: usize = 0b11;
 const PACKED_TAG_CELL: usize = 0b00;
 const PACKED_TAG_NUMBER: usize = 0b01;
 const PACKED_TAG_ACCESSORS: usize = 0b10;
+/// Inline getter-only accessor capture: the setter is `undefined` and the
+/// getter is a NaN-boxed immediate. Every such word has its top 16 bits in
+/// `0x7ff8..=0x7fff` (quiet-NaN prefix), while every tagged `Rc` pointer is a
+/// canonical user-space address below 2^48 whose top bits are zero, so the
+/// word itself identifies this form. The page-arena epoch lives in bits
+/// 36..50, so a stale handle stays stale exactly as the original `Value` did.
+const INLINE_ACCESSOR_TOP_MIN: u64 = 0x7ff8;
+
+#[inline]
+fn is_inline_accessor_word(word: usize) -> bool {
+    (word as u64) >> 48 >= INLINE_ACCESSOR_TOP_MIN
+}
 
 /// 8-byte tagged `Rc` representation of [`AotCapture`] (12 B/slot with parallel `u32` key).
 #[repr(transparent)]
@@ -1432,10 +1446,23 @@ impl PackedCapture {
         let (ptr, tag) = match capture {
             AotCapture::Cell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CELL),
             AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
-            AotCapture::Accessors(get, set) => (
-                Rc::into_raw(Rc::new((get, set))) as usize,
-                PACKED_TAG_ACCESSORS,
-            ),
+            AotCapture::Accessors(get, set) => {
+                // Getter-only pair with an immediate getter: store the getter
+                // word itself instead of allocating a 48-byte `Rc` pair.
+                if let (Some(imm), Some(setter)) = (get.as_immediate(), set.as_immediate())
+                    && setter.is_undefined()
+                    && (imm.bits() >> 48) >= INLINE_ACCESSOR_TOP_MIN
+                {
+                    return Self(
+                        std::num::NonZeroUsize::new(imm.bits() as usize)
+                            .expect("tagged immediate is non-zero"),
+                    );
+                }
+                (
+                    Rc::into_raw(Rc::new((get, set))) as usize,
+                    PACKED_TAG_ACCESSORS,
+                )
+            }
         };
         debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
         Self(unsafe { std::num::NonZeroUsize::new_unchecked(ptr | tag) })
@@ -1452,14 +1479,21 @@ impl PackedCapture {
     }
 
     #[inline]
-    fn as_ref(&self) -> AotCaptureRef<'_> {
+    fn as_ref(&self) -> AotCaptureRef {
+        let word = self.0.get();
+        if is_inline_accessor_word(word) {
+            return AotCaptureRef::Accessors(
+                Value::Imm(Immediate::from_bits(word as u64)),
+                Value::Undefined,
+            );
+        }
         let addr = self.ptr_addr();
         match self.tag() {
             PACKED_TAG_CELL => AotCaptureRef::Cell(addr as *const RefCell<(Value, bool)>),
             PACKED_TAG_NUMBER => AotCaptureRef::Number(addr as *const Cell<Option<f64>>),
             PACKED_TAG_ACCESSORS => {
                 let pair = unsafe { &*(addr as *const (Value, Value)) };
-                AotCaptureRef::Accessors(&pair.0, &pair.1)
+                AotCaptureRef::Accessors(pair.0.clone(), pair.1.clone())
             }
             _ => unreachable!("invalid PackedCapture tag"),
         }
@@ -1468,6 +1502,13 @@ impl PackedCapture {
     #[inline]
     fn into_capture(self) -> AotCapture {
         let this = std::mem::ManuallyDrop::new(self);
+        let word = this.0.get();
+        if is_inline_accessor_word(word) {
+            return AotCapture::Accessors(
+                Value::Imm(Immediate::from_bits(word as u64)),
+                Value::Undefined,
+            );
+        }
         let addr = this.ptr_addr();
         match this.tag() {
             PACKED_TAG_CELL => {
@@ -1496,6 +1537,10 @@ impl PackedCapture {
 impl Clone for PackedCapture {
     #[inline]
     fn clone(&self) -> Self {
+        // Inline accessor words own no allocation.
+        if is_inline_accessor_word(self.0.get()) {
+            return Self(self.0);
+        }
         let addr = self.ptr_addr();
         unsafe {
             match self.tag() {
@@ -1514,6 +1559,10 @@ impl Clone for PackedCapture {
 impl Drop for PackedCapture {
     #[inline]
     fn drop(&mut self) {
+        // Inline accessor words own no allocation.
+        if is_inline_accessor_word(self.0.get()) {
+            return;
+        }
         let addr = self.ptr_addr();
         unsafe {
             match self.tag() {
@@ -1806,7 +1855,7 @@ impl AotCaptureMap {
         Some(self.buf.as_ref()?.values_slice()[index].to_capture())
     }
 
-    pub fn get_ref(&self, key: &u32) -> Option<AotCaptureRef<'_>> {
+    pub fn get_ref(&self, key: &u32) -> Option<AotCaptureRef> {
         let index = self.position(*key)?;
         Some(self.buf.as_ref()?.values_slice()[index].as_ref())
     }
@@ -1820,7 +1869,7 @@ impl AotCaptureMap {
         Some(self.buf.as_mut()?.swap_remove(index).into_capture())
     }
 
-    pub fn iter_refs(&self) -> impl Iterator<Item = (u32, AotCaptureRef<'_>)> {
+    pub fn iter_refs(&self) -> impl Iterator<Item = (u32, AotCaptureRef)> {
         let (keys, values) = match &self.buf {
             Some(buf) => (buf.keys_slice(), buf.values_slice()),
             None => (&[][..], &[][..]),

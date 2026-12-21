@@ -692,7 +692,8 @@ impl FontRegistry {
         let parsed = if data.is_empty() {
             None
         } else {
-            cached_parsed_font(data.as_slice())
+            // Keep the registered `Arc<Vec<u8>>` instead of a private copy.
+            cached_parsed_shared_font(&(Arc::clone(&data) as FontBytes))
         };
         let mut cache_hasher = DefaultHasher::new();
         data.hash(&mut cache_hasher);
@@ -751,7 +752,9 @@ impl FontRegistry {
         let bytes = resolve_system_font(local_name)
             .ok_or_else(|| format!("local font {local_name:?} is unavailable"))?;
         let bytes = normalize_font_bytes(&bytes)?;
-        if cached_parsed_font(bytes.as_slice()).is_none() {
+        // Validate without caching a private copy of the bytes that the
+        // subsequent registration would otherwise reuse from `PARSED_FONTS`.
+        if fontdue::Font::from_bytes(bytes.as_slice(), fontdue::FontSettings::default()).is_err() {
             return Err(format!("local font {local_name:?} cannot be decoded"));
         }
         face.src = FontSource::Bytes(bytes);
