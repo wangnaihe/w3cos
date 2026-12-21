@@ -801,19 +801,19 @@ impl JsObject {
         }
         let mut buf = [0u8; 96];
         let getter_key = crate::value::accessor_key(&mut buf, "__w3cos_getter_", key);
-        self.properties.get(&getter_key).cloned()
+        self.properties.get(&getter_key)
     }
 
     /// Read an own setter without invoking it or traversing the prototype.
     pub fn own_setter(&self, key: &str) -> Option<Value> {
         let mut buf = [0u8; 96];
         let setter_key = crate::value::accessor_key(&mut buf, "__w3cos_setter_", key);
-        self.properties.get(&setter_key).cloned()
+        self.properties.get(&setter_key)
     }
 
     /// Own data only, without invoking accessors, traps, or prototype lookup.
     pub fn own_data(&self, key: &str) -> Option<Value> {
-        self.properties.get(key).cloned()
+        self.properties.get(key)
     }
 
     /// Read-only test used before delegating a prototype lookup to user code.
@@ -825,7 +825,7 @@ impl JsObject {
     /// Direct property lookup (no proxy), with prototype chain fallback.
     pub fn get_direct(&self, key: &str) -> Value {
         if let Some(val) = self.properties.get(key) {
-            return val.clone();
+            return val;
         }
         // An own getter shadows prototype data even before it is invoked by
         // Value::get_property. In particular, a Document method accessor must
@@ -1074,7 +1074,7 @@ impl JsObject {
         }
         if let Some(value) = self.properties.get(key) {
             let mut desc = HashMap::new();
-            desc.insert("value".into(), value.clone());
+            desc.insert("value".into(), value);
             desc.insert("writable".into(), Value::Bool(true));
             desc.insert(
                 "enumerable".into(),
@@ -1097,10 +1097,10 @@ impl JsObject {
             }
             let mut desc = HashMap::new();
             if let Some(getter) = getter {
-                desc.insert("get".into(), getter.clone());
+                desc.insert("get".into(), getter);
             }
             if let Some(setter) = setter {
-                desc.insert("set".into(), setter.clone());
+                desc.insert("set".into(), setter);
             }
             desc.insert(
                 "enumerable".into(),
@@ -1126,24 +1126,20 @@ impl JsObject {
         if let Some(desc) = descriptor.as_object() {
             let desc = desc.borrow();
             if let Some(val) = desc.properties.get("value") {
-                self.properties.insert(JsString::intern(key), val.clone());
+                self.properties.insert(JsString::intern(key), val);
                 self.properties.remove(&format!("__w3cos_getter_{key}"));
                 self.properties.remove(&format!("__w3cos_setter_{key}"));
             }
             if let Some(getter) = desc.properties.get("get") {
                 self.properties.remove(key);
-                self.properties.insert(
-                    JsString::intern(&format!("__w3cos_getter_{key}")),
-                    getter.clone(),
-                );
+                self.properties
+                    .insert(JsString::intern(&format!("__w3cos_getter_{key}")), getter);
                 self.set_has_getter_properties(true);
             }
             if let Some(setter) = desc.properties.get("set") {
                 self.properties.remove(key);
-                self.properties.insert(
-                    JsString::intern(&format!("__w3cos_setter_{key}")),
-                    setter.clone(),
-                );
+                self.properties
+                    .insert(JsString::intern(&format!("__w3cos_setter_{key}")), setter);
             }
             if let Some(enumerable) = desc.properties.get("enumerable") {
                 if enumerable.to_bool() {
@@ -1722,7 +1718,7 @@ impl JsObject {
         use crate::value::leak_edges::push_value;
         for key in self.properties.keys() {
             if let Some(value) = self.properties.get(key) {
-                push_value(out, format!(".{key}"), value);
+                push_value(out, format!(".{key}"), &value);
             }
         }
         if let Some(prototype) = self.prototype.as_ref().and_then(CompactObjectRef::to_ref) {
