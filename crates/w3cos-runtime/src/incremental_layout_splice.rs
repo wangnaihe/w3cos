@@ -3481,6 +3481,7 @@ pub(super) fn replay_paint_splices(
     layouts: &mut Vec<(crate::layout::LayoutRect, usize)>,
     texts: &mut Vec<crate::layout_ng::TextFragment>,
     sizes: &mut Option<Vec<u32>>,
+    texts_sorted: &mut Option<bool>,
 ) -> Option<(bool, usize)> {
     PAINT_JOURNAL.with(|journal| {
         let journal = journal.borrow();
@@ -3523,7 +3524,7 @@ pub(super) fn replay_paint_splices(
             if let Some(shadow) = shadow.as_mut() {
                 splice_layouts_eagerly(shadow, entry, &geometry);
             }
-            splice_texts(texts, entry, &geometry);
+            splice_texts(texts, entry, &geometry, texts_sorted);
             splice_tree(root, entry, &geometry, sizes);
         }
         lazy.flush(layouts);
@@ -4205,11 +4206,40 @@ fn splice_layouts_eagerly(
     }
 }
 
-fn splice_texts(
+/// `W3COS_SPLICE_TEXTS_BSEARCH` (off by default, `=1`/`=true` on, `=verify`):
+/// binary-search the spliced index range in `splice_texts` when the paint
+/// cache's `text_fragments` vector is known sorted by box index
+/// (`texts_sorted`), skipping O(N) linear scans and untouched-prefix loops.
+/// `=verify` runs both linear scan and binary search on every sorted splice,
+/// logs `[splice-texts-bsearch-verify] mismatch ...` if the start/end bounds
+/// or resulting fragments differ, and returns the linear result on mismatch.
+fn splice_texts_bsearch_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = SPLICE_TEXTS_BSEARCH_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SPLICE_TEXTS_BSEARCH").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLICE_TEXTS_BSEARCH_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static SPLICE_TEXTS_BSEARCH_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static SPLICE_TEXTS_BSEARCH_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn splice_texts_linear(
     texts: &mut Vec<crate::layout_ng::TextFragment>,
     entry: &PaintSplice,
     geometry: &SpliceGeometry,
-) {
+) -> Option<(usize, usize)> {
     let (region_start, region_end) = (geometry.region_start, geometry.region_end);
     let shifted = &geometry.shifted;
     let removed_len = region_end - region_start;
@@ -4246,8 +4276,8 @@ fn splice_texts(
     };
     // Same box count and no shifted range: `update_text` changes nothing,
     // so only the region's pieces are replaced.
-    let in_place = if delta == 0 && shifted.is_empty() {
-        splice_region_in_place(
+    let bounds = if delta == 0 && shifted.is_empty() {
+        splice_region_in_place_at(
             texts,
             (region_start, region_end),
             |fragment| fragment.index,
@@ -4255,7 +4285,7 @@ fn splice_texts(
             text_inserted(),
         )
     } else {
-        splice_region_in_place(
+        splice_region_in_place_at(
             texts,
             (region_start, region_end),
             |fragment| fragment.index,
@@ -4263,7 +4293,7 @@ fn splice_texts(
             text_inserted(),
         )
     };
-    if !in_place {
+    if bounds.is_none() {
         let old_texts = std::mem::take(texts);
         let mut out = Vec::with_capacity(old_texts.len() + entry.raw.texts.len());
         let mut placed = false;
@@ -4286,6 +4316,125 @@ fn splice_texts(
             out.extend(text_inserted());
         }
         *texts = out;
+    }
+    bounds
+}
+
+fn splice_texts_sorted(
+    texts: &mut Vec<crate::layout_ng::TextFragment>,
+    entry: &PaintSplice,
+    geometry: &SpliceGeometry,
+    texts_sorted: &mut Option<bool>,
+) -> (usize, usize) {
+    let (region_start, region_end) = (geometry.region_start, geometry.region_end);
+    let shifted = &geometry.shifted;
+    let removed_len = region_end - region_start;
+    let delta = entry.len as isize - removed_len as isize;
+    let inserted = |index: usize| index >= entry.first && index < entry.first + entry.len;
+
+    let lo = texts.partition_point(|fragment| fragment.index < region_start);
+    let hi = lo + texts[lo..].partition_point(|fragment| fragment.index < region_end);
+
+    if !shifted.is_empty() {
+        let tail = &mut texts[hi..];
+        let ranges = merged_ranges(shifted);
+        for &(a, b) in &ranges {
+            let from = tail.partition_point(|fragment| fragment.index < a);
+            let to = from + tail[from..].partition_point(|fragment| fragment.index < b);
+            for fragment in &mut tail[from..to] {
+                fragment.rect.y += entry.dh;
+            }
+        }
+    }
+    if delta != 0 {
+        for fragment in &mut texts[hi..] {
+            fragment.index = (fragment.index as isize + delta) as usize;
+        }
+    }
+
+    let mut inserted_sorted = true;
+    let mut prev_index: Option<usize> = None;
+    let text_inserted = entry
+        .raw
+        .texts
+        .iter()
+        .filter(|fragment| inserted(fragment.index))
+        .map(|fragment| {
+            let mut fragment = fragment.clone();
+            fragment.rect.x += entry.dx;
+            fragment.rect.y += entry.dy;
+            fragment.index = region_start + fragment.index - entry.first;
+            if let Some(prev) = prev_index
+                && fragment.index < prev
+            {
+                inserted_sorted = false;
+            }
+            prev_index = Some(fragment.index);
+            fragment
+        });
+    texts.splice(lo..hi, text_inserted);
+    if !inserted_sorted {
+        *texts_sorted = Some(false);
+    }
+    (lo, hi)
+}
+
+fn splice_texts(
+    texts: &mut Vec<crate::layout_ng::TextFragment>,
+    entry: &PaintSplice,
+    geometry: &SpliceGeometry,
+    texts_sorted: &mut Option<bool>,
+) {
+    let mode = splice_texts_bsearch_mode();
+    if mode == 0 {
+        splice_texts_linear(texts, entry, geometry);
+        return;
+    }
+    let sorted = *texts_sorted.get_or_insert_with(|| texts.is_sorted_by_key(|f| f.index));
+    let shifted_after = geometry
+        .shifted
+        .iter()
+        .all(|&(a, _)| a >= geometry.region_end);
+    if !sorted || !shifted_after {
+        splice_texts_linear(texts, entry, geometry);
+        return;
+    }
+    if mode == 1 {
+        #[cfg(test)]
+        SPLICE_TEXTS_BSEARCH_HITS.with(|n| n.set(n.get() + 1));
+        splice_texts_sorted(texts, entry, geometry, texts_sorted);
+        return;
+    }
+    w3cos_dom::verify_hit!("W3COS_SPLICE_TEXTS_BSEARCH");
+    #[cfg(test)]
+    SPLICE_TEXTS_BSEARCH_HITS.with(|n| n.set(n.get() + 1));
+    if !texts.is_sorted_by_key(|f| f.index) {
+        eprintln!(
+            "[splice-texts-bsearch-verify] mismatch: flagged sorted but texts (len={}) is not sorted",
+            texts.len()
+        );
+        #[cfg(test)]
+        SPLICE_TEXTS_BSEARCH_MISMATCHES.with(|n| n.set(n.get() + 1));
+        *texts_sorted = Some(false);
+        splice_texts_linear(texts, entry, geometry);
+        return;
+    }
+    let mut expected = texts.clone();
+    let linear_bounds = splice_texts_linear(&mut expected, entry, geometry);
+    let bsearch_bounds = splice_texts_sorted(texts, entry, geometry, texts_sorted);
+    if linear_bounds != Some(bsearch_bounds) || *texts != expected {
+        eprintln!(
+            "[splice-texts-bsearch-verify] mismatch: region=({}..{}) bsearch={:?} linear={:?} len={} vs {}",
+            geometry.region_start,
+            geometry.region_end,
+            bsearch_bounds,
+            linear_bounds,
+            texts.len(),
+            expected.len()
+        );
+        #[cfg(test)]
+        SPLICE_TEXTS_BSEARCH_MISMATCHES.with(|n| n.set(n.get() + 1));
+        *texts = expected;
     }
 }
 
@@ -4336,11 +4485,21 @@ fn splice_tree(
 /// at that place; the caller then rebuilds the list.
 fn splice_region_in_place<T>(
     items: &mut Vec<T>,
+    region: (usize, usize),
+    index_of: impl Fn(&T) -> usize,
+    update: impl FnMut(&mut T),
+    inserted: impl Iterator<Item = T>,
+) -> bool {
+    splice_region_in_place_at(items, region, index_of, update, inserted).is_some()
+}
+
+fn splice_region_in_place_at<T>(
+    items: &mut Vec<T>,
     (start, end): (usize, usize),
     index_of: impl Fn(&T) -> usize,
     mut update: impl FnMut(&mut T),
     inserted: impl Iterator<Item = T>,
-) -> bool {
+) -> Option<(usize, usize)> {
     // Region items have index >= start, so none comes before `at`; they
     // must be the run starting there.
     let span = end.saturating_sub(start);
@@ -4354,7 +4513,7 @@ fn splice_region_in_place<T>(
         .take_while(|item| in_region(item))
         .count();
     if items[at + region_items..].iter().any(in_region) {
-        return false;
+        return None;
     }
     for (position, item) in items.iter_mut().enumerate() {
         if position < at || position >= at + region_items {
@@ -4362,7 +4521,7 @@ fn splice_region_in_place<T>(
         }
     }
     items.splice(at..at + region_items, inserted);
-    true
+    Some((at, at + region_items))
 }
 
 /// [`retain_lowering_verify`]: the retained component tree must equal the
@@ -7628,5 +7787,247 @@ mod tests {
         check("counter rule");
         assert_eq!(child_splices(), before, "counter rules must rebuild");
         w3cos_dom::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn splice_texts_bsearch_matches_linear_sorted_and_unsorted() {
+        use crate::layout::LayoutRect;
+        use crate::layout_ng::{FragmentText, TextFragment};
+
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+
+        let frag = |index: usize, y: f32, label: &str| TextFragment {
+            index,
+            virtual_words: false,
+            start: 0,
+            end: label.len(),
+            rect: LayoutRect {
+                x: 4.0,
+                y,
+                width: 40.0,
+                height: 16.0,
+            },
+            text: FragmentText::from(label),
+            vertical: false,
+        };
+        let make_entry =
+            |first: usize, len: usize, dx: f32, dy: f32, dh: f32, raw_texts: Vec<TextFragment>| {
+                PaintSplice {
+                    path: Vec::new(),
+                    node: 0,
+                    children: None,
+                    inserted: Vec::new(),
+                    raw: RawSolve {
+                        layouts: Vec::new(),
+                        texts: raw_texts,
+                    },
+                    first,
+                    len,
+                    dx,
+                    dy,
+                    dh,
+                    levels: 0,
+                }
+            };
+        let make_geom =
+            |region_start: usize, region_end: usize, shifted: Vec<(usize, usize)>| SpliceGeometry {
+                total: 100,
+                region_start,
+                region_end,
+                starts: Vec::new(),
+                shifted,
+                grown: Vec::new(),
+            };
+
+        // Case 1: sorted texts across multiple splices (same-size in-place,
+        // growing/shifting with overlapping ranges, pure insert, pure delete).
+        let base_sorted = vec![
+            frag(1, 0.0, "a"),
+            frag(5, 20.0, "b1"),
+            frag(5, 36.0, "b2"),
+            frag(8, 60.0, "c"),
+            frag(12, 80.0, "d"),
+            frag(15, 100.0, "e"),
+        ];
+        let ops = [
+            // Same-size leaf edit at tail (delta == 0, shifted empty).
+            (
+                make_entry(2, 1, 1.0, 100.0, 0.0, vec![frag(2, 0.0, "e_new")]),
+                make_geom(15, 16, vec![]),
+            ),
+            // Growing + shifting edit in middle (delta == +2, overlapping shifted ranges).
+            (
+                make_entry(
+                    1,
+                    3,
+                    0.0,
+                    20.0,
+                    12.0,
+                    vec![
+                        frag(0, 0.0, "ignored_before"),
+                        frag(1, 0.0, "b_new1"),
+                        frag(2, 16.0, "b_new2"),
+                        frag(4, 32.0, "ignored_after"),
+                    ],
+                ),
+                make_geom(5, 6, vec![(8, 15), (12, 17)]),
+            ),
+            // Pure insertion at index 10 (region_start == region_end).
+            (
+                make_entry(0, 2, 2.0, 50.0, 0.0, vec![frag(0, 0.0, "ins")]),
+                make_geom(10, 10, vec![]),
+            ),
+            // Pure deletion of [10, 12).
+            (
+                make_entry(0, 0, 0.0, 0.0, -10.0, vec![]),
+                make_geom(10, 12, vec![(12, 25)]),
+            ),
+        ];
+
+        let mut expected = base_sorted.clone();
+        SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(Some(0)));
+        let mut expected_sorted = None;
+        for (entry, geom) in &ops {
+            splice_texts(&mut expected, entry, geom, &mut expected_sorted);
+        }
+        assert_eq!(expected_sorted, None, "mode 0 must not scan sortedness");
+
+        for mode in [1u8, 2] {
+            SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(Some(mode)));
+            SPLICE_TEXTS_BSEARCH_HITS.with(|n| n.set(0));
+            SPLICE_TEXTS_BSEARCH_MISMATCHES.with(|n| n.set(0));
+            let mut actual = base_sorted.clone();
+            let mut sorted = None;
+            for (entry, geom) in &ops {
+                splice_texts(&mut actual, entry, geom, &mut sorted);
+            }
+            assert_eq!(
+                actual, expected,
+                "mode {mode}: sorted splice output differs"
+            );
+            assert_eq!(
+                sorted,
+                Some(true),
+                "mode {mode}: sorted flag should remain true"
+            );
+            assert_eq!(
+                SPLICE_TEXTS_BSEARCH_HITS.with(std::cell::Cell::get),
+                ops.len() as u64,
+                "mode {mode}: every sorted splice should hit bsearch"
+            );
+            assert_eq!(
+                SPLICE_TEXTS_BSEARCH_MISMATCHES.with(std::cell::Cell::get),
+                0,
+                "mode {mode}: verify reported mismatch"
+            );
+        }
+
+        // Case 2: unsorted texts fall back cleanly to linear scan.
+        let base_unsorted = vec![
+            frag(8, 60.0, "c"),
+            frag(2, 0.0, "a"),
+            frag(5, 20.0, "b"),
+            frag(12, 80.0, "d"),
+        ];
+        let unsorted_op = (
+            make_entry(1, 1, 0.0, 20.0, 5.0, vec![frag(1, 0.0, "b_new")]),
+            make_geom(5, 6, vec![(8, 20)]),
+        );
+        let mut expected_u = base_unsorted.clone();
+        SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(Some(0)));
+        splice_texts(&mut expected_u, &unsorted_op.0, &unsorted_op.1, &mut None);
+
+        for mode in [1u8, 2] {
+            SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(Some(mode)));
+            SPLICE_TEXTS_BSEARCH_HITS.with(|n| n.set(0));
+            SPLICE_TEXTS_BSEARCH_MISMATCHES.with(|n| n.set(0));
+            let mut actual_u = base_unsorted.clone();
+            let mut sorted = None;
+            splice_texts(&mut actual_u, &unsorted_op.0, &unsorted_op.1, &mut sorted);
+            assert_eq!(
+                actual_u, expected_u,
+                "mode {mode}: unsorted fallback differs"
+            );
+            assert_eq!(
+                sorted,
+                Some(false),
+                "mode {mode}: unsorted flag must be false"
+            );
+            assert_eq!(
+                SPLICE_TEXTS_BSEARCH_HITS.with(std::cell::Cell::get),
+                0,
+                "mode {mode}: unsorted texts must not hit bsearch"
+            );
+            assert_eq!(
+                SPLICE_TEXTS_BSEARCH_MISMATCHES.with(std::cell::Cell::get),
+                0
+            );
+        }
+
+        // Case 3: sorted texts receiving unsorted inserted fragments flip
+        // `texts_sorted` to Some(false) so the next splice falls back.
+        let op_unsort_insert = (
+            make_entry(
+                0,
+                3,
+                0.0,
+                10.0,
+                0.0,
+                vec![frag(2, 16.0, "second"), frag(0, 0.0, "first")],
+            ),
+            make_geom(5, 8, vec![]),
+        );
+        let op_after = (
+            make_entry(0, 1, 0.0, 90.0, 0.0, vec![frag(0, 0.0, "e2")]),
+            make_geom(15, 16, vec![]),
+        );
+        let mut expected_flip = base_sorted.clone();
+        SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(Some(0)));
+        splice_texts(
+            &mut expected_flip,
+            &op_unsort_insert.0,
+            &op_unsort_insert.1,
+            &mut None,
+        );
+        splice_texts(&mut expected_flip, &op_after.0, &op_after.1, &mut None);
+
+        for mode in [1u8, 2] {
+            SPLICE_TEXTS_BSEARCH_OVERRIDE.with(|m| m.set(Some(mode)));
+            SPLICE_TEXTS_BSEARCH_HITS.with(|n| n.set(0));
+            SPLICE_TEXTS_BSEARCH_MISMATCHES.with(|n| n.set(0));
+            let mut actual_flip = base_sorted.clone();
+            let mut sorted = None;
+            splice_texts(
+                &mut actual_flip,
+                &op_unsort_insert.0,
+                &op_unsort_insert.1,
+                &mut sorted,
+            );
+            assert_eq!(
+                sorted,
+                Some(false),
+                "mode {mode}: unsorted insert must clear sorted flag"
+            );
+            splice_texts(&mut actual_flip, &op_after.0, &op_after.1, &mut sorted);
+            assert_eq!(
+                actual_flip, expected_flip,
+                "mode {mode}: post-flip splice differs"
+            );
+            assert_eq!(
+                SPLICE_TEXTS_BSEARCH_HITS.with(std::cell::Cell::get),
+                1,
+                "mode {mode}: only the first splice should hit bsearch"
+            );
+            assert_eq!(
+                SPLICE_TEXTS_BSEARCH_MISMATCHES.with(std::cell::Cell::get),
+                0
+            );
+        }
     }
 }

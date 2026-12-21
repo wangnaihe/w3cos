@@ -3783,6 +3783,10 @@ struct PaintCache {
     /// only the next paint splice reads it, through
     /// [`crate::layout::pre_flatten_patched`] and its change set.
     kept_flat: Option<Vec<crate::layout::FlatNodeInfo<'static>>>,
+    /// Whether `results.text_fragments` is known sorted by box index
+    /// (`W3COS_SPLICE_TEXTS_BSEARCH`); `None` until first checked during a
+    /// paint splice replay (zero cost on caches that never replay).
+    texts_sorted: Option<bool>,
 }
 
 /// Why the next headless paint can keep its artifact and only move rects.
@@ -4214,6 +4218,7 @@ where
         &mut cache.results.layout_cache,
         &mut cache.results.text_fragments,
         &mut cache.subtree_sizes,
+        &mut cache.texts_sorted,
     )?;
     if !applied {
         let _ = splice::take_paint_changes();
@@ -4531,6 +4536,7 @@ fn rebuild_paint_cache(
         journal: None,
         subtree_sizes,
         kept_flat: None,
+        texts_sorted: None,
     });
     note_paint_rebuild();
     Ok(())
@@ -4659,6 +4665,7 @@ fn sync_paint_cache(
         }
     }
     cache.results = results;
+    cache.texts_sorted = None;
     cache.cascade = cascade;
     note_paint_patch();
     if insets_only {
