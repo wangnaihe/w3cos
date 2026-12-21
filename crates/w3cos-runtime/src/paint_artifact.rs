@@ -8905,6 +8905,16 @@ mod tests {
         assert_eq!(unique.len(), serials.len(), "{serials:?}");
     }
 
+    #[test]
+    fn cull_band_for_viewport_keeps_the_band_until_scroll_changes_enough() {
+        let first = cull_band_for_viewport(None, 0.0, 720.0);
+        assert_eq!(first, (-4000.0, 4720.0));
+        let kept = cull_band_for_viewport(Some(first), 400.0, 720.0);
+        assert_eq!(kept, first, "a 400px scroll stays inside the 512px slack");
+        let moved = cull_band_for_viewport(Some(first), 600.0, 720.0);
+        assert_eq!(moved, (-3400.0, 5320.0));
+    }
+
     /// Root content outside the cull band emits no display items; boxes in
     /// it, and a fixed box anywhere, still paint; none of the dropped boxes
     /// reaches the viewport.
@@ -13626,12 +13636,35 @@ pub(crate) const PAINT_CULL_EXPAND: f32 = 4000.0;
 /// (`kChangedEnoughMinimumDistance`).
 pub(crate) const PAINT_CULL_CHANGED_ENOUGH: f32 = 512.0;
 
-/// `W3COS_PAINT_CULL_RECT=1`: in headless frames, root content whose rect is
-/// entirely above or below the viewport expanded by 4000px vertically emits
-/// no display items (Blink paints only within the cull rect). `=verify`
-/// also records the dropped boxes and reports any whose painted rect reaches
-/// the viewport when the frame is painted. On by default (`=0` turns it
-/// off).
+/// Cull band for this frame: keep `kept` while it still covers the viewport
+/// with Blink's "changed enough" distance to spare, else the viewport
+/// expanded by 4000px vertically.
+pub(crate) fn cull_band_for_viewport(
+    kept: Option<(f32, f32)>,
+    scroll_y: f32,
+    height: f32,
+) -> (f32, f32) {
+    let fresh = (
+        scroll_y - PAINT_CULL_EXPAND,
+        scroll_y + height + PAINT_CULL_EXPAND,
+    );
+    match kept {
+        Some((top, bottom))
+            if top <= scroll_y - (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH)
+                && bottom
+                    >= scroll_y + height + (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH) =>
+        {
+            (top, bottom)
+        }
+        _ => fresh,
+    }
+}
+
+/// `W3COS_PAINT_CULL_RECT=1`: root content whose rect is entirely above or
+/// below the viewport expanded by 4000px vertically emits no display items
+/// (Blink paints only within the cull rect). `=verify` also records the
+/// dropped boxes and reports any whose painted rect reaches the viewport
+/// when the frame is painted. On by default (`=0` turns it off).
 pub(crate) fn paint_cull_rect_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = PAINT_CULL_RECT_OVERRIDE.with(std::cell::Cell::get) {

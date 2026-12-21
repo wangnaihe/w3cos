@@ -920,27 +920,13 @@ fn shared_flat_stats() -> (u64, u64) {
 /// covers the viewport with Blink's "changed enough" distance to spare,
 /// else the viewport expanded by 4000px vertically.
 fn headless_cull_band(height: f32) -> (f32, f32) {
-    use crate::paint_artifact::{PAINT_CULL_CHANGED_ENOUGH, PAINT_CULL_EXPAND};
     let scroll_y = crate::jsdom::window_scroll_offset().1;
     let kept = RETAINED_PAINT.with(|slot| {
         slot.borrow()
             .as_ref()
             .and_then(|retained| retained.artifact.cull_band)
     });
-    let fresh = (
-        scroll_y - PAINT_CULL_EXPAND,
-        scroll_y + height + PAINT_CULL_EXPAND,
-    );
-    match kept {
-        Some((top, bottom))
-            if top <= scroll_y - (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH)
-                && bottom
-                    >= scroll_y + height + (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH) =>
-        {
-            (top, bottom)
-        }
-        _ => fresh,
-    }
+    crate::paint_artifact::cull_band_for_viewport(kept, scroll_y, height)
 }
 
 /// `W3COS_PAINT_CULL_RECT=verify`: no box the band dropped may reach the
