@@ -266,7 +266,7 @@ impl std::hash::Hasher for AddressHasher {
 type ViewIndexBuild = std::hash::BuildHasherDefault<AddressHasher>;
 
 fn storage_address(storage: &crate::value::JsArrayRef) -> usize {
-    std::ptr::from_ref::<RefCell<crate::value::ArrayStorage>>(storage) as usize
+    storage.identity()
 }
 
 /// Index in `views` of the live view whose storage is `candidate`.

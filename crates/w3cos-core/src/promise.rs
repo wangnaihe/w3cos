@@ -642,7 +642,6 @@ fn combinator_items(args: &[Value], not_iterable: &str) -> Result<Vec<Value>, Va
             .expect("array")
             .borrow()
             .iter()
-            .cloned()
             .map(crate::value::array_slot_value)
             .collect()),
         Some(items) if items.is_iterable() => {
