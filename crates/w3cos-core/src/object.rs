@@ -356,19 +356,98 @@ const _: () = assert!(std::mem::size_of::<RareObjectData>() <= 64);
 
 thread_local! {
     /// Private brands of objects whose only rare state is those brands, keyed
-    /// by the object's address. Class instances that never gain other rare
-    /// state (non-enumerable keys, private elements, integrity, proxies, call
-    /// slots, pending initializers) skip the 64-byte `RareObjectData` box.
-    /// The first other rare use moves the brands into a real rare record.
-    static SIDE_PRIVATE_BRANDS: RefCell<FastMap<usize, BrandSet>> = RefCell::new(FastMap::default());
+    /// by the object's address. Single non-zero brands store directly as u64
+    /// (16B/entry instead of 24B for BrandSet); sentinel 0 spills multi-brand
+    /// instances into SIDE_PRIVATE_BRANDS_MULTI.
+    static SIDE_PRIVATE_BRANDS: RefCell<FastMap<usize, u64>> = RefCell::new(FastMap::default());
+    static SIDE_PRIVATE_BRANDS_MULTI: RefCell<FastMap<usize, BrandSet>> = RefCell::new(FastMap::default());
+}
+
+fn side_brand_insert(key: usize, brand: u64) {
+    SIDE_PRIVATE_BRANDS.with(|side| {
+        let mut side = side.borrow_mut();
+        match side.get_mut(&key) {
+            None => {
+                if brand != 0 {
+                    side.insert(key, brand);
+                } else {
+                    side.insert(key, 0);
+                    SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+                        multi.borrow_mut().entry(key).or_default().insert(0);
+                    });
+                }
+            }
+            Some(existing) if *existing == brand && brand != 0 => {}
+            Some(existing) if *existing == 0 => {
+                SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+                    multi.borrow_mut().entry(key).or_default().insert(brand);
+                });
+            }
+            Some(existing) => {
+                let first = *existing;
+                *existing = 0;
+                SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+                    let mut multi = multi.borrow_mut();
+                    let set = multi.entry(key).or_default();
+                    set.insert(first);
+                    set.insert(brand);
+                });
+            }
+        }
+    });
+}
+
+fn side_brand_contains(key: usize, brand: u64) -> bool {
+    SIDE_PRIVATE_BRANDS.with(|side| match side.borrow().get(&key).copied() {
+        None => false,
+        Some(0) => SIDE_PRIVATE_BRANDS_MULTI
+            .with(|multi| multi.borrow().get(&key).is_some_and(|s| s.contains(&brand))),
+        Some(single) => single == brand,
+    })
+}
+
+fn side_brand_store(key: usize, brands: BrandSet) {
+    if brands.rest.is_none()
+        && let Some(first) = brands.first
+    {
+        SIDE_PRIVATE_BRANDS.with(|side| {
+            side.borrow_mut().insert(key, first.get());
+        });
+        return;
+    }
+    SIDE_PRIVATE_BRANDS.with(|side| {
+        side.borrow_mut().insert(key, 0);
+    });
+    SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+        multi.borrow_mut().insert(key, brands);
+    });
+}
+
+fn side_brand_take(key: usize) -> Option<BrandSet> {
+    let entry = SIDE_PRIVATE_BRANDS.with(|side| side.borrow_mut().remove(&key))?;
+    if entry == 0 {
+        return SIDE_PRIVATE_BRANDS_MULTI.with(|multi| multi.borrow_mut().remove(&key));
+    }
+    let mut set = BrandSet::default();
+    set.insert(entry);
+    Some(set)
+}
+
+fn side_brand_drop(key: usize) {
+    let removed = SIDE_PRIVATE_BRANDS
+        .try_with(|side| side.borrow_mut().remove(&key))
+        .ok()
+        .flatten();
+    if removed == Some(0) {
+        let _ = SIDE_PRIVATE_BRANDS_MULTI.try_with(|multi| multi.borrow_mut().remove(&key));
+    }
 }
 
 impl Drop for JsObject {
     fn drop(&mut self) {
         let aux = self.heap_allocation.aux();
         if aux & AUX_SIDE_BRANDS != 0 {
-            let key = std::ptr::from_ref(self) as usize;
-            let _ = SIDE_PRIVATE_BRANDS.try_with(|side| side.borrow_mut().remove(&key));
+            side_brand_drop(std::ptr::from_ref(self) as usize);
         }
         if aux & AUX_PROMISE_STATE != 0 {
             crate::promise::drop_owned_state(std::ptr::from_ref(self) as usize);
@@ -596,9 +675,7 @@ impl JsObject {
             let mut rare = RareObjectData::default();
             if self.heap_allocation.aux() & AUX_SIDE_BRANDS != 0 {
                 let key = std::ptr::from_ref(&*self) as usize;
-                if let Some(brands) =
-                    SIDE_PRIVATE_BRANDS.with(|side| side.borrow_mut().remove(&key))
-                {
+                if let Some(brands) = side_brand_take(key) {
                     rare.private_brands = brands;
                 }
                 self.heap_allocation
@@ -635,10 +712,7 @@ impl JsObject {
         }
         let rare = self.rare.take().expect("rare checked above");
         if !rare.private_brands.is_empty_runtime() {
-            let key = std::ptr::from_ref(&*self) as usize;
-            SIDE_PRIVATE_BRANDS.with(|side| {
-                side.borrow_mut().insert(key, rare.private_brands);
-            });
+            side_brand_store(std::ptr::from_ref(&*self) as usize, rare.private_brands);
             self.heap_allocation
                 .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
         }
@@ -652,10 +726,7 @@ impl JsObject {
             rare.private_brands.insert(brand);
             return;
         }
-        let key = std::ptr::from_ref(&*self) as usize;
-        SIDE_PRIVATE_BRANDS.with(|side| {
-            side.borrow_mut().entry(key).or_default().insert(brand);
-        });
+        side_brand_insert(std::ptr::from_ref(&*self) as usize, brand);
         self.heap_allocation
             .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
     }
@@ -668,12 +739,7 @@ impl JsObject {
         if self.heap_allocation.aux() & AUX_SIDE_BRANDS == 0 {
             return false;
         }
-        let key = std::ptr::from_ref(self) as usize;
-        SIDE_PRIVATE_BRANDS.with(|side| {
-            side.borrow()
-                .get(&key)
-                .is_some_and(|brands| brands.contains(&brand))
-        })
+        side_brand_contains(std::ptr::from_ref(self) as usize, brand)
     }
 
     fn own_key_enumerable(&self, key: &str) -> bool {
