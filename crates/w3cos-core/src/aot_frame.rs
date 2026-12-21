@@ -534,7 +534,11 @@ fn nest_capture_with<G, S, B>(
     } else if let Some(cell) = bindings.slot(key).cloned() {
         // Immutable captured binding stored by `bind_captures` as a const
         // cell: keep it a const cell in deeper closures too.
-        if !mutable && setters.slot(key).is_some_and(|setter| !setter.is_callable()) {
+        if !mutable
+            && setters
+                .slot(key)
+                .is_some_and(|setter| !setter.is_callable())
+        {
             nest_const_cell(nested, capture_id, cell, weaken);
             return;
         }

@@ -1684,7 +1684,6 @@ impl AotCaptureRef {
         }
     }
 
-    #[inline]
     /// Clone the immutable binding cell of a [`Self::ConstCell`] capture.
     #[inline]
     pub fn clone_const_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
@@ -1838,11 +1837,9 @@ impl PackedCapture {
             PACKED_TAG_NUMBER => {
                 AotCapture::Number(unsafe { Rc::from_raw(addr as *const Cell<Option<f64>>) })
             }
-            PACKED_TAG_CONST_CELL => {
-                AotCapture::ConstCell(unsafe {
-                    Rc::from_raw(addr as *const RefCell<(Value, bool)>)
-                })
-            }
+            PACKED_TAG_CONST_CELL => AotCapture::ConstCell(unsafe {
+                Rc::from_raw(addr as *const RefCell<(Value, bool)>)
+            }),
             PACKED_TAG_ACCESSORS => {
                 let rc = unsafe { Rc::from_raw(addr as *const (Value, Value)) };
                 match Rc::try_unwrap(rc) {
@@ -1901,9 +1898,7 @@ impl Drop for PackedCapture {
             match self.tag() {
                 PACKED_TAG_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
                 PACKED_TAG_NUMBER => drop(Rc::from_raw(addr as *const Cell<Option<f64>>)),
-                PACKED_TAG_CONST_CELL => {
-                    drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>))
-                }
+                PACKED_TAG_CONST_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
                 PACKED_TAG_ACCESSORS => drop(Rc::from_raw(addr as *const (Value, Value))),
                 _ => unreachable!("invalid PackedCapture tag"),
             }
@@ -9058,10 +9053,10 @@ pub(crate) mod leak_edges {
                     ids.sort_unstable();
                     for id in ids {
                         match captures.get_ref(&id).expect("capture id") {
-                            AotCaptureRef::Cell(cell_ptr) => {
+                            AotCaptureRef::Cell(cell_ptr) | AotCaptureRef::ConstCell(cell_ptr) => {
                                 let cell = captures
                                     .get_ref(&id)
-                                    .and_then(|c| c.clone_cell())
+                                    .and_then(|c| c.clone_cell().or_else(|| c.clone_const_cell()))
                                     .expect("cell");
                                 out.push((
                                     format!("capture#{id}"),
