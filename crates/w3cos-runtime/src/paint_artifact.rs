@@ -1589,8 +1589,8 @@ thread_local! {
 /// `W3COS_LINE_START_TRIM_MEMO`: hoist `Display::Inline` and lazily memoize
 /// `inline_line_start` per fragment run (plus last resolved block ancestor
 /// across runs) inside [`PaintArtifact::text_slots`].
-/// `0` / `false` / unset (default) runs the unmemoized baseline;
-/// `1` / `true` enables memoization; `verify` runs both and reports any
+/// On by default (unset or unparsed); `0` / `false` runs the unmemoized
+/// baseline; `1` / `true` enables memoization; `verify` runs both and reports any
 /// difference (`[line-start-trim-memo-verify]`).
 pub(crate) fn line_start_trim_memo_mode() -> u8 {
     #[cfg(test)]
@@ -1600,9 +1600,9 @@ pub(crate) fn line_start_trim_memo_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_LINE_START_TRIM_MEMO").as_deref() {
-            Ok("1") | Ok("true") => 1,
+            Ok("0") | Ok("false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
