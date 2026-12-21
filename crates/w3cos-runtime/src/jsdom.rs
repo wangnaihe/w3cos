@@ -1832,7 +1832,7 @@ fn fast_create_element(object: &Value, tag: &str) -> Value {
 
 fn fast_create_text(object: &Value, text: &str) -> Value {
     if !is_document_value(object) {
-        return object.call_method("createTextNode", vec![Value::string(text)]);
+        return object.call_method("createTextNode", vec![Value::from(text)]);
     }
     dom_handle(dom::create_text_node(text))
 }
@@ -3010,8 +3010,8 @@ fn descendant_text_content(node: u32) -> String {
 
 fn node_text_content(node: u32) -> Value {
     match dom::node_type(node) {
-        1 | 11 => Value::string(&descendant_text_content(node)),
-        3 | 4 | 7 | 8 => Value::string(&dom::get_text_content(node).unwrap_or_default()),
+        1 | 11 => Value::from(descendant_text_content(node)),
+        3 | 4 | 7 | 8 => Value::from(dom::get_text_content(node).unwrap_or_default()),
         _ => Value::Null,
     }
 }

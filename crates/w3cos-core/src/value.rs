@@ -2279,14 +2279,49 @@ pub type AotFactory = fn(Value, &[Value], &AotCaptureMap) -> Value;
 /// `name` / `length` of AOT functions, keyed by factory. Generated code
 /// registers each factory once (behind a `Once`), so creating a closure stays
 /// allocation-free and the metadata is only consulted when read.
-/// One registered factory. 32 bytes, the same as a `HashMap` entry,
-/// and stored in a plain `Vec` that is sorted lazily, so there is no bucket
-/// table, control bytes or power-of-two capacity slack after a lookup.
+/// One registered factory, packed into 24 bytes (down from 32) and stored in
+/// a plain `Vec` that is sorted lazily, so there is no bucket table, control
+/// bytes, or power-of-two capacity slack after a lookup.
 struct AotFunctionMetaEntry {
     factory: usize,
-    name: &'static str,
-    length: u32,
-    constructor: bool,
+    name_ptr: *const u8,
+    name_len: u32,
+    /// Low 31 bits: `length`; high bit (`1 << 31`): `constructor`.
+    length_and_ctor: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<AotFunctionMetaEntry>() == 24);
+
+// Safety: `name_ptr` always points to a `&'static str` slice.
+unsafe impl Send for AotFunctionMetaEntry {}
+
+impl AotFunctionMetaEntry {
+    const CTOR_BIT: u32 = 1 << 31;
+
+    fn new(factory: AotFactory, name: &'static str, length: u32, constructor: bool) -> Self {
+        let len = u32::try_from(name.len()).expect("AOT function name exceeds u32::MAX");
+        let length_and_ctor =
+            (length & !Self::CTOR_BIT) | if constructor { Self::CTOR_BIT } else { 0 };
+        Self {
+            factory: factory as usize,
+            name_ptr: name.as_ptr(),
+            name_len: len,
+            length_and_ctor,
+        }
+    }
+
+    fn unpack(&self) -> (&'static str, u32, bool) {
+        // Safety: constructed from `&'static str` in `Self::new`.
+        let name = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                self.name_ptr,
+                self.name_len as usize,
+            ))
+        };
+        let length = self.length_and_ctor & !Self::CTOR_BIT;
+        let constructor = (self.length_and_ctor & Self::CTOR_BIT) != 0;
+        (name, length, constructor)
+    }
 }
 
 #[derive(Default)]
@@ -2303,12 +2338,12 @@ impl AotFunctionMetaTable {
         length: u32,
         constructor: bool,
     ) {
-        self.entries.push(AotFunctionMetaEntry {
-            factory: factory as usize,
+        self.entries.push(AotFunctionMetaEntry::new(
+            factory,
             name,
             length,
             constructor,
-        });
+        ));
         self.sorted = false;
     }
 
@@ -2325,10 +2360,7 @@ impl AotFunctionMetaTable {
         self.entries
             .binary_search_by_key(&key, |entry| entry.factory)
             .ok()
-            .map(|index| {
-                let entry = &self.entries[index];
-                (entry.name, entry.length, entry.constructor)
-            })
+            .map(|index| self.entries[index].unpack())
     }
 }
 
@@ -5788,6 +5820,9 @@ fn array_call_method(
 
 impl From<&str> for Value {
     fn from(value: &str) -> Self {
+        if value.len() >= LONG_STRING_HEAP_BYTES {
+            return Value::from_js_string(JsString::heap(value));
+        }
         Value::from_js_string(JsString::intern(value))
     }
 }
