@@ -6,28 +6,27 @@ fn edge_aligned_cell_image_reserves_the_containing_line_strut() {
     for alignment in [WAlignSelf::Center, WAlignSelf::FlexEnd] {
         for image_alignment in [WAlignSelf::FlexStart, WAlignSelf::FlexEnd] {
             for extra in [0.0, 20.0] {
-                let mut style = Style {
-                    display: WDisplay::TableCell,
-                    align_self: alignment,
-                    font_family: Some("Ahem".into()),
-                    font_size: 20.0,
-                    line_height: 1.1,
-                    line_height_is_normal: false,
-                    ..Style::default()
+                let mut style = {
+                    let mut __style = Style::default();
+                    __style.display = WDisplay::TableCell;
+                    __style.set_align_self(alignment);
+                    __style.font_family = Some("Ahem".into());
+                    __style.font_size = 20.0;
+                    __style.line_height = 1.1;
+                    __style.set_line_height_is_normal(false);
+                    __style
                 };
                 style.padding.bottom = WSpacing::Px(20.0);
                 let cell = Component::row(
                     style.clone(),
-                    vec![Component::image(
-                        "cell-image-strut.png",
-                        Style {
-                            display: WDisplay::InlineBlock,
-                            align_self: image_alignment,
-                            width: WDim::Px(20.0),
-                            height: WDim::Px(20.0),
-                            ..style.clone()
-                        },
-                    )],
+                    vec![Component::image("cell-image-strut.png", {
+                        let mut __style = style.clone();
+                        __style.display = WDisplay::InlineBlock;
+                        __style.set_align_self(image_alignment);
+                        __style.width = WDim::Px(20.0);
+                        __style.height = WDim::Px(20.0);
+                        __style
+                    })],
                 );
                 let image_top = if image_alignment == WAlignSelf::FlexStart {
                     64.0
@@ -76,20 +75,22 @@ fn edge_aligned_cell_image_reserves_the_containing_line_strut() {
 
 #[test]
 fn wrapped_atomic_line_projects_preceding_text_only_line() {
-    let text_style = Style {
-        display: WDisplay::Inline,
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..Style::default()
+    let text_style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let mut host = Style {
-        display: WDisplay::Flex,
-        width: WDim::Px(100.0),
-        ..text_style.clone()
+    let mut host = {
+        let mut __style = text_style.clone();
+        __style.display = WDisplay::Flex;
+        __style.width = WDim::Px(100.0);
+        __style
     };
-    host.custom_properties
+    host.custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-inline-formatting-context".into(),
@@ -102,11 +103,12 @@ fn wrapped_atomic_line_projects_preceding_text_only_line() {
             Component::text("XX", text_style.clone()),
             Component::text("X", text_style.clone()),
             Component::boxed(
-                Style {
-                    display: WDisplay::InlineBlock,
-                    width: WDim::Px(20.0),
-                    height: WDim::Px(30.0),
-                    ..text_style
+                {
+                    let mut __style = text_style;
+                    __style.display = WDisplay::InlineBlock;
+                    __style.width = WDim::Px(20.0);
+                    __style.height = WDim::Px(30.0);
+                    __style
                 },
                 vec![],
             ),
@@ -168,47 +170,50 @@ fn wrapped_atomic_line_projects_preceding_text_only_line() {
 
 #[test]
 fn image_only_cells_share_content_baseline_and_reserve_descent() {
-    let style = Style {
-        font_family: Some("serif".into()),
-        font_size: 16.0,
-        line_height: 1.375,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.font_family = Some("serif".into());
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style
     };
     let image = |display| {
-        Component::image(
-            "table-baseline-image-fixture.png",
-            Style {
-                display,
-                width: WDim::Px(15.0),
-                height: WDim::Px(15.0),
-                ..style.clone()
-            },
-        )
+        Component::image("table-baseline-image-fixture.png", {
+            let mut __style = style.clone();
+            __style.display = display;
+            __style.width = WDim::Px(15.0);
+            __style.height = WDim::Px(15.0);
+            __style
+        })
     };
     let table = Component::row(
-        Style {
-            display: WDisplay::Table,
-            ..style.clone()
+        {
+            let mut __style = style.clone();
+            __style.display = WDisplay::Table;
+            __style
         },
         vec![Component::row(
-            Style {
-                display: WDisplay::TableRow,
-                ..style.clone()
+            {
+                let mut __style = style.clone();
+                __style.display = WDisplay::TableRow;
+                __style
             },
             vec![
                 Component::boxed(
-                    Style {
-                        display: WDisplay::TableCell,
-                        width: WDim::Px(80.0),
-                        ..style.clone()
+                    {
+                        let mut __style = style.clone();
+                        __style.display = WDisplay::TableCell;
+                        __style.width = WDim::Px(80.0);
+                        __style
                     },
                     vec![image(WDisplay::Block), image(WDisplay::Block)],
                 ),
                 Component::boxed(
-                    Style {
-                        display: WDisplay::TableCell,
-                        width: WDim::Px(15.0),
-                        ..style.clone()
+                    {
+                        let mut __style = style.clone();
+                        __style.display = WDisplay::TableCell;
+                        __style.width = WDim::Px(15.0);
+                        __style
                     },
                     vec![image(WDisplay::InlineBlock)],
                 ),
@@ -249,32 +254,30 @@ fn image_only_cells_share_content_baseline_and_reserve_descent() {
 
 #[test]
 fn replaced_cell_baseline_keeps_relative_paint_offset() {
-    let style = Style {
-        display: WDisplay::TableCell,
-        font_size: 16.0,
-        line_height: 1.375,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::TableCell;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style
     };
-    let block = Component::image(
-        "block-baseline-fixture.png",
-        Style {
-            display: WDisplay::Block,
-            ..style.clone()
-        },
-    );
-    let relative = Component::image(
-        "relative-baseline-fixture.png",
-        Style {
-            display: WDisplay::InlineBlock,
-            position: WPos::Relative,
-            top: WDim::Px(3.0),
-            ..style.clone()
-        },
-    );
+    let block = Component::image("block-baseline-fixture.png", {
+        let mut __style = style.clone();
+        __style.display = WDisplay::Block;
+        __style
+    });
+    let relative = Component::image("relative-baseline-fixture.png", {
+        let mut __style = style.clone();
+        __style.display = WDisplay::InlineBlock;
+        __style.position = WPos::Relative;
+        __style.set_top(WDim::Px(3.0));
+        __style
+    });
     let row = Component::row(
-        Style {
-            display: WDisplay::TableRow,
-            ..style.clone()
+        {
+            let mut __style = style.clone();
+            __style.display = WDisplay::TableRow;
+            __style
         },
         vec![
             Component::boxed(style.clone(), vec![block]),
@@ -323,30 +326,31 @@ fn block_replaced_image_in_cell_keeps_intrinsic_width() {
     )
     .unwrap();
     let cell = Component::boxed(
-        Style {
-            display: WDisplay::TableCell,
-            width: WDim::Px(80.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::TableCell;
+            __style.width = WDim::Px(80.0);
+            __style
         },
-        vec![Component::image(
-            source,
-            Style {
-                display: WDisplay::Block,
-                ..Style::default()
-            },
-        )],
+        vec![Component::image(source, {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Block;
+            __style
+        })],
     );
     let row = Component::row(
-        Style {
-            display: WDisplay::TableRow,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::TableRow;
+            __style
         },
         vec![cell],
     );
     let table = Component::row(
-        Style {
-            display: WDisplay::Table,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Table;
+            __style
         },
         vec![row],
     );
@@ -358,21 +362,20 @@ fn block_replaced_image_in_cell_keeps_intrinsic_width() {
 
 #[test]
 fn sole_cell_image_uses_font_strut_baseline() {
-    let style = Style {
-        display: WDisplay::TableCell,
-        font_size: 16.0,
-        line_height: 1.375,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::TableCell;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style
     };
     let root = Component::row(
         style.clone(),
-        vec![Component::image(
-            "baseline-fixture.png",
-            Style {
-                display: WDisplay::InlineBlock,
-                ..style.clone()
-            },
-        )],
+        vec![Component::image("baseline-fixture.png", {
+            let mut __style = style.clone();
+            __style.display = WDisplay::InlineBlock;
+            __style
+        })],
     );
     let mut layouts = vec![
         (
@@ -405,20 +408,19 @@ fn sole_cell_image_uses_font_strut_baseline() {
 
 #[test]
 fn sole_cell_image_preserves_explicit_top_alignment() {
-    let style = Style {
-        display: WDisplay::TableCell,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::TableCell;
+        __style
     };
     let root = Component::row(
         style.clone(),
-        vec![Component::image(
-            "top-fixture.png",
-            Style {
-                display: WDisplay::InlineBlock,
-                align_self: WAlignSelf::FlexStart,
-                ..style
-            },
-        )],
+        vec![Component::image("top-fixture.png", {
+            let mut __style = style;
+            __style.display = WDisplay::InlineBlock;
+            __style.set_align_self(WAlignSelf::FlexStart);
+            __style
+        })],
     );
     let mut layouts = vec![
         (

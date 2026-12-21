@@ -18,7 +18,7 @@ pub(super) fn draw(
     ink: Option<Rect>,
     draw_glyphs: impl Fn(&Canvas, &Paint),
 ) {
-    let Some([r, g, b, a]) = style.color_rgba else {
+    let Some([r, g, b, a]) = style.color_rgba() else {
         draw_glyphs(canvas, paint);
         return;
     };
@@ -120,10 +120,11 @@ mod tests {
     use super::*;
 
     fn style() -> Style {
-        Style {
-            color: w3cos_std::Color::rgb(77, 128, 179),
-            color_rgba: Some([0.3, 0.5, 0.7, 1.0]),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::Color::rgb(77, 128, 179);
+            __style.set_color_rgba(Some([0.3, 0.5, 0.7, 1.0]));
+            __style
         }
     }
 
@@ -215,14 +216,15 @@ mod tests {
     fn byte_exact_and_stale_foregrounds_keep_original_paint_path() {
         let mut surface = skia_safe::surfaces::raster_n32_premul((24, 24)).unwrap();
         for mut style in [
-            Style {
-                color: w3cos_std::Color::rgb(77, 128, 179),
-                color_rgba: Some([77.0 / 255.0, 128.0 / 255.0, 179.0 / 255.0, 1.0]),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.color = w3cos_std::Color::rgb(77, 128, 179);
+                __style.set_color_rgba(Some([77.0 / 255.0, 128.0 / 255.0, 179.0 / 255.0, 1.0]));
+                __style
             },
             style(),
         ] {
-            if style.color_rgba == Some([0.3, 0.5, 0.7, 1.0]) {
+            if style.color_rgba() == Some([0.3, 0.5, 0.7, 1.0]) {
                 style.color = w3cos_std::Color::BLACK;
             }
             let paint = super::super::text_color_paint(&style, 0.5);

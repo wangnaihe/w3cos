@@ -689,7 +689,7 @@ fn balanced_wrap_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, w3cos_std::style::
             if !matches!(style.display, Display::Flex) {
                 return None;
             }
-            let properties = style.custom_properties.as_ref()?;
+            let properties = style.custom_properties().as_ref()?;
             // A `-webkit-box` is a legacy flex box that ignores `flex-wrap`.
             if properties
                 .get("--w3cos-internal-unrecognized-display")
@@ -712,8 +712,8 @@ fn balanced_wrap_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, w3cos_std::style::
                 return None;
             }
             let mut style = style.clone();
-            style.flex_wrap = wrap;
-            if let Some(properties) = style.custom_properties.as_mut() {
+            style.set_flex_wrap(wrap);
+            if let Some(properties) = style.custom_properties_mut().as_mut() {
                 properties.remove("--w3cos-internal-unrecognized-flex-wrap");
                 properties.insert(flex::BALANCE_MARKER.to_string(), "1".to_string());
             }
@@ -738,14 +738,14 @@ fn layout_logical(
     // declared style stays what the legacy engine reads.
     let logical_entry = |index: usize| -> Option<(usize, w3cos_std::style::Style)> {
         let node = &flat[index];
-        let overrides = node.style.logical_overrides.as_ref()?;
+        let overrides = node.style.logical_overrides().as_ref()?;
         let mut style = node.style.clone();
         overrides.apply(&mut style);
         Some((index, style))
     };
     let logical: Vec<(usize, w3cos_std::style::Style)> =
         match box_scan::retained(box_scan::Scan::Logical, flat, |index| {
-            flat[index].style.logical_overrides.is_some()
+            flat[index].style.logical_overrides().is_some()
         }) {
             Some(hits) => hits.into_iter().filter_map(logical_entry).collect(),
             None => (0..flat.len()).filter_map(logical_entry).collect(),
@@ -845,7 +845,7 @@ fn layout_with_run_in(
     // Both read only boxes in a vertical writing mode: a tree without one
     // has nothing to transpose (box-tree mode keeps that set).
     let no_vertical = box_scan::retained(box_scan::Scan::Vertical, base, |index| {
-        !base[index].style.writing_mode.is_horizontal()
+        !base[index].style.writing_mode().is_horizontal()
     })
     .is_some_and(|hits| hits.is_empty());
     let mut vertical = if no_vertical {
@@ -900,17 +900,17 @@ fn layout_flat_with_text(
                 "[layout-ng tree] #{i} end={} {kind} disp={:?} ws={:?} fs={} lh={:?} ff={:?} h={:?} minh={:?} m=({:?},{:?}) p=({:?},{:?}) markers={:?}",
                 node.subtree_end,
                 s.display,
-                s.white_space,
+                s.white_space(),
                 s.font_size,
                 s.line_height,
                 s.font_family,
                 s.height,
-                s.min_height,
+                s.min_height(),
                 s.margin.top,
                 s.margin.bottom,
                 s.padding.top,
                 s.padding.bottom,
-                s.custom_properties.as_ref().map(|p| p
+                s.custom_properties().as_ref().map(|p| p
                     .keys()
                     .filter(|k| k.starts_with("--w3cos-internal"))
                     .collect::<Vec<_>>())
@@ -966,7 +966,7 @@ fn layout_flat_with_text(
             );
             !line_box
                 || style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(|p| p.contains_key("--w3cos-internal-bidi-logical-order"))
         }) {
@@ -1106,7 +1106,7 @@ fn flatten_own(
             let mut text = content.to_string();
             // (The line's collapsible trailing space goes before the ellipsis.)
             let keep_spaces =
-                flat[fragment.index].style.white_space == w3cos_std::style::WhiteSpace::Pre;
+                flat[fragment.index].style.white_space() == w3cos_std::style::WhiteSpace::Pre;
             text.truncate(
                 text.trim_end_matches(|c| {
                     matches!(c, '\n' | '\u{2028}') || (c == ' ' && !keep_spaces)

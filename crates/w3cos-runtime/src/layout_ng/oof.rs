@@ -92,8 +92,8 @@ pub(super) fn relative_offset(style: &Style, space: &ConstraintSpace) -> (f32, f
     let w = space.available_inline;
     let inset =
         |d: Dimension, basis: Option<f32>| super::block::resolve_length(d, basis, style, space);
-    let left = inset(style.left, Some(w));
-    let right = inset(style.right, Some(w));
+    let left = inset(style.left(), Some(w));
+    let right = inset(style.right(), Some(w));
     let dx = match (left, right) {
         (None, None) => 0.0,
         (Some(l), None) => l,
@@ -107,8 +107,8 @@ pub(super) fn relative_offset(style: &Style, space: &ConstraintSpace) -> (f32, f
             }
         }
     };
-    let top = inset(style.top, space.percentage_block);
-    let bottom = inset(style.bottom, space.percentage_block);
+    let top = inset(style.top(), space.percentage_block);
+    let bottom = inset(style.bottom(), space.percentage_block);
     let dy = match (top, bottom) {
         (Some(t), _) => t,
         (None, Some(b)) => -b,
@@ -183,8 +183,8 @@ pub(super) fn layout_out_of_flow(
     let stretch_w = stretch.split(',').any(|t| t == "w");
     let stretch_h = stretch.split(',').any(|t| t == "h");
     // CSS2 10.3.7.
-    let mut left = length(style.left, w, style, &space);
-    let mut right = length(style.right, w, style, &space);
+    let mut left = length(style.left(), w, style, &space);
+    let mut right = length(style.right(), w, style, &space);
     let static_inline = candidate.static_inline - cb.x;
     // A centred static position gives the box the room the nearer side of
     // the point leaves; its margin box is centred on the point below.
@@ -208,14 +208,14 @@ pub(super) fn layout_out_of_flow(
             }
         }
     }
-    let content_w = |v: f32| match style.box_sizing {
+    let content_w = |v: f32| match style.box_sizing() {
         BoxSizing::BorderBox => (v - edges_h).max(0.0),
         BoxSizing::ContentBox => v,
     };
     // A block size that does not depend on the inline size
     // (specified, or stretched between both insets, CSS2
     // 10.6.4) is definite for the content (CSS Flexbox §9.8).
-    let content_h = |v: f32| match style.box_sizing {
+    let content_h = |v: f32| match style.box_sizing() {
         BoxSizing::BorderBox => (v - edges_v).max(0.0),
         BoxSizing::ContentBox => v,
     };
@@ -225,8 +225,8 @@ pub(super) fn layout_out_of_flow(
             if stretch_h {
                 // Both insets resolve below; here only whether the block
                 // size is definite for the content.
-                let top = length(style.top, h, style, &space).unwrap_or(0.0);
-                let bottom = length(style.bottom, h, style, &space).unwrap_or(0.0);
+                let top = length(style.top(), h, style, &space).unwrap_or(0.0);
+                let bottom = length(style.bottom(), h, style, &space).unwrap_or(0.0);
                 return Some(
                     content_h(h - top - bottom - mt.unwrap_or(0.0) - mb.unwrap_or(0.0)).max(0.0),
                 );
@@ -234,8 +234,8 @@ pub(super) fn layout_out_of_flow(
             if content_height_keyword(style) {
                 return None;
             }
-            let top = length(style.top, h, style, &space)?;
-            let bottom = length(style.bottom, h, style, &space)?;
+            let top = length(style.top(), h, style, &space)?;
+            let bottom = length(style.bottom(), h, style, &space)?;
             Some((h - top - bottom - mt.unwrap_or(0.0) - mb.unwrap_or(0.0) - edges_v).max(0.0))
         });
     // A replaced box has no shrink-to-fit width and is not stretched between
@@ -243,15 +243,15 @@ pub(super) fn layout_out_of_flow(
     // its ratio), CSS 2.1 10.3.8 and 10.6.5 (Blink ComputeReplacedSize).
     // `stretch` fills the space between the insets and margins.
     let replaced_dims = if super::block::is_replaced(flat[index].kind) {
-        let top = length(style.top, h, style, &space);
-        let bottom = length(style.bottom, h, style, &space);
+        let top = length(style.top(), h, style, &space);
+        let bottom = length(style.bottom(), h, style, &space);
         let top = if top.is_none() && bottom.is_none() {
             Some(candidate.static_block - cb.y)
         } else {
             top
         };
         let mut sized = style.clone();
-        let border_box = |avail: f32, edges: f32| match style.box_sizing {
+        let border_box = |avail: f32, edges: f32| match style.box_sizing() {
             BoxSizing::BorderBox => avail.max(0.0),
             BoxSizing::ContentBox => (avail - edges).max(0.0),
         };
@@ -365,7 +365,7 @@ pub(super) fn layout_out_of_flow(
         && !stretch_w
         && !stretch_h
         && centered_inline.is_none()
-        && style.writing_mode == WritingMode::HorizontalTb
+        && style.writing_mode() == WritingMode::HorizontalTb
         && !content_height_keyword(style)
         && width_keyword.is_none()
         && super::block::marker(style, super::block::WIDTH_KEYWORD).is_none()
@@ -379,8 +379,8 @@ pub(super) fn layout_out_of_flow(
     let mut floor_height = false;
     let width = match ratio {
         Some(r) => {
-            let max_h = length(style.max_height, h, style, &space).map(content_h);
-            let min_h = length(style.min_height, h, style, &space).map(content_h);
+            let max_h = length(style.max_height(), h, style, &space).map(content_h);
+            let min_h = length(style.min_height(), h, style, &space).map(content_h);
             let clamp_h = |mut v: f32| {
                 if let Some(max) = max_h {
                     v = v.min(max);
@@ -392,8 +392,8 @@ pub(super) fn layout_out_of_flow(
             };
             let specified_height = length(style.height, h, style, &space).map(content_h);
             let specified_width = length(style.width, w, style, &space).is_some();
-            let top_inset = length(style.top, h, style, &space);
-            let bottom_inset = length(style.bottom, h, style, &space);
+            let top_inset = length(style.top(), h, style, &space);
+            let bottom_inset = length(style.bottom(), h, style, &space);
             if specified_width {
                 if specified_height.is_none() {
                     ratio_height = Some(clamp_h(r.block_from_inline(width)));
@@ -402,7 +402,7 @@ pub(super) fn layout_out_of_flow(
                 width
             } else if let Some(height) = specified_height {
                 let mut inline = r.inline_from_block(clamp_h(height));
-                if style.min_width == Dimension::Auto && !non_visible_overflow(style) {
+                if style.min_width() == Dimension::Auto && !non_visible_overflow(style) {
                     let sizes =
                         intrinsic_sizes_at(flat, index, &space, block).why("oof-intrinsic")?;
                     let min = sizes.min.or_else(|| super::bail("oof-ratio-min"))?;
@@ -497,8 +497,8 @@ pub(super) fn layout_out_of_flow(
     };
 
     // CSS2 10.6.4.
-    let mut top = length(style.top, h, style, &space);
-    let bottom = length(style.bottom, h, style, &space);
+    let mut top = length(style.top(), h, style, &space);
+    let bottom = length(style.bottom(), h, style, &space);
     let mut bottom = bottom;
     let mut centered_block = None;
     if top.is_none() && bottom.is_none() {
@@ -509,7 +509,7 @@ pub(super) fn layout_out_of_flow(
             Anchor::Auto | Anchor::Start => top = Some(at),
         }
     }
-    let content_h = |v: f32| match style.box_sizing {
+    let content_h = |v: f32| match style.box_sizing() {
         BoxSizing::BorderBox => (v - edges_v).max(0.0),
         BoxSizing::ContentBox => v,
     };
@@ -541,7 +541,7 @@ pub(super) fn layout_out_of_flow(
         None => specified_h.or(stretched),
     };
     if let Some(mut ratio_h) = ratio_height {
-        if floor_height && style.min_height == Dimension::Auto && !non_visible_overflow(style) {
+        if floor_height && style.min_height() == Dimension::Auto && !non_visible_overflow(style) {
             let auto = layout_block_sized(flat, index, &space, true, Some((width, None)))
                 .why("oof-layout")?;
             ratio_h = ratio_h.max((auto.fragment.height - edges_v).max(0.0));
@@ -655,9 +655,9 @@ pub(super) fn fixed_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'stat
     let mut ancestor = flat[index].parent;
     while let Some(a) = ancestor {
         let s = flat[a].style;
-        if s.transform != w3cos_std::style::Transform2D::IDENTITY
-            || s.will_change.transform
-            || s.filter.is_some()
+        if s.transform() != w3cos_std::style::Transform2D::IDENTITY
+            || s.will_change().transform
+            || s.filter().is_some()
         {
             return Some("position:fixed-containing-block");
         }
@@ -677,5 +677,5 @@ fn content_height_keyword(style: &Style) -> bool {
 }
 
 pub(super) fn direction_rtl(style: &Style) -> bool {
-    style.direction == TextDirection::Rtl
+    style.direction() == TextDirection::Rtl
 }

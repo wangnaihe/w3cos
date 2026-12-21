@@ -311,12 +311,12 @@ impl Component {
 
     #[doc(hidden)]
     pub fn row_shared(mut style: ComponentStyle, children: Vec<Component>) -> Self {
-        let flex_direction = match style.flex_direction {
+        let flex_direction = match style.flex_direction() {
             crate::style::FlexDirection::RowReverse => crate::style::FlexDirection::RowReverse,
             _ => crate::style::FlexDirection::Row,
         };
-        if style.flex_direction != flex_direction {
-            style.flex_direction = flex_direction;
+        if style.flex_direction() != flex_direction {
+            style.set_flex_direction(flex_direction);
         }
         Self {
             kind: ComponentKind::Row,
@@ -600,25 +600,26 @@ mod tests {
     #[test]
     fn row_component_preserves_an_explicit_reverse_axis() {
         let row = Component::row(
-            Style {
-                flex_direction: FlexDirection::RowReverse,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_flex_direction(FlexDirection::RowReverse);
+                __style
             },
             vec![],
         );
 
-        assert_eq!(row.style.flex_direction, FlexDirection::RowReverse);
+        assert_eq!(row.style.flex_direction(), FlexDirection::RowReverse);
     }
 
     #[test]
     fn component_style_detaches_before_mutating_a_shared_style() {
         let shared = ComponentStyle::from(Style::default());
-        let original_direction = shared.flex_direction;
+        let original_direction = shared.flex_direction();
         let mut local = shared.clone();
-        local.flex_direction = FlexDirection::RowReverse;
+        local.set_flex_direction(FlexDirection::RowReverse);
 
-        assert_eq!(shared.flex_direction, original_direction);
-        assert_eq!(local.flex_direction, FlexDirection::RowReverse);
+        assert_eq!(shared.flex_direction(), original_direction);
+        assert_eq!(local.flex_direction(), FlexDirection::RowReverse);
     }
 
     #[test]
@@ -629,32 +630,39 @@ mod tests {
 
     #[test]
     fn shared_row_constructor_accepts_component_style_without_eager_conversion() {
-        let shared = ComponentStyle::from(Style {
-            flex_direction: FlexDirection::Row,
-            ..Style::default()
+        let shared = ComponentStyle::from({
+            let mut __style = Style::default();
+            __style.set_flex_direction(FlexDirection::Row);
+            __style
         });
         let peer = shared.clone();
         let row = Component::row_shared(shared, vec![]);
 
-        assert_eq!(row.style.flex_direction, FlexDirection::Row);
-        assert_eq!(peer.flex_direction, FlexDirection::Row);
+        assert_eq!(row.style.flex_direction(), FlexDirection::Row);
+        assert_eq!(peer.flex_direction(), FlexDirection::Row);
     }
 
     #[test]
     fn component_style_explicit_access_and_owned_conversion_preserve_values() {
         let mut shared = ComponentStyle::from(Style::default());
-        shared.make_mut().flex_direction = FlexDirection::RowReverse;
-        assert_eq!(shared.as_style().flex_direction, FlexDirection::RowReverse);
+        shared
+            .make_mut()
+            .set_flex_direction(FlexDirection::RowReverse);
+        assert_eq!(
+            shared.as_style().flex_direction(),
+            FlexDirection::RowReverse
+        );
 
         let owned = shared.into_owned();
-        assert_eq!(owned.flex_direction, FlexDirection::RowReverse);
+        assert_eq!(owned.flex_direction(), FlexDirection::RowReverse);
     }
 
     #[test]
     fn component_style_debug_matches_the_inner_style() {
-        let style = Style {
-            flex_direction: FlexDirection::RowReverse,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_flex_direction(FlexDirection::RowReverse);
+            __style
         };
         assert_eq!(
             format!("{style:?}"),
@@ -664,9 +672,10 @@ mod tests {
 
     #[test]
     fn component_style_serde_keeps_the_style_wire_shape() {
-        let style = Style {
-            flex_direction: FlexDirection::RowReverse,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_flex_direction(FlexDirection::RowReverse);
+            __style
         };
         let old_style_json = serde_json::to_value(&style).unwrap();
         let component = Component::column(style.clone(), vec![]);

@@ -9,7 +9,7 @@ const FIXED_BACKGROUND_POSITION: &str = "--w3cos-internal-fixed-background-posit
 /// Snapshot frame geometry before canvas propagation rewrites default origins.
 /// These private paint values are refreshed, not inherited from a prior frame.
 pub(crate) fn annotate_fixed_background_viewport(style: &mut Style, viewport: Option<(f32, f32)>) {
-    if let Some(properties) = style.custom_properties.as_mut() {
+    if let Some(properties) = style.custom_properties_mut().as_mut() {
         properties.remove(FIXED_BACKGROUND_VIEWPORT);
         properties.remove(FIXED_BACKGROUND_POSITION);
     }
@@ -19,7 +19,7 @@ pub(crate) fn annotate_fixed_background_viewport(style: &mut Style, viewport: Op
         return;
     };
     if !style
-        .background_attachment
+        .background_attachment()
         .as_deref()
         .is_some_and(|attachments| {
             attachments
@@ -30,10 +30,12 @@ pub(crate) fn annotate_fixed_background_viewport(style: &mut Style, viewport: Op
         return;
     }
     let position = style
-        .background_position
+        .background_position()
         .clone()
         .unwrap_or_else(|| "0% 0%".into());
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    let properties = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     properties.insert(
         FIXED_BACKGROUND_VIEWPORT.into(),
         format!("{width} {height}"),
@@ -43,7 +45,7 @@ pub(crate) fn annotate_fixed_background_viewport(style: &mut Style, viewport: Op
 
 fn fixed_background_viewport(style: &Style) -> Option<LayoutRect> {
     let value = style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get(FIXED_BACKGROUND_VIEWPORT)?;
     let mut parts = value.split_ascii_whitespace();
@@ -196,7 +198,7 @@ fn raster_background_layers_with_overrides(
     positioning_area: Option<LayoutRect>,
     clip_override: Option<LayoutRect>,
 ) -> Vec<RasterBackgroundLayer> {
-    let Some(images) = style.background_image.as_deref() else {
+    let Some(images) = style.background_image().as_deref() else {
         return Vec::new();
     };
     let image_layers = split_top_level(images, ',');
@@ -229,7 +231,7 @@ fn raster_background_layers_with_overrides(
                 clip_override,
             )?;
             let (repeat_x, repeat_y) = parse_repeat(layer_value(
-                style.background_repeat.as_deref(),
+                style.background_repeat().as_deref(),
                 index,
                 "repeat",
             ));
@@ -270,7 +272,7 @@ fn gradient_background_layers_with_overrides(
     positioning_area: Option<LayoutRect>,
     clip_override: Option<LayoutRect>,
 ) -> Vec<GradientBackgroundLayer> {
-    let Some(images) = style.background_image.as_deref() else {
+    let Some(images) = style.background_image().as_deref() else {
         return Vec::new();
     };
     split_top_level(images, ',')
@@ -436,11 +438,11 @@ fn layer_geometry(
     positioning_override: Option<LayoutRect>,
     clip_override: Option<LayoutRect>,
 ) -> Option<BackgroundGeometry> {
-    let origin = layer_value(style.background_origin.as_deref(), index, "padding-box");
-    let clip_value = layer_value(style.background_clip.as_deref(), index, "border-box");
+    let origin = layer_value(style.background_origin().as_deref(), index, "padding-box");
+    let clip_value = layer_value(style.background_clip().as_deref(), index, "border-box");
     let mut positioning_area = positioning_override
         .unwrap_or_else(|| background_box(style, border_box, parse_box(origin)));
-    let fixed = layer_value(style.background_attachment.as_deref(), index, "scroll")
+    let fixed = layer_value(style.background_attachment().as_deref(), index, "scroll")
         .eq_ignore_ascii_case("fixed");
     let fixed_viewport = fixed.then(|| fixed_background_viewport(style)).flatten();
     if fixed {
@@ -479,7 +481,7 @@ fn layer_geometry(
     {
         return None;
     }
-    let size = layer_value(style.background_size.as_deref(), index, "auto");
+    let size = layer_value(style.background_size().as_deref(), index, "auto");
     let (auto_width, auto_height) = auto_size_axes(size);
     let intrinsic_ratio = intrinsic.and_then(|intrinsic| {
         intrinsic.ratio.or_else(|| {
@@ -493,7 +495,7 @@ fn layer_geometry(
     if width <= 0.0 || height <= 0.0 {
         return None;
     }
-    let repeat = layer_value(style.background_repeat.as_deref(), index, "repeat");
+    let repeat = layer_value(style.background_repeat().as_deref(), index, "repeat");
     let (repeat_x, repeat_y) = parse_repeat(repeat);
     if matches!(repeat_x, Repeat::Round) {
         width = round_tile_size(positioning_area.width, width);
@@ -515,12 +517,12 @@ fn layer_geometry(
     }
     let original_position = fixed_viewport.and_then(|_| {
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()?
             .get(FIXED_BACKGROUND_POSITION)
     });
     let position = layer_value(
-        original_position.or(style.background_position.as_deref()),
+        original_position.or(style.background_position().as_deref()),
         index,
         "0% 0%",
     );
@@ -588,7 +590,7 @@ fn layer_geometry(
 }
 
 fn layer_blend_mode(style: &Style, index: usize) -> BackgroundBlendMode {
-    match layer_value(style.background_blend_mode.as_deref(), index, "normal")
+    match layer_value(style.background_blend_mode().as_deref(), index, "normal")
         .trim()
         .to_ascii_lowercase()
         .as_str()
@@ -631,23 +633,23 @@ fn parse_box(value: &str) -> BoxKind {
 fn background_box(style: &Style, rect: LayoutRect, kind: BoxKind) -> LayoutRect {
     let mut borders = [
         style
-            .border_top_width
-            .unwrap_or(style.border_width)
+            .border_top_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
         style
-            .border_right_width
-            .unwrap_or(style.border_width)
+            .border_right_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
         style
-            .border_bottom_width
-            .unwrap_or(style.border_width)
+            .border_bottom_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
         style
-            .border_left_width
-            .unwrap_or(style.border_width)
+            .border_left_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
     ];
-    if style.border_collapse && style.display == w3cos_std::style::Display::TableCell {
+    if style.border_collapse() && style.display == w3cos_std::style::Display::TableCell {
         // Cell layout uses grid-line centers, so the padding edge is
         // only half a collapsed border inside that rect (not a full border).
         for border in &mut borders {
@@ -682,20 +684,20 @@ fn background_box(style: &Style, rect: LayoutRect, kind: BoxKind) -> LayoutRect 
 fn background_radius(style: &Style, kind: BoxKind) -> f32 {
     let borders = [
         style
-            .border_top_width
-            .unwrap_or(style.border_width)
+            .border_top_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
         style
-            .border_right_width
-            .unwrap_or(style.border_width)
+            .border_right_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
         style
-            .border_bottom_width
-            .unwrap_or(style.border_width)
+            .border_bottom_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
         style
-            .border_left_width
-            .unwrap_or(style.border_width)
+            .border_left_width()
+            .unwrap_or(style.border_width())
             .max(0.0),
     ];
     let padding = style.padding_lengths();
@@ -711,7 +713,7 @@ fn background_radius(style: &Style, kind: BoxKind) -> f32 {
         .into_iter()
         .fold(0.0_f32, f32::max),
     };
-    (style.border_radius - inset).max(0.0)
+    (style.border_radius() - inset).max(0.0)
 }
 
 fn resolve_size(value: &str, area: LayoutRect, intrinsic: Option<IntrinsicSize>) -> (f32, f32) {
@@ -1419,14 +1421,15 @@ mod tests {
 
     #[test]
     fn collapsed_cell_background_origin_uses_centered_inline_borders() {
-        let mut style = Style {
-            display: w3cos_std::style::Display::TableCell,
-            border_collapse: true,
-            border_top_width: Some(4.0),
-            border_right_width: Some(2.0),
-            border_bottom_width: Some(4.0),
-            border_left_width: Some(2.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = w3cos_std::style::Display::TableCell;
+            __style.set_border_collapse(true);
+            __style.set_border_top_width(Some(4.0));
+            __style.set_border_right_width(Some(2.0));
+            __style.set_border_bottom_width(Some(4.0));
+            __style.set_border_left_width(Some(2.0));
+            __style
         };
         let rect = LayoutRect {
             x: 138.0,
@@ -1444,7 +1447,7 @@ mod tests {
                 height: 15.0
             }
         );
-        style.border_left_width = Some(6.0);
+        style.set_border_left_width(Some(6.0));
         assert_eq!(
             background_box(&style, rect, BoxKind::Padding),
             LayoutRect {
@@ -1454,7 +1457,7 @@ mod tests {
                 height: 15.0
             }
         );
-        style.border_collapse = false;
+        style.set_border_collapse(false);
         assert_eq!(
             background_box(&style, rect, BoxKind::Padding),
             LayoutRect {
@@ -1482,12 +1485,13 @@ mod tests {
     fn cover_center_and_no_repeat_produce_one_shared_tile() {
         crate::image_loader::clear_cache();
         install_image("hero.png", 100, 50);
-        let style = Style {
-            background_image: Some("url(hero.png)".to_string()),
-            background_size: Some("cover".to_string()),
-            background_position: Some("center".to_string()),
-            background_repeat: Some("no-repeat".to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(hero.png)".to_string()));
+            __style.set_background_size(Some("cover".to_string()));
+            __style.set_background_position(Some("center".to_string()));
+            __style.set_background_repeat(Some("no-repeat".to_string()));
+            __style
         };
         let layers = raster_background_layers(
             &style,
@@ -1511,12 +1515,13 @@ mod tests {
     fn canvas_negative_em_position_can_move_a_root_tile_to_the_viewport_origin() {
         crate::image_loader::clear_cache();
         install_image("diamond.png", 10, 10);
-        let style = Style {
-            background_image: Some("url(diamond.png)".to_string()),
-            background_position: Some("-2em -2em".to_string()),
-            background_repeat: Some("no-repeat".to_string()),
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(diamond.png)".to_string()));
+            __style.set_background_position(Some("-2em -2em".to_string()));
+            __style.set_background_repeat(Some("no-repeat".to_string()));
+            __style.font_size = 16.0;
+            __style
         };
         let layers = canvas_background_paint_layers(
             &style,
@@ -1546,14 +1551,15 @@ mod tests {
     fn repeat_and_content_clip_use_box_model_edges() {
         crate::image_loader::clear_cache();
         install_image("tile.png", 10, 10);
-        let style = Style {
-            background_image: Some("url(tile.png)".to_string()),
-            background_repeat: Some("repeat".to_string()),
-            background_origin: Some("content-box".to_string()),
-            background_clip: Some("content-box".to_string()),
-            border_width: 2.0,
-            padding: w3cos_std::style::Edges::all(3.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(tile.png)".to_string()));
+            __style.set_background_repeat(Some("repeat".to_string()));
+            __style.set_background_origin(Some("content-box".to_string()));
+            __style.set_background_clip(Some("content-box".to_string()));
+            __style.set_border_width(2.0);
+            __style.padding = w3cos_std::style::Edges::all(3.0);
+            __style
         };
         let layers = raster_background_layers(
             &style,
@@ -1574,13 +1580,14 @@ mod tests {
     fn repeat_extends_from_padding_origin_across_border_clip() {
         crate::image_loader::clear_cache();
         install_image("tile-border.png", 10, 10);
-        let style = Style {
-            background_image: Some("url(tile-border.png)".to_string()),
-            background_repeat: Some("repeat".to_string()),
-            background_origin: Some("padding-box".to_string()),
-            background_clip: Some("border-box".to_string()),
-            border_width: 2.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(tile-border.png)".to_string()));
+            __style.set_background_repeat(Some("repeat".to_string()));
+            __style.set_background_origin(Some("padding-box".to_string()));
+            __style.set_background_clip(Some("border-box".to_string()));
+            __style.set_border_width(2.0);
+            __style
         };
         let layers = raster_background_layers(
             &style,
@@ -1600,11 +1607,12 @@ mod tests {
     fn round_preserves_aspect_ratio_on_the_auto_axis() {
         crate::image_loader::clear_cache();
         install_image("round.png", 30, 10);
-        let style = Style {
-            background_image: Some("url(round.png)".to_string()),
-            background_size: Some("auto".to_string()),
-            background_repeat: Some("round no-repeat".to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(round.png)".to_string()));
+            __style.set_background_size(Some("auto".to_string()));
+            __style.set_background_repeat(Some("round no-repeat".to_string()));
+            __style
         };
         let layers = raster_background_layers(
             &style,
@@ -1735,11 +1743,12 @@ mod tests {
 
     #[test]
     fn content_clip_reduces_shared_corner_radius() {
-        let style = Style {
-            border_radius: 12.0,
-            border_width: 2.0,
-            padding: w3cos_std::style::Edges::all(3.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_radius(12.0);
+            __style.set_border_width(2.0);
+            __style.padding = w3cos_std::style::Edges::all(3.0);
+            __style
         };
         assert_eq!(background_radius(&style, BoxKind::Border), 12.0);
         assert_eq!(background_radius(&style, BoxKind::Padding), 10.0);
@@ -1748,15 +1757,18 @@ mod tests {
 
     #[test]
     fn gradients_share_layer_size_position_repeat_and_clip_geometry() {
-        let style = Style {
-            background_image: Some("linear-gradient(90deg, red 0%, blue 100%)".to_string()),
-            background_size: Some("20px 10px".to_string()),
-            background_position: Some("right 5px bottom 3px".to_string()),
-            background_repeat: Some("no-repeat".to_string()),
-            background_clip: Some("padding-box".to_string()),
-            border_width: 2.0,
-            border_radius: 9.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some(
+                "linear-gradient(90deg, red 0%, blue 100%)".to_string(),
+            ));
+            __style.set_background_size(Some("20px 10px".to_string()));
+            __style.set_background_position(Some("right 5px bottom 3px".to_string()));
+            __style.set_background_repeat(Some("no-repeat".to_string()));
+            __style.set_background_clip(Some("padding-box".to_string()));
+            __style.set_border_width(2.0);
+            __style.set_border_radius(9.0);
+            __style
         };
         let layers = gradient_background_layers(
             &style,
@@ -1780,12 +1792,13 @@ mod tests {
 
     #[test]
     fn layered_gradient_parser_preserves_function_colors_and_normalizes_stops() {
-        let style = Style {
-            background_image: Some(
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some(
                 "radial-gradient(circle at 85% 8%, rgba(22, 119, 255, 0.18), transparent 34%), linear-gradient(160deg, #f7faff 0%, #eef3fb 100%)"
                     .to_string(),
-            ),
-            ..Style::default()
+            ));
+            __style
         };
         let layers = gradient_background_layers(
             &style,
@@ -1837,14 +1850,15 @@ mod tests {
 
     #[test]
     fn repeating_directional_and_shaped_gradients_normalize_once() {
-        let style = Style {
-            background_image: Some(
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some(
                 "repeating-linear-gradient(to right, red 0% 10%, blue 20%), \
                  radial-gradient(circle at right bottom, white, black)"
                     .to_string(),
-            ),
-            background_blend_mode: Some("multiply, screen".to_string()),
-            ..Style::default()
+            ));
+            __style.set_background_blend_mode(Some("multiply, screen".to_string()));
+            __style
         };
         let layers = gradient_background_layers(
             &style,
@@ -1899,14 +1913,15 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: Style {
-                    border_width: 3.0,
-                    background_image: Some("linear-gradient(red, blue)".into()),
-                    background_size: Some("17px 17px".into()),
-                    background_repeat: Some("no-repeat".into()),
-                    background_position: Some("50% 50%".into()),
-                    background_attachment: Some("fixed".into()),
-                    ..Style::default()
+                style: {
+                    let mut __style = Style::default();
+                    __style.set_border_width(3.0);
+                    __style.set_background_image(Some("linear-gradient(red, blue)".into()));
+                    __style.set_background_size(Some("17px 17px".into()));
+                    __style.set_background_repeat(Some("no-repeat".into()));
+                    __style.set_background_position(Some("50% 50%".into()));
+                    __style.set_background_attachment(Some("fixed".into()));
+                    __style
                 },
                 parent: Some(0),
                 sticky_counter_signal: None,
@@ -1938,12 +1953,13 @@ mod tests {
 
     #[test]
     fn fixed_attachment_anchors_tile_phase_to_viewport_origin() {
-        let style = Style {
-            background_image: Some("linear-gradient(red, blue)".to_string()),
-            background_size: Some("20px 20px".to_string()),
-            background_repeat: Some("repeat".to_string()),
-            background_attachment: Some("fixed".to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("linear-gradient(red, blue)".to_string()));
+            __style.set_background_size(Some("20px 20px".to_string()));
+            __style.set_background_repeat(Some("repeat".to_string()));
+            __style.set_background_attachment(Some("fixed".to_string()));
+            __style
         };
         let layers = gradient_background_layers(
             &style,
@@ -1971,9 +1987,10 @@ mod tests {
             width: 100.0,
             height: 80.0,
         };
-        let style = Style {
-            background_image: Some("url(margin-collapse-tile.png)".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(margin-collapse-tile.png)".into()));
+            __style
         };
         let layers = raster_background_layers(&style, rect);
         let tile = layers[0].tiles[0];
@@ -1990,9 +2007,10 @@ mod tests {
 
         install_image("two-tile-repeat.png", 50, 80);
         let repeated = raster_background_layers(
-            &Style {
-                background_image: Some("url(two-tile-repeat.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(two-tile-repeat.png)".into()));
+                __style
             },
             rect,
         );

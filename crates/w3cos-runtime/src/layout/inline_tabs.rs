@@ -6,8 +6,8 @@ use w3cos_std::{Component, ComponentKind};
 /// atomic inlines. The returned content advances are shared by intrinsic
 /// sizing and the Taffy child constraints, not a paint-only correction.
 pub(super) fn advances(component: &Component) -> Option<Vec<Option<f32>>> {
-    if component.style.white_space != WhiteSpace::Pre
-        || component.style.direction != TextDirection::Ltr
+    if component.style.white_space() != WhiteSpace::Pre
+        || component.style.direction() != TextDirection::Ltr
         || !component.children.iter().any(|child|
             matches!(&child.kind, ComponentKind::Text { content } if content.contains('\t'))) {
         return None;
@@ -27,23 +27,23 @@ pub(super) fn advances(component: &Component) -> Option<Vec<Option<f32>>> {
         let plain_text = child.children.is_empty() && style.display == Display::Inline;
         if let ComponentKind::Text { content } = &child.kind {
             if !plain_text
-                || style.white_space != WhiteSpace::Pre
+                || style.white_space() != WhiteSpace::Pre
                 || content.contains(['\n', '\r', '\u{2028}'])
             {
                 return None;
             }
             if content.contains('\t') {
-                if style.white_space != WhiteSpace::Pre
+                if style.white_space() != WhiteSpace::Pre
                     || style.width != Dimension::Auto
-                    || style.min_width != Dimension::Auto
-                    || style.max_width != Dimension::Auto
+                    || style.min_width() != Dimension::Auto
+                    || style.max_width() != Dimension::Auto
                 {
                     return None;
                 }
                 let padding = style.padding_lengths();
                 let margin = style.margin_lengths();
-                let left_border = style.border_left_width.unwrap_or(style.border_width);
-                let right_border = style.border_right_width.unwrap_or(style.border_width);
+                let left_border = style.border_left_width().unwrap_or(style.border_width());
+                let right_border = style.border_right_width().unwrap_or(style.border_width());
                 let offset = cursor + margin.left + left_border + padding.left;
                 let advance = crate::render_skia::preserved_tab_advance_in_block(
                     content,
@@ -53,7 +53,7 @@ pub(super) fn advances(component: &Component) -> Option<Vec<Option<f32>>> {
                 )?;
                 widths[index] = Some(
                     advance
-                        + if style.box_sizing == w3cos_std::style::BoxSizing::BorderBox {
+                        + if style.box_sizing() == w3cos_std::style::BoxSizing::BorderBox {
                             padding.left + padding.right
                         } else {
                             0.0
@@ -85,26 +85,31 @@ mod tests {
     use w3cos_std::Style;
 
     fn line() -> Component {
-        let text_style = Style {
-            display: WDisplay::Inline,
-            white_space: WWhiteSpace::Pre,
-            ..Style::default()
+        let text_style = {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.set_white_space(WWhiteSpace::Pre);
+            __style
         };
-        let atomic = Style {
-            display: WDisplay::InlineBlock,
-            width: WDim::Px(15.0),
-            height: WDim::Px(15.0),
-            ..text_style.clone()
+        let atomic = {
+            let mut __style = text_style.clone();
+            __style.display = WDisplay::InlineBlock;
+            __style.width = WDim::Px(15.0);
+            __style.height = WDim::Px(15.0);
+            __style
         };
         Component::row(
-            Style {
-                display: WDisplay::Flex,
-                white_space: WWhiteSpace::Pre,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = WDisplay::Flex;
+                __style.set_white_space(WWhiteSpace::Pre);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![
                 Component::text(" ", text_style.clone()),
@@ -151,7 +156,7 @@ mod tests {
     #[test]
     fn preformatted_tab_mixed_or_multiline_packets_keep_general_layout() {
         let mut root = line();
-        root.children[0].style.white_space = WWhiteSpace::Normal;
+        root.children[0].style.set_white_space(WWhiteSpace::Normal);
         assert!(super::advances(&root).is_none());
         root = line();
         root.children[0].kind = ComponentKind::Text {

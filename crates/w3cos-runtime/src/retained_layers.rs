@@ -48,8 +48,8 @@ impl CompositorOverrides {
             if (style.opacity - 1.0).abs() > f32::EPSILON {
                 out.opacity.insert(index, style.opacity);
             }
-            if !style.transform.is_identity() {
-                out.transform.insert(index, style.transform);
+            if !style.transform().is_identity() {
+                out.transform.insert(index, style.transform());
             }
         }
         out
@@ -393,24 +393,24 @@ fn hash_paint_style(style: &Style, hasher: &mut impl Hasher) {
     style.font_size.to_bits().hash(hasher);
     style.font_weight.hash(hasher);
     style.font_family.hash(hasher);
-    style.border_radius.to_bits().hash(hasher);
-    style.border_width.to_bits().hash(hasher);
-    style.border_color.r.hash(hasher);
-    style.border_color.g.hash(hasher);
-    style.border_color.b.hash(hasher);
-    style.border_color.a.hash(hasher);
-    style.filter.hash(hasher);
-    style.background_image.hash(hasher);
-    std::mem::discriminant(&style.visibility).hash(hasher);
-    std::mem::discriminant(&style.overflow).hash(hasher);
-    match style.overflow_x {
+    style.border_radius().to_bits().hash(hasher);
+    style.border_width().to_bits().hash(hasher);
+    style.border_color().r.hash(hasher);
+    style.border_color().g.hash(hasher);
+    style.border_color().b.hash(hasher);
+    style.border_color().a.hash(hasher);
+    style.filter().hash(hasher);
+    style.background_image().hash(hasher);
+    std::mem::discriminant(&style.visibility()).hash(hasher);
+    std::mem::discriminant(&style.overflow()).hash(hasher);
+    match style.overflow_x() {
         Some(value) => {
             1u8.hash(hasher);
             std::mem::discriminant(&value).hash(hasher);
         }
         None => 0u8.hash(hasher),
     }
-    match style.overflow_y {
+    match style.overflow_y() {
         Some(value) => {
             1u8.hash(hasher);
             std::mem::discriminant(&value).hash(hasher);
@@ -418,25 +418,25 @@ fn hash_paint_style(style: &Style, hasher: &mut impl Hasher) {
         None => 0u8.hash(hasher),
     }
     style.has_box_shadow().hash(hasher);
-    style.backdrop_blur.is_some().hash(hasher);
-    style.text_shadows.len().hash(hasher);
-    style.will_change.transform.hash(hasher);
-    style.will_change.opacity.hash(hasher);
-    style.will_change.filter.hash(hasher);
-    style.will_change.scroll_position.hash(hasher);
-    std::mem::discriminant(&style.contain).hash(hasher);
-    std::mem::discriminant(&style.text_align).hash(hasher);
-    std::mem::discriminant(&style.white_space).hash(hasher);
+    style.backdrop_blur().is_some().hash(hasher);
+    style.text_shadows().len().hash(hasher);
+    style.will_change().transform.hash(hasher);
+    style.will_change().opacity.hash(hasher);
+    style.will_change().filter.hash(hasher);
+    style.will_change().scroll_position.hash(hasher);
+    std::mem::discriminant(&style.contain()).hash(hasher);
+    std::mem::discriminant(&style.text_align()).hash(hasher);
+    std::mem::discriminant(&style.white_space()).hash(hasher);
     style.line_height.to_bits().hash(hasher);
-    style.letter_spacing.to_bits().hash(hasher);
-    style.word_spacing.to_bits().hash(hasher);
-    std::mem::discriminant(&style.text_decoration).hash(hasher);
-    style.outline_width.to_bits().hash(hasher);
-    style.outline_color.r.hash(hasher);
-    style.outline_color.g.hash(hasher);
-    style.outline_color.b.hash(hasher);
-    style.outline_color.a.hash(hasher);
-    std::mem::discriminant(&style.outline_style).hash(hasher);
+    style.letter_spacing().to_bits().hash(hasher);
+    style.word_spacing().to_bits().hash(hasher);
+    std::mem::discriminant(&style.text_decoration()).hash(hasher);
+    style.outline_width().to_bits().hash(hasher);
+    style.outline_color().r.hash(hasher);
+    style.outline_color().g.hash(hasher);
+    style.outline_color().b.hash(hasher);
+    style.outline_color().a.hash(hasher);
+    std::mem::discriminant(&style.outline_style()).hash(hasher);
 }
 
 pub fn layer_scroll_translation(
@@ -514,19 +514,22 @@ mod tests {
             hash_paint_style(style, &mut hash);
             hash.finish()
         };
-        let base = Style {
-            outline_width: 4.0,
-            outline_style: w3cos_std::style::OutlineStyle::Solid,
-            outline_color: w3cos_std::Color::rgb(128, 0, 128),
-            ..Style::default()
+        let base = {
+            let mut __style = Style::default();
+            __style.set_outline_width(4.0);
+            __style.set_outline_style(w3cos_std::style::OutlineStyle::Solid);
+            __style.set_outline_color(w3cos_std::Color::rgb(128, 0, 128));
+            __style
         };
-        let recolored = Style {
-            outline_color: w3cos_std::Color::BLACK,
-            ..base.clone()
+        let recolored = {
+            let mut __style = (base.clone()).clone();
+            __style.set_outline_color(w3cos_std::Color::BLACK);
+            __style
         };
-        let dashed = Style {
-            outline_style: w3cos_std::style::OutlineStyle::Dashed,
-            ..base.clone()
+        let dashed = {
+            let mut __style = (base.clone()).clone();
+            __style.set_outline_style(w3cos_std::style::OutlineStyle::Dashed);
+            __style
         };
         assert_ne!(fingerprint(&base), fingerprint(&recolored));
         assert_ne!(fingerprint(&base), fingerprint(&dashed));
@@ -549,7 +552,7 @@ mod tests {
             sticky_counter_signal: None,
         };
         let mut scroll_style = Style::default();
-        scroll_style.overflow = Overflow::Scroll;
+        scroll_style.set_overflow(Overflow::Scroll);
         let scroll = PaintNode {
             kind: ComponentKind::Column,
             style: scroll_style,
@@ -558,7 +561,7 @@ mod tests {
         };
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 4.0;
+        child_style.transform_mut().translate_y = 4.0;
         let child = PaintNode {
             kind: ComponentKind::Text {
                 content: "row".into(),
@@ -587,7 +590,7 @@ mod tests {
         positioned_style.position = Position::Absolute;
         let mut float_style = Style::default();
         float_style.float = Float::Left;
-        float_style.overflow = Overflow::Scroll;
+        float_style.set_overflow(Overflow::Scroll);
         let artifact = PaintArtifact::build(
             [
                 PaintNode {
@@ -702,10 +705,10 @@ mod tests {
         note(&mut tree, first);
 
         let mut dirty_style = Style::default();
-        dirty_style.overflow = Overflow::Scroll;
+        dirty_style.set_overflow(Overflow::Scroll);
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 4.0;
+        child_style.transform_mut().translate_y = 4.0;
         let dirty = PaintArtifact::build(
             [
                 PaintNode {
@@ -788,7 +791,7 @@ mod tests {
         let mut child_style = Style::default();
         child_style.background = w3cos_std::color::Color::rgb(255, 0, 0);
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 1.0;
+        child_style.transform_mut().translate_y = 1.0;
         PaintArtifact::build(
             [
                 PaintNode {

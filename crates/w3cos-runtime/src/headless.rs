@@ -182,25 +182,25 @@ fn finish_headless_frame(
                     node.parent,
                     node.style.display,
                     node.style.position,
-                    node.style.left,
-                    node.style.top,
+                    node.style.left(),
+                    node.style.top(),
                     node.style.float,
                     node.kind,
                     node.style.width,
                     node.style.height,
                     node.style.margin,
                     node.style.padding,
-                    node.style.align_self,
-                    node.style.align_items,
-                    node.style.text_align,
-                    node.style.justify_content,
+                    node.style.align_self(),
+                    node.style.align_items(),
+                    node.style.text_align(),
+                    node.style.justify_content(),
                     node.style.font_family,
                     node.style.font_size,
-                    node.style.word_spacing,
-                    node.style.white_space,
+                    node.style.word_spacing(),
+                    node.style.white_space(),
                     node.style.line_height,
-                    node.style.line_height_is_normal,
-                    node.style.direction,
+                    node.style.line_height_is_normal(),
+                    node.style.direction(),
                     match node.kind {
                         w3cos_std::ComponentKind::Text { content } => Some(
                             crate::text_layout::font_render_text_for_style(content, node.style)
@@ -280,13 +280,13 @@ fn finish_headless_frame(
                 style.color,
                 style.background,
                 style.opacity,
-                style.custom_properties,
-                style.text_decoration,
+                style.custom_properties(),
+                style.text_decoration(),
                 artifact
                     .ancestor_text_decorations(*index)
                     .iter()
                     .map(|owner| (
-                        owner.style.text_decoration,
+                        owner.style.text_decoration(),
                         owner.style.color,
                         owner.style.font_size,
                         owner.style.font_family.as_deref(),
@@ -403,7 +403,7 @@ fn component_rect_independent(component: &w3cos_std::Component) -> bool {
         ]
         .into_iter()
         .any(|edge| matches!(edge, Spacing::Percent(_) | Spacing::PaddingCalc { .. }));
-        let background_image = style.background_image.as_deref().is_some_and(|value| {
+        let background_image = style.background_image().as_deref().is_some_and(|value| {
             value.split(',').any(|layer| {
                 let layer = layer.trim();
                 !layer.is_empty() && !layer.eq_ignore_ascii_case("none")
@@ -423,13 +423,13 @@ fn component_rect_independent(component: &w3cos_std::Component) -> bool {
                     | Display::TableCell
                     | Display::TableCaption
             )
-            && style.column_count.is_none()
-            && matches!(style.column_width, Dimension::Auto)
+            && style.column_count().is_none()
+            && matches!(style.column_width(), Dimension::Auto)
             && style.position != Position::Sticky
-            && style.filter.is_none()
-            && style.transform.is_identity()
-            && style.backdrop_blur.is_none()
-            && style.clip.is_none()
+            && style.filter().is_none()
+            && style.transform().is_identity()
+            && style.backdrop_blur().is_none()
+            && style.clip().is_none()
             && !background_image
             && !padding_percent
     }

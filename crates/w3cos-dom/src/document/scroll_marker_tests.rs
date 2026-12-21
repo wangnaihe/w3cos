@@ -7,7 +7,7 @@ use w3cos_std::style::{Contain, Display, FlexDirection, ScrollMarkerGroup, TextD
 fn find_marker_group(component: &w3cos_std::Component) -> Option<&w3cos_std::Component> {
     if component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key("--w3cos-internal-scroll-marker-group"))
     {
@@ -66,7 +66,7 @@ fn scroll_marker_group_is_a_preceding_sibling_with_column_markers() {
     assert_eq!(
         document
             .computed_style_for(container.id)
-            .scroll_marker_group,
+            .scroll_marker_group(),
         ScrollMarkerGroup::Before
     );
 
@@ -74,7 +74,7 @@ fn scroll_marker_group_is_a_preceding_sibling_with_column_markers() {
     let tree = document.to_component_tree();
     let group = find_marker_group(&tree).expect("group on first build");
     assert_eq!(group.style.display, Display::Flex);
-    assert_eq!(group.style.flex_direction, FlexDirection::Row);
+    assert_eq!(group.style.flex_direction(), FlexDirection::Row);
     assert!(group.children.is_empty());
 
     assert!(set_column_pseudo_count(container.id, 5));
@@ -89,7 +89,7 @@ fn scroll_marker_group_is_a_preceding_sibling_with_column_markers() {
         w3cos_std::Color::rgb(0, 0, 238)
     );
     assert_eq!(
-        group.children[1].style.text_decoration,
+        group.children[1].style.text_decoration(),
         TextDecoration::Underline
     );
     assert!(!set_column_pseudo_count(container.id, 5));
@@ -130,7 +130,9 @@ fn child_scroll_markers_fill_the_group_without_a_column_count() {
     let group = find_marker_group(&tree).expect("group for child markers");
     assert_eq!(group.children.len(), 2);
     assert_eq!(
-        document.computed_style_for(scroller.id).scroll_marker_group,
+        document
+            .computed_style_for(scroller.id)
+            .scroll_marker_group(),
         ScrollMarkerGroup::After
     );
 
@@ -168,7 +170,7 @@ fn column_scroll_marker_defaults_to_a_link_sized_box() {
     assert_eq!(marker.style.width, w3cos_std::style::Dimension::Px(100.0));
     assert_eq!(marker.style.height, w3cos_std::style::Dimension::Px(100.0));
     assert_eq!(marker.style.color, w3cos_std::Color::rgb(0, 0, 238));
-    assert_eq!(marker.style.text_decoration, TextDecoration::Underline);
+    assert_eq!(marker.style.text_decoration(), TextDecoration::Underline);
     assert!(
         !matches!(marker.kind, ComponentKind::Text { .. }),
         "a sized generated marker keeps a principal box, got {:?}",
@@ -185,7 +187,7 @@ fn column_scroll_marker_defaults_to_a_link_sized_box() {
     fn assert_text_runs_have_no_copied_decoration(component: &w3cos_std::Component) {
         if matches!(component.kind, ComponentKind::Text { .. }) {
             assert_eq!(
-                component.style.text_decoration,
+                component.style.text_decoration(),
                 TextDecoration::None,
                 "inner generated text must not copy the owner's decoration"
             );
@@ -336,7 +338,7 @@ fn unstyled_scroll_marker_group_is_size_contained() {
     let tree = document.to_component_tree();
     let group = find_marker_group(&tree).expect("unstyled group is still generated");
     assert_eq!(group.style.display, Display::Block);
-    assert_eq!(group.style.contain, Contain::Size);
+    assert_eq!(group.style.contain(), Contain::Size);
     assert_eq!(group.children.len(), 2);
     crate::stylesheet::clear_rules();
     clear_column_pseudo_counts();
@@ -397,7 +399,7 @@ fn child_scroll_marker_host_is_the_originating_element() {
     assert_eq!(group.children.len(), 1);
     let origin = group.children[0]
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(super::SCROLL_MARKER_ORIGIN))
         .map(str::to_string);
@@ -445,7 +447,7 @@ fn link_styled_scroll_markers_are_non_atomic_inlines() {
     let mut letters = String::new();
     for marker in &group.children {
         assert_eq!(marker.style.display, Display::Inline);
-        assert_eq!(marker.style.text_decoration, TextDecoration::Underline);
+        assert_eq!(marker.style.text_decoration(), TextDecoration::Underline);
         assert_eq!(marker.style.color, w3cos_std::Color::rgb(0, 0, 238));
         assert!(
             !matches!(marker.kind, ComponentKind::Text { .. }),
@@ -454,7 +456,7 @@ fn link_styled_scroll_markers_are_non_atomic_inlines() {
         assert!(
             !marker
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -464,7 +466,7 @@ fn link_styled_scroll_markers_are_non_atomic_inlines() {
         assert!(
             marker.children.iter().all(|child| !child
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -476,7 +478,7 @@ fn link_styled_scroll_markers_are_non_atomic_inlines() {
         letters.push_str(&text);
         fn assert_no_copied_decoration(component: &w3cos_std::Component) {
             if matches!(component.kind, ComponentKind::Text { .. }) {
-                assert_eq!(component.style.text_decoration, TextDecoration::None);
+                assert_eq!(component.style.text_decoration(), TextDecoration::None);
             }
             for child in &component.children {
                 assert_no_copied_decoration(child);
@@ -550,7 +552,8 @@ fn scroll_target_group_selects_target_current_marker() {
     assert!(
         document
             .computed_style_for(group)
-            .custom_properties
+            .custom_properties()
+            .as_ref()
             .is_some_and(|p| p.contains_key(crate::css_style::SCROLL_TARGET_GROUP_PROPERTY))
     );
     let red = document.computed_style_for(links[0].id).color;
