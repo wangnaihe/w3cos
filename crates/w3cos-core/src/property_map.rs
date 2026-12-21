@@ -329,14 +329,12 @@ impl Shape {
         let key = SharedKey::new(key);
         // Extend this chain's buffer when this shape is its tip; otherwise
         // (a branch, or a full buffer) copy the prefix into a new one.
-        let shares = self.key_buf.len.get() == key_len
-            && self.key_buf.try_push(key.clone()).is_ok();
+        let shares =
+            self.key_buf.len.get() == key_len && self.key_buf.try_push(key.clone()).is_ok();
         let key_buf = if shares {
             Rc::clone(&self.key_buf)
         } else {
-            let capacity = (key_len + 1)
-                .next_power_of_two()
-                .clamp(2, MAX_SHAPE_KEYS);
+            let capacity = (key_len + 1).next_power_of_two().clamp(2, MAX_SHAPE_KEYS);
             let buf = KeyBuf::with_prefix(self.keys(), capacity);
             buf.try_push(key.clone())
                 .unwrap_or_else(|_| unreachable!("a new buffer has room for the key"));
