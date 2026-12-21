@@ -233,19 +233,21 @@ pub fn nest_capture(
             }
             out.insert(capture_id, crate::AotCapture::Cell(cell));
         } else {
-            let const_cell = std::rc::Rc::clone(&cell);
-            let const_getter = crate::Value::function(move |_, _| {
-                let binding = const_cell.borrow();
-                if binding.1 {
-                    binding.0.clone()
-                } else {
-                    crate::throw_value(crate::intrinsics::reference_error(
-                        "binding is not initialized",
-                    ))
-                }
-            });
+            // Immutable local (or an inherited immutable const-cell capture):
+            // capture the binding cell itself instead of building a
+            // TDZ-checking getter closure. A weak back-edge still snapshots
+            // an object target through a WeakRef getter.
             if weaken {
-                let target = const_getter.call(crate::Value::Undefined, Vec::new());
+                let target = {
+                    let binding = cell.borrow();
+                    if binding.1 {
+                        binding.0.clone()
+                    } else {
+                        crate::throw_value(crate::intrinsics::reference_error(
+                            "binding is not initialized",
+                        ))
+                    }
+                };
                 if target.is_object() || target.is_array() || target.is_function() {
                     out.insert(
                         capture_id,
@@ -257,10 +259,7 @@ pub fn nest_capture(
                     return;
                 }
             }
-            out.insert(
-                capture_id,
-                crate::AotCapture::Accessors(const_getter, crate::Value::Undefined),
-            );
+            out.insert(capture_id, crate::AotCapture::ConstCell(cell));
         }
     } else {
         crate::throw_value(crate::intrinsics::reference_error(
@@ -296,6 +295,17 @@ pub fn init_captures_dense(
             crate::value::AotCaptureRef::Cell(_) => {
                 if let Some(slot) = bindings.get_mut(index) {
                     *slot = capture.clone_cell();
+                }
+            }
+            crate::value::AotCaptureRef::ConstCell(_) => {
+                // Read through the cell (TDZ-checked); the non-callable
+                // setter marks the capture immutable for
+                // `store_binding_slot`, like `(getter, undefined)`.
+                if let Some(slot) = bindings.get_mut(index) {
+                    *slot = capture.clone_const_cell();
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(crate::Value::Undefined);
                 }
             }
             crate::value::AotCaptureRef::Number(_) => {
@@ -340,6 +350,17 @@ pub fn init_captures_packed(
                     *slot = capture.clone_cell();
                 }
             }
+            crate::value::AotCaptureRef::ConstCell(_) => {
+                // Read through the cell (TDZ-checked); the non-callable
+                // setter marks the capture immutable for
+                // `store_binding_slot`, like `(getter, undefined)`.
+                if let Some(slot) = bindings.get_mut(index) {
+                    *slot = capture.clone_const_cell();
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(crate::Value::Undefined);
+                }
+            }
             crate::value::AotCaptureRef::Number(_) => {
                 let cell = capture.clone_number().expect("number capture");
                 let (getter, setter) = number_capture_accessors(&cell);
@@ -371,6 +392,14 @@ pub fn init_captures_sparse(
             }
             crate::value::AotCaptureRef::Cell(_) => {
                 bindings.insert(binding, capture.clone_cell().expect("cell capture"));
+            }
+            crate::value::AotCaptureRef::ConstCell(_) => {
+                // See `init_captures_dense`.
+                bindings.insert(
+                    binding,
+                    capture.clone_const_cell().expect("const cell capture"),
+                );
+                capture_setters.insert(binding, crate::Value::Undefined);
             }
             crate::value::AotCaptureRef::Number(_) => {
                 let cell = capture.clone_number().expect("number capture");
@@ -1457,14 +1486,10 @@ mod tests {
 
         super::nest_capture(&mut out, 2, None, None, Some(cell), false, false);
         match out.get(&2) {
-            Some(crate::AotCapture::Accessors(getter, setter)) => {
-                assert_eq!(setter, crate::Value::Undefined);
-                assert_eq!(
-                    getter.call(crate::Value::Undefined, Vec::new()),
-                    crate::Value::Number(7.0)
-                );
+            Some(crate::AotCapture::ConstCell(cell)) => {
+                assert_eq!(cell.borrow().0, crate::Value::Number(7.0));
             }
-            _ => panic!("expected const accessor capture"),
+            _ => panic!("expected const cell capture"),
         }
 
         let obj = crate::Value::object(std::collections::HashMap::new());
