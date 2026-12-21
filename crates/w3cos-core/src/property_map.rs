@@ -869,9 +869,9 @@ impl PropertyMap {
     /// Build directly from an iterator of already-ordered `(&str, Value)` pairs
     /// (e.g. `serde_json::Map`), avoiding intermediate `HashMap`s and keeping
     /// wide one-off tables out of the shared shape tree.
-    pub(crate) fn from_ordered_str_entries<'a>(
+    pub(crate) fn from_ordered_str_entries<S: AsRef<str>>(
         len: usize,
-        iter: impl IntoIterator<Item = (&'a str, Value)>,
+        iter: impl IntoIterator<Item = (S, Value)>,
     ) -> Self {
         let mut out = Self::new();
         if len == 0 {
@@ -881,8 +881,9 @@ impl PropertyMap {
             let mut entries = Vec::with_capacity(len);
             let mut has_index_key = false;
             for (key, value) in iter {
-                has_index_key |= is_index_key(key);
-                entries.push((JsString::intern(key), value));
+                let k = key.as_ref();
+                has_index_key |= is_index_key(k);
+                entries.push((JsString::intern(k), value));
             }
             out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
                 entries,
@@ -891,10 +892,10 @@ impl PropertyMap {
             return out;
         }
         let mut shape = Some(root_shape());
-        let mut pairs: Vec<(&'a str, Value)> = Vec::with_capacity(len);
+        let mut pairs: Vec<(S, Value)> = Vec::with_capacity(len);
         for (key, value) in iter {
             if let Some(current) = shape {
-                shape = current.transition(key);
+                shape = current.transition(key.as_ref());
             }
             pairs.push((key, value));
         }
@@ -909,8 +910,9 @@ impl PropertyMap {
         let mut entries = Vec::with_capacity(pairs.len());
         let mut has_index_key = false;
         for (key, value) in pairs {
-            has_index_key |= is_index_key(key);
-            entries.push((JsString::intern(key), value));
+            let k = key.as_ref();
+            has_index_key |= is_index_key(k);
+            entries.push((JsString::intern(k), value));
         }
         out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
             entries,
