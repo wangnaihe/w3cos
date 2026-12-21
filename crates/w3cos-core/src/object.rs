@@ -29,36 +29,53 @@ pub(crate) enum PrivateElement {
 /// is a few levels deep, so lookups are a short linear scan and the buffer
 /// grows one slot at a time while small.
 #[derive(Clone, Default)]
-pub(crate) struct BrandSet(Vec<u64>);
+pub(crate) struct BrandSet {
+    first: Option<std::num::NonZeroU64>,
+    rest: Option<Box<Vec<u64>>>,
+}
+
+const _: () = assert!(std::mem::size_of::<BrandSet>() == 16);
 
 impl BrandSet {
     /// Adds `brand`; `false` when it was already present.
     pub(crate) fn insert(&mut self, brand: u64) -> bool {
-        if self.0.contains(&brand) {
+        if self.contains(&brand) {
             return false;
         }
-        if self.0.len() == self.0.capacity() && self.0.len() < 4 {
-            self.0.reserve_exact(1);
+        if self.first.is_none()
+            && let Some(nz) = std::num::NonZeroU64::new(brand)
+        {
+            self.first = Some(nz);
+            return true;
         }
-        self.0.push(brand);
+        let rest = self.rest.get_or_insert_with(|| Box::new(Vec::new()));
+        if rest.len() == rest.capacity() && rest.len() < 4 {
+            rest.reserve_exact(1);
+        }
+        rest.push(brand);
         true
     }
 
     pub(crate) fn contains(&self, brand: &u64) -> bool {
-        self.0.contains(brand)
+        if let Some(first) = self.first
+            && first.get() == *brand
+        {
+            return true;
+        }
+        self.rest.as_deref().is_some_and(|v| v.contains(brand))
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.0.capacity()
+        usize::from(self.first.is_some()) + self.rest.as_deref().map_or(0, Vec::capacity)
     }
 
     fn is_empty_runtime(&self) -> bool {
-        self.0.is_empty()
+        self.first.is_none() && self.rest.as_deref().is_none_or(Vec::is_empty)
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        usize::from(self.first.is_some()) + self.rest.as_deref().map_or(0, Vec::len)
     }
 }
 
@@ -105,39 +122,168 @@ impl PrivateElements {
     }
 }
 
-/// Own keys marked non-enumerable, boxed on first insert.
+#[derive(Clone)]
+pub(crate) enum KeySetMany {
+    Few(Vec<SharedKey>),
+    Many(FastSet<SharedKey>),
+}
+
+const KEY_SET_LINEAR: usize = 8;
+
+/// Own keys marked non-enumerable. A lone key (e.g. `constructor` on every
+/// class prototype) lives inline with zero heap allocation; 2..=8 keys use a
+/// compact linear vector; larger sets promote to a hash set.
 #[derive(Clone, Default)]
-pub(crate) struct KeySet(Option<Box<FastSet<SharedKey>>>);
+pub(crate) enum KeySet {
+    #[default]
+    Empty,
+    One(SharedKey),
+    Many(Box<KeySetMany>),
+}
+
+const _: () = assert!(std::mem::size_of::<KeySet>() == 16);
+
+enum KeySetIter<'a> {
+    Empty,
+    One(std::iter::Once<&'a SharedKey>),
+    Few(std::slice::Iter<'a, SharedKey>),
+    Many(std::collections::hash_set::Iter<'a, SharedKey>),
+}
+
+impl<'a> Iterator for KeySetIter<'a> {
+    type Item = &'a SharedKey;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(it) => it.next(),
+            Self::Few(it) => it.next(),
+            Self::Many(it) => it.next(),
+        }
+    }
+}
 
 impl KeySet {
     pub(crate) fn contains(&self, key: &str) -> bool {
-        self.0.as_ref().is_some_and(|set| set.contains(key))
+        match self {
+            Self::Empty => false,
+            Self::One(k) => k.as_str() == key,
+            Self::Many(inner) => match inner.as_ref() {
+                KeySetMany::Few(list) => list.iter().any(|k| k.as_str() == key),
+                KeySetMany::Many(set) => set.contains(key),
+            },
+        }
     }
 
     pub(crate) fn insert(&mut self, key: &str) -> bool {
-        // Shared heap string: equal keys on many objects (constructor,
-        // prototype, method names) share one allocation and survive reset.
-        self.0
-            .get_or_insert_with(Default::default)
-            .insert(SharedKey::new(key))
+        match self {
+            Self::Empty => {
+                *self = Self::One(SharedKey::new(key));
+                true
+            }
+            Self::One(existing) => {
+                if existing.as_str() == key {
+                    return false;
+                }
+                let prev = existing.clone();
+                let mut list = Vec::with_capacity(2);
+                list.push(prev);
+                list.push(SharedKey::new(key));
+                *self = Self::Many(Box::new(KeySetMany::Few(list)));
+                true
+            }
+            Self::Many(inner) => match inner.as_mut() {
+                KeySetMany::Few(list) => {
+                    if list.iter().any(|k| k.as_str() == key) {
+                        return false;
+                    }
+                    if list.len() >= KEY_SET_LINEAR {
+                        let mut set: FastSet<SharedKey> =
+                            std::mem::take(list).into_iter().collect();
+                        set.insert(SharedKey::new(key));
+                        **inner = KeySetMany::Many(set);
+                    } else {
+                        if list.len() == list.capacity() {
+                            list.reserve_exact(1);
+                        }
+                        list.push(SharedKey::new(key));
+                    }
+                    true
+                }
+                KeySetMany::Many(set) => set.insert(SharedKey::new(key)),
+            },
+        }
     }
 
     pub(crate) fn remove(&mut self, key: &str) -> bool {
-        self.0.as_mut().is_some_and(|set| set.remove(key))
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if existing.as_str() == key {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(inner) => {
+                let (removed, collapse) = match inner.as_mut() {
+                    KeySetMany::Few(list) => {
+                        let Some(pos) = list.iter().position(|k| k.as_str() == key) else {
+                            return false;
+                        };
+                        list.swap_remove(pos);
+                        let collapse = match list.len() {
+                            0 => Some(Self::Empty),
+                            1 => Some(Self::One(list.pop().unwrap())),
+                            _ => None,
+                        };
+                        (true, collapse)
+                    }
+                    KeySetMany::Many(set) => {
+                        let removed = set.remove(key);
+                        let collapse = if set.is_empty() {
+                            Some(Self::Empty)
+                        } else {
+                            None
+                        };
+                        (removed, collapse)
+                    }
+                };
+                if let Some(next) = collapse {
+                    *self = next;
+                }
+                removed
+            }
+        }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.as_ref().is_none_or(|set| set.is_empty())
+        matches!(self, Self::Empty)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &SharedKey> {
-        self.0.iter().flat_map(|set| set.iter())
+        match self {
+            Self::Empty => KeySetIter::Empty,
+            Self::One(k) => KeySetIter::One(std::iter::once(k)),
+            Self::Many(inner) => match inner.as_ref() {
+                KeySetMany::Few(list) => KeySetIter::Few(list.iter()),
+                KeySetMany::Many(set) => KeySetIter::Many(set.iter()),
+            },
+        }
     }
 
     fn boxed_bytes(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |_| std::mem::size_of::<FastSet<SharedKey>>())
+        match self {
+            Self::Empty | Self::One(_) => 0,
+            Self::Many(inner) => {
+                std::mem::size_of::<KeySetMany>()
+                    + match inner.as_ref() {
+                        KeySetMany::Few(list) => list.capacity() * std::mem::size_of::<SharedKey>(),
+                        KeySetMany::Many(set) => set.capacity() * std::mem::size_of::<SharedKey>(),
+                    }
+            }
+        }
     }
 }
 
@@ -202,6 +348,11 @@ impl RareObjectData {
 /// `HeapAllocation::aux` bit: the object has private brands in
 /// [`SIDE_PRIVATE_BRANDS`] instead of a `Box<RareObjectData>`.
 const AUX_SIDE_BRANDS: u8 = 1 << 2;
+/// `HeapAllocation::aux` bit: the object owns a [`crate::promise`] state in
+/// `PROMISE_OWNER` keyed by its address.
+const AUX_PROMISE_STATE: u8 = 1 << 3;
+
+const _: () = assert!(std::mem::size_of::<RareObjectData>() <= 64);
 
 thread_local! {
     /// Private brands of objects whose only rare state is those brands, keyed
@@ -214,9 +365,13 @@ thread_local! {
 
 impl Drop for JsObject {
     fn drop(&mut self) {
-        if self.heap_allocation.aux() & AUX_SIDE_BRANDS != 0 {
+        let aux = self.heap_allocation.aux();
+        if aux & AUX_SIDE_BRANDS != 0 {
             let key = std::ptr::from_ref(self) as usize;
             let _ = SIDE_PRIVATE_BRANDS.try_with(|side| side.borrow_mut().remove(&key));
+        }
+        if aux & AUX_PROMISE_STATE != 0 {
+            crate::promise::drop_owned_state(std::ptr::from_ref(self) as usize);
         }
     }
 }
@@ -308,6 +463,31 @@ impl JsObject {
             rare: None,
             heap_allocation,
         }
+    }
+
+    pub(crate) fn mark_promise_state(&self) {
+        self.heap_allocation
+            .set_aux(self.heap_allocation.aux() | AUX_PROMISE_STATE);
+    }
+
+    #[inline]
+    pub(crate) fn has_promise_state(&self) -> bool {
+        self.heap_allocation.aux() & AUX_PROMISE_STATE != 0
+    }
+
+    pub(crate) fn from_property_map(properties: PropertyMap) -> Self {
+        let has_getter = properties
+            .keys()
+            .any(|key| key.starts_with("__w3cos_getter_"));
+        let object = Self {
+            properties,
+            prototype: None,
+            rare: None,
+            heap_allocation: HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>()),
+        };
+        object.set_has_getter_properties(has_getter);
+        object.refresh_heap_accounting();
+        object
     }
 
     pub fn from_map(map: HashMap<String, Value>) -> Self {
@@ -448,7 +628,7 @@ impl JsObject {
         }
         let only_brands = rare.class_brand.is_none()
             && rare.private_elements.0.is_none()
-            && rare.non_enumerable.0.is_none()
+            && rare.non_enumerable.is_empty()
             && self.heap_allocation.aux() & AUX_HAS_GETTER == 0;
         if !only_brands {
             return;
