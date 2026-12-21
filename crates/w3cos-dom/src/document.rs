@@ -8848,7 +8848,7 @@ impl Document {
             }
             let style = document.computed_flow_style(id);
             style.display == w3cos_std::style::Display::Inline
-                && style.white_space() == w3cos_std::style::WhiteSpace::Normal
+                && style.white_space == w3cos_std::style::WhiteSpace::Normal
                 && node.first_child.is_some()
                 && document.children_ids(id).iter().all(|child_id| {
                     let child = document.get_node(*child_id);

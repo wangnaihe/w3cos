@@ -800,15 +800,11 @@ mod precision_tests {
             __style
         };
         let plain = shape_visual_run_with_clusters("ßA", &face, &style).unwrap();
-        let spaced = shape_visual_run_with_clusters(
-            "ßA",
-            &face,
-            &{
-                let mut __style = style.clone();
-                __style.set_letter_spacing(2.0);
-                __style
-            },
-        )
+        let spaced = shape_visual_run_with_clusters("ßA", &face, &{
+            let mut __style = style.clone();
+            __style.set_letter_spacing(2.0);
+            __style
+        })
         .unwrap();
         assert_eq!(spaced.glyph_clusters, vec![0, 0, 2]);
         assert_eq!(
@@ -872,15 +868,11 @@ mod precision_tests {
             crate::text_layout::justification_expansion(text, available, raw.advance).unwrap();
         let justified =
             shape_visual_run_with_expansion(text, &face, &style, true, expansion, 0).unwrap();
-        let reference = shape_visual_run_with_clusters(
-            text,
-            &face,
-            &{
-                let mut __style = style;
-                __style.set_word_spacing(10.0);
-                __style
-            },
-        )
+        let reference = shape_visual_run_with_clusters(text, &face, &{
+            let mut __style = style;
+            __style.set_word_spacing(10.0);
+            __style
+        })
         .unwrap();
         assert_eq!(justified.glyphs, raw.glyphs);
         assert_eq!(justified.glyph_clusters, reference.glyph_clusters);

@@ -705,9 +705,8 @@ mod tests {
             let mut piece = style.clone();
             piece.set_border_left_width(Some(if position == 0 { 3.0 } else { 0.0 }));
             piece.set_border_right_width(Some(if position == 2 { 3.0 } else { 0.0 }));
-            let width = advance
-                + piece.border_left_width().unwrap()
-                + piece.border_right_width().unwrap();
+            let width =
+                advance + piece.border_left_width().unwrap() + piece.border_right_width().unwrap();
             let index = nodes.len();
             nodes.push(PaintNode {
                 kind: ComponentKind::Text {
@@ -1303,9 +1302,9 @@ mod tests {
             ] {
                 let mut marked = plain.clone();
                 marked.clear = w3cos_std::style::Clear::Left;
-                marked.set_custom_properties(Some(
-                    w3cos_std::style::CustomProperties::from_iter([(marker.into(), "1".into())]),
-                ));
+                marked.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(marker.into(), "1".into())],
+                )));
                 let actual =
                     render_skia::measure_skia_text_intrinsic_size("Filler Text", &marked).0;
                 assert_eq!(actual, expected, "marker={marker}, word-spacing={spacing}");
