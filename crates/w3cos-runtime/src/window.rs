@@ -2952,6 +2952,21 @@ impl App {
                     kept, scroll_y, height,
                 )));
             });
+            let scroller_y: Vec<(u32, f32)> = self
+                .scrollable_nodes
+                .iter()
+                .map(|(index, _, _)| {
+                    let y = self
+                        .scroll_offsets
+                        .get(index)
+                        .map(|(_, y)| *y)
+                        .unwrap_or(0.0);
+                    (*index as u32, y)
+                })
+                .collect();
+            let (shift_y, in_scroller, scroller_y) =
+                crate::paint_artifact::overflow_cull_state(&self.scroll_ancestor, &scroller_y);
+            crate::paint_artifact::set_paint_cull_scroll(shift_y, in_scroller, scroller_y);
         }
         let mut artifact = PaintArtifact::build_reusing(
             paint_nodes,
@@ -2963,6 +2978,7 @@ impl App {
         );
         if cull_mode != 0 {
             crate::paint_artifact::PAINT_CULL_BAND.with(|band| band.set(None));
+            crate::paint_artifact::clear_paint_cull_scroll();
         }
         artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
         artifact
@@ -2981,9 +2997,22 @@ impl App {
         }
         let scroll = crate::jsdom::window_scroll_offset();
         self.paint_artifact.viewport_scroll = scroll;
+        let scroller_y: Vec<(u32, f32)> = self
+            .scrollable_nodes
+            .iter()
+            .map(|(index, _, _)| {
+                let y = self
+                    .scroll_offsets
+                    .get(index)
+                    .map(|(_, y)| *y)
+                    .unwrap_or(0.0);
+                (*index as u32, y)
+            })
+            .collect();
         if self
             .paint_artifact
             .cull_band_covers(scroll.1, self.viewport.layout_h, 0.0)
+            && self.paint_artifact.overflow_cull_covers(&scroller_y)
         {
             return;
         }
