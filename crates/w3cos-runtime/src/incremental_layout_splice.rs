@@ -126,7 +126,7 @@ const LIST_MARKER: &str = "--w3cos-internal-outside-list-marker";
 fn is_outside_list_marker(component: &Component) -> bool {
     component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.contains_key(LIST_MARKER))
 }
@@ -134,7 +134,7 @@ fn is_outside_list_marker(component: &Component) -> bool {
 fn is_split_inline_fragment(component: &Component) -> bool {
     component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.contains_key(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER))
 }
@@ -162,8 +162,8 @@ fn spliceable(root: &Component, owners_ok: bool) -> bool {
             || style.float != Float::None
             || matches!(style.position, Position::Fixed | Position::Sticky)
             || (style.position == Position::Absolute && !is_outside_list_marker(component))
-            || style.column_count.is_some()
-            || !matches!(style.column_width, Dimension::Auto)
+            || style.column_count().is_some()
+            || !matches!(style.column_width(), Dimension::Auto)
         {
             return false;
         }
@@ -188,7 +188,7 @@ fn px_spacing(spacing: Spacing) -> Option<f32> {
 }
 
 fn border_side(style: &Style, side: usize) -> f32 {
-    style.computed_border_widths[side].unwrap_or(0.0)
+    style.computed_border_widths()[side].unwrap_or(0.0)
 }
 
 /// Padding or border on this edge of `style` keeps child margins inside.
@@ -297,7 +297,7 @@ fn path_has_column_flex(root: &Component, path: &[usize]) -> bool {
     (0..=path.len()).any(|end| {
         let style = &at_path(root, &path[..end]).style;
         matches!(style.display, Display::Flex | Display::InlineFlex)
-            && style.flex_direction == FlexDirection::Column
+            && style.flex_direction() == FlexDirection::Column
     })
 }
 
@@ -453,22 +453,21 @@ fn column_flex_stacks(component: &Component) -> bool {
     }
     let style = &component.style;
     if style.display != Display::Flex
-        || style.flex_direction != FlexDirection::Column
-        || style.flex_wrap != FlexWrap::NoWrap
-        || style.justify_content != JustifyContent::FlexStart
+        || style.flex_direction() != FlexDirection::Column
+        || style.flex_wrap() != FlexWrap::NoWrap
+        || style.justify_content() != JustifyContent::FlexStart
         || !in_flow_static(style)
         || is_table_like(component)
-        || style.gap != 0.0
-        || style.row_gap.is_some()
-        || style.column_gap.is_some()
+        || style.gap() != 0.0
+        || style.row_gap().is_some()
+        || style.column_gap().is_some()
     {
         return false;
     }
     let definite = matches!(style.height, Dimension::Px(_));
-    component
-        .children
-        .iter()
-        .all(|child| child.style.flex_grow == 0.0 && (!definite || child.style.flex_shrink == 0.0))
+    component.children.iter().all(|child| {
+        child.style.flex_grow() == 0.0 && (!definite || child.style.flex_shrink() == 0.0)
+    })
 }
 
 fn stacking_parent(component: &Component) -> bool {
@@ -495,8 +494,8 @@ fn ancestor_levels(root: &Component, path: &[usize]) -> Option<usize> {
             Dimension::Auto => {}
             _ => return None,
         }
-        if !matches!(style.min_height, Dimension::Auto)
-            || !matches!(style.max_height, Dimension::Auto)
+        if !matches!(style.min_height(), Dimension::Auto)
+            || !matches!(style.max_height(), Dimension::Auto)
         {
             return None;
         }
@@ -517,29 +516,29 @@ fn splice_stacking_parent(parent: &Component, child: usize) -> bool {
     }
     let style = &parent.style;
     if style.display != Display::Flex
-        || style.flex_wrap != FlexWrap::NoWrap
+        || style.flex_wrap() != FlexWrap::NoWrap
         || !in_flow_static(style)
         || is_table_like(parent)
         || !subtree_relayout_enabled()
     {
         return false;
     }
-    match style.flex_direction {
+    match style.flex_direction() {
         FlexDirection::Column => {
-            style.justify_content == JustifyContent::FlexStart
+            style.justify_content() == JustifyContent::FlexStart
                 && parent
                     .children
                     .iter()
-                    .all(|item| item.style.flex_grow == 0.0)
+                    .all(|item| item.style.flex_grow() == 0.0)
                 && (!matches!(style.height, Dimension::Px(_))
                     || parent
                         .children
                         .iter()
-                        .all(|item| item.style.flex_shrink == 0.0))
+                        .all(|item| item.style.flex_shrink() == 0.0))
         }
         FlexDirection::Row => {
             matches!(
-                style.align_items,
+                style.align_items(),
                 AlignItems::Stretch | AlignItems::FlexStart
             ) && parent.children.iter().enumerate().all(|(index, item)| {
                 let item_style = &item.style;
@@ -547,7 +546,7 @@ fn splice_stacking_parent(parent: &Component, child: usize) -> bool {
                     return index != child;
                 }
                 matches!(
-                    item_style.align_self,
+                    item_style.align_self(),
                     AlignSelf::Auto | AlignSelf::Stretch | AlignSelf::FlexStart
                 ) && in_flow_static(item_style)
                     && px_spacing(item_style.margin.top).is_some()
@@ -562,7 +561,8 @@ fn splice_stacking_parent(parent: &Component, child: usize) -> bool {
 }
 
 fn is_row_flex(component: &Component) -> bool {
-    component.style.display == Display::Flex && component.style.flex_direction == FlexDirection::Row
+    component.style.display == Display::Flex
+        && component.style.flex_direction() == FlexDirection::Row
 }
 
 /// [`ancestor_levels`] over [`splice_stacking_parent`].
@@ -580,8 +580,8 @@ fn splice_ancestor_levels(root: &Component, path: &[usize]) -> Option<usize> {
             Dimension::Auto => {}
             _ => return None,
         }
-        if !matches!(style.min_height, Dimension::Auto)
-            || !matches!(style.max_height, Dimension::Auto)
+        if !matches!(style.min_height(), Dimension::Auto)
+            || !matches!(style.max_height(), Dimension::Auto)
         {
             return None;
         }
@@ -766,24 +766,24 @@ fn column_flex_tail_parent(component: &Component) -> bool {
     crate::layout_ng::mode() != crate::layout_ng::Mode::Off
         && subtree_relayout_enabled()
         && style.display == Display::Flex
-        && style.flex_direction == FlexDirection::Column
-        && style.flex_wrap == FlexWrap::NoWrap
-        && style.justify_content == JustifyContent::FlexStart
-        && style.align_items == AlignItems::Stretch
-        && style.writing_mode == Default::default()
+        && style.flex_direction() == FlexDirection::Column
+        && style.flex_wrap() == FlexWrap::NoWrap
+        && style.justify_content() == JustifyContent::FlexStart
+        && style.align_items() == AlignItems::Stretch
+        && style.writing_mode() == Default::default()
         && matches!(style.height, Dimension::Auto)
-        && matches!(style.min_height, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto)
+        && matches!(style.min_height(), Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto)
         && !is_table_like(component)
         && component.children.iter().all(column_flex_tail_item)
 }
 
 fn column_flex_tail_item(item: &Component) -> bool {
     let style = &item.style;
-    style.flex_grow == 0.0
-        && style.order == 0
+    style.flex_grow() == 0.0
+        && style.order() == 0
         && in_flow_static(style)
-        && matches!(style.align_self, AlignSelf::Auto | AlignSelf::Stretch)
+        && matches!(style.align_self(), AlignSelf::Auto | AlignSelf::Stretch)
         && px_spacing(style.margin.top).is_some()
         && px_spacing(style.margin.bottom).is_some()
 }
@@ -829,8 +829,8 @@ fn try_tail_in(
             || column_flex
             || (bottom_closed
                 && matches!(style.height, Dimension::Auto)
-                && matches!(style.min_height, Dimension::Auto)
-                && matches!(style.max_height, Dimension::Auto)))
+                && matches!(style.min_height(), Dimension::Auto)
+                && matches!(style.max_height(), Dimension::Auto)))
         || *style != document.computed_style_for(NodeId::from_u32(node))
     {
         return None;
@@ -1245,12 +1245,12 @@ fn try_container_children(
     if !matches!(style.display, Display::Flex | Display::Grid)
         || !in_flow_static(style)
         || !width_from_parent
-        || style.writing_mode != Default::default()
+        || style.writing_mode() != Default::default()
         // The wrapper has an auto height: so must the container, and a block
         // parent keeps it content-sized (a flex or grid parent may stretch it).
         || !matches!(style.height, Dimension::Auto)
-        || !matches!(style.min_height, Dimension::Auto)
-        || !matches!(style.max_height, Dimension::Auto)
+        || !matches!(style.min_height(), Dimension::Auto)
+        || !matches!(style.max_height(), Dimension::Auto)
         || !matches!(
             parent.style.display,
             Display::Block | Display::FlowRoot | Display::ListItem
@@ -1367,21 +1367,21 @@ fn wrapper_for(parent: &Component, width: f32, children: Vec<Component>) -> Comp
     style.float = Float::None;
     style.width = Dimension::Px(width);
     style.height = Dimension::Auto;
-    style.min_width = Dimension::Auto;
-    style.min_height = Dimension::Auto;
-    style.max_width = Dimension::Auto;
-    style.max_height = Dimension::Auto;
+    style.set_min_width(Dimension::Auto);
+    style.set_min_height(Dimension::Auto);
+    style.set_max_width(Dimension::Auto);
+    style.set_max_height(Dimension::Auto);
     style.margin = Edges::ZERO;
     style.padding = Edges::ZERO;
-    style.border_width = 0.0;
-    style.border_top_width = None;
-    style.border_right_width = None;
-    style.border_bottom_width = None;
-    style.border_left_width = None;
-    style.computed_border_widths = [Some(0.0); 4];
-    style.overflow = Overflow::Visible;
-    style.overflow_x = None;
-    style.overflow_y = None;
+    style.set_border_width(0.0);
+    style.set_border_top_width(None);
+    style.set_border_right_width(None);
+    style.set_border_bottom_width(None);
+    style.set_border_left_width(None);
+    style.set_computed_border_widths([Some(0.0); 4]);
+    style.set_overflow(Overflow::Visible);
+    style.set_overflow_x(None);
+    style.set_overflow_y(None);
     Component {
         kind: parent.kind.clone(),
         style,
@@ -1562,11 +1562,11 @@ fn end_margin_strut(component: &Component) -> Option<f32> {
         overflow.is_none_or(|overflow| matches!(overflow, Overflow::Visible))
     };
     if !matches!(style.display, Display::Block | Display::ListItem)
-        || !matches!(style.overflow, Overflow::Visible)
-        || !overflow_visible(style.overflow_x)
-        || !overflow_visible(style.overflow_y)
+        || !matches!(style.overflow(), Overflow::Visible)
+        || !overflow_visible(style.overflow_x())
+        || !overflow_visible(style.overflow_y())
         || !matches!(style.height, Dimension::Auto)
-        || !matches!(style.min_height, Dimension::Auto | Dimension::Px(0.0))
+        || !matches!(style.min_height(), Dimension::Auto | Dimension::Px(0.0))
         || component
             .children
             .iter()
@@ -1625,9 +1625,10 @@ fn anchor_stand_in(source: &Component, flex_item: bool) -> Component {
     };
     match (height, strut()) {
         (Some(height), Some(bottom)) if height > 0.0 => {
-            let mut style = Style {
-                display: Display::Block,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             };
             style.height = Dimension::Px(height);
             style.margin = source.style.margin;
@@ -1724,13 +1725,13 @@ fn column_tail_edit(old: &Component, fresh: &Component) -> Option<bool> {
     if crate::layout_ng::mode() != crate::layout_ng::Mode::On || !column_flex_stacks(old) {
         return None;
     }
-    let align = old.style.align_items;
-    let content = old.style.align_content;
+    let align = old.style.align_items();
+    let content = old.style.align_content();
     if !matches!(align, AlignItems::Stretch | AlignItems::FlexStart)
         || !matches!(content, AlignContent::Stretch | AlignContent::FlexStart)
         || !matches!(old.style.height, Dimension::Auto)
-        || !matches!(old.style.min_height, Dimension::Auto)
-        || !matches!(old.style.max_height, Dimension::Auto)
+        || !matches!(old.style.min_height(), Dimension::Auto)
+        || !matches!(old.style.max_height(), Dimension::Auto)
     {
         return None;
     }
@@ -1753,14 +1754,14 @@ fn column_tail_edit(old: &Component, fresh: &Component) -> Option<bool> {
     if fresh
         .children
         .iter()
-        .any(|child| child.style.flex_grow != 0.0)
+        .any(|child| child.style.flex_grow() != 0.0)
     {
         return None;
     }
     if appended {
         let child = &fresh.children[prefix];
         if !matches!(
-            child.style.align_self,
+            child.style.align_self(),
             AlignSelf::Auto | AlignSelf::Stretch | AlignSelf::FlexStart
         ) {
             return None;
@@ -4601,19 +4602,19 @@ fn margins_are_lengths(style: &Style) -> bool {
 fn origin_stable(old: &Style, new: &Style) -> bool {
     old.margin == new.margin
         && old.position == new.position
-        && old.top == new.top
-        && old.right == new.right
-        && old.bottom == new.bottom
-        && old.left == new.left
+        && old.top() == new.top()
+        && old.right() == new.right()
+        && old.bottom() == new.bottom()
+        && old.left() == new.left()
         && old.display == new.display
         && old.float == new.float
-        && old.flex_direction == new.flex_direction
-        && old.flex_wrap == new.flex_wrap
-        && old.flex_grow == new.flex_grow
-        && old.flex_shrink == new.flex_shrink
-        && old.align_self == new.align_self
-        && old.justify_content == new.justify_content
-        && old.align_items == new.align_items
+        && old.flex_direction() == new.flex_direction()
+        && old.flex_wrap() == new.flex_wrap()
+        && old.flex_grow() == new.flex_grow()
+        && old.flex_shrink() == new.flex_shrink()
+        && old.align_self() == new.align_self()
+        && old.justify_content() == new.justify_content()
+        && old.align_items() == new.align_items()
         && margins_are_lengths(new)
 }
 
@@ -4623,11 +4624,11 @@ fn cross_axis_start_stable(parent: &Style, child: &Style) -> bool {
     if is_block_flow(parent.display) {
         return in_flow_static(child);
     }
-    if parent.display != Display::Flex || parent.flex_direction != FlexDirection::Column {
+    if parent.display != Display::Flex || parent.flex_direction() != FlexDirection::Column {
         return false;
     }
-    let align = match child.align_self {
-        AlignSelf::Auto => parent.align_items,
+    let align = match child.align_self() {
+        AlignSelf::Auto => parent.align_items(),
         AlignSelf::FlexStart => AlignItems::FlexStart,
         AlignSelf::FlexEnd => AlignItems::FlexEnd,
         AlignSelf::Center => AlignItems::Center,

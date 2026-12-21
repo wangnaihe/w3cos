@@ -4183,20 +4183,26 @@ mod tests {
         register_rule("#item.big::before", &[("left", "40px")]);
 
         assert_eq!(
-            document.computed_style_for(item.id).left,
+            document.computed_style_for(item.id).left(),
             w3cos_std::style::Dimension::Px(10.0)
         );
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::before").left,
+            document
+                .computed_pseudo_style_for(item.id, "::before")
+                .left(),
             w3cos_std::style::Dimension::Px(20.0)
         );
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::after").left,
+            document
+                .computed_pseudo_style_for(item.id, "::after")
+                .left(),
             w3cos_std::style::Dimension::Px(30.0)
         );
         item.set_attribute(&mut document, "class", "big");
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::before").left,
+            document
+                .computed_pseudo_style_for(item.id, "::before")
+                .left(),
             w3cos_std::style::Dimension::Px(40.0)
         );
     }

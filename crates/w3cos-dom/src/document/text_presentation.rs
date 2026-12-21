@@ -71,12 +71,12 @@ mod tests {
             block.append_child(&mut document, child);
             document.body().append_child(&mut document, block);
             assert_eq!(
-                document.computed_style_for(block.id).text_align,
+                document.computed_style_for(block.id).text_align(),
                 expected,
                 "{value}"
             );
             assert_eq!(
-                document.computed_style_for(child.id).text_align,
+                document.computed_style_for(child.id).text_align(),
                 expected,
                 "inherited {value}"
             );
@@ -84,7 +84,7 @@ mod tests {
                 .style_mut(&mut document)
                 .set_property("text-align", "right");
             assert_eq!(
-                document.computed_style_for(block.id).text_align,
+                document.computed_style_for(block.id).text_align(),
                 TextAlign::Right
             );
         }
@@ -104,8 +104,8 @@ mod tests {
             element.set_attribute(&mut document, "align", value);
             document.body().append_child(&mut document, element);
             assert_eq!(
-                document.computed_style_for(element.id).text_align,
-                w3cos_std::Style::default().text_align,
+                document.computed_style_for(element.id).text_align(),
+                w3cos_std::Style::default().text_align(),
                 "{tag} align={value:?}"
             );
         }
@@ -120,17 +120,17 @@ mod tests {
         block.set_attribute(&mut document, "align", "center");
         document.body().append_child(&mut document, block);
         assert_eq!(
-            document.computed_style_for(block.id).text_align,
+            document.computed_style_for(block.id).text_align(),
             TextAlign::Center
         );
         crate::stylesheet::register_rule("div", &[("text-align", "left")]);
         assert_eq!(
-            document.computed_style_for(block.id).text_align,
+            document.computed_style_for(block.id).text_align(),
             TextAlign::Left
         );
         crate::stylesheet::register_user_rule("div", &[("text-align", "right !important")]);
         assert_eq!(
-            document.computed_style_for(block.id).text_align,
+            document.computed_style_for(block.id).text_align(),
             TextAlign::Right
         );
         crate::stylesheet::clear_rules();

@@ -1057,7 +1057,7 @@ pub fn to_component_tree() -> w3cos_std::Component {
         if virtual_words
             && component.children.iter().any(|child| {
                 crate::paint_artifact::is_virtual_words(&child.style)
-                    && child.style.line_height_is_normal
+                    && child.style.line_height_is_normal()
                     && matches!(&child.kind, w3cos_std::ComponentKind::Text { content }
                     if needs_text_leading(&child.style, content))
             })
@@ -1068,7 +1068,7 @@ pub fn to_component_tree() -> w3cos_std::Component {
             for child in children {
                 if crate::paint_artifact::is_virtual_words(&child.style)
                     && matches!(&child.kind, w3cos_std::ComponentKind::Text { content }
-                        if child.style.line_height_is_normal && needs_text_leading(&child.style, content))
+                        if child.style.line_height_is_normal() && needs_text_leading(&child.style, content))
                 {
                     component
                         .children
@@ -1079,7 +1079,7 @@ pub fn to_component_tree() -> w3cos_std::Component {
             }
         }
         if let w3cos_std::ComponentKind::Text { content } = &component.kind
-            && component.style.line_height_is_normal
+            && component.style.line_height_is_normal()
         {
             let registry = crate::font_face::FontRegistry::global();
             if let Some(primary) = registry.resolve_style(&component.style)

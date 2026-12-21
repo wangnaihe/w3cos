@@ -47,7 +47,7 @@ fn text_only_list_item_keeps_its_generated_marker() {
         assert!(
             component.children.iter().any(|child| child
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(
                     |properties| properties.contains_key("--w3cos-internal-outside-list-marker")
@@ -94,28 +94,28 @@ fn anonymous_plain_cells_keep_shaping_boundaries() {
         style::{Style, WhiteSpace},
     };
     for nested in [false, true] {
-        let parent = Style {
-            display: Display::Block,
-            white_space: WhiteSpace::NoWrap,
-            ..Style::default()
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_white_space(WhiteSpace::NoWrap);
+            __style
         };
         let cells = ["Row 333, Col 1", "Row 333, Col 2", "Row 333, Col 3"]
             .into_iter()
             .map(|text| {
-                let cell = Style {
-                    display: Display::TableCell,
-                    ..parent.clone()
+                let cell = {
+                    let mut __style = parent.clone();
+                    __style.display = Display::TableCell;
+                    __style
                 };
                 if nested {
                     Component::boxed(
                         cell,
-                        vec![Component::text(
-                            text,
-                            Style {
-                                display: Display::Inline,
-                                ..parent.clone()
-                            },
-                        )],
+                        vec![Component::text(text, {
+                            let mut __style = parent.clone();
+                            __style.display = Display::Inline;
+                            __style
+                        })],
                     )
                 } else {
                     Component::text(text, cell)

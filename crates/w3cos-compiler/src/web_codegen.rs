@@ -362,7 +362,7 @@ fn style_decl_to_css(s: &StyleDecl, signal_names: &[&str]) -> String {
     }
     if let Some(fill) = s.column_fill {
         let mut declaration = w3cos_dom::css_style::CSSStyleDeclaration::new();
-        declaration.inner.column_fill = fill;
+        declaration.inner.set_column_fill(fill);
         parts.push(format!(
             "column-fill:{}",
             declaration.get_property("column-fill")

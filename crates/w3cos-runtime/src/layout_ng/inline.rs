@@ -43,7 +43,7 @@ const EPSILON: f32 = 1.0 / 128.0;
 
 fn has_marker(style: &Style, key: &str) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.may_contain(key) && props.contains_key(key))
 }
@@ -151,8 +151,8 @@ pub(super) fn definite_clamp_block(style: &Style) -> Option<f32> {
         }
     };
     let height = resolve(style.height);
-    let max_height = resolve(style.max_height);
-    let min_height = resolve(style.min_height);
+    let max_height = resolve(style.max_height());
+    let min_height = resolve(style.min_height());
     // `min-height` alone is not a clamp cap (auto-012). When both
     // min and max are definite, the used constraint is max(min, max)
     // (CSS 2.1 10.7; auto-014).
@@ -167,10 +167,10 @@ pub(super) fn definite_clamp_block(style: &Style) -> Option<f32> {
         (None, None, _) => unreachable!(),
     };
     let padding = style.padding_lengths();
-    let bt = style.border_top_width.unwrap_or(0.0);
-    let bb = style.border_bottom_width.unwrap_or(0.0);
+    let bt = style.border_top_width().unwrap_or(0.0);
+    let bb = style.border_bottom_width().unwrap_or(0.0);
     let edges = padding.top + padding.bottom + bt + bb;
-    let content = if style.box_sizing == w3cos_std::style::BoxSizing::BorderBox {
+    let content = if style.box_sizing() == w3cos_std::style::BoxSizing::BorderBox {
         (used - edges).max(0.0)
     } else {
         used
@@ -196,7 +196,7 @@ fn clamp_ellipsis_piece_ok(item: &InlineItem, content: &str, style: &Style) -> b
         return false;
     }
     let slice = clamp_item_text(item, content);
-    let preserve = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+    let preserve = matches!(style.white_space(), WhiteSpace::Pre | WhiteSpace::PreWrap);
     if preserve {
         return !slice.contains(|c: char| c.is_whitespace() && c != ' ')
             && !slice.contains("  ")
@@ -313,7 +313,7 @@ fn trim_line_for_block_ellipsis(
 }
 
 fn marker_value<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style.custom_properties.as_ref()?.get(key)
+    style.custom_properties().as_ref()?.get(key)
 }
 /// The cascade's UAX #9 pass (reorder_explicit_bidi_*) replaces a bidi
 /// paragraph's text by visual-order fragments: ltr, already reversed and
@@ -346,13 +346,13 @@ fn line_width_leaf(style: &Style, container: &Style) -> bool {
     has_marker(style, LINE_WIDTH_MARKER)
         || (has_marker(style, w3cos_std::inline_text::CSSOM_OWNER_RANGES)
             && matches!(
-                container.white_space,
+                container.white_space(),
                 WhiteSpace::Normal | WhiteSpace::PreLine
             )
             && !matches!(style.position, Position::Absolute | Position::Fixed)
             && (!matches!(container.width, Dimension::Auto)
-                || container.text_indent != Dimension::Px(0.0)
-                || container.text_align != TextAlign::Start
+                || container.text_indent() != Dimension::Px(0.0)
+                || container.text_align() != TextAlign::Start
                 || has_marker(container, "--w3cos-internal-text-align-last")))
 }
 
@@ -367,7 +367,7 @@ pub(super) const VALIGN_LENGTH_MARKER: &str = "--w3cos-internal-vertical-align-l
 /// The resolved `vertical-align` length (positive raises).
 fn valign_length(style: &Style) -> Option<f32> {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(VALIGN_LENGTH_MARKER))
         .and_then(|v| v.split_whitespace().next())
@@ -378,7 +378,7 @@ fn valign_length(style: &Style) -> Option<f32> {
 /// aligned subtree is placed against the line box edge (CSS 2.1 10.8.1).
 pub(super) fn line_relative_align(style: &Style) -> Option<bool> {
     match style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(VALIGN_MARKER))
     {
@@ -393,10 +393,10 @@ pub(super) fn line_relative_align(style: &Style) -> Option<bool> {
 fn valign_reason(style: &Style) -> Option<&'static str> {
     use w3cos_std::style::AlignSelf;
     let marker = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(VALIGN_MARKER));
-    match (marker, style.align_self) {
+    match (marker, style.align_self()) {
         // middle: a baseline shift (vertical_align_shift).
         (None, AlignSelf::Auto | AlignSelf::Baseline | AlignSelf::Center) => None,
         (Some("top" | "text-top"), AlignSelf::FlexStart)
@@ -443,7 +443,7 @@ fn vertical_align_shift(style: &Style, ascent: f32, descent: f32, parent: &Style
         return Some(-(length * 64.0).trunc() / 64.0);
     }
     match style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(VALIGN_MARKER))
     {
@@ -454,7 +454,7 @@ fn vertical_align_shift(style: &Style, ascent: f32, descent: f32, parent: &Style
         }
         _ => {}
     }
-    if style.align_self != w3cos_std::style::AlignSelf::Center {
+    if style.align_self() != w3cos_std::style::AlignSelf::Center {
         return Some(0.0);
     }
     let x_height = x_height(parent).why("x-height")?;
@@ -468,15 +468,15 @@ fn vertical_align_shift(style: &Style, ascent: f32, descent: f32, parent: &Style
 fn paints_nothing(style: &Style) -> bool {
     zero_edges(style)
         && style.background.a == 0
-        && style.background_image.is_none()
-        && style.box_shadow.is_none()
-        && style.box_shadows.is_empty()
-        && (style.outline_style == w3cos_std::style::OutlineStyle::None
-            || style.outline_width == 0.0)
+        && style.background_image().is_none()
+        && style.box_shadow().is_none()
+        && style.box_shadows().is_empty()
+        && (style.outline_style() == w3cos_std::style::OutlineStyle::None
+            || style.outline_width() == 0.0)
         && style.opacity == 1.0
-        && style.filter.is_none()
-        && style.transform == w3cos_std::style::Transform2D::default()
-        && style.text_decoration == w3cos_std::style::TextDecoration::None
+        && style.filter().is_none()
+        && style.transform() == w3cos_std::style::Transform2D::default()
+        && style.text_decoration() == w3cos_std::style::TextDecoration::None
 }
 
 /// A spacing LayoutNG's inline items can read without a percentage basis.
@@ -525,12 +525,12 @@ fn zero_edges(style: &Style) -> bool {
         }
     };
     edges_zero
-        && style.border_width == 0.0
+        && style.border_width() == 0.0
         && [
-            style.border_top_width,
-            style.border_right_width,
-            style.border_bottom_width,
-            style.border_left_width,
+            style.border_top_width(),
+            style.border_right_width(),
+            style.border_bottom_width(),
+            style.border_left_width(),
         ]
         .into_iter()
         .flatten()
@@ -550,7 +550,7 @@ fn is_collapsible_space(c: char) -> bool {
 }
 
 fn collapses_whitespace(style: &Style) -> bool {
-    matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
+    matches!(style.white_space(), WhiteSpace::Normal | WhiteSpace::NoWrap)
 }
 
 /// Line-breaking text of an item: collapsed whitespace modes rewrite
@@ -604,7 +604,7 @@ fn text_style_reason(content: &str, style: &Style) -> Option<&'static str> {
     // line, pre-wrap wraps with hanging preserved spaces, pre-line equals
     // normal.  (break-spaces is not a WhiteSpace value here.)
     if !matches!(
-        style.white_space,
+        style.white_space(),
         WhiteSpace::Normal
             | WhiteSpace::NoWrap
             | WhiteSpace::Pre
@@ -613,7 +613,7 @@ fn text_style_reason(content: &str, style: &Style) -> Option<&'static str> {
     ) {
         return Some("text:white-space");
     }
-    if style.text_indent != Dimension::Px(0.0) {
+    if style.text_indent() != Dimension::Px(0.0) {
         return Some("text:indent");
     }
     // hanging-punctuation: last hangs the paragraph's final closing
@@ -632,13 +632,13 @@ fn text_style_reason(content: &str, style: &Style) -> Option<&'static str> {
     // break-word) only adds emergency breaks inside a word that overflows its
     // line; line building bails when one is needed ("break-word-overflow").
     if !matches!(
-        style.word_break,
+        style.word_break(),
         WordBreak::Normal | WordBreak::BreakAll | WordBreak::KeepAll
     ) && !break_word_supported(style)
     {
         return Some("text:word-break");
     }
-    if style.text_align == TextAlign::Justify {
+    if style.text_align() == TextAlign::Justify {
         return Some("text:justify");
     }
     if !text_align_last_supported(style) {
@@ -700,7 +700,7 @@ fn leaf_bidi_levels(
         }
         ranges.push(start..text.len());
     }
-    let base = if container.direction == TextDirection::Rtl {
+    let base = if container.direction() == TextDirection::Rtl {
         Level::rtl()
     } else {
         Level::ltr()
@@ -824,7 +824,7 @@ fn supported_script_in(content: &str, reordered: bool) -> bool {
 /// its text fragment is that line box so paint sits on its baseline.
 fn fallback_grows_line(content: &str, style: &Style) -> bool {
     #[cfg(feature = "skia")]
-    if style.line_height_is_normal {
+    if style.line_height_is_normal() {
         // Tabs are never shaped (NGInlineItem kControl): they cannot pull
         // in a fallback face.
         let shaped: std::borrow::Cow<str> = if content.contains('\t') {
@@ -845,7 +845,7 @@ fn fallback_grows_line(content: &str, style: &Style) -> bool {
 /// with neither needs no per-line fallback check.
 fn may_fallback_grow(content: &str, style: &Style) -> bool {
     #[cfg(feature = "skia")]
-    if style.line_height_is_normal {
+    if style.line_height_is_normal() {
         return !latin1(&content.replace('\t', ""));
     }
     let _ = (content, style);
@@ -881,20 +881,20 @@ fn text_content_reason(content: &str, newline_ok: bool, tabs_ok: bool) -> Option
 fn preserved_tabs_ok(content: &str, style: &Style, block: &Style) -> bool {
     // (pre-wrap: paint resolves block tab stops from the line box only for
     // `pre` text, InlineLineContext.)
-    style.white_space == WhiteSpace::Pre
-        && style.direction == TextDirection::Ltr
-        && block.direction == TextDirection::Ltr
+    style.white_space() == WhiteSpace::Pre
+        && style.direction() == TextDirection::Ltr
+        && block.direction() == TextDirection::Ltr
         && !content.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
-        && style.text_indent == Dimension::Px(0.0)
-        && block.text_indent == Dimension::Px(0.0)
-        && matches!(block.text_align, TextAlign::Start | TextAlign::Left)
+        && style.text_indent() == Dimension::Px(0.0)
+        && block.text_indent() == Dimension::Px(0.0)
+        && matches!(block.text_align(), TextAlign::Start | TextAlign::Left)
         && style.font_family == block.font_family
         && style.font_size == block.font_size
         && style.font_weight == block.font_weight
         && style.font_style == block.font_style
-        && style.font_variant == block.font_variant
-        && style.letter_spacing == block.letter_spacing
-        && style.word_spacing == block.word_spacing
+        && style.font_variant() == block.font_variant()
+        && style.letter_spacing() == block.letter_spacing()
+        && style.word_spacing() == block.word_spacing()
 }
 
 /// A block-level text leaf (`<p>text</p>` lowered to one Text box).  Its
@@ -912,12 +912,12 @@ fn text_leaf_has_edges(style: &Style) -> bool {
     [padding.top, padding.right, padding.bottom, padding.left]
         .into_iter()
         .any(|v| v != 0.0)
-        || style.border_width != 0.0
+        || style.border_width() != 0.0
         || [
-            style.border_top_width,
-            style.border_right_width,
-            style.border_bottom_width,
-            style.border_left_width,
+            style.border_top_width(),
+            style.border_right_width(),
+            style.border_bottom_width(),
+            style.border_left_width(),
         ]
         .into_iter()
         .flatten()
@@ -936,7 +936,8 @@ pub(super) fn block_text_reason_at(
 ) -> Option<&'static str> {
     let style = flat[index].style;
     if text_leaf_has_edges(style) {
-        let horizontal = |s: &Style| s.writing_mode == w3cos_std::style::WritingMode::HorizontalTb;
+        let horizontal =
+            |s: &Style| s.writing_mode() == w3cos_std::style::WritingMode::HorizontalTb;
         let parent_horizontal = flat[index]
             .parent
             .is_some_and(|parent| horizontal(flat[parent].style));
@@ -1051,14 +1052,14 @@ impl InlineEdges {
     fn of(style: &Style) -> Self {
         let p = style.padding_lengths();
         let m = style.margin_lengths();
-        let border = |side: Option<f32>| side.unwrap_or(style.border_width);
+        let border = |side: Option<f32>| side.unwrap_or(style.border_width());
         InlineEdges {
-            start: m.left + border(style.border_left_width) + p.left,
-            end: p.right + border(style.border_right_width) + m.right,
+            start: m.left + border(style.border_left_width()) + p.left,
+            end: p.right + border(style.border_right_width()) + m.right,
             margin_start: m.left,
             margin_end: m.right,
-            top: border(style.border_top_width) + p.top,
-            bottom: border(style.border_bottom_width) + p.bottom,
+            top: border(style.border_top_width()) + p.top,
+            bottom: border(style.border_bottom_width()) + p.bottom,
         }
     }
 }
@@ -1100,8 +1101,8 @@ fn inline_text_reason(
     // (A visual-order fragment is laid out ltr whatever the paragraph's
     // direction.)
     let fragment = bidi_fragment(style);
-    if (style.direction != container.direction && !fragment)
-        || (style.unicode_bidi != w3cos_std::style::UnicodeBidi::Normal
+    if (style.direction() != container.direction() && !fragment)
+        || (style.unicode_bidi() != w3cos_std::style::UnicodeBidi::Normal
             && !(sole && super::block::block_unicode_bidi_ok(style)))
     {
         return Some("direction");
@@ -1114,11 +1115,11 @@ fn inline_text_reason(
     // affect alignment. Any other rtl pre-wrap stays on legacy.
     // `white-space: break-spaces` does not hang; that flag bails below.
     let paragraph = paragraph_leaf(style, sole, container);
-    if container.direction == TextDirection::Rtl
+    if container.direction() == TextDirection::Rtl
         && !paragraph
-        && style.white_space == WhiteSpace::PreWrap
+        && style.white_space() == WhiteSpace::PreWrap
         && !fragment
-        && !style.break_spaces
+        && !style.break_spaces()
     {
         return Some("bidi:white-space");
     }
@@ -1128,7 +1129,7 @@ fn inline_text_reason(
     // Preserved newlines (CSS Text 3 4.1.1) in a sole leaf: paint breaks
     // the lines; a trailing one only through the paragraph wrapper.
     let newline_ok = sole
-        && match style.white_space {
+        && match style.white_space() {
             WhiteSpace::PreLine => line_width,
             // (line-height: normal mixes the strut's computed line height
             // with the font's line spacing differently in legacy.)
@@ -1164,7 +1165,7 @@ fn inline_text_reason(
     }
     if line_width {
         // Per-line bidi fragments already carry one visual line each.
-        if !sole && !(fragment && !style.break_spaces) {
+        if !sole && !(fragment && !style.break_spaces()) {
             return Some("text:line-width-shared");
         }
     } else {
@@ -1181,7 +1182,7 @@ fn inline_text_reason(
         }
         // break-all / overflow-wrap add emergency breaks inside an item.
         if !matches!(
-            style.word_break,
+            style.word_break(),
             w3cos_std::style::WordBreak::Normal
                 | w3cos_std::style::WordBreak::KeepAll
                 | w3cos_std::style::WordBreak::BreakAll
@@ -1191,7 +1192,7 @@ fn inline_text_reason(
         }
         // BreakSpaceType::kAfterEverySpace between items is not modelled
         // (a paragraph leaf is wrapped by paint with crate::line_break).
-        if style.break_spaces {
+        if style.break_spaces() {
             return Some("text:break-spaces");
         }
         // Items may hold internal soft-wrap opportunities (the breaker falls
@@ -1387,24 +1388,24 @@ fn inline_box_reason(
     {
         return Some("text:positioned");
     }
-    if style.direction != container.direction
-        || style.unicode_bidi != w3cos_std::style::UnicodeBidi::Normal
+    if style.direction() != container.direction()
+        || style.unicode_bidi() != w3cos_std::style::UnicodeBidi::Normal
     {
         return Some("direction");
     }
-    if style.white_space != container.white_space {
+    if style.white_space() != container.white_space() {
         return Some("text:white-space");
     }
     if let Some(reason) = valign_reason(style) {
         return Some(reason);
     }
     // (A middle / text-top / text-bottom box would shift its whole subtree.)
-    if style.align_self == w3cos_std::style::AlignSelf::Center {
+    if style.align_self() == w3cos_std::style::AlignSelf::Center {
         return Some("vertical-align-middle-box");
     }
     if matches!(
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|p| p.get(VALIGN_MARKER)),
         Some("text-top" | "text-bottom")
@@ -1505,20 +1506,20 @@ fn container_reason_uncached(flat: &[FlatNodeInfo], index: usize) -> Option<&'st
     {
         return Some("ifc:unmarked");
     }
-    if style.text_align == TextAlign::Justify {
+    if style.text_align() == TextAlign::Justify {
         return Some("text:justify");
     }
     if !text_align_last_supported(style) {
         return Some("text:align-last");
     }
-    if style.text_indent != Dimension::Px(0.0) {
+    if style.text_indent() != Dimension::Px(0.0) {
         return Some("text:indent");
     }
     // Without a newline (the content gate): pre is one preserved unwrapped
     // line, pre-wrap wraps with hanging preserved spaces, pre-line equals
     // normal.  (break-spaces is not a WhiteSpace value here.)
     if !matches!(
-        style.white_space,
+        style.white_space(),
         WhiteSpace::Normal
             | WhiteSpace::NoWrap
             | WhiteSpace::Pre
@@ -1659,7 +1660,7 @@ struct RunBits {
 
 impl RunBits {
     fn of(style: &Style, parent: &Style) -> Self {
-        let line = (!style.line_height_is_normal).then(|| {
+        let line = (!style.line_height_is_normal()).then(|| {
             let (height, baseline) = text_line_metrics("", style);
             (
                 height,
@@ -1684,8 +1685,8 @@ impl RunBits {
 #[inline(always)]
 fn item_internal_opportunity(content: &str, style: &Style, runs: u8) -> bool {
     if runs != 0
-        && style.word_break != WordBreak::BreakAll
-        && style.line_break != LineBreak::Anywhere
+        && style.word_break() != WordBreak::BreakAll
+        && style.line_break() != LineBreak::Anywhere
         && content
             .trim_matches(' ')
             .bytes()
@@ -1702,7 +1703,7 @@ fn item_internal_opportunity(content: &str, style: &Style, runs: u8) -> bool {
 
 /// `may_fallback_grow` is false outside `line-height: normal`.
 fn item_may_fallback(content: &str, style: &Style, runs: u8) -> bool {
-    if runs != 0 && !style.line_height_is_normal {
+    if runs != 0 && !style.line_height_is_normal() {
         if runs == 2 && may_fallback_grow(content, style) {
             super::text_runs::mismatch("may-fallback", format_args!("{content:?}"));
             return true;
@@ -1940,15 +1941,16 @@ fn push_virtual_group(
         // (its own run) is shaped without its box edges.
         let bare = (!bits.zero).then(|| {
             let defaults = Style::default();
-            Style {
-                padding: defaults.padding,
-                margin: defaults.margin,
-                border_width: 0.0,
-                border_top_width: None,
-                border_right_width: None,
-                border_bottom_width: None,
-                border_left_width: None,
-                ..style.clone()
+            {
+                let mut __style = style.clone();
+                __style.padding = defaults.padding;
+                __style.margin = defaults.margin;
+                __style.set_border_width(0.0);
+                __style.set_border_top_width(None);
+                __style.set_border_right_width(None);
+                __style.set_border_bottom_width(None);
+                __style.set_border_left_width(None);
+                __style
             }
         });
         let measure = bare.as_ref().unwrap_or(style);
@@ -1981,7 +1983,7 @@ fn push_virtual_group(
             range,
             raw,
             // Preserved spaces (pre) do not hang (CSS Text 3 4.1.3).
-            raw_hang: if container.white_space == WhiteSpace::Pre {
+            raw_hang: if container.white_space() == WhiteSpace::Pre {
                 raw
             } else {
                 hang_advance(content, text_raw, measure) + inline_edges + box_start + box_end
@@ -2104,7 +2106,8 @@ fn leaf_gate(
         return LeafGate::Fail("vertical-align-nested");
     }
     let parent = open.last().map_or(style, |&b| flat[b].style);
-    if info.style.align_self == w3cos_std::style::AlignSelf::Center && x_height(parent).is_none() {
+    if info.style.align_self() == w3cos_std::style::AlignSelf::Center && x_height(parent).is_none()
+    {
         return LeafGate::Fail("vertical-align-middle-font");
     }
     if is_atomic_inline(flat, child) {
@@ -2118,7 +2121,7 @@ fn leaf_gate(
     if info.subtree_end > child + 1 {
         return LeafGate::Fail("ifc:atomic-or-span");
     }
-    if info.style.white_space != style.white_space {
+    if info.style.white_space() != style.white_space() {
         return LeafGate::Fail("text:white-space");
     }
     // On the first line (no forced break or preserved newline in an
@@ -2131,10 +2134,10 @@ fn leaf_gate(
         // Forced breaks folded into the leaf (split into kControl items
         // at item building): the forced-break rules below, with the
         // leaf's own font; visual-order and rtl paragraphs stay on legacy.
-        if !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
+        if !matches!(style.white_space(), WhiteSpace::Normal | WhiteSpace::NoWrap)
             || has_marker(flat[0].style, QUIRKS_MARKER)
             || !same_font(info.style, style)
-            || style.direction == TextDirection::Rtl
+            || style.direction() == TextDirection::Rtl
             || bidi_fragment(info.style)
             || !zero_edges(info.style)
         {
@@ -2149,12 +2152,12 @@ fn leaf_gate(
         // A frozen pre-wrap bidi line (the `ch` estimate) is a hard
         // break between already-wrapped visual lines. Trailing spaces
         // were excluded from those lines, so they hang.
-        let frozen_prewrap = style.white_space == WhiteSpace::PreWrap
-            && style.direction == TextDirection::Rtl
+        let frozen_prewrap = style.white_space() == WhiteSpace::PreWrap
+            && style.direction() == TextDirection::Rtl
             && bidi_fragment(info.style)
-            && !style.break_spaces;
+            && !style.break_spaces();
         if !same_font(info.style, style)
-            || !(matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap)
+            || !(matches!(style.white_space(), WhiteSpace::Normal | WhiteSpace::NoWrap)
                 || frozen_prewrap)
             || has_marker(flat[0].style, QUIRKS_MARKER)
         {
@@ -2187,7 +2190,7 @@ fn rtl_paragraph_reason(
     if texts().any(|c| bidi_fragment(flat[c].style)) {
         return (!texts().all(|c| bidi_fragment(flat[c].style))).then_some("bidi:fragment-mixed");
     }
-    if container.direction != TextDirection::Rtl {
+    if container.direction() != TextDirection::Rtl {
         return None;
     }
     if let [InlineEntry::Leaf(c)] = entries[..]
@@ -2233,8 +2236,8 @@ fn text_line_metrics(content: &str, style: &Style) -> (f32, f32) {
     // shaped face's line spacing (a fallback in `Ahem, monospace`) would
     // open a gap the reference does not have.
     #[cfg(feature = "skia")]
-    if style.line_height_is_normal
-        && !(bidi_fragment(style) && style.white_space == WhiteSpace::PreWrap)
+    if style.line_height_is_normal()
+        && !(bidi_fragment(style) && style.white_space() == WhiteSpace::PreWrap)
     {
         let shaped = content.replace('\t', "");
         let text = if content.contains('\t') {
@@ -2290,11 +2293,11 @@ fn sideways_strut(style: &Style) -> (f32, f32) {
 /// removes half-leading outside the em box of the first/last line.
 fn text_box_trim_ends(style: &Style) -> (bool, bool) {
     let trim = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-text-box-trim"));
     let edge = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-text-box-edge"));
     // Only an authored `text-box-edge: text` is implemented so far.
@@ -2617,8 +2620,8 @@ pub(super) fn internal_opportunity(content: &str, style: &Style) -> bool {
     } else {
         core
     };
-    if style.word_break != WordBreak::BreakAll
-        && style.line_break != LineBreak::Anywhere
+    if style.word_break() != WordBreak::BreakAll
+        && style.line_break() != LineBreak::Anywhere
         && core.bytes().all(|b| b.is_ascii_alphanumeric())
     {
         // FillAscii: no opportunity between ASCII letters and digits
@@ -2628,7 +2631,7 @@ pub(super) fn internal_opportunity(content: &str, style: &Style) -> bool {
     }
     // keep-all / auto-phrase remove the CJK opportunities of the legacy
     // set: only crate::line_break's own count there.
-    let keep_all = style.word_break == WordBreak::KeepAll || suppresses_hyphenation(style);
+    let keep_all = style.word_break() == WordBreak::KeepAll || suppresses_hyphenation(style);
     (!keep_all && core.chars().any(is_soft_wrap_char))
         || ifc_break_opportunities(core, style)
             .iter()
@@ -2668,8 +2671,8 @@ fn snap(advance: f32) -> f32 {
 
 fn same_text_font(a: &Style, b: &Style) -> bool {
     same_font(a, b)
-        || (a.line_height_is_normal
-            && b.line_height_is_normal
+        || (a.line_height_is_normal()
+            && b.line_height_is_normal()
             && (a.line_height - b.line_height).abs() < 0.01
             && a.font_family == b.font_family
             && a.font_size == b.font_size
@@ -2692,7 +2695,7 @@ fn same_font(a: &Style, b: &Style) -> bool {
 #[inline(always)]
 fn same_run(a: &Style, b: &Style) -> bool {
     fn source(s: &Style) -> Option<&str> {
-        s.custom_properties
+        s.custom_properties()
             .as_ref()
             .and_then(|p| p.get(w3cos_std::inline_text::SOURCE_RUN))
     }
@@ -2705,9 +2708,9 @@ fn same_run(a: &Style, b: &Style) -> bool {
         && a.font_size == b.font_size
         && a.font_weight == b.font_weight
         && a.font_style == b.font_style
-        && a.font_variant == b.font_variant
-        && a.letter_spacing == b.letter_spacing
-        && a.word_spacing == b.word_spacing
+        && a.font_variant() == b.font_variant()
+        && a.letter_spacing() == b.letter_spacing()
+        && a.word_spacing() == b.word_spacing()
 }
 
 /// A text item holding preserved tabs (the gate keeps it on the first line
@@ -3042,7 +3045,7 @@ fn mark_hanging_last(flat: &[FlatNodeInfo], items: &mut [InlineItem]) {
         return;
     };
     let style = flat[item.index].style;
-    if !style.hanging_punctuation_last || item.atomic.is_some() || item.box_end != 0.0 {
+    if !style.hanging_punctuation_last() || item.atomic.is_some() || item.box_end != 0.0 {
         return;
     }
     let text = item_text(flat, item);
@@ -3217,7 +3220,7 @@ struct Line {
 /// container's direction, and an overflowing line is start-aligned (CSS
 /// Text 3 6.1), which in rtl puts it left of the content box.
 pub(super) fn align_offset(style: &Style, free: f32) -> f32 {
-    align_offset_by(style, style.text_align, free)
+    align_offset_by(style, style.text_align(), free)
 }
 
 const TEXT_ALIGN_LAST: &str = "--w3cos-internal-text-align-last";
@@ -3256,12 +3259,12 @@ pub(super) fn line_align_offset(style: &Style, free: f32, last: bool) -> f32 {
     let align = last
         .then(|| text_align_last(style))
         .flatten()
-        .unwrap_or(style.text_align);
+        .unwrap_or(style.text_align());
     align_offset_by(style, align, free)
 }
 
 fn align_offset_by(style: &Style, align: TextAlign, free: f32) -> f32 {
-    let rtl = style.direction == TextDirection::Rtl;
+    let rtl = style.direction() == TextDirection::Rtl;
     if free < 0.0 {
         return if rtl { free } else { 0.0 };
     }
@@ -3350,7 +3353,7 @@ pub(super) fn paragraph_box(
         // line box, or when line-height: normal lines also soft-wrap.)
         let forced = has_forced_break(content, style)
             && font_height <= line + EPSILON
-            && !(style.line_height_is_normal && soft_wrapped());
+            && !(style.line_height_is_normal() && soft_wrapped());
         (
             crate::layout::inline_upper_leading(line, font_height),
             if forced { font_height } else { height },
@@ -3378,7 +3381,7 @@ fn paragraph_height(
     let ascent = strut_ascent.max(baseline);
     let single_height = ascent + strut_descent.max(line - baseline);
     let forced = has_forced_break(content, style);
-    let fits = matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre)
+    let fits = matches!(style.white_space(), WhiteSpace::NoWrap | WhiteSpace::Pre)
         || max_content_width(content, style) <= width + EPSILON;
     if !forced && fits {
         return (single_height, true, ascent);
@@ -3551,7 +3554,7 @@ fn measure_max_content_width(content: &str, style: &Style) -> f32 {
 /// `break-word` is modelled only where its extra emergency breaks are never
 /// needed (line building bails otherwise).
 fn break_word_supported(style: &Style) -> bool {
-    style.word_break == WordBreak::BreakWord
+    style.word_break() == WordBreak::BreakWord
 }
 
 /// A forced line break inside a leaf: a coalesced `<br>` or a preserved
@@ -3560,7 +3563,7 @@ fn has_forced_break(content: &str, style: &Style) -> bool {
     content.contains(['\u{2028}', '\u{2029}'])
         || (content.contains('\n')
             && matches!(
-                style.white_space,
+                style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
             ))
 }
@@ -3576,9 +3579,10 @@ pub(super) fn block_text_measure_style(style: &Style) -> std::borrow::Cow<'_, St
     {
         return std::borrow::Cow::Borrowed(style);
     }
-    std::borrow::Cow::Owned(Style {
-        padding: Edges::ZERO,
-        ..style.clone()
+    std::borrow::Cow::Owned({
+        let mut __style = style.clone();
+        __style.padding = Edges::ZERO;
+        __style
     })
 }
 
@@ -4217,13 +4221,13 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
     const PROPERTY_MEMO_CSSOM_OWNERS: u32 = 3;
     #[inline]
     fn memo_marker(style: &Style, slot: u32, key: &str) -> bool {
-        style.custom_properties.as_ref().is_some_and(|props| {
+        style.custom_properties().as_ref().is_some_and(|props| {
             props.memo_flag(slot, |map| map.may_contain(key) && map.contains_key(key))
         })
     }
     let root = flat[index].style;
     h = mix(h, dimension(root.width));
-    h = mix(h, dimension(root.min_width));
+    h = mix(h, dimension(root.min_width()));
     h = mix(
         h,
         u64::from(memo_marker(
@@ -4238,9 +4242,9 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
     );
     for (offset, node) in flat[index + 1..end].iter().enumerate() {
         let style = node.style;
-        if style.custom_properties.is_none()
+        if style.custom_properties().is_none()
             && matches!(style.width, Dimension::Auto)
-            && matches!(style.min_width, Dimension::Auto)
+            && matches!(style.min_width(), Dimension::Auto)
         {
             continue;
         }
@@ -4253,11 +4257,11 @@ fn lowered_lines_key(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
         if marked
             || owners
             || !matches!(style.width, Dimension::Auto)
-            || !matches!(style.min_width, Dimension::Auto)
+            || !matches!(style.min_width(), Dimension::Auto)
         {
             h = mix(h, offset as u64 + 1);
             h = mix(h, dimension(style.width));
-            h = mix(h, dimension(style.min_width));
+            h = mix(h, dimension(style.min_width()));
             h = mix(h, u64::from(marked) | (u64::from(owners) << 1));
         }
     }
@@ -4538,7 +4542,7 @@ fn layout_lines_uncached(
     {
         let style = flat[child].style;
         let width = text_intrinsic_size(content, style).0;
-        if style.white_space == WhiteSpace::PreWrap
+        if style.white_space() == WhiteSpace::PreWrap
             && content
                 .split('\n')
                 .any(|line| text_intrinsic_size(line, style).0 > available + EPSILON)
@@ -4578,7 +4582,7 @@ fn layout_lines_uncached(
             // followed by the block ellipsis. `line-clamp: auto` with a
             // zero content-box cap keeps no lines. `continue: collapse`
             // without block-ellipsis keeps the line and hides the rest.
-            if floats.is_some() || style.white_space != WhiteSpace::Pre {
+            if floats.is_some() || style.white_space() != WhiteSpace::Pre {
                 return super::bail("clamp-text");
             }
             if n == 0 {
@@ -4673,13 +4677,16 @@ fn layout_lines_uncached(
 
     // Preserved spaces: pre (neither collapse nor hang) and pre-wrap (hang at
     // the line end, CSS Text 3 4.1.3).
-    let preserve = matches!(container.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
-    let hang_preserved = container.white_space == WhiteSpace::PreWrap;
+    let preserve = matches!(
+        container.white_space(),
+        WhiteSpace::Pre | WhiteSpace::PreWrap
+    );
+    let hang_preserved = container.white_space() == WhiteSpace::PreWrap;
     // NGBidiParagraph levels (an ltr paragraph without strong R, which the
     // script gate rejects, resolves to level 0 throughout).
     // Visual-order fragments are placed in the given order (one line per
     // estimated line: a soft wrap here falls back below).
-    let levels = if container.direction == TextDirection::Rtl && !fragments {
+    let levels = if container.direction() == TextDirection::Rtl && !fragments {
         leaf_bidi_levels(flat, &children, container).ok()?
     } else {
         vec![LeafLevel::default(); children.len()]
@@ -4739,9 +4746,9 @@ fn layout_lines_uncached(
                 // boxes synthesize the alphabetic baseline from the under
                 // margin edge; in a horizontal-tb line that is the physical
                 // bottom of the margin box.
-                let orthogonal = container.writing_mode
+                let orthogonal = container.writing_mode()
                     == w3cos_std::style::WritingMode::HorizontalTb
-                    && style.writing_mode != w3cos_std::style::WritingMode::HorizontalTb;
+                    && style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb;
                 let ascent = match result.last_baseline {
                     // (A button keeps its content baseline, as in block.rs.)
                     _ if super::block::baseline_is_margin_edge(style)
@@ -4910,15 +4917,16 @@ fn layout_lines_uncached(
                 // (its own run) is shaped without its box edges.
                 let bare = (!bits.zero).then(|| {
                     let defaults = Style::default();
-                    Style {
-                        padding: defaults.padding,
-                        margin: defaults.margin,
-                        border_width: 0.0,
-                        border_top_width: None,
-                        border_right_width: None,
-                        border_bottom_width: None,
-                        border_left_width: None,
-                        ..style.clone()
+                    {
+                        let mut __style = style.clone();
+                        __style.padding = defaults.padding;
+                        __style.margin = defaults.margin;
+                        __style.set_border_width(0.0);
+                        __style.set_border_top_width(None);
+                        __style.set_border_right_width(None);
+                        __style.set_border_bottom_width(None);
+                        __style.set_border_left_width(None);
+                        __style
                     }
                 });
                 let measure = bare.as_ref().unwrap_or(style);
@@ -4952,7 +4960,7 @@ fn layout_lines_uncached(
                     range: None,
                     raw,
                     // Preserved spaces (pre) do not hang (CSS Text 3 4.1.3).
-                    raw_hang: if container.white_space == WhiteSpace::Pre {
+                    raw_hang: if container.white_space() == WhiteSpace::Pre {
                         raw
                     } else {
                         hang_advance(content, text_raw, measure)
@@ -5018,7 +5026,7 @@ fn layout_lines_uncached(
 
     // NGLineBreaker.
     let can_wrap = matches!(
-        container.white_space,
+        container.white_space(),
         WhiteSpace::Normal | WhiteSpace::PreWrap | WhiteSpace::PreLine
     );
     let mut lines: Vec<Vec<usize>> = Vec::new();
@@ -5117,12 +5125,12 @@ fn layout_lines_uncached(
         if !fits
             && current.is_empty()
             && can_wrap
-            && flat[item.index].style.word_break == WordBreak::BreakWord
+            && flat[item.index].style.word_break() == WordBreak::BreakWord
             && !item.whitespace_only
             // pre / pre-wrap never take overflow-wrap emergency breaks
             // (main #413; white-space-intrinsic-size-003 / 016).
             && !matches!(
-                flat[item.index].style.white_space,
+                flat[item.index].style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap
             )
         {
@@ -5227,7 +5235,7 @@ fn layout_lines_uncached(
             }
             None => {
                 // No opportunity on this line: the item overflows.
-                if flat[item.index].style.word_break == WordBreak::BreakWord
+                if flat[item.index].style.word_break() == WordBreak::BreakWord
                     && !item.whitespace_only
                 {
                     return super::bail("break-word-overflow");
@@ -5852,8 +5860,8 @@ pub(super) fn text_min_max(content: &str, style: &Style) -> MinMax {
     let forced = has_forced_break(content, style)
         || (content.contains('\n')
             && !collapses_whitespace(style)
-            && !matches!(style.white_space, WhiteSpace::Pre));
-    let min = if matches!(style.white_space, WhiteSpace::NoWrap | WhiteSpace::Pre) {
+            && !matches!(style.white_space(), WhiteSpace::Pre));
+    let min = if matches!(style.white_space(), WhiteSpace::NoWrap | WhiteSpace::Pre) {
         Some(max)
     } else if !forced
         && latin1(measure)
@@ -5863,7 +5871,7 @@ pub(super) fn text_min_max(content: &str, style: &Style) -> MinMax {
     {
         // Pre-wrap: trailing preserved spaces hang and do not affect
         // min-content (CSS Text 3; white-space-intrinsic-size-003).
-        let body = if style.white_space == WhiteSpace::PreWrap {
+        let body = if style.white_space() == WhiteSpace::PreWrap {
             measure.trim_end_matches(' ')
         } else {
             measure
@@ -5873,7 +5881,7 @@ pub(super) fn text_min_max(content: &str, style: &Style) -> MinMax {
         // NGLineBreaker at available 0: every UAX #14 opportunity of the
         // run's BreakMode is taken; trailing hanging spaces (pre-wrap)
         // do not contribute to min-content.
-        let body = if style.white_space == WhiteSpace::PreWrap {
+        let body = if style.white_space() == WhiteSpace::PreWrap {
             measure.trim_end_matches(' ')
         } else {
             measure
@@ -5913,7 +5921,7 @@ pub(super) fn inline_min_max(
         && let ComponentKind::Text { content } = flat[child].kind
         && (has_marker(flat[child].style, LINE_WIDTH_MARKER)
             || content.contains('\n')
-            || flat[child].style.white_space == WhiteSpace::PreWrap)
+            || flat[child].style.white_space() == WhiteSpace::PreWrap)
     {
         return Some(text_min_max(content, flat[child].style));
     }
@@ -5944,35 +5952,40 @@ mod tab_tests {
 
     #[test]
     fn sole_break_spaces_leaf_and_break_word_stay_on_ng() {
-        let break_spaces = Style {
-            white_space: WhiteSpace::PreWrap,
-            break_spaces: true,
-            ..Style::default()
+        let break_spaces = {
+            let mut __style = Style::default();
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style.set_break_spaces(true);
+            __style
         };
         assert_eq!(text_style_reason("a b", &break_spaces), None);
-        let break_word = Style {
-            word_break: WordBreak::BreakWord,
-            ..Style::default()
+        let break_word = {
+            let mut __style = Style::default();
+            __style.set_word_break(WordBreak::BreakWord);
+            __style
         };
         assert_eq!(text_style_reason("abc", &break_word), None);
-        let pre_wrap_break_word = Style {
-            white_space: WhiteSpace::PreWrap,
-            word_break: WordBreak::BreakWord,
-            ..Style::default()
+        let pre_wrap_break_word = {
+            let mut __style = Style::default();
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style.set_word_break(WordBreak::BreakWord);
+            __style
         };
         assert_eq!(text_style_reason("abc", &pre_wrap_break_word), None);
-        let break_spaces_break_word = Style {
-            break_spaces: true,
-            ..pre_wrap_break_word
+        let break_spaces_break_word = {
+            let mut __style = pre_wrap_break_word;
+            __style.set_break_spaces(true);
+            __style
         };
         assert_eq!(text_style_reason("abc", &break_spaces_break_word), None);
     }
 
     #[test]
     fn preserved_tabs_stay_on_ng_only_on_the_first_line() {
-        let pre = Style {
-            white_space: WhiteSpace::Pre,
-            ..Style::default()
+        let pre = {
+            let mut __style = Style::default();
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
         };
         assert!(preserved_tabs_ok("a\tb", &pre, &pre));
         assert_eq!(text_content_reason("a\tb", false, true), None);
@@ -5980,9 +5993,10 @@ mod tab_tests {
         assert!(supported_script_in("\tP", false));
         // pre-wrap tabs: paint resolves line-box stops only for `pre`; a
         // preserved newline starts a line whose stops NG does not resolve.
-        let pre_wrap = Style {
-            white_space: WhiteSpace::PreWrap,
-            ..Style::default()
+        let pre_wrap = {
+            let mut __style = Style::default();
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style
         };
         assert!(!preserved_tabs_ok("a\tb", &pre_wrap, &pre_wrap));
         assert_eq!(
@@ -5992,20 +6006,23 @@ mod tab_tests {
         assert_eq!(block_text_content_reason("a\tb", &pre), None);
         assert!(!preserved_tabs_ok("a\n\tb", &pre, &pre));
         // Paint offsets the stops by the line's alignment shift.
-        let centered = Style {
-            text_align: TextAlign::Center,
-            ..pre.clone()
+        let centered = {
+            let mut __style = pre.clone();
+            __style.set_text_align(TextAlign::Center);
+            __style
         };
         assert!(!preserved_tabs_ok("\t", &pre, &centered));
         // The block's space advance sets the interval.
-        let spaced = Style {
-            letter_spacing: 2.0,
-            ..pre.clone()
+        let spaced = {
+            let mut __style = pre.clone();
+            __style.set_letter_spacing(2.0);
+            __style
         };
         assert!(!preserved_tabs_ok("\t", &pre, &spaced));
-        let indented = Style {
-            text_indent: Dimension::Px(4.0),
-            ..pre.clone()
+        let indented = {
+            let mut __style = pre.clone();
+            __style.set_text_indent(Dimension::Px(4.0));
+            __style
         };
         assert!(!preserved_tabs_ok("\t", &pre, &indented));
     }

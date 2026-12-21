@@ -448,8 +448,8 @@ fn shape_key(text: &str, face: &Typeface, style: &Style, collect_clusters: bool)
         text_hash: hasher.finish(),
         face: face.unique_id(),
         font_size: style.font_size.to_bits(),
-        letter_spacing: style.letter_spacing.to_bits(),
-        word_spacing: style.word_spacing.to_bits(),
+        letter_spacing: style.letter_spacing().to_bits(),
+        word_spacing: style.word_spacing().to_bits(),
         kern: style.font_feature_kern.unwrap_or(style.font_kerning),
         clusters: collect_clusters,
     }
@@ -463,7 +463,7 @@ fn shape_visual_run_impl(
     expansion: Option<(crate::text_layout::JustificationExpansion, usize)>,
 ) -> Option<GlyphRun> {
     if expansion.is_some()
-        || style.font_variant == w3cos_std::style::FontVariant::SmallCaps
+        || style.font_variant() == w3cos_std::style::FontVariant::SmallCaps
         || !shape_cache_enabled()
     {
         return shape_visual_run_uncached(text, face, style, collect_clusters, expansion);
@@ -589,7 +589,7 @@ fn shape_visual_run_uncached(
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str(text);
     buffer.guess_segment_properties();
-    let small_caps = style.font_variant == w3cos_std::style::FontVariant::SmallCaps;
+    let small_caps = style.font_variant() == w3cos_std::style::FontVariant::SmallCaps;
     let native_caps = small_caps && supports_small_caps(face, buffer.script());
     if small_caps && !native_caps {
         return shape_synthetic_small_caps(text, face, style, collect_clusters, expansion);
@@ -653,7 +653,7 @@ fn shape_synthetic_small_caps(
     expansion: Option<(crate::text_layout::JustificationExpansion, usize)>,
 ) -> Option<GlyphRun> {
     let language = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-text-language"));
     let mut segments = Vec::<(usize, bool)>::new();
@@ -713,7 +713,7 @@ fn shape_synthetic_small_caps(
         }
         buffer.guess_segment_properties();
         let mut used = style.clone();
-        used.font_variant = w3cos_std::style::FontVariant::Normal;
+        used.set_font_variant(w3cos_std::style::FontVariant::Normal);
         if uppercase {
             used.font_size = synthesized_small_caps_size(style.font_size);
         }
@@ -800,7 +800,7 @@ fn shape_buffer_with_face(
     if native_caps {
         features.push("smcp=1".parse().ok()?);
     }
-    if style.letter_spacing != 0.0 {
+    if style.letter_spacing() != 0.0 {
         features.extend(
             ["liga=0", "clig=0"]
                 .into_iter()
@@ -816,11 +816,11 @@ fn shape_buffer_with_face(
     }
     let features_key = (
         native_caps,
-        style.letter_spacing != 0.0,
+        style.letter_spacing() != 0.0,
         !style.font_feature_kern.unwrap_or(style.font_kerning),
     );
     let verify_text = (shape_plan_cache_verify()
-        && style.font_variant != w3cos_std::style::FontVariant::SmallCaps)
+        && style.font_variant() != w3cos_std::style::FontVariant::SmallCaps)
         .then_some(text);
     let shaped = shape_raw_reusing(
         text,
@@ -887,13 +887,13 @@ fn shape_buffer_with_face(
         if cluster_ends {
             // CSS inline advances retain spacing after the final typographic
             // character, including when the next character is in another run.
-            cursor += f64::from(style.letter_spacing);
+            cursor += f64::from(style.letter_spacing());
             if text
                 .get(info.cluster as usize..)
                 .and_then(|text| text.chars().next())
                 .is_some_and(|character| matches!(character, ' ' | '\u{00a0}'))
             {
-                cursor += f64::from(style.word_spacing);
+                cursor += f64::from(style.word_spacing());
             }
             if let Some((expansion, byte_offset)) = expansion
                 && text
@@ -939,10 +939,11 @@ mod shaping_face_tests {
             }
         }
         let _off = Off;
-        let style = Style {
-            font_size: 15.0,
-            letter_spacing: 0.5,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.0;
+            __style.set_letter_spacing(0.5);
+            __style
         };
         let before = SHAPE_CLUSTER_SHARE_MISMATCHES.with(std::cell::Cell::get);
         for mode in [2, 1] {
@@ -995,10 +996,11 @@ mod shaping_face_tests {
             SHAPE_REUSE_OVERRIDE.with(|value| value.set(Some(mode)));
             SHAPE_REUSE.with(|kept| kept.borrow_mut().clear());
             let hits = SHAPE_REUSE_HITS.with(std::cell::Cell::get);
-            let style = Style {
-                font_size: 15.0,
-                letter_spacing: spacing,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 15.0;
+                __style.set_letter_spacing(spacing);
+                __style
             };
             let mut text = String::from("Waffle office AVA To fi fl ffi, kerning: AV Ta. ");
             for step in 0..12 {
@@ -1030,9 +1032,10 @@ mod shaping_face_tests {
         else {
             return;
         };
-        let style = Style {
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style
         };
         let text = "Waffle office AVA To";
         let buffer = || {
@@ -1138,10 +1141,11 @@ mod precision_tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 96.0,
-            font_variant: FontVariant::SmallCaps,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 96.0;
+            __style.set_font_variant(FontVariant::SmallCaps);
+            __style
         };
         let run = shape_visual_run_with_clusters("eE", &face, &style).unwrap();
         assert_eq!(
@@ -1180,20 +1184,18 @@ mod precision_tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            font_variant: FontVariant::SmallCaps,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.set_font_variant(FontVariant::SmallCaps);
+            __style
         };
         let plain = shape_visual_run_with_clusters("ßA", &face, &style).unwrap();
-        let spaced = shape_visual_run_with_clusters(
-            "ßA",
-            &face,
-            &Style {
-                letter_spacing: 2.0,
-                ..style.clone()
-            },
-        )
+        let spaced = shape_visual_run_with_clusters("ßA", &face, &{
+            let mut __style = style.clone();
+            __style.set_letter_spacing(2.0);
+            __style
+        })
         .unwrap();
         assert_eq!(spaced.glyph_clusters, vec![0, 0, 2]);
         assert_eq!(
@@ -1217,9 +1219,10 @@ mod precision_tests {
             .match_family_style("PingFang SC", skia_safe::FontStyle::normal())
             .unwrap();
         let text = "decreased): its sides should be approximately equidistant from the";
-        let style = Style {
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style
         };
         let raw = shape_visual_run(text, &face, &style).unwrap();
         let expansion =
@@ -1247,9 +1250,10 @@ mod precision_tests {
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
         let text = "Some words justified";
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let raw = shape_visual_run(text, &face, &style).unwrap();
         let available = crate::text_layout::inline_layout_advance(raw.advance) + 20.0;
@@ -1257,14 +1261,11 @@ mod precision_tests {
             crate::text_layout::justification_expansion(text, available, raw.advance).unwrap();
         let justified =
             shape_visual_run_with_expansion(text, &face, &style, true, expansion, 0).unwrap();
-        let reference = shape_visual_run_with_clusters(
-            text,
-            &face,
-            &Style {
-                word_spacing: 10.0,
-                ..style
-            },
-        )
+        let reference = shape_visual_run_with_clusters(text, &face, &{
+            let mut __style = style;
+            __style.set_word_spacing(10.0);
+            __style
+        })
         .unwrap();
         assert_eq!(justified.glyphs, raw.glyphs);
         assert_eq!(justified.glyph_clusters, reference.glyph_clusters);
@@ -1284,9 +1285,10 @@ mod precision_tests {
             (0.009, 0.0),
             (0.0, 0.0),
         ] {
-            let style = Style {
-                font_size: computed,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = computed;
+                __style
             };
             assert_eq!(
                 css_font_for_style(&face, computed, &style).size(),
@@ -1297,10 +1299,11 @@ mod precision_tests {
                 "computed/inherited size is not quantized"
             );
         }
-        let style = Style {
-            font_family: Some("monospace".into()),
-            font_size: (10.0_f64 * 96.0 / 72.0) as f32,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("monospace".into());
+            __style.font_size = (10.0_f64 * 96.0 / 72.0) as f32;
+            __style
         };
         let text = " The   spacing  on      these         two  sentences need to be the    same!  ";
         let run = shape_visual_run_with_clusters(text, &face, &style).unwrap();
@@ -1333,10 +1336,11 @@ mod precision_tests {
                 w3cos_std::style::FontStyle::Italic,
                 w3cos_std::style::FontStyle::Oblique,
             ] {
-                let style = Style {
-                    font_style: requested,
-                    font_size: 16.0,
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.font_style = requested;
+                    __style.font_size = 16.0;
+                    __style
                 };
                 let font = css_font_for_style(&face, 16.0, &style);
                 let synthetic = requested != w3cos_std::style::FontStyle::Normal
@@ -1370,11 +1374,12 @@ mod precision_tests {
             .unwrap();
         let tags = face.read_table_tags().unwrap();
         assert!(!tags.contains(&u32::from_be_bytes(*b"trak")));
-        let style = Style {
-            font_family: Some("serif".into()),
-            font_size: 19.2,
-            font_kerning: false,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 19.2;
+            __style.font_kerning = false;
+            __style
         };
         let run = shape_visual_run_with_clusters("n", &face, &style).unwrap();
         let mut widths = vec![0.0; run.glyphs.len()];
@@ -1417,10 +1422,11 @@ mod precision_tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_family: Some("serif".into()),
-            font_size: 19.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 19.2;
+            __style
         };
         let prefix = "This line is all ";
         let short = shape_visual_run_with_clusters("font", &face, &style).unwrap();

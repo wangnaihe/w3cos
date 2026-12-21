@@ -360,11 +360,14 @@ thread_local! {
 }
 
 fn style_has_cssom_owner_props(style: &w3cos_std::style::Style) -> bool {
-    style.custom_properties.as_ref().is_some_and(|properties| {
-        properties.contains_key(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
-            || properties.contains_key(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
-            || properties.contains_key(w3cos_std::inline_text::CSSOM_BOX_OWNERS)
-    })
+    style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties.contains_key(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
+                || properties.contains_key(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
+                || properties.contains_key(w3cos_std::inline_text::CSSOM_BOX_OWNERS)
+        })
 }
 
 pub(super) fn owner_counts_for(cache: &mut Cache) -> &HashMap<u32, u32> {
@@ -914,7 +917,7 @@ pub(crate) fn forget_client_plan() {
 }
 
 fn box_markers(info: &crate::layout::FlatNodeInfo<'_>) -> BoxMarkers {
-    let Some(now) = info.style.custom_properties.as_ref() else {
+    let Some(now) = info.style.custom_properties().as_ref() else {
         return BoxMarkers::default();
     };
     BoxMarkers {
@@ -966,7 +969,7 @@ fn refresh_client_plan(
         plan.validated[index] = 0;
         let info = &flat[index];
         let slot = &mut markers[index];
-        match (info.style.custom_properties.as_ref(), slot.props.as_ref()) {
+        match (info.style.custom_properties().as_ref(), slot.props.as_ref()) {
             (None, None) => continue,
             (Some(now), Some(read)) if now.ptr_eq(read) => continue,
             _ => {}
@@ -2192,7 +2195,7 @@ fn node_ids_match(flat: &[crate::layout::FlatNodeInfo<'_>], node_ids: &[u32]) ->
 
 fn split_inline_owner(info: &crate::layout::FlatNodeInfo<'_>) -> Option<u32> {
     info.style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)?
         .parse()
@@ -2272,7 +2275,7 @@ pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u
     let mut stack = vec![component];
     while let Some(component) = stack.pop() {
         let style = &component.style;
-        if let Some(properties) = style.custom_properties.as_ref() {
+        if let Some(properties) = style.custom_properties().as_ref() {
             if let Some(owner) = properties
                 .get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
                 .and_then(|value| value.parse::<u32>().ok())
@@ -2296,7 +2299,7 @@ pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u
 /// its children), in its order; `None` for none.
 pub(super) fn node_cssom_owners(component: &Component) -> Option<Box<[u32]>> {
     let style = &component.style;
-    let properties = style.custom_properties.as_ref()?;
+    let properties = style.custom_properties().as_ref()?;
     let mut owners = Vec::new();
     if let Some(owner) = properties
         .get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
@@ -2360,7 +2363,7 @@ fn client_plan(
     key: Option<(u64, u64)>,
 ) -> ClientPlan {
     for (info, slot) in flat.iter().zip(markers.iter_mut()) {
-        match (info.style.custom_properties.as_ref(), slot.props.as_ref()) {
+        match (info.style.custom_properties().as_ref(), slot.props.as_ref()) {
             (None, None) => {}
             (Some(now), Some(read)) if now.ptr_eq(read) => {}
             (None, Some(_)) => *slot = BoxMarkers::default(),
@@ -2681,7 +2684,7 @@ pub(super) fn client_rects_for(
                     }
                     let prefix = measure(&content[line_start..a], info.style);
                     let width = measure(&content[a..b], info.style);
-                    let x = match info.style.direction {
+                    let x = match info.style.direction() {
                         w3cos_std::style::TextDirection::Ltr => line_rect.x + prefix,
                         w3cos_std::style::TextDirection::Rtl => {
                             line_rect.x + line_rect.width - prefix - width
@@ -2804,7 +2807,7 @@ pub(super) fn client_rects_for(
         }
         let mut rects: Vec<TextLineRect> = Vec::new();
         let break_mode = if crate::layout_ng::mode() == crate::layout_ng::Mode::Off
-            || info.style.word_break == w3cos_std::style::WordBreak::KeepAll
+            || info.style.word_break() == w3cos_std::style::WordBreak::KeepAll
         {
             crate::line_break::BreakMode::default()
         } else {
@@ -2813,7 +2816,7 @@ pub(super) fn client_rects_for(
         let lines = crate::text_layout::wrap_text_with_run_width_in(
             content,
             wrap_width,
-            info.style.white_space,
+            info.style.white_space(),
             break_mode,
             |text| measure(text, info.style),
         );
@@ -2845,7 +2848,7 @@ pub(super) fn client_rects_for(
                             measure(&line[start..end], line_style),
                         )
                     });
-                let rtl = line_style.direction == w3cos_std::style::TextDirection::Rtl;
+                let rtl = line_style.direction() == w3cos_std::style::TextDirection::Rtl;
                 let line_height = crate::layout::inline_style_line_height(line_style);
                 let font_box = crate::font_face::font_box_metrics_for_text(
                     line_style,
@@ -2872,7 +2875,7 @@ pub(super) fn client_rects_for(
                     .as_ref()
                     .and_then(PhysicalTextLine::total)
                     .unwrap_or_else(|| physical_advance(line, line_style));
-                let rtl = line_style.direction == w3cos_std::style::TextDirection::Rtl;
+                let rtl = line_style.direction() == w3cos_std::style::TextDirection::Rtl;
                 let line_height = crate::layout::inline_style_line_height(line_style);
                 let font_box = crate::font_face::font_box_metrics_for_text(line_style, line);
                 let font_height = font_box.map_or(line_height, |metrics| metrics.height());
@@ -3148,28 +3151,28 @@ fn geometry_only_change(old: &w3cos_std::style::Style, new: &w3cos_std::style::S
         && old.position == new.position
         && old.float == new.float
         && old.clear == new.clear
-        && old.flex_direction == new.flex_direction
-        && old.flex_wrap == new.flex_wrap
+        && old.flex_direction() == new.flex_direction()
+        && old.flex_wrap() == new.flex_wrap()
         && old.font_size == new.font_size
         && old.font_weight == new.font_weight
         && old.font_family == new.font_family
         && old.font_style == new.font_style
         && old.line_height == new.line_height
-        && old.line_height_is_normal == new.line_height_is_normal
-        && old.line_height_computed_px == new.line_height_computed_px
-        && old.white_space == new.white_space
-        && old.word_break == new.word_break
-        && old.letter_spacing == new.letter_spacing
-        && old.direction == new.direction
-        && old.writing_mode == new.writing_mode
-        && old.logical_overrides == new.logical_overrides
+        && old.line_height_is_normal() == new.line_height_is_normal()
+        && old.line_height_computed_px() == new.line_height_computed_px()
+        && old.white_space() == new.white_space()
+        && old.word_break() == new.word_break()
+        && old.letter_spacing() == new.letter_spacing()
+        && old.direction() == new.direction()
+        && old.writing_mode() == new.writing_mode()
+        && old.logical_overrides() == new.logical_overrides()
 }
 
 /// A style edit after which the element's lowered children are unchanged.
 fn ng_lowering_stable(old: &w3cos_std::style::Style, new: &w3cos_std::style::Style) -> bool {
     let internal = |style: &w3cos_std::style::Style| {
         let mut keys = style
-            .custom_properties
+            .custom_properties()
             .iter()
             .flat_map(|properties| properties.iter())
             .filter(|(key, _)| {
@@ -3185,10 +3188,10 @@ fn ng_lowering_stable(old: &w3cos_std::style::Style, new: &w3cos_std::style::Sty
     };
     geometry_only_change(old, new)
         && matches!(old.width, Dimension::Auto) == matches!(new.width, Dimension::Auto)
-        && old.text_indent == new.text_indent
-        && old.text_align == new.text_align
-        && old.overflow_x == new.overflow_x
-        && old.overflow_y == new.overflow_y
+        && old.text_indent() == new.text_indent()
+        && old.text_align() == new.text_align()
+        && old.overflow_x() == new.overflow_x()
+        && old.overflow_y() == new.overflow_y()
         && internal(old) == internal(new)
 }
 
@@ -3303,12 +3306,12 @@ fn own_width_inputs_changed(old: &w3cos_std::style::Style, new: &w3cos_std::styl
     };
     let keyword = |style: &w3cos_std::style::Style, key: &str| {
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(key).map(str::to_owned))
     };
     let font_relative = |style: &w3cos_std::style::Style| {
-        [style.width, style.min_width, style.max_width]
+        [style.width, style.min_width(), style.max_width()]
             .iter()
             .any(|d| {
                 !matches!(
@@ -3326,11 +3329,11 @@ fn own_width_inputs_changed(old: &w3cos_std::style::Style, new: &w3cos_std::styl
             })
     };
     old.width != new.width
-        || old.min_width != new.min_width
-        || old.max_width != new.max_width
+        || old.min_width() != new.min_width()
+        || old.max_width() != new.max_width()
         || old.margin.left != new.margin.left
         || old.margin.right != new.margin.right
-        || old.box_sizing != new.box_sizing
+        || old.box_sizing() != new.box_sizing()
         || old.display != new.display
         || [
             WIDTH_KEYWORD_PROPERTY,
@@ -3376,14 +3379,14 @@ fn sizes_from_content(parent: &Component, index: usize, node: &Component) -> boo
 fn column_flex_stretch_item(parent: &Component, node: &Component) -> bool {
     matches!(parent.style.display, Display::Flex | Display::InlineFlex)
         && matches!(
-            parent.style.flex_direction,
+            parent.style.flex_direction(),
             FlexDirection::Column | FlexDirection::ColumnReverse
         )
         && matches!(node.style.width, Dimension::Auto)
-        && match node.style.align_self {
+        && match node.style.align_self() {
             w3cos_std::style::AlignSelf::Stretch => true,
             w3cos_std::style::AlignSelf::Auto => {
-                parent.style.align_items == w3cos_std::style::AlignItems::Stretch
+                parent.style.align_items() == w3cos_std::style::AlignItems::Stretch
             }
             _ => false,
         }
@@ -3399,10 +3402,10 @@ fn row_flex_fill_item(parent: &Component, index: usize) -> bool {
     let style = &parent.style;
     if !matches!(style.display, Display::Flex | Display::InlineFlex)
         || !matches!(
-            style.flex_direction,
+            style.flex_direction(),
             FlexDirection::Row | FlexDirection::RowReverse
         )
-        || style.flex_wrap != FlexWrap::NoWrap
+        || style.flex_wrap() != FlexWrap::NoWrap
     {
         return false;
     }
@@ -3410,10 +3413,10 @@ fn row_flex_fill_item(parent: &Component, index: usize) -> bool {
         return false;
     };
     let item_style = &item.style;
-    if item_style.flex_grow <= 0.0
-        || !matches!(item_style.flex_basis, Dimension::Px(_))
-        || !matches!(item_style.min_width, Dimension::Px(min) if min == 0.0)
-        || !matches!(item_style.max_width, Dimension::Auto)
+    if item_style.flex_grow() <= 0.0
+        || !matches!(item_style.flex_basis(), Dimension::Px(_))
+        || !matches!(item_style.min_width(), Dimension::Px(min) if min == 0.0)
+        || !matches!(item_style.max_width(), Dimension::Auto)
     {
         return false;
     }
@@ -3423,10 +3426,10 @@ fn row_flex_fill_item(parent: &Component, index: usize) -> bool {
                 other.style.position,
                 w3cos_std::style::Position::Absolute | w3cos_std::style::Position::Fixed
             )
-            || (other.style.flex_grow == 0.0
-                && other.style.flex_shrink == 0.0
+            || (other.style.flex_grow() == 0.0
+                && other.style.flex_shrink() == 0.0
                 && matches!(other.style.width, Dimension::Px(_))
-                && matches!(other.style.flex_basis, Dimension::Auto | Dimension::Px(_)))
+                && matches!(other.style.flex_basis(), Dimension::Auto | Dimension::Px(_)))
     })
 }
 
@@ -3588,7 +3591,7 @@ fn assign_style_here(component: &mut Component, id: u32, style: &w3cos_std::styl
         crate::layout_ng::note_restyled(id);
         let private_metadata = component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .map(|properties| {
                 [
@@ -3610,7 +3613,7 @@ fn assign_style_here(component: &mut Component, id: u32, style: &w3cos_std::styl
         if !private_metadata.is_empty() {
             let properties = component
                 .style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default);
             for (key, value) in private_metadata {
                 properties.insert(key.into(), value);
@@ -3672,7 +3675,7 @@ fn shares_inline_or_float_context(component: &Component, id: u32) -> bool {
 
 fn is_replaced_host(style: &w3cos_std::style::Style) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key("--w3cos-internal-replaced-element"))
 }
@@ -3730,8 +3733,8 @@ fn can_skip_projections(root: &Component) -> bool {
         let style = &component.style;
         if style.float != Float::None
             || is_table(style.display)
-            || style.column_count.is_some()
-            || style.direction == TextDirection::Rtl
+            || style.column_count().is_some()
+            || style.direction() == TextDirection::Rtl
             || matches!(style.display, Display::InlineBlock | Display::InlineFlex)
         {
             return false;
@@ -4429,7 +4432,7 @@ pub(crate) fn sync_column_scroll_marker_counts(
         if let EventAction::NativeHost { id, .. } = node.on_click
             && node
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key(w3cos_dom::css_style::SCROLL_TARGET_GROUP_PROPERTY)
@@ -4437,7 +4440,7 @@ pub(crate) fn sync_column_scroll_marker_counts(
         {
             target_groups.push(NodeId::from_u32(*id as u32));
         }
-        if node.style.scroll_marker_group == ScrollMarkerGroup::None {
+        if node.style.scroll_marker_group() == ScrollMarkerGroup::None {
             continue;
         }
         let EventAction::NativeHost { id, .. } = node.on_click else {
@@ -4722,7 +4725,7 @@ fn try_shift_absolute_insets(
     // The shift edits the tree and results, then publishes.
     settle_paint_client_rects_with(cache);
     for (id, style, index, _, _) in &plan {
-        if !assign_insets(&mut cache.component, *id, style.top, style.left) {
+        if !assign_insets(&mut cache.component, *id, style.top(), style.left()) {
             return Some(false);
         }
         if !cache
@@ -4774,9 +4777,9 @@ fn clips_overflow(style: &w3cos_std::style::Style) -> bool {
     fn clips(overflow: Overflow) -> bool {
         !matches!(overflow, Overflow::Visible)
     }
-    clips(style.overflow)
-        || style.overflow_x.is_some_and(clips)
-        || style.overflow_y.is_some_and(clips)
+    clips(style.overflow())
+        || style.overflow_x().is_some_and(clips)
+        || style.overflow_y().is_some_and(clips)
 }
 
 /// Absolute and fixed boxes can be moved by a px inset delta when their
@@ -4785,13 +4788,13 @@ fn absolute_shift_ok(flat: &[crate::layout::FlatNodeInfo<'_>]) -> Vec<bool> {
     let mut ok = vec![true; flat.len()];
     for (index, info) in flat.iter().enumerate() {
         let style = info.style;
-        let blocks_subtree = !style.transform.is_identity()
-            || style.filter.is_some()
+        let blocks_subtree = !style.transform().is_identity()
+            || style.filter().is_some()
             || clips_overflow(style)
             || is_table(style.display)
             || style.float != Float::None
             || style.position == Position::Sticky
-            || style.column_count.is_some();
+            || style.column_count().is_some();
         if blocks_subtree {
             let mut cursor = Some(index);
             while let Some(node) = cursor {
@@ -4823,14 +4826,14 @@ fn absolute_px_delta(
     {
         return None;
     }
-    if old.right != new.right
-        || old.bottom != new.bottom
+    if old.right() != new.right()
+        || old.bottom() != new.bottom()
         || old.width != new.width
         || old.height != new.height
     {
         return None;
     }
-    if !matches!(old.right, Dimension::Auto) || !matches!(old.bottom, Dimension::Auto) {
+    if !matches!(old.right(), Dimension::Auto) || !matches!(old.bottom(), Dimension::Auto) {
         return None;
     }
     let Dimension::Px(old_width) = old.width else {
@@ -4842,10 +4845,10 @@ fn absolute_px_delta(
     if !old_width.is_finite() || !old_height.is_finite() {
         return None;
     }
-    let (Dimension::Px(old_top), Dimension::Px(new_top)) = (old.top, new.top) else {
+    let (Dimension::Px(old_top), Dimension::Px(new_top)) = (old.top(), new.top()) else {
         return None;
     };
-    let (Dimension::Px(old_left), Dimension::Px(new_left)) = (old.left, new.left) else {
+    let (Dimension::Px(old_left), Dimension::Px(new_left)) = (old.left(), new.left()) else {
         return None;
     };
     if ![old_top, new_top, old_left, new_left]
@@ -4855,15 +4858,15 @@ fn absolute_px_delta(
         return None;
     }
     let mut adjusted = old.clone();
-    adjusted.top = new.top;
-    adjusted.left = new.left;
+    adjusted.set_top(new.top());
+    adjusted.set_left(new.left());
     (adjusted == *new).then_some((new_left - old_left, new_top - old_top))
 }
 
 fn assign_insets(component: &mut Component, id: u32, top: Dimension, left: Dimension) -> bool {
     if host_id(component) == Some(id) {
-        component.style.top = top;
-        component.style.left = left;
+        component.style.set_top(top);
+        component.style.set_left(left);
         return true;
     }
     component
@@ -5137,10 +5140,10 @@ fn paint_insets_only(old: &w3cos_std::style::Style, new: &w3cos_std::style::Styl
         return true;
     }
     let mut adjusted = old.clone();
-    adjusted.top = new.top;
-    adjusted.right = new.right;
-    adjusted.bottom = new.bottom;
-    adjusted.left = new.left;
+    adjusted.set_top(new.top());
+    adjusted.set_right(new.right());
+    adjusted.set_bottom(new.bottom());
+    adjusted.set_left(new.left());
     adjusted == *new
 }
 
@@ -5173,56 +5176,56 @@ fn neutralize_local_paint(style: &mut w3cos_std::style::Style) {
     use w3cos_std::style::OutlineStyle;
     let clear = w3cos_std::color::Color::BLACK;
     style.background = clear;
-    style.background_image = None;
-    style.background_size = None;
-    style.background_position = None;
-    style.background_repeat = None;
-    style.background_origin = None;
-    style.background_clip = None;
-    style.background_attachment = None;
-    style.background_blend_mode = None;
+    style.set_background_image(None);
+    style.set_background_size(None);
+    style.set_background_position(None);
+    style.set_background_repeat(None);
+    style.set_background_origin(None);
+    style.set_background_clip(None);
+    style.set_background_attachment(None);
+    style.set_background_blend_mode(None);
     style.opacity = 1.0;
-    style.border_color = clear;
-    style.border_top_color = None;
-    style.border_right_color = None;
-    style.border_bottom_color = None;
-    style.border_left_color = None;
-    style.border_radius = 0.0;
-    style.border_top_left_radius = None;
-    style.border_top_right_radius = None;
-    style.border_bottom_right_radius = None;
-    style.border_bottom_left_radius = None;
-    style.box_shadow = None;
-    style.box_shadows.clear();
-    style.outline_width = 0.0;
-    style.outline_color = clear;
-    style.outline_style = OutlineStyle::None;
-    style.z_index = 0;
+    style.set_border_color(clear);
+    style.set_border_top_color(None);
+    style.set_border_right_color(None);
+    style.set_border_bottom_color(None);
+    style.set_border_left_color(None);
+    style.set_border_radius(0.0);
+    style.set_border_top_left_radius(None);
+    style.set_border_top_right_radius(None);
+    style.set_border_bottom_right_radius(None);
+    style.set_border_bottom_left_radius(None);
+    style.set_box_shadow(None);
+    style.box_shadows_mut().clear();
+    style.set_outline_width(0.0);
+    style.set_outline_color(clear);
+    style.set_outline_style(OutlineStyle::None);
+    style.set_z_index(0);
 }
 
 fn neutralize_paint_geometry(style: &mut w3cos_std::style::Style) {
     use w3cos_std::style::{AlignSelf, Edges};
-    style.top = Dimension::Auto;
-    style.right = Dimension::Auto;
-    style.bottom = Dimension::Auto;
-    style.left = Dimension::Auto;
+    style.set_top(Dimension::Auto);
+    style.set_right(Dimension::Auto);
+    style.set_bottom(Dimension::Auto);
+    style.set_left(Dimension::Auto);
     style.width = Dimension::Auto;
     style.height = Dimension::Auto;
-    style.min_width = Dimension::Auto;
-    style.min_height = Dimension::Auto;
-    style.max_width = Dimension::Auto;
-    style.max_height = Dimension::Auto;
+    style.set_min_width(Dimension::Auto);
+    style.set_min_height(Dimension::Auto);
+    style.set_max_width(Dimension::Auto);
+    style.set_max_height(Dimension::Auto);
     style.margin = Edges::ZERO;
     style.padding = Edges::ZERO;
-    style.flex_grow = 0.0;
-    style.flex_shrink = 0.0;
-    style.flex_basis = Dimension::Auto;
-    style.gap = 0.0;
-    style.row_gap = None;
-    style.column_gap = None;
-    style.order = 0;
-    style.z_index = 0;
-    style.align_self = AlignSelf::Auto;
+    style.set_flex_grow(0.0);
+    style.set_flex_shrink(0.0);
+    style.set_flex_basis(Dimension::Auto);
+    style.set_gap(0.0);
+    style.set_row_gap(None);
+    style.set_column_gap(None);
+    style.set_order(0);
+    style.set_z_index(0);
+    style.set_align_self(AlignSelf::Auto);
 }
 
 #[cfg(test)]
@@ -6186,12 +6189,12 @@ mod paint_layout_tests {
         w3cos_dom::stylesheet::clear_rules();
         assert_eq!(first_style.color, second_style.color);
         assert_eq!(first_style.width, second_style.width);
-        assert_eq!(first_style.direction, second_style.direction);
+        assert_eq!(first_style.direction(), second_style.direction());
         assert_eq!(
             first_style.color,
             w3cos_std::color::Color::from_css("purple").expect("purple")
         );
-        assert_ne!(directed_style.direction, first_style.direction);
+        assert_ne!(directed_style.direction(), first_style.direction());
     }
 
     #[test]
@@ -6329,9 +6332,10 @@ mod retained_tree_tests {
     }
 
     fn sized(width: f32) -> Style {
-        Style {
-            width: Dimension::Px(width),
-            ..Default::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(width);
+            __style
         }
     }
 

@@ -88,16 +88,16 @@ struct SourceDecoration {
 
 pub(crate) fn remove_generated_border_edges(style: &mut Style) {
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
     {
         // Logical slice edges affect fitting and painting, not font shaping.
-        style.border_width = 0.0;
-        style.border_top_width = Some(0.0);
-        style.border_right_width = Some(0.0);
-        style.border_bottom_width = Some(0.0);
-        style.border_left_width = Some(0.0);
+        style.set_border_width(0.0);
+        style.set_border_top_width(Some(0.0));
+        style.set_border_right_width(Some(0.0));
+        style.set_border_bottom_width(Some(0.0));
+        style.set_border_left_width(Some(0.0));
     }
 }
 
@@ -361,7 +361,7 @@ const UNBROKEN_WORD: &str = "--w3cos-internal-unbroken-inline-word";
 fn has_property(artifact: &PaintArtifact, index: usize, key: &str) -> bool {
     artifact.nodes[index]
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.contains_key(key))
 }
@@ -506,7 +506,7 @@ fn eager_index(artifact: &PaintArtifact) -> EagerShapingIndex {
         .filter_map(|node| {
             if !node
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key("--w3cos-internal-generated-quote"))
             {
@@ -515,7 +515,7 @@ fn eager_index(artifact: &PaintArtifact) -> EagerShapingIndex {
             let parent = node.parent?;
             artifact.nodes[parent]
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key("--w3cos-internal-unbroken-inline-word"))
                 .then_some(parent)
@@ -630,8 +630,8 @@ pub(crate) fn build_with_index(
         // fitting only. This must not become an authored shaping boundary.
         let mut a = a.style.clone();
         let mut b = b.style.clone();
-        a.flex_shrink = 1.0;
-        b.flex_shrink = 1.0;
+        a.set_flex_shrink(1.0);
+        b.set_flex_shrink(1.0);
         a == b
     };
     let parents = clients
@@ -645,10 +645,13 @@ pub(crate) fn build_with_index(
         matches!(
             style.display,
             Display::Block | Display::Flex | Display::Inline
-        ) && style.direction == TextDirection::Ltr
-            && style.custom_properties.as_ref().is_some_and(|properties| {
-                properties.contains_key("--w3cos-internal-inline-formatting-context")
-            })
+        ) && style.direction() == TextDirection::Ltr
+            && style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-inline-formatting-context")
+                })
     };
     let siblings = parents
         .iter()
@@ -702,12 +705,16 @@ pub(crate) fn build_with_index(
                 rect.width > 0.0 && {
                     let node = &artifact.nodes[index];
                     let mut style = node.style.clone();
-                    if style.custom_properties.as_ref().is_some_and(|properties| {
-                        properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                    }) {
+                    if style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                        })
+                    {
                         // Decoration is paint-only for generated pieces of
                         // one source. Do not relax the layout classifier.
-                        style.text_decoration = w3cos_std::style::TextDecoration::None;
+                        style.set_text_decoration(w3cos_std::style::TextDecoration::None);
                         remove_generated_border_edges(&mut style);
                     }
                     // A forced break terminates layout, but contributes no
@@ -827,7 +834,7 @@ fn shape_owner_units(
         .filter(|&&child| crate::paint_artifact::is_virtual_words(&artifact.nodes[child].style))
         .map(|&child| {
             let mut style = artifact.nodes[child].style.as_style().clone();
-            if let Some(properties) = style.custom_properties.as_mut() {
+            if let Some(properties) = style.custom_properties_mut().as_mut() {
                 properties.remove(w3cos_dom::document::VIRTUAL_WORDS);
             }
             (child, style)
@@ -892,10 +899,14 @@ fn shape_owner_units(
             && matches!(artifact.nodes[unit.index].kind, ComponentKind::Text { .. })
             && {
                 let mut style = unit.style.clone();
-                if style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                }) {
-                    style.text_decoration = w3cos_std::style::TextDecoration::None;
+                if style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                    })
+                {
+                    style.set_text_decoration(w3cos_std::style::TextDecoration::None);
                     remove_generated_border_edges(&mut style);
                 }
                 let kind = ComponentKind::Text {
@@ -931,8 +942,8 @@ fn shape_owner_units(
         }
         let mut a = first.style.clone();
         let mut b = current.style.clone();
-        a.flex_shrink = 1.0;
-        b.flex_shrink = 1.0;
+        a.set_flex_shrink(1.0);
+        b.set_flex_shrink(1.0);
         a == b
     };
     let mut start = 0;
@@ -985,10 +996,10 @@ fn share_unit_decoration(group: &[Unit], fragments: &mut [Fragment], artifact: &
     };
     let style = first_unit.style;
     if !style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
-        || (style.text_decoration == w3cos_std::style::TextDecoration::None
+        || (style.text_decoration() == w3cos_std::style::TextDecoration::None
             && artifact
                 .ancestor_text_decorations(first_unit.index)
                 .is_empty())
@@ -1289,10 +1300,13 @@ fn owner_shape_cache_put(
         .iter()
         .filter(|&&first| {
             let style = &artifact.nodes[first].style;
-            style.text_decoration == w3cos_std::style::TextDecoration::None
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                })
+            style.text_decoration() == w3cos_std::style::TextDecoration::None
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                    })
         })
         .map(|&first| {
             (
@@ -1359,10 +1373,10 @@ fn share_source_decoration(
     };
     let style = &artifact.nodes[*first_index].style;
     if !style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
-        || (style.text_decoration == w3cos_std::style::TextDecoration::None
+        || (style.text_decoration() == w3cos_std::style::TextDecoration::None
             && artifact.ancestor_text_decorations(*first_index).is_empty())
     {
         return;
@@ -1533,19 +1547,21 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Arial", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("sans-serif".into()),
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("sans-serif".into());
+            __style.font_size = 16.0;
+            __style
         };
-        let parent = Style {
-            display: Display::Inline,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let words = ["Filler", " ", "Text"];
         let advances = render_skia::measure_skia_inline_fragment_advances(&words, &style).unwrap();
@@ -1603,27 +1619,29 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Arial", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("sans-serif".into()),
-            font_size: 16.0,
-            border_width: 3.0,
-            color: w3cos_std::Color::rgb(0, 128, 0),
-            border_color: w3cos_std::Color::rgb(0, 128, 0),
-            border_styles: [Some(w3cos_std::style::BorderLineStyle::Solid); 4],
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("sans-serif".into());
+            __style.font_size = 16.0;
+            __style.set_border_width(3.0);
+            __style.color = w3cos_std::Color::rgb(0, 128, 0);
+            __style.set_border_color(w3cos_std::Color::rgb(0, 128, 0));
+            __style.set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 w3cos_std::inline_text::SOURCE_RUN.into(),
                 "text:1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let parent = Style {
-            display: Display::Flex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let mut nodes = vec![PaintNode {
             kind: ComponentKind::Row,
@@ -1645,10 +1663,10 @@ mod tests {
         let mut x = 8.0;
         for (position, (word, advance)) in words.iter().zip(advances).enumerate() {
             let mut piece = style.clone();
-            piece.border_left_width = Some(if position == 0 { 3.0 } else { 0.0 });
-            piece.border_right_width = Some(if position == 2 { 3.0 } else { 0.0 });
+            piece.set_border_left_width(Some(if position == 0 { 3.0 } else { 0.0 }));
+            piece.set_border_right_width(Some(if position == 2 { 3.0 } else { 0.0 }));
             let width =
-                advance + piece.border_left_width.unwrap() + piece.border_right_width.unwrap();
+                advance + piece.border_left_width().unwrap() + piece.border_right_width().unwrap();
             let index = nodes.len();
             nodes.push(PaintNode {
                 kind: ComponentKind::Text {
@@ -1682,7 +1700,7 @@ mod tests {
                     *index,
                     *rect,
                     &artifact.nodes[*index].kind,
-                    &artifact.nodes[*index].style,
+                    artifact.nodes[*index].style.as_style(),
                 )
             })
             .collect::<Vec<_>>();
@@ -1714,7 +1732,8 @@ mod tests {
         );
         let mut decorated_nodes = artifact.nodes.clone();
         for node in &mut decorated_nodes[1..] {
-            node.style.text_decoration = w3cos_std::style::TextDecoration::Underline;
+            node.style
+                .set_text_decoration(w3cos_std::style::TextDecoration::Underline);
         }
         let decorated = PaintArtifact::build(decorated_nodes, &layouts, 2);
         let slices = build(&decorated, [1, 2, 3].into_iter(), &face);
@@ -1734,37 +1753,40 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
-        let text_style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let text_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 w3cos_std::inline_text::SOURCE_RUN.into(),
                 "pseudo:1:before:2".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let mut quote_style = text_style.clone();
         quote_style
-            .custom_properties
+            .custom_properties_mut()
             .as_mut()
             .unwrap()
             .insert("--w3cos-internal-generated-quote".into(), "1".into());
-        let parent = Style {
-            display: Display::Flex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let word = Style {
-            display: Display::InlineFlex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let word = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineFlex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-unbroken-inline-word".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let nodes = vec![
             PaintNode {
@@ -1791,9 +1813,10 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "Before".into(),
                 },
-                style: (Style {
-                    flex_shrink: 0.0,
-                    ..text_style.clone()
+                style: ({
+                    let mut __style = text_style.clone();
+                    __style.set_flex_shrink(0.0);
+                    __style
                 })
                 .into(),
                 parent: Some(1),
@@ -1873,27 +1896,29 @@ mod tests {
 
     #[test]
     fn merged_bidi_replay_does_not_reuse_the_first_word_glyph_slice() {
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            color: w3cos_std::Color::BLACK,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.color = w3cos_std::Color::BLACK;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-bidi-logical-order".into(),
                 "0".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
-        let parent = Style {
-            display: Display::Flex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let mut nodes = vec![PaintNode {
             kind: ComponentKind::Row,
@@ -1943,7 +1968,7 @@ mod tests {
                     *index,
                     *rect,
                     &artifact.nodes[*index].kind,
-                    &artifact.nodes[*index].style,
+                    artifact.nodes[*index].style.as_style(),
                 )
             })
             .collect::<Vec<_>>();
@@ -2020,11 +2045,12 @@ mod tests {
             "size", " ",
         ];
         let text = texts.concat();
-        let mut style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 19.2,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 19.2;
+            __style
         };
         w3cos_std::inline_text::set_fragment_ends(&mut style, &text, &[17, 28, text.len()]);
         let groups = authored_word_groups(&texts, &style).unwrap();
@@ -2036,13 +2062,14 @@ mod tests {
             .into_iter()
             .flat_map(|(_, widths)| widths)
             .collect::<Vec<_>>();
-        let parent = Style {
-            display: Display::Flex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let mut nodes = vec![PaintNode {
             kind: ComponentKind::Row,
@@ -2195,9 +2222,9 @@ mod tests {
             "first-line paint must not discard authored shaping: index={index}, style={:?}",
             node.style
         );
-        assert_eq!(node.style.background_image.as_deref(), Some("none"));
+        assert_eq!(node.style.background_image().as_deref(), Some("none"));
         let mut image_style = node.style.clone();
-        image_style.background_image = Some("url(background.png)".into());
+        image_style.set_background_image(Some("url(background.png)".into()));
         assert!(
             !crate::layout::is_plain_inline_word_fragment(&node.kind, &image_style),
             "an actual background image remains a fragment barrier"
@@ -2208,12 +2235,13 @@ mod tests {
     #[test]
     fn internal_float_markers_preserve_authored_glyph_spacing() {
         for spacing in [0.0, 2.0] {
-            let plain = Style {
-                display: Display::Inline,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                word_spacing: spacing,
-                ..Style::default()
+            let plain = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.set_word_spacing(spacing);
+                __style
             };
             let expected = render_skia::measure_skia_text_intrinsic_size("Filler Text", &plain).0;
             for marker in [
@@ -2222,10 +2250,9 @@ mod tests {
             ] {
                 let mut marked = plain.clone();
                 marked.clear = w3cos_std::style::Clear::Left;
-                marked.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-                    marker.into(),
-                    "1".into(),
-                )]));
+                marked.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(marker.into(), "1".into())],
+                )));
                 let actual =
                     render_skia::measure_skia_text_intrinsic_size("Filler Text", &marked).0;
                 assert_eq!(actual, expected, "marker={marker}, word-spacing={spacing}");
@@ -2245,25 +2272,27 @@ mod tests {
                     w3cos_std::Color::rgb(0, 0, 255),
                 ] {
                     for parent_display in [Display::Flex, Display::Inline] {
-                        let style = Style {
-                            display: Display::Inline,
-                            font_family: Some("serif".into()),
-                            font_size: 16.0,
-                            line_height: 1.125,
-                            font_kerning: kerning,
-                            color: w3cos_std::Color::BLACK,
-                            background,
-                            ..Style::default()
+                        let style = {
+                            let mut __style = Style::default();
+                            __style.display = Display::Inline;
+                            __style.font_family = Some("serif".into());
+                            __style.font_size = 16.0;
+                            __style.line_height = 1.125;
+                            __style.font_kerning = kerning;
+                            __style.color = w3cos_std::Color::BLACK;
+                            __style.background = background;
+                            __style
                         };
-                        let parent = Style {
-                            display: parent_display,
-                            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter(
-                                [(
+                        let parent = {
+                            let mut __style = Style::default();
+                            __style.display = parent_display;
+                            __style.set_custom_properties(Some(
+                                w3cos_std::style::CustomProperties::from_iter([(
                                     "--w3cos-internal-inline-formatting-context".into(),
                                     "1".into(),
-                                )],
-                            )),
-                            ..Style::default()
+                                )]),
+                            ));
+                            __style
                         };
                         let lines = [["⇦", " ", "There"], ["There", " ", "should"]];
                         let mut nodes = vec![PaintNode {
