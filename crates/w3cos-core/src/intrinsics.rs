@@ -149,7 +149,6 @@ pub fn get_property(object: &Value, key: &Value) -> Value {
             return array
                 .borrow()
                 .get(index)
-                .cloned()
                 .map(crate::value::array_slot_value)
                 .unwrap_or(Value::Undefined);
         }
@@ -296,7 +295,7 @@ pub fn copy_data_properties(target: &Value, source: &Value) -> Value {
             };
             keys.borrow()
                 .iter()
-                .map(Value::to_js_string)
+                .map(|v| v.to_js_string())
                 .collect::<Vec<_>>()
         }
         _ if source.as_array().is_some() => source
@@ -538,7 +537,6 @@ fn try_materialized_arguments(arguments: &Value) -> Result<Vec<Value>, Value> {
     Ok(arguments
         .borrow()
         .iter()
-        .cloned()
         .map(crate::value::array_slot_value)
         .collect())
 }

@@ -4,7 +4,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::ops::{Deref, Index, IndexMut};
 use std::rc::{Rc, Weak};
 use std::slice::SliceIndex;
 use std::sync::OnceLock;
@@ -653,97 +652,299 @@ impl Value {
 
 /// Elements decoded on first generic access (typed-array views, whose bytes
 /// are the source of truth): 1 byte of Uint8Array otherwise cost a 16-byte
-/// `Value` slot as well.
+/// Value slot as well.
 struct LazyElements {
     len: usize,
     decode: Box<dyn FnOnce() -> Vec<Value>>,
 }
 
-/// Shared backing storage for [`Value::Array`].
+const ARRAY_BUF_WIDE_BIT: u32 = 1 << 31;
+const ARRAY_BUF_CAP_MASK: u32 = !ARRAY_BUF_WIDE_BIT;
+const ARRAY_PTR_LAZY_BIT: usize = 1;
+
+/// 8-byte header prepended to an array's element slab.
 ///
-/// Construction remains centralized through [`Value::array`] so heap
-/// accounting cannot be bypassed.
+/// When bit 31 of cap is clear (the default), the cap slots that follow hold
+/// 8-byte NaN-boxed Immediate values (8 + 8*cap B total), cutting element
+/// storage in half. Writing any non-immediate Value widens the slab on demand
+/// to 16-byte Value slots (bit 31 set, 8 + 16*cap B total).
+#[repr(C, align(8))]
+struct ArrayBufHeader {
+    len: u32,
+    cap: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ArrayBufHeader>() == 8);
+const _: () = assert!(std::mem::align_of::<ArrayBufHeader>() == 8);
+const _: () = assert!(std::mem::align_of::<LazyElements>() >= 8);
+
+#[inline]
+unsafe fn array_buf_layout(cap: u32, wide: bool) -> std::alloc::Layout {
+    let slot_size = if wide {
+        std::mem::size_of::<Value>()
+    } else {
+        std::mem::size_of::<Immediate>()
+    };
+    let bytes = std::mem::size_of::<ArrayBufHeader>()
+        .checked_add(
+            (cap as usize)
+                .checked_mul(slot_size)
+                .expect("array cap overflow"),
+        )
+        .expect("array layout overflow");
+    std::alloc::Layout::from_size_align(bytes, 8).expect("array layout")
+}
+
+#[inline]
+unsafe fn alloc_array_buf(cap: u32, wide: bool) -> *mut ArrayBufHeader {
+    debug_assert!(cap > 0 && cap <= ARRAY_BUF_CAP_MASK);
+    let layout = unsafe { array_buf_layout(cap, wide) };
+    let ptr = unsafe { std::alloc::alloc(layout) } as *mut ArrayBufHeader;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe {
+        std::ptr::write(
+            ptr,
+            ArrayBufHeader {
+                len: 0,
+                cap: cap | if wide { ARRAY_BUF_WIDE_BIT } else { 0 },
+            },
+        );
+    }
+    ptr
+}
+
+#[inline]
+unsafe fn dealloc_array_buf(hdr: *mut ArrayBufHeader) {
+    let cap_raw = unsafe { (*hdr).cap };
+    let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+    let cap = cap_raw & ARRAY_BUF_CAP_MASK;
+    let layout = unsafe { array_buf_layout(cap, wide) };
+    unsafe { std::alloc::dealloc(hdr as *mut u8, layout) };
+}
+
+#[inline]
+unsafe fn buf_imm_ptr(hdr: *mut ArrayBufHeader) -> *mut Immediate {
+    unsafe { (hdr as *mut u8).add(std::mem::size_of::<ArrayBufHeader>()) as *mut Immediate }
+}
+
+#[inline]
+unsafe fn buf_val_ptr(hdr: *mut ArrayBufHeader) -> *mut Value {
+    unsafe { (hdr as *mut u8).add(std::mem::size_of::<ArrayBufHeader>()) as *mut Value }
+}
+
+#[inline]
+fn release_immediate(imm: Immediate) {
+    if let Some((kind, handle)) = imm.arena_slot() {
+        crate::page_arena::release(kind, handle);
+    }
+}
+
+#[inline]
+fn clone_immediate(imm: Immediate) -> Value {
+    if let Some((kind, handle)) = imm.arena_slot() {
+        crate::page_arena::retain(kind, handle);
+    }
+    Value::Imm(imm)
+}
+
+#[inline]
+fn value_into_immediate(value: Value) -> Result<Immediate, Value> {
+    let value = std::mem::ManuallyDrop::new(value);
+    match &*value {
+        Value::Imm(imm) => Ok(*imm),
+        _ => Err(std::mem::ManuallyDrop::into_inner(value)),
+    }
+}
+
+unsafe fn drop_array_buf(hdr: *mut ArrayBufHeader) {
+    let len = unsafe { (*hdr).len as usize };
+    let wide = unsafe { ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 };
+    if wide {
+        let base = unsafe { buf_val_ptr(hdr) };
+        for i in 0..len {
+            unsafe { std::ptr::drop_in_place(base.add(i)) };
+        }
+    } else {
+        let base = unsafe { buf_imm_ptr(hdr) };
+        for i in 0..len {
+            release_immediate(unsafe { *base.add(i) });
+        }
+    }
+    unsafe { dealloc_array_buf(hdr) };
+}
+
+unsafe fn widen_array_buf(hdr: *mut ArrayBufHeader, new_cap: u32) -> *mut ArrayBufHeader {
+    let len = unsafe { (*hdr).len as usize };
+    debug_assert!(unsafe { ((*hdr).cap & ARRAY_BUF_WIDE_BIT) == 0 });
+    debug_assert!((new_cap as usize) >= len);
+    let new_hdr = unsafe { alloc_array_buf(new_cap, true) };
+    let src = unsafe { buf_imm_ptr(hdr) };
+    let dst = unsafe { buf_val_ptr(new_hdr) };
+    for i in 0..len {
+        let imm = unsafe { *src.add(i) };
+        // Ownership of the slot refcount transfers directly into Value::Imm.
+        unsafe { std::ptr::write(dst.add(i), Value::Imm(imm)) };
+    }
+    unsafe {
+        (*new_hdr).len = len as u32;
+        dealloc_array_buf(hdr);
+    }
+    new_hdr
+}
+
+fn build_array_buf(values: Vec<Value>) -> *mut u8 {
+    let len = values.len();
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let cap = u32::try_from(len).expect("array length exceeds u32::MAX");
+    let all_imm = values.iter().all(|v| matches!(v, Value::Imm(_)));
+    if all_imm {
+        let hdr = unsafe { alloc_array_buf(cap, false) };
+        let dst = unsafe { buf_imm_ptr(hdr) };
+        for (i, v) in values.into_iter().enumerate() {
+            let imm = match value_into_immediate(v) {
+                Ok(imm) => imm,
+                Err(_) => unreachable!(),
+            };
+            unsafe { std::ptr::write(dst.add(i), imm) };
+        }
+        unsafe { (*hdr).len = cap };
+        hdr as *mut u8
+    } else {
+        let hdr = unsafe { alloc_array_buf(cap, true) };
+        let dst = unsafe { buf_val_ptr(hdr) };
+        for (i, v) in values.into_iter().enumerate() {
+            unsafe { std::ptr::write(dst.add(i), v) };
+        }
+        unsafe { (*hdr).len = cap };
+        hdr as *mut u8
+    }
+}
+
+/// Shared backing storage for Value::Array and page-arena arrays.
+///
+/// Packs the element slab (or tagged Box<LazyElements>) into one pointer word
+/// alongside the 8-byte HeapAllocation ticket (16B total, down from 40B).
 pub struct ArrayStorage {
-    // `values` is empty while `lazy` is set; the first `Deref`/mutable access
-    // decodes it (no reference to the empty vector can outlive that point,
-    // every borrower goes through `vec`/`vec_mut`).
-    values: UnsafeCell<Vec<Value>>,
-    lazy: UnsafeCell<Option<Box<LazyElements>>>,
+    /// Null when empty (0 heap bytes); bit 0 == 1 holds a tagged
+    /// Box<LazyElements>; bit 0 == 0 holds a ThinArrayBuf (*mut ArrayBufHeader).
+    buf: UnsafeCell<*mut u8>,
     allocation: HeapAllocation,
+}
+
+const _: () = assert!(std::mem::size_of::<ArrayStorage>() == 16);
+
+impl Drop for ArrayStorage {
+    fn drop(&mut self) {
+        let raw = *self.buf.get_mut();
+        if raw.is_null() {
+            return;
+        }
+        if (raw as usize) & ARRAY_PTR_LAZY_BIT != 0 {
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+            drop(unsafe { Box::from_raw(lazy_ptr) });
+        } else {
+            unsafe { drop_array_buf(raw as *mut ArrayBufHeader) };
+        }
+    }
 }
 
 impl ArrayStorage {
     pub fn new(values: Vec<Value>) -> Self {
+        let raw = build_array_buf(values);
+        let bytes = Self::buf_bytes(raw);
         let allocation = HeapAllocation::new(
             HeapKind::Array,
-            std::mem::size_of::<Self>().saturating_add(
-                values
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Value>()),
-            ),
+            std::mem::size_of::<Self>().saturating_add(bytes),
         );
         Self {
-            values: UnsafeCell::new(values),
-            lazy: UnsafeCell::new(None),
+            buf: UnsafeCell::new(raw),
             allocation,
         }
     }
 
-    /// A storage of `len` elements produced by `decode` on first generic
-    /// access. `len()`/`is_empty()` do not trigger it.
+    /// A storage of len elements produced by decode on first generic
+    /// access. len()/is_empty() do not trigger it.
     pub fn new_lazy(len: usize, decode: impl FnOnce() -> Vec<Value> + 'static) -> Self {
         let allocation = HeapAllocation::new(HeapKind::Array, std::mem::size_of::<Self>());
+        let boxed = Box::into_raw(Box::new(LazyElements {
+            len,
+            decode: Box::new(decode),
+        }));
+        let tagged = ((boxed as usize) | ARRAY_PTR_LAZY_BIT) as *mut u8;
         Self {
-            values: UnsafeCell::new(Vec::new()),
-            lazy: UnsafeCell::new(Some(Box::new(LazyElements {
-                len,
-                decode: Box::new(decode),
-            }))),
+            buf: UnsafeCell::new(tagged),
             allocation,
         }
+    }
+
+    #[inline]
+    fn buf_bytes(raw: *mut u8) -> usize {
+        if raw.is_null() || ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            return 0;
+        }
+        let cap_raw = unsafe { (*(raw as *const ArrayBufHeader)).cap };
+        let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+        let cap = (cap_raw & ARRAY_BUF_CAP_MASK) as usize;
+        let slot_size = if wide {
+            std::mem::size_of::<Value>()
+        } else {
+            std::mem::size_of::<Immediate>()
+        };
+        std::mem::size_of::<ArrayBufHeader>().saturating_add(cap.saturating_mul(slot_size))
     }
 
     /// True while the elements have not been decoded yet.
+    #[inline]
     pub fn is_lazy(&self) -> bool {
-        // SAFETY: single-threaded interior state, no reference escapes.
-        unsafe { (*self.lazy.get()).is_some() }
+        let raw = unsafe { *self.buf.get() };
+        ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0
     }
 
-    fn materialize(&self) {
-        // SAFETY: while `lazy` is set `values` is empty and never borrowed
-        // (all access goes through `vec`/`vec_mut`, which call this first).
+    #[inline]
+    fn materialize(&self) -> *mut ArrayBufHeader {
+        let raw = unsafe { *self.buf.get() };
+        if ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            self.materialize_slow()
+        } else {
+            raw as *mut ArrayBufHeader
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_slow(&self) -> *mut ArrayBufHeader {
         unsafe {
-            if let Some(lazy) = (*self.lazy.get()).take() {
-                let decoded = (lazy.decode)();
-                *self.values.get() = decoded;
-                self.refresh_heap_accounting();
-            }
+            let raw = *self.buf.get();
+            debug_assert!(((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0);
+            *self.buf.get() = std::ptr::null_mut();
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+            let lazy = Box::from_raw(lazy_ptr);
+            let decoded = (lazy.decode)();
+            let new_raw = build_array_buf(decoded);
+            *self.buf.get() = new_raw;
+            self.refresh_heap_accounting();
+            new_raw as *mut ArrayBufHeader
         }
     }
 
     #[inline]
-    fn vec(&self) -> &Vec<Value> {
-        self.materialize();
-        // SAFETY: see `materialize`.
-        unsafe { &*self.values.get() }
-    }
-
-    #[inline]
-    fn vec_mut(&mut self) -> &mut Vec<Value> {
-        self.materialize();
-        self.values.get_mut()
-    }
-
     pub fn len(&self) -> usize {
-        // SAFETY: see `materialize`.
-        unsafe {
-            match &*self.lazy.get() {
-                Some(lazy) => lazy.len,
-                None => (*self.values.get()).len(),
-            }
+        let raw = unsafe { *self.buf.get() };
+        if raw.is_null() {
+            0
+        } else if ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *const LazyElements;
+            unsafe { (*lazy_ptr).len }
+        } else {
+            unsafe { (*(raw as *const ArrayBufHeader)).len as usize }
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -754,128 +955,432 @@ impl ArrayStorage {
     }
 
     pub(crate) fn refresh_heap_accounting(&self) {
-        // SAFETY: reads the capacity only.
-        let capacity = unsafe { (*self.values.get()).capacity() };
-        self.allocation.set_bytes(
-            std::mem::size_of::<Self>()
-                .saturating_add(capacity.saturating_mul(std::mem::size_of::<Value>())),
-        );
+        let raw = unsafe { *self.buf.get() };
+        self.allocation
+            .set_bytes(std::mem::size_of::<Self>().saturating_add(Self::buf_bytes(raw)));
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<Value> {
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return None;
+        }
+        unsafe {
+            if index >= (*hdr).len as usize {
+                return None;
+            }
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                Some((*buf_val_ptr(hdr).add(index)).clone())
+            } else {
+                Some(clone_immediate(*buf_imm_ptr(hdr).add(index)))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<Value> {
+        self.get(0)
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<Value> {
+        let len = self.len();
+        if len == 0 { None } else { self.get(len - 1) }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> ArrayStorageIter<'_> {
+        let hdr = self.materialize();
+        let len = if hdr.is_null() {
+            0
+        } else {
+            unsafe { (*hdr).len as usize }
+        };
+        ArrayStorageIter {
+            storage: self,
+            front: 0,
+            back: len,
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<Value> {
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return Vec::new();
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            let mut out = Vec::with_capacity(len);
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(hdr);
+                for i in 0..len {
+                    out.push((*base.add(i)).clone());
+                }
+            } else {
+                let base = buf_imm_ptr(hdr);
+                for i in 0..len {
+                    out.push(clone_immediate(*base.add(i)));
+                }
+            }
+            out
+        }
+    }
+
+    fn ensure_cap(&mut self, min_cap: usize, force_wide: bool) -> *mut ArrayBufHeader {
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            let cap = u32::try_from(min_cap.max(1)).expect("array cap overflow");
+            let new_hdr = unsafe { alloc_array_buf(cap, force_wide) };
+            *self.buf.get_mut() = new_hdr as *mut u8;
+            self.refresh_heap_accounting();
+            return new_hdr;
+        }
+        unsafe {
+            let cap_raw = (*hdr).cap;
+            let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+            let cap = (cap_raw & ARRAY_BUF_CAP_MASK) as usize;
+            let len = (*hdr).len as usize;
+            if cap >= min_cap && (wide || !force_wide) {
+                return hdr;
+            }
+            let next_cap = if cap < min_cap {
+                let grown = if cap < 4 {
+                    cap + 1
+                } else {
+                    cap.saturating_add((cap >> 1).max(1))
+                };
+                grown.max(min_cap)
+            } else {
+                cap
+            };
+            let next_cap_u32 = u32::try_from(next_cap).expect("array cap overflow");
+            let new_hdr = if !wide && force_wide {
+                widen_array_buf(hdr, next_cap_u32)
+            } else if wide {
+                let nh = alloc_array_buf(next_cap_u32, true);
+                std::ptr::copy_nonoverlapping(buf_val_ptr(hdr), buf_val_ptr(nh), len);
+                (*nh).len = len as u32;
+                dealloc_array_buf(hdr);
+                nh
+            } else {
+                let nh = alloc_array_buf(next_cap_u32, false);
+                std::ptr::copy_nonoverlapping(buf_imm_ptr(hdr), buf_imm_ptr(nh), len);
+                (*nh).len = len as u32;
+                dealloc_array_buf(hdr);
+                nh
+            };
+            *self.buf.get_mut() = new_hdr as *mut u8;
+            self.refresh_heap_accounting();
+            new_hdr
+        }
     }
 
     pub fn replace_values(&mut self, values: Vec<Value>) {
-        *self.lazy.get_mut() = None;
-        *self.values.get_mut() = values;
+        let old = std::mem::replace(self.buf.get_mut(), std::ptr::null_mut());
+        if !old.is_null() {
+            if (old as usize) & ARRAY_PTR_LAZY_BIT != 0 {
+                let lazy_ptr = ((old as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+                drop(unsafe { Box::from_raw(lazy_ptr) });
+            } else {
+                unsafe { drop_array_buf(old as *mut ArrayBufHeader) };
+            }
+        }
+        *self.buf.get_mut() = build_array_buf(values);
         self.refresh_heap_accounting();
     }
 
-    /// Overwrite one existing slot; out-of-range indexes are ignored. The
-    /// capacity is unchanged, so heap accounting needs no refresh. A lazy
+    /// Overwrite one existing slot; out-of-range indexes are ignored. A lazy
     /// storage ignores it: its bytes are authoritative and decode later.
     pub(crate) fn set_value(&mut self, index: usize, value: Value) {
-        if self.lazy.get_mut().is_some() {
+        if self.is_lazy() {
             return;
         }
-        if let Some(slot) = self.values.get_mut().get_mut(index) {
-            *slot = value;
+        let raw = *self.buf.get_mut();
+        if raw.is_null() {
+            return;
+        }
+        let hdr = raw as *mut ArrayBufHeader;
+        unsafe {
+            if index >= (*hdr).len as usize {
+                return;
+            }
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                *buf_val_ptr(hdr).add(index) = value;
+            } else {
+                match value_into_immediate(value) {
+                    Ok(imm) => {
+                        let slot = buf_imm_ptr(hdr).add(index);
+                        let old = *slot;
+                        *slot = imm;
+                        release_immediate(old);
+                    }
+                    Err(wide_val) => {
+                        let cap = (*hdr).cap & ARRAY_BUF_CAP_MASK;
+                        let new_hdr = widen_array_buf(hdr, cap);
+                        *self.buf.get_mut() = new_hdr as *mut u8;
+                        self.refresh_heap_accounting();
+                        *buf_val_ptr(new_hdr).add(index) = wide_val;
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn push(&mut self, value: Value) {
-        let values = self.vec_mut();
-        let len = values.len();
-        let cap = values.capacity();
-        if len == cap {
-            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
-            values.reserve_exact(extra);
+        let len = self.len();
+        let is_wide_val = !matches!(value, Value::Imm(_));
+        let hdr = self.ensure_cap(len + 1, is_wide_val);
+        unsafe {
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                std::ptr::write(buf_val_ptr(hdr).add(len), value);
+            } else {
+                let imm = match value_into_immediate(value) {
+                    Ok(imm) => imm,
+                    Err(_) => unreachable!(),
+                };
+                std::ptr::write(buf_imm_ptr(hdr).add(len), imm);
+            }
+            (*hdr).len = (len + 1) as u32;
         }
-        values.push(value);
-        self.refresh_heap_accounting();
     }
 
-    /// Grow once toward `min_capacity` instead of doubling through every
+    /// Grow once toward min_capacity instead of doubling through every
     /// power of two. Create loops push thousands of handles.
     pub(crate) fn push_reserved(&mut self, value: Value, min_capacity: usize) {
-        let values = self.vec_mut();
-        if values.len() >= 16 && values.capacity() < min_capacity {
-            values.reserve(min_capacity - values.capacity());
+        let len = self.len();
+        let is_wide_val = !matches!(value, Value::Imm(_));
+        let target = if len >= 16 {
+            min_capacity.max(len + 1)
+        } else {
+            len + 1
+        };
+        let hdr = self.ensure_cap(target, is_wide_val);
+        unsafe {
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                std::ptr::write(buf_val_ptr(hdr).add(len), value);
+            } else {
+                let imm = match value_into_immediate(value) {
+                    Ok(imm) => imm,
+                    Err(_) => unreachable!(),
+                };
+                std::ptr::write(buf_imm_ptr(hdr).add(len), imm);
+            }
+            (*hdr).len = (len + 1) as u32;
         }
-        self.push(value);
     }
 
     pub(crate) fn pop(&mut self) -> Option<Value> {
-        self.vec_mut().pop()
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return None;
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            if len == 0 {
+                return None;
+            }
+            let new_len = len - 1;
+            (*hdr).len = new_len as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                Some(std::ptr::read(buf_val_ptr(hdr).add(new_len)))
+            } else {
+                Some(Value::Imm(*buf_imm_ptr(hdr).add(new_len)))
+            }
+        }
     }
 
     pub(crate) fn truncate(&mut self, new_len: usize) {
-        self.vec_mut().truncate(new_len);
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return;
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            if new_len >= len {
+                return;
+            }
+            (*hdr).len = new_len as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(hdr);
+                for i in new_len..len {
+                    std::ptr::drop_in_place(base.add(i));
+                }
+            } else {
+                let base = buf_imm_ptr(hdr);
+                for i in new_len..len {
+                    release_immediate(*base.add(i));
+                }
+            }
+        }
         self.refresh_heap_accounting();
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> Value {
-        self.vec_mut().remove(index)
+        let hdr = self.materialize();
+        assert!(!hdr.is_null(), "remove index out of bounds");
+        unsafe {
+            let len = (*hdr).len as usize;
+            assert!(index < len, "remove index out of bounds");
+            let tail = len - index - 1;
+            (*hdr).len = (len - 1) as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let ptr = buf_val_ptr(hdr).add(index);
+                let out = std::ptr::read(ptr);
+                if tail > 0 {
+                    std::ptr::copy(ptr.add(1), ptr, tail);
+                }
+                out
+            } else {
+                let ptr = buf_imm_ptr(hdr).add(index);
+                let out = Value::Imm(*ptr);
+                if tail > 0 {
+                    std::ptr::copy(ptr.add(1), ptr, tail);
+                }
+                out
+            }
+        }
     }
 
     pub(crate) fn split_off(&mut self, at: usize) -> Vec<Value> {
-        self.vec_mut().split_off(at)
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            assert_eq!(at, 0, "split_off index out of bounds");
+            return Vec::new();
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            assert!(at <= len, "split_off index out of bounds");
+            let count = len - at;
+            let mut out = Vec::with_capacity(count);
+            (*hdr).len = at as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(hdr);
+                for i in at..len {
+                    out.push(std::ptr::read(base.add(i)));
+                }
+            } else {
+                let base = buf_imm_ptr(hdr);
+                for i in at..len {
+                    out.push(Value::Imm(*base.add(i)));
+                }
+            }
+            out
+        }
     }
 
-    pub(crate) fn resize_with(&mut self, new_len: usize, f: impl FnMut() -> Value) {
-        self.vec_mut().resize_with(new_len, f);
-        self.refresh_heap_accounting();
-    }
-
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
-        self.vec_mut().get_mut(index)
+    pub(crate) fn resize_with(&mut self, new_len: usize, mut f: impl FnMut() -> Value) {
+        let len = self.len();
+        if new_len <= len {
+            self.truncate(new_len);
+            return;
+        }
+        let extra = new_len - len;
+        let _ = self.ensure_cap(new_len, false);
+        for _ in 0..extra {
+            self.push(f());
+        }
     }
 
     pub(crate) fn clear(&mut self) {
-        *self.lazy.get_mut() = None;
-        self.values.get_mut().clear();
+        let raw = *self.buf.get_mut();
+        if raw.is_null() {
+            return;
+        }
+        if (raw as usize) & ARRAY_PTR_LAZY_BIT != 0 {
+            *self.buf.get_mut() = std::ptr::null_mut();
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+            drop(unsafe { Box::from_raw(lazy_ptr) });
+            self.refresh_heap_accounting();
+            return;
+        }
+        self.truncate(0);
     }
 
     pub(crate) fn reverse(&mut self) {
-        self.vec_mut().reverse();
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return;
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                std::slice::from_raw_parts_mut(buf_val_ptr(hdr), len).reverse();
+            } else {
+                std::slice::from_raw_parts_mut(buf_imm_ptr(hdr), len).reverse();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_narrow(&self) -> bool {
+        let raw = unsafe { *self.buf.get() };
+        if raw.is_null() || ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            return true;
+        }
+        unsafe { ((*(raw as *const ArrayBufHeader)).cap & ARRAY_BUF_WIDE_BIT) == 0 }
     }
 }
 
-impl Deref for ArrayStorage {
-    type Target = Vec<Value>;
+pub struct ArrayStorageIter<'a> {
+    storage: &'a ArrayStorage,
+    front: usize,
+    back: usize,
+}
 
-    fn deref(&self) -> &Self::Target {
-        self.vec()
+impl Iterator for ArrayStorageIter<'_> {
+    type Item = Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Value> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        self.storage.get(idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back.saturating_sub(self.front);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ArrayStorageIter<'_> {}
+
+impl DoubleEndedIterator for ArrayStorageIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Value> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.storage.get(self.back)
     }
 }
 
 impl Extend<Value> for ArrayStorage {
     fn extend<T: IntoIterator<Item = Value>>(&mut self, iter: T) {
-        self.vec_mut().extend(iter);
-        self.refresh_heap_accounting();
-    }
-}
-
-impl<I> Index<I> for ArrayStorage
-where
-    I: SliceIndex<[Value]>,
-{
-    type Output = I::Output;
-
-    fn index(&self, index: I) -> &Self::Output {
-        &self.vec()[index]
-    }
-}
-
-impl<I> IndexMut<I> for ArrayStorage
-where
-    I: SliceIndex<[Value]>,
-{
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        &mut self.vec_mut()[index]
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            let target = self.len().saturating_add(lower);
+            let _ = self.ensure_cap(target, false);
+        }
+        for v in iter {
+            self.push(v);
+        }
     }
 }
 
 impl fmt::Debug for ArrayStorage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.vec().fmt(formatter)
+        formatter.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -895,10 +1400,81 @@ enum JsObjectRepr {
     Interned {
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<crate::JsObject>,
+        ptr: *const UnsafeCell<crate::JsObject>,
         _thread: PhantomData<Rc<()>>,
     },
     Host(Rc<RefCell<crate::JsObject>>),
+}
+
+/// Shared borrow guard for a JsObjectRef.
+pub enum JsObjectGuard<'a> {
+    Interned {
+        handle: u32,
+        object: &'a crate::JsObject,
+    },
+    Host(std::cell::Ref<'a, crate::JsObject>),
+}
+
+impl std::ops::Deref for JsObjectGuard<'_> {
+    type Target = crate::JsObject;
+    #[inline]
+    fn deref(&self) -> &crate::JsObject {
+        match self {
+            JsObjectGuard::Interned { object, .. } => object,
+            JsObjectGuard::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsObjectGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsObjectGuard::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_slot(crate::page_arena::SlotKind::Object, *handle);
+        }
+    }
+}
+
+/// Mutable borrow guard for a JsObjectRef.
+pub enum JsObjectGuardMut<'a> {
+    Interned {
+        handle: u32,
+        object: &'a mut crate::JsObject,
+    },
+    Host(std::cell::RefMut<'a, crate::JsObject>),
+}
+
+impl std::ops::Deref for JsObjectGuardMut<'_> {
+    type Target = crate::JsObject;
+    #[inline]
+    fn deref(&self) -> &crate::JsObject {
+        match self {
+            JsObjectGuardMut::Interned { object, .. } => object,
+            JsObjectGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl std::ops::DerefMut for JsObjectGuardMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut crate::JsObject {
+        match self {
+            JsObjectGuardMut::Interned { object, .. } => object,
+            JsObjectGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsObjectGuardMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsObjectGuardMut::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_mut_slot(
+                crate::page_arena::SlotKind::Object,
+                *handle,
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -927,10 +1503,78 @@ enum JsArrayRepr {
     Interned {
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<ArrayStorage>,
+        ptr: *const UnsafeCell<ArrayStorage>,
         _thread: PhantomData<Rc<()>>,
     },
     Host(Rc<RefCell<ArrayStorage>>),
+}
+
+/// Shared borrow guard for a JsArrayRef.
+pub enum JsArrayGuard<'a> {
+    Interned {
+        handle: u32,
+        array: &'a ArrayStorage,
+    },
+    Host(std::cell::Ref<'a, ArrayStorage>),
+}
+
+impl std::ops::Deref for JsArrayGuard<'_> {
+    type Target = ArrayStorage;
+    #[inline]
+    fn deref(&self) -> &ArrayStorage {
+        match self {
+            JsArrayGuard::Interned { array, .. } => array,
+            JsArrayGuard::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsArrayGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsArrayGuard::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_slot(crate::page_arena::SlotKind::Array, *handle);
+        }
+    }
+}
+
+/// Mutable borrow guard for a JsArrayRef.
+pub enum JsArrayGuardMut<'a> {
+    Interned {
+        handle: u32,
+        array: &'a mut ArrayStorage,
+    },
+    Host(std::cell::RefMut<'a, ArrayStorage>),
+}
+
+impl std::ops::Deref for JsArrayGuardMut<'_> {
+    type Target = ArrayStorage;
+    #[inline]
+    fn deref(&self) -> &ArrayStorage {
+        match self {
+            JsArrayGuardMut::Interned { array, .. } => array,
+            JsArrayGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl std::ops::DerefMut for JsArrayGuardMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ArrayStorage {
+        match self {
+            JsArrayGuardMut::Interned { array, .. } => array,
+            JsArrayGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsArrayGuardMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsArrayGuardMut::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_mut_slot(crate::page_arena::SlotKind::Array, *handle);
+        }
+    }
 }
 
 pub(crate) enum WeakJsArray {
@@ -975,26 +1619,28 @@ impl CompactObjectRef {
     }
 
     #[inline]
-    fn raw_cell(&self) -> Option<*const RefCell<crate::JsObject>> {
+    pub(crate) fn with_borrowed<R>(&self, f: impl FnOnce(&crate::JsObject) -> R) -> Option<R> {
         let bits = self.0.get();
         if bits & 1 == 0 {
-            Some(bits as usize as *const RefCell<crate::JsObject>)
+            let cell = unsafe { &*(bits as usize as *const RefCell<crate::JsObject>) };
+            Some(f(&cell.borrow()))
         } else {
             let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
             if epoch != crate::page_arena::current_epoch() {
                 return None;
             }
             let handle = (bits >> 32) as u32;
-            crate::page_arena::object_ptr(handle)
+            let ptr = crate::page_arena::object_ptr(handle)?;
+            assert!(
+                crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle),
+                "JsObject already mutably borrowed"
+            );
+            let guard = JsObjectGuard::Interned {
+                handle,
+                object: unsafe { &*(*ptr).get() },
+            };
+            Some(f(&guard))
         }
-    }
-
-    #[inline]
-    pub(crate) fn with_borrowed<R>(&self, f: impl FnOnce(&crate::JsObject) -> R) -> Option<R> {
-        let ptr = self.raw_cell()?;
-        // Safety: `self` owns a strong count on the host `Rc` or live arena slot.
-        let cell = unsafe { &*ptr };
-        Some(f(&cell.borrow()))
     }
 
     #[inline]
@@ -1002,10 +1648,27 @@ impl CompactObjectRef {
         &self,
         f: impl FnOnce(&crate::JsObject) -> Option<R>,
     ) -> Option<R> {
-        let ptr = self.raw_cell()?;
-        let cell = unsafe { &*ptr };
-        let guard = cell.try_borrow().ok()?;
-        f(&guard)
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let cell = unsafe { &*(bits as usize as *const RefCell<crate::JsObject>) };
+            let guard = cell.try_borrow().ok()?;
+            f(&guard)
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            let ptr = crate::page_arena::object_ptr(handle)?;
+            if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle) {
+                return None;
+            }
+            let guard = JsObjectGuard::Interned {
+                handle,
+                object: unsafe { &*(*ptr).get() },
+            };
+            f(&guard)
+        }
     }
 
     #[inline]
@@ -1128,7 +1791,7 @@ impl JsObjectRef {
     pub(crate) fn from_interned(
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<crate::JsObject>,
+        ptr: *const UnsafeCell<crate::JsObject>,
     ) -> Self {
         Self {
             repr: JsObjectRepr::Interned {
@@ -1155,20 +1818,99 @@ impl JsObjectRef {
         }
     }
 
-    /// Resolve payload without holding the page-arena `RefCell`.
-    fn cell(&self) -> &RefCell<crate::JsObject> {
+    #[inline]
+    pub fn borrow(&self) -> JsObjectGuard<'_> {
         match self.repr {
-            JsObjectRepr::Interned { epoch, ptr, .. } => {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
                 if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
                     panic!("page object handle used after reset_bridge");
                 }
-                // Safety: `ptr` names a `RefCell<JsObject>` in the current
-                // page object slab. `reset` bumps the epoch before dropping
-                // those slots. Callers must not hold the reference across a
-                // page reset.
-                unsafe { &*ptr }
+                assert!(
+                    crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle),
+                    "JsObject already mutably borrowed"
+                );
+                JsObjectGuard::Interned {
+                    handle,
+                    object: unsafe { &*(*ptr).get() },
+                }
             }
-            JsObjectRepr::Host(ref rc) => rc,
+            JsObjectRepr::Host(ref rc) => JsObjectGuard::Host(rc.borrow()),
+        }
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> JsObjectGuardMut<'_> {
+        match self.repr {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    panic!("page object handle used after reset_bridge");
+                }
+                assert!(
+                    crate::page_arena::try_borrow_mut_slot(
+                        crate::page_arena::SlotKind::Object,
+                        handle
+                    ),
+                    "JsObject already borrowed"
+                );
+                JsObjectGuardMut::Interned {
+                    handle,
+                    object: unsafe { &mut *(*ptr).get() },
+                }
+            }
+            JsObjectRepr::Host(ref rc) => JsObjectGuardMut::Host(rc.borrow_mut()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<JsObjectGuard<'_>, ()> {
+        match self.repr {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle)
+                {
+                    return Err(());
+                }
+                Ok(JsObjectGuard::Interned {
+                    handle,
+                    object: unsafe { &*(*ptr).get() },
+                })
+            }
+            JsObjectRepr::Host(ref rc) => rc.try_borrow().map(JsObjectGuard::Host).map_err(|_| ()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<JsObjectGuardMut<'_>, ()> {
+        match self.repr {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_mut_slot(
+                    crate::page_arena::SlotKind::Object,
+                    handle,
+                ) {
+                    return Err(());
+                }
+                Ok(JsObjectGuardMut::Interned {
+                    handle,
+                    object: unsafe { &mut *(*ptr).get() },
+                })
+            }
+            JsObjectRepr::Host(ref rc) => rc
+                .try_borrow_mut()
+                .map(JsObjectGuardMut::Host)
+                .map_err(|_| ()),
         }
     }
 
@@ -1204,7 +1946,7 @@ impl JsObjectRef {
                 },
             ) => a == b && ea == eb,
             (JsObjectRepr::Host(a), JsObjectRepr::Host(b)) => Rc::ptr_eq(a, b),
-            _ => std::ptr::eq(self.cell(), other.cell()),
+            _ => false,
         }
     }
 
@@ -1213,13 +1955,13 @@ impl JsObjectRef {
     /// Interned objects use the slot's index + generation (not its address),
     /// so a freed-and-reused slot never repeats an identity seen earlier.
     pub fn identity(&self) -> usize {
-        if let JsObjectRepr::Interned { handle, .. } = self.repr
-            && let Some(word) =
-                crate::page_arena::identity_word(crate::page_arena::SlotKind::Object, handle)
-        {
-            return word;
+        match &self.repr {
+            JsObjectRepr::Interned { handle, ptr, .. } => {
+                crate::page_arena::identity_word(crate::page_arena::SlotKind::Object, *handle)
+                    .unwrap_or(*ptr as usize)
+            }
+            JsObjectRepr::Host(rc) => Rc::as_ptr(rc) as usize,
         }
-        self.cell() as *const RefCell<crate::JsObject> as usize
     }
 
     #[cfg(test)]
@@ -1286,14 +2028,6 @@ impl WeakJsObject {
     }
 }
 
-impl Deref for JsObjectRef {
-    type Target = RefCell<crate::JsObject>;
-
-    fn deref(&self) -> &Self::Target {
-        self.cell()
-    }
-}
-
 impl Drop for JsArrayRef {
     #[inline]
     fn drop(&mut self) {
@@ -1337,7 +2071,7 @@ impl JsArrayRef {
     pub(crate) fn from_interned(
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<ArrayStorage>,
+        ptr: *const UnsafeCell<ArrayStorage>,
     ) -> Self {
         Self {
             repr: JsArrayRepr::Interned {
@@ -1355,20 +2089,98 @@ impl JsArrayRef {
         }
     }
 
-    /// Resolve payload without holding the page-arena `RefCell`.
-    fn cell(&self) -> &RefCell<ArrayStorage> {
+    #[inline]
+    pub fn borrow(&self) -> JsArrayGuard<'_> {
         match self.repr {
-            JsArrayRepr::Interned { epoch, ptr, .. } => {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
                 if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
                     panic!("page array handle used after reset_bridge");
                 }
-                // Safety: `ptr` names a `RefCell<ArrayStorage>` in the
-                // current page array slab. `reset` bumps the epoch before
-                // dropping those slots. Callers must not hold the reference
-                // across a page reset.
-                unsafe { &*ptr }
+                assert!(
+                    crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Array, handle),
+                    "ArrayStorage already mutably borrowed"
+                );
+                JsArrayGuard::Interned {
+                    handle,
+                    array: unsafe { &*(*ptr).get() },
+                }
             }
-            JsArrayRepr::Host(ref rc) => rc,
+            JsArrayRepr::Host(ref rc) => JsArrayGuard::Host(rc.borrow()),
+        }
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> JsArrayGuardMut<'_> {
+        match self.repr {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    panic!("page array handle used after reset_bridge");
+                }
+                assert!(
+                    crate::page_arena::try_borrow_mut_slot(
+                        crate::page_arena::SlotKind::Array,
+                        handle
+                    ),
+                    "ArrayStorage already borrowed"
+                );
+                JsArrayGuardMut::Interned {
+                    handle,
+                    array: unsafe { &mut *(*ptr).get() },
+                }
+            }
+            JsArrayRepr::Host(ref rc) => JsArrayGuardMut::Host(rc.borrow_mut()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<JsArrayGuard<'_>, ()> {
+        match self.repr {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Array, handle) {
+                    return Err(());
+                }
+                Ok(JsArrayGuard::Interned {
+                    handle,
+                    array: unsafe { &*(*ptr).get() },
+                })
+            }
+            JsArrayRepr::Host(ref rc) => rc.try_borrow().map(JsArrayGuard::Host).map_err(|_| ()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<JsArrayGuardMut<'_>, ()> {
+        match self.repr {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_mut_slot(
+                    crate::page_arena::SlotKind::Array,
+                    handle,
+                ) {
+                    return Err(());
+                }
+                Ok(JsArrayGuardMut::Interned {
+                    handle,
+                    array: unsafe { &mut *(*ptr).get() },
+                })
+            }
+            JsArrayRepr::Host(ref rc) => rc
+                .try_borrow_mut()
+                .map(JsArrayGuardMut::Host)
+                .map_err(|_| ()),
         }
     }
 
@@ -1404,20 +2216,20 @@ impl JsArrayRef {
                 },
             ) => a == b && ea == eb,
             (JsArrayRepr::Host(a), JsArrayRepr::Host(b)) => Rc::ptr_eq(a, b),
-            _ => std::ptr::eq(self.cell(), other.cell()),
+            _ => false,
         }
     }
 
     /// Stable identity address for this array value.
     /// Interned arrays use index + generation; see [`JsObjectRef::identity`].
     pub fn identity(&self) -> usize {
-        if let JsArrayRepr::Interned { handle, .. } = self.repr
-            && let Some(word) =
-                crate::page_arena::identity_word(crate::page_arena::SlotKind::Array, handle)
-        {
-            return word;
+        match &self.repr {
+            JsArrayRepr::Interned { handle, ptr, .. } => {
+                crate::page_arena::identity_word(crate::page_arena::SlotKind::Array, *handle)
+                    .unwrap_or(*ptr as usize)
+            }
+            JsArrayRepr::Host(rc) => Rc::as_ptr(rc) as usize,
         }
-        self.cell() as *const RefCell<ArrayStorage> as usize
     }
 
     #[cfg(test)]
@@ -1467,14 +2279,6 @@ impl WeakJsArray {
 
     pub(crate) fn upgrade_value(&self) -> Option<Value> {
         self.upgrade().map(|array| array.as_value())
-    }
-}
-
-impl Deref for JsArrayRef {
-    type Target = RefCell<ArrayStorage>;
-
-    fn deref(&self) -> &Self::Target {
-        self.cell()
     }
 }
 
@@ -1604,7 +2408,7 @@ impl Iterator for LiveArrayIterator {
     type Item = Value;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let value = self.values.borrow().get(self.index).cloned()?;
+        let value = self.values.borrow().get(self.index)?;
         self.index += 1;
         Some(array_slot_value(value))
     }
@@ -3607,7 +4411,7 @@ impl Value {
                     .borrow()
                     .iter()
                     .map(|value| {
-                        if is_array_hole(value) || value.is_nullish() {
+                        if is_array_hole(&value) || value.is_nullish() {
                             String::new()
                         } else {
                             value.to_js_string()
@@ -3719,7 +4523,7 @@ impl Value {
                 Value::Bool(
                     arr.borrow()
                         .get(idx)
-                        .is_some_and(|value| !is_array_hole(value)),
+                        .is_some_and(|value| !is_array_hole(&value)),
                 )
             } else {
                 Value::Bool(false)
@@ -3792,7 +4596,6 @@ impl Value {
             return if let Ok(idx) = key.parse::<usize>() {
                 arr.borrow()
                     .get(idx)
-                    .cloned()
                     .map(array_slot_value)
                     .unwrap_or(Value::Undefined)
             } else if key == "length" {
@@ -3993,7 +4796,7 @@ impl Value {
                 if idx >= a.len() {
                     a.resize_with(idx + 1, array_hole);
                 }
-                a[idx] = value;
+                a.set_value(idx, value);
             } else if key == "length" && crate::binary::typed_array_property(self, key).is_none() {
                 set_array_length(&mut arr.borrow_mut(), &value);
             }
@@ -4037,9 +4840,7 @@ impl Value {
             _ if self.as_array().is_some() => {
                 let array = self.as_array().expect("array");
                 if let Ok(index) = key.parse::<usize>() {
-                    if let Some(slot) = array.borrow_mut().get_mut(index) {
-                        *slot = array_hole();
-                    }
+                    array.borrow_mut().set_value(index, array_hole());
                 }
                 true
             }
@@ -4059,21 +4860,57 @@ impl Value {
 // ── Inline caches (see `crate::ic`) ───────────────────────────────────
 
 impl Value {
-    /// Borrow a plain object's cell without taking a count. `None` for
-    /// every other value (DOM immediates, arrays, functions, primitives).
     #[inline(always)]
-    fn ic_object_cell<R>(
+    fn ic_with_object_borrowed<R>(
         &self,
-        f: impl FnOnce(&RefCell<crate::JsObject>) -> Option<R>,
+        f: impl FnOnce(&crate::JsObject) -> Option<R>,
     ) -> Option<R> {
         match self {
-            Value::Object(object) => f(object),
+            Value::Object(object) => {
+                let guard = object.try_borrow().ok()?;
+                f(&guard)
+            }
             Value::Imm(imm) => {
-                let ptr = crate::page_arena::object_ptr(imm.object_handle()?)?;
-                // Safety: `self` owns a strong count for this handle, so the
-                // slot stays live (and its chunk in place) while `f` runs; `f`
-                // never resets the page.
-                f(unsafe { &*ptr })
+                let handle = imm.object_handle()?;
+                let ptr = crate::page_arena::object_ptr(handle)?;
+                if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle)
+                {
+                    return None;
+                }
+                let guard = JsObjectGuard::Interned {
+                    handle,
+                    object: unsafe { &*(*ptr).get() },
+                };
+                f(&guard)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn ic_with_object_borrowed_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::JsObject) -> Option<R>,
+    ) -> Option<R> {
+        match self {
+            Value::Object(object) => {
+                let mut guard = object.try_borrow_mut().ok()?;
+                f(&mut guard)
+            }
+            Value::Imm(imm) => {
+                let handle = imm.object_handle()?;
+                let ptr = crate::page_arena::object_ptr(handle)?;
+                if !crate::page_arena::try_borrow_mut_slot(
+                    crate::page_arena::SlotKind::Object,
+                    handle,
+                ) {
+                    return None;
+                }
+                let mut guard = JsObjectGuardMut::Interned {
+                    handle,
+                    object: unsafe { &mut *(*ptr).get() },
+                };
+                f(&mut guard)
             }
             _ => None,
         }
@@ -4082,8 +4919,7 @@ impl Value {
     #[inline(always)]
     fn ic_get_hit(&self, ic: &crate::ic::PropIc) -> Option<Value> {
         let (shape, proto_shape, slot) = ic.load()?;
-        self.ic_object_cell(|cell| {
-            let object = cell.try_borrow().ok()?;
+        self.ic_with_object_borrowed(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
@@ -4103,8 +4939,7 @@ impl Value {
     }
 
     fn ic_fill_get(&self, key: &str, ic: &crate::ic::PropIc) {
-        let _ = self.ic_object_cell(|cell| {
-            let object = cell.try_borrow().ok()?;
+        let _ = self.ic_with_object_borrowed(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
@@ -4165,8 +5000,7 @@ impl Value {
             return Err(value);
         };
         let mut value = Some(value);
-        let old = self.ic_object_cell(|cell| {
-            let mut object = cell.try_borrow_mut().ok()?;
+        let old = self.ic_with_object_borrowed_mut(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
@@ -4197,8 +5031,7 @@ impl Value {
     }
 
     fn ic_fill_set(&self, key: &str, ic: &crate::ic::PropIc) {
-        let _ = self.ic_object_cell(|cell| {
-            let object = cell.try_borrow().ok()?;
+        let _ = self.ic_with_object_borrowed(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
@@ -4632,7 +5465,7 @@ impl Value {
                             values
                                 .borrow()
                                 .get(index)
-                                .is_some_and(|value| !is_array_hole(value))
+                                .is_some_and(|value| !is_array_hole(&value))
                         })
                 }
                 _ if self.as_function().is_some() => self
@@ -4665,12 +5498,7 @@ impl Value {
             (this, "apply") if this.is_function_like_for("apply") => {
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
                 let applied_args = match args.get(1).and_then(Value::as_array) {
-                    Some(values) => values
-                        .borrow()
-                        .iter()
-                        .cloned()
-                        .map(array_slot_value)
-                        .collect(),
+                    Some(values) => values.borrow().iter().map(array_slot_value).collect(),
                     None => Vec::new(),
                 };
                 return self.call(this_arg, applied_args);
@@ -5152,7 +5980,7 @@ impl Value {
                 let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
                 // Snapshot so a callback may mutate the array without a
                 // RefCell re-borrow panic.
-                let snapshot: Vec<Value> = values.borrow().iter().cloned().collect();
+                let snapshot: Vec<Value> = values.borrow().to_vec();
                 let filtered = snapshot
                     .into_iter()
                     .enumerate()
@@ -5194,9 +6022,7 @@ impl Value {
                 }
                 let mut target = values.borrow_mut();
                 for (index, value) in source.into_iter().enumerate() {
-                    if let Some(slot) = target.get_mut(offset + index) {
-                        *slot = value;
-                    }
+                    target.set_value(offset + index, value);
                 }
                 return Value::Undefined;
             }
@@ -5204,7 +6030,7 @@ impl Value {
                 let values = self.as_array().expect("array");
                 let callback = args.first().cloned().unwrap_or(Value::Undefined);
                 let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let snapshot: Vec<Value> = values.borrow().iter().cloned().collect();
+                let snapshot: Vec<Value> = values.borrow().to_vec();
                 for (index, value) in snapshot.into_iter().enumerate() {
                     if is_array_hole(&value) {
                         continue;
@@ -5308,7 +6134,7 @@ impl Value {
                 let iterable_snapshot = object.borrow().get_direct("__w3cosIterableSnapshot");
                 if iterable_snapshot.is_function() {
                     if let Some(values) = iterable_snapshot.call(self.clone(), vec![]).as_array() {
-                        return ValueIterator::new(values.borrow().clone().into_iter());
+                        return ValueIterator::new(values.borrow().to_vec().into_iter());
                     }
                 }
                 // Monaco's command registry stores commands in its own
@@ -5343,7 +6169,7 @@ impl Value {
                     object.borrow().get_direct("__w3cosMapValues")
                 };
                 match values.as_array() {
-                    Some(values) => ValueIterator::new(values.borrow().clone().into_iter()),
+                    Some(values) => ValueIterator::new(values.borrow().to_vec().into_iter()),
                     None => ValueIterator::new(Vec::new().into_iter()),
                 }
             }
@@ -5664,7 +6490,7 @@ fn array_call_method(
     // elements, so a callback that mutates the array cannot hit a RefCell
     // re-borrow panic.
     let this_arg = || arg(1);
-    let snapshot = || values.borrow().iter().cloned().collect::<Vec<Value>>();
+    let snapshot = || values.borrow().to_vec();
     Some(match key {
         "filter" | "push" | "forEach" | "set" => return None, // handled by dedicated arms
         "pop" => values
@@ -5681,15 +6507,23 @@ fn array_call_method(
         }
         "unshift" => {
             let mut values = values.borrow_mut();
-            values.vec_mut().splice(0..0, args.iter().cloned());
-            values.refresh_heap_accounting();
+            let mut next = Vec::with_capacity(args.len() + values.len());
+            next.extend(args.iter().cloned());
+            next.extend(values.iter());
+            values.replace_values(next);
             Value::Number(values.len() as f64)
         }
         "slice" => {
             let values = values.borrow();
             let start = array_index(args.first(), values.len(), 0);
             let end = array_index(args.get(1), values.len(), values.len());
-            Value::array(values[start.min(end)..end].to_vec())
+            let mut out = Vec::with_capacity(end.saturating_sub(start));
+            for i in start.min(end)..end {
+                if let Some(v) = values.get(i) {
+                    out.push(v);
+                }
+            }
+            Value::array(out)
         }
         "splice" => {
             let mut values = values.borrow_mut();
@@ -5783,7 +6617,6 @@ fn array_call_method(
             let hit = values
                 .borrow()
                 .iter()
-                .cloned()
                 .map(array_slot_value)
                 .any(|value| value.strict_eq(&needle));
             Value::Bool(hit)
@@ -5793,7 +6626,7 @@ fn array_call_method(
             let index = values
                 .borrow()
                 .iter()
-                .position(|value| !is_array_hole(value) && value.strict_eq(&needle))
+                .position(|value| !is_array_hole(&value) && value.strict_eq(&needle))
                 .map(|index| index as f64)
                 .unwrap_or(-1.0);
             Value::Number(index)
@@ -5803,7 +6636,7 @@ fn array_call_method(
             let index = values
                 .borrow()
                 .iter()
-                .rposition(|value| !is_array_hole(value) && value.strict_eq(&needle))
+                .rposition(|value| !is_array_hole(&value) && value.strict_eq(&needle))
                 .map(|index| index as f64)
                 .unwrap_or(-1.0);
             Value::Number(index)
@@ -5819,7 +6652,7 @@ fn array_call_method(
                     .borrow()
                     .iter()
                     .map(|value| {
-                        if is_array_hole(value) || value.is_nullish() {
+                        if is_array_hole(&value) || value.is_nullish() {
                             String::new()
                         } else {
                             value.to_js_string()
@@ -5830,10 +6663,10 @@ fn array_call_method(
             )
         }
         "concat" => {
-            let mut out = values.borrow().clone();
+            let mut out = values.borrow().to_vec();
             for item in &args {
                 if let Some(inner) = item.as_array() {
-                    out.extend(inner.borrow().iter().cloned());
+                    out.extend(inner.borrow().iter());
                 } else {
                     out.push(item.clone());
                 }
@@ -5850,22 +6683,17 @@ fn array_call_method(
                     .enumerate()
                     .find(|(_, value)| !is_array_hole(value))
                 {
-                    Some((index, first)) => (first.clone(), index + 1),
+                    Some((index, first)) => (first, index + 1),
                     None => return Some(Value::Undefined),
                 },
             };
             for (index, value) in values.iter().enumerate().skip(start) {
-                if is_array_hole(value) {
+                if is_array_hole(&value) {
                     continue;
                 }
                 acc = f.call(
                     Value::Undefined,
-                    vec![
-                        acc,
-                        value.clone(),
-                        Value::Number(index as f64),
-                        this.clone(),
-                    ],
+                    vec![acc, value, Value::Number(index as f64), this.clone()],
                 );
             }
             acc
@@ -5881,29 +6709,27 @@ fn array_call_method(
                     .rev()
                     .find(|(_, value)| !is_array_hole(value))
                 {
-                    Some((index, last)) => (last.clone(), index),
+                    Some((index, last)) => (last, index),
                     None => return Some(Value::Undefined),
                 },
             };
             for index in (0..start).rev() {
-                if is_array_hole(&values[index]) {
+                let Some(val) = values.get(index) else {
+                    continue;
+                };
+                if is_array_hole(&val) {
                     continue;
                 }
                 acc = f.call(
                     Value::Undefined,
-                    vec![
-                        acc,
-                        values[index].clone(),
-                        Value::Number(index as f64),
-                        this.clone(),
-                    ],
+                    vec![acc, val, Value::Number(index as f64), this.clone()],
                 );
             }
             acc
         }
         "sort" => {
             let comparator = args.first().cloned();
-            let mut sorted = values.borrow().clone();
+            let mut sorted = values.borrow().to_vec();
             sorted.sort_by(|left, right| match &comparator {
                 _ if is_array_hole(left) && is_array_hole(right) => std::cmp::Ordering::Equal,
                 _ if is_array_hole(left) => std::cmp::Ordering::Greater,
@@ -5931,10 +6757,9 @@ fn array_call_method(
             let end = array_index(args.get(2), length, length).max(start);
             let fill_value = arg(0);
             let mut values = values.borrow_mut();
-            for slot in &mut values[start..end] {
-                *slot = fill_value.clone();
+            for idx in start..end {
+                values.set_value(idx, fill_value.clone());
             }
-            values.refresh_heap_accounting();
             this.clone()
         }
         "flat" => {
@@ -5942,9 +6767,9 @@ fn array_call_method(
                 .first()
                 .map(|v| v.to_number().max(0.0) as usize)
                 .unwrap_or(1);
-            fn flatten(into: &mut Vec<Value>, items: &[Value], depth: usize) {
-                for item in items {
-                    if is_array_hole(item) {
+            fn flatten(into: &mut Vec<Value>, items: &ArrayStorage, depth: usize) {
+                for item in items.iter() {
+                    if is_array_hole(&item) {
                         continue;
                     }
                     if depth > 0 {
@@ -5953,7 +6778,7 @@ fn array_call_method(
                             continue;
                         }
                     }
-                    into.push(item.clone());
+                    into.push(item);
                 }
             }
             let mut out = Vec::new();
@@ -5970,7 +6795,7 @@ fn array_call_method(
                 }
                 let mapped = f.call(receiver.clone(), callback_args(value, index));
                 if let Some(inner) = mapped.as_array() {
-                    out.extend(inner.borrow().iter().cloned());
+                    out.extend(inner.borrow().iter());
                 } else {
                     out.push(mapped);
                 }
@@ -5982,7 +6807,6 @@ fn array_call_method(
             let index = array_index(args.first(), values.len(), values.len());
             values
                 .get(index)
-                .cloned()
                 .map(array_slot_value)
                 .unwrap_or(Value::Undefined)
         }
@@ -6487,7 +7311,7 @@ impl fmt::Debug for Value {
             ValueUnpack::Bool(b) => write!(f, "{b}"),
             ValueUnpack::Number(n) => write!(f, "{n}"),
             ValueUnpack::String(s) => write!(f, "{s:?}"),
-            ValueUnpack::Array(arr) => write!(f, "{:?}", arr.borrow()),
+            ValueUnpack::Array(arr) => write!(f, "{:?}", &*arr.borrow()),
             ValueUnpack::Object(_) => write!(f, "{{...}}"),
             ValueUnpack::Function(_) => write!(f, "[Function]"),
         }
@@ -9047,6 +9871,121 @@ mod tests {
     }
 
     #[test]
+    fn compact_array_storage_stays_narrow_and_tracks_arena_refcounts() {
+        crate::page_arena::reset();
+        assert_eq!(std::mem::size_of::<ArrayStorage>(), 16);
+
+        // Empty array allocates no heap buffer and stays narrow.
+        let empty = Value::array(Vec::new());
+        assert!(empty.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(empty.as_array().expect("arr").borrow().len(), 0);
+
+        // Interned object + primitives stay in 8-byte Immediate slots.
+        let obj = Value::object(HashMap::from([("x".into(), Value::Number(42.0))]));
+        let obj_handle = obj.object_handle().expect("arena obj");
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(1)
+        );
+
+        let arr = Value::array(vec![
+            Value::Number(1.0),
+            Value::Bool(true),
+            Value::string("hello"),
+            obj.clone(),
+        ]);
+        assert!(arr.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+
+        // Reading via get() retains and drops properly.
+        {
+            let got = arr
+                .as_array()
+                .expect("arr")
+                .borrow()
+                .get(3)
+                .expect("slot 3");
+            assert_eq!(got.get_property("x").to_number(), 42.0);
+            assert_eq!(
+                crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+                Some(3)
+            );
+        }
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+
+        // Pushing another Immediate keeps narrow mode.
+        arr.as_array().expect("arr").borrow_mut().push(obj.clone());
+        assert!(arr.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(3)
+        );
+
+        // Popping transfers ownership without leaking a refcount.
+        let popped = arr
+            .as_array()
+            .expect("arr")
+            .borrow_mut()
+            .pop()
+            .expect("pop");
+        assert_eq!(popped.get_property("x").to_number(), 42.0);
+        drop(popped);
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+
+        // Widening on non-Immediate Value preserves all existing elements and refcounts.
+        let long = Value::from_js_string(JsString::heap("x".repeat(4096)));
+        arr.as_array().expect("arr").borrow_mut().push(long.clone());
+        assert!(!arr.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+        assert_eq!(arr.get_property("0").to_number(), 1.0);
+        assert_eq!(arr.get_property("3").get_property("x").to_number(), 42.0);
+        assert_eq!(arr.get_property("4").to_js_string().len(), 4096);
+
+        // Dropping the array releases the arena object refcount back to 1.
+        drop(arr);
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(1)
+        );
+        drop(obj);
+        assert_eq!(crate::page_arena::live_objects(), 0);
+        crate::page_arena::reset();
+    }
+
+    #[test]
+    fn compact_array_storage_lazy_elements_lifecycle() {
+        crate::page_arena::reset();
+        let lazy = ArrayStorage::new_lazy(3, || {
+            vec![
+                Value::Number(10.0),
+                Value::Number(20.0),
+                Value::Number(30.0),
+            ]
+        });
+        assert!(lazy.is_lazy());
+        assert_eq!(lazy.len(), 3);
+        assert!(lazy.is_lazy());
+        assert_eq!(lazy.get(1).unwrap().to_number(), 20.0);
+        assert!(!lazy.is_lazy());
+        assert!(lazy.is_narrow());
+        assert_eq!(lazy.len(), 3);
+        drop(lazy);
+        crate::page_arena::reset();
+    }
+
+    #[test]
     fn leftover_interned_immediate_is_dead_after_reset_and_does_not_alias() {
         crate::page_arena::reset();
         let old_obj = Value::object(HashMap::from([("k".into(), Value::Number(1.0))]));
@@ -9143,8 +10082,29 @@ pub(crate) mod leak_edges {
 
     impl ArrayStorage {
         pub(crate) fn leak_edges(&self, out: &mut Vec<(String, LeakTarget)>) {
-            for (index, value) in self.vec().iter().enumerate() {
-                push_value(out, format!("[{index}]"), value);
+            if self.is_lazy() {
+                return;
+            }
+            let raw = unsafe { *self.buf.get() };
+            if raw.is_null() {
+                return;
+            }
+            let hdr = raw as *mut ArrayBufHeader;
+            unsafe {
+                let len = (*hdr).len as usize;
+                if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                    let base = buf_val_ptr(hdr);
+                    for index in 0..len {
+                        push_value(out, format!("[{index}]"), &*base.add(index));
+                    }
+                } else {
+                    let base = buf_imm_ptr(hdr);
+                    for index in 0..len {
+                        if let Some((kind, handle)) = (*base.add(index)).arena_slot() {
+                            out.push((format!("[{index}]"), LeakTarget::Arena(kind, handle)));
+                        }
+                    }
+                }
             }
         }
     }

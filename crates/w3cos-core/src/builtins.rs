@@ -1585,7 +1585,6 @@ fn array_like_snapshot(value: &Value) -> Vec<Value> {
             .borrow()
             .iter()
             .filter(|value| !crate::value::is_array_hole(value))
-            .cloned()
             .collect();
     }
     let snapshot = value.get_property("__w3cosMapValuesSnapshot");
@@ -1612,7 +1611,7 @@ fn array_like_snapshot(value: &Value) -> Vec<Value> {
 
 fn array_like_slots(value: &Value) -> Vec<Value> {
     if let Some(values) = value.as_array() {
-        return values.borrow().clone();
+        return values.borrow().to_vec();
     }
     let length = value.get_property("length").to_number();
     if !length.is_finite() || length <= 0.0 {
@@ -2084,7 +2083,6 @@ fn object_values(value: &Value) -> Value {
                 .borrow()
                 .iter()
                 .filter(|value| !crate::value::is_array_hole(value))
-                .cloned()
                 .collect(),
         );
     }
@@ -2378,10 +2376,7 @@ impl Map {
             if let Some(pair) = entry.as_array() {
                 let pair = pair.borrow();
                 if let Some(key) = pair.first() {
-                    initial.insert(
-                        key.to_js_string(),
-                        pair.get(1).cloned().unwrap_or(Value::Undefined),
-                    );
+                    initial.insert(key.to_js_string(), pair.get(1).unwrap_or(Value::Undefined));
                 }
             }
         }

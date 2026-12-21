@@ -2235,10 +2235,10 @@ fn fast_rewrite_indexed_text(
         let Some(value) = stored.get(index) else {
             return Value::Undefined;
         };
-        let Some(id) = node_id_of(value) else {
+        let Some(id) = node_id_of(&value) else {
             return Value::Undefined;
         };
-        if !matches!(silent_lookup(value, "textContent"), SilentLookup::Missing) {
+        if !matches!(silent_lookup(&value, "textContent"), SilentLookup::Missing) {
             return Value::Undefined;
         }
         ids[index] = id;
@@ -2345,10 +2345,10 @@ fn fast_fill_sequential_text(
         let Some(value) = stored.get(index as usize) else {
             return Value::Undefined;
         };
-        let Some(id) = node_id_of(value) else {
+        let Some(id) = node_id_of(&value) else {
             return Value::Undefined;
         };
-        if !matches!(silent_lookup(value, "textContent"), SilentLookup::Missing) {
+        if !matches!(silent_lookup(&value, "textContent"), SilentLookup::Missing) {
             return Value::Undefined;
         }
         ids.push(id);
@@ -4249,7 +4249,7 @@ fn native_nodes_are_equal(left: u32, right: u32) -> bool {
 fn document_children_for_equality(document: &Value) -> Vec<Value> {
     let children = document.get_property("__w3cos_document_children");
     if let Some(children) = children.as_array() {
-        return children.borrow().clone();
+        return children.borrow().to_vec();
     }
     if document.strict_eq(&document_value()) {
         return global_document_children();
@@ -6944,7 +6944,7 @@ fn virtual_document_children(document: &Value) -> Vec<Value> {
     document
         .get_property("__w3cos_document_children")
         .as_array()
-        .map(|children| children.borrow().clone())
+        .map(|children| children.borrow().to_vec())
         .unwrap_or_default()
 }
 

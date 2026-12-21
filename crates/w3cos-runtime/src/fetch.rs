@@ -1655,7 +1655,7 @@ fn fetch_promise_facade(response: Value) -> Value {
             let object = object.as_object().expect("object");
             let object = object.borrow();
             let keys = match object.own_keys().as_array() {
-                Some(keys) => keys.borrow().clone(),
+                Some(keys) => keys.borrow().to_vec(),
                 None => Vec::new(),
             };
             keys.into_iter()
@@ -2218,7 +2218,7 @@ pub fn abort_signal_class() -> Value {
                 let signal = abort_signal_value(Rc::clone(&state));
                 let sources = args.first().cloned().unwrap_or(Value::Undefined);
                 if let Some(sources) = sources.as_array() {
-                    for source in sources.borrow().iter().cloned() {
+                    for source in sources.borrow().iter() {
                         if source.get_property("aborted").to_bool() {
                             abort_state(&state, &signal, source.get_property("reason"));
                             break;
