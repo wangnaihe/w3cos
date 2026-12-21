@@ -419,6 +419,14 @@ pub struct PaintArtifact {
     /// Document-space vertical band (top, bottom) outside of which root
     /// content emits no display items (`W3COS_PAINT_CULL_RECT`).
     pub(crate) cull_band: Option<(f32, f32)>,
+    /// Per node: accumulated overflow-scroll Y of ancestor scrollers.
+    pub(crate) cull_shift_y: Vec<f32>,
+    /// Per node: the box sits inside an overflow scroll container.
+    pub(crate) cull_in_scroller: Vec<bool>,
+    /// Scroller flat index and Y offset used when this artifact culled
+    /// overflow descendants. Reuse stays valid while each offset stays
+    /// within `PAINT_CULL_CHANGED_ENOUGH`.
+    pub(crate) cull_scroller_y: Vec<(u32, f32)>,
     /// Boxes the cull band dropped (kept only under `=verify`).
     pub(crate) culled_nodes: Vec<u32>,
     pub body_index: Option<usize>,
@@ -529,6 +537,9 @@ impl Default for PaintArtifact {
             nodes: Vec::new(),
             viewport_scroll: (0.0, 0.0),
             cull_band: None,
+            cull_shift_y: Vec::new(),
+            cull_in_scroller: Vec::new(),
+            cull_scroller_y: Vec::new(),
             culled_nodes: Vec::new(),
             body_index: None,
             canvas_background: Color::WHITE,
@@ -5372,6 +5383,9 @@ impl PaintArtifact {
         let per_node = if deferred { 0 } else { nodes.len() };
         let mut artifact = Self {
             cull_band: PAINT_CULL_BAND.with(std::cell::Cell::get),
+            cull_shift_y: PAINT_CULL_SHIFT_Y.with(|slot| slot.borrow().clone()),
+            cull_in_scroller: PAINT_CULL_IN_SCROLLER.with(|slot| slot.borrow().clone()),
+            cull_scroller_y: PAINT_CULL_SCROLLER_Y.with(|slot| slot.borrow().clone()),
             logical_paint_ordinals,
             range_record,
             feature_presence: features,
@@ -5884,7 +5898,13 @@ impl PaintArtifact {
                 .copied()
                 .unwrap_or(true)
             && previous.sticky_owner.get(end).copied().flatten().is_none();
-        (cullable && self.outside_band(node, rect, top, bottom)).then_some(true)
+        let overflow = self.overflow_cullable(end);
+        let outside = if overflow {
+            self.overflow_outside_viewport(end, rect)
+        } else {
+            cullable && self.outside_band(node, rect, top, bottom)
+        };
+        ((cullable || overflow) && outside).then_some(true)
     }
 
     /// `append_display_items`' cull test, on the copied output.
@@ -5941,7 +5961,13 @@ impl PaintArtifact {
         let cullable = end != 0
             && previous.node_properties[end] == root
             && record.marks[end].self_scroll as usize == root.scroll;
-        (cullable && self.outside_band(node, rect, top, bottom)).then_some(true)
+        let overflow = self.overflow_cullable(end);
+        let outside = if overflow {
+            self.overflow_outside_viewport(end, rect)
+        } else {
+            cullable && self.outside_band(node, rect, top, bottom)
+        };
+        ((cullable || overflow) && outside).then_some(true)
     }
 
     /// `W3COS_PAINT_CULL_SUBTREES`: last frame's culled span starting at
@@ -5989,6 +6015,13 @@ impl PaintArtifact {
             return None;
         };
         if rect.x != old_rect.x || rect.width != old_rect.width || rect.height != old_rect.height {
+            return None;
+        }
+        if self
+            .cull_in_scroller
+            .get(at..end)
+            .is_some_and(|flags| flags.iter().any(|flag| *flag))
+        {
             return None;
         }
         let (low, high) = (rect.y + span.top, rect.y + span.bottom);
@@ -6497,6 +6530,7 @@ impl PaintArtifact {
             (previous.nodes.len() == len
                 && record.marks.len() == len
                 && previous.cull_band == self.cull_band
+                && previous.cull_scroller_y == self.cull_scroller_y
                 && previous.body_index == self.body_index
                 && previous.column_fragments.len() == self.column_fragments.len())
             .then_some((previous, record))
@@ -7423,17 +7457,21 @@ impl PaintArtifact {
             .unwrap_or(&[]);
         if let Some((top, bottom)) = self.cull_band
             && fragments.is_empty()
-            && (bounds.y + bounds.height < top || bounds.y > bottom)
-            && self.cullable(index, properties, self_scroll)
         {
-            // Blink's CullRect: root content outside the viewport expanded
-            // by 4000px is not painted; the band moves only when the scroll
-            // gets near its edge, and a box entering it paints as new.
-            PAINT_CULL_COUNT.with(|count| count.set(count.get() + 1));
-            if paint_cull_rect_mode() == 2 {
-                self.culled_nodes.push(index as u32);
+            let root_culled = self.cullable(index, properties, self_scroll)
+                && self.outside_band(&self.nodes[index], bounds, top, bottom);
+            let overflow_culled =
+                self.overflow_cullable(index) && self.overflow_outside_viewport(index, bounds);
+            if root_culled || overflow_culled {
+                // Blink's CullRect: content outside the viewport expanded
+                // by 4000px is not painted; the band moves only when the
+                // scroll gets near its edge, and a box entering it paints as new.
+                PAINT_CULL_COUNT.with(|count| count.set(count.get() + 1));
+                if paint_cull_rect_mode() == 2 {
+                    self.culled_nodes.push(index as u32);
+                }
+                return;
             }
-            return;
         }
         let physical_bounds = fragments
             .iter()
@@ -7496,9 +7534,10 @@ impl PaintArtifact {
                     return false;
                 };
                 let (_, sy) = self.viewport_scroll_for(index);
+                let shift = self.cull_shift_y.get(index).copied().unwrap_or(0.0);
                 let outset = paint_cull_ink_outset(&self.nodes[index].style);
-                let top = rect.y - sy - outset;
-                let bottom = rect.y + rect.height - sy + outset;
+                let top = rect.y - shift - sy - outset;
+                let bottom = rect.y + rect.height - shift - sy + outset;
                 bottom > 0.0 && top < height && width > 0.0
             })
             .count()
@@ -7509,6 +7548,57 @@ impl PaintArtifact {
         self.cull_band.is_none_or(|(top, bottom)| {
             top <= scroll_y - margin && bottom >= scroll_y + height + margin
         })
+    }
+
+    /// Overflow scrollers have not moved far enough for a previously culled
+    /// descendant to enter the expanded viewport.
+    pub(crate) fn overflow_cull_covers(&self, current: &[(u32, f32)]) -> bool {
+        if self.cull_scroller_y.is_empty() {
+            return current.iter().all(|&(_, y)| y == 0.0);
+        }
+        if self.cull_scroller_y.len() != current.len() {
+            return false;
+        }
+        self.cull_scroller_y
+            .iter()
+            .zip(current)
+            .all(|(&(index, old), &(now_index, now))| {
+                index == now_index && (old - now).abs() < PAINT_CULL_CHANGED_ENOUGH
+            })
+    }
+
+    fn overflow_cullable(&self, index: usize) -> bool {
+        let Some(node) = self.nodes.get(index) else {
+            return false;
+        };
+        let attached = self
+            .viewport_attached_by_index
+            .get(index)
+            .copied()
+            .unwrap_or_else(|| self.viewport_attached(index));
+        let sticky = self
+            .sticky_owner
+            .get(index)
+            .copied()
+            .flatten()
+            .or_else(|| matches!(node.style.position, Position::Sticky).then_some(index));
+        index != 0
+            && self.cull_in_scroller.get(index).copied().unwrap_or(false)
+            && !matches!(node.style.position, Position::Fixed | Position::Sticky)
+            && !attached
+            && sticky.is_none()
+    }
+
+    fn overflow_outside_viewport(&self, index: usize, bounds: LayoutRect) -> bool {
+        let Some((top, bottom)) = self.cull_band else {
+            return false;
+        };
+        let height = (bottom - top) - 2.0 * PAINT_CULL_EXPAND;
+        let window_sy = top + PAINT_CULL_EXPAND;
+        let shift = self.cull_shift_y.get(index).copied().unwrap_or(0.0);
+        let visual_top = bounds.y - shift - window_sy;
+        let visual_bottom = visual_top + bounds.height;
+        visual_bottom < -PAINT_CULL_EXPAND || visual_top > height + PAINT_CULL_EXPAND
     }
 
     /// A node's paint-order key: a prefix of its paint context owner's key
@@ -8903,6 +8993,25 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         assert_eq!(unique.len(), serials.len(), "{serials:?}");
+    }
+
+    #[test]
+    fn overflow_cull_covers_until_a_scroller_moves_enough() {
+        let mut artifact = PaintArtifact::default();
+        artifact.cull_scroller_y = vec![(1, 0.0)];
+        assert!(artifact.overflow_cull_covers(&[(1, 400.0)]));
+        assert!(!artifact.overflow_cull_covers(&[(1, 512.0)]));
+        assert!(!artifact.overflow_cull_covers(&[(1, 0.0), (2, 0.0)]));
+    }
+
+    #[test]
+    fn cull_band_for_viewport_keeps_the_band_until_scroll_changes_enough() {
+        let first = cull_band_for_viewport(None, 0.0, 720.0);
+        assert_eq!(first, (-4000.0, 4720.0));
+        let kept = cull_band_for_viewport(Some(first), 400.0, 720.0);
+        assert_eq!(kept, first, "a 400px scroll stays inside the 512px slack");
+        let moved = cull_band_for_viewport(Some(first), 600.0, 720.0);
+        assert_eq!(moved, (-3400.0, 5320.0));
     }
 
     /// Root content outside the cull band emits no display items; boxes in
@@ -13626,12 +13735,35 @@ pub(crate) const PAINT_CULL_EXPAND: f32 = 4000.0;
 /// (`kChangedEnoughMinimumDistance`).
 pub(crate) const PAINT_CULL_CHANGED_ENOUGH: f32 = 512.0;
 
-/// `W3COS_PAINT_CULL_RECT=1`: in headless frames, root content whose rect is
-/// entirely above or below the viewport expanded by 4000px vertically emits
-/// no display items (Blink paints only within the cull rect). `=verify`
-/// also records the dropped boxes and reports any whose painted rect reaches
-/// the viewport when the frame is painted. On by default (`=0` turns it
-/// off).
+/// Cull band for this frame: keep `kept` while it still covers the viewport
+/// with Blink's "changed enough" distance to spare, else the viewport
+/// expanded by 4000px vertically.
+pub(crate) fn cull_band_for_viewport(
+    kept: Option<(f32, f32)>,
+    scroll_y: f32,
+    height: f32,
+) -> (f32, f32) {
+    let fresh = (
+        scroll_y - PAINT_CULL_EXPAND,
+        scroll_y + height + PAINT_CULL_EXPAND,
+    );
+    match kept {
+        Some((top, bottom))
+            if top <= scroll_y - (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH)
+                && bottom
+                    >= scroll_y + height + (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH) =>
+        {
+            (top, bottom)
+        }
+        _ => fresh,
+    }
+}
+
+/// `W3COS_PAINT_CULL_RECT=1`: root content whose rect is entirely above or
+/// below the viewport expanded by 4000px vertically emits no display items
+/// (Blink paints only within the cull rect). `=verify` also records the
+/// dropped boxes and reports any whose painted rect reaches the viewport
+/// when the frame is painted. On by default (`=0` turns it off).
 pub(crate) fn paint_cull_rect_mode() -> u8 {
     #[cfg(test)]
     if let Some(mode) = PAINT_CULL_RECT_OVERRIDE.with(std::cell::Cell::get) {
@@ -13853,10 +13985,60 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// Accumulated ancestor overflow-scroll Y and scroller membership for the
+/// next paint-artifact build.
+pub(crate) fn set_paint_cull_scroll(
+    shift_y: Vec<f32>,
+    in_scroller: Vec<bool>,
+    scroller_y: Vec<(u32, f32)>,
+) {
+    PAINT_CULL_SHIFT_Y.with(|slot| *slot.borrow_mut() = shift_y);
+    PAINT_CULL_IN_SCROLLER.with(|slot| *slot.borrow_mut() = in_scroller);
+    PAINT_CULL_SCROLLER_Y.with(|slot| *slot.borrow_mut() = scroller_y);
+}
+
+pub(crate) fn clear_paint_cull_scroll() {
+    set_paint_cull_scroll(Vec::new(), Vec::new(), Vec::new());
+}
+
+/// Per-node overflow shift from scroll ancestors and current scroller offsets.
+pub(crate) fn overflow_cull_state(
+    scroll_ancestor: &[Option<usize>],
+    scroller_y: &[(u32, f32)],
+) -> (Vec<f32>, Vec<bool>, Vec<(u32, f32)>) {
+    let mut offsets = vec![0.0f32; scroll_ancestor.len()];
+    for &(index, y) in scroller_y {
+        if let Some(slot) = offsets.get_mut(index as usize) {
+            *slot = y;
+        }
+    }
+    let mut shift_y = vec![0.0f32; scroll_ancestor.len()];
+    let mut in_scroller = vec![false; scroll_ancestor.len()];
+    for index in 0..scroll_ancestor.len() {
+        let mut current = scroll_ancestor.get(index).copied().flatten();
+        let mut shift = 0.0f32;
+        let mut inside = false;
+        while let Some(ancestor) = current {
+            inside = true;
+            shift += offsets.get(ancestor).copied().unwrap_or(0.0);
+            current = scroll_ancestor.get(ancestor).copied().flatten();
+        }
+        shift_y[index] = shift;
+        in_scroller[index] = inside;
+    }
+    (shift_y, in_scroller, scroller_y.to_vec())
+}
+
 thread_local! {
     /// The band the next `build_reusing` culls with (set around the build).
     pub(crate) static PAINT_CULL_BAND: std::cell::Cell<Option<(f32, f32)>> =
         const { std::cell::Cell::new(None) };
+    static PAINT_CULL_SHIFT_Y: std::cell::RefCell<Vec<f32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PAINT_CULL_IN_SCROLLER: std::cell::RefCell<Vec<bool>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static PAINT_CULL_SCROLLER_Y: std::cell::RefCell<Vec<(u32, f32)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
     pub(crate) static PAINT_CULL_COUNT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Boxes `copy_culled_run` copied.
     pub(crate) static PAINT_CULL_RUN_NODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

@@ -636,6 +636,12 @@ fn finish_headless_frame(
         crate::paint_artifact::PAINT_CULL_BAND.with(|band| {
             band.set(Some(headless_cull_band(height as f32)));
         });
+        let scroller_y = headless_scroller_offsets(flat, layout_results);
+        let (shift_y, in_scroller, scroller_y) = crate::paint_artifact::overflow_cull_state(
+            &layout_results.scroll_ancestor,
+            &scroller_y,
+        );
+        crate::paint_artifact::set_paint_cull_scroll(shift_y, in_scroller, scroller_y);
     }
     let mut artifact = if crate::paint_artifact::paint_append_reuse_enabled() {
         RETAINED_PAINT.with(|slot| {
@@ -684,6 +690,7 @@ fn finish_headless_frame(
     }
     if cull_mode != 0 {
         crate::paint_artifact::PAINT_CULL_BAND.with(|band| band.set(None));
+        crate::paint_artifact::clear_paint_cull_scroll();
     }
     RETAINED_PAINT.with(|slot| {
         // Last frame's pieces, for nodes whose pieces did not change.
@@ -920,27 +927,40 @@ fn shared_flat_stats() -> (u64, u64) {
 /// covers the viewport with Blink's "changed enough" distance to spare,
 /// else the viewport expanded by 4000px vertically.
 fn headless_cull_band(height: f32) -> (f32, f32) {
-    use crate::paint_artifact::{PAINT_CULL_CHANGED_ENOUGH, PAINT_CULL_EXPAND};
     let scroll_y = crate::jsdom::window_scroll_offset().1;
     let kept = RETAINED_PAINT.with(|slot| {
         slot.borrow()
             .as_ref()
             .and_then(|retained| retained.artifact.cull_band)
     });
-    let fresh = (
-        scroll_y - PAINT_CULL_EXPAND,
-        scroll_y + height + PAINT_CULL_EXPAND,
-    );
-    match kept {
-        Some((top, bottom))
-            if top <= scroll_y - (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH)
-                && bottom
-                    >= scroll_y + height + (PAINT_CULL_EXPAND - PAINT_CULL_CHANGED_ENOUGH) =>
-        {
-            (top, bottom)
-        }
-        _ => fresh,
-    }
+    crate::paint_artifact::cull_band_for_viewport(kept, scroll_y, height)
+}
+
+fn headless_scroller_offsets(
+    flat: &[layout::FlatNodeInfo<'_>],
+    layout_results: &layout::LayoutResults,
+) -> Vec<(u32, f32)> {
+    layout_results
+        .scrollable_nodes
+        .iter()
+        .filter_map(|(index, _, extent)| {
+            let w3cos_std::EventAction::NativeHost { id, .. } = flat.get(*index)?.on_click else {
+                return None;
+            };
+            let node = u32::try_from(*id).ok()?;
+            let (_, y) = crate::dom::get_scroll_offset(node);
+            let y = y.clamp(0.0, extent.max_y);
+            Some((*index as u32, y))
+        })
+        .collect()
+}
+
+fn headless_scroller_offsets_from_root(
+    root: &w3cos_std::Component,
+    layout_results: &layout::LayoutResults,
+) -> Vec<(u32, f32)> {
+    let flat = layout::pre_flatten(root);
+    headless_scroller_offsets(&flat, layout_results)
 }
 
 /// `W3COS_PAINT_CULL_RECT=verify`: no box the band dropped may reach the
@@ -981,6 +1001,10 @@ fn reuse_retained_paint(
             .artifact
             .cull_band_covers(scroll.1, height as f32, 0.0)
         {
+            return Ok(None);
+        }
+        let scroller_y = headless_scroller_offsets_from_root(root, layout_results);
+        if !retained.artifact.overflow_cull_covers(&scroller_y) {
             return Ok(None);
         }
         let scroll_same = retained.artifact.viewport_scroll == scroll;
@@ -1457,8 +1481,23 @@ fn culled_paint_nodes(artifact: &PaintArtifact) -> Option<Vec<bool>> {
         .iter()
         .enumerate()
         .map(|(index, rect)| {
-            let skip = rect.is_some_and(|rect| rect.y + rect.height < top || rect.y > bottom)
-                && !painted[index]
+            let shift = artifact.cull_shift_y.get(index).copied().unwrap_or(0.0);
+            let in_scroller = artifact
+                .cull_in_scroller
+                .get(index)
+                .copied()
+                .unwrap_or(false);
+            let skip = rect.is_some_and(|rect| {
+                if in_scroller {
+                    let height = (bottom - top) - 2.0 * crate::paint_artifact::PAINT_CULL_EXPAND;
+                    let window_sy = top + crate::paint_artifact::PAINT_CULL_EXPAND;
+                    let visual_top = rect.y - shift - window_sy;
+                    visual_top + rect.height < -crate::paint_artifact::PAINT_CULL_EXPAND
+                        || visual_top > height + crate::paint_artifact::PAINT_CULL_EXPAND
+                } else {
+                    rect.y + rect.height < top || rect.y > bottom
+                }
+            }) && !painted[index]
                 && artifact
                     .nodes
                     .get(index)

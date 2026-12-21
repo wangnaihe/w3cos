@@ -1689,6 +1689,10 @@ struct App {
     // Performance: scroll ancestor map (avoids O(n*depth) parent walk)
     scroll_ancestor: Vec<Option<usize>>,
     flat_parents: Vec<Option<usize>>,
+    /// Per-node `EventAction` from the last flatten of `root`. Kept across
+    /// frames and rebuilt only when the component tree is walked again, so
+    /// scroll and hit-testing do not re-flatten a large document.
+    flat_actions: Vec<EventAction>,
     paint_artifact: PaintArtifact,
     retained_layers: RetainedLayerTree,
     #[cfg(feature = "gpu")]
@@ -1771,7 +1775,7 @@ impl App {
         // face; deterministic embedded faces are restricted to tests.
         let font = layout::layout_font();
 
-        Self {
+        let mut app = Self {
             builder,
             dom_setup,
             dom_mode,
@@ -1848,6 +1852,7 @@ impl App {
             layout_engine: LayoutEngine::new(),
             scroll_ancestor: Vec::new(),
             flat_parents: Vec::new(),
+            flat_actions: Vec::new(),
             paint_artifact: PaintArtifact::default(),
             retained_layers: RetainedLayerTree::default(),
             #[cfg(feature = "gpu")]
@@ -1894,7 +1899,9 @@ impl App {
                 all(feature = "skia", any(target_os = "ios", target_os = "android"))
             ))]
             cpu: None,
-        }
+        };
+        app.ensure_flat_index();
+        app
     }
 
     fn paint(&mut self) {
@@ -2407,12 +2414,14 @@ impl App {
 
         if self.dom_mode {
             self.root = crate::dom::to_component_tree();
+            self.flat_actions.clear();
             self.needs_layout = true;
             self.needs_tree_rebuild = true;
             self.repaint_mode = RepaintMode::Full;
             self.hovered_index = None;
             self.pressed_index = None;
             self.collect_transition_animations(&old_root);
+            self.ensure_flat_index();
         } else if let Some(builder) = self.builder {
             let old_flat = layout::pre_flatten(&old_root);
             let builder_started = Instant::now();
@@ -2420,6 +2429,8 @@ impl App {
             crate::perf::record_tree_builder(builder_started.elapsed());
             let reconcile_started = Instant::now();
             let new_flat = layout::pre_flatten(&self.root);
+            self.flat_actions = new_flat.iter().map(|node| node.on_click.clone()).collect();
+            self.flat_parents = new_flat.iter().map(|node| node.parent).collect();
             let visual_output_changed =
                 host_dirty && host_tree_rebuild_changes_visual_output(&old_flat, &new_flat);
             let stable_index_remap = build_stable_index_remap(&old_flat, &new_flat);
@@ -2904,17 +2915,140 @@ impl App {
         self.ensure_layout_pass(0);
     }
 
+    /// Flatten `root` once and keep the per-node actions/parents until the
+    /// next structural walk. Callers that only need host ids or parents use
+    /// this instead of `layout::pre_flatten` on every input event.
+    fn ensure_flat_index(&mut self) {
+        if self.flat_actions.len() == self.flat_parents.len()
+            && !self.flat_actions.is_empty()
+            && (self.paint_artifact.nodes.is_empty()
+                || self.flat_actions.len() <= self.paint_artifact.nodes.len())
+        {
+            return;
+        }
+        let flat = layout::pre_flatten(&self.root);
+        self.flat_actions = flat.iter().map(|node| node.on_click.clone()).collect();
+        self.flat_parents = flat.iter().map(|node| node.parent).collect();
+    }
+
+    fn flat_action(&self, index: usize) -> Option<&EventAction> {
+        self.flat_actions.get(index)
+    }
+
+    fn build_window_paint_artifact(
+        &self,
+        paint_nodes: Vec<PaintNode>,
+        canvas_body_index: Option<usize>,
+        width: f32,
+        height: f32,
+        previous: Option<&PaintArtifact>,
+    ) -> PaintArtifact {
+        let cull_mode = crate::paint_artifact::paint_cull_rect_mode();
+        if cull_mode != 0 {
+            let scroll_y = crate::jsdom::window_scroll_offset().1;
+            let kept = previous.and_then(|artifact| artifact.cull_band);
+            crate::paint_artifact::PAINT_CULL_BAND.with(|band| {
+                band.set(Some(crate::paint_artifact::cull_band_for_viewport(
+                    kept, scroll_y, height,
+                )));
+            });
+            let scroller_y: Vec<(u32, f32)> = self
+                .scrollable_nodes
+                .iter()
+                .map(|(index, _, _)| {
+                    let y = self
+                        .scroll_offsets
+                        .get(index)
+                        .map(|(_, y)| *y)
+                        .unwrap_or(0.0);
+                    (*index as u32, y)
+                })
+                .collect();
+            let (shift_y, in_scroller, scroller_y) =
+                crate::paint_artifact::overflow_cull_state(&self.scroll_ancestor, &scroller_y);
+            crate::paint_artifact::set_paint_cull_scroll(shift_y, in_scroller, scroller_y);
+        }
+        let mut artifact = PaintArtifact::build_reusing(
+            paint_nodes,
+            &self.layout_cache,
+            self.layout_generation + 1,
+            canvas_body_index,
+            Some((width, height)),
+            previous,
+        );
+        if cull_mode != 0 {
+            crate::paint_artifact::PAINT_CULL_BAND.with(|band| band.set(None));
+            crate::paint_artifact::clear_paint_cull_scroll();
+        }
+        artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
+        artifact
+    }
+
+    /// A kept cull band that no longer covers the window viewport would omit
+    /// boxes the next frame must paint. Rebuild the artifact from the current
+    /// layout without walking the component tree again.
+    fn refresh_window_cull_band(&mut self) {
+        if crate::paint_artifact::paint_cull_rect_mode() == 0
+            || self.paint_artifact.nodes.is_empty()
+            || self.layout_cache.is_empty()
+        {
+            self.paint_artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
+            return;
+        }
+        let scroll = crate::jsdom::window_scroll_offset();
+        self.paint_artifact.viewport_scroll = scroll;
+        let scroller_y: Vec<(u32, f32)> = self
+            .scrollable_nodes
+            .iter()
+            .map(|(index, _, _)| {
+                let y = self
+                    .scroll_offsets
+                    .get(index)
+                    .map(|(_, y)| *y)
+                    .unwrap_or(0.0);
+                (*index as u32, y)
+            })
+            .collect();
+        if self
+            .paint_artifact
+            .cull_band_covers(scroll.1, self.viewport.layout_h, 0.0)
+            && self.paint_artifact.overflow_cull_covers(&scroller_y)
+        {
+            return;
+        }
+        let paint_nodes = self.paint_artifact.nodes.clone();
+        let canvas_body_index = self.paint_artifact.body_index;
+        let width = self.viewport.layout_w;
+        let height = self.viewport.layout_h;
+        let previous = std::mem::take(&mut self.paint_artifact);
+        let prev_texts = previous.text_fragments.clone();
+        self.paint_artifact = self.build_window_paint_artifact(
+            paint_nodes,
+            canvas_body_index,
+            width,
+            height,
+            Some(&previous),
+        );
+        self.paint_artifact
+            .set_text_fragments(&self.layout_text_fragments, Some(&prev_texts));
+        self.retained_layers.invalidate_recordings();
+    }
+
     fn publish_webgl_canvases(&self) {
         if !crate::webgl_draw::has_live_contexts() {
             return;
         }
-        let flat = layout::pre_flatten(&self.root);
-        crate::webgl_draw::publish_drawing_buffers(flat.iter().enumerate().filter_map(
-            |(index, node)| match &node.on_click {
-                EventAction::NativeHost { id, .. } => u32::try_from(*id).ok().map(|id| (index, id)),
-                _ => None,
-            },
-        ));
+        crate::webgl_draw::publish_drawing_buffers(
+            self.flat_actions
+                .iter()
+                .enumerate()
+                .filter_map(|(index, action)| match action {
+                    EventAction::NativeHost { id, .. } => {
+                        u32::try_from(*id).ok().map(|id| (index, id))
+                    }
+                    _ => None,
+                }),
+        );
     }
 
     fn ensure_layout_pass(&mut self, measurement_pass: u8) {
@@ -2982,7 +3116,8 @@ impl App {
         }
 
         let dummy_action = EventAction::None;
-        let old_paint_nodes = std::mem::take(&mut self.paint_artifact.nodes);
+        let mut previous_artifact = std::mem::take(&mut self.paint_artifact);
+        let old_paint_nodes = std::mem::take(&mut previous_artifact.nodes);
         let refresh_text = self.needs_text_refresh;
         self.needs_text_refresh = false;
         let reuse_flatten = !self.needs_tree_rebuild
@@ -2999,6 +3134,10 @@ impl App {
         } else {
             None
         };
+        if let Some(flat) = walked_flat.as_ref() {
+            self.flat_actions = flat.iter().map(|node| node.on_click.clone()).collect();
+            self.flat_parents = flat.iter().map(|node| node.parent).collect();
+        }
         let flat: &[layout::FlatNodeInfo<'_>] = retained_flat
             .as_deref()
             .or(walked_flat.as_deref())
@@ -3027,10 +3166,12 @@ impl App {
             drop(retained_flat);
             drop(walked_flat);
             self.layout_cache = old_layout_cache;
-            self.paint_artifact.nodes = old_paint_nodes;
+            previous_artifact.nodes = old_paint_nodes;
+            self.paint_artifact = previous_artifact;
             self.needs_text_refresh = refresh_text;
             self.viewport = previous_viewport;
             self.root = crate::dom::to_component_tree();
+            self.flat_actions.clear();
             self.needs_tree_rebuild = true;
             self.needs_layout = true;
             return self.ensure_layout_pass(measurement_pass);
@@ -3064,7 +3205,9 @@ impl App {
         }
         self.clip_only_nodes = results.clip_only_nodes;
         self.scroll_ancestor = results.scroll_ancestor;
-        self.flat_parents = flat.iter().map(|n| n.parent).collect();
+        if self.flat_parents.len() != flat.len() {
+            self.flat_parents = flat.iter().map(|n| n.parent).collect();
+        }
         self.virtual_scroll_indices.clear();
         let mut virtual_ordinal = 0;
         for (idx, node) in flat.iter().enumerate() {
@@ -3316,8 +3459,10 @@ impl App {
         {
             drop(retained_flat);
             drop(walked_flat);
-            self.paint_artifact.nodes = old_paint_nodes;
+            previous_artifact.nodes = old_paint_nodes;
+            self.paint_artifact = previous_artifact;
             self.root = crate::dom::to_component_tree();
+            self.flat_actions.clear();
             self.needs_layout = true;
             self.needs_tree_rebuild = true;
             self.ensure_layout_pass(measurement_pass + 1);
@@ -3331,9 +3476,9 @@ impl App {
             &mut self.virtual_lists,
             &mut self.scroll_offsets,
         );
-        let canvas_body_index = flat.iter().position(|node| {
+        let canvas_body_index = self.flat_actions.iter().position(|action| {
             matches!(
-                node.on_click,
+                action,
                 EventAction::NativeHost { id, .. }
                     if *id == u64::from(crate::dom::body_id())
             )
@@ -3345,7 +3490,8 @@ impl App {
             // the intermediate estimated geometry for one refresh interval.
             drop(retained_flat);
             drop(walked_flat);
-            self.paint_artifact.nodes = old_paint_nodes;
+            previous_artifact.nodes = old_paint_nodes;
+            self.paint_artifact = previous_artifact;
             for (scroll_index, correction) in virtual_anchor_corrections {
                 self.queue_scroll_damage(scroll_index, correction);
             }
@@ -3374,23 +3520,24 @@ impl App {
                     }),
             )
         };
-        let had_column_fragments = self
-            .paint_artifact
+        let had_column_fragments = previous_artifact
             .column_fragments
             .iter()
             .any(|fragments| !fragments.is_empty());
         // Last frame's text pieces, kept for nodes whose pieces did not change.
-        let prev_texts = std::mem::take(&mut self.paint_artifact.text_fragments);
-        self.paint_artifact = PaintArtifact::build_with_body_background_and_viewport(
+        let prev_texts = std::mem::take(&mut previous_artifact.text_fragments);
+        previous_artifact.nodes = paint_nodes.clone();
+        self.paint_artifact = self.build_window_paint_artifact(
             paint_nodes,
-            &self.layout_cache,
-            self.layout_generation + 1,
             canvas_body_index,
-            Some((w, layout_h)),
+            w,
+            layout_h,
+            Some(&previous_artifact),
         );
         self.paint_artifact
             .set_text_fragments(&self.layout_text_fragments, Some(&prev_texts));
         drop(prev_texts);
+        drop(previous_artifact);
         if had_column_fragments
             || self
                 .paint_artifact
@@ -3815,6 +3962,7 @@ impl App {
         self.sync_gpu_surface_to_window();
         let layout_started = Instant::now();
         self.ensure_layout();
+        self.refresh_window_cull_band();
         self.publish_webgl_canvases();
         crate::perf::record_layout(layout_started.elapsed());
         let paint_started = Instant::now();
@@ -4234,6 +4382,7 @@ impl App {
     fn paint_cpu(&mut self) {
         let layout_started = Instant::now();
         self.ensure_layout();
+        self.refresh_window_cull_band();
         self.publish_webgl_canvases();
         self.paint_artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
         crate::perf::record_layout(layout_started.elapsed());
@@ -4332,22 +4481,33 @@ impl App {
         // Cull before cloning/scaling styles. The previous raster path skipped
         // offscreen nodes only after allocating a Style and render tuple for
         // every node, which made long lists O(total nodes) in expensive work.
+        let viewport_scroll = self.paint_artifact.viewport_scroll;
         let visible_layout: Vec<(LayoutRect, usize)> = layout_cache
             .iter()
             .copied()
             .filter(|&(rect, idx)| {
-                // The existing culler consumes document-space overflow clips.
-                // Do not discard content using that space while the viewport
-                // transform is nonzero; Skia applies it to content and clips.
-                self.paint_artifact.viewport_scroll != (0.0, 0.0)
-                    || node_intersects_paint_cull(
-                        idx,
-                        rect,
-                        &scroll_info_raw,
-                        self.viewport.layout_w,
-                        self.viewport.layout_h,
-                        64.0,
-                    )
+                // Window scroll moves root content in viewport space. Overflow
+                // scroll is already applied by `scroll_info_raw`; subtract the
+                // document scroll here so a scrolled page still culls offscreen
+                // boxes instead of painting the whole node list.
+                let attached = self.paint_artifact.viewport_attached(idx);
+                let visual = if attached {
+                    rect
+                } else {
+                    LayoutRect {
+                        x: rect.x - viewport_scroll.0,
+                        y: rect.y - viewport_scroll.1,
+                        ..rect
+                    }
+                };
+                node_intersects_paint_cull(
+                    idx,
+                    visual,
+                    &scroll_info_raw,
+                    self.viewport.layout_w,
+                    self.viewport.layout_h,
+                    64.0,
+                )
             })
             .collect();
 
@@ -5350,10 +5510,12 @@ impl App {
             return false;
         }
         self.ensure_layout();
-        let host_indices: HashMap<u64, usize> = layout::pre_flatten(&self.root)
+        self.ensure_flat_index();
+        let host_indices: HashMap<u64, usize> = self
+            .flat_actions
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| match node.on_click {
+            .filter_map(|(index, action)| match action {
                 EventAction::NativeHost { id, .. } => Some((*id, index)),
                 _ => None,
             })
@@ -5406,17 +5568,17 @@ impl App {
     }
 
     fn dispatch_resize_observers(&self, max_entries: usize) -> (bool, bool) {
-        let flat = layout::pre_flatten(&self.root);
         let rects: HashMap<usize, LayoutRect> = self
             .layout_cache
             .iter()
             .map(|&(rect, index)| (index, rect))
             .collect();
-        let sizes = flat
+        let sizes = self
+            .flat_actions
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| {
-                let EventAction::NativeHost { id, .. } = node.on_click else {
+            .filter_map(|(index, action)| {
+                let EventAction::NativeHost { id, .. } = action else {
                     return None;
                 };
                 let rect = rects.get(&index)?;
@@ -5427,7 +5589,6 @@ impl App {
     }
 
     fn capture_host_tree_scroll_anchors(&self) -> Vec<HostTreeScrollAnchor> {
-        let flat = layout::pre_flatten(&self.root);
         let rects: HashMap<usize, LayoutRect> = self
             .layout_cache
             .iter()
@@ -5446,7 +5607,7 @@ impl App {
                 }
                 let EventAction::NativeHost {
                     id: scroll_host_id, ..
-                } = flat.get(*scroll_index)?.on_click
+                } = self.flat_action(*scroll_index)?
                 else {
                     return None;
                 };
@@ -5456,7 +5617,9 @@ impl App {
                 // scroll spacer merely because its block-start is far above
                 // the viewport.
                 let mut constrained = None;
-                let anchor = flat
+                let anchor = self
+                    .paint_artifact
+                    .nodes
                     .iter()
                     .enumerate()
                     .filter_map(|(index, node)| {
@@ -5466,7 +5629,7 @@ impl App {
                         }
                         let EventAction::NativeHost {
                             id: anchor_host_id, ..
-                        } = node.on_click
+                        } = self.flat_action(index)?
                         else {
                             return None;
                         };
@@ -5482,7 +5645,7 @@ impl App {
                             if parent == *scroll_index {
                                 break;
                             }
-                            if !flat.get(parent)?.style.overflow_anchor {
+                            if !self.paint_artifact.nodes.get(parent)?.style.overflow_anchor {
                                 return None;
                             }
                             ancestor = self.flat_parents.get(parent).copied().flatten();
@@ -5523,11 +5686,12 @@ impl App {
         if anchors.is_empty() {
             return;
         }
-        let flat = layout::pre_flatten(&self.root);
-        let host_indices: HashMap<u64, usize> = flat
+        self.ensure_flat_index();
+        let host_indices: HashMap<u64, usize> = self
+            .flat_actions
             .iter()
             .enumerate()
-            .filter_map(|(index, node)| match node.on_click {
+            .filter_map(|(index, action)| match action {
                 EventAction::NativeHost { id, .. } => Some((*id, index)),
                 _ => None,
             })
@@ -5602,15 +5766,13 @@ impl App {
             // a subsequent host-window swap can upgrade ScrollOnly to
             // ScrollContentChanged instead of repainting the full viewport.
             self.queue_scroll_damage(idx, applied);
-            let native_scroll =
-                layout::pre_flatten(&self.root)
-                    .get(idx)
-                    .and_then(|node| match node.on_click {
-                        EventAction::NativeHost {
-                            id, scroll: true, ..
-                        } => Some(*id),
-                        _ => None,
-                    });
+            self.ensure_flat_index();
+            let native_scroll = self.flat_action(idx).and_then(|action| match action {
+                EventAction::NativeHost {
+                    id, scroll: true, ..
+                } => Some(*id),
+                _ => None,
+            });
             if let Some(host_id) = native_scroll {
                 dom::sync_scroll_offset(host_id as u32, Some(ox), Some(new_oy));
                 host_runtime::dispatch_scroll(host_id, new_oy);
@@ -6072,14 +6234,19 @@ impl App {
         let Some(active_id) = crate::jsdom::active_element_id() else {
             return false;
         };
-        let flat = layout::pre_flatten(&self.root);
-        let Some(index) = flat.iter().enumerate().find_map(|(index, node)| {
-            (matches!(node.kind, ComponentKind::TextInput { .. })
+        self.ensure_flat_index();
+        let Some(index) = (0..self.flat_actions.len()).find(|&index| {
+            let kind = self
+                .paint_artifact
+                .nodes
+                .get(index)
+                .map(|node| &node.kind)
+                .or_else(|| self.get_kind_at(index));
+            matches!(kind, Some(ComponentKind::TextInput { .. }))
                 && matches!(
-                    node.on_click,
-                    EventAction::NativeHost { id, .. } if *id == active_id as u64
-                ))
-            .then_some(index)
+                    self.flat_action(index),
+                    Some(EventAction::NativeHost { id, .. }) if *id == active_id as u64
+                )
         }) else {
             return false;
         };
@@ -6114,12 +6281,18 @@ impl App {
         else {
             return;
         };
-        let flat = layout::pre_flatten(&self.root);
-        let candidate = flat.iter().enumerate().find_map(|(index, node)| {
-            let EventAction::NativeHost { id, .. } = node.on_click else {
+        self.ensure_flat_index();
+        let candidate = (0..self.flat_actions.len()).find_map(|index| {
+            let EventAction::NativeHost { id, .. } = self.flat_action(index)? else {
                 return None;
             };
-            if !matches!(node.kind, ComponentKind::TextInput { .. }) {
+            let kind = self
+                .paint_artifact
+                .nodes
+                .get(index)
+                .map(|node| &node.kind)
+                .or_else(|| self.get_kind_at(index));
+            if !matches!(kind, Some(ComponentKind::TextInput { .. })) {
                 return None;
             }
             let mut parent = crate::dom::parent_node(*id as u32);
@@ -6131,7 +6304,6 @@ impl App {
             }
             None
         });
-        drop(flat);
         if let Some(index) = candidate {
             if std::env::var_os("W3COS_INPUT_TRACE").is_some() {
                 eprintln!(
@@ -6152,11 +6324,10 @@ impl App {
     }
 
     fn note_ime_target(&self, idx: usize) {
-        let flat = layout::pre_flatten(&self.root);
-        let Some(node) = flat.get(idx) else {
+        let Some(node) = self.paint_artifact.nodes.get(idx) else {
             return;
         };
-        let ComponentKind::TextInput { value, secure, .. } = node.kind else {
+        let ComponentKind::TextInput { value, secure, .. } = &node.kind else {
             return;
         };
         let role = node
@@ -6189,8 +6360,9 @@ impl App {
     }
 
     fn style_property(&self, idx: usize, name: &str) -> Option<String> {
-        let flat = layout::pre_flatten(&self.root);
-        flat.get(idx)?
+        self.paint_artifact
+            .nodes
+            .get(idx)?
             .style
             .custom_properties
             .as_ref()?
@@ -6419,13 +6591,70 @@ impl App {
     }
 
     fn native_host_chain(&self, idx: usize) -> Vec<u64> {
-        let flat = layout::pre_flatten(&self.root);
-        if let Some(node) = flat.get(idx)
+        if self.flat_actions.is_empty() {
+            let flat = layout::pre_flatten(&self.root);
+            if let Some(node) = flat.get(idx)
+                && let ComponentKind::SvgDocument {
+                    source,
+                    event_targets,
+                    ..
+                } = node.kind
+                && let Some((rect, _)) = self
+                    .layout_cache
+                    .iter()
+                    .find(|(_, node_index)| *node_index == idx)
+                && rect.width > 0.0
+                && rect.height > 0.0
+            {
+                let (layout_x, layout_y) = self.viewport_to_layout(self.mouse_x, self.mouse_y);
+                let content = crate::svg_renderer::content_box(*rect, node.style);
+                if content.width <= 0.0 || content.height <= 0.0 {
+                    return Vec::new();
+                }
+                let width = content.width.ceil().max(1.0) as u32;
+                let height = content.height.ceil().max(1.0) as u32;
+                let raster_x = (layout_x - content.x) * width as f32 / content.width;
+                let raster_y = (layout_y - content.y) * height as f32 / content.height;
+                if let Some(mut host_ids) = crate::svg_renderer::hit_test_inline(
+                    source,
+                    width,
+                    height,
+                    event_targets,
+                    raster_x,
+                    raster_y,
+                ) {
+                    let mut current = node.parent;
+                    while let Some(index) = current {
+                        let Some(ancestor) = flat.get(index) else {
+                            break;
+                        };
+                        if let EventAction::NativeHost { id, .. } = ancestor.on_click {
+                            host_ids.push(*id);
+                        }
+                        current = ancestor.parent;
+                    }
+                    return host_ids;
+                }
+            }
+            let mut current = Some(idx);
+            let mut host_ids = Vec::new();
+            while let Some(index) = current {
+                let Some(node) = flat.get(index) else {
+                    break;
+                };
+                if let EventAction::NativeHost { id, .. } = node.on_click {
+                    host_ids.push(*id);
+                }
+                current = node.parent;
+            }
+            return host_ids;
+        }
+        if let Some(node) = self.paint_artifact.nodes.get(idx)
             && let ComponentKind::SvgDocument {
                 source,
                 event_targets,
                 ..
-            } = node.kind
+            } = &node.kind
             && let Some((rect, _)) = self
                 .layout_cache
                 .iter()
@@ -6434,7 +6663,7 @@ impl App {
             && rect.height > 0.0
         {
             let (layout_x, layout_y) = self.viewport_to_layout(self.mouse_x, self.mouse_y);
-            let content = crate::svg_renderer::content_box(*rect, node.style);
+            let content = crate::svg_renderer::content_box(*rect, node.style.as_style());
             if content.width <= 0.0 || content.height <= 0.0 {
                 return Vec::new();
             }
@@ -6452,13 +6681,10 @@ impl App {
             ) {
                 let mut current = node.parent;
                 while let Some(index) = current {
-                    let Some(ancestor) = flat.get(index) else {
-                        break;
-                    };
-                    if let EventAction::NativeHost { id, .. } = ancestor.on_click {
+                    if let Some(EventAction::NativeHost { id, .. }) = self.flat_action(index) {
                         host_ids.push(*id);
                     }
-                    current = ancestor.parent;
+                    current = self.flat_parents.get(index).copied().flatten();
                 }
                 return host_ids;
             }
@@ -6467,13 +6693,15 @@ impl App {
         let mut current = Some(idx);
         let mut host_ids = Vec::new();
         while let Some(index) = current {
-            let Some(node) = flat.get(index) else {
-                break;
-            };
-            if let EventAction::NativeHost { id, .. } = node.on_click {
+            if let Some(EventAction::NativeHost { id, .. }) = self.flat_action(index) {
                 host_ids.push(*id);
             }
-            current = node.parent;
+            current = self.flat_parents.get(index).copied().flatten().or_else(|| {
+                self.paint_artifact
+                    .nodes
+                    .get(index)
+                    .and_then(|node| node.parent)
+            });
         }
         host_ids
     }
@@ -6482,16 +6710,12 @@ impl App {
         self.hit_nodes
             .iter()
             .rev()
-            .find(|hit| {
-                matches!(hit.on_click, EventAction::NativeHost { id, .. } if id == host_id)
-            })
+            .find(|hit| matches!(hit.on_click, EventAction::NativeHost { id, .. } if id == host_id))
             .map(|hit| hit.index)
             .or_else(|| {
-                layout::pre_flatten(&self.root)
-                    .iter()
-                    .rposition(
-                        |node| matches!(node.on_click, EventAction::NativeHost { id, .. } if *id == host_id),
-                    )
+                self.flat_actions.iter().rposition(
+                    |action| matches!(action, EventAction::NativeHost { id, .. } if *id == host_id),
+                )
             })
     }
 
@@ -11670,6 +11894,33 @@ mod scroll_physics_tests {
 
         let after_both = sticky_marker_counts(&index, 0, 0.0, 350.0);
         assert_eq!(after_both.get(&7), Some(&2));
+    }
+
+    #[test]
+    fn paint_cull_applies_window_scroll_before_viewport_test() {
+        let rect = LayoutRect {
+            x: 20.0,
+            y: 1_000.0,
+            width: 335.0,
+            height: 80.0,
+        };
+        let visual = LayoutRect {
+            y: rect.y - 900.0,
+            ..rect
+        };
+        assert!(node_intersects_paint_cull(
+            0,
+            visual,
+            &[],
+            375.0,
+            812.0,
+            0.0,
+        ));
+        let far = LayoutRect {
+            y: 2_000.0 - 900.0,
+            ..rect
+        };
+        assert!(!node_intersects_paint_cull(0, far, &[], 375.0, 812.0, 0.0,));
     }
 
     #[test]
