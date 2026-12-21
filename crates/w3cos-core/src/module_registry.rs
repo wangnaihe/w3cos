@@ -340,7 +340,7 @@ struct ModuleRecord {
     /// static Rust paths, so the per-export getter/setter functions would
     /// otherwise be allocated once per module per thread for nothing.
     deferred_exports: Cell<Option<fn() -> HashMap<String, ExportBinding>>>,
-    evaluator: Option<Value>,
+    evaluator: RefCell<Option<Value>>,
     namespace: RefCell<Option<Value>>,
     native: bool,
     evaluation_state: Cell<EvaluationState>,
@@ -365,8 +365,10 @@ impl ModuleRecord {
 }
 
 thread_local! {
-    static MODULES: RefCell<HashMap<String, ModuleRecord>> = RefCell::new(HashMap::new());
-    static ALIASES: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
+    static MODULES: RefCell<crate::fxhash::FxHashMap<Box<str>, ModuleRecord>> =
+        RefCell::new(crate::fxhash::FxHashMap::default());
+    static ALIASES: RefCell<crate::fxhash::FxHashMap<Box<str>, Box<str>>> =
+        RefCell::new(crate::fxhash::FxHashMap::default());
     static EVALUATION_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -374,13 +376,16 @@ fn canonical_specifier(specifier: &str) -> String {
     ALIASES
         .try_with(|aliases| {
             let aliases = aliases.borrow();
+            if aliases.is_empty() {
+                return specifier.to_string();
+            }
             let mut current = specifier.to_string();
             let mut visited = std::collections::HashSet::new();
             while visited.insert(current.clone()) {
-                let Some(next) = aliases.get(&current) else {
+                let Some(next) = aliases.get(current.as_str()) else {
                     break;
                 };
-                current = next.clone();
+                current = next.to_string();
             }
             current
         })
@@ -394,7 +399,10 @@ fn canonical_specifier(specifier: &str) -> String {
 /// redirect-final URLs without cloning module state.
 pub fn register_alias(alias: impl Into<String>, canonical: impl Into<String>) {
     ALIASES.with(|aliases| {
-        aliases.borrow_mut().insert(alias.into(), canonical.into());
+        aliases.borrow_mut().insert(
+            alias.into().into_boxed_str(),
+            canonical.into().into_boxed_str(),
+        );
     });
 }
 
@@ -450,11 +458,11 @@ fn insert_record(
     let specifier = canonical_specifier(&specifier);
     MODULES.with(|modules| {
         modules.borrow_mut().insert(
-            specifier,
+            specifier.into_boxed_str(),
             ModuleRecord {
                 exports: RefCell::new(exports),
                 deferred_exports: Cell::new(deferred_exports),
-                evaluator,
+                evaluator: RefCell::new(evaluator),
                 namespace: RefCell::new(None),
                 native,
                 evaluation_state: Cell::new(EvaluationState::New),
@@ -466,7 +474,7 @@ fn insert_record(
 
 pub fn contains(specifier: &str) -> bool {
     let specifier = canonical_specifier(specifier);
-    MODULES.with(|modules| modules.borrow().contains_key(&specifier))
+    MODULES.with(|modules| modules.borrow().contains_key(specifier.as_str()))
 }
 
 pub fn contains_native(specifier: &str) -> bool {
@@ -474,7 +482,7 @@ pub fn contains_native(specifier: &str) -> bool {
     MODULES.with(|modules| {
         modules
             .borrow()
-            .get(&specifier)
+            .get(specifier.as_str())
             .is_some_and(|record| record.native)
     })
 }
@@ -484,7 +492,7 @@ pub fn export(specifier: &str, name: &str) -> Option<ExportBinding> {
     MODULES.with(|modules| {
         modules
             .borrow()
-            .get(&specifier)
+            .get(specifier.as_str())
             .and_then(|record| record.exports().get(name).cloned())
     })
 }
@@ -493,7 +501,7 @@ pub fn export_names(specifier: &str, include_default: bool) -> Vec<String> {
     let specifier = canonical_specifier(specifier);
     MODULES.with(|modules| {
         let modules = modules.borrow();
-        let Some(record) = modules.get(&specifier) else {
+        let Some(record) = modules.get(specifier.as_str()) else {
             return Vec::new();
         };
         let mut names = record
@@ -511,7 +519,7 @@ pub fn namespace(specifier: &str) -> Option<Value> {
     let specifier = canonical_specifier(specifier);
     MODULES.with(|modules| {
         let modules = modules.borrow();
-        let record = modules.get(&specifier)?;
+        let record = modules.get(specifier.as_str())?;
         if let Some(namespace) = record.namespace.borrow().clone() {
             return Some(namespace);
         }
@@ -542,11 +550,11 @@ pub fn evaluate(specifier: &str) -> Option<Value> {
     }
     let action = MODULES.with(|modules| {
         let modules = modules.borrow();
-        let record = modules.get(&specifier)?;
+        let record = modules.get(specifier.as_str())?;
         Some(match record.evaluation_state.get() {
             EvaluationState::New => {
                 record.evaluation_state.set(EvaluationState::Evaluating);
-                EvaluationAction::Run(record.evaluator.clone())
+                EvaluationAction::Run(record.evaluator.borrow_mut().take())
             }
             EvaluationState::Evaluating => {
                 let is_back_edge = EVALUATION_STACK
@@ -600,7 +608,7 @@ pub fn evaluate(specifier: &str) -> Option<Value> {
             });
 
             MODULES.with(|modules| {
-                if let Some(record) = modules.borrow().get(&specifier) {
+                if let Some(record) = modules.borrow().get(specifier.as_str()) {
                     *record.evaluation_result.borrow_mut() = Some(execution.clone());
                 }
             });
@@ -655,7 +663,7 @@ pub fn unregister(specifier: &str) {
         aliases.borrow_mut().remove(specifier);
     });
     let _ = MODULES.try_with(|modules| {
-        modules.borrow_mut().remove(&canonical);
+        modules.borrow_mut().remove(canonical.as_str());
     });
 }
 
