@@ -18,6 +18,10 @@ impl ComponentStyle {
         &self.0
     }
 
+    pub fn as_shared(&self) -> &Arc<Style> {
+        &self.0
+    }
+
     pub fn make_mut(&mut self) -> &mut Style {
         Arc::make_mut(&mut self.0)
     }
