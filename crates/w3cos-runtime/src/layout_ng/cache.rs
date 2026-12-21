@@ -956,7 +956,7 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     let edges_ok = |e: &w3cos_std::style::Edges| {
         spacing_ok(e.top) && spacing_ok(e.right) && spacing_ok(e.bottom) && spacing_ok(e.left)
     };
-    let markers_ok = style.custom_properties.as_ref().is_none_or(|props| {
+    let markers_ok = style.custom_properties().as_ref().is_none_or(|props| {
         props.keys().all(|key| {
             !key.starts_with("--w3cos-internal")
                 || SIZE_FREE_MARKERS.contains(&key)
@@ -964,8 +964,8 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
         })
     });
     let rest = !markers_ok
-        || style.logical_overrides.is_some()
-        || style.writing_mode != WritingMode::HorizontalTb
+        || style.logical_overrides().is_some()
+        || style.writing_mode() != WritingMode::HorizontalTb
         || matches!(
             style.position,
             Position::Absolute | Position::Fixed | Position::Sticky
@@ -1001,7 +1001,7 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     let table_free = table_part && tables;
     // The table markers carry no percentage block size either.
     let table_markers_ok = table_free
-        && style.custom_properties.as_ref().is_none_or(|props| {
+        && style.custom_properties().as_ref().is_none_or(|props| {
             props.keys().all(|key| {
                 !key.starts_with("--w3cos-internal")
                     || SIZE_FREE_MARKERS.contains(&key)
@@ -1010,8 +1010,8 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
             })
         });
     let rest_block = (!markers_ok && !table_markers_ok)
-        || style.logical_overrides.is_some()
-        || style.writing_mode != WritingMode::HorizontalTb
+        || style.logical_overrides().is_some()
+        || style.writing_mode() != WritingMode::HorizontalTb
         || matches!(
             style.position,
             Position::Absolute | Position::Fixed | Position::Sticky
@@ -1020,21 +1020,21 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     let block_common = rest_block || (other_display && !table_free);
     let block = block_common
         || pct(style.height)
-        || pct(style.min_height)
-        || pct(style.max_height)
-        || pct(style.flex_basis)
-        || pct(style.top)
-        || pct(style.bottom);
+        || pct(style.min_height())
+        || pct(style.max_height())
+        || pct(style.flex_basis())
+        || pct(style.top())
+        || pct(style.bottom());
     let inline = common
         || pct(style.width)
-        || pct(style.min_width)
-        || pct(style.max_width)
-        || pct(style.flex_basis)
-        || pct(style.left)
-        || pct(style.right)
-        || pct(style.text_indent)
-        || style.column_count.is_some()
-        || !matches!(style.column_width, Dimension::Auto)
+        || pct(style.min_width())
+        || pct(style.max_width())
+        || pct(style.flex_basis())
+        || pct(style.left())
+        || pct(style.right())
+        || pct(style.text_indent())
+        || style.column_count().is_some()
+        || !matches!(style.column_width(), Dimension::Auto)
         || !edges_ok(&style.padding)
         || !edges_ok(&style.margin);
     let grid = if markers_ok {
@@ -1546,7 +1546,7 @@ fn own_input(
     let info = &flat[index];
     let mut h = salt;
     let mut ok = true;
-    let properties = info.style.custom_properties.as_ref();
+    let properties = info.style.custom_properties().as_ref();
     let owner = properties
         .and_then(|p| p.get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER))
         .and_then(|v| v.parse::<u32>().ok())
@@ -1607,10 +1607,10 @@ fn own_input(
         // measure reads.)
         h = mix(h, style.font_size.to_bits() as u64);
         h = mix(h, style.line_height.to_bits() as u64);
-        h = mix(h, style.line_height_is_normal as u64);
-        h = mix(h, style.writing_mode as u64);
-        h = mix(h, style.white_space as u64);
-        h = mix(h, style.direction as u64);
+        h = mix(h, style.line_height_is_normal() as u64);
+        h = mix(h, style.writing_mode() as u64);
+        h = mix(h, style.white_space() as u64);
+        h = mix(h, style.direction() as u64);
         h = hash_bytes(h, style.font_family.as_deref().unwrap_or("").as_bytes());
     }
     (h, ok, owner)

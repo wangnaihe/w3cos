@@ -472,7 +472,7 @@ fn intent_submit_draft(
     };
     let code = node
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get(INTENT_SUBMIT_PROPERTY)?
         .parse::<u8>()
@@ -494,7 +494,7 @@ fn sync_marked_text_inputs(root: &Component, values: &mut HashMap<usize, String>
         *index += 1;
         let marked = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key(INTENT_SUBMIT_PROPERTY));
         if marked && let ComponentKind::TextInput { value, .. } = &node.kind {
@@ -2162,15 +2162,15 @@ impl App {
             };
             let padding = node.style.padding_lengths();
             let horizontal_inset = if node.style.background.a > 0 {
-                node.style.border_width * 2.0
+                node.style.border_width() * 2.0
             } else {
-                padding.left + padding.right + node.style.border_width * 2.0
+                padding.left + padding.right + node.style.border_width() * 2.0
             };
             requests.push(text_layout::TextPrepaintRequest {
                 text,
                 width: ((rect.width - horizontal_inset).max(1.0)) * scale,
                 font_size: node.style.font_size * scale,
-                white_space: node.style.white_space,
+                white_space: node.style.white_space(),
             });
             if requests.len() >= 128 {
                 break;
@@ -2694,7 +2694,7 @@ impl App {
             .collect();
 
         for (idx, new_node) in new_flat.iter().enumerate() {
-            let Some(transition) = &new_node.style.transition else {
+            let Some(transition) = &new_node.style.transition() else {
                 continue;
             };
             let target_id = new_node.stable_id;
@@ -2754,7 +2754,7 @@ impl App {
                     });
                 }
                 if animates_transform {
-                    let mut from = new_node.style.transform;
+                    let mut from = new_node.style.transform();
                     if is_side_panel || is_overlay {
                         let panel_width = match new_node.style.width {
                             Dimension::Percent(percent) => self.viewport.layout_w * percent / 100.0,
@@ -2769,7 +2769,7 @@ impl App {
                         target_id,
                         node_index: idx,
                         from,
-                        to: new_node.style.transform,
+                        to: new_node.style.transform(),
                         start: now,
                         duration_ms,
                         delay_ms,
@@ -2851,7 +2851,7 @@ impl App {
                 });
             }
             if animates_transform
-                && (old_node.style.transform != new_node.style.transform || became_visible)
+                && (old_node.style.transform() != new_node.style.transform() || became_visible)
             {
                 let from = self
                     .animations
@@ -2863,9 +2863,9 @@ impl App {
                     })
                     .and_then(|animation| animation.sampled_transform(now))
                     .unwrap_or_else(|| {
-                        let mut from = old_node.style.transform;
+                        let mut from = old_node.style.transform();
                         if became_visible {
-                            from = new_node.style.transform;
+                            from = new_node.style.transform();
                             let is_side_panel = matches!(
                                 new_node.style.width,
                                 Dimension::Percent(percent) if percent >= 50.0
@@ -2901,7 +2901,7 @@ impl App {
                     target_id,
                     node_index: idx,
                     from,
-                    to: new_node.style.transform,
+                    to: new_node.style.transform(),
                     start: now,
                     duration_ms,
                     delay_ms,
@@ -3599,7 +3599,7 @@ impl App {
                 && new_rect.y + new_rect.height
                     >= new_viewport.layout_h + new_viewport.offset_y - 96.0;
             let (transition_property, duration_ms, delay_ms, easing) =
-                if let Some(transition) = &node.style.transition {
+                if let Some(transition) = &node.style.transition() {
                     (
                         transition.property.clone(),
                         transition.duration_ms,
@@ -3638,7 +3638,7 @@ impl App {
                         .filter(|(_, old_idx)| {
                             flat.get(*old_idx).is_some_and(|old_node| {
                                 old_node.parent == node.parent
-                                    && old_node.style.transition.is_some()
+                                    && old_node.style.transition().is_some()
                             })
                         })
                         .min_by_key(|(_, old_idx)| old_idx.abs_diff(idx))
@@ -3735,7 +3735,7 @@ impl App {
             if delta_x.abs() < 0.5 && delta_y.abs() < 0.5 {
                 continue;
             }
-            let mut from = node.style.transform;
+            let mut from = node.style.transform();
             from.translate_x += delta_x;
             from.translate_y += delta_y;
             let target_id = node.stable_id;
@@ -3756,7 +3756,7 @@ impl App {
                 target_id,
                 node_index: idx,
                 from,
-                to: node.style.transform,
+                to: node.style.transform(),
                 start: now,
                 duration_ms: duration_ms as f64,
                 delay_ms: delay_ms as f64,
@@ -4530,8 +4530,10 @@ impl App {
             if scale_pixels && cpu_paint_style_needs_scale(&node.kind, base) {
                 let mut s = base.clone();
                 s.font_size *= scale;
-                s.border_radius *= scale;
-                s.border_width *= scale;
+                let border_radius = s.border_radius() * scale;
+                let border_width = s.border_width() * scale;
+                s.set_border_radius(border_radius);
+                s.set_border_width(border_width);
                 scaled_slot.push(Some(scaled_styles.len()));
                 scaled_styles.push(s);
             } else {
@@ -4564,7 +4566,7 @@ impl App {
         for (idx, node) in self.paint_artifact.nodes.iter().enumerate() {
             if node
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key("--w3cos-internal-media-controls-layer"))
                 && let Some(rect) = self.paint_artifact.rect_by_index[idx]
@@ -4578,7 +4580,7 @@ impl App {
                         height: rect.height * scale,
                     },
                     &node.kind,
-                    &node.style,
+                    node.style.as_style(),
                 ));
             }
         }
@@ -5636,7 +5638,7 @@ impl App {
                         if matches!(
                             node.style.position,
                             w3cos_std::style::Position::Fixed | w3cos_std::style::Position::Sticky
-                        ) || !node.style.overflow_anchor
+                        ) || !node.style.overflow_anchor()
                         {
                             return None;
                         }
@@ -5645,7 +5647,13 @@ impl App {
                             if parent == *scroll_index {
                                 break;
                             }
-                            if !self.paint_artifact.nodes.get(parent)?.style.overflow_anchor {
+                            if !self
+                                .paint_artifact
+                                .nodes
+                                .get(parent)?
+                                .style
+                                .overflow_anchor()
+                            {
                                 return None;
                             }
                             ancestor = self.flat_parents.get(parent).copied().flatten();
@@ -5813,7 +5821,7 @@ impl App {
         self.paint_artifact
             .nodes
             .get(idx)
-            .map(|node| node.style.overscroll_behavior)
+            .map(|node| node.style.overscroll_behavior())
             .unwrap_or_default()
     }
 
@@ -6332,7 +6340,7 @@ impl App {
         };
         let role = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-ime"))
             .map(str::to_string)
@@ -6364,7 +6372,7 @@ impl App {
             .nodes
             .get(idx)?
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()?
             .get(name)
             .map(str::to_string)
@@ -7220,7 +7228,7 @@ fn nth_virtual_list_mut(component: &mut Component, target: usize) -> Option<&mut
 fn virtual_spacer(height: f32) -> Component {
     let mut style = w3cos_std::style::Style::default();
     style.height = Dimension::Px(height.max(0.0));
-    style.flex_shrink = 0.0;
+    style.set_flex_shrink(0.0);
     Component::boxed(style, vec![])
 }
 
@@ -7371,7 +7379,7 @@ fn paint_nodes_as_flat<'a>(
             component: None,
             stable_id: 0,
             kind: &node.kind,
-            style: &node.style,
+            style: node.style.as_style(),
             on_click: dummy_action,
             sticky_counter_signal: node.sticky_counter_signal,
             parent: node.parent,
@@ -7400,12 +7408,12 @@ fn retained_layout_excludes_video_controls_paint_children() {
         },
         PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-video-controls".into(),
-                    "no-source".into(),
-                )])),
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [("--w3cos-internal-video-controls".into(), "no-source".into())],
+                )));
+                __style
             })
             .into(),
             parent: Some(0),
@@ -7497,11 +7505,11 @@ fn animated_style_overrides<T: PaintNodeView>(
             }
             ActiveAnimation::Transform { from, to, .. } => {
                 let sampled = lerp_transform(*from, *to, eased);
-                entry.transform = sampled;
+                entry.set_transform(sampled);
                 subtree_translations.push((
                     idx,
-                    sampled.translate_x - flat[idx].paint_style().transform.translate_x,
-                    sampled.translate_y - flat[idx].paint_style().transform.translate_y,
+                    sampled.translate_x - flat[idx].paint_style().transform().translate_x,
+                    sampled.translate_y - flat[idx].paint_style().transform().translate_y,
                 ));
             }
         }
@@ -7526,8 +7534,8 @@ fn animated_style_overrides<T: PaintNodeView>(
             let entry = overrides
                 .entry(idx)
                 .or_insert_with(|| flat[idx].paint_style().clone());
-            entry.transform.translate_x += dx;
-            entry.transform.translate_y += dy;
+            entry.transform_mut().translate_x += dx;
+            entry.transform_mut().translate_y += dy;
         }
     }
 
@@ -7900,14 +7908,14 @@ fn build_scroll_info_fast<T: PaintNodeView>(
                                 .get(&sticky_scroll_idx)
                                 .copied()
                                 .unwrap_or((0.0, 0.0));
-                            let top = style.top.resolve(
+                            let top = style.top().resolve(
                                 sticky_clip.height,
                                 16.0,
                                 style.font_size,
                                 viewport_w,
                                 viewport_h,
                             );
-                            let bottom = style.bottom.resolve(
+                            let bottom = style.bottom().resolve(
                                 sticky_clip.height,
                                 16.0,
                                 style.font_size,
@@ -7978,14 +7986,14 @@ fn build_scroll_info_fast<T: PaintNodeView>(
                                 .get(&sticky_scroll_idx)
                                 .copied()
                                 .unwrap_or((0.0, 0.0));
-                            let top = style.top.resolve(
+                            let top = style.top().resolve(
                                 sticky_clip.height,
                                 16.0,
                                 style.font_size,
                                 viewport_w,
                                 viewport_h,
                             );
-                            let bottom = style.bottom.resolve(
+                            let bottom = style.bottom().resolve(
                                 sticky_clip.height,
                                 16.0,
                                 style.font_size,
@@ -8390,12 +8398,12 @@ fn swizzle_rgba8_to_xrgb(src: &[u8], dst: &mut [u32]) {
 
 #[cfg(feature = "cpu-render")]
 fn cpu_paint_style_needs_scale(kind: &ComponentKind, style: &w3cos_std::style::Style) -> bool {
-    if style.border_radius != 0.0
-        || style.border_width != 0.0
-        || style.border_top_width.is_some()
-        || style.border_right_width.is_some()
-        || style.border_bottom_width.is_some()
-        || style.border_left_width.is_some()
+    if style.border_radius() != 0.0
+        || style.border_width() != 0.0
+        || style.border_top_width().is_some()
+        || style.border_right_width().is_some()
+        || style.border_bottom_width().is_some()
+        || style.border_left_width().is_some()
     {
         return true;
     }
@@ -10007,7 +10015,7 @@ fn apply_initial_scroll_targets(
 
     let mut claimed_scrollports = HashSet::new();
     for (target_index, node) in flat.iter().enumerate() {
-        if node.style.scroll_initial_target != w3cos_std::style::ScrollInitialTarget::Nearest
+        if node.style.scroll_initial_target() != w3cos_std::style::ScrollInitialTarget::Nearest
             || !layout::is_node_visible(flat, target_index)
         {
             continue;
@@ -10809,14 +10817,16 @@ mod scroll_physics_tests {
 
     #[test]
     fn first_initial_scroll_target_in_tree_order_wins() {
-        let target_style = w3cos_std::style::Style {
-            scroll_initial_target: w3cos_std::style::ScrollInitialTarget::Nearest,
-            ..w3cos_std::style::Style::default()
+        let target_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.set_scroll_initial_target(w3cos_std::style::ScrollInitialTarget::Nearest);
+            __style
         };
         let root = Component::root(vec![Component::column(
-            w3cos_std::style::Style {
-                overflow: w3cos_std::style::Overflow::Scroll,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.set_overflow(w3cos_std::style::Overflow::Scroll);
+                __style
             },
             vec![
                 Component::boxed(target_style.clone(), vec![]),
@@ -10882,9 +10892,10 @@ mod scroll_physics_tests {
 
     #[test]
     fn initial_scroll_target_follows_late_content_growth() {
-        let target_style = w3cos_std::style::Style {
-            scroll_initial_target: w3cos_std::style::ScrollInitialTarget::Nearest,
-            ..w3cos_std::style::Style::default()
+        let target_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.set_scroll_initial_target(w3cos_std::style::ScrollInitialTarget::Nearest);
+            __style
         };
         let root = Component::root(vec![Component::column(
             w3cos_std::style::Style::default(),
@@ -10952,9 +10963,10 @@ mod scroll_physics_tests {
 
     #[test]
     fn late_initial_scroll_target_does_not_override_user_scroll() {
-        let target_style = w3cos_std::style::Style {
-            scroll_initial_target: w3cos_std::style::ScrollInitialTarget::Nearest,
-            ..w3cos_std::style::Style::default()
+        let target_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.set_scroll_initial_target(w3cos_std::style::ScrollInitialTarget::Nearest);
+            __style
         };
         let root = Component::root(vec![Component::column(
             w3cos_std::style::Style::default(),
@@ -11150,9 +11162,9 @@ mod scroll_physics_tests {
     #[test]
     fn clip_only_descendants_keep_outer_scroll_transform() {
         let mut feed_style = w3cos_std::Style::default();
-        feed_style.overflow = w3cos_std::style::Overflow::Scroll;
+        feed_style.set_overflow(w3cos_std::style::Overflow::Scroll);
         let mut clip_style = w3cos_std::Style::default();
-        clip_style.overflow = w3cos_std::style::Overflow::Hidden;
+        clip_style.set_overflow(w3cos_std::style::Overflow::Hidden);
         let root = Component::root(vec![Component::column(
             feed_style,
             vec![Component::column(
@@ -11217,11 +11229,12 @@ mod scroll_physics_tests {
             w3cos_std::style::Overflow::Scroll,
         ] {
             let root = Component::root(vec![Component::column(
-                w3cos_std::Style {
-                    display: w3cos_std::style::Display::Block,
-                    overflow,
-                    border_width: 5.0,
-                    ..w3cos_std::Style::default()
+                {
+                    let mut __style = w3cos_std::Style::default();
+                    __style.display = w3cos_std::style::Display::Block;
+                    __style.set_overflow(overflow);
+                    __style.set_border_width(5.0);
+                    __style
                 },
                 vec![Component::column(w3cos_std::Style::default(), vec![])],
             )]);
@@ -11262,12 +11275,12 @@ mod scroll_physics_tests {
     #[test]
     fn clip_only_descendants_follow_their_sticky_owner() {
         let mut feed_style = w3cos_std::Style::default();
-        feed_style.overflow = w3cos_std::style::Overflow::Scroll;
+        feed_style.set_overflow(w3cos_std::style::Overflow::Scroll);
         let mut sticky_style = w3cos_std::Style::default();
         sticky_style.position = w3cos_std::style::Position::Sticky;
-        sticky_style.top = w3cos_std::style::Dimension::Px(0.0);
+        sticky_style.set_top(w3cos_std::style::Dimension::Px(0.0));
         let mut clip_style = w3cos_std::Style::default();
-        clip_style.overflow = w3cos_std::style::Overflow::Hidden;
+        clip_style.set_overflow(w3cos_std::style::Overflow::Hidden);
         let root = Component::root(vec![Component::column(
             feed_style,
             vec![Component::column(
@@ -11350,12 +11363,12 @@ mod scroll_physics_tests {
     #[test]
     fn flip_transition_starts_at_previous_layout_position() {
         let mut style = w3cos_std::Style::default();
-        style.transition = Some(w3cos_std::style::Transition {
+        style.set_transition(Some(w3cos_std::style::Transition {
             property: TransitionProperty::Transform,
             duration_ms: 260,
             easing: Easing::EaseOut,
             delay_ms: 0,
-        });
+        }));
         let root = Component::column(style, vec![]);
         let flat = layout::pre_flatten(&root);
         let old = vec![(
@@ -11427,19 +11440,19 @@ mod scroll_physics_tests {
 
         let overrides = animated_style_overrides(&flat, &animations, now);
 
-        assert_eq!(overrides[&1].transform.translate_x, -300.0);
-        assert_eq!(overrides[&2].transform.translate_x, -300.0);
+        assert_eq!(overrides[&1].transform().translate_x, -300.0);
+        assert_eq!(overrides[&2].transform().translate_x, -300.0);
     }
 
     #[test]
     fn layout_transition_interpolates_height_without_scaling_content() {
         let mut style = w3cos_std::Style::default();
-        style.transition = Some(w3cos_std::style::Transition {
+        style.set_transition(Some(w3cos_std::style::Transition {
             property: TransitionProperty::All,
             duration_ms: 240,
             easing: Easing::Linear,
             delay_ms: 0,
-        });
+        }));
         let root = Component::column(style, vec![]);
         let flat = layout::pre_flatten(&root);
         let old = vec![(
@@ -11497,12 +11510,12 @@ mod scroll_physics_tests {
     #[test]
     fn layout_transition_retargets_from_current_sample() {
         let mut style = w3cos_std::Style::default();
-        style.transition = Some(w3cos_std::style::Transition {
+        style.set_transition(Some(w3cos_std::style::Transition {
             property: TransitionProperty::All,
             duration_ms: 240,
             easing: Easing::Linear,
             delay_ms: 0,
-        });
+        }));
         let root = Component::column(style, vec![]);
         let flat = layout::pre_flatten(&root);
         let expanded = vec![(
@@ -11598,10 +11611,10 @@ mod scroll_physics_tests {
         });
         let mut compact_style = w3cos_std::Style::default();
         compact_style.height = Dimension::Px(52.0);
-        compact_style.transition = transition.clone();
+        compact_style.set_transition(transition.clone());
         let mut card_style = w3cos_std::Style::default();
         card_style.display = w3cos_std::style::Display::None;
-        card_style.transition = transition;
+        card_style.set_transition(transition);
         let root = Component::column(
             w3cos_std::Style::default(),
             vec![
@@ -11666,10 +11679,10 @@ mod scroll_physics_tests {
         });
         let mut compact_style = w3cos_std::Style::default();
         compact_style.height = Dimension::Px(52.0);
-        compact_style.transition = transition.clone();
+        compact_style.set_transition(transition.clone());
         let mut expanded_style = w3cos_std::Style::default();
         expanded_style.display = w3cos_std::style::Display::None;
-        expanded_style.transition = transition;
+        expanded_style.set_transition(transition);
         let mut sticky_style = w3cos_std::Style::default();
         sticky_style.position = Position::Sticky;
         let root = Component::column(
@@ -11729,12 +11742,12 @@ mod scroll_physics_tests {
     #[test]
     fn flip_transition_uses_viewport_delta_for_bottom_anchored_ime_ui() {
         let mut style = w3cos_std::Style::default();
-        style.transition = Some(w3cos_std::style::Transition {
+        style.set_transition(Some(w3cos_std::style::Transition {
             property: TransitionProperty::Transform,
             duration_ms: 260,
             easing: Easing::EaseOut,
             delay_ms: 0,
-        });
+        }));
         let root = Component::column(style, vec![]);
         let flat = layout::pre_flatten(&root);
         let rect = LayoutRect {
@@ -11777,14 +11790,14 @@ mod scroll_physics_tests {
     fn keyboard_viewport_change_does_not_flip_sticky_subtree() {
         let mut sticky_style = w3cos_std::Style::default();
         sticky_style.position = Position::Sticky;
-        sticky_style.top = Dimension::Px(0.0);
+        sticky_style.set_top(Dimension::Px(0.0));
         let mut card_style = w3cos_std::Style::default();
-        card_style.transition = Some(w3cos_std::style::Transition {
+        card_style.set_transition(Some(w3cos_std::style::Transition {
             property: TransitionProperty::All,
             duration_ms: 280,
             easing: Easing::EaseOut,
             delay_ms: 0,
-        });
+        }));
         let root = Component::root(vec![Component::column(
             sticky_style,
             vec![Component::column(card_style, vec![])],
@@ -12049,10 +12062,10 @@ mod scroll_physics_tests {
     fn component_virtual_list_materializes_only_viewport_window() {
         let mut list_style = w3cos_std::style::Style::default();
         list_style.height = Dimension::Px(500.0);
-        list_style.overflow = w3cos_std::style::Overflow::Scroll;
+        list_style.set_overflow(w3cos_std::style::Overflow::Scroll);
         let mut item_style = w3cos_std::style::Style::default();
         item_style.height = Dimension::Px(50.0);
-        item_style.flex_shrink = 0.0;
+        item_style.set_flex_shrink(0.0);
         let virtual_list = Component::virtual_list(
             1_000,
             50.0,
@@ -12082,7 +12095,7 @@ mod scroll_physics_tests {
     fn virtual_list_keeps_scroll_offset_when_host_tree_flat_index_moves() {
         let mut list_style = w3cos_std::style::Style::default();
         list_style.height = Dimension::Px(500.0);
-        list_style.overflow = w3cos_std::style::Overflow::Scroll;
+        list_style.set_overflow(w3cos_std::style::Overflow::Scroll);
         let virtual_list = Component::virtual_list(
             1_000,
             50.0,
@@ -12105,7 +12118,7 @@ mod scroll_physics_tests {
         let make_list = || {
             let mut style = w3cos_std::style::Style::default();
             style.height = Dimension::Px(500.0);
-            style.overflow = w3cos_std::style::Overflow::Scroll;
+            style.set_overflow(w3cos_std::style::Overflow::Scroll);
             Component::virtual_list(
                 1_000,
                 50.0,

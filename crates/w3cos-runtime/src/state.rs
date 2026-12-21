@@ -517,7 +517,7 @@ fn node_at(root: &Component, target: usize) -> Option<&Component> {
 pub fn shell_win_label(root: &Component, index: usize) -> Option<String> {
     node_at(root, index)?
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-win")
         .map(str::to_string)
@@ -528,7 +528,7 @@ pub fn with_shell_win_draft(root: &Component, index: usize, draft: String) -> St
         return draft;
     }
     if let Some(label) = node_at(root, index)
-        .and_then(|node| node.style.custom_properties.as_ref())
+        .and_then(|node| node.style.custom_properties().as_ref())
         .and_then(|props| props.get("--w3cos-draft"))
         .map(str::to_string)
     {
@@ -539,7 +539,7 @@ pub fn with_shell_win_draft(root: &Component, index: usize, draft: String) -> St
 
 /// Title-bar and resize-edge gesture on this node. `mode` 0 moves; 1–8 resize.
 pub fn shell_gesture_at(root: &Component, index: usize) -> Option<(i64, u8)> {
-    let props = node_at(root, index)?.style.custom_properties.as_ref()?;
+    let props = node_at(root, index)?.style.custom_properties().as_ref()?;
     let id = props.get("--w3cos-win")?.parse().ok()?;
     let mode = match props.get("--w3cos-gesture")? {
         "move" => 0,
@@ -567,7 +567,7 @@ thread_local! {
 pub fn shell_hold_code(root: &Component, index: usize) -> Option<u8> {
     node_at(root, index)?
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-hold")?
         .parse()
@@ -618,7 +618,7 @@ pub fn shell_ink_at(root: &Component, index: usize) -> bool {
         let marked = inherited
             || comp
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|props| props.get("--w3cos-ink"))
                 .is_some();
@@ -927,10 +927,12 @@ mod tests {
     #[test]
     fn shell_gesture_reads_the_hit_node_only() {
         let mut title = Component::row(w3cos_std::Style::default(), vec![]);
-        title.style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
-            ("--w3cos-win".to_string(), "2".to_string()),
-            ("--w3cos-gesture".to_string(), "move".to_string()),
-        ]));
+        title
+            .style
+            .set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
+                ("--w3cos-win".to_string(), "2".to_string()),
+                ("--w3cos-gesture".to_string(), "move".to_string()),
+            ])));
         let root = Component::column(w3cos_std::Style::default(), vec![title]);
         assert_eq!(shell_gesture_at(&root, 1), Some((2, 0)));
         assert_eq!(shell_gesture_at(&root, 0), None);
@@ -948,12 +950,14 @@ mod tests {
     #[test]
     fn ink_surface_includes_descendants_and_skips_sibling_buttons() {
         let mut stroke = Component::text("一", w3cos_std::Style::default());
-        stroke.style.custom_properties = None;
+        stroke.style.set_custom_properties(None);
         let mut surface = Component::column(w3cos_std::Style::default(), vec![stroke]);
-        surface.style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-            "--w3cos-ink".to_string(),
-            "1".to_string(),
-        )]));
+        surface
+            .style
+            .set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
+                "--w3cos-ink".to_string(),
+                "1".to_string(),
+            )])));
         let clear = Component::button_with_click(
             "清除",
             w3cos_std::Style::default(),

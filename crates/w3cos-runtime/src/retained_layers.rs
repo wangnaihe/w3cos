@@ -48,8 +48,8 @@ impl CompositorOverrides {
             if (style.opacity - 1.0).abs() > f32::EPSILON {
                 out.opacity.insert(index, style.opacity);
             }
-            if !style.transform.is_identity() {
-                out.transform.insert(index, style.transform);
+            if !style.transform().is_identity() {
+                out.transform.insert(index, style.transform());
             }
         }
         out
@@ -1333,21 +1333,21 @@ fn resized_box_damage(
     };
     // `background: <color>` leaves a `none` image layer: it paints no image
     // (`W3COS_PAINT_RESIZE_STRIPS`; with it off, `=0`, it counts as one).
-    let no_image = style.background_image.as_deref().is_none_or(|value| {
+    let no_image = style.background_image().as_deref().is_none_or(|value| {
         resize_strips_enabled()
             && value.split(',').all(|layer| {
                 let layer = layer.trim();
                 layer.is_empty() || layer.eq_ignore_ascii_case("none")
             })
     });
-    if style.background_image.is_some() && no_image {
+    if style.background_image().is_some() && no_image {
         RESIZE_STRIPS_NONE_IMAGES.with(|count| count.set(count.get() + 1));
     }
     let plain = plain_kind
         && a.kind == b.kind
         && a.style == b.style
         && a.parent == b.parent
-        && style.visibility == Visibility::Visible
+        && style.visibility() == Visibility::Visible
         && !matches!(
             style.display,
             Display::Inline
@@ -1356,21 +1356,21 @@ fn resized_box_damage(
                 | Display::Contents
                 | Display::ListItem
         )
-        && style.overflow == Overflow::Visible
-        && visible(style.overflow_x)
-        && visible(style.overflow_y)
-        && style.border_radius == 0.0
+        && style.overflow() == Overflow::Visible
+        && visible(style.overflow_x())
+        && visible(style.overflow_y())
+        && style.border_radius() == 0.0
         && [
-            style.border_top_left_radius,
-            style.border_top_right_radius,
-            style.border_bottom_right_radius,
-            style.border_bottom_left_radius,
+            style.border_top_left_radius(),
+            style.border_top_right_radius(),
+            style.border_bottom_right_radius(),
+            style.border_bottom_left_radius(),
         ]
         .iter()
         .all(|radius| radius.is_none_or(|radius| radius == 0.0))
         && no_image
         && style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_none_or(|properties| !properties.keys().any(|name| painted_by_name(name)))
         && prev.self_clip.get(index) == cur.self_clip.get(index)
@@ -1395,7 +1395,7 @@ fn resized_box_damage(
                 ("same kind", a.kind == b.kind),
                 ("same style", a.style == b.style),
                 ("same parent", a.parent == b.parent),
-                ("visible", style.visibility == Visibility::Visible),
+                ("visible", style.visibility() == Visibility::Visible),
                 (
                     "block display",
                     !matches!(
@@ -1409,15 +1409,15 @@ fn resized_box_damage(
                 ),
                 (
                     "overflow visible",
-                    style.overflow == Overflow::Visible
-                        && visible(style.overflow_x)
-                        && visible(style.overflow_y),
+                    style.overflow() == Overflow::Visible
+                        && visible(style.overflow_x())
+                        && visible(style.overflow_y()),
                 ),
-                ("no radius", style.border_radius == 0.0),
+                ("no radius", style.border_radius() == 0.0),
                 ("no image", no_image),
                 (
                     "no painted custom property",
-                    style.custom_properties.as_ref().is_none_or(|properties| {
+                    style.custom_properties().as_ref().is_none_or(|properties| {
                         !properties.keys().any(|name| painted_by_name(name))
                     }),
                 ),
@@ -1450,7 +1450,7 @@ fn resized_box_damage(
                 .map(|(name, _)| *name)
                 .collect();
             let names: Vec<String> = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .map(|properties| {
                     properties
@@ -1467,15 +1467,15 @@ fn resized_box_damage(
         return None;
     }
     let border = [
-        style.border_width,
-        style.border_top_width.unwrap_or(0.0),
-        style.border_right_width.unwrap_or(0.0),
-        style.border_bottom_width.unwrap_or(0.0),
-        style.border_left_width.unwrap_or(0.0),
+        style.border_width(),
+        style.border_top_width().unwrap_or(0.0),
+        style.border_right_width().unwrap_or(0.0),
+        style.border_bottom_width().unwrap_or(0.0),
+        style.border_left_width().unwrap_or(0.0),
     ]
     .into_iter()
     .fold(0.0f32, f32::max);
-    let reach = 16.0 + border + 2.0 * style.outline_width.max(0.0);
+    let reach = 16.0 + border + 2.0 * style.outline_width().max(0.0);
     if !reach.is_finite() || !old.width.is_finite() || !old.height.is_finite() {
         return None;
     }
@@ -1521,15 +1521,15 @@ pub(crate) fn client_ink_bounds(
     };
     let style = node.style.as_style();
     // As `append_node`: a hidden box has no display items.
-    if style.visibility != w3cos_std::style::Visibility::Visible {
+    if style.visibility() != w3cos_std::style::Visibility::Visible {
         return Ok(None);
     }
-    if style.filter.is_some()
-        || style.box_shadow.is_some()
-        || !style.box_shadows.is_empty()
-        || style.backdrop_blur.is_some()
-        || !style.text_shadows.is_empty()
-        || !style.transform.is_identity()
+    if style.filter().is_some()
+        || style.box_shadow().is_some()
+        || !style.box_shadows().is_empty()
+        || style.backdrop_blur().is_some()
+        || !style.text_shadows().is_empty()
+        || !style.transform().is_identity()
     {
         return Err(());
     }
@@ -1540,7 +1540,7 @@ pub(crate) fn client_ink_bounds(
     for (fragment, _) in artifact.text_fragments.get(index).into_iter().flatten() {
         bounds = union_rect(bounds, *fragment);
     }
-    let margin = 16f32.max(style.font_size) + 2.0 * style.outline_width.max(0.0);
+    let margin = 16f32.max(style.font_size) + 2.0 * style.outline_width().max(0.0);
     if !margin.is_finite() || !bounds.x.is_finite() || !bounds.y.is_finite() {
         return Err(());
     }
@@ -1959,10 +1959,10 @@ fn paint_diff_clients_inner(
                 | ComponentKind::TextInput { .. }
         ) || b
             .style
-            .background_image
+            .background_image()
             .as_deref()
             .is_some_and(|value| value.contains("url("))
-            || b.style.custom_properties.as_ref().is_some_and(has_url)
+            || b.style.custom_properties().as_ref().is_some_and(has_url)
     };
     let get = |v: &[bool], i: usize| v.get(i).copied().unwrap_or(false);
     // The build already compared these inputs and outputs per node against
@@ -2297,7 +2297,7 @@ fn paint_diff_clients_inner(
         let node = &artifact.nodes[index];
         if node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key(w3cos_dom::css_style::RESIZE_PROPERTY)
@@ -2340,37 +2340,37 @@ fn paint_diff_clients_inner(
                     node.kind,
                     ComponentKind::Column | ComponentKind::Row | ComponentKind::Box
                 ) && !inline_level(style.display)
-                    && style.border_width == 0.0
+                    && style.border_width() == 0.0
                     && [
-                        style.border_top_width,
-                        style.border_right_width,
-                        style.border_bottom_width,
-                        style.border_left_width,
+                        style.border_top_width(),
+                        style.border_right_width(),
+                        style.border_bottom_width(),
+                        style.border_left_width(),
                     ]
                     .iter()
                     .all(|width| width.is_none_or(|width| width == 0.0))
-                    && style.outline_width == 0.0
-                    && style.overflow == w3cos_std::style::Overflow::Visible
-                    && style.clip.is_none()
-                    && style.backdrop_blur.is_none()
-                    && style.transform.is_identity();
+                    && style.outline_width() == 0.0
+                    && style.overflow() == w3cos_std::style::Overflow::Visible
+                    && style.clip().is_none()
+                    && style.backdrop_blur().is_none()
+                    && style.transform().is_identity();
                 // A text run's own background paints inside its own
                 // fragments, which it compares on its own.
                 (matches!(node.kind, ComponentKind::Text { .. })
                     || (paints_nothing_itself && style.background.a == 0))
-                    && style.background_image.as_deref().is_none_or(|value| {
+                    && style.background_image().as_deref().is_none_or(|value| {
                         value.split(',').all(|layer| {
                             let layer = layer.trim();
                             layer.is_empty() || layer.eq_ignore_ascii_case("none")
                         })
                     })
-                    && style.box_shadow.is_none()
-                    && style.box_shadows.is_empty()
+                    && style.box_shadow().is_none()
+                    && style.box_shadows().is_empty()
                     && style.opacity >= 1.0
-                    && style.filter.is_none()
+                    && style.filter().is_none()
                     // Text-run and font bookkeeping is the client's own;
                     // anything that paints (or reads) across clients is not.
-                    && style.custom_properties.as_ref().is_none_or(|properties| {
+                    && style.custom_properties().as_ref().is_none_or(|properties| {
                         if memo != 0 {
                             let own = properties.memo_flag(PROPERTY_MEMO_CLIENT_ONLY, client_only_names);
                             w3cos_dom::verify_hit!("W3COS_PAINT_PROPERTY_MEMO");
@@ -2794,7 +2794,7 @@ fn moved_by(
         // Gradients sit in the box's own positioning area and move with it;
         // fixed backgrounds read the viewport.
         || b.style
-            .background_attachment
+            .background_attachment()
             .as_deref()
             .is_some_and(|value| value.contains("fixed"))
         || viewport_attached(index)
@@ -3332,32 +3332,33 @@ fn hash_paint_style(style: &Style, hasher: &mut impl Hasher) {
     let pair = |a: f32, b: f32| u64::from(a.to_bits()) | (u64::from(b.to_bits()) << 32);
     let overflow = |value: Option<w3cos_std::style::Overflow>| value.map_or(0, |v| v as u64 + 1);
     hasher.write_u64(color(style.background) | (color(style.color) << 32));
-    hasher.write_u64(color(style.border_color) | (color(style.outline_color) << 32));
-    hasher.write_u64(pair(style.font_size, style.border_radius));
-    hasher.write_u64(pair(style.border_width, style.line_height));
-    hasher.write_u64(pair(style.letter_spacing, style.word_spacing));
-    hasher
-        .write_u64(u64::from(style.outline_width.to_bits()) | (u64::from(style.font_weight) << 32));
-    let flags = style.visibility as u64
-        | (style.overflow as u64) << 4
-        | overflow(style.overflow_x) << 8
-        | overflow(style.overflow_y) << 12
-        | (style.contain as u64) << 16
-        | (style.text_align as u64) << 20
-        | (style.white_space as u64) << 24
-        | (style.text_decoration as u64) << 28
-        | (style.outline_style as u64) << 32
+    hasher.write_u64(color(style.border_color()) | (color(style.outline_color()) << 32));
+    hasher.write_u64(pair(style.font_size, style.border_radius()));
+    hasher.write_u64(pair(style.border_width(), style.line_height));
+    hasher.write_u64(pair(style.letter_spacing(), style.word_spacing()));
+    hasher.write_u64(
+        u64::from(style.outline_width().to_bits()) | (u64::from(style.font_weight) << 32),
+    );
+    let flags = style.visibility() as u64
+        | (style.overflow() as u64) << 4
+        | overflow(style.overflow_x()) << 8
+        | overflow(style.overflow_y()) << 12
+        | (style.contain() as u64) << 16
+        | (style.text_align() as u64) << 20
+        | (style.white_space() as u64) << 24
+        | (style.text_decoration() as u64) << 28
+        | (style.outline_style() as u64) << 32
         | u64::from(style.has_box_shadow()) << 40
-        | u64::from(style.backdrop_blur.is_some()) << 41
-        | u64::from(style.will_change.transform) << 42
-        | u64::from(style.will_change.opacity) << 43
-        | u64::from(style.will_change.filter) << 44
-        | u64::from(style.will_change.scroll_position) << 45;
+        | u64::from(style.backdrop_blur().is_some()) << 41
+        | u64::from(style.will_change().transform) << 42
+        | u64::from(style.will_change().opacity) << 43
+        | u64::from(style.will_change().filter) << 44
+        | u64::from(style.will_change().scroll_position) << 45;
     hasher.write_u64(flags);
-    hasher.write_usize(style.text_shadows.len());
+    hasher.write_usize(style.text_shadows().len());
     style.font_family.hash(hasher);
-    style.filter.hash(hasher);
-    style.background_image.hash(hasher);
+    style.filter().hash(hasher);
+    style.background_image().hash(hasher);
 }
 
 pub fn layer_scroll_translation(
@@ -3447,19 +3448,22 @@ mod tests {
             hash_paint_style(style, &mut hash);
             hash.finish()
         };
-        let base = Style {
-            outline_width: 4.0,
-            outline_style: w3cos_std::style::OutlineStyle::Solid,
-            outline_color: w3cos_std::Color::rgb(128, 0, 128),
-            ..Style::default()
+        let base = {
+            let mut __style = Style::default();
+            __style.set_outline_width(4.0);
+            __style.set_outline_style(w3cos_std::style::OutlineStyle::Solid);
+            __style.set_outline_color(w3cos_std::Color::rgb(128, 0, 128));
+            __style
         };
-        let recolored = Style {
-            outline_color: w3cos_std::Color::BLACK,
-            ..base.clone()
+        let recolored = {
+            let mut __style = base.clone();
+            __style.set_outline_color(w3cos_std::Color::BLACK);
+            __style
         };
-        let dashed = Style {
-            outline_style: w3cos_std::style::OutlineStyle::Dashed,
-            ..base.clone()
+        let dashed = {
+            let mut __style = base.clone();
+            __style.set_outline_style(w3cos_std::style::OutlineStyle::Dashed);
+            __style
         };
         assert_ne!(fingerprint(&base), fingerprint(&recolored));
         assert_ne!(fingerprint(&base), fingerprint(&dashed));
@@ -3482,7 +3486,7 @@ mod tests {
             sticky_counter_signal: None,
         };
         let mut scroll_style = Style::default();
-        scroll_style.overflow = Overflow::Scroll;
+        scroll_style.set_overflow(Overflow::Scroll);
         let scroll = PaintNode {
             kind: ComponentKind::Column,
             style: scroll_style.into(),
@@ -3491,7 +3495,7 @@ mod tests {
         };
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 4.0;
+        child_style.transform_mut().translate_y = 4.0;
         let child = PaintNode {
             kind: ComponentKind::Text {
                 content: "row".into(),
@@ -3518,7 +3522,7 @@ mod tests {
         let build = |y: f32, shadow: bool| {
             let mut moved = Style::default();
             if shadow {
-                moved.filter = Some("blur(2px)".into());
+                moved.set_filter(Some("blur(2px)".into()));
             }
             PaintArtifact::build(
                 [node(Style::default(), None), node(moved, Some(0))],
@@ -3589,7 +3593,7 @@ mod tests {
         positioned_style.position = Position::Absolute;
         let mut float_style = Style::default();
         float_style.float = Float::Left;
-        float_style.overflow = Overflow::Scroll;
+        float_style.set_overflow(Overflow::Scroll);
         let artifact = PaintArtifact::build(
             [
                 PaintNode {
@@ -3855,10 +3859,10 @@ mod tests {
         note(&mut tree, first);
 
         let mut dirty_style = Style::default();
-        dirty_style.overflow = Overflow::Scroll;
+        dirty_style.set_overflow(Overflow::Scroll);
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 4.0;
+        child_style.transform_mut().translate_y = 4.0;
         let dirty = PaintArtifact::build(
             [
                 PaintNode {
@@ -3941,7 +3945,7 @@ mod tests {
         let mut child_style = Style::default();
         child_style.background = w3cos_std::color::Color::rgb(255, 0, 0);
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 1.0;
+        child_style.transform_mut().translate_y = 1.0;
         PaintArtifact::build(
             [
                 PaintNode {

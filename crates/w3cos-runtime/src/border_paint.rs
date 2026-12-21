@@ -20,7 +20,7 @@ struct BorderBand {
 
 pub(crate) fn is_three_dimensional(style: &Style, side: usize) -> bool {
     matches!(
-        style.border_styles[side],
+        style.border_styles()[side],
         Some(
             BorderLineStyle::Groove
                 | BorderLineStyle::Ridge
@@ -88,7 +88,7 @@ fn border_bands(
     // before transforms. Keep layout and rounded/collapsed geometry separate.
     // Original browser command logs retain fractional table layout widths but
     // paint these outer edges at integer coordinates.
-    let rect = if !style.border_collapse
+    let rect = if !style.border_collapse()
         && style
             .border_corner_radii()
             .iter()
@@ -120,7 +120,7 @@ fn border_bands(
     let outer = corners([0.0; 4]);
     let inner = corners(widths);
     let next = (side + 1) % 4;
-    let full = if style.border_collapse && style.display == w3cos_std::style::Display::TableCell {
+    let full = if style.border_collapse() && style.display == w3cos_std::style::Display::TableCell {
         let edge = crate::paint_artifact::border_edge_paint_rects(style, rect, widths)[side];
         // Collapsed table ink uses pixel-snapped edges, unlike the fractional
         // layout grid. Snap endpoints, not the width in isolation, so adjacent
@@ -149,7 +149,10 @@ fn border_bands(
             }]
         };
     }
-    let line_style = match (style.border_collapse, style.border_styles[side].unwrap()) {
+    let line_style = match (
+        style.border_collapse(),
+        style.border_styles()[side].unwrap(),
+    ) {
         (true, BorderLineStyle::Inset) => BorderLineStyle::Ridge,
         (true, BorderLineStyle::Outset) => BorderLineStyle::Groove,
         (_, line_style) => line_style,
@@ -170,7 +173,7 @@ fn border_bands(
             | w3cos_std::style::Display::TableCell
             | w3cos_std::style::Display::TableCaption
     );
-    let base = if !table_display && style.border_current_color.is_some_and(|mask| mask[side]) {
+    let base = if !table_display && style.border_current_color().is_some_and(|mask| mask[side]) {
         Color::rgb(238, 238, 238)
     } else {
         colors[side]
@@ -257,7 +260,7 @@ pub(crate) fn three_dimensional_layers(
     widths: [f32; 4],
     colors: [Color; 4],
 ) -> Vec<BorderLayer> {
-    if style.border_collapse && style.display == w3cos_std::style::Display::TableCell {
+    if style.border_collapse() && style.display == w3cos_std::style::Display::TableCell {
         // Each collapsed grid edge is an independent filled rectangle. Its
         // shadow belongs to that edge, not to a shared light/shadow ring:
         // otherwise a losing perpendicular shadow can darken winning ink.
@@ -340,11 +343,12 @@ mod tests {
             BorderLineStyle::Groove,
             BorderLineStyle::Ridge,
         ] {
-            let style = Style {
-                border_collapse: true,
-                display: w3cos_std::style::Display::TableCell,
-                border_styles: [Some(line); 4],
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.set_border_collapse(true);
+                __style.display = w3cos_std::style::Display::TableCell;
+                __style.set_border_styles([Some(line); 4]);
+                __style
             };
             for side in 0..4 {
                 let bands = border_bands(&style, rect, [10.0; 4], [Color::rgb(0, 128, 0); 4], side);
@@ -359,9 +363,10 @@ mod tests {
 
     #[test]
     fn separate_three_dimensional_border_uses_browser_light_color() {
-        let style = Style {
-            border_styles: [Some(BorderLineStyle::Groove); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_styles([Some(BorderLineStyle::Groove); 4]);
+            __style
         };
         let rect = LayoutRect {
             x: 20.0,
@@ -390,21 +395,23 @@ mod tests {
             w3cos_std::style::Display::InlineTable,
             w3cos_std::style::Display::TableCell,
         ] {
-            let style = Style {
-                display,
-                border_current_color: Some([true; 4]),
-                border_styles: [Some(BorderLineStyle::Outset); 4],
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_current_color(Some([true; 4]));
+                __style.set_border_styles([Some(BorderLineStyle::Outset); 4]);
+                __style
             };
             let top = border_bands(&style, rect, [1.0; 4], [Color::BLACK; 4], 0);
             let right = border_bands(&style, rect, [1.0; 4], [Color::BLACK; 4], 1);
             assert_eq!(top[0].color, Color::rgb(168, 168, 168));
             assert_eq!(right.last().unwrap().color, Color::rgb(84, 84, 84));
         }
-        let style = Style {
-            border_current_color: Some([true; 4]),
-            border_styles: [Some(BorderLineStyle::Outset); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_current_color(Some([true; 4]));
+            __style.set_border_styles([Some(BorderLineStyle::Outset); 4]);
+            __style
         };
         assert_eq!(
             border_bands(&style, rect, [10.0; 4], [Color::BLACK; 4], 0)[0].color,
@@ -414,11 +421,12 @@ mod tests {
 
     #[test]
     fn collapsed_layers_keep_each_edges_shading_together() {
-        let style = Style {
-            border_collapse: true,
-            display: w3cos_std::style::Display::TableCell,
-            border_styles: [Some(BorderLineStyle::Groove); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_collapse(true);
+            __style.display = w3cos_std::style::Display::TableCell;
+            __style.set_border_styles([Some(BorderLineStyle::Groove); 4]);
+            __style
         };
         let rect = LayoutRect {
             x: 43.0,
@@ -445,11 +453,12 @@ mod tests {
 
     #[test]
     fn collapsed_three_dimensional_band_snaps_shared_edge_pixels() {
-        let style = Style {
-            border_collapse: true,
-            display: w3cos_std::style::Display::TableCell,
-            border_styles: [Some(BorderLineStyle::Groove); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_collapse(true);
+            __style.display = w3cos_std::style::Display::TableCell;
+            __style.set_border_styles([Some(BorderLineStyle::Groove); 4]);
+            __style
         };
         let rect = LayoutRect {
             x: 43.0,
@@ -471,11 +480,12 @@ mod tests {
 
     #[test]
     fn collapsed_three_dimensional_band_uses_shared_edge_geometry() {
-        let style = Style {
-            border_collapse: true,
-            display: w3cos_std::style::Display::TableCell,
-            border_styles: [Some(BorderLineStyle::Groove); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_collapse(true);
+            __style.display = w3cos_std::style::Display::TableCell;
+            __style.set_border_styles([Some(BorderLineStyle::Groove); 4]);
+            __style
         };
         let rect = LayoutRect {
             x: 20.0,
@@ -503,15 +513,17 @@ mod tests {
             (BorderLineStyle::Outset, BorderLineStyle::Groove),
             (BorderLineStyle::Inset, BorderLineStyle::Ridge),
         ] {
-            let style = Style {
-                border_collapse: true,
-                display: w3cos_std::style::Display::TableCell,
-                border_styles: [Some(authored); 4],
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.set_border_collapse(true);
+                __style.display = w3cos_std::style::Display::TableCell;
+                __style.set_border_styles([Some(authored); 4]);
+                __style
             };
-            let expected_style = Style {
-                border_styles: [Some(effective); 4],
-                ..style.clone()
+            let expected_style = {
+                let mut __style = style.clone();
+                __style.set_border_styles([Some(effective); 4]);
+                __style
             };
             for side in 0..4 {
                 let actual =

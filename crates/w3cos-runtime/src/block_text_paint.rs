@@ -74,11 +74,11 @@ pub(crate) fn replay<'a>(
             // Layout already applied text-align / text-align-last into the
             // piece rect; paint must not align again (multicol continuous
             // flow + text-align-last-015).
-            if piece_style.white_space == w3cos_std::style::WhiteSpace::Normal {
-                piece_style.white_space = w3cos_std::style::WhiteSpace::NoWrap;
+            if piece_style.white_space() == w3cos_std::style::WhiteSpace::Normal {
+                piece_style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
             }
-            piece_style.text_align = w3cos_std::style::TextAlign::Start;
-            if let Some(properties) = piece_style.custom_properties.as_mut() {
+            piece_style.set_text_align(w3cos_std::style::TextAlign::Start);
+            if let Some(properties) = piece_style.custom_properties_mut().as_mut() {
                 properties.remove("--w3cos-internal-text-align-last");
                 properties.remove("--w3cos-internal-text-justify");
             }
@@ -91,22 +91,22 @@ pub(crate) fn replay<'a>(
                 // glyphs inside that box a second time.
                 piece_style.display = Display::Inline;
                 piece_style.padding = w3cos_std::style::Edges::ZERO;
-                piece_style.border_width = 0.0;
-                piece_style.border_top_width = None;
-                piece_style.border_right_width = None;
-                piece_style.border_bottom_width = None;
-                piece_style.border_left_width = None;
+                piece_style.set_border_width(0.0);
+                piece_style.set_border_top_width(None);
+                piece_style.set_border_right_width(None);
+                piece_style.set_border_bottom_width(None);
+                piece_style.set_border_left_width(None);
             }
-            if let Some(properties) = piece_style.custom_properties.as_mut() {
+            if let Some(properties) = piece_style.custom_properties_mut().as_mut() {
                 properties.remove("--w3cos-internal-float-line-bands");
             }
             if artifact.is_vertical_text(index) {
                 // A piece of a vertical flow was laid out as a horizontal
                 // line in transposed space: paint turns it a quarter turn
                 // clockwise inside its physical rect.
-                piece_style.writing_mode = w3cos_std::style::WritingMode::HorizontalTb;
+                piece_style.set_writing_mode(w3cos_std::style::WritingMode::HorizontalTb);
                 piece_style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(VERTICAL_TEXT.to_string(), String::new());
             }
@@ -135,7 +135,7 @@ pub(crate) fn replay<'a>(
             && key.last().is_some_and(|level| level.0 == 1);
         if split {
             let mut decoration = style.clone();
-            decoration.outline_width = 0.0;
+            decoration.set_outline_width(0.0);
             output.push(ReplayNode {
                 piece: None,
                 index,
@@ -145,16 +145,16 @@ pub(crate) fn replay<'a>(
             });
             let mut text = style.clone();
             text.background = w3cos_std::Color::TRANSPARENT;
-            text.background_image = None;
-            text.box_shadow = None;
-            text.box_shadows.clear();
-            text.backdrop_blur = None;
+            text.set_background_image(None);
+            text.set_box_shadow(None);
+            text.box_shadows_mut().clear();
+            text.set_backdrop_blur(None);
             // Widths remain: text inset and background origin use the box.
-            text.border_color = w3cos_std::Color::TRANSPARENT;
-            text.border_top_color = Some(w3cos_std::Color::TRANSPARENT);
-            text.border_right_color = Some(w3cos_std::Color::TRANSPARENT);
-            text.border_bottom_color = Some(w3cos_std::Color::TRANSPARENT);
-            text.border_left_color = Some(w3cos_std::Color::TRANSPARENT);
+            text.set_border_color(w3cos_std::Color::TRANSPARENT);
+            text.set_border_top_color(Some(w3cos_std::Color::TRANSPARENT));
+            text.set_border_right_color(Some(w3cos_std::Color::TRANSPARENT));
+            text.set_border_bottom_color(Some(w3cos_std::Color::TRANSPARENT));
+            text.set_border_left_color(Some(w3cos_std::Color::TRANSPARENT));
             key.last_mut().unwrap().0 = 3;
             foregrounds.push((
                 key,
@@ -197,9 +197,10 @@ mod tests {
 
     #[test]
     fn broken_text_paints_its_pieces_in_place() {
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -276,7 +277,7 @@ mod tests {
                     ComponentKind::Text { content } => content.clone(),
                     _ => String::new(),
                 };
-                (n.index, content, n.rect.x, n.rect.y, n.style.white_space)
+                (n.index, content, n.rect.x, n.rect.y, n.style.white_space())
             })
             .collect();
         use w3cos_std::style::WhiteSpace::{NoWrap, Normal};

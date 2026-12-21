@@ -283,7 +283,7 @@ fn generic_serif_typeface(style: &Style) -> Option<Typeface> {
 fn generic_serif_base_typeface(style: &Style) -> Option<Typeface> {
     let Some(families) = style.font_family.as_deref() else {
         return style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties
@@ -346,11 +346,14 @@ fn generic_serif_base_typeface(style: &Style) -> Option<Typeface> {
             })
         };
     if unresolved
-        && style.custom_properties.as_ref().is_some_and(|properties| {
-            properties
-                .get(w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY)
-                .is_some_and(|value| value == "1")
-        })
+        && style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties
+                    .get(w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY)
+                    .is_some_and(|value| value == "1")
+            })
     {
         return language_generic_typeface(style, "standard")
             .or_else(|| HTML_STANDARD_TYPEFACE.with(Clone::clone));
@@ -377,7 +380,7 @@ fn language_generic_typeface(style: &Style, generic: &str) -> Option<Typeface> {
             _ => return None,
         };
         let language = style
-            .custom_properties
+            .custom_properties()
             .as_ref()?
             .get(w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY)?;
         let family = browser_font_defaults::family(language, generic)?;
@@ -551,7 +554,7 @@ pub(crate) fn resolved_text_font_geometry(
     style: &Style,
 ) -> Option<ResolvedFontGeometry> {
     let primary = resolved_font_geometry(style)?;
-    if !style.line_height_is_normal || text.is_empty() {
+    if !style.line_height_is_normal() || text.is_empty() {
         return Some(primary);
     }
     Some(with_text_typeface(text, style, |face| {
@@ -2401,7 +2404,7 @@ const ANONYMOUS_BLOCK_LINE: &str = "--w3cos-internal-anonymous-block-line";
 
 fn style_is_line_row(style: &Style) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key(ANONYMOUS_BLOCK_LINE))
 }
@@ -2721,8 +2724,8 @@ fn paint_display_list_with_suppressed_effects(
         // Automatic multicol principals use the balanced physical height;
         // their descendants retain source flow coordinates for fragmentation.
         let rect = if matches!(style.height, w3cos_std::style::Dimension::Auto)
-            && (style.column_count.is_some()
-                || !matches!(style.column_width, w3cos_std::style::Dimension::Auto))
+            && (style.column_count().is_some()
+                || !matches!(style.column_width(), w3cos_std::style::Dimension::Auto))
         {
             frame
                 .artifact
@@ -2851,7 +2854,7 @@ fn paint_display_list_with_suppressed_effects(
             let clips = clip_path(frame.artifact, idx, !bake_compositor_props);
             let local_filter = frame.artifact.is_none().then(|| {
                 style
-                    .filter
+                    .filter()
                     .as_deref()
                     .and_then(parse_css_filter)
                     .and_then(|chain| skia_filter_chain(&chain))
@@ -2862,9 +2865,12 @@ fn paint_display_list_with_suppressed_effects(
                     })
             });
             let passive_split_inline = style.display == Display::Flex
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-split-inline-fragment")
-                });
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-split-inline-fragment")
+                    });
             let normalized_style = (frame.artifact.is_some()
                 && (style.opacity < 0.999
                     || grouped_backgrounds.contains(&idx)
@@ -2894,7 +2900,7 @@ fn paint_display_list_with_suppressed_effects(
                 kind,
                 normalized_style.as_ref().unwrap_or(style),
             );
-            let normal_plain_white_background = style.line_height_is_normal
+            let normal_plain_white_background = style.line_height_is_normal()
                 && style.background.r == 255
                 && style.background.g == 255
                 && style.background.b == 255
@@ -2902,11 +2908,11 @@ fn paint_display_list_with_suppressed_effects(
                 && style.padding_lengths().right == 0.0
                 && style.padding_lengths().bottom == 0.0
                 && style.padding_lengths().left == 0.0
-                && style.border_width == 0.0
-                && style.border_top_width.unwrap_or(0.0) == 0.0
-                && style.border_right_width.unwrap_or(0.0) == 0.0
-                && style.border_bottom_width.unwrap_or(0.0) == 0.0
-                && style.border_left_width.unwrap_or(0.0) == 0.0;
+                && style.border_width() == 0.0
+                && style.border_top_width().unwrap_or(0.0) == 0.0
+                && style.border_right_width().unwrap_or(0.0) == 0.0
+                && style.border_bottom_width().unwrap_or(0.0) == 0.0
+                && style.border_left_width().unwrap_or(0.0) == 0.0;
             let extra_inline_background_rects = if style.display == Display::Inline
                 && style.background.a > 0
                 && matches!(kind, ComponentKind::Row | ComponentKind::Box)
@@ -2929,27 +2935,27 @@ fn paint_display_list_with_suppressed_effects(
                                     }
                                     let ancestor = artifact.nodes.get(candidate)?;
                                     if ancestor.style.background.a > 0
-                                        || ancestor.style.background_image.is_some()
+                                        || ancestor.style.background_image().is_some()
                                         || ancestor.style.padding_lengths().top > 0.0
                                         || ancestor.style.padding_lengths().right > 0.0
                                         || ancestor.style.padding_lengths().bottom > 0.0
                                         || ancestor.style.padding_lengths().left > 0.0
-                                        || ancestor.style.border_width > 0.0
+                                        || ancestor.style.border_width() > 0.0
                                         || ancestor
                                             .style
-                                            .border_top_width
+                                            .border_top_width()
                                             .is_some_and(|width| width > 0.0)
                                         || ancestor
                                             .style
-                                            .border_right_width
+                                            .border_right_width()
                                             .is_some_and(|width| width > 0.0)
                                         || ancestor
                                             .style
-                                            .border_bottom_width
+                                            .border_bottom_width()
                                             .is_some_and(|width| width > 0.0)
                                         || ancestor
                                             .style
-                                            .border_left_width
+                                            .border_left_width()
                                             .is_some_and(|width| width > 0.0)
                                     {
                                         under_decorated = true;
@@ -3028,19 +3034,22 @@ fn paint_display_list_with_suppressed_effects(
                     let node = artifact.nodes.get(index)?;
                     if matches!(node.style.display, Display::Inline | Display::Contents) {
                         let padding = node.style.padding_lengths();
-                        let has_edge = node.style.border_width > 0.0
-                            || node.style.border_top_width.is_some_and(|width| width > 0.0)
+                        let has_edge = node.style.border_width() > 0.0
                             || node
                                 .style
-                                .border_right_width
+                                .border_top_width()
                                 .is_some_and(|width| width > 0.0)
                             || node
                                 .style
-                                .border_bottom_width
+                                .border_right_width()
                                 .is_some_and(|width| width > 0.0)
                             || node
                                 .style
-                                .border_left_width
+                                .border_bottom_width()
+                                .is_some_and(|width| width > 0.0)
+                            || node
+                                .style
+                                .border_left_width()
                                 .is_some_and(|width| width > 0.0)
                             || [padding.top, padding.right, padding.bottom, padding.left]
                                 .into_iter()
@@ -3147,7 +3156,7 @@ fn paint_display_list_with_suppressed_effects(
                     let artifact = frame.artifact.expect("groups require retained nodes");
                     let origin = artifact.rect_by_index[idx].expect("group has layout");
                     let first_line_font_box = style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|p| p.get("--w3cos-internal-inline-background-group"))
                         .filter(|source| *source == "first-line")
@@ -3186,7 +3195,7 @@ fn paint_display_list_with_suppressed_effects(
                         background_style.opacity = 1.0;
                         if plain_inline_background(&background_style)
                             && background_style
-                                .background_image
+                                .background_image()
                                 .as_deref()
                                 .is_none_or(|image| image.trim().eq_ignore_ascii_case("none"))
                             && let Some((y, height)) = first_line_font_box
@@ -3194,7 +3203,7 @@ fn paint_display_list_with_suppressed_effects(
                             // A first-line pseudo owns one principal font box. A
                             // larger descendant's ink does not enlarge that source.
                             background_style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(
                                     "--w3cos-internal-inline-background-font-box".into(),
@@ -4442,7 +4451,7 @@ fn plan_damage_blit(
         .as_ref()
         .is_some_and(|style| {
             style
-                .background_image
+                .background_image()
                 .as_deref()
                 .is_some_and(|image| image.trim() != "none")
         })
@@ -4558,23 +4567,23 @@ fn plan_damage_blit(
         let style = artifact.nodes[index].style.as_style();
         if style.opacity < 1.0
             || style
-                .filter
+                .filter()
                 .as_deref()
                 .is_some_and(|filter| filter.trim() != "none")
-            || !style.transform.is_identity()
-            || style.backdrop_blur.is_some()
-            || style.box_shadow.is_some()
-            || !style.box_shadows.is_empty()
+            || !style.transform().is_identity()
+            || style.backdrop_blur().is_some()
+            || style.box_shadow().is_some()
+            || !style.box_shadows().is_empty()
             || style
-                .background_image
+                .background_image()
                 .as_deref()
                 .is_some_and(|image| image.trim() != "none")
-            || style.border_radius != 0.0
+            || style.border_radius() != 0.0
             || [
-                style.border_top_left_radius,
-                style.border_top_right_radius,
-                style.border_bottom_right_radius,
-                style.border_bottom_left_radius,
+                style.border_top_left_radius(),
+                style.border_top_right_radius(),
+                style.border_bottom_right_radius(),
+                style.border_bottom_left_radius(),
             ]
             .iter()
             .any(|radius| radius.is_some_and(|radius| radius != 0.0))
@@ -4582,9 +4591,9 @@ fn plan_damage_blit(
             return Err("ancestor paint is not one solid colour");
         }
         let scrolls = [
-            style.overflow,
-            style.overflow_x.unwrap_or(style.overflow),
-            style.overflow_y.unwrap_or(style.overflow),
+            style.overflow(),
+            style.overflow_x().unwrap_or(style.overflow()),
+            style.overflow_y().unwrap_or(style.overflow()),
         ]
         .iter()
         .any(|overflow| matches!(overflow, Overflow::Scroll | Overflow::Auto));
@@ -4592,17 +4601,17 @@ fn plan_damage_blit(
             return Err("ancestor scroll container (scrollbars)");
         }
         let paints = style.background.a > 0
-            || style.border_width > 0.0
+            || style.border_width() > 0.0
             || [
-                style.border_top_width,
-                style.border_right_width,
-                style.border_bottom_width,
-                style.border_left_width,
+                style.border_top_width(),
+                style.border_right_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
             ]
             .iter()
             .any(|width| width.is_some_and(|width| width > 0.0))
-            || style.clip.is_some()
-            || !matches!(style.overflow, Overflow::Visible);
+            || style.clip().is_some()
+            || !matches!(style.overflow(), Overflow::Visible);
         if !paints {
             continue;
         }
@@ -4612,10 +4621,10 @@ fn plan_damage_blit(
         let Some(Ok(translation)) = placed(index) else {
             return Err("painting ancestor not placeable");
         };
-        let left = style.border_left_width.unwrap_or(style.border_width);
-        let top = style.border_top_width.unwrap_or(style.border_width);
-        let right = style.border_right_width.unwrap_or(style.border_width);
-        let bottom = style.border_bottom_width.unwrap_or(style.border_width);
+        let left = style.border_left_width().unwrap_or(style.border_width());
+        let top = style.border_top_width().unwrap_or(style.border_width());
+        let right = style.border_right_width().unwrap_or(style.border_width());
+        let bottom = style.border_bottom_width().unwrap_or(style.border_width());
         let padding_box = LayoutRect {
             x: rect.x + left,
             y: rect.y + top,
@@ -5474,7 +5483,7 @@ fn paint_canvas_background_image(
 ) {
     let Some(style) = artifact
         .and_then(|artifact| artifact.canvas_background_style.as_ref())
-        .filter(|style| style.background_image.is_some())
+        .filter(|style| style.background_image().is_some())
     else {
         return;
     };
@@ -5724,7 +5733,7 @@ fn scan_inline_background_groups(
         };
         let Some(source) = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-inline-background-group"))
         else {
@@ -5750,11 +5759,11 @@ fn plain_inline_background(style: &Style) -> bool {
         && style.padding_lengths().top == 0.0
         && style.padding_lengths().bottom == 0.0
         // Horizontal padding changes the inline's width, not its em height.
-        && style.border_width == 0.0
-        && style.border_top_width.unwrap_or(0.0) == 0.0
-        && style.border_right_width.unwrap_or(0.0) == 0.0
-        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-        && style.border_left_width.unwrap_or(0.0) == 0.0
+        && style.border_width() == 0.0
+        && style.border_top_width().unwrap_or(0.0) == 0.0
+        && style.border_right_width().unwrap_or(0.0) == 0.0
+        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+        && style.border_left_width().unwrap_or(0.0) == 0.0
 }
 
 /// A preserved terminal break closes the text fragment, but an inline's
@@ -5769,7 +5778,7 @@ fn terminal_inline_padding_fragment(
     let node = artifact.nodes.get(index)?;
     if node.style.display != Display::Inline
         || !plain_inline_background(&node.style)
-        || node.style.direction != TextDirection::Ltr
+        || node.style.direction() != TextDirection::Ltr
         || node.style.padding_lengths().right <= 0.0
         || !matches!(node.kind, ComponentKind::Row | ComponentKind::Box)
     {
@@ -5792,9 +5801,9 @@ fn terminal_inline_padding_fragment(
     let ComponentKind::Text { content } = &last.kind else {
         return None;
     };
-    let prepared = text_layout::prepare_text_for_white_space(content, last.style.white_space);
+    let prepared = text_layout::prepare_text_for_white_space(content, last.style.white_space());
     if !matches!(
-        last.style.white_space,
+        last.style.white_space(),
         WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
     ) || !content.ends_with(['\n', '\r', '\u{2028}'])
         || prepared
@@ -5810,7 +5819,7 @@ fn terminal_inline_padding_fragment(
             let ComponentKind::Text { content } = &child.kind else {
                 return true;
             };
-            text_layout::prepare_text_for_white_space(content, child.style.white_space)
+            text_layout::prepare_text_for_white_space(content, child.style.white_space())
                 .contains(['\n', '\u{2028}'])
         })
     {
@@ -5827,8 +5836,8 @@ fn terminal_inline_padding_fragment(
                     + parent.style.padding_lengths().left
                     + parent
                         .style
-                        .border_left_width
-                        .unwrap_or(parent.style.border_width)
+                        .border_left_width()
+                        .unwrap_or(parent.style.border_width())
                     + rect.x
                     - original.x,
                 y: rect.y + crate::layout::inline_style_line_height(&node.style),
@@ -5850,17 +5859,17 @@ fn inline_background_union_rect(
 ) -> LayoutRect {
     let vertical_edges = style.padding_lengths().top
         + style.padding_lengths().bottom
-        + style.border_top_width.unwrap_or(style.border_width)
-        + style.border_bottom_width.unwrap_or(style.border_width);
+        + style.border_top_width().unwrap_or(style.border_width())
+        + style.border_bottom_width().unwrap_or(style.border_width());
     if artifact.is_none()
         || style.display != Display::Inline
         || !matches!(kind, ComponentKind::Row | ComponentKind::Box)
         || (style.background.a == 0
-            && style.border_width == 0.0
-            && style.border_top_width.unwrap_or(0.0) == 0.0
-            && style.border_right_width.unwrap_or(0.0) == 0.0
-            && style.border_bottom_width.unwrap_or(0.0) == 0.0
-            && style.border_left_width.unwrap_or(0.0) == 0.0
+            && style.border_width() == 0.0
+            && style.border_top_width().unwrap_or(0.0) == 0.0
+            && style.border_right_width().unwrap_or(0.0) == 0.0
+            && style.border_bottom_width().unwrap_or(0.0) == 0.0
+            && style.border_left_width().unwrap_or(0.0) == 0.0
             && style.padding_lengths().top == 0.0
             && style.padding_lengths().right == 0.0
             && style.padding_lengths().bottom == 0.0
@@ -5879,11 +5888,11 @@ fn inline_background_union_rect(
         // Multiline principal rectangles still use continuation unioning.
         || (vertical_edges > 0.0
             && (rect.height - crate::layout::inline_font_height(style) - vertical_edges).abs() <= 0.01)
-        || (style.line_height_is_normal
-            && (style.border_top_width.unwrap_or(style.border_width) > 0.0
-                || style.border_left_width.unwrap_or(style.border_width) > 0.0
-                || style.border_right_width.unwrap_or(style.border_width) > 0.0
-                || style.border_bottom_width.unwrap_or(style.border_width) > 0.0
+        || (style.line_height_is_normal()
+            && (style.border_top_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_left_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_right_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_bottom_width().unwrap_or(style.border_width()) > 0.0
                 || style.padding_lengths().top > 0.0
                 || style.padding_lengths().bottom > 0.0))
     {
@@ -5891,10 +5900,10 @@ fn inline_background_union_rect(
     }
     let artifact = artifact.expect("checked above");
     let mut union = rect;
-    let has_inline_border = style.border_top_width.unwrap_or(style.border_width) > 0.0
-        || style.border_right_width.unwrap_or(style.border_width) > 0.0
-        || style.border_bottom_width.unwrap_or(style.border_width) > 0.0
-        || style.border_left_width.unwrap_or(style.border_width) > 0.0;
+    let has_inline_border = style.border_top_width().unwrap_or(style.border_width()) > 0.0
+        || style.border_right_width().unwrap_or(style.border_width()) > 0.0
+        || style.border_bottom_width().unwrap_or(style.border_width()) > 0.0
+        || style.border_left_width().unwrap_or(style.border_width()) > 0.0;
     let decorated_descendant = artifact
         .nodes
         .iter()
@@ -5911,24 +5920,27 @@ fn inline_background_union_rect(
             }
             (is_descendant
                 && (node.style.background.a > 0
-                    || node.style.background_image.is_some()
+                    || node.style.background_image().is_some()
                     || node.style.padding_lengths().top > 0.0
                     || node.style.padding_lengths().right > 0.0
                     || node.style.padding_lengths().bottom > 0.0
                     || node.style.padding_lengths().left > 0.0
-                    || node.style.border_width > 0.0
-                    || node.style.border_top_width.is_some_and(|width| width > 0.0)
+                    || node.style.border_width() > 0.0
                     || node
                         .style
-                        .border_right_width
+                        .border_top_width()
                         .is_some_and(|width| width > 0.0)
                     || node
                         .style
-                        .border_bottom_width
+                        .border_right_width()
                         .is_some_and(|width| width > 0.0)
                     || node
                         .style
-                        .border_left_width
+                        .border_bottom_width()
+                        .is_some_and(|width| width > 0.0)
+                    || node
+                        .style
+                        .border_left_width()
                         .is_some_and(|width| width > 0.0)))
             .then(|| artifact.rect_by_index.get(descendant).copied().flatten())
             .flatten()
@@ -5941,7 +5953,7 @@ fn inline_background_union_rect(
     while let Some(parent_index) = line_parent {
         let parent = artifact.nodes.get(parent_index);
         let is_line_row = parent
-            .and_then(|node| node.style.custom_properties.as_ref())
+            .and_then(|node| node.style.custom_properties().as_ref())
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-anonymous-block-line")
             });
@@ -6020,7 +6032,7 @@ fn inline_background_fragment_width(
     typeface: &Typeface,
     style: &Style,
 ) -> f32 {
-    if style.white_space == w3cos_std::style::WhiteSpace::Pre
+    if style.white_space() == w3cos_std::style::WhiteSpace::Pre
         && content.contains('\t')
         && !content.contains(['\r', '\n', '\u{2028}'])
     {
@@ -6042,11 +6054,14 @@ fn inline_text_is_in_first_strut(text: LayoutRect, line: LayoutRect, strut_heigh
 fn top_aligned_inline(style: &Style) -> bool {
     // Layout already positions this principal em/edge box at the line top.
     // Its decoration must not snap to a parent block or absorb the strut.
-    style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-vertical-align-keyword")
-            .is_some_and(|value| value == "top")
-    })
+    style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-vertical-align-keyword")
+                .is_some_and(|value| value == "top")
+        })
 }
 
 fn render_node_with_line_context(
@@ -6098,7 +6113,7 @@ fn paint_html_auto_control(
     multisample: bool,
 ) -> bool {
     let part = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get("--w3cos-internal-html-control-appearance"));
     let button = match (part, kind) {
@@ -6161,7 +6176,7 @@ fn render_node_with_applied_decorations(
     multisample: bool,
 ) {
     let transform = if bake_compositor_props {
-        style.transform
+        style.transform()
     } else {
         Transform2D::IDENTITY
     };
@@ -6180,12 +6195,12 @@ fn render_node_with_applied_decorations(
     };
     let inline_decoration_line_box = inline_decoration_line_box.map(|mut line| {
         line.y += if bake_compositor_props {
-            style.transform.translate_y
+            style.transform().translate_y
         } else {
             0.0
         };
         line.height *= if bake_compositor_props {
-            style.transform.scale_y
+            style.transform().scale_y
         } else {
             1.0
         };
@@ -6197,7 +6212,7 @@ fn render_node_with_applied_decorations(
         // Explicit line-height has already positioned the font box around
         // the resolved baseline. A taller ancestor strut must not add leading
         // again at paint time (including when the inline has min-height).
-        && style.line_height_is_normal
+        && style.line_height_is_normal()
         && !top_aligned_inline(style)
     {
         inline_decoration_line_box
@@ -6221,20 +6236,20 @@ fn render_node_with_applied_decorations(
             || style.padding_lengths().right > 0.0
             || style.padding_lengths().bottom > 0.0
             || style.padding_lengths().left > 0.0
-            || style.border_width > 0.0
-            || style.border_top_width.is_some_and(|width| width > 0.0)
-            || style.border_right_width.is_some_and(|width| width > 0.0)
-            || style.border_bottom_width.is_some_and(|width| width > 0.0)
-            || style.border_left_width.is_some_and(|width| width > 0.0))
+            || style.border_width() > 0.0
+            || style.border_top_width().is_some_and(|width| width > 0.0)
+            || style.border_right_width().is_some_and(|width| width > 0.0)
+            || style.border_bottom_width().is_some_and(|width| width > 0.0)
+            || style.border_left_width().is_some_and(|width| width > 0.0))
     {
         let vertical_edges = style.padding_lengths().top
             + style.padding_lengths().bottom
-            + style.border_top_width.unwrap_or(style.border_width)
-            + style.border_bottom_width.unwrap_or(style.border_width);
-        let normal_side_only_border = style.line_height_is_normal
+            + style.border_top_width().unwrap_or(style.border_width())
+            + style.border_bottom_width().unwrap_or(style.border_width());
+        let normal_side_only_border = style.line_height_is_normal()
             && vertical_edges == 0.0
-            && (style.border_left_width.unwrap_or(style.border_width) > 0.0
-                || style.border_right_width.unwrap_or(style.border_width) > 0.0);
+            && (style.border_left_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_right_width().unwrap_or(style.border_width()) > 0.0);
         // The authored inline's computed line-height can be smaller than the
         // actual line box when a nested fragment contributes half-leading.
         // Paint decorations against that line box so borders/backgrounds
@@ -6246,11 +6261,14 @@ fn render_node_with_applied_decorations(
             .map(|context| context.line_box.height + vertical_edges)
             .filter(|height| height.is_finite() && *height > 0.0)
             .unwrap_or(rect.height.max(authored_line_height));
-        let split_inline_edge = style.custom_properties.as_ref().is_some_and(|properties| {
-            properties.contains_key("--w3cos-internal-split-inline-edge")
-        });
+        let split_inline_edge = style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-split-inline-edge")
+            });
         let empty_split_inline_edge = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-split-inline-edge"))
             .is_some_and(|value| value == "empty");
@@ -6273,7 +6291,7 @@ fn render_node_with_applied_decorations(
             // same device-pixel border origin. Empty inlines keep the existing
             // rounding rule; their em box is not a non-empty fragment.
             y: (split_inline_edge
-                || (style.line_height_is_normal
+                || (style.line_height_is_normal()
                     && !top_aligned_inline
                     && vertical_edges > 0.0
                     && inline_has_content))
@@ -6288,10 +6306,13 @@ fn render_node_with_applied_decorations(
             // The measured non-empty fragment already includes its painted
             // height; the font-size fallback would add an extra border row.
             height: if centered.height <= 0.0
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-scroll-marker-origin")
-                        || properties.contains_key("--w3cos-internal-size-containment")
-                }) {
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-scroll-marker-origin")
+                            || properties.contains_key("--w3cos-internal-size-containment")
+                    }) {
                 0.0
             } else if plain_background
                 || top_aligned_inline
@@ -6342,8 +6363,8 @@ fn render_node_with_applied_decorations(
             &paint,
         );
     }
-    if let Some(sigma) = style.backdrop_blur.filter(|sigma| *sigma > 0.15) {
-        draw_skia_backdrop(canvas, rect, style.border_radius, sigma);
+    if let Some(sigma) = style.backdrop_blur().filter(|sigma| *sigma > 0.15) {
+        draw_skia_backdrop(canvas, rect, style.border_radius(), sigma);
     }
 
     let themed_control = paint_html_auto_control(canvas, rect, kind, style, multisample);
@@ -6366,9 +6387,12 @@ fn render_node_with_applied_decorations(
                     .iter()
                     .all(|(fragment, _)| (fragment.y - first.y).abs() < 0.01);
             if !single_plain_line
-                || style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-split-inline-fragment")
-                })
+                || style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-split-inline-fragment")
+                    })
             {
                 background_box.x = first.x;
                 background_box.width =
@@ -6401,12 +6425,12 @@ fn render_node_with_applied_decorations(
                 &color_paint(bg, style.opacity),
             );
         }
-        if style.background_image.is_some() {
+        if style.background_image().is_some() {
             draw_background_image(
                 canvas,
                 background_rect,
                 rect,
-                style.border_radius,
+                style.border_radius(),
                 style,
                 style.opacity,
             );
@@ -6458,7 +6482,7 @@ fn render_node_with_applied_decorations(
     }
 
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.get("--w3cos-internal-media-controls-layer") == Some("no-source"))
     {
@@ -6472,7 +6496,7 @@ fn render_node_with_applied_decorations(
                 origin.x = context.fragment_box(style, true, true).x;
             }
             if let Some(band) = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|p| p.get("--w3cos-internal-float-line-bands"))
                 .and_then(|bands| bands.split(';').next())
@@ -6507,7 +6531,7 @@ fn render_node_with_applied_decorations(
                 rect
             };
             let own_decoration = (shaped_fragment.is_some()
-                && style.text_decoration != w3cos_std::style::TextDecoration::None)
+                && style.text_decoration() != w3cos_std::style::TextDecoration::None)
                 .then(|| crate::paint_artifact::AppliedTextDecoration {
                     style: std::borrow::Cow::Borrowed(style),
                     baseline_shift: 0.0,
@@ -6516,7 +6540,7 @@ fn render_node_with_applied_decorations(
                 .iter()
                 .chain(own_decoration.iter())
                 .filter(|decoration| {
-                    decoration.style.text_decoration
+                    decoration.style.text_decoration()
                         != w3cos_std::style::TextDecoration::LineThrough
                 })
             {
@@ -6550,7 +6574,7 @@ fn render_node_with_applied_decorations(
                 draw_box_border(canvas, rect, style);
                 fragment.paint(canvas, text_content_box(rect, style), style);
             } else if style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key(block_text_paint::VERTICAL_TEXT))
             {
@@ -6591,7 +6615,7 @@ fn render_node_with_applied_decorations(
                 .iter()
                 .chain(own_decoration.iter())
                 .filter(|decoration| {
-                    decoration.style.text_decoration
+                    decoration.style.text_decoration()
                         == w3cos_std::style::TextDecoration::LineThrough
                 })
             {
@@ -6656,7 +6680,7 @@ fn render_node_with_applied_decorations(
             );
             if !secure && !value.is_empty() {
                 if let Some(suffix) = style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|props| props.get("--w3cos-ime-preedit"))
                     .filter(|suffix| !suffix.is_empty())
@@ -6732,7 +6756,7 @@ fn render_node_with_applied_decorations(
 fn has_css_resize_indicator(style: &Style) -> bool {
     use w3cos_std::style::Overflow;
     let enabled = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(w3cos_dom::css_style::RESIZE_PROPERTY))
         .is_some_and(|value| {
@@ -6751,14 +6775,15 @@ fn draw_css_resize_indicator(canvas: &Canvas, rect: LayoutRect, style: &Style) {
     if !has_css_resize_indicator(style) {
         return;
     }
-    let left = (rect.x + style.border_left_width.unwrap_or(style.border_width)).round();
+    let left = (rect.x + style.border_left_width().unwrap_or(style.border_width())).round();
     let right =
-        (rect.x + rect.width - style.border_right_width.unwrap_or(style.border_width)).round();
-    let bottom =
-        (rect.y + rect.height - style.border_bottom_width.unwrap_or(style.border_width)).round();
+        (rect.x + rect.width - style.border_right_width().unwrap_or(style.border_width())).round();
+    let bottom = (rect.y + rect.height
+        - style.border_bottom_width().unwrap_or(style.border_width()))
+    .round();
     let width = (right - left).clamp(0.0, 15.0);
-    let height =
-        (bottom - rect.y - style.border_top_width.unwrap_or(style.border_width)).clamp(0.0, 15.0);
+    let height = (bottom - rect.y - style.border_top_width().unwrap_or(style.border_width()))
+        .clamp(0.0, 15.0);
     if width < 1.0 || height < 1.0 {
         return;
     }
@@ -6771,7 +6796,7 @@ fn draw_css_resize_indicator(canvas: &Canvas, rect: LayoutRect, style: &Style) {
         .clamp(1.0, 2.0);
     let large = (width - spacing).min(height - spacing).clamp(1.0, 7.0);
     let small = (large / 2.0).floor().max(1.0);
-    let on_left = style.direction == TextDirection::Rtl;
+    let on_left = style.direction() == TextDirection::Rtl;
     let x = if on_left {
         left + spacing
     } else {
@@ -6906,21 +6931,21 @@ half4 main(float2 p) {
 
 fn draw_box_outline(canvas: &Canvas, rect: LayoutRect, style: &Style) {
     use w3cos_std::style::{BorderLineStyle, OutlineStyle};
-    let width = style.outline_width;
+    let width = style.outline_width();
     if !width.is_finite()
         || width <= 0.0
-        || style.outline_color.a == 0
+        || style.outline_color().a == 0
         || matches!(
             style.display,
             Display::None | Display::Contents | Display::TableColumn | Display::TableColumnGroup
         )
-        || style.outline_style == OutlineStyle::None
+        || style.outline_style() == OutlineStyle::None
     {
         return;
     }
     let band = |inner: f32, outer: f32, dashed: Option<(f32, f32)>| {
         let center = (inner + outer) * 0.5;
-        let mut paint = color_paint(style.outline_color, style.opacity);
+        let mut paint = color_paint(style.outline_color(), style.opacity);
         paint.set_style(paint::Style::Stroke);
         paint.set_stroke_width(outer - inner);
         if let Some((on, off)) = dashed {
@@ -6940,7 +6965,7 @@ fn draw_box_outline(canvas: &Canvas, rect: LayoutRect, style: &Style) {
             &paint,
         );
     };
-    match style.outline_style {
+    match style.outline_style() {
         OutlineStyle::None => {}
         OutlineStyle::Solid => band(0.0, width, None),
         OutlineStyle::Dashed => band(0.0, width, Some((width * 3.0, width * 3.0))),
@@ -6959,16 +6984,17 @@ fn draw_box_outline(canvas: &Canvas, rect: LayoutRect, style: &Style) {
                 OutlineStyle::Outset => BorderLineStyle::Outset,
                 _ => unreachable!(),
             };
-            let border = Style {
-                border_width: width,
-                border_color: style.outline_color,
-                border_styles: [Some(line_style); 4],
-                border_top_width: Some(width),
-                border_right_width: Some(width),
-                border_bottom_width: Some(width),
-                border_left_width: Some(width),
-                opacity: style.opacity,
-                ..Style::default()
+            let border = {
+                let mut __style = Style::default();
+                __style.set_border_width(width);
+                __style.set_border_color(style.outline_color());
+                __style.set_border_styles([Some(line_style); 4]);
+                __style.set_border_top_width(Some(width));
+                __style.set_border_right_width(Some(width));
+                __style.set_border_bottom_width(Some(width));
+                __style.set_border_left_width(Some(width));
+                __style.opacity = style.opacity;
+                __style
             };
             draw_box_border(
                 canvas,
@@ -7125,33 +7151,33 @@ fn draw_opaque_border_miter(
 }
 
 fn draw_box_border(canvas: &Canvas, rect: LayoutRect, style: &Style) {
-    let has_edge_border = style.border_top_width.is_some()
-        || style.border_right_width.is_some()
-        || style.border_bottom_width.is_some()
-        || style.border_left_width.is_some()
-        || style.border_top_color.is_some()
-        || style.border_right_color.is_some()
-        || style.border_bottom_color.is_some()
-        || style.border_left_color.is_some()
-        || (style.border_collapse
+    let has_edge_border = style.border_top_width().is_some()
+        || style.border_right_width().is_some()
+        || style.border_bottom_width().is_some()
+        || style.border_left_width().is_some()
+        || style.border_top_color().is_some()
+        || style.border_right_color().is_some()
+        || style.border_bottom_color().is_some()
+        || style.border_left_color().is_some()
+        || (style.border_collapse()
             && matches!(
                 style.display,
                 Display::TableColumn | Display::TableColumnGroup | Display::TableCell
             ));
     let has_edge_border = has_edge_border
         || (0..4).any(|side| crate::border_paint::is_three_dimensional(style, side));
-    if !has_edge_border && style.border_width > 0.0 && style.border_color.a > 0 {
-        let mut border = color_paint(style.border_color, style.opacity);
+    if !has_edge_border && style.border_width() > 0.0 && style.border_color().a > 0 {
+        let mut border = color_paint(style.border_color(), style.opacity);
         border.set_style(paint::Style::Stroke);
-        border.set_stroke_width(style.border_width);
-        let inset = style.border_width * 0.5;
+        border.set_stroke_width(style.border_width());
+        let inset = style.border_width() * 0.5;
         draw_rounded_rect(
             canvas,
             LayoutRect {
                 x: rect.x + inset,
                 y: rect.y + inset,
-                width: (rect.width - style.border_width).max(0.0),
-                height: (rect.height - style.border_width).max(0.0),
+                width: (rect.width - style.border_width()).max(0.0),
+                height: (rect.height - style.border_width()).max(0.0),
             },
             style
                 .border_corner_radii()
@@ -7160,16 +7186,16 @@ fn draw_box_border(canvas: &Canvas, rect: LayoutRect, style: &Style) {
         );
     } else if has_edge_border {
         let widths = [
-            style.border_top_width.unwrap_or(style.border_width),
-            style.border_right_width.unwrap_or(style.border_width),
-            style.border_bottom_width.unwrap_or(style.border_width),
-            style.border_left_width.unwrap_or(style.border_width),
+            style.border_top_width().unwrap_or(style.border_width()),
+            style.border_right_width().unwrap_or(style.border_width()),
+            style.border_bottom_width().unwrap_or(style.border_width()),
+            style.border_left_width().unwrap_or(style.border_width()),
         ];
         let colors = [
-            style.border_top_color.unwrap_or(style.border_color),
-            style.border_right_color.unwrap_or(style.border_color),
-            style.border_bottom_color.unwrap_or(style.border_color),
-            style.border_left_color.unwrap_or(style.border_color),
+            style.border_top_color().unwrap_or(style.border_color()),
+            style.border_right_color().unwrap_or(style.border_color()),
+            style.border_bottom_color().unwrap_or(style.border_color()),
+            style.border_left_color().unwrap_or(style.border_color()),
         ];
         let edges = crate::paint_artifact::border_edge_paint_rects(style, rect, widths);
         if (0..4).any(|side| crate::border_paint::is_three_dimensional(style, side)) {
@@ -7196,14 +7222,14 @@ fn draw_box_border(canvas: &Canvas, rect: LayoutRect, style: &Style) {
                 canvas.draw_path(&builder.detach(), &paint);
             }
             canvas.restore();
-        } else if !style.border_collapse
+        } else if !style.border_collapse()
             && colors.iter().all(|color| color.a == 255)
             && style
                 .border_corner_radii()
                 .iter()
                 .all(|radius| *radius == 0.0)
             && style
-                .border_styles
+                .border_styles()
                 .iter()
                 .all(|line| matches!(line, None | Some(w3cos_std::style::BorderLineStyle::Solid)))
         {
@@ -7381,10 +7407,10 @@ fn small_blur_input_bounds(frame: &ReplayFrame<'_>, bake: bool) -> HashMap<usize
             // transformed/fragmented or expanded ink bounds, until those bounds
             // are derived in the same coordinate system as the filter input.
             if frame.scale_factor != 1.0
-                || style.transform != Transform2D::IDENTITY
+                || style.transform() != Transform2D::IDENTITY
                 || style.has_box_shadow()
-                || style.backdrop_blur.is_some()
-                || style.outline_width > 0.0
+                || style.backdrop_blur().is_some()
+                || style.outline_width() > 0.0
                 || path[position + 1..]
                     .iter()
                     .any(|id| artifact.properties.effects[*id].filter.is_some())
@@ -7398,9 +7424,9 @@ fn small_blur_input_bounds(frame: &ReplayFrame<'_>, bake: bool) -> HashMap<usize
             }
             let paints_content = !matches!(kind, ComponentKind::Row | ComponentKind::Column)
                 || style.background.a > 0
-                || style.border_width > 0.0
+                || style.border_width() > 0.0
                 || style
-                    .background_image
+                    .background_image()
                     .as_deref()
                     .is_some_and(|image| !image.trim().eq_ignore_ascii_case("none"));
             if !paints_content || style.opacity <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
@@ -7498,11 +7524,12 @@ fn draw_image(canvas: &Canvas, rect: LayoutRect, src: &str, opacity: f32) {
     if src.is_empty() {
         // An img without a resource paints a one-pixel frame inside its
         // content rectangle; this does not change its CSS box dimensions.
-        let frame = Style {
-            border_width: 1.0,
-            border_color: w3cos_std::Color::rgb(192, 192, 192),
-            opacity,
-            ..Style::default()
+        let frame = {
+            let mut __style = Style::default();
+            __style.set_border_width(1.0);
+            __style.set_border_color(w3cos_std::Color::rgb(192, 192, 192));
+            __style.opacity = opacity;
+            __style
         };
         draw_box_border(canvas, rect, &frame);
         return;
@@ -7838,7 +7865,7 @@ fn draw_text_in_rect_with_line_painter(
     if style.display == Display::Inline
         && rect.width <= 0.0
         && matches!(
-            style.white_space,
+            style.white_space(),
             w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine
         )
         && !text.is_empty()
@@ -7847,8 +7874,8 @@ fn draw_text_in_rect_with_line_painter(
             .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
         && style.padding_lengths().left == 0.0
         && style.padding_lengths().right == 0.0
-        && style.border_left_width.unwrap_or(style.border_width) == 0.0
-        && style.border_right_width.unwrap_or(style.border_width) == 0.0
+        && style.border_left_width().unwrap_or(style.border_width()) == 0.0
+        && style.border_right_width().unwrap_or(style.border_width()) == 0.0
     {
         return;
     }
@@ -7869,7 +7896,7 @@ fn draw_text_in_rect_with_line_painter(
         .unwrap_or_else(|| text_continuation_paint_box(rect, style));
     // Only viewport units read the canvas size.
     let (viewport_width, viewport_height) = if matches!(
-        style.text_indent,
+        style.text_indent(),
         w3cos_std::style::Dimension::Vw(_) | w3cos_std::style::Dimension::Vh(_)
     ) {
         paint_canvas_size(canvas)
@@ -7882,7 +7909,7 @@ fn draw_text_in_rect_with_line_painter(
         viewport_height as f32,
     );
     let mut first_line_content =
-        match line_context.map_or(style.direction, |context| context.direction) {
+        match line_context.map_or(style.direction(), |context| context.direction) {
             w3cos_std::style::TextDirection::Ltr => LayoutRect {
                 x: first_content.x + indent,
                 width: (first_content.width - indent).max(1.0),
@@ -7899,15 +7926,16 @@ fn draw_text_in_rect_with_line_painter(
     if line_context.is_none() && style.display == Display::Inline {
         // A split inline reserves its trailing padding and border on the
         // final fragment, not while deciding whether the first word fits.
-        let trailing = if style.direction == w3cos_std::style::TextDirection::Rtl {
-            style.padding_lengths().left + style.border_left_width.unwrap_or(style.border_width)
+        let trailing = if style.direction() == w3cos_std::style::TextDirection::Rtl {
+            style.padding_lengths().left + style.border_left_width().unwrap_or(style.border_width())
         } else {
-            style.padding_lengths().right + style.border_right_width.unwrap_or(style.border_width)
+            style.padding_lengths().right
+                + style.border_right_width().unwrap_or(style.border_width())
         };
         first_line_content.width += trailing;
     }
     let float_bands: Vec<LayoutRect> = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-float-line-bands"))
         .map(|value| {
@@ -7961,8 +7989,8 @@ fn draw_text_in_rect_with_line_painter(
         save
     });
     let registry = crate::font_face::FontRegistry::global();
-    let tab_context = (style.white_space == w3cos_std::style::WhiteSpace::Pre
-        && style.direction == w3cos_std::style::TextDirection::Ltr
+    let tab_context = (style.white_space() == w3cos_std::style::WhiteSpace::Pre
+        && style.direction() == w3cos_std::style::TextDirection::Ltr
         && text.contains('\t')
         && !text.contains(['\r', '\n', '\u{2028}']))
     .then(|| {
@@ -8020,7 +8048,7 @@ fn draw_text_in_rect_with_line_painter(
             continuation_content.width,
             &line_widths,
             style.font_size,
-            style.white_space,
+            style.white_space(),
             crate::line_break::BreakMode::of(style),
             registry.cascade_cache_key(style, text)
                 ^ 0x534b_4941_5445_5801
@@ -8042,7 +8070,7 @@ fn draw_text_in_rect_with_line_painter(
     if paint_inline_box
         && style.display == Display::Inline
         && (style.background.a > 0
-            || style.background_image.is_some()
+            || style.background_image().is_some()
             || text_layout::inline_fragment_border_widths(style, true, true)
                 .into_iter()
                 .any(|width| width > 0.0))
@@ -8060,7 +8088,7 @@ fn draw_text_in_rect_with_line_painter(
                 layout.lines.len() as f32 * line_height,
             );
         let paragraph_ends =
-            text_layout::paragraph_terminal_lines(text, style.white_space, &layout.lines);
+            text_layout::paragraph_terminal_lines(text, style.white_space(), &layout.lines);
         for (index, line) in layout.lines.iter().enumerate() {
             let line_content = float_bands.get(index).copied().unwrap_or_else(|| {
                 if index == 0 {
@@ -8080,7 +8108,7 @@ fn draw_text_in_rect_with_line_painter(
             let justify = align == TextAlign::Justify
                 && !paragraph_ends[index]
                 && matches!(
-                    style.white_space,
+                    style.white_space(),
                     w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine
                 );
             let advance = if justify {
@@ -8091,7 +8119,7 @@ fn draw_text_in_rect_with_line_painter(
             let line_align = if paragraph_ends[index] {
                 effective_text_align_last(style).unwrap_or_else(|| {
                     if align == TextAlign::Justify
-                        && style.direction == w3cos_std::style::TextDirection::Rtl
+                        && style.direction() == w3cos_std::style::TextDirection::Rtl
                     {
                         TextAlign::Right
                     } else {
@@ -8105,7 +8133,7 @@ fn draw_text_in_rect_with_line_painter(
             // Inline decoration follows the font em box, not the line-height
             // strut; half-leading belongs to the ancestor's background.
             let group_font_box = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|p| p.get("--w3cos-internal-inline-background-font-box"))
                 .and_then(|value| {
@@ -8141,12 +8169,12 @@ fn draw_text_in_rect_with_line_painter(
             );
             // A merged decorated text leaf and a wrapper around the same
             // text must rasterize their non-empty normal inline edges alike.
-            let fragment = if style.line_height_is_normal
+            let fragment = if style.line_height_is_normal()
                 && !top_aligned_inline(style)
                 && (style.padding_lengths().top > 0.0
                     || style.padding_lengths().bottom > 0.0
-                    || style.border_top_width.unwrap_or(style.border_width) > 0.0
-                    || style.border_bottom_width.unwrap_or(style.border_width) > 0.0)
+                    || style.border_top_width().unwrap_or(style.border_width()) > 0.0
+                    || style.border_bottom_width().unwrap_or(style.border_width()) > 0.0)
             {
                 floor_inline_decoration_origin(fragment)
             } else {
@@ -8160,12 +8188,12 @@ fn draw_text_in_rect_with_line_painter(
                     &color_paint(style.background, style.opacity),
                 );
             }
-            if style.background_image.is_some() {
+            if style.background_image().is_some() {
                 draw_background_image(
                     canvas,
                     fragment,
                     rect,
-                    style.border_radius,
+                    style.border_radius(),
                     style,
                     style.opacity,
                 );
@@ -8177,11 +8205,11 @@ fn draw_text_in_rect_with_line_painter(
             );
             if widths.into_iter().any(|width| width > 0.0) {
                 let mut fragment_style = style.clone();
-                fragment_style.border_width = 0.0;
-                fragment_style.border_top_width = Some(widths[0]);
-                fragment_style.border_right_width = Some(widths[1]);
-                fragment_style.border_bottom_width = Some(widths[2]);
-                fragment_style.border_left_width = Some(widths[3]);
+                fragment_style.set_border_width(0.0);
+                fragment_style.set_border_top_width(Some(widths[0]));
+                fragment_style.set_border_right_width(Some(widths[1]));
+                fragment_style.set_border_bottom_width(Some(widths[2]));
+                fragment_style.set_border_left_width(Some(widths[3]));
                 draw_box_border(canvas, fragment, &fragment_style);
             }
         }
@@ -8196,8 +8224,8 @@ fn draw_text_in_rect_with_line_painter(
             effective_text_align_last(style).unwrap_or_else(|| effective_text_align(style));
         if line_context.is_none()
             && style.display == Display::Inline
-            && style.direction == w3cos_std::style::TextDirection::Rtl
-            && style.text_align == TextAlign::Start
+            && style.direction() == w3cos_std::style::TextDirection::Rtl
+            && style.text_align() == TextAlign::Start
             && advance > first_line_content.width
         {
             align = TextAlign::Right;
@@ -8262,7 +8290,7 @@ fn draw_text_in_rect_with_line_painter(
     let text_height = next_line_top;
     let top = content.y + text_vertical_offset(style, content.height, text_height);
     let paragraph_ends =
-        text_layout::paragraph_terminal_lines(text, style.white_space, &layout.lines);
+        text_layout::paragraph_terminal_lines(text, style.white_space(), &layout.lines);
     for (index, line) in layout.lines.iter().enumerate() {
         let style = authored_styles
             .as_ref()
@@ -8295,7 +8323,7 @@ fn draw_text_in_rect_with_line_painter(
         if align == TextAlign::Justify
             && !paragraph_ends[index]
             && matches!(
-                style.white_space,
+                style.white_space(),
                 w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine
             )
         {
@@ -8363,7 +8391,7 @@ fn draw_text_in_rect_with_line_painter(
         let line_align = if paragraph_ends[index] {
             effective_text_align_last(style).unwrap_or_else(|| {
                 if align == TextAlign::Justify
-                    && style.direction == w3cos_std::style::TextDirection::Rtl
+                    && style.direction() == w3cos_std::style::TextDirection::Rtl
                 {
                     TextAlign::Right
                 } else {
@@ -8390,9 +8418,13 @@ fn draw_text_in_rect_with_line_painter(
 }
 
 fn text_vertical_offset(style: &Style, content_height: f32, text_height: f32) -> f32 {
-    let is_extended_inline_fragment = style.custom_properties.as_ref().is_some_and(|properties| {
-        properties.contains_key("--w3cos-internal-vertical-align-length")
-    });
+    let is_extended_inline_fragment =
+        style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-vertical-align-length")
+            });
     // An in-flow inline text run's box *is* its em box, not a container to
     // centre within: the line box already placed it, negative half-leading
     // included (CSS 2.1 10.8.1). Centring it here would add back exactly the
@@ -8409,7 +8441,7 @@ fn text_vertical_offset(style: &Style, content_height: f32, text_height: f32) ->
     if is_extended_inline_fragment
         || is_in_flow_inline
         || (matches!(style.display, Display::Block | Display::InlineBlock)
-            && style.justify_content != JustifyContent::Center)
+            && style.justify_content() != JustifyContent::Center)
     {
         0.0
     } else {
@@ -8421,7 +8453,7 @@ fn line_box_half_leading(style: &Style) -> f32 {
     // Shared outside-marker layout has already aligned the text content box
     // to the item's first-line baseline, including its leading allocation.
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"))
         .is_some_and(|kind| matches!(kind, "decimal" | "string"))
@@ -8466,7 +8498,7 @@ fn draw_centered_text(
         Some(style),
     );
     let html_control = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.contains_key("--w3cos-internal-html-control-appearance"));
     let (x, y) = if html_control {
@@ -8508,7 +8540,7 @@ fn effective_text_align(style: &Style) -> TextAlign {
     if style.display == Display::Inline
         && style.width != w3cos_std::style::Dimension::Percent(100.0)
         && !style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-float-line-bands"))
     {
@@ -8517,10 +8549,10 @@ fn effective_text_align(style: &Style) -> TextAlign {
     // DOM text content is lowered into the host Text component instead of an
     // anonymous flex child. Preserve the browser behavior of centering that
     // anonymous child when the host itself is a centered flex container.
-    if matches!(style.justify_content, JustifyContent::Center) {
+    if matches!(style.justify_content(), JustifyContent::Center) {
         TextAlign::Center
     } else {
-        match (style.text_align, style.direction) {
+        match (style.text_align(), style.direction()) {
             (TextAlign::Start, w3cos_std::style::TextDirection::Ltr)
             | (TextAlign::End, w3cos_std::style::TextDirection::Rtl) => TextAlign::Left,
             (TextAlign::Start, w3cos_std::style::TextDirection::Rtl)
@@ -8532,15 +8564,15 @@ fn effective_text_align(style: &Style) -> TextAlign {
 
 fn effective_text_align_last(style: &Style) -> Option<TextAlign> {
     let value = style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-internal-text-align-last")?;
     Some(match value {
         "left" => TextAlign::Left,
         "right" => TextAlign::Right,
         "center" => TextAlign::Center,
-        "start" if style.direction == w3cos_std::style::TextDirection::Rtl => TextAlign::Right,
-        "end" if style.direction == w3cos_std::style::TextDirection::Ltr => TextAlign::Right,
+        "start" if style.direction() == w3cos_std::style::TextDirection::Rtl => TextAlign::Right,
+        "end" if style.direction() == w3cos_std::style::TextDirection::Ltr => TextAlign::Right,
         "auto" => effective_text_align(style),
         _ => TextAlign::Left,
     })
@@ -8592,7 +8624,7 @@ fn alignment_ink_left(
     let trimmed = rendered.trim_start_matches(char::is_whitespace);
     let mut visual_style = style.clone();
     visual_style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-bidi-visual-order".to_string(),
@@ -8619,7 +8651,7 @@ pub(crate) fn draw_text_line(
     typeface: &Typeface,
     style: &Style,
 ) -> f32 {
-    for shadow in style.text_shadows.iter().rev() {
+    for shadow in style.text_shadows().iter().rev() {
         let sigma = crate::blur::box_shadow_sigma(shadow.blur_radius);
         let filter = (sigma > 0.15)
             .then(|| image_filters::blur((sigma, sigma), None, None, None))
@@ -8838,7 +8870,7 @@ enum AhemSegmentKind {
 }
 
 fn ahem_en_quad_advance(spaces: &str, style: &Style) -> f32 {
-    spaces.chars().count() as f32 * (style.font_size * 0.5 + style.letter_spacing)
+    spaces.chars().count() as f32 * (style.font_size * 0.5 + style.letter_spacing())
 }
 
 /// Split `text` where the Ahem face stops covering characters.
@@ -8960,9 +8992,9 @@ fn draw_ahem_cells(
             );
         }
         cursor_x += font_size;
-        cursor_x += style.letter_spacing;
+        cursor_x += style.letter_spacing();
         if is_word_spacing_character(character) {
-            cursor_x += style.word_spacing;
+            cursor_x += style.word_spacing();
         }
     }
     cursor_x - x
@@ -9347,10 +9379,10 @@ fn ahem_cell_ink_bounds(
         }
         cursor += font_size;
         if index + 1 < character_count {
-            cursor += style.letter_spacing;
+            cursor += style.letter_spacing();
         }
         if is_word_spacing_character(character) {
-            cursor += style.word_spacing;
+            cursor += style.word_spacing();
         }
     }
     let bounds = match left {
@@ -9404,9 +9436,10 @@ fn font_stack_ink_bounds(
             || crate::skia_text_run::css_font(&run.typeface, font_size),
             |style| crate::skia_text_run::css_font_for_style(&run.typeface, font_size, style),
         );
-        let default_style = Style {
-            font_size,
-            ..Style::default()
+        let default_style = {
+            let mut __style = Style::default();
+            __style.font_size = font_size;
+            __style
         };
         let shaping_style = style.unwrap_or(&default_style);
         let (advance, bounds) = if let Some(shaped) =
@@ -9530,13 +9563,11 @@ mod ahem_segment_tests {
             panic!("en quads must use their own advance: {segments:?}");
         };
         assert_eq!(
-            ahem_en_quad_advance(
-                spaces,
-                &w3cos_std::Style {
-                    font_size: 16.0,
-                    ..w3cos_std::Style::default()
-                }
-            ),
+            ahem_en_quad_advance(spaces, &{
+                let mut __style = w3cos_std::Style::default();
+                __style.font_size = 16.0;
+                __style
+            }),
             24.0
         );
         assert!(matches!(segments[2], AhemSegment::Cell("XX")));
@@ -9625,17 +9656,17 @@ fn paint_word_width_style_key(typeface: &Typeface, style: &Style) -> (u64, u32) 
     style.font_family.hash(&mut typography);
     style.font_weight.hash(&mut typography);
     (style.font_style as u8).hash(&mut typography);
-    (style.font_variant as u8).hash(&mut typography);
+    (style.font_variant() as u8).hash(&mut typography);
     style.font_kerning.hash(&mut typography);
     style.font_feature_kern.hash(&mut typography);
     style.font_size.to_bits().hash(&mut typography);
-    style.letter_spacing.to_bits().hash(&mut typography);
-    style.word_spacing.to_bits().hash(&mut typography);
-    (style.text_transform as u8).hash(&mut typography);
-    (style.direction as u8).hash(&mut typography);
-    (style.unicode_bidi as u8).hash(&mut typography);
-    (style.writing_mode as u8).hash(&mut typography);
-    (style.white_space as u8).hash(&mut typography);
+    style.letter_spacing().to_bits().hash(&mut typography);
+    style.word_spacing().to_bits().hash(&mut typography);
+    (style.text_transform() as u8).hash(&mut typography);
+    (style.direction() as u8).hash(&mut typography);
+    (style.unicode_bidi() as u8).hash(&mut typography);
+    (style.writing_mode() as u8).hash(&mut typography);
+    (style.white_space() as u8).hash(&mut typography);
     w3cos_std::inline_text::metadata_cache_key(style).hash(&mut typography);
     for key in [
         w3cos_dom::css_style::TAB_SIZE_PROPERTY,
@@ -9643,7 +9674,7 @@ fn paint_word_width_style_key(typeface: &Typeface, style: &Style) -> (u64, u32) 
         "--w3cos-internal-text-transform-continues-word",
     ] {
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(key))
             .hash(&mut typography);
@@ -9710,9 +9741,9 @@ fn measure_skia_text_advance_full(text: &str, typeface: &Typeface, style: &Style
 }
 
 fn try_paint_word_width_advance(text: &str, typeface: &Typeface, style: &Style) -> Option<f32> {
-    if style.letter_spacing != 0.0
+    if style.letter_spacing() != 0.0
         || style_uses_ahem(style)
-        || style.direction != w3cos_std::style::TextDirection::Ltr
+        || style.direction() != w3cos_std::style::TextDirection::Ltr
     {
         return None;
     }
@@ -9811,7 +9842,7 @@ pub(crate) enum TabSize {
 /// The computed `tab-size` of a text style (initial 8).
 pub(crate) fn tab_size(style: &Style) -> TabSize {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(w3cos_dom::css_style::TAB_SIZE_PROPERTY))
         .and_then(|value| match value.strip_suffix("px") {
@@ -9957,10 +9988,11 @@ fn html_text_control_metrics(style: &Style) -> (f32, f32, f32) {
 
 pub(crate) fn tab_stops_for_style(style: &Style) -> TabStops {
     with_text_typeface(" 0", style, |face| {
-        let unspaced = Style {
-            word_spacing: 0.0,
-            letter_spacing: 0.0,
-            ..style.clone()
+        let unspaced = {
+            let mut __style = style.clone();
+            __style.set_word_spacing(0.0);
+            __style.set_letter_spacing(0.0);
+            __style
         };
         TabStops {
             space: measure_skia_text_advance(" ", face, style).max(0.0),
@@ -9990,19 +10022,20 @@ fn positioned_tab_runs_in_context<'a>(
     line_offset: f32,
 ) -> Option<(Vec<(f32, &'a str)>, f32)> {
     if !text.contains('\t')
-        || style.direction != w3cos_std::style::TextDirection::Ltr
+        || style.direction() != w3cos_std::style::TextDirection::Ltr
         || !matches!(
-            style.white_space,
+            style.white_space(),
             w3cos_std::style::WhiteSpace::Pre | w3cos_std::style::WhiteSpace::PreWrap
         )
     {
         return None;
     }
     let stops = block_stops.unwrap_or_else(|| {
-        let unspaced = Style {
-            word_spacing: 0.0,
-            letter_spacing: 0.0,
-            ..style.clone()
+        let unspaced = {
+            let mut __style = style.clone();
+            __style.set_word_spacing(0.0);
+            __style.set_letter_spacing(0.0);
+            __style
         };
         TabStops {
             space: measure_skia_text_advance(" ", typeface, style).max(0.0),
@@ -10032,7 +10065,7 @@ fn positioned_tab_runs_in_context<'a>(
 
 /// Advance of the deterministic Ahem cells covering `text`.
 fn ahem_cell_advance(text: &str, style: &Style) -> f32 {
-    if style.font_variant == w3cos_std::style::FontVariant::SmallCaps {
+    if style.font_variant() == w3cos_std::style::FontVariant::SmallCaps {
         if let Some((_, face)) = registered_typeface_covering(style, text) {
             return font_stack_advance(text, &face, style);
         }
@@ -10042,9 +10075,9 @@ fn ahem_cell_advance(text: &str, style: &Style) -> f32 {
         .chars()
         .filter(|character| is_word_spacing_character(*character))
         .count() as f32
-        * style.word_spacing;
+        * style.word_spacing();
     character_count as f32 * style.font_size
-        + character_count as f32 * style.letter_spacing
+        + character_count as f32 * style.letter_spacing()
         + word_spacing
 }
 
@@ -10083,7 +10116,7 @@ fn font_stack_advance_with_boundaries(
                                 .chars()
                                 .filter(|character| is_word_spacing_character(*character))
                                 .count() as f32
-                                * style.word_spacing
+                                * style.word_spacing()
                     })
         })
 }
@@ -10091,16 +10124,21 @@ fn font_stack_advance_with_boundaries(
 fn unresolved_bidi_segment_boundaries(text: &str, style: &Style) -> Vec<usize> {
     // Prepared inline source runs already carry their segment geometry. Do
     // not quantize that shared shaping context again in the glyph painter.
-    if style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-bidi-visual-order")
-            .is_some_and(|value| value == "1")
-    }) || !text.chars().any(|character| {
-        matches!(
-            unicode_bidi::bidi_class(character),
-            unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
-        )
-    }) {
+    if style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-bidi-visual-order")
+                .is_some_and(|value| value == "1")
+        })
+        || !text.chars().any(|character| {
+            matches!(
+                unicode_bidi::bidi_class(character),
+                unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+            )
+        })
+    {
         return Vec::new();
     }
     // This input is already in left-to-right visual paint order, including
@@ -10231,7 +10269,7 @@ fn measure_skia_fragment_advances(
 
 fn resolved_text_line_height(text: &str, style: &Style) -> f32 {
     let authored = crate::layout::inline_style_line_height(style);
-    if style.line_height_is_normal {
+    if style.line_height_is_normal() {
         resolved_text_font_geometry(text, style)
             .map_or(authored, |metrics| authored.max(metrics.line_spacing()))
     } else {
@@ -10279,7 +10317,7 @@ pub(crate) fn measure_skia_text_intrinsic_size(text: &str, style: &Style) -> (f3
         let lines = text_layout::wrap_text_with_run_width(
             text,
             f32::MAX / 4.0,
-            style.white_space,
+            style.white_space(),
             |line| {
                 let advance = measure_skia_text_advance(line, primary, style);
                 if line == text {
@@ -10354,7 +10392,7 @@ fn paragraph_widths(
     style: &Style,
 ) -> Option<text_layout::ParagraphWidths> {
     if style_uses_ahem(style)
-        || style.direction != w3cos_std::style::TextDirection::Ltr
+        || style.direction() != w3cos_std::style::TextDirection::Ltr
         || prepared.contains(['\t', '\n', '\r'])
     {
         return None;
@@ -10395,7 +10433,7 @@ fn paragraph_widths(
     text_layout::ParagraphWidths::new(
         &shaped.clusters,
         prepared.len(),
-        style.font_size + style.letter_spacing.abs() * 2.0 + style.word_spacing.abs() * 2.0,
+        style.font_size + style.letter_spacing().abs() * 2.0 + style.word_spacing().abs() * 2.0,
     )
 }
 
@@ -10459,9 +10497,12 @@ fn measure_skia_wrapped_text_geometry<const BASELINE: bool>(
         // fragment, not every line. Measure with the same continuation box
         // used by paint, or following blocks advance by an extra wrapped line.
         let continuation_width = if style.display == Display::Inline
-            && style.custom_properties.as_ref().is_some_and(|properties| {
-                properties.contains_key("--w3cos-internal-text-line-width")
-            }) {
+            && style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-text-line-width")
+                }) {
             text_layout::inline_text_continuation_box(
                 LayoutRect {
                     x: 0.0,
@@ -10483,7 +10524,7 @@ fn measure_skia_wrapped_text_geometry<const BASELINE: bool>(
                 text,
                 continuation_width,
                 first_line_width,
-                style.white_space,
+                style.white_space(),
                 crate::line_break::BreakMode::of(style),
                 |line| measure_skia_text_advance(line, primary, style),
                 estimate.then_some(&mut paragraph as &mut dyn FnMut(&str) -> _),
@@ -10798,10 +10839,11 @@ fn typeface_for_character(primary: &Typeface, character: char, font_weight: u16)
             // coverage of a missing character.
             // Keep the original UTF-8
             // text and clusters; do not rewrite the DOM or force NFD globally.
-            let probe_style = Style {
-                font_size: 16.0,
-                font_weight,
-                ..Style::default()
+            let probe_style = {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.font_weight = font_weight;
+                __style
             };
             let covered = font_weight == 400
                 && crate::skia_text_run::shape_visual_run(
@@ -10869,9 +10911,9 @@ fn typeface_for_character(primary: &Typeface, character: char, font_weight: u16)
 }
 
 pub(crate) fn text_content_box(rect: LayoutRect, style: &Style) -> LayoutRect {
-    let border_top = style.border_top_width.unwrap_or(style.border_width);
+    let border_top = style.border_top_width().unwrap_or(style.border_width());
     let (border_left, border_right) = crate::paint_artifact::paint_inline_border_widths(style);
-    let border_bottom = style.border_bottom_width.unwrap_or(style.border_width);
+    let border_bottom = style.border_bottom_width().unwrap_or(style.border_width());
     let padding = style.padding_lengths();
     LayoutRect {
         x: rect.x + padding.left + border_left,
@@ -11177,7 +11219,7 @@ fn draw_skia_inset_shadow(
     style: &Style,
     shadow: &w3cos_std::style::BoxShadow,
 ) {
-    let radius = style.border_radius.max(0.0);
+    let radius = style.border_radius().max(0.0);
     let bounds = to_rect(rect);
     let save = canvas.save();
     if radius > 0.0 {
@@ -11304,7 +11346,7 @@ fn opacity_layer_paint(opacity: f32) -> Paint {
 
 pub(crate) fn text_color_paint(style: &Style, opacity: f32) -> Paint {
     let mut paint = color_paint(style.color, opacity);
-    if let Some([r, g, b, a]) = style.color_rgba.filter(|channels| {
+    if let Some([r, g, b, a]) = style.color_rgba().filter(|channels| {
         channels
             .iter()
             .all(|channel| channel.is_finite() && (0.0..=1.0).contains(channel))
@@ -11539,15 +11581,16 @@ mod tests {
         }
         eprintln!("FRACTIONAL_COLOR_ROUNDING floor_ceil_even={rounding_gaps:?}");
         eprintln!("FRACTIONAL_COLOR_ARITHMETIC post_pre_fma_dest_even_away={arithmetic_gaps:?}");
-        let style = w3cos_std::Style {
-            font_size: 16.0,
-            color: w3cos_std::Color::rgb(0, 128, 0),
-            color_rgba: Some([0.0, 0.5, 0.0, 1.0]),
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.color = w3cos_std::Color::rgb(0, 128, 0);
+            __style.set_color_rgba(Some([0.0, 0.5, 0.0, 1.0]));
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-html-standard-font".into(),
                 "1".into(),
-            )])),
-            ..Default::default()
+            )])));
+            __style
         };
         let face = super::generic_serif_typeface(&style).unwrap();
         let baseline = super::text_baseline(54.0, 16.0, &face, &style, "Filler Text");
@@ -11793,17 +11836,20 @@ mod tests {
     fn outside_text_marker_does_not_apply_line_leading_twice() {
         for kind in ["string", "decimal"] {
             for line_height in [1.0, 3.0] {
-                let style = Style {
-                    display: Display::Inline,
-                    position: w3cos_std::style::Position::Absolute,
-                    font_size: 32.0,
-                    line_height,
-                    line_height_is_normal: false,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
-                        ("--w3cos-internal-html-standard-font".into(), "1".into()),
-                        ("--w3cos-internal-outside-list-marker".into(), kind.into()),
-                    ])),
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style.position = w3cos_std::style::Position::Absolute;
+                    __style.font_size = 32.0;
+                    __style.line_height = line_height;
+                    __style.set_line_height_is_normal(false);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([
+                            ("--w3cos-internal-html-standard-font".into(), "1".into()),
+                            ("--w3cos-internal-outside-list-marker".into(), kind.into()),
+                        ]),
+                    ));
+                    __style
                 };
                 assert_eq!(
                     line_box_half_leading(&style),
@@ -11816,10 +11862,11 @@ mod tests {
 
     #[test]
     fn fractional_foreground_paint_uses_unquantized_rgba() {
-        let mut style = w3cos_std::Style {
-            color: w3cos_std::Color::rgb(0, 128, 0),
-            color_rgba: Some([0.0, 0.5, 0.0, 1.0]),
-            ..Default::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::Color::rgb(0, 128, 0);
+            __style.set_color_rgba(Some([0.0, 0.5, 0.0, 1.0]));
+            __style
         };
         assert_eq!(super::text_color_paint(&style, 1.0).color4f().g, 0.5);
         assert_eq!(super::text_color_paint(&style, 0.5).color4f().a, 0.5);
@@ -11844,11 +11891,12 @@ mod tests {
             let render = |width: f32| {
                 let mut surface = Surface::new_raster_n32_premul((80, 220)).unwrap();
                 surface.canvas().clear(Color::WHITE);
-                let style = Style {
-                    border_width: 1.0,
-                    border_color: w3cos_std::Color::rgb(128, 128, 128),
-                    border_styles: [Some(line_style); 4],
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.set_border_width(1.0);
+                    __style.set_border_color(w3cos_std::Color::rgb(128, 128, 128));
+                    __style.set_border_styles([Some(line_style); 4]);
+                    __style
                 };
                 draw_box_border(
                     surface.canvas(),
@@ -11888,7 +11936,8 @@ mod tests {
             declaration.set_property("outline", "solid red");
             declaration.set_property("outline-width", width);
             assert_eq!(
-                declaration.inner.outline_width, 0.0,
+                declaration.inner.outline_width(),
+                0.0,
                 "{width} must override medium"
             );
         }
@@ -11898,13 +11947,14 @@ mod tests {
     fn opaque_four_color_solid_border_joins_diagonally_without_a_white_seam() {
         let mut surface = Surface::new_raster_n32_premul((24, 24)).unwrap();
         surface.canvas().clear(Color::WHITE);
-        let style = Style {
-            border_width: 5.0,
-            border_top_color: Some(w3cos_std::Color::rgb(255, 165, 0)),
-            border_right_color: Some(w3cos_std::Color::rgb(128, 0, 128)),
-            border_bottom_color: Some(w3cos_std::Color::rgb(0, 128, 128)),
-            border_left_color: Some(w3cos_std::Color::rgb(255, 255, 0)),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_width(5.0);
+            __style.set_border_top_color(Some(w3cos_std::Color::rgb(255, 165, 0)));
+            __style.set_border_right_color(Some(w3cos_std::Color::rgb(128, 0, 128)));
+            __style.set_border_bottom_color(Some(w3cos_std::Color::rgb(0, 128, 128)));
+            __style.set_border_left_color(Some(w3cos_std::Color::rgb(255, 255, 0)));
+            __style
         };
         draw_box_border(
             surface.canvas(),
@@ -11947,12 +11997,13 @@ mod tests {
         for display in [Display::TableColumn, Display::TableColumnGroup] {
             let mut surface = Surface::new_raster_n32_premul((40, 30)).unwrap();
             surface.canvas().clear(Color::WHITE);
-            let style = Style {
-                display,
-                outline_width: 4.0,
-                outline_style: w3cos_std::style::OutlineStyle::Solid,
-                outline_color: w3cos_std::Color::rgb(128, 0, 128),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_outline_width(4.0);
+                __style.set_outline_style(w3cos_std::style::OutlineStyle::Solid);
+                __style.set_outline_color(w3cos_std::Color::rgb(128, 0, 128));
+                __style
             };
             draw_box_outline(
                 surface.canvas(),
@@ -11979,13 +12030,13 @@ mod tests {
     fn outline_shorthand_reaches_runtime_style() {
         let mut declaration = w3cos_dom::css_style::CSSStyleDeclaration::new();
         declaration.set_property("outline", "solid purple 4px");
-        assert_eq!(declaration.inner.outline_width, 4.0);
+        assert_eq!(declaration.inner.outline_width(), 4.0);
         assert_eq!(
-            declaration.inner.outline_style,
+            declaration.inner.outline_style(),
             w3cos_std::style::OutlineStyle::Solid
         );
         assert_eq!(
-            declaration.inner.outline_color,
+            declaration.inner.outline_color(),
             w3cos_std::Color::rgb(128, 0, 128)
         );
     }
@@ -11996,11 +12047,12 @@ mod tests {
         let metrics = test_font();
         let mut surface = Surface::new_raster_n32_premul((40, 30)).unwrap();
         surface.canvas().clear(Color::WHITE);
-        let style = Style {
-            outline_width: 4.0,
-            outline_style: w3cos_std::style::OutlineStyle::Solid,
-            outline_color: w3cos_std::Color::rgb(128, 0, 128),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_outline_width(4.0);
+            __style.set_outline_style(w3cos_std::style::OutlineStyle::Solid);
+            __style.set_outline_color(w3cos_std::Color::rgb(128, 0, 128));
+            __style
         };
         render_node(
             surface.canvas(),
@@ -12042,9 +12094,10 @@ mod tests {
             }
         }
         let _off = Off;
-        let style = Style {
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style
         };
         let words = "streaming tokens arrive one word at a time and the bubble grows";
         let mut text = String::new();
@@ -12074,14 +12127,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn multiline_normal_text_includes_each_lines_resolved_fallback_metrics() {
-        let style = Style {
-            font_size: 15.6,
-            font_weight: 700,
-            font_family: Some("monospace".into()),
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            line_height: 18.0 / 15.6,
-            line_height_is_normal: true,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.6;
+            __style.font_weight = 700;
+            __style.font_family = Some("monospace".into());
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.line_height = 18.0 / 15.6;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         let text = "א + - × ÷ \u{a0}\n\u{a0} + - × ÷ ת";
         assert_eq!(
@@ -12096,9 +12150,10 @@ mod tests {
             "Chromium141: two normal lines containing the fallback face occupy 38px"
         );
         assert_eq!(measure_skia_wrapped_text_height(text, 200.0, &style), 38.0);
-        let explicit = Style {
-            line_height_is_normal: false,
-            ..style.clone()
+        let explicit = {
+            let mut __style = style.clone();
+            __style.set_line_height_is_normal(false);
+            __style
         };
         assert_eq!(
             measure_skia_text_intrinsic_size(text, &explicit).1,
@@ -12110,13 +12165,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn trailing_bidi_control_keeps_a_fitting_complete_run_on_one_line() {
-        let style = Style {
-            font_size: 15.6,
-            font_weight: 700,
-            font_family: Some("monospace".into()),
-            line_height: 18.0 / 15.6,
-            line_height_is_normal: true,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.6;
+            __style.font_weight = 700;
+            __style.font_family = Some("monospace".into());
+            __style.line_height = 18.0 / 15.6;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         let text = "ת + - × ÷ \u{a0}\u{200f}";
         let (width, height) = measure_skia_text_intrinsic_size(text, &style);
@@ -12134,15 +12190,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn rtl_marked_fallback_line_preserves_one_resolved_segment_advance() {
-        let style = Style {
-            font_size: 15.6,
-            font_weight: 700,
-            font_family: Some("monospace".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.6;
+            __style.font_weight = 700;
+            __style.font_family = Some("monospace".into());
+            __style
         };
         let mut visual = style.clone();
         visual
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-bidi-visual-order".into(), "1".into());
         let logical = "\u{200f}\u{a0} + - × ÷ א";
@@ -12167,10 +12224,11 @@ mod tests {
             ("(a b א) c d", w3cos_std::style::TextDirection::Ltr),
             ("c d (א a b)", w3cos_std::style::TextDirection::Rtl),
         ] {
-            let style = Style {
-                font_size: 16.0,
-                direction,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.set_direction(direction);
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((160, 40)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -12211,11 +12269,12 @@ mod tests {
             width: 120.421875,
             height: 41.1875,
         });
-        let style = Style {
-            border_width: 3.0,
-            border_color: w3cos_std::Color::rgb(255, 165, 0),
-            background: w3cos_std::Color::rgb(255, 255, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_width(3.0);
+            __style.set_border_color(w3cos_std::Color::rgb(255, 165, 0));
+            __style.background = w3cos_std::Color::rgb(255, 255, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((300, 140)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -12244,13 +12303,14 @@ mod tests {
 
     #[test]
     fn inline_border_half_pixel_uses_layout_advance_before_snapping() {
-        let style = Style {
-            display: Display::Inline,
-            border_width: 3.0,
-            border_right_width: Some(1.0),
-            border_color: w3cos_std::Color::BLACK,
-            border_styles: [Some(w3cos_std::style::BorderLineStyle::Solid); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_border_width(3.0);
+            __style.set_border_right_width(Some(1.0));
+            __style.set_border_color(w3cos_std::Color::BLACK);
+            __style.set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
+            __style
         };
         let fragment = text_layout::inline_fragment_background_box(
             LayoutRect {
@@ -12287,17 +12347,18 @@ mod tests {
     #[test]
     fn right_aligned_standard_text_keeps_browser_final_glyph_coverage() {
         let face = host_typeface().unwrap();
-        let mut style = Style {
-            display: Display::Block,
-            text_align: TextAlign::Right,
-            color: w3cos_std::Color::BLACK,
-            font_size: 16.0,
-            line_height: 1.375,
-            line_height_is_normal: true,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_text_align(TextAlign::Right);
+            __style.color = w3cos_std::Color::BLACK;
+            __style.font_size = 16.0;
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
@@ -12333,17 +12394,18 @@ mod tests {
     #[test]
     fn centered_standard_text_uses_browser_layout_width_and_glyph_phase() {
         let face = host_typeface().unwrap();
-        let mut style = Style {
-            display: Display::Block,
-            text_align: TextAlign::Center,
-            color: w3cos_std::Color::WHITE,
-            font_size: 16.0,
-            line_height: 1.375,
-            line_height_is_normal: true,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_text_align(TextAlign::Center);
+            __style.color = w3cos_std::Color::WHITE;
+            __style.font_size = 16.0;
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
@@ -12443,10 +12505,11 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            font_weight: 400,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.font_weight = 400;
+            __style
         };
         let prefix = "There should be a perfect 6×6 grid of squares below. (Force bidi: א";
         let cursor = font_stack_advance(prefix, &primary, &style);
@@ -12471,12 +12534,13 @@ mod tests {
                 18.0,
                 "Chromium141 v1996: Times regular/bold share the 18px normal line"
             );
-            let style = Style {
-                font_size: 16.0,
-                font_weight: weight,
-                font_family: Some("serif".into()),
-                line_height_is_normal: true,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.font_weight = weight;
+                __style.font_family = Some("serif".into());
+                __style.set_line_height_is_normal(true);
+                __style
             };
             assert_eq!(
                 resolved_text_font_geometry(". (Force bidi: א)", &style)
@@ -12494,11 +12558,12 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 36.0,
-            font_weight: 400,
-            font_family: Some("PingFang SC".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 36.0;
+            __style.font_weight = 400;
+            __style.font_family = Some("PingFang SC".into());
+            __style
         };
         for (character, family, width) in [
             ('\u{060d}', "Geeza Pro", 16.09375),
@@ -12535,11 +12600,12 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 36.0,
-            font_weight: 400,
-            font_family: Some("PingFang SC".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 36.0;
+            __style.font_weight = 400;
+            __style.font_family = Some("PingFang SC".into());
+            __style
         };
         for (character, counterpart, advance) in [
             ('\u{0387}', '\u{00b7}', 18.0),
@@ -12577,11 +12643,12 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            font_weight: 400,
-            font_family: Some("PingFang SC".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.font_weight = 400;
+            __style.font_family = Some("PingFang SC".into());
+            __style
         };
         for character in ['Ć', 'Ĉ', 'Č', 'Ď'] {
             assert_eq!(
@@ -12618,7 +12685,7 @@ mod tests {
             }
             let mut style = declaration.to_style();
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     w3cos_dom::user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -12682,7 +12749,7 @@ mod tests {
             .unwrap();
         let mut style = w3cos_dom::user_agent::html_default_style("textarea");
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -12754,7 +12821,7 @@ mod tests {
             declaration.set_property("resize", "none");
             let mut textarea = declaration.to_style();
             textarea
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     w3cos_dom::user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -12890,14 +12957,15 @@ mod tests {
             ),
         ] {
             for (x, width) in [(3.0, 30.0), (7.0, 37.0)] {
-                let mut style = Style {
-                    background: fill,
-                    border_width: 2.0,
-                    border_color: w3cos_std::Color::rgb(118, 118, 118),
-                    ..Style::default()
+                let mut style = {
+                    let mut __style = Style::default();
+                    __style.background = fill;
+                    __style.set_border_width(2.0);
+                    __style.set_border_color(w3cos_std::Color::rgb(118, 118, 118));
+                    __style
                 };
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-html-control-appearance".into(),
@@ -12943,17 +13011,18 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         let metrics = test_font();
-        let mut style = Style {
-            font_size: 16.0,
-            line_height: 1.5,
-            color: w3cos_std::Color::BLACK,
-            font_family: Some("Inter".into()),
-            padding: w3cos_std::style::Edges::all(2.0),
-            border_width: 2.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.line_height = 1.5;
+            __style.color = w3cos_std::Color::BLACK;
+            __style.font_family = Some("Inter".into());
+            __style.padding = w3cos_std::style::Edges::all(2.0);
+            __style.set_border_width(2.0);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-html-control-appearance".into(),
@@ -13025,14 +13094,15 @@ mod tests {
                 w3cos_std::Color::rgb(239, 239, 239),
             ),
         ] {
-            let mut style = Style {
-                background: fill,
-                border_width: 2.0,
-                border_color: w3cos_std::Color::rgb(118, 118, 118),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.background = fill;
+                __style.set_border_width(2.0);
+                __style.set_border_color(w3cos_std::Color::rgb(118, 118, 118));
+                __style
             };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-html-control-appearance".into(),
@@ -13066,7 +13136,8 @@ mod tests {
                 "{part}: second border row must be control fill"
             );
             assert_eq!(
-                style.border_width, 2.0,
+                style.border_width(),
+                2.0,
                 "theme painting must not mutate layout"
             );
         }
@@ -13197,20 +13268,22 @@ mod tests {
         // transparent surface before blend; an opaque parent shared with the
         // background does not quantize the intermediate coverage.
         for owner in [None, Some(1), Some(0)] {
-            let mut host_style = Style {
-                background: w3cos_std::Color::rgb(255, 165, 0),
-                ..Style::default()
+            let mut host_style = {
+                let mut __style = Style::default();
+                __style.background = w3cos_std::Color::rgb(255, 165, 0);
+                __style
             };
-            let mut oval_style = Style {
-                background: w3cos_std::Color::BLACK,
-                border_radius: 3.0,
-                ..Style::default()
+            let mut oval_style = {
+                let mut __style = Style::default();
+                __style.background = w3cos_std::Color::BLACK;
+                __style.set_border_radius(3.0);
+                __style
             };
             if owner == Some(0) {
-                host_style.will_change.transform = true;
+                host_style.will_change_mut().transform = true;
             }
             if owner == Some(1) {
-                oval_style.will_change.transform = true;
+                oval_style.will_change_mut().transform = true;
             }
             let artifact = PaintArtifact::build(
                 [
@@ -13341,9 +13414,10 @@ mod tests {
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: (Style {
-                        filter: Some("blur(4px)".into()),
-                        ..Style::default()
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.set_filter(Some("blur(4px)".into()));
+                        __style
                     })
                     .into(),
                     parent: Some(0),
@@ -13390,9 +13464,10 @@ mod tests {
     #[test]
     fn glyph_clip_recording_preserves_reentry_and_reuses_unchanged_visibility() {
         let face = primary_typeface(TEST_FONT).unwrap();
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let font = crate::skia_text_run::css_font(&face, 20.0);
         let run = crate::skia_text_run::shape_visual_run("H", &face, &style).unwrap();
@@ -13464,9 +13539,10 @@ mod tests {
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: (Style {
-                        overflow: w3cos_std::style::Overflow::Hidden,
-                        ..Style::default()
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.set_overflow(w3cos_std::style::Overflow::Hidden);
+                        __style
                     })
                     .into(),
                     parent: Some(0),
@@ -13476,12 +13552,13 @@ mod tests {
                     kind: ComponentKind::Text {
                         content: "H".into(),
                     },
-                    style: (Style {
-                        display: Display::Block,
-                        font_size: 4.0,
-                        line_height: 1.0,
-                        color: w3cos_std::Color::rgb(255, 0, 0),
-                        ..Style::default()
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.font_size = 4.0;
+                        __style.line_height = 1.0;
+                        __style.color = w3cos_std::Color::rgb(255, 0, 0);
+                        __style
                     })
                     .into(),
                     parent: Some(1),
@@ -13562,7 +13639,7 @@ mod tests {
         let mut style = w3cos_dom::user_agent::html_default_style("html");
         style.font_weight = 100;
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.into(),
@@ -13605,7 +13682,7 @@ mod tests {
                 style.font_style = w3cos_std::style::FontStyle::Italic;
                 style.font_weight = weight;
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.into(),
@@ -13642,13 +13719,14 @@ mod tests {
 
     #[test]
     fn explicit_sans_uses_host_browser_metrics_for_short_line_height() {
-        let style = Style {
-            font_family: Some("sans-serif".into()),
-            font_size: 32.0,
-            font_weight: 900,
-            line_height: 1.0,
-            display: Display::Block,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("sans-serif".into());
+            __style.font_size = 32.0;
+            __style.font_weight = 900;
+            __style.line_height = 1.0;
+            __style.display = Display::Block;
+            __style
         };
         let face = HTML_STANDARD_TYPEFACE
             .with(Clone::clone)
@@ -13691,9 +13769,10 @@ mod tests {
                 [
                     PaintNode {
                         kind: ComponentKind::Box,
-                        style: (Style {
-                            opacity,
-                            ..Style::default()
+                        style: ({
+                            let mut __style = Style::default();
+                            __style.opacity = opacity;
+                            __style
                         })
                         .into(),
                         parent: None,
@@ -13701,9 +13780,10 @@ mod tests {
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
-                        style: (Style {
-                            background: color,
-                            ..Style::default()
+                        style: ({
+                            let mut __style = Style::default();
+                            __style.background = color;
+                            __style
                         })
                         .into(),
                         parent: Some(0),
@@ -13833,9 +13913,10 @@ mod tests {
                         [
                             PaintNode {
                                 kind: ComponentKind::Box,
-                                style: (Style {
-                                    opacity,
-                                    ..Style::default()
+                                style: ({
+                                    let mut __style = Style::default();
+                                    __style.opacity = opacity;
+                                    __style
                                 })
                                 .into(),
                                 parent: None,
@@ -13843,9 +13924,11 @@ mod tests {
                             },
                             PaintNode {
                                 kind: ComponentKind::Box,
-                                style: (Style {
-                                    background: w3cos_std::Color::rgb(color[0], color[1], color[2]),
-                                    ..Style::default()
+                                style: ({
+                                    let mut __style = Style::default();
+                                    __style.background =
+                                        w3cos_std::Color::rgb(color[0], color[1], color[2]);
+                                    __style
                                 })
                                 .into(),
                                 parent: Some(0),
@@ -13912,9 +13995,10 @@ mod tests {
     #[test]
     fn glyph_clip_rejects_vector_ink_outside_but_keeps_partial_overlap() {
         let face = primary_typeface(TEST_FONT).unwrap();
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let font = crate::skia_text_run::css_font(&face, 20.0);
         let run = crate::skia_text_run::shape_visual_run("H", &face, &style).unwrap();
@@ -13954,9 +14038,10 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", FontStyle::italic())
             .unwrap();
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let font = crate::skia_text_run::css_font(&face, 20.0);
         let run = crate::skia_text_run::shape_visual_run("j", &face, &style).unwrap();
@@ -13973,9 +14058,10 @@ mod tests {
     #[test]
     fn native_embedding_strut_uses_the_intrinsic_measurement_primary() {
         for size in [10.0, 16.0, 24.0] {
-            let style = Style {
-                font_size: size,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = size;
+                __style
             };
             assert!(
                 generic_serif_typeface(&style).is_none(),
@@ -14025,7 +14111,7 @@ mod tests {
                 let mut style = w3cos_dom::user_agent::html_default_style("html");
                 style.font_family = css.map(str::to_string);
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.to_string(),
@@ -14109,11 +14195,12 @@ mod tests {
         }
         let mut results = Vec::new();
         for family in ["W3COS Test Tinos", "W3COS Test Arimo", "W3COS Test Cousine"] {
-            let style = Style {
-                font_family: Some(format!("Ahem, \"{family}\"")),
-                font_size: 64.0,
-                line_height_is_normal: true,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some(format!("Ahem, \"{family}\""));
+                __style.font_size = 64.0;
+                __style.set_line_height_is_normal(true);
+                __style
             };
             let primary = registered_typeface(&style).unwrap().1;
             let mut expected = resolved_font_geometry(&style).unwrap().normal_line_box();
@@ -14147,21 +14234,22 @@ mod tests {
 
     #[test]
     fn mirrored_rtl_font_fallback_matches_equivalent_ltr_visual_glyphs() {
-        let mut style = Style {
-            font_size: 16.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style
         };
-        style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let face = primary_typeface(TEST_FONT).unwrap();
         let mut captures = Vec::new();
         for (direction, text) in [
             (w3cos_std::style::TextDirection::Ltr, "(a b א) c d"),
             (w3cos_std::style::TextDirection::Rtl, "c d (א a b)"),
         ] {
-            style.direction = direction;
+            style.set_direction(direction);
             let mut surface = Surface::new_raster_n32_premul((128, 40)).unwrap();
             surface.canvas().clear(Color::WHITE);
             draw_text_glyph_line(
@@ -14214,14 +14302,15 @@ mod tests {
                 },
             )
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            color: w3cos_std::Color::WHITE,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.color = w3cos_std::Color::WHITE;
+            __style
         };
         let face = primary_typeface(TEST_FONT).unwrap();
         let mut captures = Vec::new();
@@ -14315,11 +14404,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            color: w3cos_std::Color::rgb(255, 255, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.color = w3cos_std::Color::rgb(255, 255, 0);
+            __style
         };
         let (_, face) = registered_typeface_covering(&style, "B").unwrap();
         let mut captures = Vec::new();
@@ -14400,11 +14490,12 @@ mod tests {
             .unwrap();
         let mut captures = Vec::new();
         for origin in [23.0, 23.375] {
-            let style = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 15.0,
-                font_weight: 400,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 15.0;
+                __style.font_weight = 400;
+                __style
             };
             let (_, face) = registered_typeface_covering(&style, "xx xx").unwrap();
             let mut images = Vec::new();
@@ -14470,11 +14561,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: 10.0,
-            line_height: 1.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 10.0;
+            __style.line_height = 1.0;
+            __style
         };
         let glyph = color_paint(w3cos_std::Color::rgb(255, 165, 0), 1.0);
         let aqua = color_paint(w3cos_std::Color::rgb(0, 255, 255), 1.0);
@@ -14537,17 +14629,19 @@ mod tests {
             },
         ];
         let styles = [
-            Style {
-                display: Display::Block,
-                background: w3cos_std::Color::rgb(0, 128, 128),
-                color: w3cos_std::Color::rgb(255, 165, 0),
-                ..style.clone()
+            {
+                let mut __style = style.clone();
+                __style.display = Display::Block;
+                __style.background = w3cos_std::Color::rgb(0, 128, 128);
+                __style.color = w3cos_std::Color::rgb(255, 165, 0);
+                __style
             },
-            Style {
-                display: Display::Block,
-                background: w3cos_std::Color::rgb(0, 255, 255),
-                color: w3cos_std::Color::rgb(255, 165, 0),
-                ..style.clone()
+            {
+                let mut __style = style.clone();
+                __style.display = Display::Block;
+                __style.background = w3cos_std::Color::rgb(0, 255, 255);
+                __style.color = w3cos_std::Color::rgb(255, 165, 0);
+                __style
             },
         ];
         let nodes: Vec<_> = (0..2)
@@ -14583,9 +14677,10 @@ mod tests {
             .unwrap();
         let replay = rgba[(295 * 800 + 83) * 4..(295 * 800 + 83) * 4 + 4].to_vec();
         let root_kind = ComponentKind::Box;
-        let root_style = Style {
-            display: Display::Block,
-            ..Style::default()
+        let root_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         let root_rect = LayoutRect {
             x: 0.0,
@@ -14690,7 +14785,7 @@ mod tests {
             .enumerate()
             .filter_map(|(index, rect)| {
                 let node = &artifact.nodes[index];
-                rect.map(|rect| (index, rect, &node.kind, &node.style))
+                rect.map(|rect| (index, rect, &node.kind, node.style.as_style()))
             })
             .collect();
         nodes.sort_by(|a, b| {
@@ -14911,11 +15006,12 @@ mod tests {
         let mut images = Vec::new();
         let mut advances = Vec::new();
         for weight in [400, 900] {
-            let style = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 24.0,
-                font_weight: weight,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 24.0;
+                __style.font_weight = weight;
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((96, 64)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -14950,18 +15046,20 @@ mod tests {
     fn ancestor_text_decoration_uses_owner_metrics_and_respects_isolation() {
         use w3cos_std::style::{Float, Position, TextDecoration};
         for boundary in ["flow", "inline-block", "float", "absolute"] {
-            let owner = Style {
-                display: Display::Block,
-                font_size: 16.0,
-                color: w3cos_std::Color::rgb(0, 128, 0),
-                text_decoration: TextDecoration::Underline,
-                ..Style::default()
+            let owner = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.font_size = 16.0;
+                __style.color = w3cos_std::Color::rgb(0, 128, 0);
+                __style.set_text_decoration(TextDecoration::Underline);
+                __style
             };
-            let mut child = Style {
-                display: Display::Inline,
-                font_size: 24.0,
-                color: w3cos_std::Color::rgb(0, 0, 255),
-                ..Style::default()
+            let mut child = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = 24.0;
+                __style.color = w3cos_std::Color::rgb(0, 0, 255);
+                __style
             };
             match boundary {
                 "inline-block" => child.display = Display::InlineBlock,
@@ -15051,10 +15149,11 @@ mod tests {
             TextDecoration::Overline,
             TextDecoration::LineThrough,
         ] {
-            let style = Style {
-                font_size: 32.0,
-                text_decoration: decoration,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 32.0;
+                __style.set_text_decoration(decoration);
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((128, 80)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -15095,21 +15194,23 @@ mod tests {
         use crate::paint_artifact::PaintNode;
         use w3cos_std::style::{ColumnFill, Dimension};
         let kind = ComponentKind::Column;
-        let root_style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            height: Dimension::Px(100.0),
-            column_width: Dimension::Px(100.0),
-            column_gap: Some(0.0),
-            column_fill: ColumnFill::Auto,
-            ..Style::default()
+        let root_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.height = Dimension::Px(100.0);
+            __style.set_column_width(Dimension::Px(100.0));
+            __style.set_column_gap(Some(0.0));
+            __style.set_column_fill(ColumnFill::Auto);
+            __style
         };
-        let child_style = Style {
-            display: Display::Block,
-            background: w3cos_std::Color::rgb(0, 255, 255),
-            border_bottom_width: Some(3.0),
-            border_color: w3cos_std::Color::rgb(255, 128, 0),
-            ..Style::default()
+        let child_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.background = w3cos_std::Color::rgb(0, 255, 255);
+            __style.set_border_bottom_width(Some(3.0));
+            __style.set_border_color(w3cos_std::Color::rgb(255, 128, 0));
+            __style
         };
         let root = LayoutRect {
             x: 0.0,
@@ -15193,20 +15294,23 @@ mod tests {
     fn first_line_background_uses_principal_font_box_across_large_glyph() {
         use crate::paint_artifact::PaintNode;
         for background_image in [None, Some("none")] {
-            let text_style = |size| Style {
-                display: Display::Inline,
-                font_family: Some("Ahem".into()),
-                font_size: size,
-                line_height: 1.0,
-                background_image: background_image.map(str::to_owned),
-                line_height_is_normal: false,
-                background: w3cos_std::Color::rgb(255, 0, 0),
-                color: w3cos_std::Color::rgb(0, 128, 0),
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-background-group".into(),
-                    "first-line".into(),
-                )])),
-                ..Style::default()
+            let text_style = |size| {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = size;
+                __style.line_height = 1.0;
+                __style.set_background_image(background_image.map(str::to_owned));
+                __style.set_line_height_is_normal(false);
+                __style.background = w3cos_std::Color::rgb(255, 0, 0);
+                __style.color = w3cos_std::Color::rgb(0, 128, 0);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-background-group".into(),
+                        "first-line".into(),
+                    )],
+                )));
+                __style
             };
             let kinds = [
                 ComponentKind::Box,
@@ -15221,11 +15325,12 @@ mod tests {
                 },
             ];
             let styles = [
-                Style {
-                    display: Display::Block,
-                    font_family: Some("Ahem".into()),
-                    font_size: 20.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.font_family = Some("Ahem".into());
+                    __style.font_size = 20.0;
+                    __style
                 },
                 text_style(20.0),
                 text_style(100.0),
@@ -15309,15 +15414,16 @@ mod tests {
     #[test]
     fn resolved_inline_border_font_box_does_not_snap_to_parent_line_top() {
         use crate::paint_artifact::PaintNode;
-        let style = Style {
-            display: Display::Inline,
-            font_size: 20.0,
-            font_family: Some("Ahem".into()),
-            line_height: 1.0,
-            line_height_is_normal: false,
-            border_width: 2.0,
-            border_color: w3cos_std::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 20.0;
+            __style.font_family = Some("Ahem".into());
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_border_width(2.0);
+            __style.set_border_color(w3cos_std::Color::rgb(0, 0, 255));
+            __style
         };
         let font_height = crate::layout::inline_font_height(&style);
         let rect = LayoutRect {
@@ -15357,9 +15463,10 @@ mod tests {
                     kind: ComponentKind::Text {
                         content: "XXXXXX".into(),
                     },
-                    style: (Style {
-                        border_width: 0.0,
-                        ..style.clone()
+                    style: ({
+                        let mut __style = style.clone();
+                        __style.set_border_width(0.0);
+                        __style
                     })
                     .into(),
                     parent: Some(1),
@@ -15379,18 +15486,20 @@ mod tests {
     #[test]
     fn inline_background_does_not_expand_to_larger_descendant_font() {
         use crate::paint_artifact::PaintNode;
-        let style = Style {
-            display: Display::Inline,
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            background: w3cos_std::Color::rgb(255, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.background = w3cos_std::Color::rgb(255, 0, 0);
+            __style
         };
-        let child_style = Style {
-            font_size: 100.0,
-            background: w3cos_std::Color::TRANSPARENT,
-            ..style.clone()
+        let child_style = {
+            let mut __style = style.clone();
+            __style.font_size = 100.0;
+            __style.background = w3cos_std::Color::TRANSPARENT;
+            __style
         };
         let kind = ComponentKind::Row;
         let rect = LayoutRect {
@@ -15439,14 +15548,14 @@ mod tests {
             content: "X".into(),
         };
         let parent_style = Style::default();
-        let style = Style {
-            position: w3cos_std::style::Position::Absolute,
-            font_size: 20.0,
-            line_height: 1.0,
-            color: w3cos_std::Color::BLACK,
-            // Preserve the gap so the later glyph does not overlap the first.
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.position = w3cos_std::style::Position::Absolute;
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::Color::BLACK;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style
         };
         let rect = LayoutRect {
             x: 0.0,
@@ -15540,9 +15649,10 @@ mod tests {
     #[test]
     fn parses_layered_css_gradients_without_splitting_rgba() {
         let value = "radial-gradient(circle at 85% 8%, rgba(22, 119, 255, 0.18), transparent 34%), linear-gradient(160deg, #f7faff 0%, #eef3fb 100%)";
-        let style = Style {
-            background_image: Some(value.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some(value.to_string()));
+            __style
         };
         let layers = crate::background_image::gradient_background_layers(
             &style,
@@ -15571,7 +15681,7 @@ mod tests {
     #[test]
     fn centered_flex_host_centers_lowered_text_content() {
         let mut style = Style::default();
-        style.justify_content = JustifyContent::Center;
+        style.set_justify_content(JustifyContent::Center);
         assert_eq!(effective_text_align(&style), TextAlign::Center);
     }
 
@@ -15579,7 +15689,7 @@ mod tests {
     fn inherited_text_align_does_not_realign_an_inline_fragment() {
         let mut style = Style::default();
         style.display = Display::Inline;
-        style.text_align = TextAlign::Right;
+        style.set_text_align(TextAlign::Right);
         assert_eq!(effective_text_align(&style), TextAlign::Left);
     }
 
@@ -15602,15 +15712,16 @@ mod tests {
                 TextAlign::Center,
             ),
         ] {
-            let mut style = Style {
-                display: Display::Inline,
-                text_align: align,
-                direction,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.set_text_align(align);
+                __style.set_direction(direction);
+                __style
             };
             assert_eq!(effective_text_align(&style), TextAlign::Left);
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-float-line-bands".into(),
@@ -15624,7 +15735,7 @@ mod tests {
     fn text_align_last_overrides_the_final_inline_line() {
         let mut style = Style::default();
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-text-align-last".to_string(),
@@ -15635,39 +15746,41 @@ mod tests {
 
     #[test]
     fn fragmented_inline_text_uses_parent_line_alignment_not_its_own_direction() {
-        let mut line_style = Style {
-            display: Display::Flex,
-            font_size: 20.0,
-            line_height: 1.0,
-            direction: w3cos_std::style::TextDirection::Rtl,
-            ..Style::default()
+        let mut line_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_direction(w3cos_std::style::TextDirection::Rtl);
+            __style
         };
         line_style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
             );
-        let text_style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            direction: w3cos_std::style::TextDirection::Ltr,
-            border_width: 2.0,
-            border_color: w3cos_std::Color::BLACK,
-            padding: w3cos_std::style::Edges {
+        let text_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_direction(w3cos_std::style::TextDirection::Ltr);
+            __style.set_border_width(2.0);
+            __style.set_border_color(w3cos_std::Color::BLACK);
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(5.0),
                 right: w3cos_std::style::Spacing::Px(10.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            margin: w3cos_std::style::Edges {
+            };
+            __style.margin = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(30.0),
                 right: w3cos_std::style::Spacing::Px(60.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let line_kind = ComponentKind::Row;
         let text_kind = ComponentKind::Text {
@@ -15752,11 +15865,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn resolved_system_font_geometry_matches_browser_normal_box() {
         for line_height in [1.0, 1.2, 2.0] {
-            let style = Style {
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = line_height;
+                __style
             };
             let metrics = resolved_font_geometry(&style).expect("system Times face");
             assert_eq!(metrics.ascent, 14.0);
@@ -15765,9 +15879,10 @@ mod tests {
             assert_eq!(metrics.line_spacing(), 18.0);
         }
         assert!(
-            resolved_font_geometry(&Style {
-                font_size: 0.0,
-                ..Style::default()
+            resolved_font_geometry(&{
+                let mut __style = Style::default();
+                __style.font_size = 0.0;
+                __style
             })
             .is_none()
         );
@@ -15800,18 +15915,19 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         for (normal, top_aligned) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut style = Style {
-                display: Display::Inline,
-                font_family: Some("Ahem".into()),
-                font_size: 16.0,
-                line_height: 1.0,
-                color: w3cos_std::Color::BLACK,
-                line_height_is_normal: normal,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.0;
+                __style.color = w3cos_std::Color::BLACK;
+                __style.set_line_height_is_normal(normal);
+                __style
             };
             if top_aligned {
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-vertical-align-keyword".into(),
@@ -15873,16 +15989,17 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         for normal in [false, true] {
-            let mut style = Style {
-                display: Display::Inline,
-                font_size: 16.0,
-                line_height: 1.0,
-                line_height_is_normal: normal,
-                background: w3cos_std::Color::rgb(0, 128, 0),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = 16.0;
+                __style.line_height = 1.0;
+                __style.set_line_height_is_normal(normal);
+                __style.background = w3cos_std::Color::rgb(0, 128, 0);
+                __style
             };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-vertical-align-keyword".into(),
@@ -15942,14 +16059,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 16.0,
-            line_height: 1.2,
-            line_height_is_normal: true,
-            border_left_width: Some(5.0),
-            border_left_color: Some(w3cos_std::Color::rgb(0, 0, 255)),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style.set_line_height_is_normal(true);
+            __style.set_border_left_width(Some(5.0));
+            __style.set_border_left_color(Some(w3cos_std::Color::rgb(0, 0, 255)));
+            __style
         };
         for has_content in [false, true] {
             let mut surface = Surface::new_raster_n32_premul((64, 48)).unwrap();
@@ -16007,24 +16125,25 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            border_width: 2.0,
-            border_color: w3cos_std::Color::BLACK,
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_border_width(2.0);
+            __style.set_border_color(w3cos_std::Color::BLACK);
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(5.0),
                 right: w3cos_std::style::Spacing::Px(10.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            margin: w3cos_std::style::Edges {
+            };
+            __style.margin = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(30.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((128, 80)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -16062,9 +16181,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn generic_serif_matches_the_macos_browser_default_face() {
-        let style = Style {
-            font_family: Some("serif".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style
         };
         let expected = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", FontStyle::normal())
@@ -16078,7 +16198,7 @@ mod tests {
     fn html_unresolved_font_stack_uses_standard_context_not_explicit_serif() {
         let mut standard = w3cos_dom::user_agent::html_default_style("html");
         standard
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.into(),
@@ -16092,9 +16212,10 @@ mod tests {
             "Definitely Missing Font Family",
             "Missing Font One, Missing Font Two",
         ] {
-            let style = Style {
-                font_family: Some(stack.into()),
-                ..standard.clone()
+            let style = {
+                let mut __style = standard.clone();
+                __style.font_family = Some(stack.into());
+                __style
             };
             let actual = generic_serif_typeface(&style).expect("unresolved stack fallback");
             assert_eq!(actual.family_name(), expected.family_name(), "{stack}");
@@ -16107,9 +16228,10 @@ mod tests {
                 measure_skia_text_intrinsic_size("X", &standard)
             );
         }
-        let explicit_serif = Style {
-            font_family: Some("Missing Font One, serif".into()),
-            ..standard
+        let explicit_serif = {
+            let mut __style = standard;
+            __style.font_family = Some("Missing Font One, serif".into());
+            __style
         };
         assert_eq!(
             generic_serif_typeface(&explicit_serif)
@@ -16123,13 +16245,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn unknown_font_family_falls_back_to_the_browser_default_serif() {
-        let style = Style {
-            font_family: Some("Definitely Missing Font Family".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Definitely Missing Font Family".into());
+            __style
         };
-        let expected = generic_serif_typeface(&Style {
-            font_family: Some("serif".into()),
-            ..Style::default()
+        let expected = generic_serif_typeface(&{
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style
         })
         .expect("generic serif face");
         let actual = generic_serif_typeface(&style).expect("unknown family fallback");
@@ -16143,11 +16267,12 @@ mod tests {
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
         for family in ["serif", "Ahem", "monospace"] {
-            let style = Style {
-                font_family: Some(family.into()),
-                font_size: 32.0,
-                letter_spacing: 32.0,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some(family.into());
+                __style.font_size = 32.0;
+                __style.set_letter_spacing(32.0);
+                __style
             };
             // The implementation resolves CSS generic families before shaping.
             // Measure the expectation with that same resolved face; using the
@@ -16163,7 +16288,7 @@ mod tests {
                             "monospace" => font.measure_str("0", None).0,
                             _ => font.measure_str(character.to_string(), None).0,
                         };
-                        advance + style.letter_spacing
+                        advance + style.letter_spacing()
                     })
                     .sum::<f32>();
                 let actual = measure_skia_text_advance(text, &typeface, &style);
@@ -16180,14 +16305,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            background: w3cos_std::Color::rgb(255, 255, 0),
-            color: w3cos_std::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.background = w3cos_std::Color::rgb(255, 255, 0);
+            __style.color = w3cos_std::Color::rgba(0, 0, 0, 0);
+            __style
         };
         for paragraph_height in [36.0, 72.0] {
             let mut surface = Surface::new_raster_n32_premul((80, 100)).unwrap();
@@ -16201,8 +16327,8 @@ mod tests {
             let context = crate::paint_artifact::InlineLineContext {
                 line_box: rect,
                 first_line_box: rect,
-                direction: style.direction,
-                text_align: style.text_align,
+                direction: style.direction(),
+                text_align: style.text_align(),
                 line_advance: None,
                 tab_stops: tab_stops_for_style(&style),
             };
@@ -16248,15 +16374,16 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.25,
-            text_indent: w3cos_std::style::Dimension::Px(16.0),
-            background: w3cos_std::color::Color::rgb(255, 255, 0),
-            color: w3cos_std::color::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.25;
+            __style.set_text_indent(w3cos_std::style::Dimension::Px(16.0));
+            __style.background = w3cos_std::color::Color::rgb(255, 255, 0);
+            __style.color = w3cos_std::color::Color::rgba(0, 0, 0, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((80, 120)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -16303,21 +16430,22 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            border_width: 10.0,
-            border_color: w3cos_std::Color::rgb(0, 0, 255),
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_border_width(10.0);
+            __style.set_border_color(w3cos_std::Color::rgb(0, 0, 255));
+            __style.padding = w3cos_std::style::Edges {
                 top: w3cos_std::style::Spacing::Px(20.0),
                 right: w3cos_std::style::Spacing::Px(20.0),
                 bottom: w3cos_std::style::Spacing::Px(20.0),
                 left: w3cos_std::style::Spacing::Px(20.0),
-            },
-            color: w3cos_std::Color::rgb(0, 0, 255),
-            ..Style::default()
+            };
+            __style.color = w3cos_std::Color::rgb(0, 0, 255);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((160, 130)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -16350,18 +16478,19 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 50.0,
-            line_height: 0.2,
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 50.0;
+            __style.line_height = 0.2;
+            __style.padding = w3cos_std::style::Edges {
                 top: w3cos_std::style::Spacing::Px(10.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            background: w3cos_std::color::Color::rgb(0, 128, 0),
-            color: w3cos_std::color::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+            };
+            __style.background = w3cos_std::color::Color::rgb(0, 128, 0);
+            __style.color = w3cos_std::color::Color::rgba(0, 0, 0, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((160, 120)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -16397,14 +16526,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 25.0,
-            line_height: 51.0 / 25.0,
-            background: w3cos_std::Color::rgb(255, 0, 0),
-            color: w3cos_std::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 25.0;
+            __style.line_height = 51.0 / 25.0;
+            __style.background = w3cos_std::Color::rgb(255, 0, 0);
+            __style.color = w3cos_std::Color::rgba(0, 0, 0, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((100, 90)).unwrap();
         surface.canvas().clear(Color::from_argb(255, 0, 128, 0));
@@ -16439,22 +16569,24 @@ mod tests {
     #[test]
     fn passive_split_inline_background_excludes_unused_line_width() {
         use crate::paint_artifact::{PaintArtifact, PaintNode};
-        let host = Style {
-            display: Display::Flex,
-            background: w3cos_std::Color::rgb(0, 0, 255),
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
+        let host = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.background = w3cos_std::Color::rgb(0, 0, 255);
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
                 ("--w3cos-internal-split-inline-fragment".into(), "1".into()),
                 ("--w3cos-internal-split-inline-edge".into(), "1".into()),
-            ])),
-            ..Style::default()
+            ])));
+            __style
         };
-        let text = Style {
-            display: Display::Inline,
-            background: w3cos_std::Color::TRANSPARENT,
-            custom_properties: None,
-            ..host.clone()
+        let text = {
+            let mut __style = host.clone();
+            __style.display = Display::Inline;
+            __style.background = w3cos_std::Color::TRANSPARENT;
+            __style.set_custom_properties(None);
+            __style
         };
         let kinds = [
             ComponentKind::Row,
@@ -16521,25 +16653,28 @@ mod tests {
         use w3cos_std::style::Position;
         let blue = w3cos_std::Color::rgba(0, 0, 255, alpha);
         let orange = w3cos_std::Color::rgb(255, 165, 0);
-        let inline = Style {
-            display: Display::Inline,
-            position: Position::Relative,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            line_height_is_normal: true,
-            background: blue,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.position = Position::Relative;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.set_line_height_is_normal(true);
+            __style.background = blue;
+            __style
         };
-        let text = Style {
-            position: Position::Static,
-            background: w3cos_std::Color::TRANSPARENT,
-            ..inline.clone()
+        let text = {
+            let mut __style = inline.clone();
+            __style.position = Position::Static;
+            __style.background = w3cos_std::Color::TRANSPARENT;
+            __style
         };
-        let block = Style {
-            display: Display::Block,
-            background: orange,
-            ..text.clone()
+        let block = {
+            let mut __style = text.clone();
+            __style.display = Display::Block;
+            __style.background = orange;
+            __style
         };
         let kinds = [
             ComponentKind::Row,
@@ -16629,12 +16764,13 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 16.0,
-            line_height: 1.2,
-            background: w3cos_std::color::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style.background = w3cos_std::color::Color::rgb(0, 0, 255);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((100, 60)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -16677,14 +16813,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".to_string()),
-            font_size: 24.0,
-            line_height: 0.4,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".to_string());
+            __style.font_size = 24.0;
+            __style.line_height = 0.4;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let rect = LayoutRect {
             x: 10.0,
@@ -16741,7 +16878,7 @@ mod tests {
     #[test]
     fn logical_start_alignment_follows_rtl_direction() {
         let mut style = Style::default();
-        style.direction = w3cos_std::style::TextDirection::Rtl;
+        style.set_direction(w3cos_std::style::TextDirection::Rtl);
         assert_eq!(effective_text_align(&style), TextAlign::Right);
     }
 
@@ -16750,14 +16887,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            direction: w3cos_std::style::TextDirection::Rtl,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            color: w3cos_std::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_direction(w3cos_std::style::TextDirection::Rtl);
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::Color::BLACK;
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((160, 80)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -16789,11 +16927,12 @@ mod tests {
 
     #[test]
     fn text_with_background_still_paints_inside_css_padding() {
-        let style = Style {
-            background: w3cos_std::color::Color::WHITE,
-            border_width: 1.0,
-            padding: w3cos_std::style::Edges::xy(14.0, 11.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.background = w3cos_std::color::Color::WHITE;
+            __style.set_border_width(1.0);
+            __style.padding = w3cos_std::style::Edges::xy(14.0, 11.0);
+            __style
         };
         let content = text_paint_box(
             LayoutRect {
@@ -16813,14 +16952,15 @@ mod tests {
 
     #[test]
     fn continued_inline_lines_restore_the_inline_start_edge() {
-        let style = Style {
-            display: Display::Inline,
-            border_left_width: Some(20.0),
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_border_left_width(Some(20.0));
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(20.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let rect = LayoutRect {
             x: 8.0,
@@ -16837,13 +16977,14 @@ mod tests {
 
     #[test]
     fn text_content_box_uses_each_resolved_border_edge() {
-        let style = Style {
-            border_top_width: Some(30.0),
-            border_right_width: Some(4.0),
-            border_bottom_width: Some(6.0),
-            border_left_width: Some(8.0),
-            padding: w3cos_std::style::Edges::all(10.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_top_width(Some(30.0));
+            __style.set_border_right_width(Some(4.0));
+            __style.set_border_bottom_width(Some(6.0));
+            __style.set_border_left_width(Some(8.0));
+            __style.padding = w3cos_std::style::Edges::all(10.0);
+            __style
         };
         let content = text_content_box(
             LayoutRect {
@@ -16871,16 +17012,17 @@ mod tests {
             (BorderLineStyle::Groove, 154, 238),
             (BorderLineStyle::Ridge, 238, 154),
         ] {
-            let style = Style {
-                border_width: 10.0,
-                border_color: w3cos_std::color::Color::BLACK,
-                border_top_width: Some(10.0),
-                border_right_width: Some(10.0),
-                border_bottom_width: Some(10.0),
-                border_left_width: Some(10.0),
-                border_styles: [Some(line_style); 4],
-                border_current_color: Some([true; 4]),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.set_border_width(10.0);
+                __style.set_border_color(w3cos_std::color::Color::BLACK);
+                __style.set_border_top_width(Some(10.0));
+                __style.set_border_right_width(Some(10.0));
+                __style.set_border_bottom_width(Some(10.0));
+                __style.set_border_left_width(Some(10.0));
+                __style.set_border_styles([Some(line_style); 4]);
+                __style.set_border_current_color(Some([true; 4]));
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((120, 120)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -17066,10 +17208,11 @@ mod tests {
                     rect,
                     rect,
                     0.0,
-                    &Style {
-                        background_image: Some("url(viewport.svg)".into()),
-                        background_repeat: Some("no-repeat".into()),
-                        ..Style::default()
+                    &{
+                        let mut __style = Style::default();
+                        __style.set_background_image(Some("url(viewport.svg)".into()));
+                        __style.set_background_repeat(Some("no-repeat".into()));
+                        __style
                     },
                     1.0,
                 );
@@ -17136,9 +17279,11 @@ mod tests {
                 height: 4.0,
             },
             0.0,
-            &Style {
-                background_image: Some("url(\"fractional-background.png\")".to_string()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style
+                    .set_background_image(Some("url(\"fractional-background.png\")".to_string()));
+                __style
             },
             1.0,
         );
@@ -17182,11 +17327,12 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(centered-midpoint.png)".into()),
-                background_position: Some("center top".into()),
-                background_repeat: Some("repeat-x".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(centered-midpoint.png)".into()));
+                __style.set_background_position(Some("center top".into()));
+                __style.set_background_repeat(Some("repeat-x".into()));
+                __style
             },
             1.0,
         );
@@ -17231,10 +17377,11 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(fractional-texels.png)".into()),
-                background_position: Some("0.5px 0".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(fractional-texels.png)".into()));
+                __style.set_background_position(Some("0.5px 0".into()));
+                __style
             },
             1.0,
         );
@@ -17278,11 +17425,12 @@ mod tests {
                     rect,
                     rect,
                     0.0,
-                    &Style {
-                        background_image: Some("url(snapped-raster.png)".into()),
-                        background_position: Some("0.5px 0".into()),
-                        background_repeat: Some("no-repeat".into()),
-                        ..Style::default()
+                    &{
+                        let mut __style = Style::default();
+                        __style.set_background_image(Some("url(snapped-raster.png)".into()));
+                        __style.set_background_position(Some("0.5px 0".into()));
+                        __style.set_background_repeat(Some("no-repeat".into()));
+                        __style
                     },
                     1.0,
                 );
@@ -17345,9 +17493,10 @@ mod tests {
                 height: 80.0,
             },
             0.0,
-            &Style {
-                background_image: Some("url(single-tile-bleed.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(single-tile-bleed.png)".into()));
+                __style
             },
             1.0,
         );
@@ -17391,10 +17540,11 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(two-tile-phase.png)".into()),
-                background_position: Some("0.5px 0".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(two-tile-phase.png)".into()));
+                __style.set_background_position(Some("0.5px 0".into()));
+                __style
             },
             1.0,
         );
@@ -17436,9 +17586,10 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(one-pixel-repeat.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(one-pixel-repeat.png)".into()));
+                __style
             },
             1.0,
         );
@@ -17488,9 +17639,10 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(two-pixel-repeat.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(two-pixel-repeat.png)".into()));
+                __style
             },
             1.0,
         );
@@ -17520,12 +17672,13 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 15.0,
-            line_height: 1.0,
-            background: w3cos_std::color::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 15.0;
+            __style.line_height = 1.0;
+            __style.background = w3cos_std::color::Color::rgb(0, 0, 255);
+            __style
         };
         draw_text_in_rect(
             surface.canvas(),
@@ -17746,12 +17899,13 @@ mod tests {
             Rect::from_xywh(68.0, 50.0, 135.0, 15.0),
             &color_paint(w3cos_std::Color::rgb(0, 0, 255), 1.0),
         );
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: 15.0,
-            line_height: 1.0,
-            color: w3cos_std::Color::rgb(255, 165, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 15.0;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::Color::rgb(255, 165, 0);
+            __style
         };
         let (_, face) = registered_typeface_covering(&style, "xx xx xx ").unwrap();
         draw_text_line(
@@ -17786,15 +17940,16 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 10.0,
-            border_color: w3cos_std::color::Color::rgb(0, 0, 255),
-            border_top_width: Some(10.0),
-            border_right_width: Some(0.0),
-            border_bottom_width: Some(10.0),
-            border_left_width: Some(0.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 10.0;
+            __style.set_border_color(w3cos_std::color::Color::rgb(0, 0, 255));
+            __style.set_border_top_width(Some(10.0));
+            __style.set_border_right_width(Some(0.0));
+            __style.set_border_bottom_width(Some(10.0));
+            __style.set_border_left_width(Some(0.0));
+            __style
         };
         draw_text_in_rect(
             surface.canvas(),
@@ -17819,7 +17974,7 @@ mod tests {
         );
 
         let mut terminal = style;
-        terminal.border_right_width = Some(10.0);
+        terminal.set_border_right_width(Some(10.0));
         draw_text_in_rect(
             surface.canvas(),
             LayoutRect {
@@ -17850,13 +18005,14 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
         let metrics_font = test_font();
-        let style = Style {
-            color: w3cos_std::color::Color::rgba(0, 0, 0, 255),
-            font_size: 20.0,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            overflow_x: Some(w3cos_std::style::Overflow::Hidden),
-            overflow_y: Some(w3cos_std::style::Overflow::Hidden),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::color::Color::rgba(0, 0, 0, 255);
+            __style.font_size = 20.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style.set_overflow_x(Some(w3cos_std::style::Overflow::Hidden));
+            __style.set_overflow_y(Some(w3cos_std::style::Overflow::Hidden));
+            __style
         };
         let rect = LayoutRect {
             x: 2.0,
@@ -17901,11 +18057,12 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
         let metrics_font = test_font();
-        let style = Style {
-            color: w3cos_std::color::Color::BLACK,
-            font_size: 20.0,
-            line_height: 1.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style.font_size = 20.0;
+            __style.line_height = 1.2;
+            __style
         };
 
         draw_text_in_rect(
@@ -17943,11 +18100,12 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
         let metrics_font = test_font();
-        let style = Style {
-            color: w3cos_std::color::Color::BLACK,
-            font_size: 16.0,
-            line_height: 1.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style
         };
         let used_line_height = crate::layout::inline_style_line_height(&style);
         draw_text_in_rect(
@@ -18027,22 +18185,25 @@ mod tests {
 
     #[test]
     fn block_text_starts_at_the_content_box_top_unless_explicitly_centered() {
-        let block = Style {
-            display: Display::Block,
-            ..Style::default()
+        let block = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         assert_eq!(text_vertical_offset(&block, 84.0, 19.2), 0.0);
 
-        let inline_block = Style {
-            display: Display::InlineBlock,
-            ..Style::default()
+        let inline_block = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style
         };
         assert_eq!(text_vertical_offset(&inline_block, 84.0, 19.2), 0.0);
 
-        let centered = Style {
-            display: Display::Block,
-            justify_content: JustifyContent::Center,
-            ..Style::default()
+        let centered = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_justify_content(JustifyContent::Center);
+            __style
         };
         assert!((text_vertical_offset(&centered, 84.0, 19.2) - 32.4).abs() < 0.01);
     }
@@ -18052,11 +18213,12 @@ mod tests {
         // A short `line-height` overflows the line box symmetrically. The
         // painter must not add that half-leading back as a centring offset, or
         // the glyph lands on the line box top instead of bleeding above it.
-        let inline = Style {
-            display: Display::Inline,
-            font_size: 20.0,
-            line_height: 0.0,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 20.0;
+            __style.line_height = 0.0;
+            __style
         };
         assert_eq!(text_vertical_offset(&inline, 20.0, 0.0), 0.0);
         assert_eq!(text_vertical_offset(&inline, 20.0, 10.0), 0.0);
@@ -18066,15 +18228,17 @@ mod tests {
             w3cos_std::style::Position::Absolute,
             w3cos_std::style::Position::Fixed,
         ] {
-            let blockified = Style {
-                position,
-                ..inline.clone()
+            let blockified = {
+                let mut __style = inline.clone();
+                __style.position = position;
+                __style
             };
             assert!((text_vertical_offset(&blockified, 20.0, 0.0) - 10.0).abs() < 0.01);
         }
-        let floated = Style {
-            float: w3cos_std::style::Float::Left,
-            ..inline.clone()
+        let floated = {
+            let mut __style = inline.clone();
+            __style.float = w3cos_std::style::Float::Left;
+            __style
         };
         assert!((text_vertical_offset(&floated, 20.0, 0.0) - 10.0).abs() < 0.01);
     }
@@ -18112,9 +18276,10 @@ mod tests {
             Display::TableCaption,
             Display::ListItem,
         ] {
-            let style = Style {
-                display,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             };
             assert_eq!(
                 alignment_ink_left("Filler text", ink_left, 16.0, &typeface, &style),
@@ -18125,9 +18290,10 @@ mod tests {
         // Only the displays that generate no box of their own keep the ink
         // compensation, and those never paint text.
         for display in [Display::None, Display::Contents] {
-            let style = Style {
-                display,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             };
             assert_eq!(
                 alignment_ink_left("Filler text", ink_left, 16.0, &typeface, &style),
@@ -18139,14 +18305,13 @@ mod tests {
 
     #[test]
     fn line_box_centers_the_em_box_with_half_leading() {
-        let style = Style {
-            // Ahem's ascent/descent sum is exactly one em. An unspecified
-            // embedding font need not have this geometry.
-            font_family: Some("Ahem".into()),
-            font_size: 30.0,
-            line_height: 4.0,
-            line_height_is_normal: false,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 30.0;
+            __style.line_height = 4.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
         assert_eq!(line_box_half_leading(&style), 45.0);
         assert_eq!(
@@ -18154,9 +18319,10 @@ mod tests {
             69.0
         );
 
-        let inline = Style {
-            display: Display::Inline,
-            ..style
+        let inline = {
+            let mut __style = style;
+            __style.display = Display::Inline;
+            __style
         };
         assert_eq!(line_box_half_leading(&inline), 0.0);
     }
@@ -18168,15 +18334,16 @@ mod tests {
             w3cos_std::style::Position::Absolute,
             w3cos_std::style::Position::Fixed,
         ] {
-            let style = Style {
-                display: Display::Block,
-                position,
-                font_family: Some("monospace".into()),
-                font_size: 32.0,
-                font_weight: 700,
-                line_height: 1.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.position = position;
+                __style.font_family = Some("monospace".into());
+                __style.font_size = 32.0;
+                __style.font_weight = 700;
+                __style.line_height = 1.0;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             let metrics = resolved_font_geometry(&style).unwrap();
             assert_eq!(
@@ -18193,25 +18360,27 @@ mod tests {
             w3cos_std::style::Position::Absolute,
             w3cos_std::style::Position::Fixed,
         ] {
-            let style = Style {
-                display: Display::Inline,
-                position,
-                font_family: Some("Ahem".into()),
-                font_size: 30.0,
-                line_height: 4.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.position = position;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 30.0;
+                __style.line_height = 4.0;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             assert_eq!(line_box_half_leading(&style), 45.0);
         }
-        let floated = Style {
-            display: Display::Inline,
-            float: w3cos_std::style::Float::Left,
-            font_family: Some("Ahem".into()),
-            font_size: 30.0,
-            line_height: 4.0,
-            line_height_is_normal: false,
-            ..Style::default()
+        let floated = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.float = w3cos_std::style::Float::Left;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 30.0;
+            __style.line_height = 4.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
         assert_eq!(line_box_half_leading(&floated), 45.0);
     }
@@ -18219,13 +18388,14 @@ mod tests {
     #[test]
     fn blockified_text_preserves_the_concrete_font_baseline() {
         for family in [None, Some("serif".into()), Some("sans-serif".into())] {
-            let block = Style {
-                display: Display::Block,
-                font_family: family,
-                font_size: 30.0,
-                line_height: 4.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            let block = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.font_family = family;
+                __style.font_size = 30.0;
+                __style.line_height = 4.0;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             let metrics = resolved_font_geometry(&block).unwrap();
             let baseline = crate::layout::inline_font_baseline_from_line_top(&block, 120.0);
@@ -18243,11 +18413,12 @@ mod tests {
                     w3cos_std::style::Float::Left,
                 ),
             ] {
-                let style = Style {
-                    display: Display::Inline,
-                    position,
-                    float,
-                    ..block.clone()
+                let style = {
+                    let mut __style = block.clone();
+                    __style.display = Display::Inline;
+                    __style.position = position;
+                    __style.float = float;
+                    __style
                 };
                 assert_eq!(
                     metrics.ascent + line_box_half_leading(&style),
@@ -18278,10 +18449,11 @@ mod tests {
         // CSS2 inline-box cases use the browser's generic serif face. Its
         // OpenType positioning adjusts Tw even though Skia's legacy pair
         // adjustment API reports no adjustments for this face.
-        let style = Style {
-            font_family: Some("serif".to_string()),
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".to_string());
+            __style.font_size = 16.0;
+            __style
         };
         let typeface = generic_serif_typeface(&style).expect("macOS generic serif face");
         let separate = ["T", "w", "o"]
@@ -18307,10 +18479,11 @@ mod tests {
                 ..Default::default()
             })
             .expect("register the ligature-capable Chrome control face");
-        let style = Style {
-            font_family: Some(family.into()),
-            font_size: 64.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(family.into());
+            __style.font_size = 64.0;
+            __style
         };
         let split = measure_skia_cssom_fragment_advances(&["f", "i"], &style)
             .expect("shape one physical run across the owner boundary");
@@ -18329,21 +18502,24 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
-        let style = Style {
-            font_family: Some("Ahem".to_string()),
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".to_string());
+            __style.font_size = 20.0;
+            __style
         };
 
         assert_eq!(measure_skia_text_advance(" A ", &typeface, &style), 60.0);
-        let spaced = Style {
-            word_spacing: 30.0,
-            ..style.clone()
+        let spaced = {
+            let mut __style = style.clone();
+            __style.set_word_spacing(30.0);
+            __style
         };
         assert_eq!(measure_skia_text_advance("A A", &typeface, &spaced), 90.0);
-        let letter_spaced = Style {
-            letter_spacing: 96.0,
-            ..style.clone()
+        let letter_spaced = {
+            let mut __style = style.clone();
+            __style.set_letter_spacing(96.0);
+            __style
         };
         assert_eq!(
             measure_skia_text_advance("xx", &typeface, &letter_spaced),
@@ -18399,10 +18575,11 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
-        let style = Style {
-            font_family: Some("TestSans".to_string()),
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("TestSans".to_string());
+            __style.font_size = 16.0;
+            __style
         };
         let phrase = "the cat sat on the mat";
         let longer = "the cat sat on the mat again today";
@@ -18455,9 +18632,10 @@ mod tests {
 
         // letter-spacing is not split (the last-character spacing would
         // differ at each token); the official path must still be used.
-        let letter_spaced = Style {
-            letter_spacing: 2.0,
-            ..style.clone()
+        let letter_spaced = {
+            let mut __style = style.clone();
+            __style.set_letter_spacing(2.0);
+            __style
         };
         PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(1)));
         reset_paint_word_width_for_test();
@@ -18473,9 +18651,10 @@ mod tests {
     fn registered_css_font_supplies_skia_typeface_and_releases_with_owner() {
         const OWNER: u64 = 0x534b_4941_464f_4e54;
         const FAMILY: &str = "W3COS Skia Font Test";
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         assert!(registered_typeface(&style).is_none());
         crate::font_face::FontRegistry::global()
@@ -18500,9 +18679,10 @@ mod tests {
 
     #[test]
     fn generic_serif_selects_a_system_serif_typeface() {
-        let style = Style {
-            font_family: Some("serif".to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".to_string());
+            __style
         };
         let serif = generic_serif_typeface(&style).expect("system serif typeface");
         assert_ne!(serif.family_name(), "Inter");
@@ -18513,11 +18693,12 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Block,
-            color: w3cos_std::color::Color::BLACK,
-            font_family: Some("serif".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style.font_family = Some("serif".into());
+            __style
         };
         let kind = ComponentKind::Text {
             content:
@@ -18537,9 +18718,10 @@ mod tests {
                     height,
                 },
                 &kind,
-                &Style {
-                    display,
-                    ..style.clone()
+                &{
+                    let mut __style = style.clone();
+                    __style.display = display;
+                    __style
                 },
                 &typeface,
                 crate::layout::layout_font(),
@@ -18595,10 +18777,11 @@ mod tests {
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
         let text = "Some words justified";
-        let style = Style {
-            font_family: Some("serif".into()),
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 20.0;
+            __style
         };
         let available =
             text_layout::inline_layout_advance(measure_skia_text_advance(text, &primary, &style))
@@ -18626,9 +18809,10 @@ mod tests {
                     expansion,
                 );
             } else {
-                let reference = Style {
-                    word_spacing: 10.0,
-                    ..style.clone()
+                let reference = {
+                    let mut __style = style.clone();
+                    __style.set_word_spacing(10.0);
+                    __style
                 };
                 draw_text_line(
                     surface.canvas(),
@@ -18655,13 +18839,14 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            background: w3cos_std::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.background = w3cos_std::Color::rgb(0, 0, 255);
+            __style
         };
         let fragment = LayoutRect {
             x: 80.0,
@@ -18709,11 +18894,12 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         let text = "All the words are aligned on the same baseline.";
-        let mut style = Style {
-            font_family: Some("serif".into()),
-            font_size: 15.0,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 15.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style
         };
         w3cos_std::inline_text::set_fragment_ends(&mut style, text, &[8, 13, text.len()]);
         let render = |coalesced| {
@@ -18735,7 +18921,7 @@ mod tests {
             } else {
                 let mut plain = style.clone();
                 plain
-                    .custom_properties
+                    .custom_properties_mut()
                     .as_mut()
                     .unwrap()
                     .remove(w3cos_std::inline_text::FRAGMENT_ENDS);
@@ -18772,12 +18958,13 @@ mod tests {
             .unwrap();
         for family in ["Ahem", "monospace", "serif"] {
             for spacing in [0.0, 12.0] {
-                let style = Style {
-                    font_family: Some(family.into()),
-                    font_size: 20.0,
-                    white_space: w3cos_std::style::WhiteSpace::Pre,
-                    word_spacing: spacing,
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.font_family = Some(family.into());
+                    __style.font_size = 20.0;
+                    __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+                    __style.set_word_spacing(spacing);
+                    __style
                 };
                 let stop = 8.0 * measure_skia_text_advance(" ", &primary, &style);
                 let text = "A\tB\tC";
@@ -18848,10 +19035,11 @@ mod tests {
             .match_family_style("Courier", FontStyle::normal())
             .unwrap();
         for size in [13.0, 16.0] {
-            let style = Style {
-                font_family: Some("monospace".into()),
-                font_size: size,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("monospace".into());
+                __style.font_size = size;
+                __style
             };
             let runs = css_font_runs("0W", &primary, &style);
             assert!(
@@ -18880,14 +19068,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("monospace".to_string()),
-            font_size: 32.0,
-            font_weight: 700,
-            line_height: 1.0,
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("monospace".to_string());
+            __style.font_size = 32.0;
+            __style.font_weight = 700;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let render = |lines: &[&str]| {
             let mut surface = Surface::new_raster_n32_premul((240, 96)).unwrap();
@@ -18930,21 +19119,23 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let leading = line_box_half_leading(&Style {
-            display: Display::Block,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.2,
-            ..Style::default()
+        let leading = line_box_half_leading(&{
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style
         });
         let render = |display| {
-            let style = Style {
-                display,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height: 1.2,
-                color: w3cos_std::color::Color::BLACK,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.2;
+                __style.color = w3cos_std::color::Color::BLACK;
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((96, 40)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -19002,11 +19193,12 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let render = |fragments: &[(f32, &str)]| {
             let mut surface = Surface::new_raster_n32_premul((96, 32)).unwrap();
@@ -19054,11 +19246,12 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".to_string()),
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".to_string());
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let advance = |text: &str| measure_skia_text_advance(text, &typeface, &style);
         let origin = 11.0;
@@ -19122,11 +19315,12 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Courier", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_family: Some("monospace".into()),
-            font_size: (10.0_f64 * 96.0 / 72.0) as f32,
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("monospace".into());
+            __style.font_size = (10.0_f64 * 96.0 / 72.0) as f32;
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let text = " The   spacing  on      these         two  sentences need to be the    same!  ";
         let shaped = crate::skia_text_run::shape_visual_run(text, &face, &style).unwrap();
@@ -19215,11 +19409,12 @@ mod tests {
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
         for size in [16.0, 24.0, 96.0] {
-            let style = Style {
-                font_family: Some("serif".into()),
-                font_size: size,
-                color: w3cos_std::color::Color::rgb(0, 128, 0),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("serif".into());
+                __style.font_size = size;
+                __style.color = w3cos_std::color::Color::rgb(0, 128, 0);
+                __style
             };
             let shaped =
                 crate::skia_text_run::shape_visual_run("Filler Text", &face, &style).unwrap();
@@ -19276,18 +19471,20 @@ mod tests {
     fn primary_font_strut_skips_unicode_subsets_without_space() {
         const OWNER: u64 = 0x5354_5255_5453_5043;
         const FAMILY: &str = "W3COS Strut Space Subset";
-        let fallback_style = Style {
-            font_size: 100.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let fallback_style = {
+            let mut __style = Style::default();
+            __style.font_size = 100.0;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-html-standard-font".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let fallback = resolved_font_geometry(&fallback_style).unwrap();
-        let style = Style {
-            font_family: Some(FAMILY.into()),
-            ..fallback_style
+        let style = {
+            let mut __style = fallback_style;
+            __style.font_family = Some(FAMILY.into());
+            __style
         };
         for (range, includes_space) in [("U+0061, U+0020", true), ("U+0061", false)] {
             crate::font_face::FontRegistry::global().clear_owner(OWNER);
@@ -19323,9 +19520,10 @@ mod tests {
     fn css_font_runs_follow_unicode_range_subsets() {
         const OWNER: u64 = 0x534b_4941_5355_4253;
         const FAMILY: &str = "W3COS Skia Subset Test";
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         for unicode_range in ["U+0057", "U+0030-0039"] {
             crate::font_face::FontRegistry::global()
@@ -19489,7 +19687,7 @@ mod tests {
         assert_eq!(&plain[center..center + 4], &[255, 0, 0, 255]);
 
         let mut filtered_style = style.clone();
-        filtered_style.filter = Some("invert(1)".into());
+        filtered_style.set_filter(Some("invert(1)".into()));
         let filtered_nodes = [(
             7,
             LayoutRect {
@@ -19529,7 +19727,7 @@ mod tests {
         use crate::paint_artifact::PaintNode;
 
         let mut parent_style = Style::default();
-        parent_style.filter = Some("invert(1)".into());
+        parent_style.set_filter(Some("invert(1)".into()));
         let mut red_style = Style::default();
         red_style.background = w3cos_std::color::Color::rgb(255, 0, 0);
         let mut blue_style = Style::default();
@@ -19701,12 +19899,13 @@ mod tests {
         let kind = ComponentKind::Image {
             src: file.path().to_string_lossy().into_owned(),
         };
-        let style = Style {
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(2.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let nodes = [(
             3,

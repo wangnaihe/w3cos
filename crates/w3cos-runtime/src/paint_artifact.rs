@@ -113,7 +113,7 @@ pub struct PaintNode {
 impl PaintNode {
     /// UA paint children are appended after all DOM/layout source nodes.
     pub(crate) fn is_paint_only(&self) -> bool {
-        self.style.custom_properties.as_ref().is_some_and(|p| {
+        self.style.custom_properties().as_ref().is_some_and(|p| {
             const KEY: &str = "--w3cos-internal-media-controls-layer";
             p.may_contain(KEY) && p.contains_key(KEY)
         })
@@ -146,7 +146,7 @@ impl InlineLineContext {
         let padding = style.padding_lengths();
         let margin = style.margin_lengths();
         let widths = crate::text_layout::inline_fragment_border_widths(style, first, last);
-        let rtl = style.direction == w3cos_std::style::TextDirection::Rtl;
+        let rtl = style.direction() == w3cos_std::style::TextDirection::Rtl;
         let left = if (first && !rtl) || (last && rtl) {
             margin.left + padding.left + widths[3]
         } else {
@@ -179,8 +179,8 @@ impl InlineLineContext {
 }
 
 pub fn effective_z_order(style: &Style, inherited: i32) -> i32 {
-    if style.z_index != 0 {
-        style.z_index
+    if style.z_index() != 0 {
+        style.z_index()
     } else if matches!(
         style.position,
         Position::Relative | Position::Absolute | Position::Fixed | Position::Sticky
@@ -296,7 +296,7 @@ fn resolve_translate_percent(
         };
         let Some((x, y)) = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-translate-percent"))
             .and_then(|value| value.split_once(','))
@@ -304,8 +304,8 @@ fn resolve_translate_percent(
         else {
             continue;
         };
-        node.style.transform.translate_x += rect.width * x / 100.0;
-        node.style.transform.translate_y += rect.height * y / 100.0;
+        node.style.transform_mut().translate_x += rect.width * x / 100.0;
+        node.style.transform_mut().translate_y += rect.height * y / 100.0;
     }
 }
 
@@ -584,7 +584,7 @@ const BIDI_LOGICAL_ORDER: &str = "--w3cos-internal-bidi-logical-order";
 #[inline(always)]
 fn bidi_logical_rank(node: &PaintNode) -> Option<usize> {
     node.style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .filter(|properties| properties.may_contain(BIDI_LOGICAL_ORDER))
         .and_then(|properties| properties.get(BIDI_LOGICAL_ORDER))
@@ -1432,7 +1432,7 @@ fn persistent_nodes_probe(artifact: &PaintArtifact, previous: &PaintArtifact, so
                 let moved = index < source_len && in_ranges(&moved, index);
                 let props = |node: &PaintNode| {
                     node.style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .map(|p| format!("{p:?}"))
                         .unwrap_or_default()
@@ -1849,7 +1849,7 @@ fn split_owner_reuse_count(field: usize) {
 fn split_positioned_inline_owner(node: &PaintNode) -> Option<&str> {
     const KEY: &str = "--w3cos-internal-positioned-inline-owner";
     node.style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .filter(|properties| properties.may_contain(KEY))?
         .get(KEY)
@@ -1924,7 +1924,7 @@ fn inline_fragment_clip_rect(
     rect: LayoutRect,
 ) -> Option<LayoutRect> {
     let internal_clip = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-inline-fragment-clip"))
         .and_then(|value| {
@@ -1965,7 +1965,7 @@ fn css2_clip_rect(style: &Style, rect: LayoutRect) -> Option<LayoutRect> {
     if !matches!(style.position, Position::Absolute | Position::Fixed) {
         return None;
     }
-    let clip = style.clip?;
+    let clip = style.clip()?;
     let resolve = |side: Option<w3cos_std::style::Dimension>, auto: f32| match side {
         Some(w3cos_std::style::Dimension::Px(value)) => value,
         Some(w3cos_std::style::Dimension::Rem(value)) => value * 16.0,
@@ -2298,7 +2298,7 @@ mod table_passes {
                     .map(|index| nodes[index].style.clone())
                     .collect();
                 let translation_safe = outputs.iter().all(|style| {
-                    style.custom_properties.as_ref().is_none_or(|properties| {
+                    style.custom_properties().as_ref().is_none_or(|properties| {
                         !properties.contains_key(TABLE_BACKGROUND_FRAGMENTS)
                     })
                 });
@@ -2349,7 +2349,7 @@ fn suppress_improper_nested_table_part_backgrounds(nodes: &mut [PaintNode]) {
             // layer backgrounds, not independent box fills, so without cells
             // of their own they contribute no painted area.
             nodes[index].style.background = Color::TRANSPARENT;
-            nodes[index].style.background_image = None;
+            nodes[index].style.set_background_image(None);
         }
     }
 }
@@ -2361,19 +2361,19 @@ fn suppress_hidden_empty_cell_paint(nodes: &mut [PaintNode]) {
         .collect::<std::collections::HashSet<_>>();
     for (index, node) in nodes.iter_mut().enumerate() {
         if node.style.display != Display::TableCell
-            || node.style.border_collapse
-            || !node.style.empty_cells_hide
+            || node.style.border_collapse()
+            || !node.style.empty_cells_hide()
             || has_child.contains(&index)
         {
             continue;
         }
         node.style.background = Color::TRANSPARENT;
-        node.style.background_image = None;
-        node.style.border_width = 0.0;
-        node.style.border_top_width = None;
-        node.style.border_right_width = None;
-        node.style.border_bottom_width = None;
-        node.style.border_left_width = None;
+        node.style.set_background_image(None);
+        node.style.set_border_width(0.0);
+        node.style.set_border_top_width(None);
+        node.style.set_border_right_width(None);
+        node.style.set_border_bottom_width(None);
+        node.style.set_border_left_width(None);
     }
 }
 
@@ -2500,7 +2500,7 @@ fn style_adjust_memo_mode() -> u8 {
 /// pieces; each piece stands for the word box lowering used to make.
 pub(crate) fn is_virtual_words(style: &Style) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key(w3cos_dom::document::VIRTUAL_WORDS))
 }
@@ -2524,8 +2524,8 @@ fn inline_line_start(
     Some(
         parent_rect.x
             + parent_style
-                .border_left_width
-                .unwrap_or(parent_style.border_width)
+                .border_left_width()
+                .unwrap_or(parent_style.border_width())
             + parent_style.padding_left_length(),
     )
 }
@@ -2584,7 +2584,7 @@ fn trim_line_start_white_space_ranged(
         let node = &nodes[index];
         if node.style.display != Display::Inline
             || matches!(
-                node.style.white_space,
+                node.style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap
             )
             // Virtual words trim per piece (set_text_fragments).
@@ -2637,8 +2637,8 @@ fn trim_line_start_white_space_ranged(
         };
         let line_start = parent_rect.x
             + parent_style
-                .border_left_width
-                .unwrap_or(parent_style.border_width)
+                .border_left_width()
+                .unwrap_or(parent_style.border_width())
             + parent_style.padding_left_length();
         if (rect.x - line_start).abs() > 0.01 {
             continue;
@@ -2673,7 +2673,7 @@ fn annotate_separated_table_background_fragments(
     }
     fn column_span(style: &Style) -> usize {
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-table-column-span"))
             .and_then(|span| span.parse::<usize>().ok())
@@ -2702,7 +2702,7 @@ fn annotate_separated_table_background_fragments(
                 | Display::TableHeaderGroup
                 | Display::TableFooterGroup
         ) || (nodes[source].style.background.a == 0
-            && nodes[source].style.background_image.is_none())
+            && nodes[source].style.background_image().is_none())
         {
             continue;
         }
@@ -2715,10 +2715,10 @@ fn annotate_separated_table_background_fragments(
         });
         if !table_has_cells {
             nodes[source].style.background = Color::TRANSPARENT;
-            nodes[source].style.background_image = None;
+            nodes[source].style.set_background_image(None);
             continue;
         }
-        if nodes[table].style.border_collapse {
+        if nodes[table].style.border_collapse() {
             continue;
         }
         let columns = (0..original_len)
@@ -2782,7 +2782,7 @@ fn annotate_separated_table_background_fragments(
         if !fragments.is_empty() {
             nodes[source]
                 .style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(TABLE_BACKGROUND_FRAGMENTS.to_string(), fragments.join(";"));
         }
@@ -2796,7 +2796,7 @@ fn annotate_separated_table_background_fragments(
 fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
     fn column_span(style: &Style) -> usize {
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-table-column-span"))
             .and_then(|span| span.parse::<usize>().ok())
@@ -2820,7 +2820,8 @@ fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
     // A table projects its columns only when one of them is collapsed; with
     // no collapsed column anywhere every table below would be skipped.
     let any_collapsed_column = nodes.iter().any(|node| {
-        node.style.display == Display::TableColumn && node.style.visibility == Visibility::Collapse
+        node.style.display == Display::TableColumn
+            && node.style.visibility() == Visibility::Collapse
     });
     let tables = nodes
         .iter()
@@ -2839,7 +2840,7 @@ fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
                 node.style.display == Display::TableColumn
                     && nearest_table(nodes, *index) == Some(table)
             })
-            .map(|(_, node)| node.style.visibility == Visibility::Collapse)
+            .map(|(_, node)| node.style.visibility() == Visibility::Collapse)
             .collect::<Vec<_>>();
         if !collapsed_columns.iter().any(|collapsed| *collapsed) {
             continue;
@@ -2871,9 +2872,9 @@ fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
                 let all_collapsed = !covered_columns.is_empty()
                     && covered_columns.iter().all(|collapsed| *collapsed);
                 if all_collapsed {
-                    nodes[cell].style.visibility = Visibility::Collapse;
-                    nodes[cell].style.overflow_x = Some(Overflow::Hidden);
-                    nodes[cell].style.overflow_y = Some(Overflow::Hidden);
+                    nodes[cell].style.set_visibility(Visibility::Collapse);
+                    nodes[cell].style.set_overflow_x(Some(Overflow::Hidden));
+                    nodes[cell].style.set_overflow_y(Some(Overflow::Hidden));
                 }
                 column = column.saturating_add(span);
             }
@@ -2883,7 +2884,8 @@ fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
         .iter()
         .enumerate()
         .filter(|(_, node)| {
-            node.style.display == Display::TableRow && node.style.visibility == Visibility::Collapse
+            node.style.display == Display::TableRow
+                && node.style.visibility() == Visibility::Collapse
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -2892,7 +2894,7 @@ fn project_collapsed_table_tracks_to_cells(nodes: &mut [PaintNode]) {
             .iter_mut()
             .filter(|node| node.parent == Some(row) && node.style.display == Display::TableCell)
         {
-            node.style.visibility = Visibility::Collapse;
+            node.style.set_visibility(Visibility::Collapse);
         }
     }
 }
@@ -2915,57 +2917,57 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
 
     fn edge(style: &Style, side: usize) -> (f32, Color) {
         let width = match side {
-            0 => style.border_top_width,
-            1 => style.border_right_width,
-            2 => style.border_bottom_width,
-            _ => style.border_left_width,
+            0 => style.border_top_width(),
+            1 => style.border_right_width(),
+            2 => style.border_bottom_width(),
+            _ => style.border_left_width(),
         }
-        .unwrap_or(style.border_width);
+        .unwrap_or(style.border_width());
         let color = match side {
-            0 => style.border_top_color,
-            1 => style.border_right_color,
-            2 => style.border_bottom_color,
-            _ => style.border_left_color,
+            0 => style.border_top_color(),
+            1 => style.border_right_color(),
+            2 => style.border_bottom_color(),
+            _ => style.border_left_color(),
         }
-        .unwrap_or(style.border_color);
+        .unwrap_or(style.border_color());
         (width, color)
     }
     fn set_edge(style: &mut Style, side: usize, width: f32, color: Color) {
         match side {
             0 => {
-                style.border_top_width = Some(width);
-                style.border_top_color = Some(color);
+                style.set_border_top_width(Some(width));
+                style.set_border_top_color(Some(color));
             }
             1 => {
-                style.border_right_width = Some(width);
-                style.border_right_color = Some(color);
+                style.set_border_right_width(Some(width));
+                style.set_border_right_color(Some(color));
             }
             2 => {
-                style.border_bottom_width = Some(width);
-                style.border_bottom_color = Some(color);
+                style.set_border_bottom_width(Some(width));
+                style.set_border_bottom_color(Some(color));
             }
             _ => {
-                style.border_left_width = Some(width);
-                style.border_left_color = Some(color);
+                style.set_border_left_width(Some(width));
+                style.set_border_left_color(Some(color));
             }
         }
     }
     fn hidden(style: &Style, side: usize) -> bool {
-        style.border_styles[side] == Some(w3cos_std::style::BorderLineStyle::Hidden)
+        style.border_styles()[side] == Some(w3cos_std::style::BorderLineStyle::Hidden)
     }
     fn adopt_edge(nodes: &mut [PaintNode], owner: usize, cell: usize, side: usize) {
         let (width, color) = edge(&nodes[owner].style, side);
-        let line_style = nodes[owner].style.border_styles[side];
+        let line_style = nodes[owner].style.border_styles()[side];
         let current_color = nodes[owner]
             .style
-            .border_current_color
+            .border_current_color()
             .is_some_and(|mask| mask[side]);
         set_edge(&mut nodes[cell].style, side, width, color);
-        nodes[cell].style.border_styles[side] = line_style;
-        if current_color || nodes[cell].style.border_current_color.is_some() {
+        nodes[cell].style.border_styles_mut()[side] = line_style;
+        if current_color || nodes[cell].style.border_current_color().is_some() {
             nodes[cell]
                 .style
-                .border_current_color
+                .border_current_color()
                 .get_or_insert([false; 4])[side] = current_color;
         }
     }
@@ -2973,7 +2975,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         use w3cos_std::style::BorderLineStyle;
         // Compare authored styles before color/owner precedence. Outset's
         // groove-like painting does not change its conflict priority.
-        match style.border_styles[side].unwrap_or(BorderLineStyle::Solid) {
+        match style.border_styles()[side].unwrap_or(BorderLineStyle::Solid) {
             BorderLineStyle::Hidden => 10,
             BorderLineStyle::Double => 9,
             BorderLineStyle::Solid => 8,
@@ -2987,13 +2989,15 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         }
     }
     fn hide_edge(style: &mut Style, side: usize) {
-        style.border_styles[side] = Some(w3cos_std::style::BorderLineStyle::Hidden);
+        style.border_styles_mut()[side] = Some(w3cos_std::style::BorderLineStyle::Hidden);
         set_edge(style, side, 0.0, Color::TRANSPARENT);
     }
     fn suppress_edge(style: &mut Style, side: usize, width: f32) {
         const NAMES: [&str; 4] = ["top", "right", "bottom", "left"];
         set_edge(style, side, width, Color::TRANSPARENT);
-        let properties = style.custom_properties.get_or_insert_with(Default::default);
+        let properties = style
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default);
         let value = match properties.get(COLLAPSED_BORDER_SUPPRESSED) {
             Some(existing) => format!("{existing} {}", NAMES[side]),
             None => NAMES[side].to_string(),
@@ -3002,13 +3006,13 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
     }
 
     // Every pass below starts from a box in the collapsing border model.
-    if !nodes.iter().any(|node| node.style.border_collapse) {
+    if !nodes.iter().any(|node| node.style.border_collapse()) {
         return;
     }
     let rows = nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| node.style.display == Display::TableRow && node.style.border_collapse)
+        .filter(|(_, node)| node.style.display == Display::TableRow && node.style.border_collapse())
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     // Cell membership reads only parent and display, which neither pass
@@ -3034,7 +3038,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         .enumerate()
         .rev()
         .filter(|(_, node)| {
-            node.style.border_collapse
+            node.style.border_collapse()
                 && matches!(
                     node.style.display,
                     Display::TableRow
@@ -3115,7 +3119,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
             }
             fn span(style: &Style) -> usize {
                 style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|properties| properties.get("--w3cos-internal-table-column-span"))
                     .and_then(|value| value.parse::<usize>().ok())
@@ -3197,7 +3201,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
     let spanning_grids = crate::table_grid::calculate(&grid_nodes)
         .into_iter()
         .filter(|grid| {
-            nodes[grid.table].style.border_collapse
+            nodes[grid.table].style.border_collapse()
                 && grid.cells.iter().any(|cell| cell.row_span > 1)
         })
         .collect::<Vec<_>>();
@@ -3247,8 +3251,8 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
             let left_edge = edge(&nodes[left].style, 1);
             let right_edge = edge(&nodes[right].style, 3);
             let hidden_conflict = hidden(&nodes[left].style, 1) || hidden(&nodes[right].style, 3);
-            let left_collapsed = nodes[left].style.visibility == Visibility::Collapse;
-            let right_collapsed = nodes[right].style.visibility == Visibility::Collapse;
+            let left_collapsed = nodes[left].style.visibility() == Visibility::Collapse;
+            let right_collapsed = nodes[right].style.visibility() == Visibility::Collapse;
             let left_wins = if left_collapsed != right_collapsed {
                 !left_collapsed
             } else if left_edge.0 > right_edge.0 {
@@ -3259,7 +3263,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
             {
                 line_priority(&nodes[left].style, 1) > line_priority(&nodes[right].style, 3)
             } else {
-                nodes[*row].style.direction != TextDirection::Rtl
+                nodes[*row].style.direction() != TextDirection::Rtl
             };
             for (cell, side, span, won, other_width) in [
                 (left, 1, left_span, left_wins, right_edge.0),
@@ -3295,7 +3299,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         .enumerate()
         .filter(|(_, node)| {
             matches!(node.style.display, Display::Table | Display::InlineTable)
-                && node.style.border_collapse
+                && node.style.border_collapse()
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -3308,7 +3312,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         let visible_rows = table_rows
             .iter()
             .copied()
-            .filter(|row| nodes[*row].style.visibility != Visibility::Collapse)
+            .filter(|row| nodes[*row].style.visibility() != Visibility::Collapse)
             .collect::<Vec<_>>();
         let boundary_rows = if visible_rows.is_empty() {
             &table_rows
@@ -3322,16 +3326,16 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
         let mut boundary_cells = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         boundary_cells[0] = row_cells(first_row)
             .into_iter()
-            .filter(|cell| nodes[*cell].style.visibility != Visibility::Collapse)
+            .filter(|cell| nodes[*cell].style.visibility() != Visibility::Collapse)
             .collect();
         boundary_cells[2] = row_cells(last_row)
             .into_iter()
-            .filter(|cell| nodes[*cell].style.visibility != Visibility::Collapse)
+            .filter(|cell| nodes[*cell].style.visibility() != Visibility::Collapse)
             .collect();
         for row in boundary_rows {
             let cells = row_cells(*row)
                 .into_iter()
-                .filter(|cell| nodes[*cell].style.visibility != Visibility::Collapse)
+                .filter(|cell| nodes[*cell].style.visibility() != Visibility::Collapse)
                 .collect::<Vec<_>>();
             if let Some(first) = cells.first() {
                 boundary_cells[3].push(*first);
@@ -3389,7 +3393,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
                 .map(|cell| {
                     let span = nodes[cell]
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|properties| properties.get("--w3cos-internal-table-column-span"))
                         .and_then(|span| span.parse::<usize>().ok())
@@ -3422,8 +3426,8 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
             let top_edge = edge(&nodes[top].style, 2);
             let bottom_edge = edge(&nodes[bottom].style, 0);
             let hidden_conflict = hidden(&nodes[top].style, 2) || hidden(&nodes[bottom].style, 0);
-            let top_collapsed = nodes[top].style.visibility == Visibility::Collapse;
-            let bottom_collapsed = nodes[bottom].style.visibility == Visibility::Collapse;
+            let top_collapsed = nodes[top].style.visibility() == Visibility::Collapse;
+            let bottom_collapsed = nodes[bottom].style.visibility() == Visibility::Collapse;
             let bottom_wins = (top_collapsed && !bottom_collapsed)
                 || bottom_edge.0 > top_edge.0
                 || (bottom_edge.0 == top_edge.0
@@ -3489,8 +3493,8 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
     let mut offsets = HashMap::<usize, [[f32; 2]; 4]>::new();
     for (cell, node) in nodes.iter().enumerate() {
         if node.style.display != Display::TableCell
-            || !node.style.border_collapse
-            || node.style.visibility == Visibility::Collapse
+            || !node.style.border_collapse()
+            || node.style.visibility() == Visibility::Collapse
         {
             continue;
         }
@@ -3511,12 +3515,12 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
         }
         let Some(table) = table else { continue };
         let widths = [
-            node.style.border_top_width,
-            node.style.border_right_width,
-            node.style.border_bottom_width,
-            node.style.border_left_width,
+            node.style.border_top_width(),
+            node.style.border_right_width(),
+            node.style.border_bottom_width(),
+            node.style.border_left_width(),
         ]
-        .map(|width| width.unwrap_or(node.style.border_width));
+        .map(|width| width.unwrap_or(node.style.border_width()));
         let endpoints = [
             [(rect.x, rect.y), (rect.x + rect.width, rect.y)],
             [
@@ -3538,7 +3542,8 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
             {
                 continue;
             }
-            let priority = match node.style.border_styles[side].unwrap_or(BorderLineStyle::Solid) {
+            let priority = match node.style.border_styles()[side].unwrap_or(BorderLineStyle::Solid)
+            {
                 BorderLineStyle::None | BorderLineStyle::Hidden => continue,
                 BorderLineStyle::Double => 9,
                 BorderLineStyle::Solid => 8,
@@ -3650,7 +3655,7 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
     for (cell, offsets) in offsets {
         nodes[cell]
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 COLLAPSED_BORDER_JOINTS.into(),
@@ -3671,7 +3676,7 @@ fn extend_collapsed_borders_across_empty_rows(
     let rows = nodes
         .iter()
         .enumerate()
-        .filter(|(_, node)| node.style.display == Display::TableRow && node.style.border_collapse)
+        .filter(|(_, node)| node.style.display == Display::TableRow && node.style.border_collapse())
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
     let cells_by_row = table_cells_by_row(nodes);
@@ -3693,13 +3698,13 @@ fn extend_collapsed_borders_across_empty_rows(
         for cell in top_cells {
             let bottom_width = nodes[cell]
                 .style
-                .border_bottom_width
-                .unwrap_or(nodes[cell].style.border_width);
+                .border_bottom_width()
+                .unwrap_or(nodes[cell].style.border_width());
             let extension = extension.min(bottom_width);
             if extension > 0.0 {
                 nodes[cell]
                     .style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         COLLAPSED_BORDER_BOTTOM_EXTENSION.to_string(),
@@ -3716,7 +3721,7 @@ pub(crate) fn border_edge_paint_rects(
     widths: [f32; 4],
 ) -> [LayoutRect; 4] {
     let grid = rect;
-    let rect = if style.border_collapse && style.display == Display::TableCell {
+    let rect = if style.border_collapse() && style.display == Display::TableCell {
         LayoutRect {
             y: rect.y - widths[0] / 2.0,
             height: rect.height + widths[0] / 2.0 + widths[2] / 2.0,
@@ -3725,7 +3730,7 @@ pub(crate) fn border_edge_paint_rects(
     } else {
         rect
     };
-    if style.border_collapse
+    if style.border_collapse()
         && matches!(
             style.display,
             Display::TableColumn | Display::TableColumnGroup
@@ -3762,7 +3767,7 @@ pub(crate) fn border_edge_paint_rects(
             },
         ];
     }
-    let cell_inline_half = if style.border_collapse && style.display == Display::TableCell {
+    let cell_inline_half = if style.border_collapse() && style.display == Display::TableCell {
         0.5
     } else {
         0.0
@@ -3781,15 +3786,15 @@ pub(crate) fn border_edge_paint_rects(
         0.0
     };
     let bottom_extension = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(COLLAPSED_BORDER_BOTTOM_EXTENSION))
         .and_then(|value| value.parse::<f32>().ok())
         .filter(|value| value.is_finite() && *value > 0.0)
         .unwrap_or(0.0);
-    if style.border_collapse && style.display == Display::TableCell {
+    if style.border_collapse() && style.display == Display::TableCell {
         let joints = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(COLLAPSED_BORDER_JOINTS))
             .and_then(|value| {
@@ -3875,20 +3880,20 @@ pub(crate) fn border_edge_paint_rects(
 }
 
 pub(crate) fn paint_inline_border_widths(style: &Style) -> (f32, f32) {
-    let scale = if style.border_collapse && style.display == Display::TableCell {
+    let scale = if style.border_collapse() && style.display == Display::TableCell {
         0.5
     } else {
         1.0
     };
     (
-        style.border_left_width.unwrap_or(style.border_width) * scale,
-        style.border_right_width.unwrap_or(style.border_width) * scale,
+        style.border_left_width().unwrap_or(style.border_width()) * scale,
+        style.border_right_width().unwrap_or(style.border_width()) * scale,
     )
 }
 
 fn collapsed_border_suppressed(style: &Style, name: &str) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(COLLAPSED_BORDER_SUPPRESSED))
         .is_some_and(|value| value.split_ascii_whitespace().any(|side| side == name))
@@ -3906,7 +3911,7 @@ fn establishes_overflow_clip(display: Display) -> bool {
 /// only half of each shared edge, the same convention as
 /// `paint_inline_border_widths` and `box_background_positioning_rect`.
 pub(crate) fn overflow_clip_rect(style: &Style, rect: LayoutRect) -> LayoutRect {
-    let scale = if style.border_collapse
+    let scale = if style.border_collapse()
         && matches!(
             style.display,
             Display::TableCell | Display::Table | Display::InlineTable
@@ -3915,10 +3920,10 @@ pub(crate) fn overflow_clip_rect(style: &Style, rect: LayoutRect) -> LayoutRect 
     } else {
         1.0
     };
-    let top = style.border_top_width.unwrap_or(style.border_width) * scale;
-    let right = style.border_right_width.unwrap_or(style.border_width) * scale;
-    let bottom = style.border_bottom_width.unwrap_or(style.border_width) * scale;
-    let left = style.border_left_width.unwrap_or(style.border_width) * scale;
+    let top = style.border_top_width().unwrap_or(style.border_width()) * scale;
+    let right = style.border_right_width().unwrap_or(style.border_width()) * scale;
+    let bottom = style.border_bottom_width().unwrap_or(style.border_width()) * scale;
+    let left = style.border_left_width().unwrap_or(style.border_width()) * scale;
     LayoutRect {
         x: rect.x + left,
         y: rect.y + top,
@@ -3928,24 +3933,24 @@ pub(crate) fn overflow_clip_rect(style: &Style, rect: LayoutRect) -> LayoutRect 
 }
 
 pub(crate) fn box_background_paint_rect(style: &Style, rect: LayoutRect) -> LayoutRect {
-    if style.border_collapse && style.display == Display::TableCell {
+    if style.border_collapse() && style.display == Display::TableCell {
         // Cell rects end on shared grid-line centers on both axes.
         return rect;
     }
-    if style.border_collapse && matches!(style.display, Display::Table | Display::InlineTable) {
+    if style.border_collapse() && matches!(style.display, Display::Table | Display::InlineTable) {
         return rect;
     }
     let top = collapsed_border_suppressed(style, "top")
-        .then(|| style.border_top_width.unwrap_or(style.border_width))
+        .then(|| style.border_top_width().unwrap_or(style.border_width()))
         .unwrap_or(0.0);
     let right = collapsed_border_suppressed(style, "right")
-        .then(|| style.border_right_width.unwrap_or(style.border_width))
+        .then(|| style.border_right_width().unwrap_or(style.border_width()))
         .unwrap_or(0.0);
     let bottom = collapsed_border_suppressed(style, "bottom")
-        .then(|| style.border_bottom_width.unwrap_or(style.border_width))
+        .then(|| style.border_bottom_width().unwrap_or(style.border_width()))
         .unwrap_or(0.0);
     let left = collapsed_border_suppressed(style, "left")
-        .then(|| style.border_left_width.unwrap_or(style.border_width))
+        .then(|| style.border_left_width().unwrap_or(style.border_width()))
         .unwrap_or(0.0);
     LayoutRect {
         x: rect.x + left,
@@ -3957,7 +3962,7 @@ pub(crate) fn box_background_paint_rect(style: &Style, rect: LayoutRect) -> Layo
 
 pub(crate) fn box_background_paint_rects(style: &Style, rect: LayoutRect) -> Vec<LayoutRect> {
     let Some(fragments) = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(TABLE_BACKGROUND_FRAGMENTS))
     else {
@@ -3988,13 +3993,13 @@ pub(crate) fn box_background_positioning_rect(
     style: &Style,
     rect: LayoutRect,
 ) -> Option<LayoutRect> {
-    if !style.border_collapse || !matches!(style.display, Display::Table | Display::InlineTable) {
+    if !style.border_collapse() || !matches!(style.display, Display::Table | Display::InlineTable) {
         return None;
     }
-    let top = style.border_top_width.unwrap_or(style.border_width) / 2.0;
-    let right = style.border_right_width.unwrap_or(style.border_width) / 2.0;
-    let bottom = style.border_bottom_width.unwrap_or(style.border_width) / 2.0;
-    let left = style.border_left_width.unwrap_or(style.border_width) / 2.0;
+    let top = style.border_top_width().unwrap_or(style.border_width()) / 2.0;
+    let right = style.border_right_width().unwrap_or(style.border_width()) / 2.0;
+    let bottom = style.border_bottom_width().unwrap_or(style.border_width()) / 2.0;
+    let left = style.border_left_width().unwrap_or(style.border_width()) / 2.0;
     Some(LayoutRect {
         x: rect.x + left,
         y: rect.y + top,
@@ -4007,7 +4012,7 @@ const TABLE_CAPTION_INSETS: &str = "--w3cos-internal-table-caption-insets";
 
 pub(crate) fn table_grid_paint_rect(style: &Style, mut rect: LayoutRect) -> LayoutRect {
     let Some(value) = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(TABLE_CAPTION_INSETS))
     else {
@@ -4020,13 +4025,13 @@ pub(crate) fn table_grid_paint_rect(style: &Style, mut rect: LayoutRect) -> Layo
     let Some(bottom) = parts.next().and_then(|value| value.parse::<f32>().ok()) else {
         return rect;
     };
-    let scale_y = style.transform.scale_y;
+    let scale_y = style.transform().scale_y;
     let top = top * scale_y;
     let bottom = bottom * scale_y;
     rect.y += top;
     rect.height = (rect.height - top - bottom).max(0.0);
     if let Some(right) = parts.next().and_then(|value| value.parse::<f32>().ok()) {
-        rect.width = (rect.width - right * style.transform.scale_x).max(0.0);
+        rect.width = (rect.width - right * style.transform().scale_x).max(0.0);
     }
     rect
 }
@@ -4081,7 +4086,7 @@ fn annotate_table_caption_paint_insets(
             .copied()
             .flatten()
             .map_or(0.0, |rect| rect.height);
-        if node.style.caption_side_bottom {
+        if node.style.caption_side_bottom() {
             insets[parent].1 += height;
         } else {
             has_top_caption[parent] = true;
@@ -4094,11 +4099,11 @@ fn annotate_table_caption_paint_insets(
             grid_tops[index]
                 .zip(rect_by_index.get(index).copied().flatten())
                 .map(|(row_top, table_rect)| {
-                    let border_top = style.border_top_width.unwrap_or(style.border_width);
-                    let before_row = if style.border_collapse {
+                    let border_top = style.border_top_width().unwrap_or(style.border_width());
+                    let before_row = if style.border_collapse() {
                         border_top * 0.5
                     } else {
-                        border_top + style.padding_lengths().top + style.border_spacing_y
+                        border_top + style.padding_lengths().top + style.border_spacing_y()
                     };
                     (row_top - table_rect.y - before_row).max(0.0)
                 })
@@ -4109,16 +4114,16 @@ fn annotate_table_caption_paint_insets(
         if top <= 0.0 && bottom <= 0.0 {
             continue;
         }
-        let right = if !style.border_collapse {
+        let right = if !style.border_collapse() {
             grid_widths[index]
                 .zip(rect_by_index.get(index).copied().flatten())
                 .map_or(0.0, |(grid_width, rect)| {
                     let padding = style.padding_lengths();
                     let edges = padding.left
                         + padding.right
-                        + style.border_left_width.unwrap_or(style.border_width)
-                        + style.border_right_width.unwrap_or(style.border_width)
-                        + 2.0 * style.border_spacing_x;
+                        + style.border_left_width().unwrap_or(style.border_width())
+                        + style.border_right_width().unwrap_or(style.border_width())
+                        + 2.0 * style.border_spacing_x();
                     // The wrapper includes the caption, but table background
                     // paints only the grid and its own edges.
                     (rect.width - grid_width - edges).max(0.0)
@@ -4128,7 +4133,7 @@ fn annotate_table_caption_paint_insets(
         };
         nodes[index]
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 TABLE_CAPTION_INSETS.to_string(),
@@ -4174,7 +4179,7 @@ impl PaintArtifact {
         }
         let anonymous = source
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties
@@ -4185,7 +4190,7 @@ impl PaintArtifact {
             });
         let baseline_offset = |style: &Style| {
             style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-vertical-align-length"))
                 .and_then(|value| value.split_ascii_whitespace().next())
@@ -4208,14 +4213,14 @@ impl PaintArtifact {
             // decoration. Do not paint the same line twice at fractional edges.
             let represented_locally = anonymous
                 && source.parent == Some(owner)
-                && source.style.text_decoration == node.style.text_decoration
+                && source.style.text_decoration() == node.style.text_decoration()
                 && source.style.color == node.style.color
                 && source.style.font_size == node.style.font_size
                 && source.style.font_family == node.style.font_family
                 && source.style.font_weight == node.style.font_weight
                 && source.style.font_style == node.style.font_style
-                && source.style.font_variant == node.style.font_variant;
-            if node.style.text_decoration != TextDecoration::None
+                && source.style.font_variant() == node.style.font_variant();
+            if node.style.text_decoration() != TextDecoration::None
                 && node.style.display != Display::Contents
                 && !represented_locally
             {
@@ -4407,13 +4412,14 @@ impl PaintArtifact {
         };
         let has_preserved_break = content.contains('\u{2028}')
             || (matches!(
-                node.style.white_space,
+                node.style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
             ) && content.contains(['\n', '\r']));
-        let has_preserved_tab = node.style.white_space == WhiteSpace::Pre && content.contains('\t');
+        let has_preserved_tab =
+            node.style.white_space() == WhiteSpace::Pre && content.contains('\t');
         let has_float_lines = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-float-line-bands"));
         if node.style.display != Display::Inline
@@ -4432,7 +4438,7 @@ impl PaintArtifact {
             }
             let anonymous = ancestor
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -4453,13 +4459,13 @@ impl PaintArtifact {
             let padding = ancestor.style.padding_lengths();
             let left = ancestor
                 .style
-                .border_left_width
-                .unwrap_or(ancestor.style.border_width)
+                .border_left_width()
+                .unwrap_or(ancestor.style.border_width())
                 + padding.left;
             let right = ancestor
                 .style
-                .border_right_width
-                .unwrap_or(ancestor.style.border_width)
+                .border_right_width()
+                .unwrap_or(ancestor.style.border_width())
                 + padding.right;
             let line_box = LayoutRect {
                 x: rect.x + left,
@@ -4499,13 +4505,13 @@ impl PaintArtifact {
                         // A multiline fragment can have a union x at the line
                         // start even when its first line continues a sibling.
                         // Reset only when both axes prove a later, rewound line.
-                        ancestor.style.direction == w3cos_std::style::TextDirection::Ltr
+                        ancestor.style.direction() == w3cos_std::style::TextDirection::Ltr
                             && current.x + 0.01 < previous_rect.x + previous_rect.width
                             && current.y >= previous_rect.y + previous_rect.height - 0.01
                     })
             {
                 let margin = previous.style.margin_lengths();
-                match ancestor.style.direction {
+                match ancestor.style.direction() {
                     w3cos_std::style::TextDirection::Ltr => {
                         first_line_box.x =
                             (previous_rect.x + previous_rect.width + margin.right).max(line_box.x);
@@ -4521,8 +4527,8 @@ impl PaintArtifact {
             return Some(InlineLineContext {
                 line_box,
                 first_line_box,
-                direction: ancestor.style.direction,
-                text_align: ancestor.style.text_align,
+                direction: ancestor.style.direction(),
+                text_align: ancestor.style.text_align(),
                 line_advance: Some(
                     crate::inline_line_metrics::baseline_text_metrics(&ancestor.style, &node.style)
                         .0,
@@ -4829,7 +4835,7 @@ impl PaintArtifact {
             }
             let z_item = |index: usize, nodes: &[PaintNode]| {
                 let node = &nodes[index];
-                node.style.z_index != 0
+                node.style.z_index() != 0
                     && node.style.position == Position::Static
                     && node.parent.is_some_and(|parent| {
                         matches!(
@@ -4879,7 +4885,7 @@ impl PaintArtifact {
                 );
             }
             let has_background_image = |style: &Style| {
-                style.background_image.as_deref().is_some_and(|value| {
+                style.background_image().as_deref().is_some_and(|value| {
                     value
                         .split(',')
                         .any(|layer| !layer.trim().eq_ignore_ascii_case("none"))
@@ -4953,8 +4959,8 @@ impl PaintArtifact {
                             basis
                         } else {
                             let padding = style.padding_lengths();
-                            let borders = style.border_left_width.unwrap_or(style.border_width)
-                                + style.border_right_width.unwrap_or(style.border_width);
+                            let borders = style.border_left_width().unwrap_or(style.border_width())
+                                + style.border_right_width().unwrap_or(style.border_width());
                             (rects[index].map_or(basis, |rect| rect.width)
                                 - padding.left
                                 - padding.right
@@ -4966,17 +4972,17 @@ impl PaintArtifact {
             let root_style = &nodes[0].style;
             let root_borders = (
                 root_style
-                    .border_left_width
-                    .unwrap_or(root_style.border_width),
+                    .border_left_width()
+                    .unwrap_or(root_style.border_width()),
                 root_style
-                    .border_top_width
-                    .unwrap_or(root_style.border_width),
+                    .border_top_width()
+                    .unwrap_or(root_style.border_width()),
                 root_style
-                    .border_right_width
-                    .unwrap_or(root_style.border_width),
+                    .border_right_width()
+                    .unwrap_or(root_style.border_width()),
                 root_style
-                    .border_bottom_width
-                    .unwrap_or(root_style.border_width),
+                    .border_bottom_width()
+                    .unwrap_or(root_style.border_width()),
             );
             let root_positioning_rect = root_rect.map(|rect| LayoutRect {
                 x: rect.x + root_borders.0,
@@ -4986,17 +4992,21 @@ impl PaintArtifact {
             });
             let canvas_background_style = canvas_background_source.map(|index| {
                 let mut style = nodes[index].style.as_style().clone();
-                style.border_width = 0.0;
-                style.border_top_width = None;
-                style.border_right_width = None;
-                style.border_bottom_width = None;
-                style.border_left_width = None;
-                if style.background_position.as_deref().is_none_or(|position| {
-                    matches!(
-                        position.trim().to_ascii_lowercase().as_str(),
-                        "" | "0% 0%" | "top left" | "left top"
-                    )
-                }) {
+                style.set_border_width(0.0);
+                style.set_border_top_width(None);
+                style.set_border_right_width(None);
+                style.set_border_bottom_width(None);
+                style.set_border_left_width(None);
+                if style
+                    .background_position()
+                    .as_deref()
+                    .is_none_or(|position| {
+                        matches!(
+                            position.trim().to_ascii_lowercase().as_str(),
+                            "" | "0% 0%" | "top left" | "left top"
+                        )
+                    })
+                {
                     let (x, y) = if index == 0 {
                         // The positioning override already is the root padding box.
                         (0.0, 0.0)
@@ -5008,7 +5018,7 @@ impl PaintArtifact {
                             root_positioning_rect.map_or(0.0, |rect| rect.y),
                         )
                     };
-                    style.background_position = Some(format!("{x}px {y}px"));
+                    style.set_background_position(Some(format!("{x}px {y}px")));
                 }
                 style
             });
@@ -5025,14 +5035,14 @@ impl PaintArtifact {
                     *index == 0
                         || nodes[*index]
                             .style
-                            .background_position
+                            .background_position()
                             .as_deref()
                             .is_some_and(background_position_uses_relative_basis)
                 })
                 .and(root_positioning_rect);
             if let Some(index) = canvas_background_source {
                 nodes[index].style.background = Color::TRANSPARENT;
-                nodes[index].style.background_image = None;
+                nodes[index].style.set_background_image(None);
             }
             let mut rect_by_index = vec![None; nodes.len()];
             for &(rect, index) in layout_cache {
@@ -5045,7 +5055,7 @@ impl PaintArtifact {
                     (0..nodes.len())
                         .filter(|&index| !skipped(index))
                         .filter(|&index| {
-                            nodes[index].style.custom_properties.as_ref().is_some_and(
+                            nodes[index].style.custom_properties().as_ref().is_some_and(
                                 |properties| {
                                     properties.contains_key("--w3cos-internal-float-line-bands")
                                 },
@@ -5058,7 +5068,7 @@ impl PaintArtifact {
                 let node = &mut nodes[index];
                 if node
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(|properties| {
                         properties.contains_key("--w3cos-internal-float-line-bands")
@@ -5067,7 +5077,8 @@ impl PaintArtifact {
                     if float_bands_full.is_some() {
                         float_bands_seen.push(index);
                     }
-                    if let Some(properties) = node.style.make_mut().custom_properties.as_mut() {
+                    if let Some(properties) = node.style.make_mut().custom_properties_mut().as_mut()
+                    {
                         properties.remove("--w3cos-internal-float-line-bands");
                     }
                 }
@@ -5126,7 +5137,7 @@ impl PaintArtifact {
                         .join(";");
                     nodes[flow.text_index]
                         .style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
                         .insert("--w3cos-internal-float-line-bands".into(), encoded);
                 }
@@ -5419,8 +5430,8 @@ impl PaintArtifact {
         };
         let has_columns = |nodes: &[PaintNode]| {
             nodes.iter().any(|node| {
-                node.style.column_count.is_some()
-                    || !matches!(node.style.column_width, w3cos_std::style::Dimension::Auto)
+                node.style.column_count().is_some()
+                    || !matches!(node.style.column_width(), w3cos_std::style::Dimension::Auto)
             })
         };
         // A caption is a table part: without one, the caption pass would
@@ -5885,7 +5896,7 @@ impl PaintArtifact {
         if !self.inputs_match(end, previous) {
             return None;
         }
-        if node.style.visibility != Visibility::Visible {
+        if node.style.visibility() != Visibility::Visible {
             return Some(false);
         }
         let cullable = end != 0
@@ -5910,7 +5921,7 @@ impl PaintArtifact {
     /// `append_display_items`' cull test, on the copied output.
     #[inline(always)]
     fn outside_band(&self, node: &PaintNode, rect: LayoutRect, top: f32, bottom: f32) -> bool {
-        let bounds = if node.style.border_collapse && node.style.display == Display::TableCell {
+        let bounds = if node.style.border_collapse() && node.style.display == Display::TableCell {
             let (left, right) = paint_inline_border_widths(&node.style);
             LayoutRect {
                 x: rect.x - left,
@@ -5955,7 +5966,7 @@ impl PaintArtifact {
         if rect.x != old_rect.x || rect.width != old_rect.width || rect.height != old_rect.height {
             return None;
         }
-        if node.style.visibility != Visibility::Visible {
+        if node.style.visibility() != Visibility::Visible {
             return Some(false);
         }
         let cullable = end != 0
@@ -6061,7 +6072,7 @@ impl PaintArtifact {
                 // A box without a rect is never in a run; keep it unusable.
                 span.parent_count = 3;
             }
-            if node.style.visibility == Visibility::Visible {
+            if node.style.visibility() == Visibility::Visible {
                 span.visible += 1;
             }
             if let Some(parent) = node.parent
@@ -6286,7 +6297,7 @@ impl PaintArtifact {
         }
         if paint_cull_rect_mode() == 2 {
             for index in nodes.clone() {
-                if self.nodes[index].style.visibility == Visibility::Visible {
+                if self.nodes[index].style.visibility() == Visibility::Visible {
                     self.culled_nodes.push(index as u32);
                 }
             }
@@ -7038,9 +7049,9 @@ impl PaintArtifact {
                 return Vec::new();
             };
             let padding = style.padding_lengths();
-            let left = style.border_left_width.unwrap_or(style.border_width) + padding.left;
-            let right = style.border_right_width.unwrap_or(style.border_width) + padding.right;
-            let top = style.border_top_width.unwrap_or(style.border_width) + padding.top;
+            let left = style.border_left_width().unwrap_or(style.border_width()) + padding.left;
+            let right = style.border_right_width().unwrap_or(style.border_width()) + padding.right;
+            let top = style.border_top_width().unwrap_or(style.border_width()) + padding.top;
             let content_width = (principal.width - left - right).max(0.0);
             let (vw, vh) = viewport.unwrap_or((principal.width, principal.height));
             if let Some(column_width) =
@@ -7054,10 +7065,10 @@ impl PaintArtifact {
                 if !height.is_finite() || height <= 0.0 {
                     return Vec::new();
                 }
-                let gap = style.column_gap.unwrap_or(style.font_size).max(0.0);
+                let gap = style.column_gap().unwrap_or(style.font_size).max(0.0);
                 let stride = column_width + gap;
                 let origin_y = principal.y + top;
-                let rtl = style.direction == TextDirection::Rtl;
+                let rtl = style.direction() == TextDirection::Rtl;
                 let first_offset = if rtl {
                     content_width - column_width
                 } else {
@@ -7189,7 +7200,7 @@ impl PaintArtifact {
         // positioned descendant with a negative z-index.
         self.z_order[index] = if node.parent.is_none() {
             i32::MIN
-        } else if matches!(node.style.position, Position::Fixed) && node.style.z_index == 0 {
+        } else if matches!(node.style.position, Position::Fixed) && node.style.z_index() == 0 {
             // A fixed auto box participates at stack level zero in the root
             // context. Positioned ancestors with z-index:auto do not create a
             // context, so their synthetic paint rank must not accumulate.
@@ -7211,7 +7222,7 @@ impl PaintArtifact {
             self.z_order[index] = self.z_order[index].max(floor);
         }
         memo.fixed_owner[index] =
-            if matches!(node.style.position, Position::Fixed) && node.style.z_index == 0 {
+            if matches!(node.style.position, Position::Fixed) && node.style.z_index() == 0 {
                 Some(index)
             } else {
                 node.parent.and_then(|parent| memo.fixed_owner[parent])
@@ -7263,11 +7274,11 @@ impl PaintArtifact {
         };
 
         let mut properties = inherited;
-        if !node.style.transform.is_identity() {
+        if !node.style.transform().is_identity() {
             properties.transform = self.properties.transforms.len();
             self.properties.transforms.push(TransformNode {
                 parent: inherited.transform,
-                transform: node.style.transform,
+                transform: node.style.transform(),
             });
         }
         let overflow_x = node.style.resolved_overflow_x();
@@ -7293,18 +7304,18 @@ impl PaintArtifact {
         // propagates to the viewport apply to the viewport, not to the box.
         let propagates_to_viewport = index == 0
             || (Some(index) == self.body_index
-                && node.style.contain == Contain::None
+                && node.style.contain() == Contain::None
                 && self.nodes.first().is_some_and(|root| {
                     root.style.resolved_overflow_x() == Overflow::Visible
                         && root.style.resolved_overflow_y() == Overflow::Visible
-                        && !root.style.overflow_clip_x
-                        && !root.style.overflow_clip_y
+                        && !root.style.overflow_clip_x()
+                        && !root.style.overflow_clip_y()
                 }));
         // The overflow of the document element (and of a propagating body)
         // belongs to the viewport: no clip at the box (CSS Overflow 3 3.3).
         let scroll_clip = scroll_overflow && !(propagates_to_viewport && self.body_index.is_some());
-        let clips_x = (node.style.overflow_clip_x && !propagates_to_viewport) || scroll_clip;
-        let clips_y = (node.style.overflow_clip_y && !propagates_to_viewport) || scroll_clip;
+        let clips_x = (node.style.overflow_clip_x() && !propagates_to_viewport) || scroll_clip;
+        let clips_y = (node.style.overflow_clip_y() && !propagates_to_viewport) || scroll_clip;
         if establishes_overflow_clip(node.style.display) && (clips_x || clips_y) {
             properties.clip = self.properties.clips.len();
             overflow_clip = Some(properties.clip);
@@ -7323,9 +7334,9 @@ impl PaintArtifact {
                     let mut clip = overflow_clip_rect(&node.style, rect);
                     // `overflow-clip-margin` moves the edge of an
                     // `overflow: clip` axis outward from its reference box.
-                    let (visual_box, margin) = node.style.overflow_clip_margin;
+                    let (visual_box, margin) = node.style.overflow_clip_margin();
                     if !scroll_clip
-                        && (node.style.overflow_clip_x || node.style.overflow_clip_y)
+                        && (node.style.overflow_clip_x() || node.style.overflow_clip_y())
                         && (visual_box != 0 || margin > 0.0)
                     {
                         let base = match visual_box {
@@ -7341,11 +7352,11 @@ impl PaintArtifact {
                             }
                             _ => clip,
                         };
-                        if node.style.overflow_clip_x {
+                        if node.style.overflow_clip_x() {
                             clip.x = base.x - margin;
                             clip.width = base.width + 2.0 * margin;
                         }
-                        if node.style.overflow_clip_y {
+                        if node.style.overflow_clip_y() {
                             clip.y = base.y - margin;
                             clip.height = base.height + 2.0 * margin;
                         }
@@ -7387,15 +7398,15 @@ impl PaintArtifact {
             self_clip = properties.clip;
         }
         if node.style.opacity < 0.999
-            || node.style.filter.is_some()
-            || node.style.will_change.promotes_layer()
+            || node.style.filter().is_some()
+            || node.style.will_change().promotes_layer()
         {
             properties.effect = self.properties.effects.len();
             self.properties.effects.push(EffectNode {
                 parent: inherited.effect,
                 opacity: node.style.opacity,
-                filter: node.style.filter.clone(),
-                isolates_surface: node.style.will_change.promotes_layer(),
+                filter: node.style.filter().clone(),
+                isolates_surface: node.style.will_change().promotes_layer(),
             });
         }
         let self_scroll = properties.scroll;
@@ -7433,14 +7444,14 @@ impl PaintArtifact {
         self_scroll: PropertyNodeId,
     ) {
         let node = &self.nodes[index];
-        if node.style.visibility != Visibility::Visible {
+        if node.style.visibility() != Visibility::Visible {
             return;
         }
 
         let Some(bounds) = self.rect_by_index[index] else {
             return;
         };
-        let bounds = if node.style.border_collapse && node.style.display == Display::TableCell {
+        let bounds = if node.style.border_collapse() && node.style.display == Display::TableCell {
             let (left, right) = paint_inline_border_widths(&node.style);
             LayoutRect {
                 x: bounds.x - left,
@@ -7661,10 +7672,10 @@ impl PaintArtifact {
             return (4, 0, ordinal);
         }
         if is_positioned(&node.style) {
-            return match node.style.z_index.cmp(&0) {
-                std::cmp::Ordering::Less => (0, node.style.z_index, ordinal),
+            return match node.style.z_index().cmp(&0) {
+                std::cmp::Ordering::Less => (0, node.style.z_index(), ordinal),
                 std::cmp::Ordering::Equal => (4, 0, ordinal),
-                std::cmp::Ordering::Greater => (5, node.style.z_index, ordinal),
+                std::cmp::Ordering::Greater => (5, node.style.z_index(), ordinal),
             };
         }
         if node.parent.is_some() && memo.stacking[index] {
@@ -7674,7 +7685,7 @@ impl PaintArtifact {
             return (4, 0, ordinal);
         }
 
-        let collapsed_table_part_border = node.style.border_collapse
+        let collapsed_table_part_border = node.style.border_collapse()
             && node.style.background.a == 0
             && matches!(
                 node.style.display,
@@ -7685,19 +7696,22 @@ impl PaintArtifact {
                     | Display::TableColumnGroup
                     | Display::TableColumn
             )
-            && (node.style.border_width > 0.0
-                || node.style.border_top_width.is_some_and(|width| width > 0.0)
+            && (node.style.border_width() > 0.0
                 || node
                     .style
-                    .border_right_width
+                    .border_top_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_bottom_width
+                    .border_right_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_left_width
+                    .border_bottom_width()
+                    .is_some_and(|width| width > 0.0)
+                || node
+                    .style
+                    .border_left_width()
                     .is_some_and(|width| width > 0.0));
         if collapsed_table_part_border {
             // Collapsed table borders paint over cell contents. Transparent
@@ -7729,27 +7743,30 @@ impl PaintArtifact {
 
         let split_inline_edge = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-split-inline-edge")
             });
         let normal_inline_border = node.style.display == Display::Inline
-            && node.style.line_height_is_normal
+            && node.style.line_height_is_normal()
             && matches!(node.kind, ComponentKind::Row | ComponentKind::Box)
-            && (node.style.border_width > 0.0
-                || node.style.border_top_width.is_some_and(|width| width > 0.0)
+            && (node.style.border_width() > 0.0
                 || node
                     .style
-                    .border_right_width
+                    .border_top_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_bottom_width
+                    .border_right_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_left_width
+                    .border_bottom_width()
+                    .is_some_and(|width| width > 0.0)
+                || node
+                    .style
+                    .border_left_width()
                     .is_some_and(|width| width > 0.0));
         let phase = if split_inline_edge || normal_inline_border {
             // Inline decoration and in-flow foreground share tree order:
@@ -7799,21 +7816,21 @@ fn unadorned_block_text(node: &PaintNode) -> bool {
         && node.style.background.a == 0
         && node
             .style
-            .background_image
+            .background_image()
             .as_deref()
             .is_none_or(|image| image == "none")
-        && node.style.border_width == 0.0
+        && node.style.border_width() == 0.0
         && [
-            node.style.border_top_width,
-            node.style.border_right_width,
-            node.style.border_bottom_width,
-            node.style.border_left_width,
+            node.style.border_top_width(),
+            node.style.border_right_width(),
+            node.style.border_bottom_width(),
+            node.style.border_left_width(),
         ]
         .into_iter()
         .all(|width| width.unwrap_or(0.0) == 0.0)
         && !node.style.has_box_shadow()
-        && node.style.backdrop_blur.is_none()
-        && node.style.text_shadows.is_empty()
+        && node.style.backdrop_blur().is_none()
+        && node.style.text_shadows().is_empty()
 }
 
 fn is_positioned(style: &Style) -> bool {
@@ -7827,10 +7844,10 @@ fn establishes_stacking_context(node: &PaintNode) -> bool {
     // The custom property lookup is a string hash: only positioned boxes
     // without a nonzero z-index need it.
     let specifies_z_index = || {
-        node.style.z_index != 0
+        node.style.z_index() != 0
             || node
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-z-index-specified")
@@ -7838,7 +7855,7 @@ fn establishes_stacking_context(node: &PaintNode) -> bool {
     };
     node.parent.is_none()
         || node.style.opacity < 1.0
-        || !node.style.transform.is_identity()
+        || !node.style.transform().is_identity()
         || (is_positioned(&node.style)
             && (matches!(node.style.position, Position::Fixed | Position::Sticky)
                 || specifies_z_index()))
@@ -8083,15 +8100,15 @@ fn node_features(node: &PaintNode) -> u8 {
     {
         bits |= FEATURE_TABLE;
     }
-    if style.column_count.is_some()
-        || !matches!(style.column_width, w3cos_std::style::Dimension::Auto)
+    if style.column_count().is_some()
+        || !matches!(style.column_width(), w3cos_std::style::Dimension::Auto)
     {
         bits |= FEATURE_COLUMNS;
     }
     if style.float != w3cos_std::style::Float::None {
         bits |= FEATURE_FLOAT;
     }
-    if let Some(properties) = style.custom_properties.as_ref() {
+    if let Some(properties) = style.custom_properties().as_ref() {
         const TRANSLATE: &str = "--w3cos-internal-translate-percent";
         const VIDEO: &str = "--w3cos-internal-video-controls";
         if properties.may_contain(TRANSLATE) && properties.contains_key(TRANSLATE) {
@@ -8202,12 +8219,12 @@ pub(crate) fn paint_node_volatile(node: &PaintNode, memo: &mut UrlMemo) -> bool 
             | ComponentKind::TextInput { .. }
     ) || node
         .style
-        .background_image
+        .background_image()
         .as_deref()
         .is_some_and(|value| value.contains("url("))
         || node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| memo.has_url(properties))
 }
@@ -8386,9 +8403,10 @@ mod tests {
     fn text_share_keeps_unchanged_node_pieces_and_matches_the_copy() {
         use w3cos_std::component::ComponentKind;
         use w3cos_std::style::{Display, Style};
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let node = |kind, style: &Style, parent| PaintNode {
             kind,
@@ -8506,9 +8524,10 @@ mod tests {
         ];
         let node = |display: Display, parent: Option<usize>| PaintNode {
             kind: ComponentKind::Column,
-            style: Style {
-                display,
-                ..Style::default()
+            style: {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             }
             .into(),
             parent,
@@ -8570,9 +8589,10 @@ mod tests {
         ];
         let node = |display: Display, parent: Option<usize>| PaintNode {
             kind: ComponentKind::Column,
-            style: Style {
-                display,
-                ..Style::default()
+            style: {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             }
             .into(),
             parent,
@@ -8690,11 +8710,11 @@ mod tests {
     #[test]
     fn plain_paint_nodes_share_component_styles() {
         let mut child_style = Style::default();
-        child_style.border_width = 2.0;
-        child_style.border_styles = [Some(w3cos_std::style::BorderLineStyle::Solid); 4];
+        child_style.set_border_width(2.0);
+        child_style.set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
         let mut hidden = Style::default();
-        hidden.border_width = 2.0;
-        hidden.border_styles = [Some(w3cos_std::style::BorderLineStyle::None); 4];
+        hidden.set_border_width(2.0);
+        hidden.set_border_styles([Some(w3cos_std::style::BorderLineStyle::None); 4]);
         let mut root = w3cos_std::Component::column(Style::default(), vec![]);
         root.children
             .push(w3cos_std::Component::column(child_style, vec![]));
@@ -8744,28 +8764,30 @@ mod tests {
             first.nodes[2].style.as_style(),
             flat[2].style
         ));
-        assert_eq!(first.nodes[2].style.border_width, 0.0);
-        assert_eq!(flat[2].style.border_width, 2.0);
+        assert_eq!(first.nodes[2].style.border_width(), 0.0);
+        assert_eq!(flat[2].style.border_width(), 2.0);
     }
 
     #[test]
     fn float_line_bands_export_shared_advance_without_preserved_breaks() {
-        let parent = Style {
-            display: Display::Block,
-            font_size: 50.0,
-            line_height: 0.2,
-            line_height_is_normal: false,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_size = 50.0;
+            __style.line_height = 0.2;
+            __style.set_line_height_is_normal(false);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let text = Style {
-            display: Display::Inline,
-            font_size: 10.0,
-            line_height: 1.0,
-            ..parent.clone()
+        let text = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 10.0;
+            __style.line_height = 1.0;
+            __style
         };
         let nodes = [
             PaintNode {
@@ -8811,7 +8833,7 @@ mod tests {
         // its consumer must not require an authored BR or preserved tab.
         artifact.nodes[1]
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-float-line-bands".into(),
@@ -8832,7 +8854,7 @@ mod tests {
             parent.line_height = 1.0;
             let mut text = parent.clone();
             text.display = Display::Inline;
-            text.white_space = WhiteSpace::Pre;
+            text.set_white_space(WhiteSpace::Pre);
             let nodes = [
                 PaintNode {
                     kind: ComponentKind::Row,
@@ -8914,9 +8936,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Row,
-                style: (Style {
-                    display: Display::Block,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -9222,7 +9245,7 @@ mod tests {
         block.display = Display::Block;
         let mut owner = block.clone();
         owner
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-positioned-inline-owner".into(),
@@ -9638,8 +9661,8 @@ mod tests {
             let mut style = Style::default();
             style.display = Display::Block;
             if overflow {
-                style.overflow_x = Some(Overflow::Hidden);
-                style.overflow_y = Some(Overflow::Hidden);
+                style.set_overflow_x(Some(Overflow::Hidden));
+                style.set_overflow_y(Some(Overflow::Hidden));
             }
             style.opacity = opacity;
             style
@@ -9724,8 +9747,8 @@ mod tests {
             let mut style = Style::default();
             style.display = Display::Block;
             if overflow {
-                style.overflow_x = Some(Overflow::Hidden);
-                style.overflow_y = Some(Overflow::Hidden);
+                style.set_overflow_x(Some(Overflow::Hidden));
+                style.set_overflow_y(Some(Overflow::Hidden));
             }
             style.opacity = opacity;
             style
@@ -10001,7 +10024,7 @@ mod tests {
                 let mut style = plain.clone();
                 if index == 3 {
                     style.position = Position::Relative;
-                    style.z_index = z;
+                    style.set_z_index(z);
                 }
                 nodes.push(node(ComponentKind::Root, &style, Some(0)));
                 let content = if index == 5 {
@@ -10073,8 +10096,8 @@ mod tests {
         let mut plain = Style::default();
         plain.display = Display::Block;
         let mut clipped = plain.clone();
-        clipped.overflow_x = Some(Overflow::Hidden);
-        clipped.overflow_y = Some(Overflow::Hidden);
+        clipped.set_overflow_x(Some(Overflow::Hidden));
+        clipped.set_overflow_y(Some(Overflow::Hidden));
         let node = |kind: ComponentKind, style: &Style, parent: Option<usize>| PaintNode {
             kind,
             style: style.clone().into(),
@@ -10163,8 +10186,8 @@ mod tests {
         let mut plain = Style::default();
         plain.display = Display::Block;
         let mut clipped = plain.clone();
-        clipped.overflow_x = Some(Overflow::Hidden);
-        clipped.overflow_y = Some(Overflow::Hidden);
+        clipped.set_overflow_x(Some(Overflow::Hidden));
+        clipped.set_overflow_y(Some(Overflow::Hidden));
         let node = |kind: ComponentKind, style: &Style, parent: Option<usize>| PaintNode {
             kind,
             style: style.clone().into(),
@@ -10347,10 +10370,11 @@ mod tests {
     #[test]
     fn collapsed_column_edges_cover_outer_corner_quadrants() {
         for display in [Display::TableColumn, Display::TableColumnGroup] {
-            let style = Style {
-                display,
-                border_collapse: true,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style
             };
             let edges = border_edge_paint_rects(
                 &style,
@@ -10429,9 +10453,10 @@ mod tests {
         // border must not let its own width of overflowing content show
         // through: css/CSS2/ui/overflow-applies-to-009.xht leaks exactly the
         // 5 px of `border: 5px solid transparent` without this inset.
-        let style = Style {
-            border_width: 5.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_width(5.0);
+            __style
         };
         let border_box = LayoutRect {
             x: 8.0,
@@ -10467,10 +10492,11 @@ mod tests {
         };
         let clipping = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                overflow: Overflow::Hidden,
-                border_width: 10.0,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.set_overflow(Overflow::Hidden);
+                __style.set_border_width(10.0);
+                __style
             })
             .into(),
             parent: Some(0),
@@ -10508,7 +10534,7 @@ mod tests {
     fn collapsible_inline_whitespace_is_trimmed_at_a_soft_line_start() {
         let mut parent_style = Style::default();
         parent_style.padding.left = w3cos_std::style::Spacing::Px(10.0);
-        parent_style.border_left_width = Some(2.0);
+        parent_style.set_border_left_width(Some(2.0));
         let mut inline_style = Style::default();
         inline_style.display = Display::Inline;
         w3cos_std::inline_text::set_fragment_ends(&mut inline_style, "  next line", &[7, 11]);
@@ -10554,7 +10580,7 @@ mod tests {
             "line-start trimming must rebase authored shaping boundaries"
         );
 
-        nodes[1].style.white_space = WhiteSpace::Pre;
+        nodes[1].style.set_white_space(WhiteSpace::Pre);
         nodes[1].kind = ComponentKind::Text {
             content: "  preserved".to_string(),
         };
@@ -10629,7 +10655,7 @@ mod tests {
         style.font_size = 20.0;
         style.line_height = 1.0;
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-fragment-clip".into(),
@@ -10669,14 +10695,15 @@ mod tests {
 
     #[test]
     fn top_aligned_decorated_inline_keeps_its_vertical_border_paint() {
-        let style = Style {
-            display: Display::Inline,
-            align_self: w3cos_std::style::AlignSelf::FlexStart,
-            border_top_width: Some(4.0),
-            border_bottom_width: Some(4.0),
-            font_size: 16.0,
-            line_height: 1.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_align_self(w3cos_std::style::AlignSelf::FlexStart);
+            __style.set_border_top_width(Some(4.0));
+            __style.set_border_bottom_width(Some(4.0));
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style
         };
         let rect = LayoutRect {
             x: 8.0,
@@ -10692,15 +10719,16 @@ mod tests {
 
     #[test]
     fn css2_clip_rect_uses_positioned_box_local_coordinates() {
-        let style = Style {
-            position: Position::Absolute,
-            clip: Some(w3cos_std::style::CssClipRect {
+        let style = {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_clip(Some(w3cos_std::style::CssClipRect {
                 top: Some(w3cos_std::style::Dimension::Px(10.0)),
                 right: Some(w3cos_std::style::Dimension::Px(70.0)),
                 bottom: Some(w3cos_std::style::Dimension::Px(50.0)),
                 left: Some(w3cos_std::style::Dimension::Px(20.0)),
-            }),
-            ..Style::default()
+            }));
+            __style
         };
         assert_eq!(
             css2_clip_rect(
@@ -10726,9 +10754,10 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::Table,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -10736,9 +10765,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -10746,10 +10776,11 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRowGroup,
-                    background: Color::rgb(255, 0, 0),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRowGroup;
+                    __style.background = Color::rgb(255, 0, 0);
+                    __style
                 })
                 .into(),
                 parent: Some(1),
@@ -10764,12 +10795,13 @@ mod tests {
     fn empty_cells_hide_suppresses_separate_cell_background_and_border() {
         let mut nodes = vec![PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display: Display::TableCell,
-                empty_cells_hide: true,
-                background: Color::rgb(255, 0, 0),
-                border_width: 5.0,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.set_empty_cells_hide(true);
+                __style.background = Color::rgb(255, 0, 0);
+                __style.set_border_width(5.0);
+                __style
             })
             .into(),
             parent: None,
@@ -10777,7 +10809,7 @@ mod tests {
         }];
         suppress_hidden_empty_cell_paint(&mut nodes);
         assert_eq!(nodes[0].style.background, Color::TRANSPARENT);
-        assert_eq!(nodes[0].style.border_width, 0.0);
+        assert_eq!(nodes[0].style.border_width(), 0.0);
     }
 
     #[test]
@@ -10786,12 +10818,13 @@ mod tests {
         let red = Color::rgb(255, 0, 0);
         let node = |display, width, color, parent| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width: width,
-                border_color: color,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(width);
+                __style.set_border_color(color);
+                __style
             })
             .into(),
             parent,
@@ -10822,20 +10855,20 @@ mod tests {
             resolve_collapsed_cell_border_conflicts(&mut nodes);
             assert_eq!(
                 [
-                    nodes[1].style.border_top_width,
-                    nodes[1].style.border_right_width,
-                    nodes[1].style.border_bottom_width,
-                    nodes[1].style.border_left_width
+                    nodes[1].style.border_top_width(),
+                    nodes[1].style.border_right_width(),
+                    nodes[1].style.border_bottom_width(),
+                    nodes[1].style.border_left_width()
                 ],
                 [Some(0.0); 4],
                 "cell owner: {cell_owner}"
             );
             assert_eq!(
                 [
-                    nodes[3].style.border_top_color,
-                    nodes[3].style.border_right_color,
-                    nodes[3].style.border_bottom_color,
-                    nodes[3].style.border_left_color
+                    nodes[3].style.border_top_color(),
+                    nodes[3].style.border_right_color(),
+                    nodes[3].style.border_bottom_color(),
+                    nodes[3].style.border_left_color()
                 ],
                 [Some(green); 4],
                 "cell owner: {cell_owner}"
@@ -10848,10 +10881,11 @@ mod tests {
         use w3cos_std::style::BorderLineStyle;
         let node = |display, parent| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style
             })
             .into(),
             parent,
@@ -10880,18 +10914,22 @@ mod tests {
                 cell = 3;
                 nodes.push(node(Display::TableCell, Some(2)));
             }
-            nodes[1].style.border_styles = [Some(BorderLineStyle::Hidden); 4];
-            nodes[cell].style.border_styles = [Some(BorderLineStyle::Solid); 4];
-            nodes[cell].style.border_width = 3.0;
-            nodes[cell].style.border_color = Color::rgb(255, 0, 0);
+            nodes[1]
+                .style
+                .set_border_styles([Some(BorderLineStyle::Hidden); 4]);
+            nodes[cell]
+                .style
+                .set_border_styles([Some(BorderLineStyle::Solid); 4]);
+            nodes[cell].style.set_border_width(3.0);
+            nodes[cell].style.set_border_color(Color::rgb(255, 0, 0));
             resolve_collapsed_cell_border_conflicts(&mut nodes);
             let style = &nodes[cell].style;
             assert_eq!(
                 [
-                    style.border_top_width,
-                    style.border_right_width,
-                    style.border_bottom_width,
-                    style.border_left_width
+                    style.border_top_width(),
+                    style.border_right_width(),
+                    style.border_bottom_width(),
+                    style.border_left_width()
                 ],
                 [Some(0.0); 4],
                 "{display:?}"
@@ -10906,12 +10944,13 @@ mod tests {
         let blue = Color::rgb(0, 0, 255);
         let node = |display, border_width, border_color, parent| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width,
-                border_color,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(border_width);
+                __style.set_border_color(border_color);
+                __style
             })
             .into(),
             parent,
@@ -10926,17 +10965,17 @@ mod tests {
             node(Display::TableRow, 0.0, green, Some(4)),
             node(Display::TableCell, 10.0, blue, Some(5)),
         ];
-        nodes[3].style.border_top_width = Some(20.0);
-        nodes[3].style.border_top_color = Some(blue);
+        nodes[3].style.set_border_top_width(Some(20.0));
+        nodes[3].style.set_border_top_color(Some(blue));
         resolve_collapsed_cell_border_conflicts(&mut nodes);
-        assert_eq!(nodes[3].style.border_top_color, Some(blue));
-        assert_eq!(nodes[3].style.border_bottom_color, Some(red));
-        assert_eq!(nodes[3].style.border_left_color, Some(red));
-        assert_eq!(nodes[3].style.border_left_width, Some(20.0));
-        assert_eq!(nodes[1].style.border_left_width, Some(0.0));
-        assert_eq!(nodes[2].style.border_bottom_width, Some(0.0));
-        assert_eq!(nodes[6].style.border_left_width, Some(10.0));
-        assert_eq!(nodes[6].style.border_left_color, Some(blue));
+        assert_eq!(nodes[3].style.border_top_color(), Some(blue));
+        assert_eq!(nodes[3].style.border_bottom_color(), Some(red));
+        assert_eq!(nodes[3].style.border_left_color(), Some(red));
+        assert_eq!(nodes[3].style.border_left_width(), Some(20.0));
+        assert_eq!(nodes[1].style.border_left_width(), Some(0.0));
+        assert_eq!(nodes[2].style.border_bottom_width(), Some(0.0));
+        assert_eq!(nodes[6].style.border_left_width(), Some(10.0));
+        assert_eq!(nodes[6].style.border_left_color(), Some(blue));
     }
 
     #[test]
@@ -10944,17 +10983,18 @@ mod tests {
         use w3cos_std::style::BorderLineStyle;
         let node = |display, parent, line_style| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width: if display == Display::TableCell {
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(if display == Display::TableCell {
                     10.0
                 } else {
                     0.0
-                },
-                border_color: Color::rgb(0, 128, 0),
-                border_styles: [Some(line_style); 4],
-                ..Style::default()
+                });
+                __style.set_border_color(Color::rgb(0, 128, 0));
+                __style.set_border_styles([Some(line_style); 4]);
+                __style
             })
             .into(),
             parent,
@@ -10975,25 +11015,28 @@ mod tests {
         ];
         nodes[6]
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-table-column-span".into(), "3".into());
         resolve_collapsed_cell_border_conflicts(&mut nodes);
         for cell in [2, 3, 4] {
             assert_eq!(
-                nodes[cell].style.border_bottom_color,
+                nodes[cell].style.border_bottom_color(),
                 Some(Color::TRANSPARENT),
                 "upper track cell {cell} yields to the solid spanning cell"
             );
         }
         for cell in [8, 9, 10] {
             assert_eq!(
-                nodes[cell].style.border_top_color,
+                nodes[cell].style.border_top_color(),
                 Some(Color::TRANSPARENT),
                 "lower track cell {cell} yields to the solid spanning cell"
             );
         }
-        assert_ne!(nodes[6].style.border_bottom_color, Some(Color::TRANSPARENT));
+        assert_ne!(
+            nodes[6].style.border_bottom_color(),
+            Some(Color::TRANSPARENT)
+        );
     }
 
     #[test]
@@ -11001,17 +11044,18 @@ mod tests {
         use w3cos_std::style::BorderLineStyle;
         let node = |display, parent, line_style| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width: if display == Display::TableCell {
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(if display == Display::TableCell {
                     10.0
                 } else {
                     0.0
-                },
-                border_color: Color::rgb(0, 128, 0),
-                border_styles: [Some(line_style); 4],
-                ..Style::default()
+                });
+                __style.set_border_color(Color::rgb(0, 128, 0));
+                __style.set_border_styles([Some(line_style); 4]);
+                __style
             })
             .into(),
             parent,
@@ -11032,25 +11076,28 @@ mod tests {
         ];
         nodes[3]
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(crate::table_grid::ROW_SPAN.into(), "3".into());
         resolve_collapsed_cell_border_conflicts(&mut nodes);
         for cell in [2, 6, 9] {
             assert_eq!(
-                nodes[cell].style.border_right_color,
+                nodes[cell].style.border_right_color(),
                 Some(Color::TRANSPARENT),
                 "left neighbor {cell} yields to the solid rowspan edge"
             );
         }
         for cell in [4, 7, 10] {
             assert_eq!(
-                nodes[cell].style.border_left_color,
+                nodes[cell].style.border_left_color(),
                 Some(Color::TRANSPARENT)
             );
         }
-        assert_ne!(nodes[3].style.border_left_color, Some(Color::TRANSPARENT));
-        assert_ne!(nodes[3].style.border_right_color, Some(Color::TRANSPARENT));
+        assert_ne!(nodes[3].style.border_left_color(), Some(Color::TRANSPARENT));
+        assert_ne!(
+            nodes[3].style.border_right_color(),
+            Some(Color::TRANSPARENT)
+        );
     }
 
     #[test]
@@ -11058,13 +11105,14 @@ mod tests {
         use w3cos_std::style::BorderLineStyle;
         let node = |display, parent, width, line_style| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width: width,
-                border_color: Color::rgb(0, 128, 0),
-                border_styles: [Some(line_style); 4],
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(width);
+                __style.set_border_color(Color::rgb(0, 128, 0));
+                __style.set_border_styles([Some(line_style); 4]);
+                __style
             })
             .into(),
             parent,
@@ -11080,7 +11128,7 @@ mod tests {
             let mut nodes = vec![node(Display::Table, None, 0.0, BorderLineStyle::Solid)];
             let cell;
             if part_display == Display::Table {
-                nodes[0].style.border_width = 10.0;
+                nodes[0].style.set_border_width(10.0);
                 nodes.push(node(
                     Display::TableRow,
                     Some(0),
@@ -11126,7 +11174,7 @@ mod tests {
             }
             resolve_collapsed_cell_border_conflicts(&mut nodes);
             assert_eq!(
-                nodes[cell].style.border_styles,
+                nodes[cell].style.border_styles(),
                 [Some(BorderLineStyle::Solid); 4],
                 "same-width solid {part_display:?} wins over cell outset and supplies the ink style"
             );
@@ -11138,17 +11186,18 @@ mod tests {
         use w3cos_std::style::BorderLineStyle;
         let node = |display, parent| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width: if display == Display::TableCell {
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(if display == Display::TableCell {
                     10.0
                 } else {
                     0.0
-                },
-                border_color: Color::rgb(0, 128, 0),
-                border_styles: [Some(BorderLineStyle::Groove); 4],
-                ..Style::default()
+                });
+                __style.set_border_color(Color::rgb(0, 128, 0));
+                __style.set_border_styles([Some(BorderLineStyle::Groove); 4]);
+                __style
             })
             .into(),
             parent,
@@ -11195,10 +11244,11 @@ mod tests {
 
     #[test]
     fn collapsed_wider_inline_edge_owns_the_block_edge_junction() {
-        let style = Style {
-            display: Display::TableCell,
-            border_collapse: true,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::TableCell;
+            __style.set_border_collapse(true);
+            __style
         };
         let rect = LayoutRect {
             x: 20.0,
@@ -11220,13 +11270,14 @@ mod tests {
         use w3cos_std::style::BorderLineStyle;
         let node = |display, parent, line_style| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width: 10.0,
-                border_color: Color::rgb(0, 128, 0),
-                border_styles: [Some(line_style); 4],
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(10.0);
+                __style.set_border_color(Color::rgb(0, 128, 0));
+                __style.set_border_styles([Some(line_style); 4]);
+                __style
             })
             .into(),
             parent,
@@ -11237,15 +11288,15 @@ mod tests {
             node(Display::TableCell, Some(0), BorderLineStyle::Outset),
             node(Display::TableCell, Some(0), BorderLineStyle::Solid),
         ];
-        nodes[0].style.border_width = 0.0;
+        nodes[0].style.set_border_width(0.0);
         resolve_collapsed_cell_border_conflicts(&mut nodes);
         assert_eq!(
-            nodes[1].style.border_right_color,
+            nodes[1].style.border_right_color(),
             Some(Color::TRANSPARENT),
             "equal-width solid must win before directional cell-owner precedence"
         );
         assert_eq!(
-            nodes[2].style.border_left_color,
+            nodes[2].style.border_left_color(),
             Some(Color::rgb(0, 128, 0))
         );
     }
@@ -11257,10 +11308,11 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRow,
-                    border_collapse: true,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRow;
+                    __style.set_border_collapse(true);
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11268,11 +11320,12 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    border_right_width: Some(20.0),
-                    border_right_color: Some(start_color),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.set_border_right_width(Some(20.0));
+                    __style.set_border_right_color(Some(start_color));
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11280,11 +11333,12 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    border_left_width: Some(20.0),
-                    border_left_color: Some(end_color),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.set_border_left_width(Some(20.0));
+                    __style.set_border_left_color(Some(end_color));
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11294,9 +11348,9 @@ mod tests {
 
         resolve_collapsed_cell_border_conflicts(&mut nodes);
 
-        assert_eq!(nodes[1].style.border_right_color, Some(start_color));
-        assert_eq!(nodes[2].style.border_left_width, Some(20.0));
-        assert_eq!(nodes[2].style.border_left_color, Some(Color::TRANSPARENT));
+        assert_eq!(nodes[1].style.border_right_color(), Some(start_color));
+        assert_eq!(nodes[2].style.border_left_width(), Some(20.0));
+        assert_eq!(nodes[2].style.border_left_color(), Some(Color::TRANSPARENT));
         assert_eq!(
             box_background_paint_rect(
                 &nodes[2].style,
@@ -11321,10 +11375,11 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRow,
-                    border_collapse: true,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRow;
+                    __style.set_border_collapse(true);
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11332,12 +11387,13 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    color: Color::BLACK,
-                    border_right_width: Some(2.0),
-                    border_color: Color::TRANSPARENT,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.color = Color::BLACK;
+                    __style.set_border_right_width(Some(2.0));
+                    __style.set_border_color(Color::TRANSPARENT);
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11345,12 +11401,13 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    color: Color::BLACK,
-                    border_left_width: Some(2.0),
-                    border_color: Color::TRANSPARENT,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.color = Color::BLACK;
+                    __style.set_border_left_width(Some(2.0));
+                    __style.set_border_color(Color::TRANSPARENT);
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11360,20 +11417,24 @@ mod tests {
 
         resolve_collapsed_cell_border_conflicts(&mut nodes);
 
-        assert_eq!(nodes[1].style.border_right_color, Some(Color::TRANSPARENT));
-        assert_eq!(nodes[2].style.border_left_color, Some(Color::TRANSPARENT));
+        assert_eq!(
+            nodes[1].style.border_right_color(),
+            Some(Color::TRANSPARENT)
+        );
+        assert_eq!(nodes[2].style.border_left_color(), Some(Color::TRANSPARENT));
     }
 
     #[test]
     fn collapsed_cell_visual_bounds_include_centered_inline_borders() {
         let node = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display: Display::TableCell,
-                border_collapse: true,
-                border_left_width: Some(25.0),
-                border_right_width: Some(25.0),
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.set_border_collapse(true);
+                __style.set_border_left_width(Some(25.0));
+                __style.set_border_right_width(Some(25.0));
+                __style
             })
             .into(),
             parent: None,
@@ -11401,12 +11462,13 @@ mod tests {
     fn collapsed_table_background_origin_uses_resolved_outer_edges() {
         let node = |display, border_width, parent| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                border_width,
-                border_color: Color::rgb(0, 128, 0),
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.set_border_width(border_width);
+                __style.set_border_color(Color::rgb(0, 128, 0));
+                __style
             })
             .into(),
             parent,
@@ -11433,23 +11495,24 @@ mod tests {
                 height: 94.0
             })
         );
-        assert_eq!(nodes[0].style.border_left_color, Some(Color::TRANSPARENT));
+        assert_eq!(nodes[0].style.border_left_color(), Some(Color::TRANSPARENT));
         assert_eq!(
-            nodes[2].style.border_left_color,
+            nodes[2].style.border_left_color(),
             Some(Color::rgb(0, 128, 0))
         );
     }
 
     #[test]
     fn collapsed_cell_background_retains_centered_inline_grid_bounds() {
-        let style = Style {
-            display: Display::TableCell,
-            border_collapse: true,
-            border_top_width: Some(4.0),
-            border_right_width: Some(2.0),
-            border_bottom_width: Some(4.0),
-            border_left_width: Some(2.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::TableCell;
+            __style.set_border_collapse(true);
+            __style.set_border_top_width(Some(4.0));
+            __style.set_border_right_width(Some(2.0));
+            __style.set_border_bottom_width(Some(4.0));
+            __style.set_border_left_width(Some(2.0));
+            __style
         };
 
         assert_eq!(
@@ -11477,10 +11540,11 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRow,
-                    visibility: Visibility::Collapse,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRow;
+                    __style.set_visibility(Visibility::Collapse);
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11488,10 +11552,11 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    visibility: Visibility::Visible,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.set_visibility(Visibility::Visible);
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11501,23 +11566,24 @@ mod tests {
 
         project_collapsed_table_tracks_to_cells(&mut nodes);
 
-        assert_eq!(nodes[1].style.visibility, Visibility::Collapse);
+        assert_eq!(nodes[1].style.visibility(), Visibility::Collapse);
     }
 
     #[test]
     fn collapsed_columns_preserve_partial_span_overflow_and_hide_full_cells() {
         let node = |display, visibility, parent, span: Option<&str>| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                visibility,
-                custom_properties: span.map(|span| {
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_visibility(visibility);
+                __style.set_custom_properties(span.map(|span| {
                     w3cos_std::style::CustomProperties::from_iter([(
                         "--w3cos-internal-table-column-span".to_string(),
                         span.to_string(),
                     )])
-                }),
-                ..Style::default()
+                }));
+                __style
             })
             .into(),
             parent,
@@ -11539,18 +11605,19 @@ mod tests {
 
         project_collapsed_table_tracks_to_cells(&mut nodes);
 
-        assert_eq!(nodes[5].style.visibility, Visibility::Visible);
+        assert_eq!(nodes[5].style.visibility(), Visibility::Visible);
         assert_eq!(
-            nodes[5].style.overflow_x, None,
+            nodes[5].style.overflow_x(),
+            None,
             "Chromium preserves authored overflow for partially collapsed spans"
         );
-        assert_eq!(nodes[9].style.visibility, Visibility::Collapse);
-        assert_eq!(nodes[9].style.overflow_x, Some(Overflow::Hidden));
-        assert_eq!(nodes[9].style.overflow_y, Some(Overflow::Hidden));
-        nodes[5].style.overflow_x = Some(Overflow::Hidden);
+        assert_eq!(nodes[9].style.visibility(), Visibility::Collapse);
+        assert_eq!(nodes[9].style.overflow_x(), Some(Overflow::Hidden));
+        assert_eq!(nodes[9].style.overflow_y(), Some(Overflow::Hidden));
+        nodes[5].style.set_overflow_x(Some(Overflow::Hidden));
         project_collapsed_table_tracks_to_cells(&mut nodes);
         assert_eq!(
-            nodes[5].style.overflow_x,
+            nodes[5].style.overflow_x(),
             Some(Overflow::Hidden),
             "explicit author clipping is not removed"
         );
@@ -11562,9 +11629,10 @@ mod tests {
             let mut nodes = vec![
                 PaintNode {
                     kind: ComponentKind::Box,
-                    style: (Style {
-                        display: Display::Table,
-                        ..Style::default()
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.display = Display::Table;
+                        __style
                     })
                     .into(),
                     parent: None,
@@ -11572,10 +11640,11 @@ mod tests {
                 },
                 PaintNode {
                     kind: ComponentKind::Box,
-                    style: (Style {
-                        display: Display::TableCaption,
-                        caption_side_bottom: bottom,
-                        ..Style::default()
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.display = Display::TableCaption;
+                        __style.set_caption_side_bottom(bottom);
+                        __style
                     })
                     .into(),
                     parent: Some(0),
@@ -11583,9 +11652,10 @@ mod tests {
                 },
                 PaintNode {
                     kind: ComponentKind::Box,
-                    style: (Style {
-                        display: Display::TableRowGroup,
-                        ..Style::default()
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.display = Display::TableRowGroup;
+                        __style
                     })
                     .into(),
                     parent: Some(0),
@@ -11630,14 +11700,15 @@ mod tests {
     fn empty_top_caption_margin_is_inside_table_wrapper_overflow_clip() {
         let node = |display, parent: Option<usize>| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                overflow: if parent.is_none() {
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_overflow(if parent.is_none() {
                     Overflow::Hidden
                 } else {
                     Overflow::Visible
-                },
-                ..Style::default()
+                });
+                __style
             })
             .into(),
             parent,
@@ -11723,10 +11794,11 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::Table,
-                    border_top_width: Some(16.0),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style.set_border_top_width(Some(16.0));
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11734,9 +11806,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCaption,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCaption;
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11744,9 +11817,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRow,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRow;
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11786,10 +11860,11 @@ mod tests {
         let nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::Table,
-                    background: Color::rgb(0, 0, 255),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style.background = Color::rgb(0, 0, 255);
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11797,10 +11872,11 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCaption,
-                    caption_side_bottom: true,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCaption;
+                    __style.set_caption_side_bottom(true);
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11847,10 +11923,11 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::Table,
-                    border_collapse: false,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style.set_border_collapse(false);
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11858,10 +11935,11 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRowGroup,
-                    background_image: Some("blue.png".into()),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRowGroup;
+                    __style.set_background_image(Some("blue.png".into()));
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -11869,9 +11947,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableRow,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableRow;
+                    __style
                 })
                 .into(),
                 parent: Some(1),
@@ -11879,9 +11958,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    display: Display::TableCell,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style
                 })
                 .into(),
                 parent: Some(2),
@@ -11916,7 +11996,7 @@ mod tests {
         assert!(
             nodes[1]
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| properties.contains_key(TABLE_BACKGROUND_FRAGMENTS))
         );
@@ -11935,7 +12015,7 @@ mod tests {
         style.display = w3cos_std::style::Display::Inline;
         style.font_size = 100.0;
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-fragment-clip".to_string(),
@@ -11964,12 +12044,13 @@ mod tests {
 
     #[test]
     fn atomic_inline_level_box_is_not_clipped_to_the_parent_line_height() {
-        let style = Style {
-            display: Display::InlineBlock,
-            align_self: w3cos_std::style::AlignSelf::FlexStart,
-            font_size: 16.0,
-            line_height: 1.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style.set_align_self(w3cos_std::style::AlignSelf::FlexStart);
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style
         };
 
         assert_eq!(
@@ -11983,10 +12064,11 @@ mod tests {
         for background in [Color::rgb(0, 128, 0), Color::TRANSPARENT] {
             let root = PaintNode {
                 kind: ComponentKind::Column,
-                style: (Style {
-                    display: Display::None,
-                    background,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.display = Display::None;
+                    __style.background = background;
+                    __style
                 })
                 .into(),
                 parent: None,
@@ -11994,10 +12076,11 @@ mod tests {
             };
             let body = PaintNode {
                 kind: ComponentKind::Column,
-                style: (Style {
-                    background: Color::rgb(255, 0, 0),
-                    background_image: Some("url(square-white.png)".into()),
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.background = Color::rgb(255, 0, 0);
+                    __style.set_background_image(Some("url(square-white.png)".into()));
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -12021,15 +12104,13 @@ mod tests {
         let artifact = PaintArtifact::build_with_body_background(
             [
                 node(None, Style::default()),
-                node(
-                    Some(0),
-                    Style {
-                        display: Display::None,
-                        background: Color::rgb(0, 128, 0),
-                        background_image: Some("url(square-white.png)".into()),
-                        ..Style::default()
-                    },
-                ),
+                node(Some(0), {
+                    let mut __style = Style::default();
+                    __style.display = Display::None;
+                    __style.background = Color::rgb(0, 128, 0);
+                    __style.set_background_image(Some("url(square-white.png)".into()));
+                    __style
+                }),
             ],
             &[(rect(0.0), 0)],
             1,
@@ -12044,8 +12125,8 @@ mod tests {
     fn propagates_root_background_to_the_canvas_without_repainting_the_root_box() {
         let mut style = Style::default();
         style.background = Color::rgb(255, 255, 0);
-        style.background_image = Some("url(square-white.png)".into());
-        style.border_width = 3.0;
+        style.set_background_image(Some("url(square-white.png)".into()));
+        style.set_border_width(3.0);
         let artifact = PaintArtifact::build(
             [PaintNode {
                 kind: ComponentKind::Column,
@@ -12069,10 +12150,13 @@ mod tests {
             })
         );
         let canvas_style = artifact.canvas_background_style.as_ref().unwrap();
-        assert_eq!(canvas_style.border_width, 0.0);
-        assert_eq!(canvas_style.background_position.as_deref(), Some("0px 0px"));
+        assert_eq!(canvas_style.border_width(), 0.0);
+        assert_eq!(
+            canvas_style.background_position().as_deref(),
+            Some("0px 0px")
+        );
         assert_eq!(artifact.nodes[0].style.background, Color::TRANSPARENT);
-        assert!(artifact.nodes[0].style.background_image.is_none());
+        assert!(artifact.nodes[0].style.background_image().is_none());
     }
 
     #[test]
@@ -12085,7 +12169,7 @@ mod tests {
         };
         let mut negative_style = Style::default();
         negative_style.position = Position::Absolute;
-        negative_style.z_index = -1;
+        negative_style.set_z_index(-1);
         let negative = PaintNode {
             kind: ComponentKind::Box,
             style: negative_style.into(),
@@ -12157,9 +12241,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    overflow: Overflow::Hidden,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.set_overflow(Overflow::Hidden);
+                    __style
                 })
                 .into(),
                 parent: Some(0),
@@ -12167,9 +12252,10 @@ mod tests {
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: (Style {
-                    position: Position::Absolute,
-                    ..Style::default()
+                style: ({
+                    let mut __style = Style::default();
+                    __style.position = Position::Absolute;
+                    __style
                 })
                 .into(),
                 parent: Some(1),
@@ -12195,13 +12281,11 @@ mod tests {
         };
         let nodes = vec![
             node(None, Style::default()),
-            node(
-                Some(0),
-                Style {
-                    overflow_clip_x: true,
-                    ..Style::default()
-                },
-            ),
+            node(Some(0), {
+                let mut __style = Style::default();
+                __style.set_overflow_clip_x(true);
+                __style
+            }),
         ];
         let artifact = PaintArtifact::build(nodes, &[(rect(0.0), 0), (rect(0.0), 1)], 1);
 
@@ -12227,15 +12311,13 @@ mod tests {
         let nodes = vec![
             node(None, Style::default()),
             node(Some(0), Style::default()),
-            node(
-                Some(1),
-                Style {
-                    overflow_clip_x: true,
-                    overflow_clip_y: true,
-                    overflow_clip_margin: (2, 10.0),
-                    ..Style::default()
-                },
-            ),
+            node(Some(1), {
+                let mut __style = Style::default();
+                __style.set_overflow_clip_x(true);
+                __style.set_overflow_clip_y(true);
+                __style.set_overflow_clip_margin((2, 10.0));
+                __style
+            }),
         ];
         let artifact =
             PaintArtifact::build(nodes, &[(rect(0.0), 0), (rect(0.0), 1), (rect(50.0), 2)], 1);
@@ -12249,14 +12331,12 @@ mod tests {
         // A body whose overflow propagates to the viewport does not clip.
         let nodes = vec![
             node(None, Style::default()),
-            node(
-                Some(0),
-                Style {
-                    overflow_clip_x: true,
-                    overflow_clip_y: true,
-                    ..Style::default()
-                },
-            ),
+            node(Some(0), {
+                let mut __style = Style::default();
+                __style.set_overflow_clip_x(true);
+                __style.set_overflow_clip_y(true);
+                __style
+            }),
         ];
         let artifact = PaintArtifact::build_with_body_background(
             nodes,
@@ -12271,10 +12351,11 @@ mod tests {
     fn body_background_propagates_through_anonymous_table_wrappers() {
         let node = |parent, display, background| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                background,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.background = background;
+                __style
             })
             .into(),
             parent,
@@ -12305,8 +12386,8 @@ mod tests {
     #[test]
     fn propagates_body_background_image_to_the_canvas() {
         let mut root_style = Style::default();
-        root_style.background_image = Some("none".into());
-        root_style.border_width = 3.0;
+        root_style.set_background_image(Some("none".into()));
+        root_style.set_border_width(3.0);
         let root = PaintNode {
             kind: ComponentKind::Column,
             style: root_style.into(),
@@ -12314,8 +12395,8 @@ mod tests {
             sticky_counter_signal: None,
         };
         let mut body_style = Style::default();
-        body_style.background_image = Some("url(square-white.png)".into());
-        body_style.background_position = Some("top left".into());
+        body_style.set_background_image(Some("url(square-white.png)".into()));
+        body_style.set_background_position(Some("top left".into()));
         let body = PaintNode {
             kind: ComponentKind::Column,
             style: body_style.into(),
@@ -12342,12 +12423,12 @@ mod tests {
         assert_eq!(artifact.canvas_background, Color::WHITE);
         assert_eq!(artifact.canvas_background_positioning_rect, None);
         let canvas_style = artifact.canvas_background_style.as_ref().unwrap();
-        assert_eq!(canvas_style.border_width, 0.0);
+        assert_eq!(canvas_style.border_width(), 0.0);
         assert_eq!(
-            canvas_style.background_position.as_deref(),
+            canvas_style.background_position().as_deref(),
             Some("19px 19px")
         );
-        assert!(artifact.nodes[1].style.background_image.is_none());
+        assert!(artifact.nodes[1].style.background_image().is_none());
     }
 
     #[test]
@@ -12359,8 +12440,8 @@ mod tests {
             sticky_counter_signal: None,
         };
         let mut body_style = Style::default();
-        body_style.background_image = Some("url(square-purple.png)".into());
-        body_style.background_position = Some("50% 50%".into());
+        body_style.set_background_image(Some("url(square-purple.png)".into()));
+        body_style.set_background_position(Some("50% 50%".into()));
         let body = PaintNode {
             kind: ComponentKind::Column,
             style: body_style.into(),
@@ -12390,10 +12471,11 @@ mod tests {
             Some(BorderLineStyle::Solid),
             None,
         ] {
-            let source = Style {
-                border_width: 32.0,
-                border_styles: [line_style; 4],
-                ..Style::default()
+            let source = {
+                let mut __style = Style::default();
+                __style.set_border_width(32.0);
+                __style.set_border_styles([line_style; 4]);
+                __style
             };
             let artifact = PaintArtifact::build(
                 [PaintNode {
@@ -12412,32 +12494,33 @@ mod tests {
                 32.0
             };
             for width in [
-                used.border_top_width,
-                used.border_right_width,
-                used.border_bottom_width,
-                used.border_left_width,
+                used.border_top_width(),
+                used.border_right_width(),
+                used.border_bottom_width(),
+                used.border_left_width(),
             ] {
                 assert_eq!(
-                    width.unwrap_or(used.border_width),
+                    width.unwrap_or(used.border_width()),
                     expected,
                     "{line_style:?}"
                 );
             }
             assert_eq!(
-                used.border_styles, source.border_styles,
+                used.border_styles(),
+                source.border_styles(),
                 "hidden identity retained"
             );
-            assert_eq!(source.border_width, 32.0, "computed width retained");
+            assert_eq!(source.border_width(), 32.0, "computed width retained");
         }
     }
 
     #[test]
     fn translate_percent_marker_resolves_against_the_border_box() {
         let mut style = Style::default();
-        style.transform.translate_x = 4.0;
-        style.custom_properties = Some(Default::default());
+        style.transform_mut().translate_x = 4.0;
+        style.set_custom_properties(Some(Default::default()));
         style
-            .custom_properties
+            .custom_properties_mut()
             .as_mut()
             .unwrap()
             .insert("--w3cos-internal-translate-percent".into(), "-50,10".into());
@@ -12466,9 +12549,9 @@ mod tests {
             &[(rect(60.0, 20.0), 0), (rect(8.0, 8.0), 1)],
             None,
         );
-        assert_eq!(nodes[0].style.transform.translate_x, 4.0 - 30.0);
-        assert_eq!(nodes[0].style.transform.translate_y, 2.0);
-        assert!(nodes[1].style.transform.is_identity());
+        assert_eq!(nodes[0].style.transform().translate_x, 4.0 - 30.0);
+        assert_eq!(nodes[0].style.transform().translate_y, 2.0);
+        assert!(nodes[1].style.transform().is_identity());
     }
 
     #[test]
@@ -12480,7 +12563,7 @@ mod tests {
             sticky_counter_signal: None,
         };
         let mut scroll_style = Style::default();
-        scroll_style.overflow = Overflow::Scroll;
+        scroll_style.set_overflow(Overflow::Scroll);
         let scroll = PaintNode {
             kind: ComponentKind::Column,
             style: scroll_style.into(),
@@ -12489,7 +12572,7 @@ mod tests {
         };
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
-        child_style.transform.translate_y = 4.0;
+        child_style.transform_mut().translate_y = 4.0;
         let child = PaintNode {
             kind: ComponentKind::Text {
                 content: "row".into(),
@@ -12533,29 +12616,32 @@ mod tests {
         let artifact = PaintArtifact::build(
             [
                 node(
-                    Style {
-                        display: Display::Block,
-                        width: Dimension::Px(300.0),
-                        height: Dimension::Px(100.0),
-                        column_width: Dimension::Px(100.0),
-                        column_gap: Some(0.0),
-                        column_fill: ColumnFill::Auto,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.width = Dimension::Px(300.0);
+                        __style.height = Dimension::Px(100.0);
+                        __style.set_column_width(Dimension::Px(100.0));
+                        __style.set_column_gap(Some(0.0));
+                        __style.set_column_fill(ColumnFill::Auto);
+                        __style
                     },
                     None,
                 ),
                 node(
-                    Style {
-                        display: Display::Block,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style
                     },
                     Some(0),
                 ),
                 node(
-                    Style {
-                        display: Display::Block,
-                        position: Position::Absolute,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.position = Position::Absolute;
+                        __style
                     },
                     Some(0),
                 ),
@@ -12653,21 +12739,23 @@ mod tests {
         let artifact = PaintArtifact::build(
             [
                 node(
-                    Style {
-                        display: Display::Block,
-                        width: Dimension::Px(300.0),
-                        height: Dimension::Px(100.0),
-                        column_width: Dimension::Px(100.0),
-                        column_gap: Some(0.0),
-                        column_fill: ColumnFill::Balance,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.width = Dimension::Px(300.0);
+                        __style.height = Dimension::Px(100.0);
+                        __style.set_column_width(Dimension::Px(100.0));
+                        __style.set_column_gap(Some(0.0));
+                        __style.set_column_fill(ColumnFill::Balance);
+                        __style
                     },
                     None,
                 ),
                 node(
-                    Style {
-                        display: Display::Block,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style
                     },
                     Some(0),
                 ),
@@ -12749,10 +12837,10 @@ mod tests {
             return (4, 0, ordinal);
         }
         if is_positioned(&node.style) {
-            return match node.style.z_index.cmp(&0) {
-                std::cmp::Ordering::Less => (0, node.style.z_index, ordinal),
+            return match node.style.z_index().cmp(&0) {
+                std::cmp::Ordering::Less => (0, node.style.z_index(), ordinal),
                 std::cmp::Ordering::Equal => (4, 0, ordinal),
-                std::cmp::Ordering::Greater => (5, node.style.z_index, ordinal),
+                std::cmp::Ordering::Greater => (5, node.style.z_index(), ordinal),
             };
         }
         if node.parent.is_some() && establishes_stacking_context(node) {
@@ -12762,7 +12850,7 @@ mod tests {
             return (4, 0, ordinal);
         }
 
-        let collapsed_table_part_border = node.style.border_collapse
+        let collapsed_table_part_border = node.style.border_collapse()
             && node.style.background.a == 0
             && matches!(
                 node.style.display,
@@ -12773,19 +12861,22 @@ mod tests {
                     | Display::TableColumnGroup
                     | Display::TableColumn
             )
-            && (node.style.border_width > 0.0
-                || node.style.border_top_width.is_some_and(|width| width > 0.0)
+            && (node.style.border_width() > 0.0
                 || node
                     .style
-                    .border_right_width
+                    .border_top_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_bottom_width
+                    .border_right_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_left_width
+                    .border_bottom_width()
+                    .is_some_and(|width| width > 0.0)
+                || node
+                    .style
+                    .border_left_width()
                     .is_some_and(|width| width > 0.0));
         if collapsed_table_part_border {
             // Collapsed table borders paint over cell contents. Transparent
@@ -12827,27 +12918,30 @@ mod tests {
 
         let split_inline_edge = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-split-inline-edge")
             });
         let normal_inline_border = node.style.display == Display::Inline
-            && node.style.line_height_is_normal
+            && node.style.line_height_is_normal()
             && matches!(node.kind, ComponentKind::Row | ComponentKind::Box)
-            && (node.style.border_width > 0.0
-                || node.style.border_top_width.is_some_and(|width| width > 0.0)
+            && (node.style.border_width() > 0.0
                 || node
                     .style
-                    .border_right_width
+                    .border_top_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_bottom_width
+                    .border_right_width()
                     .is_some_and(|width| width > 0.0)
                 || node
                     .style
-                    .border_left_width
+                    .border_bottom_width()
+                    .is_some_and(|width| width > 0.0)
+                || node
+                    .style
+                    .border_left_width()
                     .is_some_and(|width| width > 0.0));
         let phase = if split_inline_edge || normal_inline_border {
             // Inline decoration and in-flow foreground share tree order:
@@ -12889,7 +12983,7 @@ mod tests {
                 Position::Fixed,
                 Position::Sticky,
             ][next(6)];
-            style.z_index = [0, 0, 1, -1][next(4)];
+            style.set_z_index([0, 0, 1, -1][next(4)]);
             style.float = [
                 w3cos_std::style::Float::None,
                 w3cos_std::style::Float::None,
@@ -12940,7 +13034,7 @@ mod tests {
     fn sticky_owner_and_z_order_are_retained() {
         let mut sticky_style = Style::default();
         sticky_style.position = Position::Sticky;
-        sticky_style.z_index = 3;
+        sticky_style.set_z_index(3);
         let nodes = [
             PaintNode {
                 kind: ComponentKind::Column,
@@ -12999,10 +13093,10 @@ mod tests {
         for rank in [2, 1, 0] {
             let mut style = Style::default();
             style.display = Display::Inline;
-            style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+            style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-bidi-logical-order".to_string(),
                 rank.to_string(),
-            )]));
+            )])));
             nodes.push(PaintNode {
                 kind: ComponentKind::Text {
                     content: rank.to_string(),
@@ -13025,7 +13119,7 @@ mod tests {
         assert!(artifact.paint_order_key(3) < artifact.paint_order_key(2));
         assert!(artifact.paint_order_key(2) < artifact.paint_order_key(1));
         assert_eq!(artifact.rect_by_index[1], Some(rect(0.0)));
-        assert_eq!(artifact.nodes[1].style.z_index, 0);
+        assert_eq!(artifact.nodes[1].style.z_index(), 0);
         assert_paint_classes_follow_keys(&artifact);
     }
 
@@ -13074,9 +13168,10 @@ mod tests {
         ]
         .map(|(parent, position)| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                position,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = position;
+                __style
             })
             .into(),
             parent,
@@ -13106,10 +13201,11 @@ mod tests {
         };
         let wrapper = PaintNode {
             kind: ComponentKind::Column,
-            style: (Style {
-                position: Position::Relative,
-                z_index: 1,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = Position::Relative;
+                __style.set_z_index(1);
+                __style
             })
             .into(),
             parent: Some(0),
@@ -13117,10 +13213,11 @@ mod tests {
         };
         let positive = PaintNode {
             kind: ComponentKind::Column,
-            style: (Style {
-                position: Position::Absolute,
-                z_index: 1,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style.set_z_index(1);
+                __style
             })
             .into(),
             parent: Some(1),
@@ -13128,9 +13225,10 @@ mod tests {
         };
         let auto = PaintNode {
             kind: ComponentKind::Column,
-            style: (Style {
-                position: Position::Absolute,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style
             })
             .into(),
             parent: Some(1),
@@ -13162,22 +13260,24 @@ mod tests {
             parent,
             sticky_counter_signal: None,
         };
-        let mut fragment = Style {
-            display: Display::Inline,
-            position: Position::Relative,
-            ..Style::default()
+        let mut fragment = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.position = Position::Relative;
+            __style
         };
         fragment
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-positioned-inline-owner".into(),
                 "inline:17".into(),
             );
-        let descendant = Style {
-            position: Position::Relative,
-            float: w3cos_std::style::Float::Right,
-            ..Style::default()
+        let descendant = {
+            let mut __style = Style::default();
+            __style.position = Position::Relative;
+            __style.float = w3cos_std::style::Float::Right;
+            __style
         };
         let artifact = PaintArtifact::build(
             [
@@ -13212,14 +13312,15 @@ mod tests {
         };
         let mut floating = Style::default();
         floating.float = w3cos_std::style::Float::Left;
-        floating.transform.translate_x = 40.0;
+        floating.transform_mut().translate_x = 40.0;
         // z-index does not apply to this static, non-flex/grid float.
-        floating.z_index = -10;
+        floating.set_z_index(-10);
         // `Style::default()` is `display: flex`, which would make the float a
         // flex item (where z-index does apply); the parent must be a block.
-        let block_parent = Style {
-            display: Display::Block,
-            ..Style::default()
+        let block_parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         let artifact = PaintArtifact::build(
             [
@@ -13229,9 +13330,10 @@ mod tests {
                     ComponentKind::Text {
                         content: "A".into(),
                     },
-                    Style {
-                        display: Display::Inline,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Inline;
+                        __style
                     },
                     Some(0),
                 ),
@@ -13258,13 +13360,15 @@ mod tests {
             sticky_counter_signal: None,
         };
         let build = |parent_display| {
-            let item = Style {
-                z_index: -10,
-                ..Style::default()
+            let item = {
+                let mut __style = Style::default();
+                __style.set_z_index(-10);
+                __style
             };
-            let parent = Style {
-                display: parent_display,
-                ..Style::default()
+            let parent = {
+                let mut __style = Style::default();
+                __style.display = parent_display;
+                __style
             };
             let artifact = PaintArtifact::build(
                 [
@@ -13308,7 +13412,7 @@ mod tests {
         };
         let mut negative_style = Style::default();
         negative_style.position = Position::Absolute;
-        negative_style.z_index = -1;
+        negative_style.set_z_index(-1);
         let negative = PaintNode {
             kind: ComponentKind::Column,
             style: negative_style.into(),
@@ -13418,9 +13522,10 @@ mod tests {
         };
         let inline_block = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display: Display::InlineBlock,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style
             })
             .into(),
             parent: Some(0),
@@ -13447,9 +13552,10 @@ mod tests {
     fn grid_and_flex_items_paint_atomically_in_order() {
         let node = |display, parent| PaintNode {
             kind: ComponentKind::Box,
-            style: Style {
-                display,
-                ..Style::default()
+            style: {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             }
             .into(),
             parent,
@@ -13459,9 +13565,10 @@ mod tests {
             kind: ComponentKind::Text {
                 content: "2".into(),
             },
-            style: Style {
-                display: Display::Inline,
-                ..Style::default()
+            style: {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
             }
             .into(),
             parent: Some(parent),
@@ -13507,9 +13614,10 @@ mod tests {
         };
         let positioned = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                position: Position::Relative,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = Position::Relative;
+                __style
             })
             .into(),
             parent: Some(0),
@@ -13542,9 +13650,10 @@ mod tests {
         };
         let control = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                position: Position::Absolute,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style
             })
             .into(),
             parent: Some(0),
@@ -13552,9 +13661,10 @@ mod tests {
         };
         let container = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                position: Position::Absolute,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style
             })
             .into(),
             parent: Some(0),
@@ -13562,9 +13672,10 @@ mod tests {
         };
         let floating = PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                float: w3cos_std::style::Float::Left,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.float = w3cos_std::style::Float::Left;
+                __style
             })
             .into(),
             parent: Some(2),
@@ -13574,9 +13685,10 @@ mod tests {
             kind: ComponentKind::Text {
                 content: "XXXX".to_string(),
             },
-            style: (Style {
-                display: Display::Inline,
-                ..Style::default()
+            style: ({
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
             })
             .into(),
             parent: Some(3),
@@ -13604,13 +13716,15 @@ mod tests {
         for split in [false, true] {
             let mut border = Style::default();
             border.display = Display::Inline;
-            border.line_height_is_normal = true;
-            border.border_width = 3.0;
+            border.set_line_height_is_normal(true);
+            border.set_border_width(3.0);
             if split {
-                border.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-split-inline-edge".to_string(),
-                    "1".to_string(),
-                )]));
+                border.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-split-inline-edge".to_string(),
+                        "1".to_string(),
+                    )],
+                )));
             }
             let mut text = Style::default();
             text.display = Display::Block;
@@ -13668,10 +13782,10 @@ mod tests {
     fn split_inline_edge_paints_behind_following_block_text() {
         let mut edge_style = Style::default();
         edge_style.display = Display::Inline;
-        edge_style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        edge_style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-split-inline-edge".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let mut text_style = Style::default();
         text_style.display = Display::Block;
         let artifact = PaintArtifact::build(
@@ -13709,16 +13823,16 @@ mod tests {
     #[test]
     fn clean_subtree_does_not_clone_style() {
         let mut style = Style::default();
-        style.filter = Some("blur(2px)".into());
+        style.set_filter(Some("blur(2px)".into()));
         let kind = ComponentKind::Column;
         let incoming = [(&kind, &style, None, None)];
         let (first, clones) = reuse_or_clone_paint_nodes(Vec::new(), incoming);
         assert_eq!(clones, 1);
-        let first_ptr = first[0].style.filter.as_ref().map(|s| s.as_ptr());
+        let first_ptr = first[0].style.filter().as_ref().map(|s| s.as_ptr());
         let (second, clones) = reuse_or_clone_paint_nodes(first, incoming);
         assert_eq!(clones, 0);
         assert_eq!(
-            second[0].style.filter.as_ref().map(|s| s.as_ptr()),
+            second[0].style.filter().as_ref().map(|s| s.as_ptr()),
             first_ptr
         );
         let mut dirty = style.clone();
@@ -14050,12 +14164,12 @@ thread_local! {
 fn paint_cull_ink_outset(style: &w3cos_std::component::ComponentStyle) -> f32 {
     let style = style.as_style();
     let shadow = style
-        .box_shadows
+        .box_shadows()
         .iter()
-        .chain(style.box_shadow.iter())
+        .chain(style.box_shadow().iter())
         .map(|shadow| {
             shadow.offset_y.abs() + shadow.blur_radius.abs() * 2.0 + shadow.spread_radius.abs()
         })
         .fold(0.0f32, f32::max);
-    shadow + style.outline_width.abs() * 2.0 + style.font_size * 2.0 + 64.0
+    shadow + style.outline_width().abs() * 2.0 + style.font_size * 2.0 + 64.0
 }

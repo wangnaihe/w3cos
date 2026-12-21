@@ -70,14 +70,16 @@ enum LineHeight {
 #[test]
 fn registered_ahem_xx_is_two_em() {
     let _ahem = AhemGuard::new();
-    let mut block = Style {
-        display: Display::Block,
-        ..Style::default()
+    let mut block = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style
     };
     font(&mut block, 20.0, LineHeight::Number(1.0));
-    let mut item = Style {
-        display: Display::Inline,
-        ..Style::default()
+    let mut item = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style
     };
     font(&mut item, 20.0, LineHeight::Number(1.0));
     let root = Component::boxed(block, vec![Component::text("XX", item)]);
@@ -93,21 +95,21 @@ fn registered_ahem_xx_is_two_em() {
 fn font(style: &mut Style, size: f32, line_height: LineHeight) {
     style.font_family = Some("Ahem".into());
     style.font_size = size;
-    style.line_height_is_normal = false;
+    style.set_line_height_is_normal(false);
     match line_height {
         LineHeight::Number(n) => {
             style.line_height = n;
-            style.line_height_computed_px = None;
+            style.set_line_height_computed_px(None);
         }
         LineHeight::Px(px) => {
             style.line_height = px / size;
-            style.line_height_computed_px = Some(px);
+            style.set_line_height_computed_px(Some(px));
         }
     }
 }
 
 fn line_height_css(style: &Style) -> String {
-    match style.line_height_computed_px {
+    match style.line_height_computed_px() {
         Some(px) => format!("{px}px"),
         None => format!("{}", style.line_height),
     }
@@ -134,19 +136,24 @@ fn random_case_with(rng: &mut Rng, level: u8) -> Component {
         } else {
             LineHeight::Px(rng.of(&[12.0, 20.0, 37.0]))
         };
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(rng.of(&[40.0, 75.0, 120.0, 200.0, 333.0])),
-            text_align: rng.of(&[TextAlign::Start, TextAlign::Center, TextAlign::Right]),
-            white_space: match (level, rng.pick(10)) {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(rng.of(&[40.0, 75.0, 120.0, 200.0, 333.0]));
+            __style.set_text_align(rng.of(&[
+                TextAlign::Start,
+                TextAlign::Center,
+                TextAlign::Right,
+            ]));
+            __style.set_white_space(match (level, rng.pick(10)) {
                 (_, 0) => WhiteSpace::NoWrap,
                 (1, 1..=3) => WhiteSpace::Pre,
                 (2, 1) => WhiteSpace::Pre,
                 (2, 2..=5) => WhiteSpace::PreWrap,
                 (2, 6..=7) => WhiteSpace::PreLine,
                 _ => WhiteSpace::Normal,
-            },
-            ..Style::default()
+            });
+            __style
         };
         let m = rng.of(&[0.0, 5.0, 10.0]);
         style.margin = Edges {
@@ -157,13 +164,13 @@ fn random_case_with(rng: &mut Rng, level: u8) -> Component {
         };
         font(&mut style, size, line_height);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         let mut items = Vec::new();
         let count = 1 + rng.pick(10);
         for i in 0..count {
-            let pre = matches!(style.white_space, WhiteSpace::Pre | WhiteSpace::PreWrap);
+            let pre = matches!(style.white_space(), WhiteSpace::Pre | WhiteSpace::PreWrap);
             let mut text = String::new();
             if ext && pre && rng.pick(4) == 0 {
                 text.push_str(&" ".repeat(1 + rng.pick(2) as usize));
@@ -181,11 +188,12 @@ fn random_case_with(rng: &mut Rng, level: u8) -> Component {
             if separator < 6 && !last {
                 text.push(' ');
             }
-            let mut item = Style {
-                display: Display::Inline,
-                white_space: style.white_space,
-                text_align: style.text_align,
-                ..Style::default()
+            let mut item = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.set_white_space(style.white_space());
+                __style.set_text_align(style.text_align());
+                __style
             };
             if rng.pick(5) == 0 {
                 let own = rng.of(&[10.0, 15.0, 25.0, 30.0, 40.0]);
@@ -205,9 +213,10 @@ fn random_case_with(rng: &mut Rng, level: u8) -> Component {
         }
         containers.push(Component::boxed(style, items));
     }
-    let root = Style {
-        display: Display::Block,
-        ..Style::default()
+    let root = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style
     };
     Component::boxed(root, containers)
 }
@@ -227,12 +236,12 @@ fn case_html(flat: &[crate::layout::FlatNodeInfo]) -> String {
             "<div id=n{i} style=\"width:{width}px;margin:{margin}px 0;font:{}px/{} Ahem;text-align:{};white-space:{}\">",
             s.font_size,
             line_height_css(s),
-            match s.text_align {
+            match s.text_align() {
                 TextAlign::Center => "center",
                 TextAlign::Right => "right",
                 _ => "start",
             },
-            match s.white_space {
+            match s.white_space() {
                 WhiteSpace::NoWrap => "nowrap",
                 WhiteSpace::Pre => "pre",
                 WhiteSpace::PreWrap => "pre-wrap",
@@ -476,32 +485,35 @@ fn quirks_mode_drops_the_root_strut() {
     let _ahem = AhemGuard::new();
     let tree = |quirks: bool| {
         let container = || {
-            let mut style = Style {
-                display: Display::Block,
-                width: Dimension::Px(300.0),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = Dimension::Px(300.0);
+                __style
             };
             font(&mut style, 20.0, LineHeight::Number(1.0));
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(inline::IFC_MARKER.into(), "1".into());
             style
         };
         let item = |size: f32| {
-            let mut style = Style {
-                display: Display::Inline,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
             };
             font(&mut style, size, LineHeight::Number(1.0));
             style
         };
-        let mut root = Style {
-            display: Display::Block,
-            ..Style::default()
+        let mut root = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         if quirks {
-            root.custom_properties
+            root.custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(w3cos_dom::document::QUIRKS_MODE_MARKER.into(), "1".into());
         }
@@ -558,27 +570,30 @@ fn quirks_mode_drops_the_root_strut() {
 fn pre_wrap_spaces_at_block_end_hang_conditionally() {
     let _ahem = AhemGuard::new();
     let block = |width: f32, align: TextAlign, text: &str| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            text_align: align,
-            white_space: WhiteSpace::PreWrap,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style.set_text_align(align);
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
-        let mut item = Style {
-            display: Display::Inline,
-            white_space: WhiteSpace::PreWrap,
-            ..Style::default()
+        let mut item = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style
         };
         font(&mut item, 20.0, LineHeight::Number(1.0));
         Component::boxed(style, vec![Component::text(text, item)])
     };
     let spaces = " ".repeat(32);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             block(140.0, TextAlign::Right, "A  "),
@@ -612,32 +627,35 @@ fn pre_wrap_spaces_at_block_end_hang_conditionally() {
 fn forced_breaks_end_lines() {
     let _ahem = AhemGuard::new();
     let container = |line_height: f32, align: TextAlign| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            text_align: align,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_text_align(align);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(line_height));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let text = |content: &str, size: f32, line_height: f32| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, size, LineHeight::Number(line_height));
         Component::text(content, style)
     };
     let br = "\u{2028}";
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -715,34 +733,37 @@ fn forced_breaks_end_lines() {
 fn preserved_newlines_make_lines() {
     let _ahem = AhemGuard::new();
     let case = |white_space: WhiteSpace, line_height: f32, text: &str, paragraph: bool| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            white_space,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(white_space);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(line_height));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
-        let mut item = Style {
-            display: Display::Inline,
-            white_space,
-            ..Style::default()
+        let mut item = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(white_space);
+            __style
         };
         font(&mut item, 20.0, LineHeight::Number(line_height));
         if paragraph {
-            item.custom_properties
+            item.custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(inline::LINE_WIDTH_MARKER.into(), "1".into());
         }
         Component::boxed(style, vec![Component::text(text, item)])
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             case(WhiteSpace::Pre, 1.0, "X\nYYY", false),
@@ -774,31 +795,33 @@ fn preserved_newlines_make_lines() {
 fn inline_box_edges_take_advance_not_line_height() {
     let _ahem = AhemGuard::new();
     let container = || {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let text = |content: &str, edges: Option<(Edges, Edges, [f32; 4])>| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         if let Some((padding, margin, [t, r, b, l])) = edges {
             style.padding = padding;
             style.margin = margin;
-            style.border_top_width = Some(t);
-            style.border_right_width = Some(r);
-            style.border_bottom_width = Some(b);
-            style.border_left_width = Some(l);
+            style.set_border_top_width(Some(t));
+            style.set_border_right_width(Some(r));
+            style.set_border_bottom_width(Some(b));
+            style.set_border_left_width(Some(l));
         }
         Component::text(content, style)
     };
@@ -810,9 +833,10 @@ fn inline_box_edges_take_advance_not_line_height() {
         left: px(l),
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             // AA <span style="border:5px;padding:3px 7px">BB</span> CC
@@ -887,23 +911,25 @@ fn inline_box_edges_take_advance_not_line_height() {
 fn nested_inline_boxes_share_the_baseline() {
     let _ahem = AhemGuard::new();
     let container = |width: f32, align: TextAlign| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            text_align: align,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style.set_text_align(align);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let styled = |size: f32, lh: LineHeight| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, size, lh);
         style
@@ -912,45 +938,49 @@ fn nested_inline_boxes_share_the_baseline() {
         |content: &str, size: f32, lh: LineHeight| Component::text(content, styled(size, lh));
     let px = Spacing::Px;
     let n1 = LineHeight::Number(1.0);
-    let s3 = Style {
-        padding: Edges {
+    let s3 = {
+        let mut __style = styled(20.0, n1);
+        __style.padding = Edges {
             top: px(3.0),
             right: px(7.0),
             bottom: px(3.0),
             left: px(7.0),
-        },
-        margin: Edges {
+        };
+        __style.margin = Edges {
             top: px(0.0),
             right: px(4.0),
             bottom: px(0.0),
             left: px(4.0),
-        },
-        border_width: 5.0,
-        ..styled(20.0, n1)
+        };
+        __style.set_border_width(5.0);
+        __style
     };
-    let s4 = Style {
-        padding: Edges {
+    let s4 = {
+        let mut __style = styled(30.0, n1);
+        __style.padding = Edges {
             top: px(0.0),
             right: px(2.0),
             bottom: px(0.0),
             left: px(2.0),
-        },
-        ..styled(30.0, n1)
+        };
+        __style
     };
-    let s6 = Style {
-        padding: Edges {
+    let s6 = {
+        let mut __style = styled(30.0, LineHeight::Px(50.0));
+        __style.padding = Edges {
             top: px(0.0),
             right: px(10.0),
             bottom: px(0.0),
             left: px(10.0),
-        },
-        ..styled(30.0, LineHeight::Px(50.0))
+        };
+        __style
     };
     let lh30 = LineHeight::Px(30.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -1053,32 +1083,34 @@ fn nested_inline_boxes_share_the_baseline() {
 fn line_relative_vertical_align_places_subtrees() {
     let _ahem = AhemGuard::new();
     let container = || {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let styled = |size: f32, lh: LineHeight, valign: Option<&str>| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, size, lh);
         if let Some(keyword) = valign {
-            style.align_self = if keyword == "top" {
+            style.set_align_self(if keyword == "top" {
                 w3cos_std::style::AlignSelf::FlexStart
             } else {
                 w3cos_std::style::AlignSelf::FlexEnd
-            };
+            });
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(inline::VALIGN_MARKER.into(), keyword.into());
         }
@@ -1089,9 +1121,10 @@ fn line_relative_vertical_align_places_subtrees() {
         |content: &str, size: f32, lh: LineHeight| Component::text(content, styled(size, lh, None));
     let lh50 = LineHeight::Px(50.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -1193,23 +1226,25 @@ fn line_relative_vertical_align_places_subtrees() {
 fn inline_blocks_are_atomic_items() {
     let _ahem = AhemGuard::new();
     let container = |width: f32| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let n1 = LineHeight::Number(1.0);
     let text = |content: &str, size: f32| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, size, LineHeight::Number(1.0));
         Component::text(content, style)
@@ -1222,23 +1257,25 @@ fn inline_blocks_are_atomic_items() {
         left: px(l),
     };
     let ib = |w: f32, h: Option<f32>, margin: Edges, padding: Edges, border: f32, size: f32| {
-        let mut style = Style {
-            display: Display::InlineBlock,
-            width: Dimension::Px(w),
-            height: h.map_or(Dimension::Auto, Dimension::Px),
-            margin,
-            padding,
-            border_width: border,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style.width = Dimension::Px(w);
+            __style.height = h.map_or(Dimension::Auto, Dimension::Px);
+            __style.margin = margin;
+            __style.padding = padding;
+            __style.set_border_width(border);
+            __style
         };
         font(&mut style, size, n1);
         style
     };
     let zero = edges(0.0, 0.0, 0.0, 0.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -1344,43 +1381,48 @@ fn orthogonal_inline_block_synthesizes_under_margin_edge_with_text() {
     // would have put the 10px below the "X").
     use w3cos_std::style::WritingMode;
     let _ahem = AhemGuard::new();
-    let mut container = Style {
-        display: Display::Block,
-        width: Dimension::Px(200.0),
-        ..Style::default()
+    let mut container = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(200.0);
+        __style
     };
     font(&mut container, 20.0, LineHeight::Number(1.0));
     container
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(inline::IFC_MARKER.into(), "1".into());
-    let mut text_style = Style {
-        display: Display::Inline,
-        ..Style::default()
+    let mut text_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style
     };
     font(&mut text_style, 20.0, LineHeight::Number(1.0));
-    let mut ib = Style {
-        display: Display::InlineBlock,
-        writing_mode: WritingMode::VerticalLr,
-        padding: Edges {
+    let mut ib = {
+        let mut __style = Style::default();
+        __style.display = Display::InlineBlock;
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style.padding = Edges {
             top: Spacing::Px(0.0),
             right: Spacing::Px(0.0),
             bottom: Spacing::Px(10.0),
             left: Spacing::Px(0.0),
-        },
-        ..Style::default()
+        };
+        __style
     };
     font(&mut ib, 20.0, LineHeight::Number(1.0));
-    let mut ib_text = Style {
-        display: Display::Inline,
-        writing_mode: WritingMode::VerticalLr,
-        ..Style::default()
+    let mut ib_text = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style
     };
     font(&mut ib_text, 20.0, LineHeight::Number(1.0));
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![Component::boxed(
             container,
@@ -1411,43 +1453,47 @@ fn inline_blocks_shrink_to_fit() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let container = |width: f32| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style
         };
         font(&mut style, 20.0, n1);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let text = |content: &str, size: f32| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, size, n1);
         Component::text(content, style)
     };
     let ib = |size: f32| {
-        let mut style = Style {
-            display: Display::InlineBlock,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style
         };
         font(&mut style, size, n1);
         style
     };
-    let block = |w: f32, margin_left: f32| Style {
-        display: Display::Block,
-        width: Dimension::Px(w),
-        height: Dimension::Px(10.0),
-        margin: Edges {
+    let block = |w: f32, margin_left: f32| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(w);
+        __style.height = Dimension::Px(10.0);
+        __style.margin = Edges {
             left: Spacing::Px(margin_left),
             ..Edges::default()
-        },
-        ..Style::default()
+        };
+        __style
     };
     let px = Spacing::Px;
     let mut padded = ib(20.0);
@@ -1457,21 +1503,22 @@ fn inline_blocks_shrink_to_fit() {
         bottom: px(5.0),
         left: px(5.0),
     };
-    padded.border_width = 2.0;
+    padded.set_border_width(2.0);
     let mut outer = ib(20.0);
-    outer.border_width = 3.0;
+    outer.set_border_width(3.0);
     outer.margin.left = px(4.0);
     outer.margin.right = px(4.0);
     outer
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(inline::IFC_MARKER.into(), "1".into());
     let mut narrow = ib(20.0);
-    narrow.max_width = Dimension::Px(30.0);
+    narrow.set_max_width(Dimension::Px(30.0));
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -1577,34 +1624,36 @@ fn atomic_inlines_align_to_the_line_box() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let container = || {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         };
         font(&mut style, 20.0, n1);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let text = |content: &str| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, 20.0, n1);
         Component::text(content, style)
     };
     let align = |style: &mut Style, top: bool| {
-        style.align_self = if top {
+        style.set_align_self(if top {
             AlignSelf::FlexStart
         } else {
             AlignSelf::FlexEnd
-        };
+        });
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 inline::VALIGN_MARKER.into(),
@@ -1612,11 +1661,12 @@ fn atomic_inlines_align_to_the_line_box() {
             );
     };
     let ib = |w: f32, h: f32, valign: Option<bool>| {
-        let mut style = Style {
-            display: Display::InlineBlock,
-            width: Dimension::Px(w),
-            height: Dimension::Px(h),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style.width = Dimension::Px(w);
+            __style.height = Dimension::Px(h);
+            __style
         };
         font(&mut style, 20.0, n1);
         if let Some(top) = valign {
@@ -1625,9 +1675,10 @@ fn atomic_inlines_align_to_the_line_box() {
         Component::boxed(style, vec![])
     };
     let text_ib = |content: &str, size: f32, valign: Option<bool>| {
-        let mut style = Style {
-            display: Display::InlineBlock,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style
         };
         font(&mut style, size, n1);
         if let Some(top) = valign {
@@ -1636,9 +1687,10 @@ fn atomic_inlines_align_to_the_line_box() {
         Component::text(content, style)
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -1712,71 +1764,77 @@ fn rtl_blocks_and_lines_start_on_the_right() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let rtl = |mut style: Style| {
-        style.direction = TextDirection::Rtl;
+        style.set_direction(TextDirection::Rtl);
         style
     };
     let child = |width: Dimension, left: Spacing, right: Spacing, border: f32| {
         Component::boxed(
-            rtl(Style {
-                display: Display::Block,
-                width,
-                height: Dimension::Px(10.0),
-                margin: Edges {
+            rtl({
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = width;
+                __style.height = Dimension::Px(10.0);
+                __style.margin = Edges {
                     left,
                     right,
                     ..Edges::default()
-                },
-                border_width: border,
-                ..Style::default()
+                };
+                __style.set_border_width(border);
+                __style
             }),
             vec![],
         )
     };
     let paragraph = |width: f32, align: TextAlign, ws: WhiteSpace, children: Vec<Component>| {
-        let mut style = rtl(Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            text_align: align,
-            white_space: ws,
-            ..Style::default()
+        let mut style = rtl({
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style.set_text_align(align);
+            __style.set_white_space(ws);
+            __style
         });
         font(&mut style, 20.0, n1);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         Component::boxed(style, children)
     };
     let text = |content: &str, ws: WhiteSpace| {
-        let mut style = rtl(Style {
-            display: Display::Inline,
-            white_space: ws,
-            ..Style::default()
+        let mut style = rtl({
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(ws);
+            __style
         });
         font(&mut style, 20.0, n1);
         Component::text(content, style)
     };
     let normal = WhiteSpace::Normal;
-    let mut span = rtl(Style {
-        display: Display::Inline,
-        ..Style::default()
+    let mut span = rtl({
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style
     });
     font(&mut span, 20.0, n1);
     span.padding.left = Spacing::Px(5.0);
     let px = Spacing::Px;
     let zero = px(0.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
-                rtl(Style {
-                    display: Display::Block,
-                    width: Dimension::Px(300.0),
-                    height: Dimension::Px(10.0),
-                    ..Style::default()
+                rtl({
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.width = Dimension::Px(300.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 }),
                 vec![
                     child(Dimension::Px(100.0), zero, px(20.0), 0.0),
@@ -1871,44 +1929,48 @@ fn middle_aligned_items_shift_their_baseline() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let container = || {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         };
         font(&mut style, 20.0, n1);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let text = |content: &str, size: f32, display: Display, middle: bool| {
-        let mut style = Style {
-            display,
-            align_self: if middle {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = display;
+            __style.set_align_self(if middle {
                 AlignSelf::Center
             } else {
                 AlignSelf::Auto
-            },
-            ..Style::default()
+            });
+            __style
         };
         font(&mut style, size, n1);
         Component::text(content, style)
     };
-    let mut ib = Style {
-        display: Display::InlineBlock,
-        width: Dimension::Px(20.0),
-        height: Dimension::Px(50.0),
-        align_self: AlignSelf::Center,
-        ..Style::default()
+    let mut ib = {
+        let mut __style = Style::default();
+        __style.display = Display::InlineBlock;
+        __style.width = Dimension::Px(20.0);
+        __style.height = Dimension::Px(50.0);
+        __style.set_align_self(AlignSelf::Center);
+        __style
     };
     font(&mut ib, 20.0, n1);
     let inline = Display::Inline;
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -1966,26 +2028,27 @@ fn text_top_and_bottom_align_to_the_parent_content_area() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let container = || {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         };
         font(&mut style, 20.0, n1);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let keyword = |style: &mut Style, top: bool| {
-        style.align_self = if top {
+        style.set_align_self(if top {
             AlignSelf::FlexStart
         } else {
             AlignSelf::FlexEnd
-        };
+        });
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 inline::VALIGN_MARKER.into(),
@@ -1993,9 +2056,10 @@ fn text_top_and_bottom_align_to_the_parent_content_area() {
             );
     };
     let text = |content: &str, size: f32, lh: f32, display: Display, valign: Option<bool>| {
-        let mut style = Style {
-            display,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = display;
+            __style
         };
         font(&mut style, size, LineHeight::Number(lh));
         if let Some(top) = valign {
@@ -2003,19 +2067,21 @@ fn text_top_and_bottom_align_to_the_parent_content_area() {
         }
         Component::text(content, style)
     };
-    let mut ib = Style {
-        display: Display::InlineBlock,
-        width: Dimension::Px(20.0),
-        height: Dimension::Px(50.0),
-        ..Style::default()
+    let mut ib = {
+        let mut __style = Style::default();
+        __style.display = Display::InlineBlock;
+        __style.width = Dimension::Px(20.0);
+        __style.height = Dimension::Px(50.0);
+        __style
     };
     font(&mut ib, 20.0, n1);
     keyword(&mut ib, false);
     let inline = Display::Inline;
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             Component::boxed(
@@ -2070,21 +2136,24 @@ fn text_top_and_bottom_align_to_the_parent_content_area() {
 fn block_isolate_is_supported_override_is_not() {
     use w3cos_std::style::UnicodeBidi;
     let tree = |bidi: UnicodeBidi| {
-        let mut block = Style {
-            display: Display::Block,
-            unicode_bidi: bidi,
-            ..Style::default()
+        let mut block = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_unicode_bidi(bidi);
+            __style
         };
         font(&mut block, 20.0, LineHeight::Number(1.0));
-        let mut leaf = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut leaf = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut leaf, 20.0, LineHeight::Number(1.0));
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(block, vec![Component::text("AA", leaf)])],
         )
@@ -2110,18 +2179,19 @@ fn rtl_items_are_reordered_by_bidi_level() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let rtl = |mut style: Style| {
-        style.direction = TextDirection::Rtl;
+        style.set_direction(TextDirection::Rtl);
         font(&mut style, 10.0, n1);
         style
     };
     let paragraph = |children: Vec<Component>| {
-        let mut style = rtl(Style {
-            display: Display::Block,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        let mut style = rtl({
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(100.0);
+            __style
         });
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         Component::boxed(style, children)
@@ -2129,27 +2199,30 @@ fn rtl_items_are_reordered_by_bidi_level() {
     let text = |content: &str| {
         Component::text(
             content,
-            rtl(Style {
-                display: Display::Inline,
-                ..Style::default()
+            rtl({
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
             }),
         )
     };
     let ib = |w: f32| {
         Component::boxed(
-            rtl(Style {
-                display: Display::InlineBlock,
-                width: Dimension::Px(w),
-                height: Dimension::Px(10.0),
-                ..Style::default()
+            rtl({
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(10.0);
+                __style
             }),
             vec![],
         )
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             paragraph(vec![ib(20.0), text("AA")]),
@@ -2198,29 +2271,31 @@ fn vertical_align_lengths_shift_the_baseline() {
     let n1 = LineHeight::Number(1.0);
     let marked = |mut style: Style, key: &str, value: &str| {
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(key.into(), value.into());
         style
     };
     let container = |valign: Option<&str>| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         };
         font(&mut style, 20.0, n1);
         if let Some(keyword) = valign {
-            style.align_self = AlignSelf::FlexStart;
+            style.set_align_self(AlignSelf::FlexStart);
             style = marked(style, inline::VALIGN_MARKER, keyword);
         }
         marked(style, inline::IFC_MARKER, "1")
     };
     // (offset, line extension) as the cascade computes them.
     let text = |content: &str, length: Option<(f32, f32)>| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, 20.0, n1);
         if let Some((offset, extension)) = length {
@@ -2237,26 +2312,29 @@ fn vertical_align_lengths_shift_the_baseline() {
         }
         Component::text(content, style)
     };
-    let mut ib = Style {
-        display: Display::InlineBlock,
-        width: Dimension::Px(20.0),
-        height: Dimension::Px(30.0),
-        ..Style::default()
+    let mut ib = {
+        let mut __style = Style::default();
+        __style.display = Display::InlineBlock;
+        __style.width = Dimension::Px(20.0);
+        __style.height = Dimension::Px(30.0);
+        __style
     };
     font(&mut ib, 20.0, n1);
     let ib = marked(ib, inline::VALIGN_LENGTH_MARKER, "-10 6");
-    let mut block_text = Style {
-        display: Display::Block,
-        align_self: AlignSelf::FlexEnd,
-        ..Style::default()
+    let mut block_text = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.set_align_self(AlignSelf::FlexEnd);
+        __style
     };
     font(&mut block_text, 20.0, n1);
     let block_text = marked(block_text, inline::VALIGN_MARKER, "bottom");
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         },
         vec![
             Component::boxed(
@@ -2321,27 +2399,31 @@ fn bidi_visual_order_fragments_keep_their_order() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let paragraph = |direction: TextDirection, children: Vec<Component>| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(100.0),
-            direction,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(100.0);
+            __style.set_direction(direction);
+            __style
         };
         font(&mut style, 10.0, n1);
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         Component::boxed(style, children)
     };
     let text = |content: &str, fragment: Option<(u8, usize)>| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, 10.0, n1);
         if let Some((level, logical)) = fragment {
-            let props = style.custom_properties.get_or_insert_with(Default::default);
+            let props = style
+                .custom_properties_mut()
+                .get_or_insert_with(Default::default);
             props.insert(inline::BIDI_FRAGMENT_MARKERS[0].into(), "1".into());
             props.insert(inline::BIDI_FRAGMENT_MARKERS[1].into(), level.to_string());
             props.insert(inline::BIDI_FRAGMENT_MARKERS[2].into(), logical.to_string());
@@ -2350,9 +2432,10 @@ fn bidi_visual_order_fragments_keep_their_order() {
     };
     let block = |children| {
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             children,
         )
@@ -2413,11 +2496,12 @@ fn rtl_pre_and_pre_line_are_reordered() {
     let _ahem = AhemGuard::new();
     let n1 = LineHeight::Number(1.0);
     let style = |display: Display, ws: WhiteSpace| {
-        let mut style = Style {
-            display,
-            direction: TextDirection::Rtl,
-            white_space: ws,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = display;
+            __style.set_direction(TextDirection::Rtl);
+            __style.set_white_space(ws);
+            __style
         };
         font(&mut style, 10.0, n1);
         style
@@ -2425,7 +2509,7 @@ fn rtl_pre_and_pre_line_are_reordered() {
     let paragraph = |ws: WhiteSpace, children: Vec<Component>| {
         let mut s = style(Display::Block, ws);
         s.width = Dimension::Px(100.0);
-        s.custom_properties
+        s.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         Component::boxed(s, children)
@@ -2437,9 +2521,10 @@ fn rtl_pre_and_pre_line_are_reordered() {
     let pre = WhiteSpace::Pre;
     let pre_line = WhiteSpace::PreLine;
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             paragraph(
@@ -2486,41 +2571,45 @@ fn lines_avoid_floats() {
     let _ahem = AhemGuard::new();
     use w3cos_std::style::Float;
     let ifc = || {
-        let mut style = Style {
-            display: Display::Block,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         font(&mut style, 10.0, LineHeight::Px(10.0));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         style
     };
     let text = |content: &str| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, 10.0, LineHeight::Px(10.0));
         Component::text(content, style)
     };
     let float = |float: Float, w: f32, h: f32| {
         Component::boxed(
-            Style {
-                display: Display::Block,
-                width: Dimension::Px(w),
-                height: Dimension::Px(h),
-                float,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(h);
+                __style.float = float;
+                __style
             },
             vec![],
         )
     };
-    let mut root_style = Style {
-        display: Display::Block,
-        width: Dimension::Px(200.0),
-        ..Style::default()
+    let mut root_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(200.0);
+        __style
     };
     font(&mut root_style, 10.0, LineHeight::Px(10.0));
     let root = Component::boxed(
@@ -2567,10 +2656,11 @@ fn lines_avoid_floats() {
     expected.extend(words.iter().enumerate().map(|(k, &r)| (4 + k, r)));
     // A sole text leaf beside a float is re-wrapped by paint
     // (resolve_float_text_layouts): it stays on legacy.
-    let mut sole_style = Style {
-        display: Display::Block,
-        width: Dimension::Px(200.0),
-        ..Style::default()
+    let mut sole_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(200.0);
+        __style
     };
     font(&mut sole_style, 10.0, LineHeight::Px(10.0));
     let sole = Component::boxed(
@@ -2601,28 +2691,31 @@ fn lines_avoid_floats() {
 #[test]
 fn text_items_break_inside_at_uax14_opportunities() {
     let _ahem = AhemGuard::new();
-    let mut container = Style {
-        display: Display::Block,
-        width: Dimension::Px(120.0),
-        ..Style::default()
+    let mut container = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(120.0);
+        __style
     };
     font(&mut container, 20.0, LineHeight::Number(1.0));
     container
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(inline::IFC_MARKER.into(), "1".into());
     let text = |content: &str| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         Component::text(content, style)
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![Component::boxed(
             container,
@@ -2691,31 +2784,34 @@ fn text_items_break_inside_at_uax14_opportunities() {
 fn overflow_rewinds_inside_an_earlier_item() {
     let _ahem = AhemGuard::new();
     let layout = |width: f32, texts: &[&str]| {
-        let mut container = Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            ..Style::default()
+        let mut container = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style
         };
         font(&mut container, 20.0, LineHeight::Number(1.0));
         container
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         let children = texts
             .iter()
             .map(|content| {
-                let mut style = Style {
-                    display: Display::Inline,
-                    ..Style::default()
+                let mut style = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style
                 };
                 font(&mut style, 20.0, LineHeight::Number(1.0));
                 Component::text(*content, style)
             })
             .collect();
         let root = Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(container, children)],
         );
@@ -2765,31 +2861,34 @@ fn overflow_rewinds_inside_an_earlier_item() {
 fn folded_breaks_split_into_forced_break_items() {
     let _ahem = AhemGuard::new();
     let layout = |width: f32, texts: &[&str]| {
-        let mut container = Style {
-            display: Display::Block,
-            width: Dimension::Px(width),
-            ..Style::default()
+        let mut container = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(width);
+            __style
         };
         font(&mut container, 20.0, LineHeight::Number(1.0));
         container
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         let children = texts
             .iter()
             .map(|content| {
-                let mut style = Style {
-                    display: Display::Inline,
-                    ..Style::default()
+                let mut style = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style
                 };
                 font(&mut style, 20.0, LineHeight::Number(1.0));
                 Component::text(*content, style)
             })
             .collect();
         let root = Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(container, children)],
         );
@@ -2839,27 +2938,30 @@ fn split_inline_box_gets_union_of_line_fragments() {
     // Chrome (Ahem 20px, width 100): `<span>XX XX XX</span>X` has client
     // rects (0,0,100,20) and (0,20,40,20), bounding box (0,0,100,40).
     let layout = |before: Option<&str>, span_text: &str, after: Option<&str>, paint: bool| {
-        let mut container = Style {
-            display: Display::Block,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        let mut container = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(100.0);
+            __style
         };
         font(&mut container, 20.0, LineHeight::Number(1.0));
         container
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         let text = |content: &str| {
-            let mut style = Style {
-                display: Display::Inline,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
             };
             font(&mut style, 20.0, LineHeight::Number(1.0));
             Component::text(content, style)
         };
-        let mut span = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut span = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut span, 20.0, LineHeight::Number(1.0));
         if paint {
@@ -2875,9 +2977,10 @@ fn split_inline_box_gets_union_of_line_fragments() {
         children.push(Component::boxed(span, vec![text(span_text)]));
         children.extend(after.map(text));
         let root = Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(container, children)],
         );
@@ -2920,24 +3023,27 @@ fn split_inline_box_gets_union_of_line_fragments() {
 /// stays out.
 #[test]
 fn a_cascaded_box_with_one_folded_text_leaf_is_an_ifc_root() {
-    let leaf = Style {
-        display: Display::Inline,
-        font_family: Some("CSSFW".into()),
-        font_size: 24.0,
-        line_height: 1.0,
-        ..Style::default()
+    let leaf = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.font_family = Some("CSSFW".into());
+        __style.font_size = 24.0;
+        __style.line_height = 1.0;
+        __style
     };
     let tree = |family: Option<&str>, children: Vec<Component>| {
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(
-                Style {
-                    display: Display::Block,
-                    font_family: family.map(Into::into),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.font_family = family.map(Into::into);
+                    __style
                 },
                 children,
             )],
@@ -2963,24 +3069,26 @@ fn a_cascaded_box_with_one_folded_text_leaf_is_an_ifc_root() {
 fn break_all_breaks_between_any_clusters() {
     let _ahem = AhemGuard::new();
     let container = |children: Vec<Component>| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(100.0),
-            word_break: w3cos_std::style::WordBreak::BreakAll,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(100.0);
+            __style.set_word_break(w3cos_std::style::WordBreak::BreakAll);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
         Component::boxed(style, children)
     };
     let leaf = |text: &str, weight: bool| {
-        let mut style = Style {
-            display: Display::Inline,
-            word_break: w3cos_std::style::WordBreak::BreakAll,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_word_break(w3cos_std::style::WordBreak::BreakAll);
+            __style
         };
         font(&mut style, 20.0, LineHeight::Number(1.0));
         if weight {
@@ -3023,10 +3131,11 @@ fn ja_style(word_break: w3cos_std::style::WordBreak, auto_phrase: bool) -> Style
             "1".to_string(),
         );
     }
-    Style {
-        word_break,
-        custom_properties: Some(properties.into_iter().collect()),
-        ..Style::default()
+    {
+        let mut __style = Style::default();
+        __style.set_word_break(word_break);
+        __style.set_custom_properties(Some(properties.into_iter().collect()));
+        __style
     }
 }
 
@@ -3066,18 +3175,20 @@ fn cjk_text_min_content_follows_break_mode() {
 #[test]
 fn text_align_last_justify_without_opportunities_starts_the_line() {
     let mut style = Style::default();
-    let props = style.custom_properties.get_or_insert_with(Default::default);
+    let props = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     props.insert("--w3cos-internal-text-align-last".into(), "justify".into());
     // Justification with opportunities is not laid out by NG.
     assert_eq!(inline::line_align_offset(&style, 50.0, true), 0.0);
     style
-        .custom_properties
+        .custom_properties_mut()
         .as_mut()
         .unwrap()
         .insert("--w3cos-internal-text-justify".into(), "none".into());
     assert_eq!(inline::line_align_offset(&style, 50.0, true), 0.0);
     style
-        .custom_properties
+        .custom_properties_mut()
         .as_mut()
         .unwrap()
         .insert("--w3cos-internal-text-align-last".into(), "right".into());
@@ -3094,19 +3205,21 @@ fn text_align_last_justify_without_opportunities_starts_the_line() {
 fn text_runs_share_without_changing_layout() {
     let _ahem = AhemGuard::new();
     let tree = || {
-        let mut container = Style {
-            display: Display::Block,
-            width: Dimension::Px(130.0),
-            ..Style::default()
+        let mut container = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(130.0);
+            __style
         };
         font(&mut container, 20.0, LineHeight::Number(1.0));
         container
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
-        let mut word = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut word = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut word, 20.0, LineHeight::Number(1.0));
         let shared: w3cos_std::ComponentStyle = word.into();
@@ -3115,9 +3228,10 @@ fn text_runs_share_without_changing_layout() {
             " ", "X",
         ];
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(
                 container,
@@ -3162,22 +3276,24 @@ fn text_objects_pieces_match_word_boxes() {
     let _ahem = AhemGuard::new();
     let text = "XX XXX X XXXX XX X XXXXX";
     let tree = |virtual_words: bool| {
-        let mut container = Style {
-            display: Display::Block,
-            width: Dimension::Px(130.0),
-            ..Style::default()
+        let mut container = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(130.0);
+            __style
         };
         font(&mut container, 20.0, LineHeight::Number(1.0));
         container
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(inline::IFC_MARKER.into(), "1".into());
-        let mut word = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut word = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         font(&mut word, 20.0, LineHeight::Number(1.0));
-        word.custom_properties
+        word.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(w3cos_dom::document::VIRTUAL_WORDS.into(), "1".into());
         let leaf = Component::text(text, word);
@@ -3197,9 +3313,10 @@ fn text_objects_pieces_match_word_boxes() {
                 .collect()
         };
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(container, children)],
         )
@@ -3354,11 +3471,12 @@ fn ifc_lines_retain_matches_fresh_layout() {
 #[test]
 fn block_text_memo_matches_fresh_layout() {
     let _ahem = AhemGuard::new();
-    let base = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        ..Style::default()
+    let base = {
+        let mut __style = Style::default();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style
     };
     let words = "one two three four five six seven eight nine ten eleven twelve";
     let long = "supercalifragilisticexpialidocious";
@@ -3368,62 +3486,46 @@ fn block_text_memo_matches_fresh_layout() {
         ("", base.clone()),
         ("   ", base.clone()),
         ("short", base.clone()),
-        (
-            "first line\nsecond line is longer than the first",
-            Style {
-                white_space: WhiteSpace::Pre,
-                ..base.clone()
-            },
-        ),
-        (
-            "first line\nsecond line wraps around when narrow enough",
-            Style {
-                white_space: WhiteSpace::PreLine,
-                ..base.clone()
-            },
-        ),
-        (
-            words,
-            Style {
-                white_space: WhiteSpace::NoWrap,
-                ..base.clone()
-            },
-        ),
-        (
-            words,
-            Style {
-                line_height: 2.0,
-                ..base.clone()
-            },
-        ),
-        (
-            words,
-            Style {
-                font_size: 24.0,
-                ..base.clone()
-            },
-        ),
-        (
-            words,
-            Style {
-                letter_spacing: 3.0,
-                ..base.clone()
-            },
-        ),
-        (
-            words,
-            Style {
-                word_break: w3cos_std::style::WordBreak::BreakAll,
-                ..base.clone()
-            },
-        ),
-        (
-            words,
-            Style {
-                text_indent: w3cos_std::style::Dimension::Px(40.0),
-                ..base.clone()
-            },
-        ),
+        ("first line\nsecond line is longer than the first", {
+            let mut __style = base.clone();
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
+        }),
+        ("first line\nsecond line wraps around when narrow enough", {
+            let mut __style = base.clone();
+            __style.set_white_space(WhiteSpace::PreLine);
+            __style
+        }),
+        (words, {
+            let mut __style = base.clone();
+            __style.set_white_space(WhiteSpace::NoWrap);
+            __style
+        }),
+        (words, {
+            let mut __style = base.clone();
+            __style.line_height = 2.0;
+            __style
+        }),
+        (words, {
+            let mut __style = base.clone();
+            __style.font_size = 24.0;
+            __style
+        }),
+        (words, {
+            let mut __style = base.clone();
+            __style.set_letter_spacing(3.0);
+            __style
+        }),
+        (words, {
+            let mut __style = base.clone();
+            __style.set_word_break(w3cos_std::style::WordBreak::BreakAll);
+            __style
+        }),
+        (words, {
+            let mut __style = base.clone();
+            __style.set_text_indent(w3cos_std::style::Dimension::Px(40.0));
+            __style
+        }),
     ];
     let widths = [
         1000.0f32, 1280.0, 800.0, 1280.0, 1000.0, 300.0, 120.0, 40.0, 0.0, 120.0, 300.0, 800.0,
@@ -3468,11 +3570,12 @@ fn block_text_memo_matches_fresh_layout() {
 #[test]
 fn block_text_memo_cross_width_hits() {
     let _ahem = AhemGuard::new();
-    let style = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style
     };
     inline::BLOCK_TEXT_MEMO_OVERRIDE.with(|m| m.set(Some(1)));
     let text = "alpha beta gamma delta";
@@ -3504,11 +3607,12 @@ fn block_text_memo_cross_width_hits() {
 #[test]
 fn block_text_memo_font_revision_invalidation() {
     let _ahem = AhemGuard::new();
-    let style = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style
     };
     let text = "alpha beta gamma delta epsilon zeta";
     let widths = [1000.0f32, 150.0, 90.0, 1000.0, 150.0];

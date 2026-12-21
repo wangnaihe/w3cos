@@ -43,18 +43,18 @@ mod tests {
         use w3cos_std::{Component, ComponentKind, style::TextDecoration};
         fn owner_reaches_text(component: &Component, owns: bool) -> bool {
             for owner in w3cos_std::inline_text::decoration_owners(&component.style) {
-                assert_eq!(owner.text_decoration, TextDecoration::Underline);
+                assert_eq!(owner.text_decoration(), TextDecoration::Underline);
                 assert_eq!(owner.color, w3cos_std::Color::rgb(0, 0, 238));
                 assert_eq!(owner.font_size, 16.0);
             }
             let owns = owns
                 || component
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(|p| p.contains_key("--w3cos-internal-decoration-owner-count"));
             if matches!(&component.kind, ComponentKind::Text { content } if content == "Owned") {
-                assert_eq!(component.style.text_decoration, TextDecoration::None);
+                assert_eq!(component.style.text_decoration(), TextDecoration::None);
                 assert_eq!(component.style.color, w3cos_std::Color::rgb(0, 128, 0));
                 return owns;
             }
@@ -77,7 +77,7 @@ mod tests {
             "boxless split lost its originating anchor decoration"
         );
         assert_eq!(
-            doc.computed_style_for(block.id).text_decoration,
+            doc.computed_style_for(block.id).text_decoration(),
             TextDecoration::None
         );
     }
@@ -86,7 +86,7 @@ mod tests {
     fn nested_text_decoration_keeps_its_owner_font_and_color() {
         use w3cos_std::{Color, Component, ComponentKind, style::TextDecoration};
         fn contains_owner(component: &Component) -> bool {
-            (component.style.text_decoration == TextDecoration::Underline
+            (component.style.text_decoration() == TextDecoration::Underline
                 && component.style.color == Color::rgb(0, 128, 0)
                 && component.style.font_size == 16.0)
                 || component.children.iter().any(contains_owner)
@@ -121,9 +121,9 @@ mod tests {
             let style = text_style(&tree).unwrap();
             assert_eq!(style.color, Color::rgb(0, 0, 255));
             assert_eq!(style.font_size, 24.0);
-            assert_eq!(style.text_decoration, TextDecoration::None);
+            assert_eq!(style.text_decoration(), TextDecoration::None);
             assert_eq!(
-                doc.computed_style_for(child.id).text_decoration,
+                doc.computed_style_for(child.id).text_decoration(),
                 TextDecoration::None
             );
         }
@@ -161,7 +161,7 @@ mod tests {
             doc.body().append_child(&mut doc, element);
             let tree = doc.to_component_tree();
             assert_eq!(
-                text_style(&tree).unwrap().text_decoration,
+                text_style(&tree).unwrap().text_decoration(),
                 TextDecoration::Underline,
                 "direct text lost decoration for {tag}, display={display:?}"
             );
@@ -172,7 +172,7 @@ mod tests {
                     .set_property("text-decoration", "none");
                 let tree = doc.to_component_tree();
                 assert_eq!(
-                    text_style(&tree).unwrap().text_decoration,
+                    text_style(&tree).unwrap().text_decoration(),
                     TextDecoration::None
                 );
             }
@@ -191,11 +191,11 @@ mod tests {
         parent.append_child(&mut doc, child);
         doc.body().append_child(&mut doc, parent);
         assert_eq!(
-            doc.computed_style_for(parent.id).text_decoration,
+            doc.computed_style_for(parent.id).text_decoration(),
             TextDecoration::Underline
         );
         assert_eq!(
-            doc.computed_style_for(child.id).text_decoration,
+            doc.computed_style_for(child.id).text_decoration(),
             TextDecoration::None
         );
     }
@@ -227,7 +227,7 @@ mod tests {
             let style = doc.computed_style_for(anchor.id);
             assert_eq!(style.color, expected, "href={href}, color={color:?}");
             assert_eq!(
-                style.text_decoration,
+                style.text_decoration(),
                 if href {
                     TextDecoration::Underline
                 } else {
@@ -238,7 +238,7 @@ mod tests {
                 .style_mut(&mut doc)
                 .set_property("text-decoration", "none");
             assert_eq!(
-                doc.computed_style_for(anchor.id).text_decoration,
+                doc.computed_style_for(anchor.id).text_decoration(),
                 TextDecoration::None
             );
         }
@@ -271,7 +271,7 @@ mod tests {
         doc.body().append_child(&mut doc, anchor);
         let style = doc.computed_style_for(anchor.id);
         assert_eq!(style.color, Color::rgb(255, 0, 0));
-        assert_eq!(style.text_decoration, TextDecoration::None);
+        assert_eq!(style.text_decoration(), TextDecoration::None);
         stylesheet::clear_rules();
     }
 
@@ -330,7 +330,7 @@ mod tests {
         let tree = doc.to_component_tree();
         let parent = &tree.children[0];
         assert_eq!(parent.children.len(), 1);
-        assert_eq!(parent.children[0].style.flex_grow, 1.0);
+        assert_eq!(parent.children[0].style.flex_grow(), 1.0);
         assert_eq!(parent.children[0].style.height, Dimension::Px(100.0));
     }
 
@@ -509,7 +509,7 @@ mod tests {
         };
         assert_eq!((*width, *height), (21, 21));
         assert_eq!(host.style.font_size, 21.0);
-        assert_eq!(svg.style.border_width, 0.0);
+        assert_eq!(svg.style.border_width(), 0.0);
         assert!(
             source.contains("stroke=\"rgba(41, 93, 167, 1)\""),
             "{source}"
@@ -807,7 +807,7 @@ mod tests {
         doc.append_child(span.id, atomic.id);
         doc.append_child(doc.body().id, span.id);
         fn find(component: &w3cos_std::Component) -> Option<&w3cos_std::Component> {
-            if component.style.border_width == 1.0 {
+            if component.style.border_width() == 1.0 {
                 return Some(component);
             }
             component.children.iter().find_map(find)
@@ -930,11 +930,11 @@ mod tests {
             .set_property("font-family", "Ahem");
         doc.get_style_mut(span.id).set_property("font-size", "20px");
         doc.append_child(body, span.id);
-        assert!(doc.computed_style_for(span.id).line_height_is_normal);
+        assert!(doc.computed_style_for(span.id).line_height_is_normal());
         doc.get_style_mut(span.id)
             .set_property("line-height", "1.2");
         doc.mark_inline_style_dirty(span.id);
-        assert!(!doc.computed_style_for(span.id).line_height_is_normal);
+        assert!(!doc.computed_style_for(span.id).line_height_is_normal());
     }
 
     #[test]
@@ -1917,7 +1917,7 @@ mod tests {
             principal.kind
         );
         assert_eq!(principal.style.height, Dimension::Px(30.0));
-        assert_eq!(principal.style.border_width, 2.0);
+        assert_eq!(principal.style.border_width(), 2.0);
         assert!(matches!(
             &principal.children[0].kind,
             w3cos_std::ComponentKind::Text { content } if content == "0"
@@ -2060,7 +2060,7 @@ mod tests {
         assert!(
             principal
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -2078,7 +2078,7 @@ mod tests {
         let items = if generated.children.len() == 1
             && generated.children[0]
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -2165,7 +2165,7 @@ mod tests {
         assert_eq!(host.style.display, w3cos_std::style::Display::Block);
         assert!(
             host.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -2209,7 +2209,7 @@ mod tests {
         assert_eq!(host.style.display, w3cos_std::style::Display::Block);
         assert!(
             host.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -2283,7 +2283,10 @@ mod tests {
         // A transferred cell height is a row floor, not a fixed height;
         // taller line content must still grow the anonymous row.
         assert_eq!(row.style.height, w3cos_std::style::Dimension::Auto);
-        assert_eq!(row.style.min_height, w3cos_std::style::Dimension::Px(100.0));
+        assert_eq!(
+            row.style.min_height(),
+            w3cos_std::style::Dimension::Px(100.0)
+        );
         assert_eq!(
             doc.children_ids(host.id)
                 .into_iter()
@@ -2366,11 +2369,11 @@ mod tests {
         for internal in [group, row] {
             assert_eq!(internal.style.margin, w3cos_std::style::Edges::ZERO);
             assert_eq!(internal.style.padding, w3cos_std::style::Edges::ZERO);
-            assert_eq!(internal.style.border_width, 0.0);
+            assert_eq!(internal.style.border_width(), 0.0);
         }
         assert_eq!(cell.style.margin, w3cos_std::style::Edges::ZERO);
         assert_eq!(cell.style.padding, w3cos_std::style::Edges::all(7.0));
-        assert_eq!(cell.style.border_width, 2.0);
+        assert_eq!(cell.style.border_width(), 2.0);
         crate::stylesheet::clear_rules();
     }
 
@@ -2393,9 +2396,9 @@ mod tests {
 
         let tree = doc.to_component_tree();
         let cell = &tree.children[0].children[0].children[0];
-        assert_eq!(cell.style.border_width, 3.0);
+        assert_eq!(cell.style.border_width(), 3.0);
         assert_eq!(
-            cell.style.border_color,
+            cell.style.border_color(),
             w3cos_std::color::Color::rgb(0, 128, 0)
         );
         crate::stylesheet::clear_rules();
@@ -2433,14 +2436,14 @@ mod tests {
         assert_eq!(row.children.len(), 3);
         let anonymous_line = &row.children[0].children[0];
         assert_eq!(
-            anonymous_line.style.white_space,
+            anonymous_line.style.white_space(),
             w3cos_std::style::WhiteSpace::Pre
         );
         assert_eq!(anonymous_line.style.font_size, row.style.font_size);
         assert!(
             anonymous_line
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| properties
                     .contains_key("--w3cos-internal-inline-formatting-context"))
@@ -2573,7 +2576,7 @@ mod tests {
 
         let tree = doc.to_component_tree();
         let principal = &tree.children[0];
-        assert_eq!(principal.style.border_width, 2.0);
+        assert_eq!(principal.style.border_width(), 2.0);
         assert_eq!(principal.children.len(), 1);
         assert!(matches!(
             &principal.children[0].kind,
@@ -2702,12 +2705,12 @@ mod tests {
             needle: &str,
         ) -> Option<&'a w3cos_std::Component> {
             fn is_decorated(node: &w3cos_std::Component) -> bool {
-                node.style.border_width > 0.0
+                node.style.border_width() > 0.0
                     || [
-                        node.style.border_top_width,
-                        node.style.border_right_width,
-                        node.style.border_bottom_width,
-                        node.style.border_left_width,
+                        node.style.border_top_width(),
+                        node.style.border_right_width(),
+                        node.style.border_bottom_width(),
+                        node.style.border_left_width(),
                     ]
                     .into_iter()
                     .any(|width| width.unwrap_or(0.0) > 0.0)
@@ -2715,7 +2718,7 @@ mod tests {
                     || node.style.padding != w3cos_std::style::Edges::ZERO
                     || node.style.width != w3cos_std::style::Dimension::Auto
                     || node.style.height != w3cos_std::style::Dimension::Auto
-                    || node.style.text_decoration != w3cos_std::style::TextDecoration::None
+                    || node.style.text_decoration() != w3cos_std::style::TextDecoration::None
                     || node.style.float != w3cos_std::style::Float::None
             }
             fn collect_leaves<'a>(
@@ -2763,12 +2766,12 @@ mod tests {
             .rev()
             .copied()
             .find(|node| {
-                node.style.border_width > 0.0
+                node.style.border_width() > 0.0
                     || [
-                        node.style.border_top_width,
-                        node.style.border_right_width,
-                        node.style.border_bottom_width,
-                        node.style.border_left_width,
+                        node.style.border_top_width(),
+                        node.style.border_right_width(),
+                        node.style.border_bottom_width(),
+                        node.style.border_left_width(),
                     ]
                     .into_iter()
                     .any(|width| width.unwrap_or(0.0) > 0.0)
@@ -2776,7 +2779,7 @@ mod tests {
                     || node.style.padding != w3cos_std::style::Edges::ZERO
                     || node.style.width != w3cos_std::style::Dimension::Auto
                     || node.style.height != w3cos_std::style::Dimension::Auto
-                    || node.style.text_decoration != w3cos_std::style::TextDecoration::None
+                    || node.style.text_decoration() != w3cos_std::style::TextDecoration::None
                     || node.style.float != w3cos_std::style::Float::None
             })
             .or_else(|| path.last().copied())
@@ -2814,7 +2817,7 @@ mod tests {
             descendant_generated_text(principal)
         );
         assert_eq!(
-            principal.style.white_space,
+            principal.style.white_space(),
             w3cos_std::style::WhiteSpace::NoWrap
         );
         assert_eq!(principal.style.background, w3cos_std::Color::rgb(0, 128, 0));
@@ -2916,14 +2919,14 @@ mod tests {
             !std::ptr::eq(generated, principal),
             "the generated principal must be a distinct box from the origin"
         );
-        assert_eq!(principal.style.border_width, 15.0);
+        assert_eq!(principal.style.border_width(), 15.0);
         let used_border = |style: &w3cos_std::style::Style| {
             [
-                style.border_width,
-                style.border_top_width.unwrap_or(0.0),
-                style.border_right_width.unwrap_or(0.0),
-                style.border_bottom_width.unwrap_or(0.0),
-                style.border_left_width.unwrap_or(0.0),
+                style.border_width(),
+                style.border_top_width().unwrap_or(0.0),
+                style.border_right_width().unwrap_or(0.0),
+                style.border_bottom_width().unwrap_or(0.0),
+                style.border_left_width().unwrap_or(0.0),
             ]
             .into_iter()
             .fold(0.0_f32, f32::max)
@@ -2934,7 +2937,7 @@ mod tests {
             "used generated border is medium, not the origin's 15px"
         );
         assert_eq!(
-            generated.style.border_color,
+            generated.style.border_color(),
             w3cos_std::Color::rgb(255, 165, 0)
         );
         assert_eq!(generated.style.color, w3cos_std::Color::rgb(0, 128, 0));
@@ -2964,11 +2967,11 @@ mod tests {
         );
         let used_border = |style: &w3cos_std::style::Style| {
             [
-                style.border_width,
-                style.border_top_width.unwrap_or(0.0),
-                style.border_right_width.unwrap_or(0.0),
-                style.border_bottom_width.unwrap_or(0.0),
-                style.border_left_width.unwrap_or(0.0),
+                style.border_width(),
+                style.border_top_width().unwrap_or(0.0),
+                style.border_right_width().unwrap_or(0.0),
+                style.border_bottom_width().unwrap_or(0.0),
+                style.border_left_width().unwrap_or(0.0),
             ]
             .into_iter()
             .fold(0.0_f32, f32::max)
@@ -2980,17 +2983,23 @@ mod tests {
         );
         assert_eq!(used_border(&generated.style), used_border(&principal.style));
         assert_eq!(
-            generated.style.border_color,
+            generated.style.border_color(),
             w3cos_std::Color::rgb(0, 128, 0)
         );
-        assert_eq!(generated.style.border_color, principal.style.border_color);
+        assert_eq!(
+            generated.style.border_color(),
+            principal.style.border_color()
+        );
         crate::stylesheet::clear_rules();
     }
 
     fn has_ifc(style: &w3cos_std::style::Style) -> bool {
-        style.custom_properties.as_ref().is_some_and(|properties| {
-            properties.contains_key("--w3cos-internal-inline-formatting-context")
-        })
+        style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-inline-formatting-context")
+            })
     }
 
     #[test]
@@ -3152,7 +3161,7 @@ mod tests {
         assert_eq!(
             generated
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-vertical-align-keyword")),
             Some("bottom")
@@ -3808,9 +3817,9 @@ mod tests {
         assert_eq!(tree.children[0].style.background, w3cos_std::Color::WHITE);
         // Chrome155 computed UA geometry, independently recorded in
         // dom-oracle-browser-v3560: author decoration retains 2px inset.
-        assert_eq!(tree.children[0].style.border_width, 2.0);
+        assert_eq!(tree.children[0].style.border_width(), 2.0);
         assert_eq!(
-            tree.children[0].style.border_styles,
+            tree.children[0].style.border_styles(),
             [Some(w3cos_std::style::BorderLineStyle::Inset); 4]
         );
 
@@ -3823,23 +3832,23 @@ mod tests {
             tree.children[0].style.background,
             w3cos_std::Color::rgb(18, 52, 86)
         );
-        assert_eq!(tree.children[0].style.border_radius, 8.0);
-        assert_eq!(tree.children[0].style.border_width, 2.0);
+        assert_eq!(tree.children[0].style.border_radius(), 8.0);
+        assert_eq!(tree.children[0].style.border_width(), 2.0);
         assert_eq!(
-            tree.children[0].style.border_styles,
+            tree.children[0].style.border_styles(),
             [Some(w3cos_std::style::BorderLineStyle::Inset); 4]
         );
         input
             .style_mut(&mut doc)
             .set_property("border", "3px solid red");
         let tree = doc.to_component_tree();
-        assert_eq!(tree.children[0].style.border_width, 3.0);
+        assert_eq!(tree.children[0].style.border_width(), 3.0);
         assert_eq!(
-            tree.children[0].style.border_styles,
+            tree.children[0].style.border_styles(),
             [Some(w3cos_std::style::BorderLineStyle::Solid); 4]
         );
         assert_eq!(
-            tree.children[0].style.border_color,
+            tree.children[0].style.border_color(),
             w3cos_std::Color::rgb(255, 0, 0)
         );
         crate::stylesheet::clear_rules();
@@ -4193,7 +4202,7 @@ mod tests {
 
         assert_eq!(
             doc.computed_style_for(child.id)
-                .background_position
+                .background_position()
                 .as_deref(),
             Some("192px")
         );
@@ -4255,8 +4264,8 @@ mod tests {
 
         let style = doc.computed_style_for(card.id);
         assert_eq!(style.padding.left, w3cos_std::style::Spacing::Px(16.0));
-        assert_eq!(style.border_width, 1.0);
-        assert_eq!(style.border_color, w3cos_std::Color::from_hex("#d7e0ee"));
+        assert_eq!(style.border_width(), 1.0);
+        assert_eq!(style.border_color(), w3cos_std::Color::from_hex("#d7e0ee"));
         assert_eq!(style.background, w3cos_std::Color::from_hex("#ffffff"));
         crate::stylesheet::clear_rules();
     }
@@ -4631,7 +4640,7 @@ mod tests {
         style.set_property("white-space", "pre");
         style.set_property("white-space", "pre-lines");
 
-        assert_eq!(style.inner.white_space, w3cos_std::style::WhiteSpace::Pre);
+        assert_eq!(style.inner.white_space(), w3cos_std::style::WhiteSpace::Pre);
     }
 
     #[test]
@@ -4700,7 +4709,7 @@ mod tests {
         let mut style = CSSStyleDeclaration::new();
         style.set_property("flex-direction", "row");
         assert_eq!(
-            format!("{:?}", style.inner.flex_direction).to_lowercase(),
+            format!("{:?}", style.inner.flex_direction()).to_lowercase(),
             "row"
         );
     }
@@ -4744,20 +4753,20 @@ mod tests {
     fn test_css_compositor_properties() {
         let mut style = CSSStyleDeclaration::new();
         style.set_property("will-change", "transform, opacity");
-        assert!(style.inner.will_change.transform);
-        assert!(style.inner.will_change.opacity);
+        assert!(style.inner.will_change().transform);
+        assert!(style.inner.will_change().opacity);
         assert_eq!(style.get_property("will-change"), "transform, opacity");
 
         style.set_property("contain", "layout");
         assert!(matches!(
-            style.inner.contain,
+            style.inner.contain(),
             w3cos_std::style::Contain::Layout
         ));
 
         style.set_property("filter", "blur(4px)");
-        assert_eq!(style.inner.filter.as_deref(), Some("blur(4px)"));
+        assert_eq!(style.inner.filter().as_deref(), Some("blur(4px)"));
         style.set_property("filter", "none");
-        assert!(style.inner.filter.is_none());
+        assert!(style.inner.filter().is_none());
         assert_eq!(style.get_property("filter"), "none");
     }
 

@@ -61,16 +61,16 @@ fn atomic(style: &Style) -> bool {
     style.position != Position::Static
         || style.float != Float::None
         || style.opacity < 1.0
-        || !style.transform.is_identity()
+        || !style.transform().is_identity()
         || style
-            .filter
+            .filter()
             .as_deref()
             .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"))
 }
 
 fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize> {
     layer(style.display)?;
-    if !style.border_collapse {
+    if !style.border_collapse() {
         return None;
     }
     if matches!(style.display, Display::Table | Display::InlineTable) {
@@ -83,7 +83,7 @@ fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize>
     while let Some(index) = parent {
         let node = artifact.nodes.get(index)?;
         if matches!(node.style.display, Display::Table | Display::InlineTable) {
-            return node.style.border_collapse.then_some(index);
+            return node.style.border_collapse().then_some(index);
         }
         if atomic(&node.style) {
             return None;
@@ -95,19 +95,19 @@ fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize>
 
 fn clear_borders(style: &mut Style) {
     // Retain border widths: background origin and text offsets still need them.
-    style.border_color = Color::TRANSPARENT;
-    style.border_top_color = Some(Color::TRANSPARENT);
-    style.border_right_color = Some(Color::TRANSPARENT);
-    style.border_bottom_color = Some(Color::TRANSPARENT);
-    style.border_left_color = Some(Color::TRANSPARENT);
+    style.set_border_color(Color::TRANSPARENT);
+    style.set_border_top_color(Some(Color::TRANSPARENT));
+    style.set_border_right_color(Some(Color::TRANSPARENT));
+    style.set_border_bottom_color(Some(Color::TRANSPARENT));
+    style.set_border_left_color(Some(Color::TRANSPARENT));
 }
 
 fn clear_background(style: &mut Style) {
     style.background = Color::TRANSPARENT;
-    style.background_image = None;
-    style.box_shadow = None;
-    style.box_shadows.clear();
-    style.backdrop_blur = None;
+    style.set_background_image(None);
+    style.set_box_shadow(None);
+    style.box_shadows_mut().clear();
+    style.set_backdrop_blur(None);
 }
 
 pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> Vec<ReplayNode<'a>> {
@@ -133,7 +133,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     let (index, rect, _, style) = nodes[member];
                     let mut style = style.clone();
                     clear_borders(&mut style);
-                    style.outline_width = 0.0;
+                    style.set_outline_width(0.0);
                     output.push(ReplayNode {
                         piece: None,
                         index,
@@ -146,7 +146,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     let (index, rect, _, style) = nodes[*member];
                     let mut style = style.clone();
                     clear_background(&mut style);
-                    style.outline_width = 0.0;
+                    style.set_outline_width(0.0);
                     output.push(ReplayNode {
                         piece: None,
                         index,
@@ -195,22 +195,23 @@ mod tests {
         .enumerate()
         .map(|(index, display)| PaintNode {
             kind: ComponentKind::Box,
-            style: (Style {
-                display,
-                border_collapse: true,
-                background: if index == 2 {
+            style: ({
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.background = if index == 2 {
                     Color::rgb(255, 0, 0)
                 } else {
                     Color::rgb(0, 128, 0)
-                },
-                border_width: 2.0,
-                outline_width: if index == 2 { 3.0 } else { 0.0 },
-                position: if positioned && index == 3 {
+                };
+                __style.set_border_width(2.0);
+                __style.set_outline_width(if index == 2 { 3.0 } else { 0.0 });
+                __style.position = if positioned && index == 3 {
                     Position::Relative
                 } else {
                     Position::Static
-                },
-                ..Style::default()
+                };
+                __style
             })
             .into(),
             parent: match index {
@@ -253,19 +254,19 @@ mod tests {
         let output = replay(&input, &artifact);
         assert_eq!(output.len(), 12);
         for node in &output[..4] {
-            assert_eq!(node.style.border_color, Color::TRANSPARENT);
-            assert_eq!(node.style.outline_width, 0.0);
+            assert_eq!(node.style.border_color(), Color::TRANSPARENT);
+            assert_eq!(node.style.outline_width(), 0.0);
         }
         assert_eq!(output[2].style.background, Color::rgb(255, 0, 0));
         assert_eq!(output[3].style.background, Color::rgb(0, 128, 0));
         for node in &output[4..8] {
             assert_eq!(node.style.background, Color::TRANSPARENT);
-            assert_eq!(node.style.outline_width, 0.0);
+            assert_eq!(node.style.outline_width(), 0.0);
         }
-        assert_eq!(output[10].style.outline_width, 3.0);
+        assert_eq!(output[10].style.outline_width(), 3.0);
         for node in &output[8..] {
             assert_eq!(node.style.background, Color::TRANSPARENT);
-            assert_eq!(node.style.border_color, Color::TRANSPARENT);
+            assert_eq!(node.style.border_color(), Color::TRANSPARENT);
         }
         assert_eq!(artifact.nodes[2].style.background, Color::rgb(255, 0, 0));
     }
