@@ -14,8 +14,8 @@ const LOGICAL_ORDER: &str = "--w3cos-internal-bidi-logical-order";
 fn foreground(style: &Style) -> Style {
     let mut style = style.clone();
     style.background = Color::TRANSPARENT;
-    style.background_image = None;
-    if let Some(properties) = &mut style.custom_properties {
+    style.set_background_image(None);
+    if let Some(properties) = style.custom_properties_mut() {
         properties.remove(LOGICAL_ORDER);
     }
     style
@@ -26,31 +26,31 @@ fn eligible(kind: &ComponentKind, style: &Style) -> bool {
         && style.position == Position::Static
         && style.float == w3cos_std::style::Float::None
         && style.opacity == 1.0
-        && style.transform.is_identity()
+        && style.transform().is_identity()
         && !style.has_box_shadow()
-        && style.backdrop_blur.is_none()
-        && style.text_shadows.is_empty()
+        && style.backdrop_blur().is_none()
+        && style.text_shadows().is_empty()
         && style
-            .filter
+            .filter()
             .as_deref()
             .is_none_or(|value| value.trim().eq_ignore_ascii_case("none"))
         && style.padding == w3cos_std::style::Edges::ZERO
         && style.margin == w3cos_std::style::Edges::ZERO
-        && style.letter_spacing == 0.0
-        && style.word_spacing == 0.0
-        && style.text_indent == w3cos_std::style::Dimension::Px(0.0)
-        && style.outline_width == 0.0
-        && style.border_width == 0.0
+        && style.letter_spacing() == 0.0
+        && style.word_spacing() == 0.0
+        && style.text_indent() == w3cos_std::style::Dimension::Px(0.0)
+        && style.outline_width() == 0.0
+        && style.border_width() == 0.0
         && [
-            style.border_top_width,
-            style.border_right_width,
-            style.border_bottom_width,
-            style.border_left_width,
+            style.border_top_width(),
+            style.border_right_width(),
+            style.border_bottom_width(),
+            style.border_left_width(),
         ]
         .into_iter()
         .all(|width| width.unwrap_or(0.0) == 0.0)
         && style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key(LOGICAL_ORDER))
 }
@@ -99,7 +99,7 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
             // Backgrounds retain logical tree order and their individual boxes.
             for &(index, rect, _, style) in &nodes[cursor..end] {
                 let mut background = style.clone();
-                background.text_decoration = w3cos_std::style::TextDecoration::None;
+                background.set_text_decoration(w3cos_std::style::TextDecoration::None);
                 output.push(ReplayNode {
                     index,
                     rect,
@@ -152,10 +152,10 @@ mod tests {
         for (rank, content) in ["a", "b", "c"].into_iter().enumerate() {
             let mut style = Style::default();
             style.display = w3cos_std::style::Display::Inline;
-            style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+            style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 LOGICAL_ORDER.to_string(),
                 rank.to_string(),
-            )]));
+            )])));
             if rank == 1 {
                 style.background = Color::WHITE;
             }

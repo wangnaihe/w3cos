@@ -987,7 +987,7 @@ pub fn to_component_tree() -> w3cos_std::Component {
     crate::jsdom::graft_frame_component_subtrees(&mut tree);
     fn resolve_text_leading(component: &mut w3cos_std::Component) {
         if let w3cos_std::ComponentKind::Text { content } = &component.kind
-            && component.style.line_height_is_normal
+            && component.style.line_height_is_normal()
         {
             let registry = crate::font_face::FontRegistry::global();
             if let Some(primary) = registry.resolve_style(&component.style)

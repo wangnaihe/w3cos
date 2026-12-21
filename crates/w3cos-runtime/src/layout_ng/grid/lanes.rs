@@ -168,7 +168,7 @@ fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> {
     if template.auto_fit.is_some()
         && !columns
         && !matches!(style.height, Dimension::Px(_))
-        && !matches!(style.min_height, Dimension::Px(_))
+        && !matches!(style.min_height(), Dimension::Px(_))
     {
         // The repetition count needs a definite grid-axis size.
         return Some("lanes:repeat-indefinite");
@@ -225,7 +225,7 @@ fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> {
             // Track reversal and rtl mirror the grid-axis lines; auto-fit
             // collapse renumbers them.
             if track_reverse
-                || style.direction == TextDirection::Rtl
+                || style.direction() == TextDirection::Rtl
                 || template.auto_fit == Some(true)
                 || template
                     .tracks
@@ -271,7 +271,10 @@ fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> {
         }
         // `justify-*: baseline` shares column baselines only with orthogonal
         // items; the parallel items here fall back to start (css-align-3 9.3).
-        if is_baseline(used_item_align(style.align_items, child_style.align_self)) {
+        if is_baseline(used_item_align(
+            style.align_items(),
+            child_style.align_self(),
+        )) {
             return Some("lanes:baseline");
         }
         let margin = child_style.margin;
@@ -589,19 +592,19 @@ pub(super) fn layout(
         resolve_block(style.height, space.percentage_block, style, space, edges_v)
             .why("lanes:percent")?
     };
-    let min_h = match style.min_height {
+    let min_h = match style.min_height() {
         Dimension::Auto => None,
         other => resolve_block(other, space.percentage_block, style, space, edges_v)
             .why("lanes:percent")?,
     };
-    let max_h = match style.max_height {
+    let max_h = match style.max_height() {
         Dimension::Auto => None,
         other => resolve_block(other, space.percentage_block, style, space, edges_v)
             .why("lanes:percent")?,
     };
     let font = style.font_size.max(0.0);
-    let column_gap_u = units(style.column_gap.unwrap_or(style.gap).max(0.0));
-    let row_gap_u = units(style.row_gap.unwrap_or(style.gap).max(0.0));
+    let column_gap_u = units(style.column_gap().unwrap_or(style.gap()).max(0.0));
+    let row_gap_u = units(style.row_gap().unwrap_or(style.gap()).max(0.0));
     let definite_block = specified_height.or(min_h);
     let (grid_gap_u, stacking_gap_u) = if columns {
         (column_gap_u, row_gap_u)
@@ -696,7 +699,7 @@ pub(super) fn layout(
         entries.push(Entry {
             index: child,
             source: ordinal,
-            order: child_style.order,
+            order: child_style.order(),
             start,
             span,
         });
@@ -775,7 +778,7 @@ pub(super) fn layout(
     let border_width = inner_width + bl + br + pl + pr;
     let border_height = height + bt + bb + pt + pb;
     let (ox, oy) = (from_units(origin_x), from_units(origin_y));
-    let rtl = style.direction == TextDirection::Rtl;
+    let rtl = style.direction() == TextDirection::Rtl;
     if rtl && !pending_oof.is_empty() {
         return crate::layout_ng::bail("lanes:rtl-oof");
     }
@@ -908,9 +911,9 @@ enum StackAlign {
 
 fn stack_align(style: &Style, child: &Style, columns: bool) -> StackAlign {
     let (items, own) = if columns {
-        (style.align_items, child.align_self)
+        (style.align_items(), child.align_self())
     } else {
-        (style.justify_items, child.justify_self)
+        (style.justify_items(), child.justify_self())
     };
     match used_item_align(items, own) {
         AlignItems::Stretch if explicit_stretch(style, own, columns) => StackAlign::Stretch,
@@ -1031,8 +1034,8 @@ fn prepare(
     let child_style = flat[child].style;
     let justify = if columns {
         align_pack(used_item_align(
-            style.justify_items,
-            child_style.justify_self,
+            style.justify_items(),
+            child_style.justify_self(),
         ))
     } else {
         // Row lanes stack on the inline axis, which behaves as `start`.
@@ -1041,7 +1044,10 @@ fn prepare(
     let align = if columns {
         Pack::Start
     } else {
-        align_pack(used_item_align(style.align_items, child_style.align_self))
+        align_pack(used_item_align(
+            style.align_items(),
+            child_style.align_self(),
+        ))
     };
     let ml = spacing_px(child_style, child_style.margin.left, area, space);
     let mr = spacing_px(child_style, child_style.margin.right, area, space);
@@ -1102,7 +1108,7 @@ fn stack_columns(
     clamped: bool,
     exact: bool,
 ) -> Option<Stacked> {
-    let rtl = style.direction == TextDirection::Rtl;
+    let rtl = style.direction() == TextDirection::Rtl;
     let lanes = specs.len();
     let mut contribs = Contribs::new(lanes, exact);
     // Virtual items: an auto-placed item contributes at every start line.
@@ -1316,7 +1322,7 @@ fn stack_rows(
     reverse: Reverse,
     exact: bool,
 ) -> Option<Stacked> {
-    let rtl = style.direction == TextDirection::Rtl;
+    let rtl = style.direction() == TextDirection::Rtl;
     let lanes = specs.len();
     let inner = from_units(inner_u);
     // Items do not depend on the lane in the inline axis, so each one is
@@ -1940,7 +1946,7 @@ fn intrinsic_columns(
             contribs.add(start, span, min_c, max_c);
         }
     }
-    let gap = units(style.column_gap.unwrap_or(style.gap).max(0.0));
+    let gap = units(style.column_gap().unwrap_or(style.gap()).max(0.0));
     Some(super::measure_columns(
         &specs,
         &vec![false; lanes],
@@ -2062,10 +2068,13 @@ fn place_oof_children(
             )
         };
         let mut justify = align_pack(used_item_align(
-            style.justify_items,
-            child_style.justify_self,
+            style.justify_items(),
+            child_style.justify_self(),
         ));
-        let mut align = align_pack(used_item_align(style.align_items, child_style.align_self));
+        let mut align = align_pack(used_item_align(
+            style.align_items(),
+            child_style.align_self(),
+        ));
         if fill_reverse {
             if lane_columns {
                 align = Pack::End;

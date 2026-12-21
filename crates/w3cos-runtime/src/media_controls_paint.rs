@@ -156,10 +156,11 @@ mod tests {
             width: 95.0,
             height: 95.0,
         };
-        let style = Style {
-            width: w3cos_std::style::Dimension::Px(95.0),
-            height: w3cos_std::style::Dimension::Px(95.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.width = w3cos_std::style::Dimension::Px(95.0);
+            __style.height = w3cos_std::style::Dimension::Px(95.0);
+            __style
         };
         canvas.draw_rect(
             to_rect(rect),
@@ -201,10 +202,11 @@ mod tests {
             width: 95.0,
             height: 95.0,
         };
-        let style = Style {
-            width: w3cos_std::style::Dimension::Px(95.0),
-            height: w3cos_std::style::Dimension::Px(95.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.width = w3cos_std::style::Dimension::Px(95.0);
+            __style.height = w3cos_std::style::Dimension::Px(95.0);
+            __style
         };
         canvas.draw_rect(
             to_rect(rect),
@@ -244,10 +246,11 @@ mod tests {
             width: 95.0,
             height: 95.0,
         };
-        let style = Style {
-            width: w3cos_std::style::Dimension::Px(95.0),
-            height: w3cos_std::style::Dimension::Px(95.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.width = w3cos_std::style::Dimension::Px(95.0);
+            __style.height = w3cos_std::style::Dimension::Px(95.0);
+            __style
         };
         canvas.draw_rect(
             to_rect(rect),
@@ -285,10 +288,11 @@ mod tests {
             width: 95.0,
             height: 95.0,
         };
-        let style = Style {
-            width: w3cos_std::style::Dimension::Px(95.0),
-            height: w3cos_std::style::Dimension::Px(95.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.width = w3cos_std::style::Dimension::Px(95.0);
+            __style.height = w3cos_std::style::Dimension::Px(95.0);
+            __style
         };
         canvas.draw_rect(
             to_rect(rect),

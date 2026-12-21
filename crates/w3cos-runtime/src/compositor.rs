@@ -10,14 +10,14 @@ const OPACITY_EPSILON: f32 = 0.999;
 /// Whether this element should be drawn inside a dedicated compositor layer (GPU path).
 pub fn promotes_compositor_layer(style: &Style) -> bool {
     style.opacity < OPACITY_EPSILON
-        || !style.transform.is_identity()
-        || style.will_change.promotes_layer()
+        || !style.transform().is_identity()
+        || style.will_change().promotes_layer()
         || style
-            .filter
+            .filter()
             .as_ref()
             .is_some_and(|f| crate::filter::filter_promotes_layer(f))
-        || style.contain.has_paint_containment()
-        || style.animation.is_some()
+        || style.contain().has_paint_containment()
+        || style.animation().is_some()
 }
 
 pub fn layer_opacity(style: &Style) -> f32 {
@@ -47,21 +47,21 @@ mod tests {
     #[test]
     fn will_change_promotes() {
         let mut style = Style::default();
-        style.will_change = WillChange::from_css("transform, opacity");
+        style.set_will_change(WillChange::from_css("transform, opacity"));
         assert!(promotes_compositor_layer(&style));
     }
 
     #[test]
     fn transform_promotes() {
         let mut style = Style::default();
-        style.transform.translate_y = 8.0;
+        style.transform_mut().translate_y = 8.0;
         assert!(promotes_compositor_layer(&style));
     }
 
     #[test]
     fn filter_none_does_not_promote() {
         let mut style = Style::default();
-        style.filter = Some("none".into());
+        style.set_filter(Some("none".into()));
         assert!(!promotes_compositor_layer(&style));
     }
 }

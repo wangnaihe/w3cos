@@ -552,7 +552,7 @@ thread_local! {
     /// `getAttributeNodeNS` must return the same JS object until it is removed.
     static ATTRIBUTE_VALUES: RefCell<HashMap<(u32, Option<String>, String), Value>> = RefCell::new(HashMap::new());
     /// (node, property id) → raw CSS value cache. Property names are interned
-    /// so a repeated `style.top` write does not allocate a new map key.
+    /// so a repeated `style.top()` write does not allocate a new map key.
     /// `CSSStyleDeclaration` drops properties it does not know, so reads of
     /// e.g. `lineHeight` would otherwise come back "".
     static STYLE_CACHE: RefCell<StyleCache> = const {
@@ -6280,7 +6280,7 @@ pub(crate) fn graft_frame_component_subtrees(component: &mut w3cos_std::Componen
             viewport.display = w3cos_std::style::Display::Block;
             viewport.width = w3cos_std::style::Dimension::Percent(100.0);
             viewport.height = w3cos_std::style::Dimension::Percent(100.0);
-            viewport.overflow = w3cos_std::style::Overflow::Hidden;
+            viewport.set_overflow(w3cos_std::style::Overflow::Hidden);
             component.children = vec![w3cos_std::Component::boxed(viewport, vec![frame])];
         }
     }
@@ -8837,7 +8837,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
                 ancestor = parent_entry.parent;
             }
             if matches!(
-                entry.style.pointer_events,
+                entry.style.pointer_events(),
                 w3cos_std::style::PointerEvents::None
             ) {
                 return None;
@@ -8847,7 +8847,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
                 // CSS Overflow 5: a ::scroll-marker hit is its originating element.
                 _ => entry
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()?
                     .get(w3cos_dom::document::SCROLL_MARKER_ORIGIN)?
                     .parse()
@@ -8875,7 +8875,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
         dom::with_document(|document| {
             document
                 .computed_style_for(NodeId::from_u32(node))
-                .pointer_events
+                .pointer_events()
                 != w3cos_std::style::PointerEvents::None
         })
     };
@@ -8918,7 +8918,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
     let promoted_negative_fragment_hosts = hits.iter().filter_map(|node| {
         let style =
             dom::with_document(|document| document.computed_style_for(NodeId::from_u32(*node)));
-        if style.position != w3cos_std::style::Position::Relative || style.z_index >= 0 {
+        if style.position != w3cos_std::style::Position::Relative || style.z_index() >= 0 {
             return None;
         }
         let mut ancestor = dom::parent_node(*node);
@@ -9856,11 +9856,13 @@ fn block_in_inline_fragment_bounds(
     let style = block_inline_parent_style(node);
     if !block_in_inline_host(node)
         || style.padding != w3cos_std::style::Edges::ZERO
-        || style.border_width != 0.0
-        || style.border_top_width.is_some_and(|value| value != 0.0)
-        || style.border_right_width.is_some_and(|value| value != 0.0)
-        || style.border_bottom_width.is_some_and(|value| value != 0.0)
-        || style.border_left_width.is_some_and(|value| value != 0.0)
+        || style.border_width() != 0.0
+        || style.border_top_width().is_some_and(|value| value != 0.0)
+        || style.border_right_width().is_some_and(|value| value != 0.0)
+        || style
+            .border_bottom_width()
+            .is_some_and(|value| value != 0.0)
+        || style.border_left_width().is_some_and(|value| value != 0.0)
     {
         return None;
     }
@@ -10015,11 +10017,11 @@ fn definite_independent_border_box(
         return None;
     }
     let padding = style.padding_lengths();
-    let border_top = style.border_top_width.unwrap_or(style.border_width);
-    let border_right = style.border_right_width.unwrap_or(style.border_width);
-    let border_bottom = style.border_bottom_width.unwrap_or(style.border_width);
-    let border_left = style.border_left_width.unwrap_or(style.border_width);
-    let (box_width, box_height) = match style.box_sizing {
+    let border_top = style.border_top_width().unwrap_or(style.border_width());
+    let border_right = style.border_right_width().unwrap_or(style.border_width());
+    let border_bottom = style.border_bottom_width().unwrap_or(style.border_width());
+    let border_left = style.border_left_width().unwrap_or(style.border_width());
+    let (box_width, box_height) = match style.box_sizing() {
         w3cos_std::style::BoxSizing::BorderBox => (width.max(0.0), height.max(0.0)),
         w3cos_std::style::BoxSizing::ContentBox => (
             (width + padding.left + padding.right + border_left + border_right).max(0.0),
@@ -10075,10 +10077,10 @@ fn used_border_insets(node: u32) -> (f32, f32, f32, f32) {
         dom::with_document(|document| document.computed_style_for(NodeId::from_u32(node)).clone());
     style.resolve_used_border_widths();
     (
-        style.border_left_width.unwrap_or(style.border_width),
-        style.border_top_width.unwrap_or(style.border_width),
-        style.border_right_width.unwrap_or(style.border_width),
-        style.border_bottom_width.unwrap_or(style.border_width),
+        style.border_left_width().unwrap_or(style.border_width()),
+        style.border_top_width().unwrap_or(style.border_width()),
+        style.border_right_width().unwrap_or(style.border_width()),
+        style.border_bottom_width().unwrap_or(style.border_width()),
     )
 }
 
@@ -10094,11 +10096,11 @@ fn offset_position(node: u32) -> (f32, f32) {
             let parent_style = document.computed_style_for(id);
             (
                 parent_style
-                    .border_left_width
-                    .unwrap_or(parent_style.border_width),
+                    .border_left_width()
+                    .unwrap_or(parent_style.border_width()),
                 parent_style
-                    .border_top_width
-                    .unwrap_or(parent_style.border_width),
+                    .border_top_width()
+                    .unwrap_or(parent_style.border_width()),
             )
         })
     });
@@ -13497,14 +13499,14 @@ fn css_motion_value(property: &str, value: &str) -> Option<CssMotionValue> {
     declaration.set_property(property, value);
     let style = declaration.to_style();
     match property {
-        "left" => Some(CssMotionValue::Length(match style.left {
+        "left" => Some(CssMotionValue::Length(match style.left() {
             w3cos_std::style::Dimension::Px(value) => value,
             w3cos_std::style::Dimension::Rem(value) | w3cos_std::style::Dimension::Em(value) => {
                 value * 16.0
             }
             _ => 0.0,
         })),
-        "transform" => Some(CssMotionValue::TranslateX(style.transform.translate_x)),
+        "transform" => Some(CssMotionValue::TranslateX(style.transform().translate_x)),
         _ => None,
     }
 }
@@ -13514,14 +13516,14 @@ fn css_motion_value_from_style(
     property: &str,
 ) -> Option<CssMotionValue> {
     match property {
-        "left" => Some(CssMotionValue::Length(match style.left {
+        "left" => Some(CssMotionValue::Length(match style.left() {
             w3cos_std::style::Dimension::Px(value) => value,
             w3cos_std::style::Dimension::Rem(value) | w3cos_std::style::Dimension::Em(value) => {
                 value * style.font_size
             }
             _ => 0.0,
         })),
-        "transform" => Some(CssMotionValue::TranslateX(style.transform.translate_x)),
+        "transform" => Some(CssMotionValue::TranslateX(style.transform().translate_x)),
         _ => None,
     }
 }
@@ -13634,7 +13636,7 @@ fn capture_transition_snapshots(node: u32) -> Vec<TransitionSnapshot> {
     }
     for pseudo in [None, Some("::before"), Some("::after")] {
         let style = motion_style(node, pseudo);
-        let Some(transition) = style.transition.clone() else {
+        let Some(transition) = style.transition().clone() else {
             continue;
         };
         if transition.duration_ms == 0 {
@@ -13717,7 +13719,7 @@ fn scan_css_animations() {
             continue;
         }
         let style = motion_style(node, None);
-        let Some(animation) = style.animation.clone() else {
+        let Some(animation) = style.animation().clone() else {
             continue;
         };
         if animation.name.is_empty() || animation.name == "none" || animation.duration_ms == 0 {
@@ -13926,7 +13928,8 @@ fn css_easing(value: &str) -> w3cos_std::style::Easing {
     declaration.set_property("transition", &format!("all 1s {value}"));
     declaration
         .to_style()
-        .transition
+        .transition()
+        .clone()
         .map(|transition| transition.easing)
         .unwrap_or_default()
 }
@@ -14502,11 +14505,11 @@ fn resolved_horizontal_margin(node: u32, property: &str) -> Option<String> {
 
     let rect = forced_bounding_rect(node);
     let border_left = parent_style
-        .border_left_width
-        .unwrap_or(parent_style.border_width);
+        .border_left_width()
+        .unwrap_or(parent_style.border_width());
     let border_right = parent_style
-        .border_right_width
-        .unwrap_or(parent_style.border_width);
+        .border_right_width()
+        .unwrap_or(parent_style.border_width());
     let padding_left = resolve(parent_style.padding.left, &parent_style);
     let padding_right = resolve(parent_style.padding.right, &parent_style);
     let content_left = parent_rect.x + border_left + padding_left;
@@ -29177,7 +29180,7 @@ mod tests {
                 (
                     style.position,
                     style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|p| p.contains_key(w3cos_dom::document::TOP_LAYER_MARKER)),
                 )
@@ -33549,7 +33552,7 @@ try {
                 if let Some(owner) =
                     component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|properties| {
                             properties.get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
@@ -34035,7 +34038,7 @@ try {
         origin.call_method("appendChild", vec![movable.clone()]);
         let input_id = NodeId::from_u32(node_id_of(&input).unwrap());
         let outline_width =
-            || dom::with_document(|tree| tree.computed_style_for(input_id).outline_width);
+            || dom::with_document(|tree| tree.computed_style_for(input_id).outline_width());
         assert_eq!(outline_width(), 0.0);
         input.call_method("focus", vec![]);
         assert!(document.get_property("activeElement") == input);
@@ -34580,7 +34583,7 @@ try {
             Element::new(NodeId::from_u32(node))
                 .style(document)
                 .to_style()
-                .border_width
+                .border_width()
         });
         assert_eq!(border_width, 2.0);
     }

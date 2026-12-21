@@ -7,7 +7,7 @@ pub(crate) const COLUMN_SPAN: &str = "--w3cos-internal-table-column-span";
 pub(crate) const COLUMN_START: &str = "--w3cos-internal-table-column-start";
 
 fn property(style: &Style, name: &str) -> Option<usize> {
-    style.custom_properties.as_ref()?.get(name)?.parse().ok()
+    style.custom_properties().as_ref()?.get(name)?.parse().ok()
 }
 
 pub(crate) fn row_span(style: &Style) -> usize {
@@ -136,7 +136,7 @@ pub(crate) fn annotate(root: &mut w3cos_std::Component) {
         if let Some(column) = placements.get(index) {
             component
                 .style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(COLUMN_START.into(), column.to_string());
         }
@@ -190,14 +190,15 @@ mod tests {
     use super::*;
 
     fn style(display: Display) -> Style {
-        Style {
-            display,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = display;
+            __style
         }
     }
     fn span(style: &mut Style, name: &str, value: usize) {
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(name.into(), value.to_string());
     }

@@ -9,7 +9,7 @@ fn paragraph_inline_margin_restores_continuation_width_for_height() {
     let mut block = inline.clone();
     block.display = WDisplay::Block;
     block.margin.left = w3cos_std::style::Spacing::Px(0.0);
-    block.text_indent = WDim::Px(100.0);
+    block.set_text_indent(WDim::Px(100.0));
     assert_eq!(
         crate::render_skia::measure_skia_wrapped_text_height(&content, 684.0, &inline),
         crate::render_skia::measure_skia_wrapped_text_height(&content, 784.0, &block),
@@ -18,18 +18,16 @@ fn paragraph_inline_margin_restores_continuation_width_for_height() {
 }
 
 fn paragraph(content: &str, indent: f32) -> Component {
-    Component::text(
-        content,
-        w3cos_std::Style {
-            display: WDisplay::Inline,
-            text_indent: WDim::Px(indent),
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                "--w3cos-internal-text-line-width".into(),
-                "1".into(),
-            )])),
-            ..w3cos_std::Style::default()
-        },
-    )
+    Component::text(content, {
+        let mut __style = w3cos_std::Style::default();
+        __style.display = WDisplay::Inline;
+        __style.set_text_indent(WDim::Px(indent));
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
+            "--w3cos-internal-text-line-width".into(),
+            "1".into(),
+        )])));
+        __style
+    })
 }
 
 #[test]
@@ -41,7 +39,7 @@ fn paragraph_max_content_reserves_first_line_indent_once() {
         component_max_content_width(&plain) + 20.0
     );
     let mut inline = indented.clone();
-    inline.style.custom_properties = None;
+    inline.style.set_custom_properties(None);
     assert_eq!(
         component_max_content_width(&inline),
         component_max_content_width(&plain),
@@ -72,16 +70,16 @@ fn paragraph_min_content_adds_indent_only_to_first_segment() {
 fn paragraph_hard_break_does_not_repeat_or_subtract_later_line_indent() {
     for indent in [-200.0, 20.0] {
         let mut text = paragraph("X\nA much longer second line", indent);
-        text.style.white_space = WWhiteSpace::Pre;
+        text.style.set_white_space(WWhiteSpace::Pre);
         let mut later = paragraph("A much longer second line", 0.0);
-        later.style.white_space = WWhiteSpace::Pre;
+        later.style.set_white_space(WWhiteSpace::Pre);
         assert_eq!(
             component_max_content_width(&text),
             component_max_content_width(&later)
         );
     }
     let mut text = paragraph("\nFirst cell", 20.0);
-    text.style.white_space = WWhiteSpace::PreLine;
+    text.style.set_white_space(WWhiteSpace::PreLine);
     let plain = paragraph("First cell", 0.0);
     assert_eq!(
         component_min_content_width(&text),

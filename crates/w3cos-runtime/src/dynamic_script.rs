@@ -5345,12 +5345,12 @@ impl ScriptLoader {
                     // Empty non-replaced decoration still paints a font
                     // content box. It needs metrics without inventing glyphs.
                     let decorated_inline = style.display == w3cos_std::style::Display::Inline
-                        && (style.border_width > 0.0
+                        && (style.border_width() > 0.0
                             || [
-                                style.border_top_width,
-                                style.border_right_width,
-                                style.border_bottom_width,
-                                style.border_left_width,
+                                style.border_top_width(),
+                                style.border_right_width(),
+                                style.border_bottom_width(),
+                                style.border_left_width(),
                             ]
                             .into_iter()
                             .any(|edge| edge.unwrap_or(0.0) > 0.0)
@@ -10069,8 +10069,8 @@ pub(crate) fn active_keyframe_property(
                         .find(|(candidate, _)| candidate.eq_ignore_ascii_case(property))
                         .map(|(_, value)| value.clone())
                         .or_else(|| match property {
-                            "left" => stop.style.left,
-                            "transform" => stop.style.transform,
+                            "left" => stop.style.left.clone(),
+                            "transform" => stop.style.transform.clone(),
                             _ => None,
                         })?;
                     Some((stop.offset, value))
@@ -11086,7 +11086,7 @@ window.__defaultStylePost = defaultStylePost;
         );
         assert_eq!(host_box.children.len(), 1);
         assert_eq!(
-            host_box.children[0].style.overflow,
+            host_box.children[0].style.overflow(),
             w3cos_std::style::Overflow::Hidden
         );
         crate::dom::set_attribute(host_node, "data", "data:text/plain,no-longer-html");
@@ -16783,12 +16783,12 @@ window.__dynamicInlineHandler = dynamicInlineResult;
             if !demand_started {
                 let fonts = crate::jsdom::document_value().get_property("fonts");
                 if fonts.get_property("size").to_u32() == 4 {
-                    let demand_style = w3cos_std::style::Style {
-                        font_family: Some(
-                            "\"W3COS Remote Test\", \"W3COS Fallback Test\"".to_string(),
-                        ),
-                        font_weight: 500,
-                        ..Default::default()
+                    let demand_style = {
+                        let mut __style = w3cos_std::style::Style::default();
+                        __style.font_family =
+                            Some("\"W3COS Remote Test\", \"W3COS Fallback Test\"".to_string());
+                        __style.font_weight = 500;
+                        __style
                     };
                     crate::font_face::FontRegistry::global()
                         .resolve_style_runs(&demand_style, "W3W");
@@ -16869,13 +16869,11 @@ window.__dynamicInlineHandler = dynamicInlineResult;
             ]
         );
         let custom_width = crate::layout::text_intrinsic_size("WWWWWWWW", &style).0;
-        let fallback_width = crate::layout::text_intrinsic_size(
-            "WWWWWWWW",
-            &w3cos_std::style::Style {
-                font_family: None,
-                ..style.clone()
-            },
-        )
+        let fallback_width = crate::layout::text_intrinsic_size("WWWWWWWW", &{
+            let mut __style = style.clone();
+            __style.font_family = None;
+            __style
+        })
         .0;
         assert!(
             custom_width < fallback_width * 0.75,
