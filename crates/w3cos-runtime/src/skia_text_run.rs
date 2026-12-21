@@ -380,8 +380,8 @@ fn shape_key(text: &str, face: &Typeface, style: &Style, collect_clusters: bool)
         text_hash: hasher.finish(),
         face: face.unique_id(),
         font_size: style.font_size.to_bits(),
-        letter_spacing: style.letter_spacing.to_bits(),
-        word_spacing: style.word_spacing.to_bits(),
+        letter_spacing: style.letter_spacing().to_bits(),
+        word_spacing: style.word_spacing().to_bits(),
         kern: style.font_feature_kern.unwrap_or(style.font_kerning),
         clusters: collect_clusters,
     }
@@ -395,7 +395,7 @@ fn shape_visual_run_impl(
     expansion: Option<(crate::text_layout::JustificationExpansion, usize)>,
 ) -> Option<GlyphRun> {
     if expansion.is_some()
-        || style.font_variant == w3cos_std::style::FontVariant::SmallCaps
+        || style.font_variant() == w3cos_std::style::FontVariant::SmallCaps
         || !shape_cache_enabled()
     {
         return shape_visual_run_uncached(text, face, style, collect_clusters, expansion);
@@ -445,7 +445,7 @@ fn shape_visual_run_uncached(
     let mut buffer = rustybuzz::UnicodeBuffer::new();
     buffer.push_str(text);
     buffer.guess_segment_properties();
-    let small_caps = style.font_variant == w3cos_std::style::FontVariant::SmallCaps;
+    let small_caps = style.font_variant() == w3cos_std::style::FontVariant::SmallCaps;
     let native_caps = small_caps && supports_small_caps(face, buffer.script());
     if small_caps && !native_caps {
         return shape_synthetic_small_caps(text, face, style, collect_clusters, expansion);
@@ -510,7 +510,7 @@ fn shape_synthetic_small_caps(
     expansion: Option<(crate::text_layout::JustificationExpansion, usize)>,
 ) -> Option<GlyphRun> {
     let language = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-text-language"));
     let mut segments = Vec::<(usize, bool)>::new();
@@ -570,7 +570,7 @@ fn shape_synthetic_small_caps(
         }
         buffer.guess_segment_properties();
         let mut used = style.clone();
-        used.font_variant = w3cos_std::style::FontVariant::Normal;
+        used.set_font_variant(w3cos_std::style::FontVariant::Normal);
         if uppercase {
             used.font_size = synthesized_small_caps_size(style.font_size);
         }
@@ -626,7 +626,7 @@ fn shape_buffer(
     if native_caps {
         features.push("smcp=1".parse().ok()?);
     }
-    if style.letter_spacing != 0.0 {
+    if style.letter_spacing() != 0.0 {
         features.extend(
             ["liga=0", "clig=0"]
                 .into_iter()
@@ -702,13 +702,13 @@ fn shape_buffer(
         if cluster_ends {
             // CSS inline advances retain spacing after the final typographic
             // character, including when the next character is in another run.
-            cursor += f64::from(style.letter_spacing);
+            cursor += f64::from(style.letter_spacing());
             if text
                 .get(info.cluster as usize..)
                 .and_then(|text| text.chars().next())
                 .is_some_and(|character| matches!(character, ' ' | '\u{00a0}'))
             {
-                cursor += f64::from(style.word_spacing);
+                cursor += f64::from(style.word_spacing());
             }
             if let Some((expansion, byte_offset)) = expansion
                 && text
@@ -746,10 +746,13 @@ mod precision_tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 96.0,
-            font_variant: FontVariant::SmallCaps,
-            ..Style::default()
+        let style = {
+            let mut __style = Style {
+                font_size: 96.0,
+                ..Style::default()
+            };
+            __style.set_font_variant(FontVariant::SmallCaps);
+            __style
         };
         let run = shape_visual_run_with_clusters("eE", &face, &style).unwrap();
         assert_eq!(
@@ -788,18 +791,22 @@ mod precision_tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            font_variant: FontVariant::SmallCaps,
-            ..Style::default()
+        let style = {
+            let mut __style = Style {
+                font_size: 16.0,
+                ..Style::default()
+            };
+            __style.set_font_variant(FontVariant::SmallCaps);
+            __style
         };
         let plain = shape_visual_run_with_clusters("ßA", &face, &style).unwrap();
         let spaced = shape_visual_run_with_clusters(
             "ßA",
             &face,
-            &Style {
-                letter_spacing: 2.0,
-                ..style.clone()
+            &{
+                let mut __style = style.clone();
+                __style.set_letter_spacing(2.0);
+                __style
             },
         )
         .unwrap();
@@ -868,9 +875,10 @@ mod precision_tests {
         let reference = shape_visual_run_with_clusters(
             text,
             &face,
-            &Style {
-                word_spacing: 10.0,
-                ..style
+            &{
+                let mut __style = style;
+                __style.set_word_spacing(10.0);
+                __style
             },
         )
         .unwrap();

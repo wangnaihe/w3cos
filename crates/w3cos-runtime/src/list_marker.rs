@@ -8,7 +8,7 @@ use w3cos_std::style::{Display, Float, Position, TextDirection};
 use w3cos_std::{ComponentKind, Style};
 
 fn property<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style.custom_properties.as_ref()?.get(key)
+    style.custom_properties().as_ref()?.get(key)
 }
 
 pub(crate) fn inside_kind(style: &Style) -> Option<&str> {
@@ -267,8 +267,8 @@ fn place(
                     + item.style.padding_lengths().top
                     + item
                         .style
-                        .border_top_width
-                        .unwrap_or(item.style.border_width)
+                        .border_top_width()
+                        .unwrap_or(item.style.border_width())
                     + (item.style.font_size * item.style.line_height
                         - inline_font_height(item.style))
                         * 0.5
@@ -311,7 +311,7 @@ fn place(
             let offset = ascent * 2 / 3;
             let width = ((offset + 1) / 2) as f32;
             let top = (baseline - ascent as f32).round() + (3 * (ascent - offset) / 2) as f32;
-            let x = match item.style.direction {
+            let x = match item.style.direction() {
                 TextDirection::Ltr => start - offset as f32 - 7.0,
                 TextDirection::Rtl => end + offset as f32 + 7.0 - width,
             }
@@ -326,7 +326,7 @@ fn place(
                 height: width + stroke * 2.0,
             };
         } else if matches!(kind, "decimal" | "string") {
-            used.x = if item.style.direction == TextDirection::Ltr {
+            used.x = if item.style.direction() == TextDirection::Ltr {
                 start - used.width
             } else {
                 end
@@ -336,7 +336,7 @@ fn place(
             // Blink ListMarker::InlineMarginsForOutside gives images a 7px
             // inline-end gap. Replaced image content exports its bottom edge
             // as the baseline instead of a text ascent.
-            used.x = if item.style.direction == TextDirection::Ltr {
+            used.x = if item.style.direction() == TextDirection::Ltr {
                 start - used.width - 7.0
             } else {
                 end + 7.0
@@ -603,18 +603,19 @@ mod tests {
 
     #[test]
     fn outside_string_marker_uses_text_advance_and_first_line_baseline() {
-        let item = Style {
-            display: Display::Block,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let item = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-list-item".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let mut marker = item.clone();
         marker.display = Display::Inline;
         marker.position = Position::Absolute;
-        marker.custom_properties.as_mut().unwrap().insert(
+        marker.custom_properties_mut().as_mut().unwrap().insert(
             "--w3cos-internal-outside-list-marker".into(),
             "string".into(),
         );
@@ -622,13 +623,11 @@ mod tests {
             item.clone(),
             vec![
                 w3cos_std::Component::text("•", marker),
-                w3cos_std::Component::text(
-                    "PASS",
-                    Style {
-                        display: Display::Inline,
-                        ..item
-                    },
-                ),
+                w3cos_std::Component::text("PASS", {
+                    let mut __style = item;
+                    __style.display = Display::Inline;
+                    __style
+                }),
             ],
         );
         let flat = pre_flatten(&tree);
@@ -684,32 +683,36 @@ mod tests {
                 "relative-float",
                 "relative-item",
             ] {
-                let root_style = Style {
-                    display: Display::Block,
-                    ..Style::default()
+                let root_style = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style
                 };
-                let mut item = Style {
-                    display: Display::Block,
-                    font_family: Some("Ahem".into()),
-                    font_size: 16.0,
-                    line_height: 1.0,
-                    direction,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-list-item".into(),
-                        "1".into(),
-                    )])),
-                    ..Style::default()
+                let mut item = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.font_family = Some("Ahem".into());
+                    __style.font_size = 16.0;
+                    __style.line_height = 1.0;
+                    __style.set_direction(direction);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-list-item".into(),
+                            "1".into(),
+                        )]),
+                    ));
+                    __style
                 };
                 if scenario == "isolated" {
-                    item.overflow = Overflow::Hidden;
+                    item.set_overflow(Overflow::Hidden);
                 }
                 if scenario == "relative-item" {
                     item.position = Position::Relative;
-                    item.left = w3cos_std::style::Dimension::Px(40.0);
+                    item.set_left(w3cos_std::style::Dimension::Px(40.0));
                 }
                 let mut symbol = item.clone();
                 symbol.position = Position::Absolute;
-                symbol.custom_properties.as_mut().unwrap().insert(
+                symbol.custom_properties_mut().as_mut().unwrap().insert(
                     "--w3cos-internal-outside-list-marker".into(),
                     "square".into(),
                 );
@@ -729,20 +732,18 @@ mod tests {
                 }
                 if scenario == "relative-float" {
                     float_style.position = Position::Relative;
-                    float_style.left = w3cos_std::style::Dimension::Px(40.0);
+                    float_style.set_left(w3cos_std::style::Dimension::Px(40.0));
                 }
                 let floating = w3cos_std::Component::boxed(float_style, vec![]);
                 let content = w3cos_std::Component::boxed(
                     item.clone(),
                     vec![
                         w3cos_std::Component::boxed(symbol, vec![]),
-                        w3cos_std::Component::text(
-                            "X",
-                            Style {
-                                display: Display::Inline,
-                                ..item
-                            },
-                        ),
+                        w3cos_std::Component::text("X", {
+                            let mut __style = item;
+                            __style.display = Display::Inline;
+                            __style
+                        }),
                     ],
                 );
                 let content = if scenario == "nested" {
@@ -956,20 +957,20 @@ mod tests {
     #[test]
     fn outside_image_uses_replaced_baseline_and_directional_seven_pixel_gap() {
         for direction in [TextDirection::Ltr, TextDirection::Rtl] {
-            let item = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 20.0,
-                line_height: 1.0,
-                direction,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-list-item".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            let item = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 20.0;
+                __style.line_height = 1.0;
+                __style.set_direction(direction);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [("--w3cos-internal-list-item".into(), "1".into())],
+                )));
+                __style
             };
             let mut image = item.clone();
             image.position = Position::Absolute;
-            image.custom_properties.as_mut().unwrap().insert(
+            image.custom_properties_mut().as_mut().unwrap().insert(
                 "--w3cos-internal-outside-list-marker".into(),
                 "image".into(),
             );
@@ -1032,24 +1033,29 @@ mod tests {
         let mut item_style = w3cos_dom::user_agent::html_default_style("html");
         item_style.font_size = 24.0;
         item_style.line_height = 1.375;
-        item_style.border_left_width = Some(1.0);
+        item_style.set_border_left_width(Some(1.0));
         item_style
-            .custom_properties
+            .custom_properties_mut()
             .as_mut()
             .unwrap()
             .insert("--w3cos-internal-list-item".into(), "1".into());
         let mut symbol_style = item_style.clone();
         symbol_style.position = Position::Absolute;
-        symbol_style.custom_properties.as_mut().unwrap().insert(
-            "--w3cos-internal-outside-list-marker".into(),
-            "square".into(),
-        );
-        let text_style = Style {
-            display: Display::Inline,
-            font_size: 16.08,
-            line_height: 22.0 / 16.08,
-            align_self: w3cos_std::style::AlignSelf::Center,
-            ..item_style.clone()
+        symbol_style
+            .custom_properties_mut()
+            .as_mut()
+            .unwrap()
+            .insert(
+                "--w3cos-internal-outside-list-marker".into(),
+                "square".into(),
+            );
+        let text_style = {
+            let mut __style = item_style.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 16.08;
+            __style.line_height = 22.0 / 16.08;
+            __style.set_align_self(w3cos_std::style::AlignSelf::Center);
+            __style
         };
         let root = w3cos_std::Component::row(
             item_style,
@@ -1184,14 +1190,14 @@ mod tests {
     #[test]
     fn inside_symbol_advance_uses_font_metrics_not_bullet_glyph() {
         for kind in ["disc", "circle", "square"] {
-            let style = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 16.0,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inside-list-marker".into(),
-                    kind.into(),
-                )])),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 16.0;
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [("--w3cos-internal-inside-list-marker".into(), kind.into())],
+                )));
+                __style
             };
             assert_eq!(
                 crate::layout::text_intrinsic_size("•", &style).0,

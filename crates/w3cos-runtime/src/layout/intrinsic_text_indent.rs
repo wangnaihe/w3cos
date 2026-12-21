@@ -4,7 +4,7 @@ use super::*;
 
 pub(super) fn indent(style: &w3cos_std::Style) -> f32 {
     if !style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| properties.contains_key("--w3cos-internal-text-line-width"))
         && !matches!(
@@ -20,7 +20,7 @@ pub(super) fn indent(style: &w3cos_std::Style) -> f32 {
     }
     // Percentage contributions have an indefinite basis during intrinsic
     // sizing. Viewport-relative dimensions are resolved by the layout tree.
-    match style.text_indent {
+    match style.text_indent() {
         WDim::Ch(value) => value * css_ch_advance(style),
         _ => style.resolved_text_indent(0.0, 0.0, 0.0),
     }
@@ -31,10 +31,12 @@ pub(super) fn max_content(content: &str, style: &w3cos_std::Style, width: f32) -
     if indent == 0.0 || !text_establishes_inline_line(content, style) {
         return width;
     }
-    let lines =
-        text_layout::wrap_text_with_run_width(content, f32::MAX / 4.0, style.white_space, |line| {
-            text_intrinsic_size(line, style).0
-        });
+    let lines = text_layout::wrap_text_with_run_width(
+        content,
+        f32::MAX / 4.0,
+        style.white_space(),
+        |line| text_intrinsic_size(line, style).0,
+    );
     if lines.len() <= 1 {
         return (width + indent).max(0.0);
     }
@@ -52,7 +54,7 @@ pub(super) fn max_content(content: &str, style: &w3cos_std::Style, width: f32) -
 }
 
 pub(super) fn first_segment_indent(content: &str, style: &w3cos_std::Style) -> f32 {
-    let normalized = text_layout::prepare_text_for_white_space(content, style.white_space);
+    let normalized = text_layout::prepare_text_for_white_space(content, style.white_space());
     let prefix = normalized
         .split(|character: char| !character.is_whitespace())
         .next()

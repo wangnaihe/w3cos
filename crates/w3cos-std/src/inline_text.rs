@@ -12,7 +12,7 @@ pub const CSSOM_BOX_OWNERS: &str = "--w3cos-internal-cssom-box-owners";
 /// after any lowering pass that replaces the content.
 pub fn cssom_owner_ranges(text: &str, style: &Style) -> Vec<(u32, usize, usize)> {
     let Some(value) = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(CSSOM_OWNER_RANGES))
     else {
@@ -49,7 +49,9 @@ pub fn set_cssom_owner_ranges(style: &mut Style, text: &str, ranges: &[(u32, usi
     // (large) theme map, and every write unshares (clones) it. An unchanged
     // value, or removing an absent key, keeps it shared; a changed value is
     // one overwrite instead of a remove plus an insert.
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    let properties = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     match cssom_owner_ranges_value(text, ranges) {
         Some(value) => properties.insert_shared(CSSOM_OWNER_RANGES, &value),
         None => properties.remove_shared(CSSOM_OWNER_RANGES),
@@ -73,7 +75,7 @@ fn cssom_owner_ranges_value(text: &str, ranges: &[(u32, usize, usize)]) -> Optio
 
 pub fn cssom_box_owners(style: &Style) -> Vec<u32> {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(CSSOM_BOX_OWNERS))
         .into_iter()
@@ -83,7 +85,9 @@ pub fn cssom_box_owners(style: &Style) -> Vec<u32> {
 }
 
 pub fn append_cssom_box_owner(style: &mut Style, owner: u32) {
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    let properties = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     let mut owners = properties
         .get(CSSOM_BOX_OWNERS)
         .unwrap_or_default()
@@ -105,17 +109,17 @@ pub fn append_cssom_box_owner(style: &mut Style, owner: u32) {
 /// Anonymous text paints its decorating element's used properties; CSS
 /// element boxes still do not inherit these properties by default.
 pub fn copy_used_decoration(style: &mut Style, owner: &Style) {
-    style.text_decoration = owner.text_decoration;
+    style.set_text_decoration(owner.text_decoration());
     let value = owner
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(DECORATION_COLOR));
     if let Some(value) = value {
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(DECORATION_COLOR.into(), value.to_string());
-    } else if let Some(properties) = style.custom_properties.as_mut() {
+    } else if let Some(properties) = style.custom_properties_mut().as_mut() {
         properties.remove(DECORATION_COLOR);
     }
 }
@@ -143,7 +147,7 @@ const DECORATION_OWNER: &str = "--w3cos-internal-decoration-owner-";
 /// are never interpreted as numeric record separators. No new wire fields.
 pub fn prepend_decoration_owner(style: &mut Style, owner: &Style) {
     use crate::style::{FontStyle, FontVariant, TextDecoration};
-    let line = match owner.text_decoration {
+    let line = match owner.text_decoration() {
         TextDecoration::None => return,
         TextDecoration::Underline => "u",
         TextDecoration::Overline => "o",
@@ -154,7 +158,9 @@ pub fn prepend_decoration_owner(style: &mut Style, owner: &Style) {
         FontStyle::Italic => "i",
         FontStyle::Oblique => "o",
     };
-    let p = style.custom_properties.get_or_insert_with(Default::default);
+    let p = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     let count = p
         .get(DECORATION_COUNT)
         .and_then(|v| v.parse::<usize>().ok())
@@ -168,13 +174,13 @@ pub fn prepend_decoration_owner(style: &mut Style, owner: &Style) {
             );
         }
     }
-    let variant = if owner.font_variant == FontVariant::SmallCaps {
+    let variant = if owner.font_variant() == FontVariant::SmallCaps {
         ",s"
     } else {
         ""
     };
     let decoration_color = owner
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(DECORATION_COLOR))
         .and_then(|value| crate::Color::from_css(value))
@@ -204,7 +210,7 @@ pub fn prepend_decoration_owner(style: &mut Style, owner: &Style) {
 
 pub fn decoration_owners(style: &Style) -> Vec<Style> {
     use crate::style::{FontStyle, FontVariant, TextDecoration};
-    let Some(p) = &style.custom_properties else {
+    let Some(p) = &style.custom_properties() else {
         return Vec::new();
     };
     let count = p
@@ -249,24 +255,25 @@ pub fn decoration_owners(style: &Style) -> Vec<Style> {
             if !font_size.is_finite() || font_size <= 0.0 {
                 return None;
             }
-            Some(Style {
-                text_decoration,
-                font_size,
-                font_weight: parts[2].parse().ok()?,
-                font_style,
-                font_variant,
-                color: crate::Color::rgba(
+            Some({
+                let mut __style = Style::default();
+                __style.set_text_decoration(text_decoration);
+                __style.font_size = font_size;
+                __style.font_weight = parts[2].parse().ok()?;
+                __style.font_style = font_style;
+                __style.set_font_variant(font_variant);
+                __style.color = crate::Color::rgba(
                     parts[4].parse().ok()?,
                     parts[5].parse().ok()?,
                     parts[6].parse().ok()?,
                     parts[7].parse().ok()?,
-                ),
-                font_family: match parts[8] {
+                );
+                __style.font_family = match parts[8] {
                     "0" => None,
                     "1" => Some(family.into()),
                     _ => return None,
-                },
-                custom_properties: decoration_color.map(|color| {
+                };
+                __style.set_custom_properties(decoration_color.map(|color| {
                     crate::style::CustomProperties::from_iter([(
                         DECORATION_COLOR.into(),
                         format!(
@@ -274,15 +281,15 @@ pub fn decoration_owners(style: &Style) -> Vec<Style> {
                             color.r, color.g, color.b, color.a
                         ),
                     )])
-                }),
-                ..Style::default()
+                }));
+                __style
             })
         })
         .collect()
 }
 
 pub fn metadata_cache_key(style: &Style) -> u64 {
-    style.custom_properties.as_ref().map_or(0, |properties| {
+    style.custom_properties().as_ref().map_or(0, |properties| {
         [FRAGMENT_ENDS, CSSOM_OWNER_RANGES]
             .into_iter()
             .filter_map(|key| properties.get(key))
@@ -299,7 +306,7 @@ fn fingerprint(text: &str) -> u64 {
 /// Ignore inherited/stale metadata when a lowering pass replaced the text.
 /// These offsets are UTF-8 byte ends, never glyph or character indices.
 pub fn fragment_ends(text: &str, style: &Style) -> Option<Vec<usize>> {
-    let value = style.custom_properties.as_ref()?.get(FRAGMENT_ENDS)?;
+    let value = style.custom_properties().as_ref()?.get(FRAGMENT_ENDS)?;
     let (hash, ends) = value.split_once(':')?;
     if u64::from_str_radix(hash, 16).ok()? != fingerprint(text) {
         return None;
@@ -344,7 +351,7 @@ pub fn append_source_fragment_ends(
         return;
     }
     let source = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(SOURCE_RUN))
         .map(str::to_string);
@@ -358,7 +365,9 @@ pub fn append_source_fragment_ends(
 pub fn set_fragment_ends(style: &mut Style, text: &str, ends: &[usize]) {
     // As in set_cssom_owner_ranges: no write unless the value changes, so a
     // shared theme map is not cloned just to remove and re-add the same key.
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    let properties = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     match fragment_ends_value(text, ends) {
         Some(value) => {
             properties.remove_shared(SOURCE_RUN);
@@ -408,7 +417,7 @@ pub fn line_metadata_reads_unchanged(
 ) -> bool {
     let get = |key: &str| {
         style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(key))
     };
@@ -447,7 +456,7 @@ mod tests {
             &[3, 7],
             &[]
         ));
-        own.custom_properties
+        own.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(SOURCE_RUN.into(), "1".into());
         assert!(!line_metadata_reads_unchanged(&own, text, &[3, 7], &[]));
@@ -474,23 +483,25 @@ mod tests {
             (0..64).map(|i| (format!("--theme-{i}"), i.to_string())),
         );
         let text = "hello world";
-        let mut seed = Style {
-            custom_properties: Some(theme.clone()),
-            ..Style::default()
+        let mut seed = {
+            let mut __style = Style::default();
+            __style.set_custom_properties(Some(theme.clone()));
+            __style
         };
         set_cssom_owner_ranges(&mut seed, text, &[(7, 0, 5)]);
         set_fragment_ends(&mut seed, text, &[5]);
-        theme = seed.custom_properties.clone().unwrap();
+        theme = seed.custom_properties().clone().unwrap();
 
         let before = crate::custom_properties::map_clone_count();
         for _ in 0..16 {
-            let mut style = Style {
-                custom_properties: Some(theme.clone()),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.set_custom_properties(Some(theme.clone()));
+                __style
             };
             set_cssom_owner_ranges(&mut style, text, &[(7, 0, 5)]);
             set_fragment_ends(&mut style, text, &[5]);
-            assert_eq!(style.custom_properties.as_ref(), Some(&theme));
+            assert_eq!(style.custom_properties().as_ref(), Some(&theme));
         }
         assert_eq!(
             crate::custom_properties::map_clone_count(),
@@ -499,9 +510,10 @@ mod tests {
         );
 
         // A real change still writes, and an empty set still clears.
-        let mut style = Style {
-            custom_properties: Some(theme.clone()),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.set_custom_properties(Some(theme.clone()));
+            __style
         };
         set_cssom_owner_ranges(&mut style, text, &[]);
         set_fragment_ends(&mut style, text, &[]);
@@ -513,30 +525,32 @@ mod tests {
 
     #[test]
     fn explicit_decoration_color_survives_used_text_and_owner_snapshots() {
-        let owner = Style {
-            color: crate::Color::rgb(0, 128, 0),
-            text_decoration: crate::style::TextDecoration::Underline,
-            font_variant: crate::style::FontVariant::SmallCaps,
-            custom_properties: Some(crate::style::CustomProperties::from_iter([(
+        let owner = {
+            let mut __style = Style::default();
+            __style.color = crate::Color::rgb(0, 128, 0);
+            __style.set_text_decoration(crate::style::TextDecoration::Underline);
+            __style.set_font_variant(crate::style::FontVariant::SmallCaps);
+            __style.set_custom_properties(Some(crate::style::CustomProperties::from_iter([(
                 DECORATION_COLOR.into(),
                 "rgba(37, 99, 211, 0.5)".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let mut text = Style {
-            color: crate::Color::BLACK,
-            ..Style::default()
+        let mut text = {
+            let mut __style = Style::default();
+            __style.color = crate::Color::BLACK;
+            __style
         };
         copy_used_decoration(&mut text, &owner);
-        assert_eq!(text.text_decoration, owner.text_decoration);
+        assert_eq!(text.text_decoration(), owner.text_decoration());
         assert_eq!(text.color, crate::Color::BLACK);
         assert_eq!(
-            text.custom_properties
+            text.custom_properties()
                 .as_ref()
                 .unwrap()
                 .get(DECORATION_COLOR),
             owner
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .unwrap()
                 .get(DECORATION_COLOR)
@@ -545,9 +559,9 @@ mod tests {
         let snapshots = decoration_owners(&text);
         assert_eq!(snapshots.len(), 1);
         assert_eq!(snapshots[0].color, owner.color);
-        assert_eq!(snapshots[0].font_variant, owner.font_variant);
+        assert_eq!(snapshots[0].font_variant(), owner.font_variant());
         let value = snapshots[0]
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .unwrap()
             .get(DECORATION_COLOR)
@@ -559,7 +573,7 @@ mod tests {
         copy_used_decoration(&mut text, &Style::default());
         assert!(
             !text
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .unwrap()
                 .contains_key(DECORATION_COLOR)
@@ -572,44 +586,47 @@ mod tests {
             Color,
             style::{FontStyle, FontVariant, TextDecoration},
         };
-        let mut child = Style {
-            color: Color::rgb(0, 128, 0),
-            font_size: 24.0,
-            ..Style::default()
+        let mut child = {
+            let mut __style = Style::default();
+            __style.color = Color::rgb(0, 128, 0);
+            __style.font_size = 24.0;
+            __style
         };
-        let inner = Style {
-            text_decoration: TextDecoration::Overline,
-            font_family: Some("'Comma, Family',\nserif".into()),
-            font_style: FontStyle::Italic,
-            font_variant: FontVariant::SmallCaps,
-            font_weight: 700,
-            color: Color::rgb(0, 0, 238),
-            font_size: 16.5,
-            ..Style::default()
+        let inner = {
+            let mut __style = Style::default();
+            __style.set_text_decoration(TextDecoration::Overline);
+            __style.font_family = Some("'Comma, Family',\nserif".into());
+            __style.font_style = FontStyle::Italic;
+            __style.set_font_variant(FontVariant::SmallCaps);
+            __style.font_weight = 700;
+            __style.color = Color::rgb(0, 0, 238);
+            __style.font_size = 16.5;
+            __style
         };
-        let outer = Style {
-            text_decoration: TextDecoration::Underline,
-            color: Color::rgba(255, 0, 0, 128),
-            font_size: 12.0,
-            ..Style::default()
+        let outer = {
+            let mut __style = Style::default();
+            __style.set_text_decoration(TextDecoration::Underline);
+            __style.color = Color::rgba(255, 0, 0, 128);
+            __style.font_size = 12.0;
+            __style
         };
         prepend_decoration_owner(&mut child, &inner);
         prepend_decoration_owner(&mut child, &outer);
         let owners = decoration_owners(&child);
         assert_eq!(owners.len(), 2);
-        assert_eq!(owners[0].text_decoration, outer.text_decoration);
+        assert_eq!(owners[0].text_decoration(), outer.text_decoration());
         assert_eq!(owners[0].color, outer.color);
         assert_eq!(owners[1].font_family, inner.font_family);
         assert_eq!(owners[1].font_style, inner.font_style);
-        assert_eq!(owners[1].font_variant, FontVariant::SmallCaps);
+        assert_eq!(owners[1].font_variant(), FontVariant::SmallCaps);
         assert_eq!(
-            owners[0].font_variant,
+            owners[0].font_variant(),
             FontVariant::Normal,
             "legacy nine-field metadata remains valid"
         );
         assert_eq!(owners[1].font_weight, inner.font_weight);
         assert_eq!(owners[1].font_size, inner.font_size);
-        assert_eq!(child.text_decoration, TextDecoration::None);
+        assert_eq!(child.text_decoration(), TextDecoration::None);
         assert_eq!(child.color, Color::rgb(0, 128, 0));
         assert_eq!(child.font_size, 24.0);
     }

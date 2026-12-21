@@ -3409,15 +3409,16 @@ fn build_shell() -> Component {
     }
 
     let mut shell = Component::column(
-        Style {
-            width: Dimension::Vw(100.0),
-            height: Dimension::Vh(100.0),
-            position: Position::Relative,
-            overflow: Overflow::Hidden,
-            background: Color::from_hex(if night { "#15202c" } else { "#1a2836" }),
-            gap: 0.0,
-            direction: locale::text_direction(),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Vw(100.0);
+            __style.height = Dimension::Vh(100.0);
+            __style.position = Position::Relative;
+            __style.set_overflow(Overflow::Hidden);
+            __style.background = Color::from_hex(if night { "#15202c" } else { "#1a2836" });
+            __style.set_gap(0.0);
+            __style.set_direction(locale::text_direction());
+            __style
         },
         column,
     );
@@ -3453,7 +3454,7 @@ fn trap_modal_focus(root: &mut Component) {
 
 fn dialog_role(node: &Component) -> Option<&str> {
     node.style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get("--w3cos-dialog"))
 }
@@ -3471,16 +3472,14 @@ fn defocus_outside(node: &mut Component, role: &str) {
 fn defocus_node(node: &mut Component) {
     let painted = match &node.kind {
         ComponentKind::Button { label } if node.style.color.a > 0 && !label.trim().is_empty() => {
-            Some(Component::text(
-                label.clone(),
-                Style {
-                    font_size: node.style.font_size,
-                    font_weight: node.style.font_weight,
-                    color: node.style.color,
-                    text_align: TextAlign::Center,
-                    ..Style::default()
-                },
-            ))
+            Some(Component::text(label.clone(), {
+                let mut __style = Style::default();
+                __style.font_size = node.style.font_size;
+                __style.font_weight = node.style.font_weight;
+                __style.color = node.style.color;
+                __style.set_text_align(TextAlign::Center);
+                __style
+            }))
         }
         ComponentKind::Button { .. } => None,
         ComponentKind::TextInput {
@@ -3501,30 +3500,28 @@ fn defocus_node(node: &mut Component) {
             } else {
                 node.style.color
             };
-            Some(Component::text(
-                content,
-                Style {
-                    font_size: node.style.font_size,
-                    font_weight: node.style.font_weight,
-                    color,
-                    flex_grow: 1.0,
-                    ..Style::default()
-                },
-            ))
+            Some(Component::text(content, {
+                let mut __style = Style::default();
+                __style.font_size = node.style.font_size;
+                __style.font_weight = node.style.font_weight;
+                __style.color = color;
+                __style.set_flex_grow(1.0);
+                __style
+            }))
         }
         _ => return,
     };
     node.kind = ComponentKind::Column;
     if let Some(text) = painted {
-        node.style.justify_content = JustifyContent::Center;
-        node.style.align_items = AlignItems::Center;
+        node.style.set_justify_content(JustifyContent::Center);
+        node.style.set_align_items(AlignItems::Center);
         node.children.insert(0, text);
     }
 }
 
 fn mark_dialog(card: &mut Component, role: &str) {
     card.style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert("--w3cos-dialog".to_string(), role.to_string());
 }
@@ -3547,62 +3544,67 @@ fn place_modal(mut card: Component, fill: bool, phone_sheet: f32) -> Component {
     // A column, not a button. It swallows clicks outside the card, and it
     // must not join the tab order or paint a ring around the desktop.
     let mut scrim = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(0.0),
-            top: Dimension::Px(0.0),
-            width: Dimension::Px(width),
-            height: Dimension::Px(scrim_h),
-            background: Color::rgba(6, 10, 14, 117),
-            z_index: CHROME_Z + 2,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(0.0));
+            __style.set_top(Dimension::Px(0.0));
+            __style.width = Dimension::Px(width);
+            __style.height = Dimension::Px(scrim_h);
+            __style.background = Color::rgba(6, 10, 14, 117);
+            __style.set_z_index(CHROME_Z + 2);
+            __style
         },
         vec![],
     );
     scrim.on_click = invoke(OP_SCRIM);
     card.style.position = Position::Absolute;
-    card.style.z_index = CHROME_Z + 3;
+    card.style.set_z_index(CHROME_Z + 3);
     // Border box, so padding and the safe area stay inside the viewport
     // instead of pushing the card past the right edge.
-    card.style.box_sizing = BoxSizing::BorderBox;
-    card.style.min_width = Dimension::Px(0.0);
-    card.style.overflow = Overflow::Auto;
+    card.style.set_box_sizing(BoxSizing::BorderBox);
+    card.style.set_min_width(Dimension::Px(0.0));
+    card.style.set_overflow(Overflow::Auto);
     if fill {
-        card.style.left = Dimension::Px(0.0);
-        card.style.top = Dimension::Px(0.0);
+        card.style.set_left(Dimension::Px(0.0));
+        card.style.set_top(Dimension::Px(0.0));
         card.style.width = Dimension::Px(width);
-        card.style.max_width = Dimension::Px(width);
+        card.style.set_max_width(Dimension::Px(width));
         card.style.height = Dimension::Px(height);
     } else if narrow_sheet() {
         let sheet_h = phone_sheet.max(height * 0.7).min(height);
-        card.style.left = Dimension::Px(0.0);
+        card.style.set_left(Dimension::Px(0.0));
         card.style.width = Dimension::Px(width);
-        card.style.max_width = Dimension::Px(width);
+        card.style.set_max_width(Dimension::Px(width));
         card.style.height = Dimension::Px(sheet_h);
-        card.style.max_height = Dimension::Px(height);
-        card.style.top = Dimension::Px((height - sheet_h).max(0.0));
-        card.style.border_radius = 22.0;
-        card.style.border_top_left_radius = Some(22.0);
-        card.style.border_top_right_radius = Some(22.0);
-        card.style.border_bottom_left_radius = Some(0.0);
-        card.style.border_bottom_right_radius = Some(0.0);
+        card.style.set_max_height(Dimension::Px(height));
+        card.style
+            .set_top(Dimension::Px((height - sheet_h).max(0.0)));
+        card.style.set_border_radius(22.0);
+        card.style.set_border_top_left_radius(Some(22.0));
+        card.style.set_border_top_right_radius(Some(22.0));
+        card.style.set_border_bottom_left_radius(Some(0.0));
+        card.style.set_border_bottom_right_radius(Some(0.0));
     } else {
         let card_w = 440.0_f32.min((width - 32.0).max(280.0));
         card.style.width = Dimension::Px(card_w);
-        card.style.max_width = Dimension::Px(card_w);
-        card.style.left = Dimension::Px(((width - card_w) / 2.0).max(16.0));
-        card.style.top = Dimension::Px((height * 0.22).max(32.0));
-        card.style.max_height = Dimension::Px((height - 48.0).max(240.0));
+        card.style.set_max_width(Dimension::Px(card_w));
+        card.style
+            .set_left(Dimension::Px(((width - card_w) / 2.0).max(16.0)));
+        card.style.set_top(Dimension::Px((height * 0.22).max(32.0)));
+        card.style
+            .set_max_height(Dimension::Px((height - 48.0).max(240.0)));
     }
     Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(0.0),
-            top: Dimension::Px(0.0),
-            width: Dimension::Px(width),
-            height: Dimension::Px(height),
-            z_index: CHROME_Z + 2,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(0.0));
+            __style.set_top(Dimension::Px(0.0));
+            __style.width = Dimension::Px(width);
+            __style.height = Dimension::Px(height);
+            __style.set_z_index(CHROME_Z + 2);
+            __style
         },
         vec![scrim, card],
     )
@@ -3611,11 +3613,11 @@ fn place_modal(mut card: Component, fill: bool, phone_sheet: f32) -> Component {
 fn place_overlay(mut node: Component) -> Component {
     let (width, height) = state::shell_viewport();
     node.style.position = Position::Absolute;
-    node.style.left = Dimension::Px(0.0);
-    node.style.top = Dimension::Px(0.0);
+    node.style.set_left(Dimension::Px(0.0));
+    node.style.set_top(Dimension::Px(0.0));
     node.style.width = Dimension::Px(width);
     node.style.height = Dimension::Px(height);
-    node.style.z_index = CHROME_Z + 4;
+    node.style.set_z_index(CHROME_Z + 4);
     node
 }
 
@@ -3628,23 +3630,23 @@ fn intent_block_top(height: f32) -> f32 {
 fn place_receipts(mut panel: Component) -> Component {
     let (width, height) = state::shell_viewport();
     panel.style.position = Position::Absolute;
-    panel.style.z_index = CHROME_Z + 1;
-    panel.style.box_sizing = BoxSizing::BorderBox;
-    panel.style.min_width = Dimension::Px(0.0);
+    panel.style.set_z_index(CHROME_Z + 1);
+    panel.style.set_box_sizing(BoxSizing::BorderBox);
+    panel.style.set_min_width(Dimension::Px(0.0));
     if posture() == Posture::Phone {
         let top = 56.0_f32.min((height * 0.22).max(48.0));
-        panel.style.box_sizing = BoxSizing::BorderBox;
-        panel.style.min_width = Dimension::Px(0.0);
-        panel.style.left = Dimension::Px(0.0);
-        panel.style.top = Dimension::Px(top);
+        panel.style.set_box_sizing(BoxSizing::BorderBox);
+        panel.style.set_min_width(Dimension::Px(0.0));
+        panel.style.set_left(Dimension::Px(0.0));
+        panel.style.set_top(Dimension::Px(top));
         panel.style.width = Dimension::Px(width);
-        panel.style.max_width = Dimension::Px(width);
+        panel.style.set_max_width(Dimension::Px(width));
         panel.style.height = Dimension::Px((height - top).max(240.0));
-        panel.style.border_radius = 22.0;
-        panel.style.border_top_left_radius = Some(22.0);
-        panel.style.border_top_right_radius = Some(22.0);
-        panel.style.border_bottom_left_radius = Some(0.0);
-        panel.style.border_bottom_right_radius = Some(0.0);
+        panel.style.set_border_radius(22.0);
+        panel.style.set_border_top_left_radius(Some(22.0));
+        panel.style.set_border_top_right_radius(Some(22.0));
+        panel.style.set_border_bottom_left_radius(Some(0.0));
+        panel.style.set_border_bottom_right_radius(Some(0.0));
         panel.style.padding = sheet_padding(16.0);
         fit_sheet_text(&mut panel);
         return panel;
@@ -3652,11 +3654,13 @@ fn place_receipts(mut panel: Component) -> Component {
     let panel_w = 400.0_f32.min((width - 48.0).max(280.0));
     let top = 24.0;
     let bottom = (intent_block_top(height) - 12.0).max(top);
-    panel.style.left = Dimension::Px((width - panel_w - 24.0).max(8.0));
-    panel.style.top = Dimension::Px(top);
+    panel
+        .style
+        .set_left(Dimension::Px((width - panel_w - 24.0).max(8.0)));
+    panel.style.set_top(Dimension::Px(top));
     panel.style.width = Dimension::Px(panel_w);
     panel.style.height = Dimension::Px(bottom - top);
-    panel.style.border_radius = 16.0;
+    panel.style.set_border_radius(16.0);
     panel
 }
 
@@ -3664,11 +3668,13 @@ fn dock_right(panel: Component) -> Component {
     let (width, height) = state::shell_viewport();
     let mut docked = panel;
     docked.style.position = Position::Absolute;
-    docked.style.left = Dimension::Px((width - 340.0).max(0.0));
-    docked.style.top = Dimension::Px(0.0);
+    docked
+        .style
+        .set_left(Dimension::Px((width - 340.0).max(0.0)));
+    docked.style.set_top(Dimension::Px(0.0));
     docked.style.width = Dimension::Px(340.0_f32.min(width));
     docked.style.height = Dimension::Px(height);
-    docked.style.z_index = CHROME_Z + 1;
+    docked.style.set_z_index(CHROME_Z + 1);
     docked
 }
 
@@ -3678,8 +3684,8 @@ fn chrome_layer(mut component: Component) -> Component {
     if component.style.position == Position::Static {
         component.style.position = Position::Relative;
     }
-    if component.style.z_index < CHROME_Z {
-        component.style.z_index = CHROME_Z;
+    if component.style.z_index() < CHROME_Z {
+        component.style.set_z_index(CHROME_Z);
     }
     component
 }
@@ -3883,50 +3889,45 @@ fn glyph_face(
     active: bool,
 ) -> Component {
     let glyph_px = (size * 0.5).round().clamp(16.0, 28.0);
-    let mut children = vec![Component::svg_document(
-        glyph_svg(glyph, stroke),
-        24,
-        24,
-        Style {
-            width: Dimension::Px(glyph_px),
-            height: Dimension::Px(glyph_px),
-            flex_shrink: 0.0,
-            ..Style::default()
-        },
-    )];
+    let mut children = vec![Component::svg_document(glyph_svg(glyph, stroke), 24, 24, {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(glyph_px);
+        __style.height = Dimension::Px(glyph_px);
+        __style.set_flex_shrink(0.0);
+        __style
+    })];
     if active {
         children.push(Component::column(
-            Style {
-                position: Position::Absolute,
-                left: Dimension::Px((size - 12.0) / 2.0),
-                top: Dimension::Px(size - 6.0),
-                width: Dimension::Px(12.0),
-                height: Dimension::Px(3.0),
-                background: Color::from_hex("#14966a"),
-                border_radius: 99.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style.set_left(Dimension::Px((size - 12.0) / 2.0));
+                __style.set_top(Dimension::Px(size - 6.0));
+                __style.width = Dimension::Px(12.0);
+                __style.height = Dimension::Px(3.0);
+                __style.background = Color::from_hex("#14966a");
+                __style.set_border_radius(99.0);
+                __style
             },
             vec![],
         ));
     }
     let mut button = Component::column(
-        Style {
-            position: Position::Relative,
-            width: Dimension::Px(size),
-            height: Dimension::Px(size),
-            min_width: Dimension::Px(size),
-            min_height: Dimension::Px(size),
-            flex_shrink: 0.0,
-            background: fill,
-            border_radius: radius,
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            // The name stays on the button for accessibility. Icon buttons must
-            // not paint it: a CJK label is wider than the 40px face and draws
-            // across the neighboring dock icons.
-            color: Color::TRANSPARENT,
-            overflow: Overflow::Hidden,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Relative;
+            __style.width = Dimension::Px(size);
+            __style.height = Dimension::Px(size);
+            __style.set_min_width(Dimension::Px(size));
+            __style.set_min_height(Dimension::Px(size));
+            __style.set_flex_shrink(0.0);
+            __style.background = fill;
+            __style.set_border_radius(radius);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_justify_content(JustifyContent::Center);
+            __style.color = Color::TRANSPARENT;
+            __style.set_overflow(Overflow::Hidden);
+            __style
         },
         children,
     );
@@ -3948,28 +3949,27 @@ fn tabular_clock(font_size: f32, weight: u16, color: Color) -> Component {
         .chars()
         .map(|ch| {
             let width = if ch == ':' { colon_w } else { digit_w };
-            Component::text(
-                ch.to_string(),
-                Style {
-                    width: Dimension::Px(width),
-                    min_width: Dimension::Px(width),
-                    font_size,
-                    font_weight: weight,
-                    font_kerning: false,
-                    text_align: TextAlign::Center,
-                    color,
-                    flex_shrink: 0.0,
-                    ..Style::default()
-                },
-            )
+            Component::text(ch.to_string(), {
+                let mut __style = Style::default();
+                __style.width = Dimension::Px(width);
+                __style.set_min_width(Dimension::Px(width));
+                __style.font_size = font_size;
+                __style.font_weight = weight;
+                __style.font_kerning = false;
+                __style.set_text_align(TextAlign::Center);
+                __style.color = color;
+                __style.set_flex_shrink(0.0);
+                __style
+            })
         })
         .collect();
     Component::row(
-        Style {
-            gap: 0.0,
-            align_items: AlignItems::Center,
-            flex_shrink: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(0.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_flex_shrink(0.0);
+            __style
         },
         cells,
     )
@@ -3979,9 +3979,9 @@ fn note_preedit(style: &mut Style, role: &str) {
     let Some(suffix) = ime_bar::preedit_suffix(role) else {
         return;
     };
-    let mut props = style.custom_properties.take().unwrap_or_default();
+    let mut props = style.custom_properties_mut().take().unwrap_or_default();
     props.insert("--w3cos-ime-preedit".to_string(), suffix);
-    style.custom_properties = Some(props);
+    style.set_custom_properties(Some(props));
 }
 
 fn set_receipt_filter(kind: i64) {
@@ -4123,35 +4123,34 @@ fn tray_bell() -> Component {
         unread.to_string()
     };
     Component::column(
-        Style {
-            position: Position::Relative,
-            width: Dimension::Px(size),
-            height: Dimension::Px(size),
-            flex_shrink: 0.0,
-            overflow: Overflow::Visible,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Relative;
+            __style.width = Dimension::Px(size);
+            __style.height = Dimension::Px(size);
+            __style.set_flex_shrink(0.0);
+            __style.set_overflow(Overflow::Visible);
+            __style
         },
         vec![
             icon,
-            Component::text(
-                count,
-                Style {
-                    position: Position::Absolute,
-                    right: Dimension::Px(-2.0),
-                    top: Dimension::Px(-2.0),
-                    min_width: Dimension::Px(16.0),
-                    height: Dimension::Px(16.0),
-                    padding: Edges::xy(3.0, 0.0),
-                    border_radius: 99.0,
-                    background: Color::from_hex("#9a3412"),
-                    color: Color::WHITE,
-                    font_size: 10.0,
-                    font_weight: 700,
-                    text_align: TextAlign::Center,
-                    z_index: 2,
-                    ..Style::default()
-                },
-            ),
+            Component::text(count, {
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style.set_right(Dimension::Px(-2.0));
+                __style.set_top(Dimension::Px(-2.0));
+                __style.set_min_width(Dimension::Px(16.0));
+                __style.height = Dimension::Px(16.0);
+                __style.padding = Edges::xy(3.0, 0.0);
+                __style.set_border_radius(99.0);
+                __style.background = Color::from_hex("#9a3412");
+                __style.color = Color::WHITE;
+                __style.font_size = 10.0;
+                __style.font_weight = 700;
+                __style.set_text_align(TextAlign::Center);
+                __style.set_z_index(2);
+                __style
+            }),
         ],
     )
 }
@@ -4170,20 +4169,21 @@ fn l2_badge() -> String {
 fn l2_status_button(height: f32) -> Component {
     Component::button_with_click(
         l2_badge(),
-        Style {
-            background: Color::TRANSPARENT,
-            color: if session_l2_on() {
+        {
+            let mut __style = Style::default();
+            __style.background = Color::TRANSPARENT;
+            __style.color = if session_l2_on() {
                 Color::from_hex("#b7c0ff")
             } else {
                 muted_token()
-            },
-            font_size: 12.0,
-            font_weight: 650,
-            padding: Edges::xy(6.0, 0.0),
-            height: Dimension::Px(height),
-            min_height: Dimension::Px(height),
-            border_radius: 8.0,
-            ..Style::default()
+            };
+            __style.font_size = 12.0;
+            __style.font_weight = 650;
+            __style.padding = Edges::xy(6.0, 0.0);
+            __style.height = Dimension::Px(height);
+            __style.set_min_height(Dimension::Px(height));
+            __style.set_border_radius(8.0);
+            __style
         },
         invoke(OP_TRAY_L2),
     )
@@ -4340,19 +4340,20 @@ fn present_receipt(line: &str) -> String {
 
 fn build_intent_panel() -> Component {
     let go = touch_min();
-    let mut input_style = Style {
-        flex_grow: 1.0,
-        font_size: 16.0,
-        color: ink_token(),
-        background: Color::TRANSPARENT,
-        padding: Edges::ZERO,
-        min_height: Dimension::Px(go),
-        ..Style::default()
+    let mut input_style = {
+        let mut __style = Style::default();
+        __style.set_flex_grow(1.0);
+        __style.font_size = 16.0;
+        __style.color = ink_token();
+        __style.background = Color::TRANSPARENT;
+        __style.padding = Edges::ZERO;
+        __style.set_min_height(Dimension::Px(go));
+        __style
     };
-    input_style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
+    input_style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
         ("--w3cos-intent-submit".to_string(), OP_PROPOSE.to_string()),
         ("--w3cos-ime".to_string(), "intent".to_string()),
-    ]));
+    ])));
     note_preedit(&mut input_style, "intent");
     let mut go_button = glyph_face(
         "arrow",
@@ -4369,38 +4370,37 @@ fn build_intent_panel() -> Component {
         input_placeholder: locale::t("intent-placeholder"),
     };
     let mut rows = vec![
-        Component::text(
-            locale::t("intent-hint"),
-            Style {
-                font_size: 12.0,
-                color: muted_token(),
-                text_align: TextAlign::Center,
-                text_shadows: label_shadow(),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("intent-hint"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_token();
+            __style.set_text_align(TextAlign::Center);
+            __style.set_text_shadows(label_shadow());
+            __style
+        }),
         Component::row(
-            Style {
-                height: Dimension::Px(if state::pointer_is_coarse() {
+            {
+                let mut __style = Style::default();
+                __style.height = Dimension::Px(if state::pointer_is_coarse() {
                     56.0
                 } else {
                     52.0
-                }),
-                padding: Edges {
+                });
+                __style.padding = Edges {
                     top: Spacing::Px(0.0),
                     right: Spacing::Px(8.0),
                     bottom: Spacing::Px(0.0),
                     left: Spacing::Px(16.0),
-                },
-                gap: 8.0,
-                align_items: AlignItems::Center,
-                background: Color::rgba(16, 22, 29, 210),
-                border_width: 1.0,
-                border_color: line_strong(),
-                border_radius: 16.0,
-                box_shadow: Some(shadow_sm()),
-                backdrop_blur: Some(16.0),
-                ..Style::default()
+                };
+                __style.set_gap(8.0);
+                __style.set_align_items(AlignItems::Center);
+                __style.background = Color::rgba(16, 22, 29, 210);
+                __style.set_border_width(1.0);
+                __style.set_border_color(line_strong());
+                __style.set_border_radius(16.0);
+                __style.set_box_shadow(Some(shadow_sm()));
+                __style.set_backdrop_blur(Some(16.0));
+                __style
             },
             vec![
                 Component::text_input(
@@ -4413,22 +4413,21 @@ fn build_intent_panel() -> Component {
         ),
     ];
     if state::get_signal(PHASE_SIGNAL) == 3 && session_l2_on() {
-        rows.push(Component::text(
-            locale::t("planning"),
-            Style {
-                font_size: 13.0,
-                color: Color::from_hex("#b7c0ff"),
-                text_align: TextAlign::Center,
-                ..Style::default()
-            },
-        ));
+        rows.push(Component::text(locale::t("planning"), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#b7c0ff");
+            __style.set_text_align(TextAlign::Center);
+            __style
+        }));
     }
     Component::column(
-        Style {
-            flex_shrink: 0.0,
-            gap: 8.0,
-            background: Color::TRANSPARENT,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_shrink(0.0);
+            __style.set_gap(8.0);
+            __style.background = Color::TRANSPARENT;
+            __style
         },
         rows,
     )
@@ -4440,9 +4439,10 @@ fn floating_intent() -> Component {
     let mut bar = build_intent_panel();
     bar.style.position = Position::Absolute;
     bar.style.width = Dimension::Px(bar_w);
-    bar.style.left = Dimension::Px(((width - bar_w) / 2.0).max(8.0));
-    bar.style.top = Dimension::Px(intent_block_top(height));
-    bar.style.z_index = CHROME_Z;
+    bar.style
+        .set_left(Dimension::Px(((width - bar_w) / 2.0).max(8.0)));
+    bar.style.set_top(Dimension::Px(intent_block_top(height)));
+    bar.style.set_z_index(CHROME_Z);
     bar
 }
 
@@ -4518,14 +4518,12 @@ fn build_floating_taskbar() -> Component {
         l2_status_button(touch_min()),
     ];
     if let Some(battery) = live_battery() {
-        tray.push(Component::text(
-            battery,
-            Style {
-                font_size: 13.0,
-                color: Color::from_hex("#d5dee8"),
-                ..Style::default()
-            },
-        ));
+        tray.push(Component::text(battery, {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style
+        }));
     }
     tray.push(tabular_clock(13.0, 600, ink_token()));
     let bar_h = if state::pointer_is_coarse() {
@@ -4534,44 +4532,48 @@ fn build_floating_taskbar() -> Component {
         56.0
     };
     Component::row(
-        Style {
-            height: Dimension::Px(bar_h),
-            padding: Edges::xy(10.0, 0.0),
-            gap: 8.0,
-            align_items: AlignItems::Center,
-            background: Color::rgba(12, 18, 24, 190),
-            border_width: 1.0,
-            border_color: Color::rgba(244, 241, 234, 31),
-            border_radius: 16.0,
-            box_shadow: Some(shadow_sm()),
-            backdrop_blur: Some(18.0),
-            box_sizing: BoxSizing::BorderBox,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.height = Dimension::Px(bar_h);
+            __style.padding = Edges::xy(10.0, 0.0);
+            __style.set_gap(8.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.background = Color::rgba(12, 18, 24, 190);
+            __style.set_border_width(1.0);
+            __style.set_border_color(Color::rgba(244, 241, 234, 31));
+            __style.set_border_radius(16.0);
+            __style.set_box_shadow(Some(shadow_sm()));
+            __style.set_backdrop_blur(Some(18.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style
         },
         vec![
             Component::row(
-                Style {
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    flex_shrink: 1.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_flex_shrink(1.0);
+                    __style
                 },
                 leading,
             ),
             Component::column(
-                Style {
-                    flex_grow: 1.0,
-                    min_width: Dimension::Px(8.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_min_width(Dimension::Px(8.0));
+                    __style
                 },
                 vec![],
             ),
             Component::row(
-                Style {
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    flex_shrink: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_flex_shrink(0.0);
+                    __style
                 },
                 tray,
             ),
@@ -4583,16 +4585,17 @@ fn floating_taskbar() -> Component {
     let (width, height) = state::shell_viewport();
     let mut bar = build_floating_taskbar();
     bar.style.position = Position::Absolute;
-    bar.style.left = Dimension::Px(16.0);
+    bar.style.set_left(Dimension::Px(16.0));
     let bar_h = if state::pointer_is_coarse() {
         64.0
     } else {
         56.0
     };
-    bar.style.top = Dimension::Px((height - 12.0 - bar_h).max(8.0));
+    bar.style
+        .set_top(Dimension::Px((height - 12.0 - bar_h).max(8.0)));
     bar.style.width = Dimension::Px((width - 32.0).max(280.0));
     bar.style.height = Dimension::Px(bar_h);
-    bar.style.z_index = CHROME_Z;
+    bar.style.set_z_index(CHROME_Z);
     bar
 }
 
@@ -4628,31 +4631,31 @@ fn build_phone_home() -> Component {
         ),
     ];
     if let Some(battery) = live_battery() {
-        status_right.push(Component::text(
-            battery,
-            Style {
-                font_size: 12.0,
-                color: ink_token(),
-                ..Style::default()
-            },
-        ));
+        status_right.push(Component::text(battery, {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = ink_token();
+            __style
+        }));
     }
     let mut children = vec![
         Component::row(
-            Style {
-                height: Dimension::Px(36.0),
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                padding: Edges::xy(6.0, 0.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.height = Dimension::Px(36.0);
+                __style.set_align_items(AlignItems::Center);
+                __style.set_justify_content(JustifyContent::SpaceBetween);
+                __style.padding = Edges::xy(6.0, 0.0);
+                __style
             },
             vec![
                 tabular_clock(14.0, 650, ink_token()),
                 Component::row(
-                    Style {
-                        gap: 6.0,
-                        align_items: AlignItems::Center,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.set_gap(6.0);
+                        __style.set_align_items(AlignItems::Center);
+                        __style
                     },
                     status_right,
                 ),
@@ -4664,20 +4667,21 @@ fn build_phone_home() -> Component {
         children.push(build_shared_launcher());
     }
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            min_height: Dimension::Px(0.0),
-            overflow: Overflow::Auto,
-            padding: Edges {
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.set_min_height(Dimension::Px(0.0));
+            __style.set_overflow(Overflow::Auto);
+            __style.padding = Edges {
                 top: Spacing::Px(16.0),
                 right: Spacing::Px(16.0),
                 bottom: Spacing::Px(8.0),
                 left: Spacing::Px(16.0),
-            },
-            gap: 8.0,
-            background: Color::from_hex("#121b24"),
-            background_image: Some(WALLPAPER.to_string()),
-            ..Style::default()
+            };
+            __style.set_gap(8.0);
+            __style.background = Color::from_hex("#121b24");
+            __style.set_background_image(Some(WALLPAPER.to_string()));
+            __style
         },
         children,
     )
@@ -4702,39 +4706,39 @@ fn build_phone_stack() -> Component {
     let mut children = Vec::new();
     if let Some(current) = showing_resident_app() {
         children.push(Component::row(
-            Style {
-                flex_shrink: 0.0,
-                gap: 8.0,
-                padding: Edges::xy(12.0, 10.0),
-                align_items: AlignItems::Center,
-                background: Color::from_hex("#162433"),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_flex_shrink(0.0);
+                __style.set_gap(8.0);
+                __style.padding = Edges::xy(12.0, 10.0);
+                __style.set_align_items(AlignItems::Center);
+                __style.background = Color::from_hex("#162433");
+                __style
             },
             vec![
                 chrome_button(locale::t("back"), OP_FOCUS_DESKTOP, "#3d5570"),
-                Component::text(
-                    app_label(current),
-                    Style {
-                        font_size: 16.0,
-                        font_weight: 700,
-                        color: Color::from_hex("#f4f7fb"),
-                        ..Style::default()
-                    },
-                ),
+                Component::text(app_label(current), {
+                    let mut __style = Style::default();
+                    __style.font_size = 16.0;
+                    __style.font_weight = 700;
+                    __style.color = Color::from_hex("#f4f7fb");
+                    __style
+                }),
             ],
         ));
         let mut body = app_body(current);
-        body.style.flex_grow = 1.0;
-        body.style.min_height = Dimension::Px(0.0);
+        body.style.set_flex_grow(1.0);
+        body.style.set_min_height(Dimension::Px(0.0));
         children.push(body);
     } else {
         children.push(build_phone_home());
     }
     children.push(Component::column(
-        Style {
-            flex_shrink: 0.0,
-            padding: Edges::xy(12.0, 0.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_shrink(0.0);
+            __style.padding = Edges::xy(12.0, 0.0);
+            __style
         },
         vec![build_intent_panel()],
     ));
@@ -4745,40 +4749,44 @@ fn build_phone_stack() -> Component {
         children.push(strip);
     }
     children.push(Component::row(
-        Style {
-            height: Dimension::Px(20.0),
-            flex_shrink: 0.0,
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.height = Dimension::Px(20.0);
+            __style.set_flex_shrink(0.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_justify_content(JustifyContent::Center);
+            __style
         },
         vec![Component::column(
-            Style {
-                width: Dimension::Px(128.0),
-                height: Dimension::Px(5.0),
-                border_radius: 99.0,
-                background: Color::rgba(244, 241, 234, 140),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.width = Dimension::Px(128.0);
+                __style.height = Dimension::Px(5.0);
+                __style.set_border_radius(99.0);
+                __style.background = Color::rgba(244, 241, 234, 140);
+                __style
             },
             vec![],
         )],
     ));
     if ime_bar::keyboard_open() {
         children.push(Component::column(
-            Style {
-                height: Dimension::Px(ime_bar::KEYBOARD_HEIGHT),
-                flex_shrink: 0.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.height = Dimension::Px(ime_bar::KEYBOARD_HEIGHT);
+                __style.set_flex_shrink(0.0);
+                __style
             },
             vec![],
         ));
     }
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            height: Dimension::Vh(100.0),
-            min_height: Dimension::Px(0.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.height = Dimension::Vh(100.0);
+            __style.set_min_height(Dimension::Px(0.0));
+            __style
         },
         children,
     )
@@ -4803,8 +4811,8 @@ fn build_tablet_rail() -> Component {
             48.0,
         );
         if focused {
-            button.style.border_width = 2.0;
-            button.style.border_color = Color::from_hex("#f4f7fb");
+            button.style.set_border_width(2.0);
+            button.style.set_border_color(Color::from_hex("#f4f7fb"));
         }
         icons.push(button);
     }
@@ -4817,14 +4825,15 @@ fn build_tablet_rail() -> Component {
     ));
     icons.push(l2_status_button(48.0));
     Component::column(
-        Style {
-            width: Dimension::Px(72.0),
-            flex_shrink: 0.0,
-            padding: Edges::xy(8.0, 12.0),
-            gap: 10.0,
-            align_items: AlignItems::Center,
-            background: Color::from_hex("#162433"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(72.0);
+            __style.set_flex_shrink(0.0);
+            __style.padding = Edges::xy(8.0, 12.0);
+            __style.set_gap(10.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.background = Color::from_hex("#162433");
+            __style
         },
         icons,
     )
@@ -4833,9 +4842,9 @@ fn build_tablet_rail() -> Component {
 fn build_tablet_content() -> Component {
     if let Some(current) = showing_resident_app() {
         let mut body = app_body(current);
-        body.style.flex_grow = 1.0;
-        body.style.min_width = Dimension::Px(0.0);
-        body.style.min_height = Dimension::Px(0.0);
+        body.style.set_flex_grow(1.0);
+        body.style.set_min_width(Dimension::Px(0.0));
+        body.style.set_min_height(Dimension::Px(0.0));
         body
     } else {
         build_desktop()
@@ -4848,28 +4857,31 @@ fn build_tablet_row() -> Component {
     let mut intent = build_intent_panel();
     intent.style.width = Dimension::Px(bar_w);
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            height: Dimension::Vh(100.0),
-            min_height: Dimension::Px(0.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.height = Dimension::Vh(100.0);
+            __style.set_min_height(Dimension::Px(0.0));
+            __style
         },
         vec![
             Component::row(
-                Style {
-                    flex_grow: 1.0,
-                    min_height: Dimension::Px(0.0),
-                    min_width: Dimension::Px(0.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_min_height(Dimension::Px(0.0));
+                    __style.set_min_width(Dimension::Px(0.0));
+                    __style
                 },
                 vec![build_tablet_rail(), build_tablet_content()],
             ),
             Component::row(
-                Style {
-                    flex_shrink: 0.0,
-                    justify_content: JustifyContent::Center,
-                    padding: Edges::xy(12.0, 10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_shrink(0.0);
+                    __style.set_justify_content(JustifyContent::Center);
+                    __style.padding = Edges::xy(12.0, 10.0);
+                    __style
                 },
                 vec![intent],
             ),
@@ -4906,27 +4918,27 @@ fn sheet_padding(base: f32) -> Edges {
 }
 
 fn fit_sheet_text(node: &mut Component) {
-    let pill = node.style.border_radius >= 100.0;
+    let pill = node.style.border_radius() >= 100.0;
     if matches!(node.kind, ComponentKind::Text { .. }) && !pill {
-        node.style.min_width = Dimension::Px(0.0);
-        node.style.max_width = Dimension::Percent(100.0);
-        node.style.word_break = WordBreak::BreakWord;
+        node.style.set_min_width(Dimension::Px(0.0));
+        node.style.set_max_width(Dimension::Percent(100.0));
+        node.style.set_word_break(WordBreak::BreakWord);
         if !matches!(
-            node.style.white_space,
+            node.style.white_space(),
             WhiteSpace::NoWrap | WhiteSpace::Pre | WhiteSpace::PreWrap
         ) {
-            node.style.white_space = WhiteSpace::Normal;
+            node.style.set_white_space(WhiteSpace::Normal);
         }
     }
     if matches!(node.kind, ComponentKind::Row | ComponentKind::Column) {
-        node.style.min_width = Dimension::Px(0.0);
+        node.style.set_min_width(Dimension::Px(0.0));
         if matches!(node.style.width, Dimension::Auto) {
-            node.style.max_width = Dimension::Percent(100.0);
+            node.style.set_max_width(Dimension::Percent(100.0));
         }
     }
     if matches!(node.kind, ComponentKind::TextInput { .. }) {
-        node.style.min_width = Dimension::Px(0.0);
-        node.style.max_width = Dimension::Percent(100.0);
+        node.style.set_min_width(Dimension::Px(0.0));
+        node.style.set_max_width(Dimension::Percent(100.0));
         if matches!(node.style.width, Dimension::Auto) {
             node.style.width = Dimension::Percent(100.0);
         }
@@ -4935,10 +4947,10 @@ fn fit_sheet_text(node: &mut Component) {
         && matches!(node.kind, ComponentKind::Button { .. })
         && matches!(node.style.width, Dimension::Auto)
     {
-        node.style.flex_grow = 0.0;
+        node.style.set_flex_grow(0.0);
         node.style.width = Dimension::Percent(100.0);
-        node.style.min_width = Dimension::Px(0.0);
-        node.style.max_width = Dimension::Percent(100.0);
+        node.style.set_min_width(Dimension::Px(0.0));
+        node.style.set_max_width(Dimension::Percent(100.0));
     }
     // A percentage width is the border box. Content-box padding would push
     // the control past the sheet's right edge.
@@ -4947,10 +4959,10 @@ fn fit_sheet_text(node: &mut Component) {
         ComponentKind::Button { .. } | ComponentKind::TextInput { .. }
     ) && matches!(node.style.width, Dimension::Percent(_))
     {
-        node.style.box_sizing = BoxSizing::BorderBox;
-        node.style.min_width = Dimension::Px(0.0);
-        if matches!(node.style.max_width, Dimension::Auto) {
-            node.style.max_width = Dimension::Percent(100.0);
+        node.style.set_box_sizing(BoxSizing::BorderBox);
+        node.style.set_min_width(Dimension::Px(0.0));
+        if matches!(node.style.max_width(), Dimension::Auto) {
+            node.style.set_max_width(Dimension::Percent(100.0));
         }
     }
     for child in &mut node.children {
@@ -4966,27 +4978,28 @@ fn sheet_actions(children: Vec<Component>) -> Component {
         .into_iter()
         .map(|mut child| {
             if narrow {
-                child.style.flex_grow = 0.0;
-                child.style.flex_shrink = 0.0;
+                child.style.set_flex_grow(0.0);
+                child.style.set_flex_shrink(0.0);
                 child.style.width = Dimension::Percent(100.0);
-                child.style.min_width = Dimension::Px(0.0);
-                child.style.max_width = Dimension::Percent(100.0);
-                child.style.align_self = AlignSelf::Stretch;
+                child.style.set_min_width(Dimension::Px(0.0));
+                child.style.set_max_width(Dimension::Percent(100.0));
+                child.style.set_align_self(AlignSelf::Stretch);
                 let height = touch_min().max(48.0);
                 child.style.height = Dimension::Px(height);
-                child.style.min_height = Dimension::Px(height);
+                child.style.set_min_height(Dimension::Px(height));
             }
             child
         })
         .collect();
     if narrow {
         Component::column(
-            Style {
-                gap: 8.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                align_items: AlignItems::Stretch,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_align_items(AlignItems::Stretch);
+                __style
             },
             children,
         )
@@ -4997,21 +5010,22 @@ fn sheet_actions(children: Vec<Component>) -> Component {
         let children = children
             .into_iter()
             .map(|mut child| {
-                child.style.min_width = Dimension::Px(0.0);
-                child.style.max_width = Dimension::Percent(100.0);
-                child.style.flex_shrink = 0.0;
+                child.style.set_min_width(Dimension::Px(0.0));
+                child.style.set_max_width(Dimension::Percent(100.0));
+                child.style.set_flex_shrink(0.0);
                 child
             })
             .collect();
         Component::row(
-            Style {
-                gap: 8.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                flex_wrap: FlexWrap::Wrap,
-                justify_content: JustifyContent::FlexEnd,
-                align_items: AlignItems::Center,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_justify_content(JustifyContent::FlexEnd);
+                __style.set_align_items(AlignItems::Center);
+                __style
             },
             children,
         )
@@ -5021,25 +5035,26 @@ fn sheet_actions(children: Vec<Component>) -> Component {
 fn dialog_shell(children: Vec<Component>) -> Component {
     let narrow = narrow_sheet();
     let mut card = Component::column(
-        Style {
-            gap: 10.0,
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            box_sizing: BoxSizing::BorderBox,
-            align_items: AlignItems::Stretch,
-            padding: sheet_padding(if narrow { 16.0 } else { 20.0 }),
-            background: if narrow {
+        {
+            let mut __style = Style::default();
+            __style.set_gap(10.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_align_items(AlignItems::Stretch);
+            __style.padding = sheet_padding(if narrow { 16.0 } else { 20.0 });
+            __style.background = if narrow {
                 Color::from_hex("#1c2631")
             } else {
                 sheet_fill()
-            },
-            border_width: if narrow { 0.0 } else { 1.0 },
-            border_color: line_strong(),
-            border_radius: if narrow { 22.0 } else { 16.0 },
-            box_shadow: Some(shadow_lg()),
-            box_shadows: vec![inset_highlight(15)],
-            ..Style::default()
+            };
+            __style.set_border_width(if narrow { 0.0 } else { 1.0 });
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(if narrow { 22.0 } else { 16.0 });
+            __style.set_box_shadow(Some(shadow_lg()));
+            __style.set_box_shadows(vec![inset_highlight(15)]);
+            __style
         },
         children,
     );
@@ -5051,8 +5066,8 @@ fn sheet_button(label: impl Into<String>, code: u8, kind: SheetKind) -> Componen
     let mut button = action_button(label, code, kind);
     if posture() != Posture::Desktop {
         button.style.height = Dimension::Px(48.0);
-        button.style.min_height = Dimension::Px(48.0);
-        button.style.flex_grow = 1.0;
+        button.style.set_min_height(Dimension::Px(48.0));
+        button.style.set_flex_grow(1.0);
     }
     button
 }
@@ -5074,27 +5089,25 @@ fn layer_mark(tier: &str) -> Option<Component> {
         "L0" => ("layer-l0", Color::from_hex("#243444"), ink_token()),
         _ => return None,
     };
-    Some(Component::text(
-        locale::t(key),
-        Style {
-            font_size: 12.0,
-            font_weight: 650,
-            color: fg,
-            background: bg,
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: 999.0,
-            padding: Edges::xy(8.0, 2.0),
-            align_self: AlignSelf::FlexStart,
-            ..Style::default()
-        },
-    ))
+    Some(Component::text(locale::t(key), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.font_weight = 650;
+        __style.color = fg;
+        __style.background = bg;
+        __style.set_border_width(1.0);
+        __style.set_border_color(line_strong());
+        __style.set_border_radius(999.0);
+        __style.padding = Edges::xy(8.0, 2.0);
+        __style.set_align_self(AlignSelf::FlexStart);
+        __style
+    }))
 }
 
 fn mark_initial_focus(button: &mut Component) {
     let props = button
         .style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default);
     props.insert("--w3cos-initial-focus".to_string(), "1".to_string());
 }
@@ -5118,19 +5131,21 @@ fn build_locale_confirm() -> Component {
     }
     rows.push(Component::text(
         locale::t_args("locale-confirm-title", &[("name", &name)]),
-        Style {
-            font_size: 22.0,
-            font_weight: 700,
-            color: ink(),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 22.0;
+            __style.font_weight = 700;
+            __style.color = ink();
+            __style
         },
     ));
     rows.push(Component::text(
         locale::t_args("locale-confirm-impact", &[("name", &name)]),
-        Style {
-            font_size: 14.0,
-            color: muted_ink(),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = muted_ink();
+            __style
         },
     ));
     let mut cancel = sheet_button(locale::t("cancel"), OP_CANCEL, SheetKind::Ghost);
@@ -5141,14 +5156,12 @@ fn build_locale_confirm() -> Component {
     };
     mark_initial_focus(&mut cancel);
     rows.push(sheet_actions(vec![cancel, accept]));
-    rows.push(Component::text(
-        locale::t("confirm-footnote"),
-        Style {
-            font_size: 12.0,
-            color: faint_token(),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("confirm-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = faint_token();
+        __style
+    }));
     let mut card = dialog_shell(rows);
     mark_dialog(&mut card, "locale");
     card
@@ -5162,33 +5175,27 @@ fn build_confirm_dialog() -> Component {
     if let Some(mark) = layer_mark(&tier) {
         rows.push(mark);
     }
-    rows.push(Component::text(
-        state::get_signal_text(SUMMARY_SIGNAL),
-        Style {
-            font_size: 22.0,
-            font_weight: 700,
-            color: ink(),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(state::get_signal_text(SUMMARY_SIGNAL), {
+        let mut __style = Style::default();
+        __style.font_size = 22.0;
+        __style.font_weight = 700;
+        __style.color = ink();
+        __style
+    }));
     if tier == "L1" {
-        rows.push(Component::text(
-            locale::t("l1-same"),
-            Style {
-                font_size: 13.0,
-                color: Color::from_hex("#f0d7b4"),
-                ..Style::default()
-            },
-        ));
+        rows.push(Component::text(locale::t("l1-same"), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#f0d7b4");
+            __style
+        }));
     }
-    rows.push(Component::text(
-        state::get_signal_text(IMPACT_SIGNAL),
-        Style {
-            font_size: 14.0,
-            color: muted_ink(),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(state::get_signal_text(IMPACT_SIGNAL), {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.color = muted_ink();
+        __style
+    }));
     let mut cancel = sheet_button(locale::t("cancel"), OP_CANCEL, SheetKind::Ghost);
     let mut accept = if unlocked {
         sheet_button(locale::t("confirm"), OP_CONFIRM, SheetKind::Primary)
@@ -5201,14 +5208,12 @@ fn build_confirm_dialog() -> Component {
         mark_initial_focus(&mut accept);
     }
     rows.push(sheet_actions(vec![cancel, accept]));
-    rows.push(Component::text(
-        locale::t("confirm-footnote"),
-        Style {
-            font_size: 12.0,
-            color: faint_token(),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("confirm-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = faint_token();
+        __style
+    }));
     let mut card = dialog_shell(rows);
     mark_dialog(&mut card, "confirm");
     card
@@ -5225,23 +5230,22 @@ fn build_permission_sheet() -> Component {
     let unlocked = state::get_signal(UNLOCKED_SIGNAL) != 0;
     let command = process_command();
     let mut rows = vec![
-        Component::text(
-            locale::t("perm-cap-title"),
-            Style {
-                font_size: 12.0,
-                font_weight: 700,
-                color: Color::from_hex("#e2a45c"),
-                align_self: AlignSelf::FlexStart,
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("perm-cap-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#e2a45c");
+            __style.set_align_self(AlignSelf::FlexStart);
+            __style
+        }),
         Component::text(
             locale::t_args("perm-sheet-title", &[("command", &command)]),
-            Style {
-                font_size: 22.0,
-                font_weight: 700,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.font_size = 22.0;
+                __style.font_weight = 700;
+                __style.color = Color::from_hex("#fff4e5");
+                __style
             },
         ),
     ];
@@ -5251,28 +5255,27 @@ fn build_permission_sheet() -> Component {
         } else {
             locale::t("perm-locked")
         },
-        Style {
-            font_size: 14.0,
-            font_weight: if unlocked { 400 } else { 700 },
-            color: if unlocked {
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = if unlocked { 400 } else { 700 };
+            __style.color = if unlocked {
                 Color::from_hex("#f0d7b4")
             } else {
                 Color::from_hex("#ffe08a")
-            },
-            ..Style::default()
+            };
+            __style
         },
     ));
-    rows.push(Component::text(
-        locale::t("perm-sheet-scope"),
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#fff4e5"),
-            background: Color::rgba(226, 164, 92, 28),
-            border_radius: 12.0,
-            padding: Edges::all(12.0),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("perm-sheet-scope"), {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#fff4e5");
+        __style.background = Color::rgba(226, 164, 92, 28);
+        __style.set_border_radius(12.0);
+        __style.padding = Edges::all(12.0);
+        __style
+    }));
     let mut deny = if unlocked {
         sheet_button(locale::t("perm-deny"), OP_PERM_DENY, SheetKind::Danger)
     } else {
@@ -5287,14 +5290,12 @@ fn build_permission_sheet() -> Component {
         mark_initial_focus(&mut deny);
     }
     rows.push(sheet_actions(vec![deny, once]));
-    rows.push(Component::text(
-        locale::t("perm-footnote"),
-        Style {
-            font_size: 12.0,
-            color: Color::from_hex("#e2a45c"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("perm-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = Color::from_hex("#e2a45c");
+        __style
+    }));
     let mut card = permission_shell(rows);
     mark_dialog(&mut card, "permission");
     card
@@ -5316,23 +5317,22 @@ fn build_sandbox_sheet() -> Component {
     let unlocked = state::get_signal(UNLOCKED_SIGNAL) != 0;
     let command = sandbox_command_label();
     let mut rows = vec![
-        Component::text(
-            locale::t("sandbox-cap-title"),
-            Style {
-                font_size: 12.0,
-                font_weight: 700,
-                color: Color::from_hex("#e2a45c"),
-                align_self: AlignSelf::FlexStart,
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("sandbox-cap-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#e2a45c");
+            __style.set_align_self(AlignSelf::FlexStart);
+            __style
+        }),
         Component::text(
             locale::t_args("sandbox-sheet-title", &[("command", &command)]),
-            Style {
-                font_size: 22.0,
-                font_weight: 700,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.font_size = 22.0;
+                __style.font_weight = 700;
+                __style.color = Color::from_hex("#fff4e5");
+                __style
             },
         ),
     ];
@@ -5342,28 +5342,27 @@ fn build_sandbox_sheet() -> Component {
         } else {
             locale::t("sandbox-locked")
         },
-        Style {
-            font_size: 14.0,
-            font_weight: if unlocked { 400 } else { 700 },
-            color: if unlocked {
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = if unlocked { 400 } else { 700 };
+            __style.color = if unlocked {
                 Color::from_hex("#f0d7b4")
             } else {
                 Color::from_hex("#ffe08a")
-            },
-            ..Style::default()
+            };
+            __style
         },
     ));
-    rows.push(Component::text(
-        locale::t(sandbox_scope_key()),
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#fff4e5"),
-            background: Color::rgba(226, 164, 92, 28),
-            border_radius: 12.0,
-            padding: Edges::all(12.0),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t(sandbox_scope_key()), {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#fff4e5");
+        __style.background = Color::rgba(226, 164, 92, 28);
+        __style.set_border_radius(12.0);
+        __style.padding = Edges::all(12.0);
+        __style
+    }));
     let fs_key = if state::get_signal(SANDBOX_FS_SIGNAL) != 0 {
         "sandbox-fs-on"
     } else {
@@ -5399,14 +5398,12 @@ fn build_sandbox_sheet() -> Component {
         mark_initial_focus(&mut deny);
     }
     rows.push(sheet_actions(vec![deny, once]));
-    rows.push(Component::text(
-        locale::t("sandbox-footnote"),
-        Style {
-            font_size: 12.0,
-            color: Color::from_hex("#e2a45c"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("sandbox-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = Color::from_hex("#e2a45c");
+        __style
+    }));
     let mut card = permission_shell(rows);
     mark_dialog(&mut card, "sandbox");
     card
@@ -5419,34 +5416,28 @@ fn build_chain_sheet() -> Component {
         .map(|parsed| parsed.origin)
         .unwrap_or_default();
     let mut rows = vec![
-        Component::text(
-            locale::t("chain-cap-title"),
-            Style {
-                font_size: 12.0,
-                font_weight: 700,
-                color: Color::from_hex("#e2a45c"),
-                align_self: AlignSelf::FlexStart,
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            locale::t("chain-sheet-title"),
-            Style {
-                font_size: 22.0,
-                font_weight: 700,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            state::get_signal_text(SUMMARY_SIGNAL),
-            Style {
-                font_size: 16.0,
-                font_weight: 650,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("chain-cap-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#e2a45c");
+            __style.set_align_self(AlignSelf::FlexStart);
+            __style
+        }),
+        Component::text(locale::t("chain-sheet-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 22.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#fff4e5");
+            __style
+        }),
+        Component::text(state::get_signal_text(SUMMARY_SIGNAL), {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.font_weight = 650;
+            __style.color = Color::from_hex("#fff4e5");
+            __style
+        }),
     ];
     rows.push(Component::text(
         if unlocked {
@@ -5454,10 +5445,11 @@ fn build_chain_sheet() -> Component {
         } else {
             locale::t("perm-locked")
         },
-        Style {
-            font_size: 14.0,
-            color: Color::from_hex("#f0d7b4"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = Color::from_hex("#f0d7b4");
+            __style
         },
     ));
     let scope = if origin.is_empty() {
@@ -5465,25 +5457,21 @@ fn build_chain_sheet() -> Component {
     } else {
         locale::t_args("chain-sheet-scope", &[("origin", &origin)])
     };
-    rows.push(Component::text(
-        scope,
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#fff4e5"),
-            background: Color::rgba(226, 164, 92, 28),
-            border_radius: 12.0,
-            padding: Edges::all(12.0),
-            ..Style::default()
-        },
-    ));
-    rows.push(Component::text(
-        state::get_signal_text(IMPACT_SIGNAL),
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#f0d7b4"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(scope, {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#fff4e5");
+        __style.background = Color::rgba(226, 164, 92, 28);
+        __style.set_border_radius(12.0);
+        __style.padding = Edges::all(12.0);
+        __style
+    }));
+    rows.push(Component::text(state::get_signal_text(IMPACT_SIGNAL), {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#f0d7b4");
+        __style
+    }));
     let mut deny = if unlocked {
         sheet_button(locale::t("chain-deny"), OP_CHAIN_DENY, SheetKind::Danger)
     } else {
@@ -5498,14 +5486,12 @@ fn build_chain_sheet() -> Component {
         mark_initial_focus(&mut deny);
     }
     rows.push(sheet_actions(vec![deny, once]));
-    rows.push(Component::text(
-        locale::t("chain-footnote"),
-        Style {
-            font_size: 12.0,
-            color: Color::from_hex("#e2a45c"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("chain-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = Color::from_hex("#e2a45c");
+        __style
+    }));
     let mut card = permission_shell(rows);
     mark_dialog(&mut card, "chain");
     card
@@ -5517,25 +5503,21 @@ fn build_sign_sheet() -> Component {
     let impact = state::get_signal_text(SIGN_IMPACT_SIGNAL);
     let message = state::get_signal_text(SIGN_MESSAGE_SIGNAL);
     let mut rows = vec![
-        Component::text(
-            locale::t("sign-cap-title"),
-            Style {
-                font_size: 12.0,
-                font_weight: 700,
-                color: Color::from_hex("#e2a45c"),
-                align_self: AlignSelf::FlexStart,
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            locale::t("sign-sheet-title"),
-            Style {
-                font_size: 22.0,
-                font_weight: 700,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("sign-cap-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#e2a45c");
+            __style.set_align_self(AlignSelf::FlexStart);
+            __style
+        }),
+        Component::text(locale::t("sign-sheet-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 22.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#fff4e5");
+            __style
+        }),
     ];
     if let Some(mark) = layer_mark("L2") {
         rows.push(mark);
@@ -5546,27 +5528,26 @@ fn build_sign_sheet() -> Component {
         } else {
             locale::t("sign-locked")
         },
-        Style {
-            font_size: 14.0,
-            font_weight: if unlocked { 400 } else { 700 },
-            color: if unlocked {
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = if unlocked { 400 } else { 700 };
+            __style.color = if unlocked {
                 Color::from_hex("#f0d7b4")
             } else {
                 Color::from_hex("#ffe08a")
-            },
-            ..Style::default()
+            };
+            __style
         },
     ));
     if !summary.is_empty() {
-        rows.push(Component::text(
-            summary,
-            Style {
-                font_size: 15.0,
-                font_weight: 650,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
-            },
-        ));
+        rows.push(Component::text(summary, {
+            let mut __style = Style::default();
+            __style.font_size = 15.0;
+            __style.font_weight = 650;
+            __style.color = Color::from_hex("#fff4e5");
+            __style
+        }));
     }
     rows.push(Component::text(
         if impact.is_empty() {
@@ -5574,13 +5555,14 @@ fn build_sign_sheet() -> Component {
         } else {
             impact
         },
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#fff4e5"),
-            background: Color::rgba(226, 164, 92, 28),
-            border_radius: 12.0,
-            padding: Edges::all(12.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#fff4e5");
+            __style.background = Color::rgba(226, 164, 92, 28);
+            __style.set_border_radius(12.0);
+            __style.padding = Edges::all(12.0);
+            __style
         },
     ));
     rows.extend(message_rows(&message));
@@ -5598,14 +5580,12 @@ fn build_sign_sheet() -> Component {
         mark_initial_focus(&mut deny);
     }
     rows.push(sheet_actions(vec![deny, once]));
-    rows.push(Component::text(
-        locale::t("sign-footnote"),
-        Style {
-            font_size: 12.0,
-            color: Color::from_hex("#e2a45c"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("sign-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = Color::from_hex("#e2a45c");
+        __style
+    }));
     let mut card = permission_shell(rows);
     mark_dialog(&mut card, "sign");
     card
@@ -5617,15 +5597,13 @@ fn message_rows(message: &str) -> Vec<Component> {
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .map(|line| {
-            Component::text(
-                line.to_string(),
-                Style {
-                    font_size: 13.0,
-                    color: Color::from_hex("#f0d7b4"),
-                    font_family: Some("ui-monospace, monospace".to_string()),
-                    ..Style::default()
-                },
-            )
+            Component::text(line.to_string(), {
+                let mut __style = Style::default();
+                __style.font_size = 13.0;
+                __style.color = Color::from_hex("#f0d7b4");
+                __style.font_family = Some("ui-monospace, monospace".to_string());
+                __style
+            })
         })
         .collect()
 }
@@ -5637,25 +5615,21 @@ fn build_broadcast_sheet() -> Component {
         .map(|parsed| parsed.origin)
         .unwrap_or_default();
     let mut rows = vec![
-        Component::text(
-            locale::t("broadcast-cap-title"),
-            Style {
-                font_size: 12.0,
-                font_weight: 700,
-                color: Color::from_hex("#e2a45c"),
-                align_self: AlignSelf::FlexStart,
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            locale::t("broadcast-sheet-title"),
-            Style {
-                font_size: 22.0,
-                font_weight: 700,
-                color: Color::from_hex("#fff4e5"),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("broadcast-cap-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#e2a45c");
+            __style.set_align_self(AlignSelf::FlexStart);
+            __style
+        }),
+        Component::text(locale::t("broadcast-sheet-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 22.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#fff4e5");
+            __style
+        }),
     ];
     if let Some(mark) = layer_mark("L2") {
         rows.push(mark);
@@ -5666,10 +5640,11 @@ fn build_broadcast_sheet() -> Component {
         } else {
             locale::t("broadcast-locked")
         },
-        Style {
-            font_size: 14.0,
-            color: Color::from_hex("#f0d7b4"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = Color::from_hex("#f0d7b4");
+            __style
         },
     ));
     rows.extend(message_rows(&state::get_signal_text(SIGN_MESSAGE_SIGNAL)));
@@ -5678,17 +5653,15 @@ fn build_broadcast_sheet() -> Component {
     } else {
         locale::t_args("broadcast-sheet-scope", &[("origin", &origin)])
     };
-    rows.push(Component::text(
-        scope,
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#fff4e5"),
-            background: Color::rgba(226, 164, 92, 28),
-            border_radius: 12.0,
-            padding: Edges::all(12.0),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(scope, {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#fff4e5");
+        __style.background = Color::rgba(226, 164, 92, 28);
+        __style.set_border_radius(12.0);
+        __style.padding = Edges::all(12.0);
+        __style
+    }));
     let mut deny = if unlocked {
         sheet_button(locale::t("broadcast-deny"), OP_TX_HOLD, SheetKind::Danger)
     } else {
@@ -5703,14 +5676,12 @@ fn build_broadcast_sheet() -> Component {
         mark_initial_focus(&mut deny);
     }
     rows.push(sheet_actions(vec![deny, once]));
-    rows.push(Component::text(
-        locale::t("broadcast-footnote"),
-        Style {
-            font_size: 12.0,
-            color: Color::from_hex("#e2a45c"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("broadcast-footnote"), {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = Color::from_hex("#e2a45c");
+        __style
+    }));
     let mut card = permission_shell(rows);
     mark_dialog(&mut card, "broadcast");
     card
@@ -5719,20 +5690,21 @@ fn build_broadcast_sheet() -> Component {
 fn permission_shell(children: Vec<Component>) -> Component {
     let narrow = narrow_sheet();
     let mut card = Component::column(
-        Style {
-            gap: 10.0,
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            box_sizing: BoxSizing::BorderBox,
-            align_items: AlignItems::Stretch,
-            padding: sheet_padding(if narrow { 16.0 } else { 20.0 }),
-            background: Color::from_hex("#241c14"),
-            border_width: 1.0,
-            border_color: Color::from_hex("#e2a45c"),
-            border_radius: if narrow { 22.0 } else { 16.0 },
-            box_shadow: Some(shadow_lg()),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(10.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_align_items(AlignItems::Stretch);
+            __style.padding = sheet_padding(if narrow { 16.0 } else { 20.0 });
+            __style.background = Color::from_hex("#241c14");
+            __style.set_border_width(1.0);
+            __style.set_border_color(Color::from_hex("#e2a45c"));
+            __style.set_border_radius(if narrow { 22.0 } else { 16.0 });
+            __style.set_box_shadow(Some(shadow_lg()));
+            __style
         },
         children,
     );
@@ -5754,19 +5726,20 @@ fn build_lock_screen() -> Component {
     } else {
         Dimension::Px(card_w - 56.0)
     };
-    let mut field_style = Style {
-        width: field_w,
-        font_size: 15.0,
-        color: Color::from_hex("#1a2836"),
-        background: Color::from_hex("#f4f7fb"),
-        border_radius: 10.0,
-        padding: Edges::xy(12.0, 10.0),
-        ..Style::default()
+    let mut field_style = {
+        let mut __style = Style::default();
+        __style.width = field_w;
+        __style.font_size = 15.0;
+        __style.color = Color::from_hex("#1a2836");
+        __style.background = Color::from_hex("#f4f7fb");
+        __style.set_border_radius(10.0);
+        __style.padding = Edges::xy(12.0, 10.0);
+        __style
     };
-    field_style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
+    field_style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
         ("--w3cos-intent-submit".to_string(), OP_UNLOCK.to_string()),
         ("--w3cos-ime".to_string(), "secure".to_string()),
-    ]));
+    ])));
     let passphrase = Component::secure_text_input(
         state::get_signal_text(LOCK_PASSPHRASE_SIGNAL),
         locale::t("lock-passphrase"),
@@ -5782,133 +5755,129 @@ fn build_lock_screen() -> Component {
     } else {
         Dimension::Px(card_w - 56.0)
     };
-    unlock.style.min_width = Dimension::Px(0.0);
-    unlock.style.max_width = Dimension::Percent(100.0);
+    unlock.style.set_min_width(Dimension::Px(0.0));
+    unlock.style.set_max_width(Dimension::Percent(100.0));
     unlock.style.height = Dimension::Px(if state::pointer_is_coarse() {
         48.0
     } else {
         44.0
     });
-    unlock.style.border_radius = 12.0;
+    unlock.style.set_border_radius(12.0);
     let keyboard_pad = if ime_bar::keyboard_open() {
         ime_bar::KEYBOARD_HEIGHT
     } else {
         0.0
     };
     let mut card = Component::column(
-        Style {
-            width: if narrow {
+        {
+            let mut __style = Style::default();
+            __style.width = if narrow {
                 Dimension::Percent(100.0)
             } else {
                 Dimension::Px(card_w)
-            },
-            max_width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            box_sizing: if narrow {
+            };
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_box_sizing(if narrow {
                 BoxSizing::BorderBox
             } else {
                 BoxSizing::ContentBox
-            },
-            padding: if narrow {
+            });
+            __style.padding = if narrow {
                 sheet_padding(20.0)
             } else {
                 Edges::all(28.0)
-            },
-            gap: 8.0,
-            align_items: if narrow {
+            };
+            __style.set_gap(8.0);
+            __style.set_align_items(if narrow {
                 AlignItems::Stretch
             } else {
                 AlignItems::Center
-            },
-            background: sheet_fill(),
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: 16.0,
-            box_shadow: Some(shadow_lg()),
-            box_shadows: vec![inset_highlight(15)],
-            ..Style::default()
+            });
+            __style.background = sheet_fill();
+            __style.set_border_width(1.0);
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(16.0);
+            __style.set_box_shadow(Some(shadow_lg()));
+            __style.set_box_shadows(vec![inset_highlight(15)]);
+            __style
         },
         vec![
             Component::column(
-                Style {
-                    width: Dimension::Px(64.0),
-                    height: Dimension::Px(64.0),
-                    border_radius: 20.0,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    background: Color::rgba(224, 122, 120, 31),
-                    border_width: 1.0,
-                    border_color: Color::rgba(224, 122, 120, 71),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.width = Dimension::Px(64.0);
+                    __style.height = Dimension::Px(64.0);
+                    __style.set_border_radius(20.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_justify_content(JustifyContent::Center);
+                    __style.background = Color::rgba(224, 122, 120, 31);
+                    __style.set_border_width(1.0);
+                    __style.set_border_color(Color::rgba(224, 122, 120, 71));
+                    __style
                 },
                 vec![Component::svg_document(
                     glyph_svg("lock", "#ffd5d4"),
                     24,
                     24,
-                    Style {
-                        width: Dimension::Px(28.0),
-                        height: Dimension::Px(28.0),
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.width = Dimension::Px(28.0);
+                        __style.height = Dimension::Px(28.0);
+                        __style
                     },
                 )],
             ),
-            Component::text(
-                locale::t("locked"),
-                Style {
-                    font_size: 32.0,
-                    font_weight: 650,
-                    color: ink_token(),
-                    text_align: TextAlign::Center,
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                subject,
-                Style {
-                    font_size: 12.0,
-                    color: muted_token(),
-                    text_align: TextAlign::Center,
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                locale::t("lock-body"),
-                Style {
-                    font_size: 13.0,
-                    color: muted_token(),
-                    text_align: TextAlign::Center,
-                    ..Style::default()
-                },
-            ),
+            Component::text(locale::t("locked"), {
+                let mut __style = Style::default();
+                __style.font_size = 32.0;
+                __style.font_weight = 650;
+                __style.color = ink_token();
+                __style.set_text_align(TextAlign::Center);
+                __style
+            }),
+            Component::text(subject, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = muted_token();
+                __style.set_text_align(TextAlign::Center);
+                __style
+            }),
+            Component::text(locale::t("lock-body"), {
+                let mut __style = Style::default();
+                __style.font_size = 13.0;
+                __style.color = muted_token();
+                __style.set_text_align(TextAlign::Center);
+                __style
+            }),
             passphrase,
             unlock,
-            Component::text(
-                locale::t("lock-footnote"),
-                Style {
-                    font_size: 12.0,
-                    color: faint_token(),
-                    text_align: TextAlign::Center,
-                    ..Style::default()
-                },
-            ),
+            Component::text(locale::t("lock-footnote"), {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = faint_token();
+                __style.set_text_align(TextAlign::Center);
+                __style
+            }),
         ],
     );
     fit_sheet_text(&mut card);
     Component::column(
-        Style {
-            width: Dimension::Vw(100.0),
-            height: Dimension::Vh(100.0),
-            background: Color::from_hex("#101820"),
-            background_image: Some(WALLPAPER.to_string()),
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::Center,
-            padding: Edges {
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Vw(100.0);
+            __style.height = Dimension::Vh(100.0);
+            __style.background = Color::from_hex("#101820");
+            __style.set_background_image(Some(WALLPAPER.to_string()));
+            __style.set_align_items(AlignItems::Center);
+            __style.set_justify_content(JustifyContent::Center);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(0.0),
                 bottom: Spacing::Px(keyboard_pad),
                 left: Spacing::Px(0.0),
-            },
-            ..Style::default()
+            };
+            __style
         },
         vec![card],
     )
@@ -5916,46 +5885,44 @@ fn build_lock_screen() -> Component {
 
 fn notice_row(notice: &ShellNotice) -> Component {
     let min_h = 48.0;
-    let mut lines = vec![Component::text(
-        notice.title.clone(),
-        Style {
-            font_size: 14.0,
-            font_weight: 650,
-            color: ink(),
-            ..Style::default()
-        },
-    )];
+    let mut lines = vec![Component::text(notice.title.clone(), {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.font_weight = 650;
+        __style.color = ink();
+        __style
+    })];
     if !notice.detail.is_empty() {
-        lines.push(Component::text(
-            notice.detail.clone(),
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        lines.push(Component::text(notice.detail.clone(), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_ink();
+            __style
+        }));
     }
     let mut row = Component::column(
-        Style {
-            gap: 2.0,
-            padding: Edges::xy(10.0, 8.0),
-            width: Dimension::Percent(100.0),
-            min_height: Dimension::Px(min_h),
-            background: Color::rgba(244, 241, 234, 10),
-            border_radius: 12.0,
-            align_items: AlignItems::FlexStart,
-            justify_content: JustifyContent::Center,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(2.0);
+            __style.padding = Edges::xy(10.0, 8.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_height(Dimension::Px(min_h));
+            __style.background = Color::rgba(244, 241, 234, 10);
+            __style.set_border_radius(12.0);
+            __style.set_align_items(AlignItems::FlexStart);
+            __style.set_justify_content(JustifyContent::Center);
+            __style
         },
         lines,
     );
     if !notice.draft.is_empty() {
-        row.style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-            "--w3cos-draft".to_string(),
-            notice.draft.clone(),
-        )]));
+        row.style
+            .set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
+                "--w3cos-draft".to_string(),
+                notice.draft.clone(),
+            )])));
         row.style.color = Color::TRANSPARENT;
-        row.style.overflow = Overflow::Hidden;
+        row.style.set_overflow(Overflow::Hidden);
         row.kind = ComponentKind::Button {
             label: notice.title.clone(),
         };
@@ -5969,41 +5936,38 @@ fn build_notify_panel() -> Component {
     let phone = posture() == Posture::Phone;
     let notices = NOTICES.with(|slot| slot.borrow().clone());
     let mut body = vec![Component::row(
-        Style {
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::SpaceBetween,
-            gap: 8.0,
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_align_items(AlignItems::Center);
+            __style.set_justify_content(JustifyContent::SpaceBetween);
+            __style.set_gap(8.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style
         },
         vec![
-            Component::text(
-                locale::t("notify-title"),
-                Style {
-                    font_size: 16.0,
-                    font_weight: 700,
-                    color: ink(),
-                    flex_grow: 1.0,
-                    flex_shrink: 1.0,
-                    min_width: Dimension::Px(0.0),
-                    max_width: Dimension::Percent(100.0),
-                    word_break: WordBreak::BreakWord,
-                    ..Style::default()
-                },
-            ),
+            Component::text(locale::t("notify-title"), {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.font_weight = 700;
+                __style.color = ink();
+                __style.set_flex_grow(1.0);
+                __style.set_flex_shrink(1.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_max_width(Dimension::Percent(100.0));
+                __style.set_word_break(WordBreak::BreakWord);
+                __style
+            }),
             chrome_button(locale::t("close"), OP_NOTIFY_TOGGLE, "#3d5570"),
         ],
     )];
     if notices.is_empty() {
-        body.push(Component::text(
-            locale::t("notify-empty"),
-            Style {
-                font_size: 13.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        body.push(Component::text(locale::t("notify-empty"), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = muted_ink();
+            __style
+        }));
     } else {
         for notice in notices.iter().rev().take(8) {
             body.push(notice_row(notice));
@@ -6012,28 +5976,29 @@ fn build_notify_panel() -> Component {
     if phone {
         let panel_h = (height * 0.46).clamp(160.0, 420.0);
         let mut panel = Component::column(
-            Style {
-                position: Position::Absolute,
-                left: Dimension::Px(0.0),
-                top: Dimension::Px(0.0),
-                width: Dimension::Px(width),
-                max_width: Dimension::Px(width),
-                min_width: Dimension::Px(0.0),
-                height: Dimension::Px(panel_h),
-                box_sizing: BoxSizing::BorderBox,
-                overflow: Overflow::Auto,
-                padding: Edges {
+            {
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style.set_left(Dimension::Px(0.0));
+                __style.set_top(Dimension::Px(0.0));
+                __style.width = Dimension::Px(width);
+                __style.set_max_width(Dimension::Px(width));
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.height = Dimension::Px(panel_h);
+                __style.set_box_sizing(BoxSizing::BorderBox);
+                __style.set_overflow(Overflow::Auto);
+                __style.padding = Edges {
                     top: safe_edge(16.0, SafeAreaEdge::Top),
                     right: safe_edge(16.0, SafeAreaEdge::Right),
                     bottom: Spacing::Px(16.0),
                     left: safe_edge(16.0, SafeAreaEdge::Left),
-                },
-                gap: 8.0,
-                background: Color::from_hex("#1b2c3e"),
-                border_bottom_left_radius: Some(22.0),
-                border_bottom_right_radius: Some(22.0),
-                z_index: CHROME_Z + 1,
-                ..Style::default()
+                };
+                __style.set_gap(8.0);
+                __style.background = Color::from_hex("#1b2c3e");
+                __style.set_border_bottom_left_radius(Some(22.0));
+                __style.set_border_bottom_right_radius(Some(22.0));
+                __style.set_z_index(CHROME_Z + 1);
+                __style
             },
             body,
         );
@@ -6057,23 +6022,24 @@ fn build_notify_panel() -> Component {
     let panel_h = desired.min((floor - 16.0).max(96.0));
     let top = (floor - panel_h).max(8.0);
     let mut panel = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px((width - panel_w - 16.0).max(8.0)),
-            top: Dimension::Px(top),
-            width: Dimension::Px(panel_w),
-            max_width: Dimension::Px(panel_w),
-            min_width: Dimension::Px(0.0),
-            height: Dimension::Px(panel_h),
-            max_height: Dimension::Px(panel_h),
-            box_sizing: BoxSizing::BorderBox,
-            overflow: Overflow::Auto,
-            padding: Edges::all(14.0),
-            gap: 8.0,
-            background: Color::from_hex("#1b2c3e"),
-            border_radius: 14.0,
-            z_index: CHROME_Z + 1,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px((width - panel_w - 16.0).max(8.0)));
+            __style.set_top(Dimension::Px(top));
+            __style.width = Dimension::Px(panel_w);
+            __style.set_max_width(Dimension::Px(panel_w));
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.height = Dimension::Px(panel_h);
+            __style.set_max_height(Dimension::Px(panel_h));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_overflow(Overflow::Auto);
+            __style.padding = Edges::all(14.0);
+            __style.set_gap(8.0);
+            __style.background = Color::from_hex("#1b2c3e");
+            __style.set_border_radius(14.0);
+            __style.set_z_index(CHROME_Z + 1);
+            __style
         },
         body,
     );
@@ -6094,14 +6060,15 @@ fn build_stage() -> Component {
         children.push(build_window_frame(id, current == id));
     }
     Component::column(
-        Style {
-            position: Position::Relative,
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            min_width: Dimension::Px(0.0),
-            min_height: Dimension::Px(0.0),
-            overflow: Overflow::Hidden,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Relative;
+            __style.set_flex_grow(1.0);
+            __style.set_flex_shrink(1.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_min_height(Dimension::Px(0.0));
+            __style.set_overflow(Overflow::Hidden);
+            __style
         },
         children,
     )
@@ -6121,62 +6088,66 @@ fn app_body(id: i64) -> Component {
 fn build_window_frame(id: i64, focused: bool) -> Component {
     let frame = windows::frame(id);
     let mut window = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(frame.x),
-            top: Dimension::Px(frame.y),
-            width: Dimension::Px(frame.w),
-            height: Dimension::Px(frame.h),
-            z_index: frame.z,
-            overflow: Overflow::Hidden,
-            box_sizing: BoxSizing::BorderBox,
-            border_width: 1.0,
-            border_color: if focused {
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(frame.x));
+            __style.set_top(Dimension::Px(frame.y));
+            __style.width = Dimension::Px(frame.w);
+            __style.height = Dimension::Px(frame.h);
+            __style.set_z_index(frame.z);
+            __style.set_overflow(Overflow::Hidden);
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_border_width(1.0);
+            __style.set_border_color(if focused {
                 Color::rgba(20, 150, 106, 210)
             } else {
                 line_strong()
-            },
-            border_radius: 14.0,
-            box_shadow: Some(shadow_lg()),
-            box_shadows: vec![inset_highlight(15)],
-            background: Color::from_hex("#1a242f"),
-            flex_shrink: 0.0,
-            ..Style::default()
+            });
+            __style.set_border_radius(14.0);
+            __style.set_box_shadow(Some(shadow_lg()));
+            __style.set_box_shadows(vec![inset_highlight(15)]);
+            __style.background = Color::from_hex("#1a242f");
+            __style.set_flex_shrink(0.0);
+            __style
         },
         vec![
             resize_handle(id, "n", Dimension::Percent(100.0), Dimension::Px(6.0)),
             Component::row(
-                Style {
-                    flex_grow: 1.0,
-                    min_height: Dimension::Px(0.0),
-                    overflow: Overflow::Hidden,
-                    gap: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_min_height(Dimension::Px(0.0));
+                    __style.set_overflow(Overflow::Hidden);
+                    __style.set_gap(0.0);
+                    __style
                 },
                 vec![
                     resize_handle(id, "w", Dimension::Px(6.0), Dimension::Percent(100.0)),
                     Component::column(
-                        Style {
-                            flex_grow: 1.0,
-                            min_width: Dimension::Px(0.0),
-                            min_height: Dimension::Px(0.0),
-                            overflow: Overflow::Auto,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_flex_grow(1.0);
+                            __style.set_min_width(Dimension::Px(0.0));
+                            __style.set_min_height(Dimension::Px(0.0));
+                            __style.set_overflow(Overflow::Auto);
+                            __style
                         },
                         vec![app_body(id)],
                     ),
                     Component::column(
-                        Style {
-                            width: Dimension::Px(16.0),
-                            flex_shrink: 0.0,
-                            gap: 0.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.width = Dimension::Px(16.0);
+                            __style.set_flex_shrink(0.0);
+                            __style.set_gap(0.0);
+                            __style
                         },
                         vec![
                             {
                                 let mut east =
                                     resize_handle(id, "e", Dimension::Px(16.0), Dimension::Auto);
-                                east.style.flex_grow = 1.0;
+                                east.style.set_flex_grow(1.0);
                                 east
                             },
                             resize_corner(id),
@@ -6191,7 +6162,9 @@ fn build_window_frame(id: i64, focused: bool) -> Component {
         label: String::new(),
     };
     window.on_click = invoke(focus_code(id));
-    window.style.custom_properties = Some(win_props(id, None).into());
+    window
+        .style
+        .set_custom_properties(Some(win_props(id, None).into()));
     window
 }
 
@@ -6206,38 +6179,44 @@ fn win_props(id: i64, gesture: Option<&str>) -> HashMap<String, String> {
 fn resize_handle(id: i64, gesture: &str, width: Dimension, height: Dimension) -> Component {
     let mut handle = Component::button_with_click(
         " ",
-        Style {
-            width,
-            height,
-            flex_shrink: 0.0,
-            padding: Edges::ZERO,
-            font_size: 1.0,
-            color: Color::TRANSPARENT,
-            background: Color::TRANSPARENT,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = width;
+            __style.height = height;
+            __style.set_flex_shrink(0.0);
+            __style.padding = Edges::ZERO;
+            __style.font_size = 1.0;
+            __style.color = Color::TRANSPARENT;
+            __style.background = Color::TRANSPARENT;
+            __style
         },
         invoke(focus_code(id)),
     );
-    handle.style.custom_properties = Some(win_props(id, Some(gesture)).into());
+    handle
+        .style
+        .set_custom_properties(Some(win_props(id, Some(gesture)).into()));
     handle
 }
 
 fn resize_corner(id: i64) -> Component {
     let mut corner = Component::button_with_click(
         " ",
-        Style {
-            width: Dimension::Px(16.0),
-            height: Dimension::Px(16.0),
-            flex_shrink: 0.0,
-            padding: Edges::ZERO,
-            font_size: 1.0,
-            color: Color::TRANSPARENT,
-            background: Color::TRANSPARENT,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(16.0);
+            __style.height = Dimension::Px(16.0);
+            __style.set_flex_shrink(0.0);
+            __style.padding = Edges::ZERO;
+            __style.font_size = 1.0;
+            __style.color = Color::TRANSPARENT;
+            __style.background = Color::TRANSPARENT;
+            __style
         },
         invoke(focus_code(id)),
     );
-    corner.style.custom_properties = Some(win_props(id, Some("se")).into());
+    corner
+        .style
+        .set_custom_properties(Some(win_props(id, Some("se")).into()));
     corner
 }
 
@@ -6248,18 +6227,19 @@ fn resize_corner(id: i64) -> Component {
 fn build_desktop() -> Component {
     let night = state::get_signal(NIGHT_SIGNAL) != 0;
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            min_height: Dimension::Px(0.0),
-            min_width: Dimension::Px(0.0),
-            overflow: Overflow::Hidden,
-            background: Color::from_hex(if night { "#101820" } else { "#13202c" }),
-            background_image: Some(WALLPAPER.to_string()),
-            padding: Edges::all(28.0),
-            align_items: AlignItems::FlexStart,
-            justify_content: JustifyContent::FlexStart,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.set_flex_shrink(1.0);
+            __style.set_min_height(Dimension::Px(0.0));
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_overflow(Overflow::Hidden);
+            __style.background = Color::from_hex(if night { "#101820" } else { "#13202c" });
+            __style.set_background_image(Some(WALLPAPER.to_string()));
+            __style.padding = Edges::all(28.0);
+            __style.set_align_items(AlignItems::FlexStart);
+            __style.set_justify_content(JustifyContent::FlexStart);
+            __style
         },
         vec![build_desktop_icons()],
     )
@@ -6268,39 +6248,38 @@ fn build_desktop() -> Component {
 fn desktop_tile(glyph: &str, label: String, code: u8) -> Component {
     let (fill, stroke) = squircle_tone(glyph);
     let mut face = glyph_face(glyph, label.clone(), code, fill, stroke, 64.0, 18.0, false);
-    face.style.border_width = 1.0;
-    face.style.border_color = Color::rgba(244, 241, 234, 36);
-    face.style.box_shadow = Some(BoxShadow::new(
+    face.style.set_border_width(1.0);
+    face.style.set_border_color(Color::rgba(244, 241, 234, 36));
+    face.style.set_box_shadow(Some(BoxShadow::new(
         0.0,
         10.0,
         20.0,
         0.0,
         Color::rgba(0, 0, 0, 46),
-    ));
-    face.style.box_shadows = vec![inset_highlight(41)];
+    )));
+    face.style.set_box_shadows(vec![inset_highlight(41)]);
     Component::column(
-        Style {
-            width: Dimension::Px(if posture() == Posture::Phone {
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(if posture() == Posture::Phone {
                 96.0
             } else {
                 104.0
-            }),
-            align_items: AlignItems::Center,
-            gap: 8.0,
-            ..Style::default()
+            });
+            __style.set_align_items(AlignItems::Center);
+            __style.set_gap(8.0);
+            __style
         },
         vec![
             face,
-            Component::text(
-                label,
-                Style {
-                    font_size: 13.0,
-                    color: ink_token(),
-                    text_align: TextAlign::Center,
-                    text_shadows: label_shadow(),
-                    ..Style::default()
-                },
-            ),
+            Component::text(label, {
+                let mut __style = Style::default();
+                __style.font_size = 13.0;
+                __style.color = ink_token();
+                __style.set_text_align(TextAlign::Center);
+                __style.set_text_shadows(label_shadow());
+                __style
+            }),
         ],
     )
 }
@@ -6323,19 +6302,21 @@ fn build_desktop_icons() -> Component {
     let mut rows = Vec::new();
     for pair in tiles.chunks(columns) {
         rows.push(Component::row(
-            Style {
-                gap: 8.0,
-                align_items: AlignItems::FlexStart,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.set_align_items(AlignItems::FlexStart);
+                __style
             },
             pair.to_vec(),
         ));
     }
     Component::column(
-        Style {
-            gap: 22.0,
-            align_items: AlignItems::FlexStart,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(22.0);
+            __style.set_align_items(AlignItems::FlexStart);
+            __style
         },
         rows,
     )
@@ -6343,45 +6324,49 @@ fn build_desktop_icons() -> Component {
 
 fn build_shared_launcher() -> Component {
     Component::row(
-        Style {
-            gap: 16.0,
-            align_items: AlignItems::Center,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(16.0);
+            __style.set_align_items(AlignItems::Center);
+            __style
         },
         vec![
             Component::button_with_click(
                 locale::t("shared-hello"),
-                Style {
-                    background: Color::from_hex("#2bb0ed"),
-                    color: Color::from_hex("#041422"),
-                    border_radius: 8.0,
-                    font_size: 14.0,
-                    padding: Edges::xy(16.0, 10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.background = Color::from_hex("#2bb0ed");
+                    __style.color = Color::from_hex("#041422");
+                    __style.set_border_radius(8.0);
+                    __style.font_size = 14.0;
+                    __style.padding = Edges::xy(16.0, 10.0);
+                    __style
                 },
                 invoke(OP_SHARED_APP),
             ),
             Component::button_with_click(
                 locale::t("shared-web"),
-                Style {
-                    background: Color::from_hex("#1b4332"),
-                    color: Color::from_hex("#d8f3dc"),
-                    border_radius: 8.0,
-                    font_size: 14.0,
-                    padding: Edges::xy(16.0, 10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.background = Color::from_hex("#1b4332");
+                    __style.color = Color::from_hex("#d8f3dc");
+                    __style.set_border_radius(8.0);
+                    __style.font_size = 14.0;
+                    __style.padding = Edges::xy(16.0, 10.0);
+                    __style
                 },
                 invoke(OP_SHARED_PAGE),
             ),
             Component::button_with_click(
                 locale::t("shared-counter"),
-                Style {
-                    background: Color::from_hex("#9b2226"),
-                    color: Color::from_hex("#fff1f0"),
-                    border_radius: 8.0,
-                    font_size: 14.0,
-                    padding: Edges::xy(16.0, 10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.background = Color::from_hex("#9b2226");
+                    __style.color = Color::from_hex("#fff1f0");
+                    __style.set_border_radius(8.0);
+                    __style.font_size = 14.0;
+                    __style.padding = Edges::xy(16.0, 10.0);
+                    __style
                 },
                 invoke(OP_SHARED_PLUGIN),
             ),
@@ -6397,38 +6382,39 @@ fn build_files_app() -> Component {
     let folder = state::get_signal(FILES_FOLDER_SIGNAL);
     let (title, crumbs) = folder_title(folder);
     let mut listing = folder_rows(folder);
-    listing.push(Component::text(
-        folder_summary(folder),
-        Style {
-            font_size: 11.0,
-            color: Color::from_hex("#606080"),
-            padding: Edges::all(8.0),
-            ..Style::default()
-        },
-    ));
+    listing.push(Component::text(folder_summary(folder), {
+        let mut __style = Style::default();
+        __style.font_size = 11.0;
+        __style.color = Color::from_hex("#606080");
+        __style.padding = Edges::all(8.0);
+        __style
+    }));
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            background: Color::from_hex("#0f0f1a"),
-            gap: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.background = Color::from_hex("#0f0f1a");
+            __style.set_gap(0.0);
+            __style
         },
         vec![
             app_titlebar(title, "#3498db", 1),
             Component::row(
-                Style {
-                    flex_grow: 1.0,
-                    gap: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_gap(0.0);
+                    __style
                 },
                 vec![
                     Component::column(
-                        Style {
-                            width: Dimension::Px(200.0),
-                            background: Color::from_hex("#10101c"),
-                            padding: Edges::all(12.0),
-                            gap: 4.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.width = Dimension::Px(200.0);
+                            __style.background = Color::from_hex("#10101c");
+                            __style.padding = Edges::all(12.0);
+                            __style.set_gap(4.0);
+                            __style
                         },
                         vec![
                             nav_button(&locale::t("files-home"), folder == 0, OP_FILES_HOME),
@@ -6439,22 +6425,21 @@ fn build_files_app() -> Component {
                         ],
                     ),
                     Component::column(
-                        Style {
-                            flex_grow: 1.0,
-                            padding: Edges::all(16.0),
-                            gap: 4.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_flex_grow(1.0);
+                            __style.padding = Edges::all(16.0);
+                            __style.set_gap(4.0);
+                            __style
                         },
                         {
-                            let mut rows = vec![Component::text(
-                                crumbs,
-                                Style {
-                                    font_size: 13.0,
-                                    color: Color::from_hex("#d5dee8"),
-                                    padding: Edges::xy(8.0, 4.0),
-                                    ..Style::default()
-                                },
-                            )];
+                            let mut rows = vec![Component::text(crumbs, {
+                                let mut __style = Style::default();
+                                __style.font_size = 13.0;
+                                __style.color = Color::from_hex("#d5dee8");
+                                __style.padding = Edges::xy(8.0, 4.0);
+                                __style
+                            })];
                             rows.append(&mut listing);
                             rows
                         },
@@ -6505,15 +6490,13 @@ fn folder_rows(folder: i64) -> Vec<Component> {
             "2.0 KB",
             None,
         )],
-        4 => vec![Component::text(
-            locale::t("files-empty"),
-            Style {
-                font_size: 14.0,
-                color: Color::from_hex("#d5dee8"),
-                padding: Edges::all(12.0),
-                ..Style::default()
-            },
-        )],
+        4 => vec![Component::text(locale::t("files-empty"), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style.padding = Edges::all(12.0);
+            __style
+        })],
         5 => vec![
             file_row("README.md", &locale::t("file-markdown"), "4.2 KB", None),
             file_row("Cargo.toml", &locale::t("file-toml"), "1.1 KB", None),
@@ -6554,32 +6537,29 @@ fn file_preview_pane() -> Component {
         selected
     };
     Component::column(
-        Style {
-            width: Dimension::Px(280.0),
-            flex_shrink: 0.0,
-            background: Color::from_hex("#1c2631"),
-            padding: Edges::all(16.0),
-            gap: 12.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(280.0);
+            __style.set_flex_shrink(0.0);
+            __style.background = Color::from_hex("#1c2631");
+            __style.padding = Edges::all(16.0);
+            __style.set_gap(12.0);
+            __style
         },
         vec![
-            Component::text(
-                locale::t("files-preview"),
-                Style {
-                    font_size: 16.0,
-                    font_weight: 700,
-                    color: ink(),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                body,
-                Style {
-                    font_size: 14.0,
-                    color: muted_ink(),
-                    ..Style::default()
-                },
-            ),
+            Component::text(locale::t("files-preview"), {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.font_weight = 700;
+                __style.color = ink();
+                __style
+            }),
+            Component::text(body, {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = muted_ink();
+                __style
+            }),
         ],
     )
 }
@@ -6587,25 +6567,26 @@ fn file_preview_pane() -> Component {
 fn nav_button(name: &str, active: bool, code: u8) -> Component {
     let mut button = Component::button_with_click(
         name,
-        Style {
-            font_size: 14.0,
-            font_weight: if active { 700 } else { 500 },
-            color: Color::from_hex(if active { "#d7f6e8" } else { "#d5dee8" }),
-            background: Color::from_hex(if active { "#14362c" } else { "#243447" }),
-            border_width: if active { 1.0 } else { 0.0 },
-            border_color: Color::from_hex("#1c8f62"),
-            border_radius: 10.0,
-            padding: Edges::xy(12.0, 0.0),
-            min_height: Dimension::Px(48.0),
-            width: Dimension::Percent(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = if active { 700 } else { 500 };
+            __style.color = Color::from_hex(if active { "#d7f6e8" } else { "#d5dee8" });
+            __style.background = Color::from_hex(if active { "#14362c" } else { "#243447" });
+            __style.set_border_width(if active { 1.0 } else { 0.0 });
+            __style.set_border_color(Color::from_hex("#1c8f62"));
+            __style.set_border_radius(10.0);
+            __style.padding = Edges::xy(12.0, 0.0);
+            __style.set_min_height(Dimension::Px(48.0));
+            __style.width = Dimension::Percent(100.0);
+            __style
         },
         invoke(code),
     );
     if active {
         let props = button
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default);
         props.insert("--w3cos-selected".to_string(), "1".to_string());
     }
@@ -6615,22 +6596,23 @@ fn nav_button(name: &str, active: bool, code: u8) -> Component {
 fn settings_switch(label: &str, on: bool, code: u8) -> Component {
     let mut button = Component::button_with_click(
         label,
-        Style {
-            font_size: 15.0,
-            font_weight: 650,
-            color: Color::from_hex(if on { "#e9fff5" } else { "#f4f7fb" }),
-            background: Color::from_hex(if on { "#0c6d4c" } else { "#31475e" }),
-            border_radius: 12.0,
-            padding: Edges::xy(14.0, 0.0),
-            min_height: Dimension::Px(48.0),
-            width: Dimension::Percent(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 15.0;
+            __style.font_weight = 650;
+            __style.color = Color::from_hex(if on { "#e9fff5" } else { "#f4f7fb" });
+            __style.background = Color::from_hex(if on { "#0c6d4c" } else { "#31475e" });
+            __style.set_border_radius(12.0);
+            __style.padding = Edges::xy(14.0, 0.0);
+            __style.set_min_height(Dimension::Px(48.0));
+            __style.width = Dimension::Percent(100.0);
+            __style
         },
         invoke(code),
     );
     let props = button
         .style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default);
     props.insert(
         "--w3cos-switch".to_string(),
@@ -6641,7 +6623,7 @@ fn settings_switch(label: &str, on: bool, code: u8) -> Component {
 
 fn settings_link(label: String, code: u8) -> Component {
     let mut button = chrome_button(label, code, "#31475e");
-    button.style.min_height = Dimension::Px(48.0);
+    button.style.set_min_height(Dimension::Px(48.0));
     button.style.height = Dimension::Px(48.0);
     button.style.width = Dimension::Percent(100.0);
     button
@@ -6649,57 +6631,54 @@ fn settings_link(label: String, code: u8) -> Component {
 
 fn file_row(name: &str, kind: &str, size: &str, open: Option<u8>) -> Component {
     let icon = if open.is_some() { "[DIR]" } else { "    " };
-    let name_style = Style {
-        font_size: 13.0,
-        color: Color::from_hex(if open.is_some() { "#9eb6ff" } else { "#d0d0e0" }),
-        flex_grow: 1.0,
-        ..Style::default()
+    let name_style = {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex(if open.is_some() { "#9eb6ff" } else { "#d0d0e0" });
+        __style.set_flex_grow(1.0);
+        __style
     };
     let mut name_node =
         Component::button_with_click(name, name_style, invoke(open.unwrap_or(OP_PREVIEW)));
-    name_node.style.min_height = Dimension::Px(48.0);
+    name_node.style.set_min_height(Dimension::Px(48.0));
     if open.is_none() {
-        name_node.style.custom_properties =
-            Some(w3cos_std::style::CustomProperties::from_iter([(
+        name_node
+            .style
+            .set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-draft".to_string(),
                 name.to_string(),
-            )]));
+            )])));
     }
     Component::row(
-        Style {
-            padding: Edges::xy(8.0, 8.0),
-            gap: 16.0,
-            border_radius: 10.0,
-            align_items: AlignItems::Center,
-            min_height: Dimension::Px(48.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.padding = Edges::xy(8.0, 8.0);
+            __style.set_gap(16.0);
+            __style.set_border_radius(10.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_min_height(Dimension::Px(48.0));
+            __style
         },
         vec![
-            Component::text(
-                icon,
-                Style {
-                    font_size: 12.0,
-                    color: Color::from_hex("#1c8f62"),
-                    ..Style::default()
-                },
-            ),
+            Component::text(icon, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = Color::from_hex("#1c8f62");
+                __style
+            }),
             name_node,
-            Component::text(
-                size,
-                Style {
-                    font_size: 12.0,
-                    color: Color::from_hex("#808090"),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                kind,
-                Style {
-                    font_size: 12.0,
-                    color: Color::from_hex("#808090"),
-                    ..Style::default()
-                },
-            ),
+            Component::text(size, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = Color::from_hex("#808090");
+                __style
+            }),
+            Component::text(kind, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = Color::from_hex("#808090");
+                __style
+            }),
         ],
     )
 }
@@ -6710,66 +6689,67 @@ fn file_row(name: &str, kind: &str, size: &str, open: Option<u8>) -> Component {
 
 fn build_terminal_app() -> Component {
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            background: Color::from_hex("#24384a"),
-            gap: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.background = Color::from_hex("#24384a");
+            __style.set_gap(0.0);
+            __style
         },
         vec![
             app_titlebar(locale::t("app-terminal"), "#1c8f62", 2),
             Component::column(
-                Style {
-                    flex_grow: 1.0,
-                    padding: Edges::all(16.0),
-                    gap: 10.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.padding = Edges::all(16.0);
+                    __style.set_gap(10.0);
+                    __style
                 },
                 vec![
-                    Component::text(
-                        locale::t("terminal-ready"),
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#b7f0d8"),
-                            ..Style::default()
-                        },
-                    ),
+                    Component::text(locale::t("terminal-ready"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.color = Color::from_hex("#b7f0d8");
+                        __style
+                    }),
                     Component::row(
-                        Style {
-                            gap: 8.0,
-                            width: Dimension::Percent(100.0),
-                            min_width: Dimension::Px(0.0),
-                            padding: Edges::xy(12.0, 10.0),
-                            background: Color::from_hex("#1b2c3e"),
-                            border_radius: 8.0,
-                            align_items: AlignItems::Center,
-                            box_sizing: BoxSizing::BorderBox,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_gap(8.0);
+                            __style.width = Dimension::Percent(100.0);
+                            __style.set_min_width(Dimension::Px(0.0));
+                            __style.padding = Edges::xy(12.0, 10.0);
+                            __style.background = Color::from_hex("#1b2c3e");
+                            __style.set_border_radius(8.0);
+                            __style.set_align_items(AlignItems::Center);
+                            __style.set_box_sizing(BoxSizing::BorderBox);
+                            __style
                         },
                         vec![
-                            Component::text(
-                                locale::t("terminal-prompt"),
-                                Style {
-                                    font_size: 14.0,
-                                    color: Color::from_hex("#9eb6ff"),
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text(locale::t("terminal-prompt"), {
+                                let mut __style = Style::default();
+                                __style.font_size = 14.0;
+                                __style.color = Color::from_hex("#9eb6ff");
+                                __style
+                            }),
                             {
-                                let mut term_style = Style {
-                                    font_size: 14.0,
-                                    color: Color::from_hex("#f4f7fb"),
-                                    background: Color::from_hex("#1b2c3e"),
-                                    flex_grow: 1.0,
-                                    flex_shrink: 1.0,
-                                    min_width: Dimension::Px(0.0),
-                                    ..Style::default()
+                                let mut term_style = {
+                                    let mut __style = Style::default();
+                                    __style.font_size = 14.0;
+                                    __style.color = Color::from_hex("#f4f7fb");
+                                    __style.background = Color::from_hex("#1b2c3e");
+                                    __style.set_flex_grow(1.0);
+                                    __style.set_flex_shrink(1.0);
+                                    __style.set_min_width(Dimension::Px(0.0));
+                                    __style
                                 };
-                                term_style.custom_properties =
-                                    Some(w3cos_std::style::CustomProperties::from_iter([(
+                                term_style.set_custom_properties(Some(
+                                    w3cos_std::style::CustomProperties::from_iter([(
                                         "--w3cos-ime".to_string(),
                                         "terminal".to_string(),
-                                    )]));
+                                    )]),
+                                ));
                                 note_preedit(&mut term_style, "terminal");
                                 Component::text_input(
                                     state::get_signal_text(TERMINAL_SIGNAL),
@@ -6789,10 +6769,11 @@ fn build_terminal_app() -> Component {
                                 output
                             }
                         },
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#b7f0d8"),
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.font_size = 13.0;
+                            __style.color = Color::from_hex("#b7f0d8");
+                            __style
                         },
                     ),
                 ],
@@ -6830,15 +6811,16 @@ fn build_settings_app() -> Component {
     let menu = state::get_signal(SETTINGS_MENU_SIGNAL) != 0;
     if phone && menu {
         let mut menu = Component::column(
-            Style {
-                flex_grow: 1.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                box_sizing: BoxSizing::BorderBox,
-                background: Color::from_hex("#24384a"),
-                padding: sheet_padding(12.0),
-                gap: 8.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_flex_grow(1.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_box_sizing(BoxSizing::BorderBox);
+                __style.background = Color::from_hex("#24384a");
+                __style.padding = sheet_padding(12.0);
+                __style.set_gap(8.0);
+                __style
             },
             settings_nav(tab, false),
         );
@@ -6846,35 +6828,37 @@ fn build_settings_app() -> Component {
         return menu;
     }
     let mut pane = Component::column(
-        Style {
-            flex_grow: 1.0,
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            box_sizing: BoxSizing::BorderBox,
-            padding: if phone { Edges::ZERO } else { Edges::all(20.0) },
-            gap: 12.0,
-            overflow: Overflow::Auto,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = if phone { Edges::ZERO } else { Edges::all(20.0) };
+            __style.set_gap(12.0);
+            __style.set_overflow(Overflow::Auto);
+            __style
         },
         settings_page(tab),
     );
     fit_sheet_text(&mut pane);
     if phone {
         let mut back = chrome_button(locale::t("back"), OP_SETTINGS_BACK, "#31475e");
-        back.style.min_height = Dimension::Px(48.0);
+        back.style.set_min_height(Dimension::Px(48.0));
         back.style.width = Dimension::Percent(100.0);
-        back.style.min_width = Dimension::Px(0.0);
+        back.style.set_min_width(Dimension::Px(0.0));
         let mut page = Component::column(
-            Style {
-                flex_grow: 1.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                box_sizing: BoxSizing::BorderBox,
-                background: Color::from_hex("#24384a"),
-                padding: sheet_padding(12.0),
-                gap: 12.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_flex_grow(1.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_box_sizing(BoxSizing::BorderBox);
+                __style.background = Color::from_hex("#24384a");
+                __style.padding = sheet_padding(12.0);
+                __style.set_gap(12.0);
+                __style
             },
             vec![back, pane],
         );
@@ -6882,30 +6866,33 @@ fn build_settings_app() -> Component {
         return page;
     }
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            background: Color::from_hex("#24384a"),
-            gap: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.background = Color::from_hex("#24384a");
+            __style.set_gap(0.0);
+            __style
         },
         vec![
             app_titlebar(locale::t("app-settings"), "#d4a017", 3),
             Component::row(
-                Style {
-                    flex_grow: 1.0,
-                    min_height: Dimension::Px(0.0),
-                    gap: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_min_height(Dimension::Px(0.0));
+                    __style.set_gap(0.0);
+                    __style
                 },
                 vec![
                     Component::column(
-                        Style {
-                            width: Dimension::Px(200.0),
-                            flex_shrink: 0.0,
-                            background: Color::from_hex("#1b2c3e"),
-                            padding: Edges::all(12.0),
-                            gap: 4.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.width = Dimension::Px(200.0);
+                            __style.set_flex_shrink(0.0);
+                            __style.background = Color::from_hex("#1b2c3e");
+                            __style.padding = Edges::all(12.0);
+                            __style.set_gap(4.0);
+                            __style
                         },
                         settings_nav(tab, true),
                     ),
@@ -6929,20 +6916,19 @@ fn settings_page(tab: i64) -> Vec<Component> {
 }
 
 fn device_line(label: String, color: Color) -> Component {
-    let text = Component::text(
-        label,
-        Style {
-            font_size: 14.0,
-            color,
-            ..Style::default()
-        },
-    );
+    let text = Component::text(label, {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.color = color;
+        __style
+    });
     if state::pointer_is_coarse() {
         Component::row(
-            Style {
-                min_height: Dimension::Px(48.0),
-                align_items: AlignItems::Center,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_min_height(Dimension::Px(48.0));
+                __style.set_align_items(AlignItems::Center);
+                __style
             },
             vec![text],
         )
@@ -6974,12 +6960,13 @@ fn pair_identifier_row(fingerprint: &str, did: Option<&str>) -> Component {
         cards.push(pair_identifier(&locale::t("pair-did-label"), did));
     }
     Component::row(
-        Style {
-            width: Dimension::Percent(100.0),
-            gap: 8.0,
-            flex_wrap: FlexWrap::Wrap,
-            align_items: AlignItems::Stretch,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Percent(100.0);
+            __style.set_gap(8.0);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.set_align_items(AlignItems::Stretch);
+            __style
         },
         cards,
     )
@@ -6988,36 +6975,33 @@ fn pair_identifier_row(fingerprint: &str, did: Option<&str>) -> Component {
 fn pair_identifier(label: &str, value: &str) -> Component {
     let coarse = state::pointer_is_coarse();
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            flex_shrink: 0.0,
-            min_width: Dimension::Px(220.0),
-            gap: 4.0,
-            padding: Edges::xy(12.0, if coarse { 12.0 } else { 10.0 }),
-            background: Color::from_hex("#31475e"),
-            border_radius: 8.0,
-            min_height: Dimension::Px(if coarse { 64.0 } else { 0.0 }),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.set_flex_shrink(0.0);
+            __style.set_min_width(Dimension::Px(220.0));
+            __style.set_gap(4.0);
+            __style.padding = Edges::xy(12.0, if coarse { 12.0 } else { 10.0 });
+            __style.background = Color::from_hex("#31475e");
+            __style.set_border_radius(8.0);
+            __style.set_min_height(Dimension::Px(if coarse { 64.0 } else { 0.0 }));
+            __style
         },
         vec![
-            Component::text(
-                label.to_string(),
-                Style {
-                    font_size: 12.0,
-                    color: muted_ink(),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                truncate_middle(value, pair_id_keep()),
-                Style {
-                    font_size: 14.0,
-                    color: Color::from_hex("#ffe08a"),
-                    font_family: Some("ui-monospace, monospace".to_string()),
-                    white_space: WhiteSpace::NoWrap,
-                    ..Style::default()
-                },
-            ),
+            Component::text(label.to_string(), {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = muted_ink();
+                __style
+            }),
+            Component::text(truncate_middle(value, pair_id_keep()), {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = Color::from_hex("#ffe08a");
+                __style.font_family = Some("ui-monospace, monospace".to_string());
+                __style.set_white_space(WhiteSpace::NoWrap);
+                __style
+            }),
         ],
     )
 }
@@ -7033,16 +7017,12 @@ fn settings_devices_page() -> Vec<Component> {
     page.push(pair_identifier_row(&fingerprint, Some(&did)));
     let qr = handoff::pairing_qr_svg();
     if qr.contains("<svg") {
-        page.push(Component::svg_document(
-            qr,
-            132,
-            132,
-            Style {
-                width: Dimension::Px(132.0),
-                height: Dimension::Px(132.0),
-                ..Style::default()
-            },
-        ));
+        page.push(Component::svg_document(qr, 132, 132, {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(132.0);
+            __style.height = Dimension::Px(132.0);
+            __style
+        }));
     }
     if let Some(peer) = handoff::pending_peer() {
         let (grouped, spaced) = handoff::short_code(
@@ -7056,23 +7036,19 @@ fn settings_devices_page() -> Vec<Component> {
             Color::from_hex("#f0d7b4"),
         ));
         page.push(pair_identifier_row(&peer.fingerprint, peer_did.as_deref()));
-        page.push(Component::text(
-            grouped,
-            Style {
-                font_size: 28.0,
-                font_weight: 700,
-                color: ink(),
-                ..Style::default()
-            },
-        ));
-        page.push(Component::text(
-            spaced,
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        page.push(Component::text(grouped, {
+            let mut __style = Style::default();
+            __style.font_size = 28.0;
+            __style.font_weight = 700;
+            __style.color = ink();
+            __style
+        }));
+        page.push(Component::text(spaced, {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_ink();
+            __style
+        }));
         page.push(chrome_button(
             locale::t("pair-mismatch-button"),
             OP_PAIR_NO,
@@ -7084,14 +7060,12 @@ fn settings_devices_page() -> Vec<Component> {
             "#0c6d4c",
         ));
     } else if handoff::peers().is_empty() {
-        page.push(Component::text(
-            locale::t("devices-empty"),
-            Style {
-                font_size: 14.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        page.push(Component::text(locale::t("devices-empty"), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = muted_ink();
+            __style
+        }));
     } else {
         for peer in handoff::peers() {
             let state = if peer.trusted {
@@ -7109,19 +7083,16 @@ fn settings_devices_page() -> Vec<Component> {
         }
     }
     let placeholder = locale::t("pair-paste-placeholder");
-    page.push(Component::text_input(
-        "",
-        placeholder.clone(),
-        Style {
-            min_height: Dimension::Px(touch_min()),
-            font_size: 14.0,
-            color: ink(),
-            background: Color::from_hex("#101820"),
-            border_radius: 10.0,
-            padding: Edges::xy(12.0, 8.0),
-            ..Style::default()
-        },
-    ));
+    page.push(Component::text_input("", placeholder.clone(), {
+        let mut __style = Style::default();
+        __style.set_min_height(Dimension::Px(touch_min()));
+        __style.font_size = 14.0;
+        __style.color = ink();
+        __style.background = Color::from_hex("#101820");
+        __style.set_border_radius(10.0);
+        __style.padding = Edges::xy(12.0, 8.0);
+        __style
+    }));
     let mut import = chrome_button(locale::t("pair-paste-button"), OP_PAIR_IMPORT, "#3d5570");
     import.on_click = EventAction::Invoke {
         code: OP_PAIR_IMPORT,
@@ -7135,26 +7106,22 @@ fn settings_devices_page() -> Vec<Component> {
             handoff::BannerKind::Offer => String::new(),
         };
         if !copy.is_empty() {
-            page.push(Component::text(
-                copy,
-                Style {
-                    font_size: 14.0,
-                    color: ink(),
-                    ..Style::default()
-                },
-            ));
+            page.push(Component::text(copy, {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = ink();
+                __style
+            }));
         }
     }
     let notice = handoff::notice();
     if !notice.is_empty() && notice != "handoff-sending" && notice != "handoff-no-answer" {
-        page.push(Component::text(
-            handoff_notice_text(&notice),
-            Style {
-                font_size: 13.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        page.push(Component::text(handoff_notice_text(&notice), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = muted_ink();
+            __style
+        }));
     }
     page
 }
@@ -7183,12 +7150,13 @@ fn banner_anchor() -> (f32, f32, f32) {
 
 fn handoff_strip(children: Vec<Component>, width: f32) -> Component {
     let narrow = narrow_sheet();
-    let style = Style {
-        width: Dimension::Px(width),
-        max_width: Dimension::Px(width),
-        min_width: Dimension::Px(0.0),
-        box_sizing: BoxSizing::BorderBox,
-        padding: if narrow {
+    let style = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(width);
+        __style.set_max_width(Dimension::Px(width));
+        __style.set_min_width(Dimension::Px(0.0));
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style.padding = if narrow {
             Edges {
                 top: safe_edge(12.0, SafeAreaEdge::Top),
                 right: safe_edge(16.0, SafeAreaEdge::Right),
@@ -7197,18 +7165,18 @@ fn handoff_strip(children: Vec<Component>, width: f32) -> Component {
             }
         } else {
             Edges::xy(14.0, 10.0)
-        },
-        gap: 12.0,
-        align_items: if narrow {
+        };
+        __style.set_gap(12.0);
+        __style.set_align_items(if narrow {
             AlignItems::Stretch
         } else {
             AlignItems::Center
-        },
-        background: Color::from_hex("#1c2631"),
-        border_radius: if narrow { 0.0 } else { 12.0 },
-        border_width: if narrow { 0.0 } else { 1.0 },
-        border_color: Color::rgba(244, 241, 234, 31),
-        ..Style::default()
+        });
+        __style.background = Color::from_hex("#1c2631");
+        __style.set_border_radius(if narrow { 0.0 } else { 12.0 });
+        __style.set_border_width(if narrow { 0.0 } else { 1.0 });
+        __style.set_border_color(Color::rgba(244, 241, 234, 31));
+        __style
     };
     let mut strip = if narrow {
         Component::column(style, children)
@@ -7225,32 +7193,26 @@ fn build_handoff_banner() -> Component {
     let (copy, buttons) = match kind {
         handoff::BannerKind::Offer => (
             vec![
-                Component::text(
-                    locale::t("handoff-title"),
-                    Style {
-                        font_size: 15.0,
-                        font_weight: 700,
-                        color: ink(),
-                        ..Style::default()
-                    },
-                ),
-                Component::text(
-                    locale::t("handoff-detail"),
-                    Style {
-                        font_size: 12.0,
-                        color: muted_ink(),
-                        ..Style::default()
-                    },
-                ),
-                Component::text(
-                    locale::t(handoff::offer_link().message_id()),
-                    Style {
-                        font_size: 12.0,
-                        font_weight: 650,
-                        color: Color::from_hex("#f0d7b4"),
-                        ..Style::default()
-                    },
-                ),
+                Component::text(locale::t("handoff-title"), {
+                    let mut __style = Style::default();
+                    __style.font_size = 15.0;
+                    __style.font_weight = 700;
+                    __style.color = ink();
+                    __style
+                }),
+                Component::text(locale::t("handoff-detail"), {
+                    let mut __style = Style::default();
+                    __style.font_size = 12.0;
+                    __style.color = muted_ink();
+                    __style
+                }),
+                Component::text(locale::t(handoff::offer_link().message_id()), {
+                    let mut __style = Style::default();
+                    __style.font_size = 12.0;
+                    __style.font_weight = 650;
+                    __style.color = Color::from_hex("#f0d7b4");
+                    __style
+                }),
             ],
             vec![
                 chrome_button(locale::t("handoff-later"), OP_HANDOFF_LATER, "#3d5570"),
@@ -7258,14 +7220,12 @@ fn build_handoff_banner() -> Component {
             ],
         ),
         handoff::BannerKind::Sending => (
-            vec![Component::text(
-                locale::t("handoff-sending"),
-                Style {
-                    font_size: 14.0,
-                    color: ink(),
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text(locale::t("handoff-sending"), {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = ink();
+                __style
+            })],
             vec![chrome_button(
                 locale::t("handoff-cancel"),
                 OP_HANDOFF_CANCEL,
@@ -7273,14 +7233,12 @@ fn build_handoff_banner() -> Component {
             )],
         ),
         handoff::BannerKind::NoAnswer => (
-            vec![Component::text(
-                handoff_notice_text("handoff-no-answer"),
-                Style {
-                    font_size: 14.0,
-                    color: ink(),
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text(handoff_notice_text("handoff-no-answer"), {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = ink();
+                __style
+            })],
             vec![chrome_button(
                 locale::t("handoff-later"),
                 OP_HANDOFF_LATER,
@@ -7292,11 +7250,12 @@ fn build_handoff_banner() -> Component {
         sheet_actions(buttons)
     } else {
         Component::row(
-            Style {
-                gap: 8.0,
-                flex_shrink: 0.0,
-                align_items: AlignItems::Center,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.set_flex_shrink(0.0);
+                __style.set_align_items(AlignItems::Center);
+                __style
             },
             buttons,
         )
@@ -7304,12 +7263,13 @@ fn build_handoff_banner() -> Component {
     let mut strip = handoff_strip(
         vec![
             Component::column(
-                Style {
-                    flex_grow: 1.0,
-                    gap: 2.0,
-                    width: Dimension::Percent(100.0),
-                    min_width: Dimension::Px(0.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_gap(2.0);
+                    __style.width = Dimension::Percent(100.0);
+                    __style.set_min_width(Dimension::Px(0.0));
+                    __style
                 },
                 copy,
             ),
@@ -7318,9 +7278,9 @@ fn build_handoff_banner() -> Component {
         width,
     );
     strip.style.position = Position::Absolute;
-    strip.style.left = Dimension::Px(left);
-    strip.style.top = Dimension::Px(top);
-    strip.style.z_index = CHROME_Z + 1;
+    strip.style.set_left(Dimension::Px(left));
+    strip.style.set_top(Dimension::Px(top));
+    strip.style.set_z_index(CHROME_Z + 1);
     strip
 }
 
@@ -7333,23 +7293,19 @@ fn build_sync_sheet() -> Component {
         handoff::SyncSurface::Clipboard => ("sync-clipboard-title", "sync-clipboard-detail"),
     };
     let mut card = dialog_shell(vec![
-        Component::text(
-            locale::t(title),
-            Style {
-                font_size: 18.0,
-                font_weight: 700,
-                color: ink(),
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            locale::t(detail),
-            Style {
-                font_size: 13.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t(title), {
+            let mut __style = Style::default();
+            __style.font_size = 18.0;
+            __style.font_weight = 700;
+            __style.color = ink();
+            __style
+        }),
+        Component::text(locale::t(detail), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = muted_ink();
+            __style
+        }),
         sheet_actions(vec![
             sheet_button(locale::t("sync-ask-skip"), OP_SYNC_SKIP, SheetKind::Danger),
             sheet_button(
@@ -7369,12 +7325,13 @@ fn clip_sheet_rows() -> Vec<Component> {
     };
     let row = |side: &handoff::ClipSide, code: u8| {
         Component::column(
-            Style {
-                gap: 4.0,
-                padding: Edges::all(10.0),
-                border_radius: 12.0,
-                background: Color::rgba(244, 241, 234, 10),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(4.0);
+                __style.padding = Edges::all(10.0);
+                __style.set_border_radius(12.0);
+                __style.background = Color::rgba(244, 241, 234, 10);
+                __style
             },
             vec![
                 Component::text(
@@ -7382,43 +7339,38 @@ fn clip_sheet_rows() -> Vec<Component> {
                         "clip-conflict-row",
                         &[("device", &side.device), ("when", &clip_clock(side.unix))],
                     ),
-                    Style {
-                        font_size: 13.0,
-                        font_weight: 650,
-                        color: ink(),
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.font_weight = 650;
+                        __style.color = ink();
+                        __style
                     },
                 ),
-                Component::text(
-                    side.text.clone(),
-                    Style {
-                        font_size: 13.0,
-                        color: muted_ink(),
-                        ..Style::default()
-                    },
-                ),
+                Component::text(side.text.clone(), {
+                    let mut __style = Style::default();
+                    __style.font_size = 13.0;
+                    __style.color = muted_ink();
+                    __style
+                }),
                 chrome_button(locale::t("clip-use"), code, "#0c6d4c"),
             ],
         )
     };
     vec![
-        Component::text(
-            locale::t("clip-conflict-title"),
-            Style {
-                font_size: 16.0,
-                font_weight: 700,
-                color: Color::from_hex("#f0d7b4"),
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            locale::t("clip-conflict-detail"),
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t("clip-conflict-title"), {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#f0d7b4");
+            __style
+        }),
+        Component::text(locale::t("clip-conflict-detail"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_ink();
+            __style
+        }),
         row(&local, OP_CLIP_MINE),
         row(&remote, OP_CLIP_THEIRS),
     ]
@@ -7433,43 +7385,47 @@ fn build_clip_dock() -> Component {
         420.0_f32.min((width - 24.0).max(280.0))
     };
     let mut card = Component::column(
-        Style {
-            width: Dimension::Px(dock_w),
-            max_width: Dimension::Px(dock_w),
-            min_width: Dimension::Px(0.0),
-            box_sizing: BoxSizing::BorderBox,
-            padding: if narrow {
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(dock_w);
+            __style.set_max_width(Dimension::Px(dock_w));
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = if narrow {
                 sheet_padding(16.0)
             } else {
                 Edges::all(14.0)
-            },
-            gap: 8.0,
-            background: Color::from_hex("#1c2631"),
-            border_radius: if narrow { 22.0 } else { 16.0 },
-            border_width: if narrow { 0.0 } else { 1.0 },
-            border_color: Color::rgba(244, 241, 234, 31),
-            overflow: Overflow::Auto,
-            ..Style::default()
+            };
+            __style.set_gap(8.0);
+            __style.background = Color::from_hex("#1c2631");
+            __style.set_border_radius(if narrow { 22.0 } else { 16.0 });
+            __style.set_border_width(if narrow { 0.0 } else { 1.0 });
+            __style.set_border_color(Color::rgba(244, 241, 234, 31));
+            __style.set_overflow(Overflow::Auto);
+            __style
         },
         clip_sheet_rows(),
     );
     if narrow {
-        card.style.border_top_left_radius = Some(22.0);
-        card.style.border_top_right_radius = Some(22.0);
-        card.style.border_bottom_left_radius = Some(0.0);
-        card.style.border_bottom_right_radius = Some(0.0);
+        card.style.set_border_top_left_radius(Some(22.0));
+        card.style.set_border_top_right_radius(Some(22.0));
+        card.style.set_border_bottom_left_radius(Some(0.0));
+        card.style.set_border_bottom_right_radius(Some(0.0));
     }
     fit_sheet_text(&mut card);
     card.style.position = Position::Absolute;
-    card.style.left = Dimension::Px(if narrow {
+    card.style.set_left(Dimension::Px(if narrow {
         0.0
     } else {
         ((width - dock_w) / 2.0).max(12.0)
-    });
-    card.style.bottom = Dimension::Px(if narrow { 0.0 } else { 24.0 });
-    card.style.top = Dimension::Auto;
-    card.style.z_index = CHROME_Z + 1;
-    card.style.max_height = Dimension::Px((height * if narrow { 0.72 } else { 0.42 }).max(160.0));
+    }));
+    card.style
+        .set_bottom(Dimension::Px(if narrow { 0.0 } else { 24.0 }));
+    card.style.set_top(Dimension::Auto);
+    card.style.set_z_index(CHROME_Z + 1);
+    card.style.set_max_height(Dimension::Px(
+        (height * if narrow { 0.72 } else { 0.42 }).max(160.0),
+    ));
     card
 }
 
@@ -7482,53 +7438,54 @@ fn build_handoff_notice() -> Component {
     } else {
         420.0_f32.min((width - 24.0).max(240.0))
     };
-    let copy = Component::text(
-        locale::t_args("handoff-incoming", &[("name", &from)]),
-        Style {
-            flex_grow: 1.0,
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            word_break: WordBreak::BreakWord,
-            font_size: 14.0,
-            font_weight: 650,
-            color: ink(),
-            ..Style::default()
-        },
-    );
+    let copy = Component::text(locale::t_args("handoff-incoming", &[("name", &from)]), {
+        let mut __style = Style::default();
+        __style.set_flex_grow(1.0);
+        __style.set_min_width(Dimension::Px(0.0));
+        __style.set_max_width(Dimension::Percent(100.0));
+        __style.set_word_break(WordBreak::BreakWord);
+        __style.font_size = 14.0;
+        __style.font_weight = 650;
+        __style.color = ink();
+        __style
+    });
     let mut reveal = chrome_button(locale::t("handoff-reveal"), OP_HANDOFF_REVEAL, "#0c6d4c");
     let body = if narrow {
         reveal.style.width = Dimension::Percent(100.0);
-        reveal.style.min_width = Dimension::Px(0.0);
-        reveal.style.flex_grow = 0.0;
+        reveal.style.set_min_width(Dimension::Px(0.0));
+        reveal.style.set_flex_grow(0.0);
         Component::column(
-            Style {
-                gap: 12.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                align_items: AlignItems::Stretch,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(12.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_align_items(AlignItems::Stretch);
+                __style
             },
             vec![copy, reveal],
         )
     } else {
         Component::row(
-            Style {
-                gap: 12.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                align_items: AlignItems::Center,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(12.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_align_items(AlignItems::Center);
+                __style
             },
             vec![copy, reveal],
         )
     };
     let mut card = Component::column(
-        Style {
-            width: Dimension::Px(card_w),
-            max_width: Dimension::Px(card_w),
-            min_width: Dimension::Px(0.0),
-            box_sizing: BoxSizing::BorderBox,
-            padding: if narrow {
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(card_w);
+            __style.set_max_width(Dimension::Px(card_w));
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = if narrow {
                 Edges {
                     top: safe_edge(12.0, SafeAreaEdge::Top),
                     right: safe_edge(16.0, SafeAreaEdge::Right),
@@ -7537,60 +7494,57 @@ fn build_handoff_notice() -> Component {
                 }
             } else {
                 Edges::xy(14.0, 12.0)
-            },
-            gap: 12.0,
-            background: Color::from_hex("#1c2631"),
-            border_radius: if narrow { 0.0 } else { 16.0 },
-            border_width: if narrow { 0.0 } else { 1.0 },
-            border_color: Color::rgba(240, 215, 180, 90),
-            ..Style::default()
+            };
+            __style.set_gap(12.0);
+            __style.background = Color::from_hex("#1c2631");
+            __style.set_border_radius(if narrow { 0.0 } else { 16.0 });
+            __style.set_border_width(if narrow { 0.0 } else { 1.0 });
+            __style.set_border_color(Color::rgba(240, 215, 180, 90));
+            __style
         },
         vec![body],
     );
     fit_sheet_text(&mut card);
     card.style.position = Position::Absolute;
-    card.style.left = Dimension::Px(if narrow { 0.0 } else { 12.0 });
-    card.style.top = Dimension::Px(if narrow { 0.0 } else { 12.0 });
-    card.style.z_index = CHROME_Z + 1;
+    card.style
+        .set_left(Dimension::Px(if narrow { 0.0 } else { 12.0 }));
+    card.style
+        .set_top(Dimension::Px(if narrow { 0.0 } else { 12.0 }));
+    card.style.set_z_index(CHROME_Z + 1);
     card
 }
 
 fn handoff_page_body(from: &str, path: &str, draft: &str) -> Vec<Component> {
     let mut rows = vec![
-        Component::text(
-            locale::t_args("handoff-from", &[("name", from)]),
-            Style {
-                font_size: 22.0,
-                font_weight: 700,
-                color: ink(),
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            path.to_string(),
-            Style {
-                font_size: 14.0,
-                color: ink(),
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            draft.to_string(),
-            Style {
-                font_size: 14.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ),
+        Component::text(locale::t_args("handoff-from", &[("name", from)]), {
+            let mut __style = Style::default();
+            __style.font_size = 22.0;
+            __style.font_weight = 700;
+            __style.color = ink();
+            __style
+        }),
+        Component::text(path.to_string(), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = ink();
+            __style
+        }),
+        Component::text(draft.to_string(), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = muted_ink();
+            __style
+        }),
         Component::text(
             locale::t_args(
                 "handoff-l2-still-off",
                 &[("here", &handoff::local_name()), ("there", from)],
             ),
-            Style {
-                font_size: 13.0,
-                color: muted_ink(),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.font_size = 13.0;
+                __style.color = muted_ink();
+                __style
             },
         ),
         sheet_actions(vec![
@@ -7600,13 +7554,14 @@ fn handoff_page_body(from: &str, path: &str, draft: &str) -> Vec<Component> {
     ];
     if handoff::clip_conflict().is_some() {
         rows.push(Component::column(
-            Style {
-                gap: 8.0,
-                margin: Edges {
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.margin = Edges {
                     top: Spacing::Px(8.0),
                     ..Edges::ZERO
-                },
-                ..Style::default()
+                };
+                __style
             },
             clip_sheet_rows(),
         ));
@@ -7622,61 +7577,60 @@ fn build_handoff_incoming() -> Component {
     let (width, height) = state::shell_viewport();
     let phone = posture() == Posture::Phone;
     let mut card = Component::column(
-        Style {
-            padding: if phone {
+        {
+            let mut __style = Style::default();
+            __style.padding = if phone {
                 sheet_padding(20.0)
             } else {
                 Edges::all(16.0)
-            },
-            gap: 12.0,
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            box_sizing: BoxSizing::BorderBox,
-            background: Color::from_hex("#1c2631"),
-            border_radius: if phone { 0.0 } else { 16.0 },
-            overflow: Overflow::Auto,
-            ..Style::default()
+            };
+            __style.set_gap(12.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.background = Color::from_hex("#1c2631");
+            __style.set_border_radius(if phone { 0.0 } else { 16.0 });
+            __style.set_overflow(Overflow::Auto);
+            __style
         },
         handoff_page_body(&from, &path, &draft),
     );
     fit_sheet_text(&mut card);
     card.style.position = Position::Absolute;
-    card.style.z_index = CHROME_Z + 1;
+    card.style.set_z_index(CHROME_Z + 1);
     if phone {
-        card.style.left = Dimension::Px(0.0);
-        card.style.top = Dimension::Px(0.0);
+        card.style.set_left(Dimension::Px(0.0));
+        card.style.set_top(Dimension::Px(0.0));
         card.style.width = Dimension::Px(width);
-        card.style.max_width = Dimension::Px(width);
+        card.style.set_max_width(Dimension::Px(width));
         card.style.height = Dimension::Px(height);
     } else {
         let card_w = 440.0_f32.min((width - 32.0).max(280.0));
-        card.style.left = Dimension::Px(((width - card_w) / 2.0).max(16.0));
-        card.style.top = Dimension::Px(72.0);
+        card.style
+            .set_left(Dimension::Px(((width - card_w) / 2.0).max(16.0)));
+        card.style.set_top(Dimension::Px(72.0));
         card.style.width = Dimension::Px(card_w);
-        card.style.max_height = Dimension::Px((height - 120.0).max(280.0));
+        card.style
+            .set_max_height(Dimension::Px((height - 120.0).max(280.0)));
     }
     card
 }
 
 fn settings_heading(title: &str, detail: &str) -> Vec<Component> {
     vec![
-        Component::text(
-            title,
-            Style {
-                font_size: 18.0,
-                color: Color::from_hex("#f4f7fb"),
-                font_weight: 700,
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            detail,
-            Style {
-                font_size: 13.0,
-                color: Color::from_hex("#d5dee8"),
-                ..Style::default()
-            },
-        ),
+        Component::text(title, {
+            let mut __style = Style::default();
+            __style.font_size = 18.0;
+            __style.color = Color::from_hex("#f4f7fb");
+            __style.font_weight = 700;
+            __style
+        }),
+        Component::text(detail, {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style
+        }),
     ]
 }
 
@@ -7686,14 +7640,12 @@ fn settings_lexicon_page() -> Vec<Component> {
         &locale::t("settings-lexicon-detail"),
     );
     if !lexicon::unlocked() {
-        rows.push(Component::text(
-            locale::t("lexicon-locked"),
-            Style {
-                font_size: 14.0,
-                color: Color::from_hex("#d5dee8"),
-                ..Style::default()
-            },
-        ));
+        rows.push(Component::text(locale::t("lexicon-locked"), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style
+        }));
         return rows;
     }
     rows.extend(lexicon_entry_rows());
@@ -7737,31 +7689,36 @@ fn settings_lexicon_page() -> Vec<Component> {
 }
 
 fn lexicon_pair(mut left: Component, mut right: Component) -> Component {
-    left.style.flex_grow = if narrow_sheet() { 0.0 } else { 1.0 };
-    right.style.flex_grow = if narrow_sheet() { 0.0 } else { 1.0 };
+    left.style
+        .set_flex_grow(if narrow_sheet() { 0.0 } else { 1.0 });
+    right
+        .style
+        .set_flex_grow(if narrow_sheet() { 0.0 } else { 1.0 });
     if narrow_sheet() {
         left.style.width = Dimension::Percent(100.0);
         right.style.width = Dimension::Percent(100.0);
-        left.style.min_width = Dimension::Px(0.0);
-        right.style.min_width = Dimension::Px(0.0);
+        left.style.set_min_width(Dimension::Px(0.0));
+        right.style.set_min_width(Dimension::Px(0.0));
         return Component::column(
-            Style {
-                gap: 8.0,
-                width: Dimension::Percent(100.0),
-                min_width: Dimension::Px(0.0),
-                align_items: AlignItems::Stretch,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.width = Dimension::Percent(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_align_items(AlignItems::Stretch);
+                __style
             },
             vec![left, right],
         );
     }
     Component::row(
-        Style {
-            gap: 8.0,
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            align_items: AlignItems::Center,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(8.0);
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_align_items(AlignItems::Center);
+            __style
         },
         vec![left, right],
     )
@@ -7770,14 +7727,12 @@ fn lexicon_pair(mut left: Component, mut right: Component) -> Component {
 fn lexicon_entry_rows() -> Vec<Component> {
     let entries = lexicon::entries();
     if entries.is_empty() {
-        return vec![Component::text(
-            locale::t("lexicon-empty"),
-            Style {
-                font_size: 14.0,
-                color: Color::from_hex("#d5dee8"),
-                ..Style::default()
-            },
-        )];
+        return vec![Component::text(locale::t("lexicon-empty"), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style
+        })];
     }
     entries
         .iter()
@@ -7799,38 +7754,37 @@ fn lexicon_entry_rows() -> Vec<Component> {
                     ],
                 )
             };
-            Component::text(
-                line,
-                Style {
-                    font_size: 14.0,
-                    color: Color::from_hex("#f4f7fb"),
-                    ..Style::default()
-                },
-            )
+            Component::text(line, {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = Color::from_hex("#f4f7fb");
+                __style
+            })
         })
         .collect()
 }
 
 fn lexicon_draft_field() -> Component {
-    let mut style = Style {
-        font_size: 13.0,
-        color: ink_token(),
-        background: Color::rgba(244, 241, 234, 18),
-        border_radius: 10.0,
-        border_width: 1.0,
-        border_color: Color::rgba(244, 241, 234, 31),
-        padding: Edges::xy(10.0, 6.0),
-        min_height: Dimension::Px(if state::pointer_is_coarse() {
+    let mut style = {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = ink_token();
+        __style.background = Color::rgba(244, 241, 234, 18);
+        __style.set_border_radius(10.0);
+        __style.set_border_width(1.0);
+        __style.set_border_color(Color::rgba(244, 241, 234, 31));
+        __style.padding = Edges::xy(10.0, 6.0);
+        __style.set_min_height(Dimension::Px(if state::pointer_is_coarse() {
             48.0
         } else {
             32.0
-        }),
-        ..Style::default()
+        }));
+        __style
     };
-    style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+    style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
         "--w3cos-ime".to_string(),
         "text".to_string(),
-    )]));
+    )])));
     note_preedit(&mut style, "text");
     Component::text_input(
         state::get_signal_text(LEXICON_DRAFT_SIGNAL),
@@ -7897,50 +7851,48 @@ fn locale_choice(tag: &str, pending: &str) -> Component {
         OP_LOCALE_ZH
     };
     let mut name_button = nav_button(&name, current, code);
-    name_button.style.flex_grow = 1.0;
+    name_button.style.set_flex_grow(1.0);
     name_button.style.width = Dimension::Auto;
     let tag_label = if tag == "en" {
         locale::t("locale-tag-en")
     } else {
         locale::t("locale-tag-zh")
     };
-    let mut side = vec![Component::text(
-        tag_label,
-        Style {
-            font_size: 12.0,
-            color: muted_ink(),
-            flex_shrink: 0.0,
-            ..Style::default()
-        },
-    )];
+    let mut side = vec![Component::text(tag_label, {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = muted_ink();
+        __style.set_flex_shrink(0.0);
+        __style
+    })];
     if pending == tag {
-        side.push(Component::text(
-            locale::t("locale-pending"),
-            Style {
-                font_size: 12.0,
-                font_weight: 700,
-                color: Color::from_hex("#f0d7b4"),
-                flex_shrink: 0.0,
-                ..Style::default()
-            },
-        ));
+        side.push(Component::text(locale::t("locale-pending"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#f0d7b4");
+            __style.set_flex_shrink(0.0);
+            __style
+        }));
     }
     Component::row(
-        Style {
-            min_height: Dimension::Px(48.0),
-            gap: 8.0,
-            align_items: AlignItems::Center,
-            width: Dimension::Percent(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_min_height(Dimension::Px(48.0));
+            __style.set_gap(8.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.width = Dimension::Percent(100.0);
+            __style
         },
         vec![
             name_button,
             Component::row(
-                Style {
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    flex_shrink: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_flex_shrink(0.0);
+                    __style
                 },
                 side,
             ),
@@ -7991,11 +7943,12 @@ fn settings_identity_page() -> Vec<Component> {
         } else {
             locale::t("passkey-unregistered")
         },
-        Style {
-            font_size: 14.0,
-            font_weight: 650,
-            color: Color::from_hex("#ffe08a"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = 650;
+            __style.color = Color::from_hex("#ffe08a");
+            __style
         },
     ));
     rows.push(chrome_button(
@@ -8019,15 +7972,13 @@ fn settings_identity_page() -> Vec<Component> {
         rows.push(chrome_button(locale::t("lock"), OP_LOCK, "#3d5570"));
     }
     rows.push(settings_row(&locale::t("settings-storage"), &storage_label));
-    rows.push(Component::text(
-        locale::t("chain-rpc-label"),
-        Style {
-            font_size: 14.0,
-            font_weight: 650,
-            color: Color::from_hex("#f4f7fb"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("chain-rpc-label"), {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.font_weight = 650;
+        __style.color = Color::from_hex("#f4f7fb");
+        __style
+    }));
     rows.push(chain_rpc_field());
     let mut save_rpc = chrome_button(locale::t("chain-rpc-save"), OP_CHAIN_SAVE, "#3d5570");
     save_rpc.on_click = EventAction::Invoke {
@@ -8055,38 +8006,40 @@ fn chain_rpc_field() -> Component {
     Component::text_input(
         state::get_signal_text(CHAIN_RPC_SIGNAL),
         locale::t("chain-rpc-placeholder"),
-        Style {
-            width: Dimension::Percent(100.0),
-            font_size: 15.0,
-            color: Color::from_hex("#1a2836"),
-            background: Color::from_hex("#f4f7fb"),
-            border_radius: 10.0,
-            padding: Edges::xy(12.0, if coarse { 12.0 } else { 8.0 }),
-            min_height: Dimension::Px(if coarse { 48.0 } else { 36.0 }),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Percent(100.0);
+            __style.font_size = 15.0;
+            __style.color = Color::from_hex("#1a2836");
+            __style.background = Color::from_hex("#f4f7fb");
+            __style.set_border_radius(10.0);
+            __style.padding = Edges::xy(12.0, if coarse { 12.0 } else { 8.0 });
+            __style.set_min_height(Dimension::Px(if coarse { 48.0 } else { 36.0 }));
+            __style
         },
     )
 }
 
 fn sign_message_field() -> Component {
     let coarse = state::pointer_is_coarse();
-    let mut style = Style {
-        width: Dimension::Percent(100.0),
-        font_size: 15.0,
-        color: Color::from_hex("#1a2836"),
-        background: Color::from_hex("#f4f7fb"),
-        border_radius: 10.0,
-        padding: Edges::xy(12.0, if coarse { 12.0 } else { 8.0 }),
-        min_height: Dimension::Px(if coarse { 48.0 } else { 36.0 }),
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Percent(100.0);
+        __style.font_size = 15.0;
+        __style.color = Color::from_hex("#1a2836");
+        __style.background = Color::from_hex("#f4f7fb");
+        __style.set_border_radius(10.0);
+        __style.padding = Edges::xy(12.0, if coarse { 12.0 } else { 8.0 });
+        __style.set_min_height(Dimension::Px(if coarse { 48.0 } else { 36.0 }));
+        __style
     };
-    style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
+    style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
         (
             "--w3cos-intent-submit".to_string(),
             OP_SIGN_PROPOSE.to_string(),
         ),
         ("--w3cos-ime".to_string(), "sign".to_string()),
-    ]));
+    ])));
     note_preedit(&mut style, "sign");
     Component::text_input(
         state::get_signal_text(SIGN_MESSAGE_SIGNAL),
@@ -8113,14 +8066,12 @@ fn settings_agent_page() -> Vec<Component> {
         shared,
         if shared { OP_REVOKE } else { OP_RESTORE },
     ));
-    rows.push(Component::text(
-        locale::t("settings-context-note"),
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#d5dee8"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("settings-context-note"), {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#d5dee8");
+        __style
+    }));
     rows.push(settings_row(&locale::t("perm-bridge"), &bridge));
     rows.push(settings_row(
         &locale::t("perm-shell"),
@@ -8179,26 +8130,22 @@ fn settings_l2_page() -> Vec<Component> {
         in_process,
         OP_INFER_BACKEND,
     ));
-    rows.push(Component::text(
-        locale::t("infer-backend-detail"),
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#d5dee8"),
-            ..Style::default()
-        },
-    ));
+    rows.push(Component::text(locale::t("infer-backend-detail"), {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#d5dee8");
+        __style
+    }));
     if w3cos_ai_bridge::infer::requested_backend()
         == w3cos_ai_bridge::infer::InferBackendKind::InProcess
         && !w3cos_ai_bridge::infer::in_process_compiled()
     {
-        rows.push(Component::text(
-            locale::t("infer-backend-unavailable"),
-            Style {
-                font_size: 13.0,
-                color: Color::from_hex("#ffe08a"),
-                ..Style::default()
-            },
-        ));
+        rows.push(Component::text(locale::t("infer-backend-unavailable"), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#ffe08a");
+            __style
+        }));
     }
     rows.push(chrome_button(
         if on {
@@ -8223,49 +8170,46 @@ fn infer_backend_label() -> String {
 }
 
 fn settings_row(label: &str, value: &str) -> Component {
-    let label = Component::text(
-        label,
-        Style {
-            font_size: 14.0,
-            color: Color::from_hex("#f4f7fb"),
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            word_break: WordBreak::BreakWord,
-            ..Style::default()
-        },
-    );
-    let value = Component::text(
-        value,
-        Style {
-            font_size: 14.0,
-            color: Color::from_hex("#ffe08a"),
-            flex_shrink: 1.0,
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            word_break: WordBreak::BreakWord,
-            ..Style::default()
-        },
-    );
+    let label = Component::text(label, {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.color = Color::from_hex("#f4f7fb");
+        __style.set_min_width(Dimension::Px(0.0));
+        __style.set_max_width(Dimension::Percent(100.0));
+        __style.set_word_break(WordBreak::BreakWord);
+        __style
+    });
+    let value = Component::text(value, {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.color = Color::from_hex("#ffe08a");
+        __style.set_flex_shrink(1.0);
+        __style.set_min_width(Dimension::Px(0.0));
+        __style.set_max_width(Dimension::Percent(100.0));
+        __style.set_word_break(WordBreak::BreakWord);
+        __style
+    });
     let narrow = narrow_sheet();
-    let style = Style {
-        padding: Edges::all(14.0),
-        background: Color::from_hex("#31475e"),
-        border_radius: 8.0,
-        width: Dimension::Percent(100.0),
-        min_width: Dimension::Px(0.0),
-        box_sizing: BoxSizing::BorderBox,
-        justify_content: if narrow {
+    let style = {
+        let mut __style = Style::default();
+        __style.padding = Edges::all(14.0);
+        __style.background = Color::from_hex("#31475e");
+        __style.set_border_radius(8.0);
+        __style.width = Dimension::Percent(100.0);
+        __style.set_min_width(Dimension::Px(0.0));
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style.set_justify_content(if narrow {
             JustifyContent::FlexStart
         } else {
             JustifyContent::SpaceBetween
-        },
-        align_items: if narrow {
+        });
+        __style.set_align_items(if narrow {
             AlignItems::Stretch
         } else {
             AlignItems::Center
-        },
-        gap: if narrow { 4.0 } else { 12.0 },
-        ..Style::default()
+        });
+        __style.set_gap(if narrow { 4.0 } else { 12.0 });
+        __style
     };
     if narrow {
         Component::column(style, vec![label, value])
@@ -8298,43 +8242,38 @@ fn build_task_center() -> Component {
     };
     let mut body = vec![
         Component::row(
-            Style {
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                gap: 8.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_align_items(AlignItems::Center);
+                __style.set_justify_content(JustifyContent::SpaceBetween);
+                __style.set_gap(8.0);
+                __style
             },
             vec![
-                Component::text(
-                    locale::t("tasks-title"),
-                    Style {
-                        font_size: 16.0,
-                        font_weight: 700,
-                        color: ink(),
-                        flex_grow: 1.0,
-                        ..Style::default()
-                    },
-                ),
+                Component::text(locale::t("tasks-title"), {
+                    let mut __style = Style::default();
+                    __style.font_size = 16.0;
+                    __style.font_weight = 700;
+                    __style.color = ink();
+                    __style.set_flex_grow(1.0);
+                    __style
+                }),
                 chrome_button(locale::t("tasks-hide"), OP_TOGGLE_TASKS, "#3d5570"),
             ],
         ),
-        Component::text(
-            planner_subtitle(),
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ),
-        Component::text(
-            status,
-            Style {
-                font_size: 13.0,
-                font_weight: 700,
-                color: Color::from_hex(status_color),
-                ..Style::default()
-            },
-        ),
+        Component::text(planner_subtitle(), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_ink();
+            __style
+        }),
+        Component::text(status, {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex(status_color);
+            __style
+        }),
         Component::text(
             {
                 let subject_owned = state::get_signal_text(SUBJECT_SIGNAL);
@@ -8360,38 +8299,35 @@ fn build_task_center() -> Component {
                     )
                 }
             },
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = muted_ink();
+                __style
             },
         ),
     ];
     if !unlocked {
-        body.push(Component::text(
-            locale::t("locked-hint"),
-            Style {
-                font_size: 13.0,
-                font_weight: 700,
-                color: Color::from_hex("#ffe08a"),
-                ..Style::default()
-            },
-        ));
+        body.push(Component::text(locale::t("locked-hint"), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.font_weight = 700;
+            __style.color = Color::from_hex("#ffe08a");
+            __style
+        }));
     }
     if unlocked {
         body.push(chrome_button(locale::t("lock"), OP_LOCK, "#3d5570"));
     }
     let steps = state::get_signal_text(STEPS_SIGNAL);
     if !steps.is_empty() {
-        body.push(Component::text(
-            locale::t("steps"),
-            Style {
-                font_size: 14.0,
-                font_weight: 700,
-                color: ink(),
-                ..Style::default()
-            },
-        ));
+        body.push(Component::text(locale::t("steps"), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = 700;
+            __style.color = ink();
+            __style
+        }));
         for line in steps
             .lines()
             .rev()
@@ -8400,25 +8336,21 @@ fn build_task_center() -> Component {
             .into_iter()
             .rev()
         {
-            body.push(Component::text(
-                line,
-                Style {
-                    font_size: 12.0,
-                    color: ink(),
-                    ..Style::default()
-                },
-            ));
+            body.push(Component::text(line, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = ink();
+                __style
+            }));
         }
     }
-    body.push(Component::text(
-        locale::t("receipts"),
-        Style {
-            font_size: 14.0,
-            font_weight: 700,
-            color: ink(),
-            ..Style::default()
-        },
-    ));
+    body.push(Component::text(locale::t("receipts"), {
+        let mut __style = Style::default();
+        __style.font_size = 14.0;
+        __style.font_weight = 700;
+        __style.color = ink();
+        __style
+    }));
     body.push(chrome_button(
         locale::t("ledger"),
         OP_TOGGLE_RECEIPTS,
@@ -8426,42 +8358,39 @@ fn build_task_center() -> Component {
     ));
     let log = state::get_signal_text(RECEIPT_SIGNAL);
     if log.is_empty() || log == "No receipts yet." {
-        body.push(Component::text(
-            locale::t("no-receipts"),
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        body.push(Component::text(locale::t("no-receipts"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_ink();
+            __style
+        }));
     } else {
         for line in log.lines().take(8) {
-            body.push(Component::text(
-                present_receipt(line),
-                Style {
-                    font_size: 12.0,
-                    color: ink(),
-                    ..Style::default()
-                },
-            ));
+            body.push(Component::text(present_receipt(line), {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = ink();
+                __style
+            }));
         }
     }
     if phase == 1 || phase == 3 {
         body.push(chrome_button(locale::t("stop"), OP_CANCEL, "#a33b45"));
     }
     let mut panel = Component::column(
-        Style {
-            width: Dimension::Percent(100.0),
-            max_width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            flex_shrink: 1.0,
-            min_height: Dimension::Px(0.0),
-            box_sizing: BoxSizing::BorderBox,
-            overflow: Overflow::Auto,
-            padding: Edges::all(14.0),
-            gap: 8.0,
-            background: Color::from_hex("#1b2c3e"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Percent(100.0);
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_flex_shrink(1.0);
+            __style.set_min_height(Dimension::Px(0.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_overflow(Overflow::Auto);
+            __style.padding = Edges::all(14.0);
+            __style.set_gap(8.0);
+            __style.background = Color::from_hex("#1b2c3e");
+            __style
         },
         body,
     );
@@ -8511,19 +8440,20 @@ fn action_button(label: impl Into<String>, code: u8, kind: SheetKind) -> Compone
     let height = touch_min();
     Component::button_with_click(
         label,
-        Style {
-            background,
-            color,
-            border_width: if border.is_some() { 1.0 } else { 0.0 },
-            border_color: border.unwrap_or(Color::TRANSPARENT),
-            border_radius: 10.0,
-            font_size: 14.0,
-            font_weight: 600,
-            padding: Edges::xy(14.0, 0.0),
-            height: Dimension::Px(height),
-            min_height: Dimension::Px(height),
-            box_sizing: BoxSizing::BorderBox,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.background = background;
+            __style.color = color;
+            __style.set_border_width(if border.is_some() { 1.0 } else { 0.0 });
+            __style.set_border_color(border.unwrap_or(Color::TRANSPARENT));
+            __style.set_border_radius(10.0);
+            __style.font_size = 14.0;
+            __style.font_weight = 600;
+            __style.padding = Edges::xy(14.0, 0.0);
+            __style.height = Dimension::Px(height);
+            __style.set_min_height(Dimension::Px(height));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style
         },
         invoke(code),
     )
@@ -8541,17 +8471,18 @@ fn chrome_button(label: impl Into<String>, code: u8, background: &str) -> Compon
     let height = touch_min();
     Component::button_with_click(
         label,
-        Style {
-            background: Color::from_hex(background),
-            border_radius: 10.0,
-            font_size: 13.0,
-            font_weight: 650,
-            color: Color::WHITE,
-            padding: Edges::xy(12.0, 0.0),
-            height: Dimension::Px(height),
-            min_height: Dimension::Px(height),
-            box_sizing: BoxSizing::BorderBox,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.background = Color::from_hex(background);
+            __style.set_border_radius(10.0);
+            __style.font_size = 13.0;
+            __style.font_weight = 650;
+            __style.color = Color::WHITE;
+            __style.padding = Edges::xy(12.0, 0.0);
+            __style.height = Dimension::Px(height);
+            __style.set_min_height(Dimension::Px(height));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style
         },
         action,
     )
@@ -8563,99 +8494,93 @@ fn chrome_button(label: impl Into<String>, code: u8, background: &str) -> Compon
 
 fn build_browser_app() -> Component {
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            background: Color::from_hex("#0e0e18"),
-            gap: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.background = Color::from_hex("#0e0e18");
+            __style.set_gap(0.0);
+            __style
         },
         vec![
             app_titlebar(locale::t("app-browser"), "#f39c12", 5),
             // URL bar
             Component::row(
-                Style {
-                    height: Dimension::Px(44.0),
-                    background: Color::from_hex("#14142a"),
-                    padding: Edges::xy(12.0, 6.0),
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(44.0);
+                    __style.background = Color::from_hex("#14142a");
+                    __style.padding = Edges::xy(12.0, 6.0);
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style
                 },
                 vec![
-                    Component::button(
-                        "<",
-                        Style {
-                            font_size: 14.0,
-                            color: Color::from_hex("#808090"),
-                            background: Color::from_hex("#1e1e38"),
-                            border_radius: 6.0,
-                            padding: Edges::xy(10.0, 6.0),
-                            ..Style::default()
-                        },
-                    ),
-                    Component::button(
-                        ">",
-                        Style {
-                            font_size: 14.0,
-                            color: Color::from_hex("#808090"),
-                            background: Color::from_hex("#1e1e38"),
-                            border_radius: 6.0,
-                            padding: Edges::xy(10.0, 6.0),
-                            ..Style::default()
-                        },
-                    ),
-                    Component::button(
-                        "R",
-                        Style {
-                            font_size: 14.0,
-                            color: Color::from_hex("#808090"),
-                            background: Color::from_hex("#1e1e38"),
-                            border_radius: 6.0,
-                            padding: Edges::xy(10.0, 6.0),
-                            ..Style::default()
-                        },
-                    ),
+                    Component::button("<", {
+                        let mut __style = Style::default();
+                        __style.font_size = 14.0;
+                        __style.color = Color::from_hex("#808090");
+                        __style.background = Color::from_hex("#1e1e38");
+                        __style.set_border_radius(6.0);
+                        __style.padding = Edges::xy(10.0, 6.0);
+                        __style
+                    }),
+                    Component::button(">", {
+                        let mut __style = Style::default();
+                        __style.font_size = 14.0;
+                        __style.color = Color::from_hex("#808090");
+                        __style.background = Color::from_hex("#1e1e38");
+                        __style.set_border_radius(6.0);
+                        __style.padding = Edges::xy(10.0, 6.0);
+                        __style
+                    }),
+                    Component::button("R", {
+                        let mut __style = Style::default();
+                        __style.font_size = 14.0;
+                        __style.color = Color::from_hex("#808090");
+                        __style.background = Color::from_hex("#1e1e38");
+                        __style.set_border_radius(6.0);
+                        __style.padding = Edges::xy(10.0, 6.0);
+                        __style
+                    }),
                     Component::row(
-                        Style {
-                            flex_grow: 1.0,
-                            background: Color::from_hex("#1e1e38"),
-                            border_radius: 8.0,
-                            padding: Edges::xy(12.0, 8.0),
-                            align_items: AlignItems::Center,
-                            gap: 8.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_flex_grow(1.0);
+                            __style.background = Color::from_hex("#1e1e38");
+                            __style.set_border_radius(8.0);
+                            __style.padding = Edges::xy(12.0, 8.0);
+                            __style.set_align_items(AlignItems::Center);
+                            __style.set_gap(8.0);
+                            __style
                         },
-                        vec![Component::text(
-                            "https://w3cos.dev",
-                            Style {
-                                font_size: 13.0,
-                                color: Color::from_hex("#a0a0c0"),
-                                ..Style::default()
-                            },
-                        )],
+                        vec![Component::text("https://w3cos.dev", {
+                            let mut __style = Style::default();
+                            __style.font_size = 13.0;
+                            __style.color = Color::from_hex("#a0a0c0");
+                            __style
+                        })],
                     ),
-                    Component::button(
-                        "+",
-                        Style {
-                            font_size: 14.0,
-                            color: Color::from_hex("#808090"),
-                            background: Color::from_hex("#1e1e38"),
-                            border_radius: 6.0,
-                            padding: Edges::xy(10.0, 6.0),
-                            ..Style::default()
-                        },
-                    ),
+                    Component::button("+", {
+                        let mut __style = Style::default();
+                        __style.font_size = 14.0;
+                        __style.color = Color::from_hex("#808090");
+                        __style.background = Color::from_hex("#1e1e38");
+                        __style.set_border_radius(6.0);
+                        __style.padding = Edges::xy(10.0, 6.0);
+                        __style
+                    }),
                 ],
             ),
             // Tab bar
             Component::row(
-                Style {
-                    height: Dimension::Px(36.0),
-                    background: Color::from_hex("#12121f"),
-                    padding: Edges::xy(8.0, 4.0),
-                    gap: 4.0,
-                    align_items: AlignItems::Center,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(36.0);
+                    __style.background = Color::from_hex("#12121f");
+                    __style.padding = Edges::xy(8.0, 4.0);
+                    __style.set_gap(4.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style
                 },
                 vec![
                     browser_tab("W3C OS", true),
@@ -8665,88 +8590,79 @@ fn build_browser_app() -> Component {
             ),
             // Page content
             Component::column(
-                Style {
-                    flex_grow: 1.0,
-                    padding: Edges::all(32.0),
-                    gap: 24.0,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::Center,
-                    background: Color::from_hex("#0a0a14"),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.padding = Edges::all(32.0);
+                    __style.set_gap(24.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_justify_content(JustifyContent::Center);
+                    __style.background = Color::from_hex("#0a0a14");
+                    __style
                 },
                 vec![
-                    Component::text(
-                        "W3C OS",
-                        Style {
-                            font_size: 48.0,
-                            color: Color::from_hex("#1c8f62"),
-                            font_weight: 700,
-                            ..Style::default()
-                        },
-                    ),
-                    Component::text(
-                        locale::t("browser-tagline"),
-                        Style {
-                            font_size: 18.0,
-                            color: Color::from_hex("#a0a0c0"),
-                            ..Style::default()
-                        },
-                    ),
+                    Component::text("W3C OS", {
+                        let mut __style = Style::default();
+                        __style.font_size = 48.0;
+                        __style.color = Color::from_hex("#1c8f62");
+                        __style.font_weight = 700;
+                        __style
+                    }),
+                    Component::text(locale::t("browser-tagline"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 18.0;
+                        __style.color = Color::from_hex("#a0a0c0");
+                        __style
+                    }),
                     Component::column(
-                        Style {
-                            padding: Edges::all(24.0),
-                            background: Color::from_hex("#16162a"),
-                            border_radius: 12.0,
-                            gap: 16.0,
-                            max_width: Dimension::Px(600.0),
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.padding = Edges::all(24.0);
+                            __style.background = Color::from_hex("#16162a");
+                            __style.set_border_radius(12.0);
+                            __style.set_gap(16.0);
+                            __style.set_max_width(Dimension::Px(600.0));
+                            __style
                         },
                         vec![
-                            Component::text(
-                                locale::t("browser-welcome"),
-                                Style {
-                                    font_size: 16.0,
-                                    color: Color::from_hex("#f0f0ff"),
-                                    font_weight: 600,
-                                    ..Style::default()
-                                },
-                            ),
-                            Component::text(
-                                locale::t("browser-body"),
-                                Style {
-                                    font_size: 13.0,
-                                    color: Color::from_hex("#808090"),
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text(locale::t("browser-welcome"), {
+                                let mut __style = Style::default();
+                                __style.font_size = 16.0;
+                                __style.color = Color::from_hex("#f0f0ff");
+                                __style.font_weight = 600;
+                                __style
+                            }),
+                            Component::text(locale::t("browser-body"), {
+                                let mut __style = Style::default();
+                                __style.font_size = 13.0;
+                                __style.color = Color::from_hex("#808090");
+                                __style
+                            }),
                             Component::row(
-                                Style {
-                                    gap: 12.0,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(12.0);
+                                    __style
                                 },
                                 vec![
-                                    Component::button(
-                                        locale::t("browser-start"),
-                                        Style {
-                                            background: Color::from_hex("#1c8f62"),
-                                            border_radius: 8.0,
-                                            font_size: 14.0,
-                                            color: Color::WHITE,
-                                            padding: Edges::xy(16.0, 10.0),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::button(
-                                        locale::t("browser-docs"),
-                                        Style {
-                                            background: Color::from_hex("#1e1e38"),
-                                            border_radius: 8.0,
-                                            font_size: 14.0,
-                                            color: Color::from_hex("#a0a0c0"),
-                                            padding: Edges::xy(16.0, 10.0),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::button(locale::t("browser-start"), {
+                                        let mut __style = Style::default();
+                                        __style.background = Color::from_hex("#1c8f62");
+                                        __style.set_border_radius(8.0);
+                                        __style.font_size = 14.0;
+                                        __style.color = Color::WHITE;
+                                        __style.padding = Edges::xy(16.0, 10.0);
+                                        __style
+                                    }),
+                                    Component::button(locale::t("browser-docs"), {
+                                        let mut __style = Style::default();
+                                        __style.background = Color::from_hex("#1e1e38");
+                                        __style.set_border_radius(8.0);
+                                        __style.font_size = 14.0;
+                                        __style.color = Color::from_hex("#a0a0c0");
+                                        __style.padding = Edges::xy(16.0, 10.0);
+                                        __style
+                                    }),
                                 ],
                             ),
                         ],
@@ -8761,31 +8677,28 @@ fn browser_tab(title: &str, active: bool) -> Component {
     let bg = if active { "#1e1e38" } else { "#12121f" };
     let color = if active { "#e0e0f0" } else { "#606080" };
     Component::row(
-        Style {
-            padding: Edges::xy(12.0, 6.0),
-            background: Color::from_hex(bg),
-            border_radius: 6.0,
-            gap: 8.0,
-            align_items: AlignItems::Center,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.padding = Edges::xy(12.0, 6.0);
+            __style.background = Color::from_hex(bg);
+            __style.set_border_radius(6.0);
+            __style.set_gap(8.0);
+            __style.set_align_items(AlignItems::Center);
+            __style
         },
         vec![
-            Component::text(
-                title,
-                Style {
-                    font_size: 12.0,
-                    color: Color::from_hex(color),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                "x",
-                Style {
-                    font_size: 10.0,
-                    color: Color::from_hex("#505070"),
-                    ..Style::default()
-                },
-            ),
+            Component::text(title, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = Color::from_hex(color);
+                __style
+            }),
+            Component::text("x", {
+                let mut __style = Style::default();
+                __style.font_size = 10.0;
+                __style.color = Color::from_hex("#505070");
+                __style
+            }),
         ],
     )
 }
@@ -8796,76 +8709,69 @@ fn browser_tab(title: &str, active: bool) -> Component {
 
 fn build_editor_app() -> Component {
     Component::column(
-        Style {
-            flex_grow: 1.0,
-            background: Color::from_hex("#1e1e2e"),
-            gap: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_grow(1.0);
+            __style.background = Color::from_hex("#1e1e2e");
+            __style.set_gap(0.0);
+            __style
         },
         vec![
             app_titlebar(locale::t("app-editor"), "#1abc9c", 6),
             // Editor toolbar
             Component::row(
-                Style {
-                    height: Dimension::Px(36.0),
-                    background: Color::from_hex("#181828"),
-                    padding: Edges::xy(8.0, 4.0),
-                    gap: 16.0,
-                    align_items: AlignItems::Center,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(36.0);
+                    __style.background = Color::from_hex("#181828");
+                    __style.padding = Edges::xy(8.0, 4.0);
+                    __style.set_gap(16.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style
                 },
                 vec![
-                    Component::text(
-                        locale::t("editor-file"),
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#a0a0c0"),
-                            ..Style::default()
-                        },
-                    ),
-                    Component::text(
-                        locale::t("editor-edit"),
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#a0a0c0"),
-                            ..Style::default()
-                        },
-                    ),
-                    Component::text(
-                        locale::t("editor-view"),
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#a0a0c0"),
-                            ..Style::default()
-                        },
-                    ),
-                    Component::text(
-                        locale::t("app-terminal"),
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#a0a0c0"),
-                            ..Style::default()
-                        },
-                    ),
-                    Component::text(
-                        locale::t("editor-help"),
-                        Style {
-                            font_size: 13.0,
-                            color: Color::from_hex("#a0a0c0"),
-                            ..Style::default()
-                        },
-                    ),
+                    Component::text(locale::t("editor-file"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.color = Color::from_hex("#a0a0c0");
+                        __style
+                    }),
+                    Component::text(locale::t("editor-edit"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.color = Color::from_hex("#a0a0c0");
+                        __style
+                    }),
+                    Component::text(locale::t("editor-view"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.color = Color::from_hex("#a0a0c0");
+                        __style
+                    }),
+                    Component::text(locale::t("app-terminal"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.color = Color::from_hex("#a0a0c0");
+                        __style
+                    }),
+                    Component::text(locale::t("editor-help"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 13.0;
+                        __style.color = Color::from_hex("#a0a0c0");
+                        __style
+                    }),
                 ],
             ),
             // Tab bar
             Component::row(
-                Style {
-                    height: Dimension::Px(34.0),
-                    background: Color::from_hex("#14142a"),
-                    padding: Edges::xy(4.0, 0.0),
-                    gap: 0.0,
-                    align_items: AlignItems::FlexEnd,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(34.0);
+                    __style.background = Color::from_hex("#14142a");
+                    __style.padding = Edges::xy(4.0, 0.0);
+                    __style.set_gap(0.0);
+                    __style.set_align_items(AlignItems::FlexEnd);
+                    __style
                 },
                 vec![
                     editor_tab("app.tsx", true),
@@ -8874,32 +8780,32 @@ fn build_editor_app() -> Component {
                 ],
             ),
             Component::row(
-                Style {
-                    flex_grow: 1.0,
-                    gap: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_flex_grow(1.0);
+                    __style.set_gap(0.0);
+                    __style
                 },
                 vec![
                     // Explorer sidebar
                     Component::column(
-                        Style {
-                            width: Dimension::Px(220.0),
-                            background: Color::from_hex("#16162a"),
-                            padding: Edges::all(8.0),
-                            gap: 2.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.width = Dimension::Px(220.0);
+                            __style.background = Color::from_hex("#16162a");
+                            __style.padding = Edges::all(8.0);
+                            __style.set_gap(2.0);
+                            __style
                         },
                         vec![
-                            Component::text(
-                                locale::t("editor-explorer"),
-                                Style {
-                                    font_size: 11.0,
-                                    color: Color::from_hex("#505070"),
-                                    font_weight: 700,
-                                    padding: Edges::xy(8.0, 6.0),
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text(locale::t("editor-explorer"), {
+                                let mut __style = Style::default();
+                                __style.font_size = 11.0;
+                                __style.color = Color::from_hex("#505070");
+                                __style.font_weight = 700;
+                                __style.padding = Edges::xy(8.0, 6.0);
+                                __style
+                            }),
                             explorer_item("src", 0, true),
                             explorer_item("app.tsx", 1, false),
                             explorer_item("main.rs", 1, false),
@@ -8911,26 +8817,28 @@ fn build_editor_app() -> Component {
                     ),
                     // Line numbers + code
                     Component::row(
-                        Style {
-                            flex_grow: 1.0,
-                            gap: 0.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_flex_grow(1.0);
+                            __style.set_gap(0.0);
+                            __style
                         },
                         vec![
                             // Gutter
                             Component::column(
-                                Style {
-                                    width: Dimension::Px(48.0),
-                                    background: Color::from_hex("#1a1a2e"),
-                                    padding: Edges {
+                                {
+                                    let mut __style = Style::default();
+                                    __style.width = Dimension::Px(48.0);
+                                    __style.background = Color::from_hex("#1a1a2e");
+                                    __style.padding = Edges {
                                         top: 8.0.into(),
                                         right: 8.0.into(),
                                         bottom: 8.0.into(),
                                         left: 0.0.into(),
-                                    },
-                                    align_items: AlignItems::FlexEnd,
-                                    gap: 0.0,
-                                    ..Style::default()
+                                    };
+                                    __style.set_align_items(AlignItems::FlexEnd);
+                                    __style.set_gap(0.0);
+                                    __style
                                 },
                                 vec![
                                     gutter_line(1),
@@ -8952,12 +8860,13 @@ fn build_editor_app() -> Component {
                             ),
                             // Code area
                             Component::column(
-                                Style {
-                                    flex_grow: 1.0,
-                                    padding: Edges::all(8.0),
-                                    gap: 0.0,
-                                    overflow: Overflow::Scroll,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_flex_grow(1.0);
+                                    __style.padding = Edges::all(8.0);
+                                    __style.set_gap(0.0);
+                                    __style.set_overflow(Overflow::Scroll);
+                                    __style
                                 },
                                 vec![
                                     code_line(
@@ -9055,54 +8964,48 @@ fn build_editor_app() -> Component {
             ),
             // Status bar
             Component::row(
-                Style {
-                    height: Dimension::Px(24.0),
-                    background: Color::from_hex("#1c8f62"),
-                    padding: Edges::xy(12.0, 4.0),
-                    gap: 16.0,
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(24.0);
+                    __style.background = Color::from_hex("#1c8f62");
+                    __style.padding = Edges::xy(12.0, 4.0);
+                    __style.set_gap(16.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_justify_content(JustifyContent::SpaceBetween);
+                    __style
                 },
                 vec![
-                    Component::text(
-                        "TypeScript React",
-                        Style {
-                            font_size: 11.0,
-                            color: Color::WHITE,
-                            ..Style::default()
-                        },
-                    ),
+                    Component::text("TypeScript React", {
+                        let mut __style = Style::default();
+                        __style.font_size = 11.0;
+                        __style.color = Color::WHITE;
+                        __style
+                    }),
                     Component::row(
-                        Style {
-                            gap: 16.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_gap(16.0);
+                            __style
                         },
                         vec![
-                            Component::text(
-                                "Ln 4, Col 12",
-                                Style {
-                                    font_size: 11.0,
-                                    color: Color::WHITE,
-                                    ..Style::default()
-                                },
-                            ),
-                            Component::text(
-                                "UTF-8",
-                                Style {
-                                    font_size: 11.0,
-                                    color: Color::WHITE,
-                                    ..Style::default()
-                                },
-                            ),
-                            Component::text(
-                                "Spaces: 2",
-                                Style {
-                                    font_size: 11.0,
-                                    color: Color::WHITE,
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text("Ln 4, Col 12", {
+                                let mut __style = Style::default();
+                                __style.font_size = 11.0;
+                                __style.color = Color::WHITE;
+                                __style
+                            }),
+                            Component::text("UTF-8", {
+                                let mut __style = Style::default();
+                                __style.font_size = 11.0;
+                                __style.color = Color::WHITE;
+                                __style
+                            }),
+                            Component::text("Spaces: 2", {
+                                let mut __style = Style::default();
+                                __style.font_size = 11.0;
+                                __style.color = Color::WHITE;
+                                __style
+                            }),
                         ],
                     ),
                 ],
@@ -9116,21 +9019,20 @@ fn editor_tab(name: &str, active: bool) -> Component {
     let color = if active { "#e0e0f0" } else { "#606080" };
     let border_color = if active { "#1c8f62" } else { "#14142a" };
     Component::column(
-        Style {
-            padding: Edges::xy(14.0, 8.0),
-            background: Color::from_hex(bg),
-            border_width: 2.0,
-            border_color: Color::from_hex(border_color),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.padding = Edges::xy(14.0, 8.0);
+            __style.background = Color::from_hex(bg);
+            __style.set_border_width(2.0);
+            __style.set_border_color(Color::from_hex(border_color));
+            __style
         },
-        vec![Component::text(
-            name,
-            Style {
-                font_size: 12.0,
-                color: Color::from_hex(color),
-                ..Style::default()
-            },
-        )],
+        vec![Component::text(name, {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = Color::from_hex(color);
+            __style
+        })],
     )
 }
 
@@ -9139,49 +9041,44 @@ fn explorer_item(name: &str, indent: u8, is_dir: bool) -> Component {
     let color = if is_dir { "#e0e0f0" } else { "#a0a0c0" };
     let pad_left = 8.0 + (indent as f32 * 12.0);
     Component::row(
-        Style {
-            padding: Edges {
+        {
+            let mut __style = Style::default();
+            __style.padding = Edges {
                 top: 3.0.into(),
                 right: 8.0.into(),
                 bottom: 3.0.into(),
                 left: pad_left.into(),
-            },
-            gap: 4.0,
-            align_items: AlignItems::Center,
-            border_radius: 4.0,
-            ..Style::default()
+            };
+            __style.set_gap(4.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_border_radius(4.0);
+            __style
         },
         vec![
-            Component::text(
-                icon,
-                Style {
-                    font_size: 12.0,
-                    color: Color::from_hex("#1c8f62"),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                name,
-                Style {
-                    font_size: 12.0,
-                    color: Color::from_hex(color),
-                    ..Style::default()
-                },
-            ),
+            Component::text(icon, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = Color::from_hex("#1c8f62");
+                __style
+            }),
+            Component::text(name, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = Color::from_hex(color);
+                __style
+            }),
         ],
     )
 }
 
 fn gutter_line(n: u32) -> Component {
-    Component::text(
-        &format!("{n}"),
-        Style {
-            font_size: 13.0,
-            color: Color::from_hex("#505070"),
-            height: Dimension::Px(20.0),
-            ..Style::default()
-        },
-    )
+    Component::text(&format!("{n}"), {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = Color::from_hex("#505070");
+        __style.height = Dimension::Px(20.0);
+        __style
+    })
 }
 
 fn code_line(a: &str, b: &str, c: &str, d: &str, colors: &[&str]) -> Component {
@@ -9191,32 +9088,29 @@ fn code_line(a: &str, b: &str, c: &str, d: &str, colors: &[&str]) -> Component {
         if !text.is_empty() {
             let color = colors.get(*idx).copied().unwrap_or("#d0d0e0");
             if !color.is_empty() {
-                parts.push(Component::text(
-                    *text,
-                    Style {
-                        font_size: 13.0,
-                        color: Color::from_hex(color),
-                        ..Style::default()
-                    },
-                ));
+                parts.push(Component::text(*text, {
+                    let mut __style = Style::default();
+                    __style.font_size = 13.0;
+                    __style.color = Color::from_hex(color);
+                    __style
+                }));
             }
         }
     }
     if parts.is_empty() {
-        Component::text(
-            " ",
-            Style {
-                font_size: 13.0,
-                height: Dimension::Px(20.0),
-                ..Style::default()
-            },
-        )
+        Component::text(" ", {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.height = Dimension::Px(20.0);
+            __style
+        })
     } else {
         Component::row(
-            Style {
-                gap: 0.0,
-                height: Dimension::Px(20.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(0.0);
+                __style.height = Dimension::Px(20.0);
+                __style
             },
             parts,
         )
@@ -9246,7 +9140,9 @@ fn window_button(
         8.0,
         false,
     );
-    button.style.custom_properties = Some(win_props(app_id, None).into());
+    button
+        .style
+        .set_custom_properties(Some(win_props(app_id, None).into()));
     button
 }
 
@@ -9289,48 +9185,50 @@ fn app_titlebar(title: impl Into<String>, accent: &str, app_id: i64) -> Componen
         40.0
     };
     let mut bar = Component::row(
-        Style {
-            height: Dimension::Px(bar_height),
-            flex_shrink: 0.0,
-            background: Color::from_hex("#2a3e52"),
-            padding: Edges::xy(16.0, 8.0),
-            align_items: AlignItems::Center,
-            justify_content: JustifyContent::SpaceBetween,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.height = Dimension::Px(bar_height);
+            __style.set_flex_shrink(0.0);
+            __style.background = Color::from_hex("#2a3e52");
+            __style.padding = Edges::xy(16.0, 8.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_justify_content(JustifyContent::SpaceBetween);
+            __style
         },
         vec![
             Component::row(
-                Style {
-                    gap: 10.0,
-                    align_items: AlignItems::Center,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(10.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style
                 },
                 vec![
                     Component::column(
-                        Style {
-                            width: Dimension::Px(12.0),
-                            height: Dimension::Px(12.0),
-                            background: Color::from_hex(accent),
-                            border_radius: 6.0,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.width = Dimension::Px(12.0);
+                            __style.height = Dimension::Px(12.0);
+                            __style.background = Color::from_hex(accent);
+                            __style.set_border_radius(6.0);
+                            __style
                         },
                         vec![],
                     ),
-                    Component::text(
-                        title,
-                        Style {
-                            font_size: 14.0,
-                            color: Color::from_hex("#e0e0f0"),
-                            font_weight: 600,
-                            ..Style::default()
-                        },
-                    ),
+                    Component::text(title, {
+                        let mut __style = Style::default();
+                        __style.font_size = 14.0;
+                        __style.color = Color::from_hex("#e0e0f0");
+                        __style.font_weight = 600;
+                        __style
+                    }),
                 ],
             ),
             Component::row(
-                Style {
-                    gap: 4.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(4.0);
+                    __style
                 },
                 controls,
             ),
@@ -9340,7 +9238,8 @@ fn app_titlebar(title: impl Into<String>, accent: &str, app_id: i64) -> Componen
         label: String::new(),
     };
     bar.on_click = invoke(focus_code(app_id));
-    bar.style.custom_properties = Some(win_props(app_id, Some("move")).into());
+    bar.style
+        .set_custom_properties(Some(win_props(app_id, Some("move")).into()));
     bar
 }
 
@@ -9392,22 +9291,23 @@ const LAUNCH_APPS: [LaunchApp; 6] = [
 
 fn build_launcher() -> Component {
     let query = state::get_signal_text(LAUNCHER_QUERY_SIGNAL);
-    let mut search_style = Style {
-        flex_grow: 1.0,
-        font_size: 14.0,
-        color: Color::from_hex("#1a2836"),
-        background: Color::from_hex("#f4f7fb"),
-        border_radius: 8.0,
-        padding: Edges::xy(12.0, 8.0),
-        ..Style::default()
+    let mut search_style = {
+        let mut __style = Style::default();
+        __style.set_flex_grow(1.0);
+        __style.font_size = 14.0;
+        __style.color = Color::from_hex("#1a2836");
+        __style.background = Color::from_hex("#f4f7fb");
+        __style.set_border_radius(8.0);
+        __style.padding = Edges::xy(12.0, 8.0);
+        __style
     };
-    search_style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
+    search_style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
         (
             "--w3cos-intent-submit".to_string(),
             OP_LAUNCHER_SEARCH.to_string(),
         ),
         ("--w3cos-ime".to_string(), "launcher".to_string()),
-    ]));
+    ])));
     note_preedit(&mut search_style, "launcher");
     let needle = query.trim().to_lowercase();
     let mut tiles = Vec::new();
@@ -9425,14 +9325,12 @@ fn build_launcher() -> Component {
         tiles.push(launcher_tile(app));
     }
     if tiles.is_empty() {
-        tiles.push(Component::text(
-            locale::t("launcher-empty"),
-            Style {
-                font_size: 13.0,
-                color: Color::from_hex("#d5dee8"),
-                ..Style::default()
-            },
-        ));
+        tiles.push(Component::text(locale::t("launcher-empty"), {
+            let mut __style = Style::default();
+            __style.font_size = 13.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style
+        }));
     }
     let query_label = if query.trim().is_empty() {
         locale::t("launcher-all")
@@ -9442,10 +9340,11 @@ fn build_launcher() -> Component {
     };
     let mut children = vec![
         Component::row(
-            Style {
-                gap: 8.0,
-                align_items: AlignItems::Center,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.set_align_items(AlignItems::Center);
+                __style
             },
             vec![
                 Component::text_input(
@@ -9455,14 +9354,15 @@ fn build_launcher() -> Component {
                 ),
                 Component::button_with_click(
                     locale::t("launcher-search"),
-                    Style {
-                        background: Color::from_hex("#1c8f62"),
-                        border_radius: 8.0,
-                        font_size: 13.0,
-                        font_weight: 700,
-                        color: Color::WHITE,
-                        padding: Edges::xy(12.0, 8.0),
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.background = Color::from_hex("#1c8f62");
+                        __style.set_border_radius(8.0);
+                        __style.font_size = 13.0;
+                        __style.font_weight = 700;
+                        __style.color = Color::WHITE;
+                        __style.padding = Edges::xy(12.0, 8.0);
+                        __style
                     },
                     EventAction::Invoke {
                         code: OP_LAUNCHER_SEARCH,
@@ -9471,19 +9371,18 @@ fn build_launcher() -> Component {
                 ),
             ],
         ),
-        Component::text(
-            query_label,
-            Style {
-                font_size: 12.0,
-                color: Color::from_hex("#d5dee8"),
-                ..Style::default()
-            },
-        ),
+        Component::text(query_label, {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = Color::from_hex("#d5dee8");
+            __style
+        }),
         Component::row(
-            Style {
-                gap: 8.0,
-                flex_wrap: FlexWrap::Wrap,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style
             },
             tiles,
         ),
@@ -9494,19 +9393,20 @@ fn build_launcher() -> Component {
     let (width, height) = state::shell_viewport();
     let panel_w = 440.0_f32.min((width - 32.0).max(240.0));
     Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(16.0),
-            top: Dimension::Px((height - 80.0 - 16.0 - 280.0).max(16.0)),
-            width: Dimension::Px(panel_w),
-            max_height: Dimension::Px(320.0),
-            overflow: Overflow::Auto,
-            background: Color::from_hex("#1b2c3e"),
-            padding: Edges::all(12.0),
-            gap: 8.0,
-            border_radius: 14.0,
-            z_index: CHROME_Z + 1,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(16.0));
+            __style.set_top(Dimension::Px((height - 80.0 - 16.0 - 280.0).max(16.0)));
+            __style.width = Dimension::Px(panel_w);
+            __style.set_max_height(Dimension::Px(320.0));
+            __style.set_overflow(Overflow::Auto);
+            __style.background = Color::from_hex("#1b2c3e");
+            __style.padding = Edges::all(12.0);
+            __style.set_gap(8.0);
+            __style.set_border_radius(14.0);
+            __style.set_z_index(CHROME_Z + 1);
+            __style
         },
         children,
     )
@@ -9532,35 +9432,30 @@ fn launcher_tile(app: LaunchApp) -> Component {
         format!("{name} · {status}")
     };
     let mut tile = Component::column(
-        Style {
-            width: Dimension::Px(108.0),
-            align_items: AlignItems::Center,
-            gap: 6.0,
-            background: Color::from_hex(app.color),
-            border_radius: 12.0,
-            padding: Edges::all(8.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(108.0);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_gap(6.0);
+            __style.background = Color::from_hex(app.color);
+            __style.set_border_radius(12.0);
+            __style.padding = Edges::all(8.0);
+            __style
         },
         vec![
-            Component::svg_document(
-                glyph_svg(app.glyph, "white"),
-                24,
-                24,
-                Style {
-                    width: Dimension::Px(28.0),
-                    height: Dimension::Px(28.0),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                label,
-                Style {
-                    font_size: 12.0,
-                    font_weight: 700,
-                    color: Color::WHITE,
-                    ..Style::default()
-                },
-            ),
+            Component::svg_document(glyph_svg(app.glyph, "white"), 24, 24, {
+                let mut __style = Style::default();
+                __style.width = Dimension::Px(28.0);
+                __style.height = Dimension::Px(28.0);
+                __style
+            }),
+            Component::text(label, {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.font_weight = 700;
+                __style.color = Color::WHITE;
+                __style
+            }),
         ],
     );
     tile.kind = ComponentKind::Button {
@@ -9574,67 +9469,65 @@ fn build_toast(text: &str) -> Component {
     let (width, _) = state::shell_viewport();
     let toast_w = 480.0_f32.min((width - 32.0).max(200.0));
     Component::row(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(((width - toast_w) / 2.0).max(8.0)),
-            top: Dimension::Px(16.0),
-            width: Dimension::Px(toast_w),
-            flex_shrink: 0.0,
-            padding: Edges::xy(16.0, 8.0),
-            gap: 8.0,
-            background: Color::from_hex("#1d4e89"),
-            align_items: AlignItems::Center,
-            border_radius: 12.0,
-            z_index: CHROME_Z + 1,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(((width - toast_w) / 2.0).max(8.0)));
+            __style.set_top(Dimension::Px(16.0));
+            __style.width = Dimension::Px(toast_w);
+            __style.set_flex_shrink(0.0);
+            __style.padding = Edges::xy(16.0, 8.0);
+            __style.set_gap(8.0);
+            __style.background = Color::from_hex("#1d4e89");
+            __style.set_align_items(AlignItems::Center);
+            __style.set_border_radius(12.0);
+            __style.set_z_index(CHROME_Z + 1);
+            __style
         },
         vec![
-            Component::text(
-                locale::t("toast-title"),
-                Style {
-                    font_size: 13.0,
-                    font_weight: 700,
-                    color: Color::WHITE,
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                text,
-                Style {
-                    font_size: 13.0,
-                    color: Color::from_hex("#f4f7fb"),
-                    flex_grow: 1.0,
-                    ..Style::default()
-                },
-            ),
+            Component::text(locale::t("toast-title"), {
+                let mut __style = Style::default();
+                __style.font_size = 13.0;
+                __style.font_weight = 700;
+                __style.color = Color::WHITE;
+                __style
+            }),
+            Component::text(text, {
+                let mut __style = Style::default();
+                __style.font_size = 13.0;
+                __style.color = Color::from_hex("#f4f7fb");
+                __style.set_flex_grow(1.0);
+                __style
+            }),
             chrome_button(locale::t("toast-dismiss"), OP_DISMISS_TOAST, "#3d5570"),
         ],
     )
 }
 
 fn receipt_query_field() -> Component {
-    let mut style = Style {
-        font_size: 13.0,
-        color: ink_token(),
-        background: Color::rgba(244, 241, 234, 18),
-        border_radius: 10.0,
-        border_width: 1.0,
-        border_color: Color::rgba(244, 241, 234, 31),
-        padding: Edges::xy(10.0, 6.0),
-        min_height: Dimension::Px(if state::pointer_is_coarse() {
+    let mut style = {
+        let mut __style = Style::default();
+        __style.font_size = 13.0;
+        __style.color = ink_token();
+        __style.background = Color::rgba(244, 241, 234, 18);
+        __style.set_border_radius(10.0);
+        __style.set_border_width(1.0);
+        __style.set_border_color(Color::rgba(244, 241, 234, 31));
+        __style.padding = Edges::xy(10.0, 6.0);
+        __style.set_min_height(Dimension::Px(if state::pointer_is_coarse() {
             48.0
         } else {
             32.0
-        }),
-        ..Style::default()
+        }));
+        __style
     };
-    style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
+    style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
         (
             "--w3cos-intent-submit".to_string(),
             OP_RECEIPT_QUERY.to_string(),
         ),
         ("--w3cos-ime".to_string(), "text".to_string()),
-    ]));
+    ])));
     note_preedit(&mut style, "text");
     Component::text_input(
         state::get_signal_text(RECEIPT_QUERY_SIGNAL),
@@ -9651,22 +9544,23 @@ fn filter_chip(key: &str, code: u8, selected: bool) -> Component {
     };
     Component::button_with_click(
         locale::t(key),
-        Style {
-            height: Dimension::Px(height),
-            min_height: Dimension::Px(height),
-            box_sizing: BoxSizing::BorderBox,
-            padding: Edges::xy(10.0, 0.0),
-            border_radius: 999.0,
-            border_width: if selected { 0.0 } else { 1.0 },
-            border_color: Color::rgba(244, 241, 234, 31),
-            background: if selected {
+        {
+            let mut __style = Style::default();
+            __style.height = Dimension::Px(height);
+            __style.set_min_height(Dimension::Px(height));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = Edges::xy(10.0, 0.0);
+            __style.set_border_radius(999.0);
+            __style.set_border_width(if selected { 0.0 } else { 1.0 });
+            __style.set_border_color(Color::rgba(244, 241, 234, 31));
+            __style.background = if selected {
                 Color::rgba(244, 241, 234, 26)
             } else {
                 Color::TRANSPARENT
-            },
-            color: if selected { ink_token() } else { muted_token() },
-            font_size: 12.0,
-            ..Style::default()
+            };
+            __style.color = if selected { ink_token() } else { muted_token() };
+            __style.font_size = 12.0;
+            __style
         },
         invoke(code),
     )
@@ -9705,91 +9599,84 @@ fn receipt_row(line: &str) -> Component {
     let show_result = !parts.detail.is_empty() && parts.detail != summary;
     let mut lines = vec![
         Component::row(
-            Style {
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                gap: 8.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_align_items(AlignItems::Center);
+                __style.set_justify_content(JustifyContent::SpaceBetween);
+                __style.set_gap(8.0);
+                __style
             },
             vec![
-                Component::text(
-                    clock,
-                    Style {
-                        font_size: 12.0,
-                        color: faint_token(),
-                        flex_shrink: 0.0,
-                        ..Style::default()
-                    },
-                ),
-                Component::text(
-                    decision_label(&parts.decision),
-                    Style {
-                        font_size: 12.0,
-                        font_weight: 650,
-                        color: pill_fg,
-                        background: pill_bg,
-                        border_radius: 999.0,
-                        padding: Edges::xy(8.0, 2.0),
-                        flex_shrink: 0.0,
-                        ..Style::default()
-                    },
-                ),
+                Component::text(clock, {
+                    let mut __style = Style::default();
+                    __style.font_size = 12.0;
+                    __style.color = faint_token();
+                    __style.set_flex_shrink(0.0);
+                    __style
+                }),
+                Component::text(decision_label(&parts.decision), {
+                    let mut __style = Style::default();
+                    __style.font_size = 12.0;
+                    __style.font_weight = 650;
+                    __style.color = pill_fg;
+                    __style.background = pill_bg;
+                    __style.set_border_radius(999.0);
+                    __style.padding = Edges::xy(8.0, 2.0);
+                    __style.set_flex_shrink(0.0);
+                    __style
+                }),
             ],
         ),
-        Component::text(
-            summary,
-            Style {
-                font_size: 14.0,
-                font_weight: 650,
-                color: ink_token(),
-                ..Style::default()
-            },
-        ),
+        Component::text(summary, {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.font_weight = 650;
+            __style.color = ink_token();
+            __style
+        }),
     ];
     if show_result {
         lines.push(Component::text(
             locale::t_args("receipt-result", &[("text", &parts.detail)]),
-            Style {
-                font_size: 12.0,
-                color: muted_token(),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.font_size = 12.0;
+                __style.color = muted_token();
+                __style
             },
         ));
     }
     if parts.signed {
-        lines.push(Component::text(
-            locale::t("receipt-signed"),
-            Style {
-                font_size: 12.0,
-                font_weight: 650,
-                color: Color::from_hex("#e9fff5"),
-                background: Color::from_hex("#0c6d4c"),
-                border_radius: 999.0,
-                padding: Edges::xy(8.0, 2.0),
-                align_self: AlignSelf::FlexStart,
-                ..Style::default()
-            },
-        ));
+        lines.push(Component::text(locale::t("receipt-signed"), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.font_weight = 650;
+            __style.color = Color::from_hex("#e9fff5");
+            __style.background = Color::from_hex("#0c6d4c");
+            __style.set_border_radius(999.0);
+            __style.padding = Edges::xy(8.0, 2.0);
+            __style.set_align_self(AlignSelf::FlexStart);
+            __style
+        }));
     }
-    lines.push(Component::text(
-        meta,
-        Style {
-            font_size: 12.0,
-            color: faint_token(),
-            font_family: Some("ui-monospace, monospace".to_string()),
-            ..Style::default()
-        },
-    ));
+    lines.push(Component::text(meta, {
+        let mut __style = Style::default();
+        __style.font_size = 12.0;
+        __style.color = faint_token();
+        __style.font_family = Some("ui-monospace, monospace".to_string());
+        __style
+    }));
     let focused = NOTICE_FOCUS.with(|slot| slot.borrow().clone()) == parts.id;
     Component::column(
-        Style {
-            gap: 4.0,
-            padding: Edges::xy(10.0, 10.0),
-            background: Color::rgba(244, 241, 234, 10),
-            border_radius: 12.0,
-            border_width: if focused { 2.0 } else { 0.0 },
-            border_color: Color::from_hex("#14966a"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(4.0);
+            __style.padding = Edges::xy(10.0, 10.0);
+            __style.background = Color::rgba(244, 241, 234, 10);
+            __style.set_border_radius(12.0);
+            __style.set_border_width(if focused { 2.0 } else { 0.0 });
+            __style.set_border_color(Color::from_hex("#14966a"));
+            __style
         },
         lines,
     )
@@ -9805,35 +9692,32 @@ fn open_app_ids() -> Vec<i64> {
 fn build_switcher() -> Component {
     let (width, height) = state::shell_viewport();
     let open = open_app_ids();
-    let mut cards = vec![Component::text(
-        locale::t("switcher-title"),
-        Style {
-            font_size: 20.0,
-            font_weight: 700,
-            color: ink(),
-            ..Style::default()
-        },
-    )];
+    let mut cards = vec![Component::text(locale::t("switcher-title"), {
+        let mut __style = Style::default();
+        __style.font_size = 20.0;
+        __style.font_weight = 700;
+        __style.color = ink();
+        __style
+    })];
     if open.is_empty() {
-        cards.push(Component::text(
-            locale::t("switcher-empty"),
-            Style {
-                font_size: 14.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        cards.push(Component::text(locale::t("switcher-empty"), {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style.color = muted_ink();
+            __style
+        }));
     } else {
         for id in open {
             cards.push(Component::row(
-                Style {
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    background: Color::from_hex("#1c2631"),
-                    border_radius: 16.0,
-                    padding: Edges::all(12.0),
-                    min_height: Dimension::Px(72.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.background = Color::from_hex("#1c2631");
+                    __style.set_border_radius(16.0);
+                    __style.padding = Edges::all(12.0);
+                    __style.set_min_height(Dimension::Px(72.0));
+                    __style
                 },
                 vec![
                     chrome_button(app_label(id), focus_code(id), app_accent(id)),
@@ -9850,22 +9734,23 @@ fn build_switcher() -> Component {
     }
     cards.push(chrome_button(locale::t("back"), OP_SWITCHER, "#3d5570"));
     let mut panel = Component::column(
-        Style {
-            padding: Edges::all(16.0),
-            gap: 12.0,
-            background: Color::rgba(12, 18, 24, 230),
-            border_radius: 22.0,
-            overflow: Overflow::Auto,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.padding = Edges::all(16.0);
+            __style.set_gap(12.0);
+            __style.background = Color::rgba(12, 18, 24, 230);
+            __style.set_border_radius(22.0);
+            __style.set_overflow(Overflow::Auto);
+            __style
         },
         cards,
     );
     panel.style.position = Position::Absolute;
-    panel.style.left = Dimension::Px(16.0);
-    panel.style.top = Dimension::Px(24.0);
+    panel.style.set_left(Dimension::Px(16.0));
+    panel.style.set_top(Dimension::Px(24.0));
     panel.style.width = Dimension::Px((width - 32.0).max(200.0));
     panel.style.height = Dimension::Px((height - 140.0).max(240.0));
-    panel.style.z_index = CHROME_Z + 1;
+    panel.style.set_z_index(CHROME_Z + 1);
     panel
 }
 
@@ -9885,51 +9770,53 @@ fn build_receipts_viewer() -> Component {
     } else {
         32.0
     });
-    close.style.min_height = close.style.height;
+    let close_height = close.style.height;
+    close.style.set_min_height(close_height);
     let mut body = vec![
         Component::row(
-            Style {
-                align_items: AlignItems::Center,
-                justify_content: JustifyContent::SpaceBetween,
-                gap: 8.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_align_items(AlignItems::Center);
+                __style.set_justify_content(JustifyContent::SpaceBetween);
+                __style.set_gap(8.0);
+                __style
             },
             vec![
-                Component::text(
-                    locale::t("receipts"),
-                    Style {
-                        font_size: 18.0,
-                        font_weight: 650,
-                        color: ink_token(),
-                        ..Style::default()
-                    },
-                ),
+                Component::text(locale::t("receipts"), {
+                    let mut __style = Style::default();
+                    __style.font_size = 18.0;
+                    __style.font_weight = 650;
+                    __style.color = ink_token();
+                    __style
+                }),
                 close,
             ],
         ),
         Component::button_with_click(
             subject_label,
-            Style {
-                background: Color::TRANSPARENT,
-                color: muted_token(),
-                font_size: 12.0,
-                padding: Edges::ZERO,
-                min_height: Dimension::Px(if state::pointer_is_coarse() {
+            {
+                let mut __style = Style::default();
+                __style.background = Color::TRANSPARENT;
+                __style.color = muted_token();
+                __style.font_size = 12.0;
+                __style.padding = Edges::ZERO;
+                __style.set_min_height(Dimension::Px(if state::pointer_is_coarse() {
                     48.0
                 } else {
                     28.0
-                }),
-                ..Style::default()
+                }));
+                __style
             },
             invoke(OP_COPY_SUBJECT),
         ),
         receipt_query_field(),
         Component::row(
-            Style {
-                gap: 6.0,
-                align_items: AlignItems::Center,
-                flex_wrap: FlexWrap::Wrap,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(6.0);
+                __style.set_align_items(AlignItems::Center);
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style
             },
             vec![
                 filter_chip("filter-all", OP_FILTER_ALL, filter == 0),
@@ -9941,10 +9828,11 @@ fn build_receipts_viewer() -> Component {
     ];
     if pages > 1 {
         body.push(Component::row(
-            Style {
-                gap: 8.0,
-                align_items: AlignItems::Center,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_gap(8.0);
+                __style.set_align_items(AlignItems::Center);
+                __style
             },
             vec![
                 action_button(locale::t("receipt-prev"), OP_RECEIPT_PREV, SheetKind::Ghost),
@@ -9953,10 +9841,11 @@ fn build_receipts_viewer() -> Component {
                         "receipt-page",
                         &[("page", &page_label), ("pages", &pages_label)],
                     ),
-                    Style {
-                        font_size: 12.0,
-                        color: muted_token(),
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.font_size = 12.0;
+                        __style.color = muted_token();
+                        __style
                     },
                 ),
                 action_button(locale::t("receipt-next"), OP_RECEIPT_NEXT, SheetKind::Ghost),
@@ -9969,37 +9858,36 @@ fn build_receipts_viewer() -> Component {
         } else {
             "receipt-filter-empty"
         };
-        body.push(Component::text(
-            locale::t(empty_key),
-            Style {
-                font_size: 12.0,
-                color: muted_ink(),
-                ..Style::default()
-            },
-        ));
+        body.push(Component::text(locale::t(empty_key), {
+            let mut __style = Style::default();
+            __style.font_size = 12.0;
+            __style.color = muted_ink();
+            __style
+        }));
     } else {
         for line in &entries[start..end] {
             body.push(receipt_row(line));
         }
     }
     let mut viewer = Component::column(
-        Style {
-            width: Dimension::Percent(100.0),
-            min_width: Dimension::Px(0.0),
-            max_width: Dimension::Percent(100.0),
-            flex_shrink: 1.0,
-            min_height: Dimension::Px(0.0),
-            box_sizing: BoxSizing::BorderBox,
-            overflow: Overflow::Auto,
-            padding: Edges::all(16.0),
-            gap: 10.0,
-            background: sheet_fill(),
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: 16.0,
-            box_shadow: Some(shadow_lg()),
-            box_shadows: vec![inset_highlight(15)],
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Percent(100.0);
+            __style.set_min_width(Dimension::Px(0.0));
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_flex_shrink(1.0);
+            __style.set_min_height(Dimension::Px(0.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_overflow(Overflow::Auto);
+            __style.padding = Edges::all(16.0);
+            __style.set_gap(10.0);
+            __style.background = sheet_fill();
+            __style.set_border_width(1.0);
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(16.0);
+            __style.set_box_shadow(Some(shadow_lg()));
+            __style.set_box_shadows(vec![inset_highlight(15)]);
+            __style
         },
         body,
     );
@@ -10258,7 +10146,7 @@ mod shell_ux_tests {
         );
         let role = sheet
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|props| props.get("--w3cos-dialog"));
         assert_eq!(role, Some("sign"));
@@ -10370,7 +10258,7 @@ mod shell_ux_tests {
                 label: label.clone(),
                 color_a: node.style.color.a,
                 background: node.style.background,
-                overflow: node.style.overflow,
+                overflow: node.style.overflow(),
                 width: px(node.style.width),
                 svg,
             });
@@ -10398,7 +10286,7 @@ mod shell_ux_tests {
                 icon.width
             );
         }
-        assert!(bar.style.gap >= 8.0);
+        assert!(bar.style.gap() >= 8.0);
     }
 
     #[test]
@@ -10541,27 +10429,27 @@ mod shell_ux_tests {
         let _guard = lock_posture();
         state::note_shell_viewport(1200.0, 800.0);
         let panel = place_receipts(Component::column(Style::default(), vec![]));
-        let bottom = px(panel.style.top) + px(panel.style.height);
-        let intent_top = px(floating_intent().style.top);
+        let bottom = px(panel.style.top()) + px(panel.style.height);
+        let intent_top = px(floating_intent().style.top());
         assert!(
             bottom <= intent_top - 8.0,
             "drawer ends at {bottom}, intent starts at {intent_top}"
         );
         assert!(
-            px(panel.style.left) > 400.0,
+            px(panel.style.left()) > 400.0,
             "desktop drawer stays on the right"
         );
         assert!(px(panel.style.width) <= 420.0);
         state::note_shell_viewport(390.0, 760.0);
         let sheet = place_receipts(Component::column(Style::default(), vec![]));
-        assert_eq!(px(sheet.style.left), 0.0);
+        assert_eq!(px(sheet.style.left()), 0.0);
         assert!(
-            px(sheet.style.top) >= 48.0,
+            px(sheet.style.top()) >= 48.0,
             "phone sheet leaves the status area"
         );
         assert_eq!(px(sheet.style.width), 390.0);
-        assert_eq!(sheet.style.border_top_left_radius, Some(22.0));
-        assert_eq!(sheet.style.border_bottom_left_radius, Some(0.0));
+        assert_eq!(sheet.style.border_top_left_radius(), Some(22.0));
+        assert_eq!(sheet.style.border_bottom_left_radius(), Some(0.0));
         state::note_shell_viewport(1200.0, 800.0);
     }
 
@@ -10571,8 +10459,8 @@ mod shell_ux_tests {
         ensure_shell_signals();
         state::note_shell_viewport(1200.0, 800.0);
         let panel = build_notify_panel();
-        let bottom = px(panel.style.top) + px(panel.style.max_height);
-        let intent_top = px(floating_intent().style.top);
+        let bottom = px(panel.style.top()) + px(panel.style.max_height());
+        let intent_top = px(floating_intent().style.top());
         assert!(
             bottom <= intent_top - 8.0,
             "notify ends at {bottom}, intent starts at {intent_top}"
@@ -10649,13 +10537,13 @@ mod shell_ux_tests {
     #[test]
     fn focused_window_border_is_jade() {
         let frame = build_window_frame(2, true);
-        assert!(frame.style.border_color.g > frame.style.border_color.r + 40);
-        assert!(frame.style.border_color.b < 180);
+        assert!(frame.style.border_color().g > frame.style.border_color().r + 40);
+        assert!(frame.style.border_color().b < 180);
         assert_ne!(
             (
-                frame.style.border_color.r,
-                frame.style.border_color.g,
-                frame.style.border_color.b
+                frame.style.border_color().r,
+                frame.style.border_color().g,
+                frame.style.border_color().b
             ),
             (108, 92, 231)
         );
@@ -10953,10 +10841,11 @@ mod shell_ux_tests {
     fn ime_role(root: &Component, role: &str) -> bool {
         let mut found = false;
         walk(root, &mut |node| {
-            let marked =
-                node.style.custom_properties.as_ref().is_some_and(|props| {
-                    props.get("--w3cos-ime").is_some_and(|value| value == role)
-                });
+            let marked = node
+                .style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|props| props.get("--w3cos-ime").is_some_and(|value| value == role));
             if marked {
                 found = true;
             }
@@ -10991,11 +10880,11 @@ mod shell_ux_tests {
         viewport_w: f32,
         viewport_h: f32,
     ) {
-        let left = match node.style.left {
+        let left = match node.style.left() {
             Dimension::Px(value) => value,
             _ => 0.0,
         };
-        let top = match node.style.top {
+        let top = match node.style.top() {
             Dimension::Px(value) => value,
             _ => 0.0,
         };
@@ -11036,7 +10925,7 @@ mod shell_ux_tests {
     }
 
     fn candidate_bar(node: &Component) -> Option<&Component> {
-        if node.style.position == Position::Absolute && node.style.z_index == CHROME_Z + 5 {
+        if node.style.position == Position::Absolute && node.style.z_index() == CHROME_Z + 5 {
             return Some(node);
         }
         for child in &node.children {
@@ -11127,7 +11016,7 @@ mod shell_ux_tests {
                 walk(&root, &mut |node| {
                     if let ComponentKind::TextInput { value, secure, .. } = &node.kind
                         && !*secure
-                        && let Some(props) = &node.style.custom_properties
+                        && let Some(props) = &node.style.custom_properties()
                         && let Some(suffix) = props.get("--w3cos-ime-preedit")
                     {
                         found = Some((value.clone(), suffix.to_string()));
@@ -11141,9 +11030,9 @@ mod shell_ux_tests {
             assert!(!value.ends_with("nihao"));
             if width >= 600.0 {
                 let bar = candidate_bar(&root).expect("candidate bar");
-                let bar_top = px(bar.style.top);
+                let bar_top = px(bar.style.top());
                 let bar_h = px(bar.style.height);
-                let bar_left = px(bar.style.left);
+                let bar_left = px(bar.style.left());
                 let bar_w = px(bar.style.width);
                 let intent_top = intent_block_top(height);
                 assert!(
@@ -11151,7 +11040,7 @@ mod shell_ux_tests {
                     "bar {bar_top}+{bar_h} intersects intent {intent_top}"
                 );
                 assert!(bar_left >= -0.5 && bar_left + bar_w <= width + 0.5);
-                assert_eq!(bar.style.flex_wrap, FlexWrap::NoWrap);
+                assert_eq!(bar.style.flex_wrap(), FlexWrap::NoWrap);
             } else {
                 assert!(candidate_bar(&root).is_none());
             }
@@ -11638,7 +11527,7 @@ mod shell_ux_tests {
     fn identifier_rows(root: &Component) -> Vec<usize> {
         let mut counts = Vec::new();
         walk(root, &mut |node| {
-            if node.style.flex_wrap != FlexWrap::Wrap {
+            if node.style.flex_wrap() != FlexWrap::Wrap {
                 return;
             }
             let Dimension::Percent(width) = node.style.width else {
@@ -11648,12 +11537,12 @@ mod shell_ux_tests {
                 return;
             }
             assert_eq!(node.kind, ComponentKind::Row);
-            assert_eq!(node.style.flex_direction, FlexDirection::Row);
+            assert_eq!(node.style.flex_direction(), FlexDirection::Row);
             for child in &node.children {
                 assert!(
-                    matches!(child.style.min_width, Dimension::Px(value) if (value - 220.0).abs() < 0.1)
+                    matches!(child.style.min_width(), Dimension::Px(value) if (value - 220.0).abs() < 0.1)
                 );
-                assert_eq!(child.style.flex_shrink, 0.0);
+                assert_eq!(child.style.flex_shrink(), 0.0);
                 assert_eq!(child.kind, ComponentKind::Column);
             }
             counts.push(node.children.len());
@@ -11700,7 +11589,7 @@ mod shell_ux_tests {
         } else {
             40.0
         };
-        assert_eq!(px(banner.style.top), frame.y + 6.0 + title_h);
+        assert_eq!(px(banner.style.top()), frame.y + 6.0 + title_h);
         assert!(px(banner.style.width) < 1200.0 - 40.0);
         assert_eq!(banner.kind, ComponentKind::Row);
         let labels = button_labels(&banner);
@@ -12149,7 +12038,7 @@ mod shell_ux_tests {
         let root = build_shell();
         let mut covered = false;
         walk(&root, &mut |node| {
-            if node.style.z_index == CHROME_Z + 4
+            if node.style.z_index() == CHROME_Z + 4
                 && px(node.style.width) == 1200.0
                 && px(node.style.height) == 800.0
             {
@@ -12599,11 +12488,15 @@ mod shell_ux_tests {
     fn initial_focus(root: &Component) -> Vec<String> {
         let mut labels = Vec::new();
         walk(root, &mut |node| {
-            let marked = node.style.custom_properties.as_ref().is_some_and(|props| {
-                props
-                    .get("--w3cos-initial-focus")
-                    .is_some_and(|value| value == "1")
-            });
+            let marked = node
+                .style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|props| {
+                    props
+                        .get("--w3cos-initial-focus")
+                        .is_some_and(|value| value == "1")
+                });
             if marked && let ComponentKind::Button { label } = &node.kind {
                 labels.push(label.clone());
             }
@@ -12835,7 +12728,7 @@ mod shell_ux_tests {
 
     fn prop(node: &Component, key: &str) -> Option<String> {
         node.style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|props| props.get(key).map(str::to_string))
     }
@@ -12856,7 +12749,7 @@ mod shell_ux_tests {
                     invoke_code(node),
                     prop(node, "--w3cos-selected"),
                     prop(node, "--w3cos-switch"),
-                    match node.style.min_height {
+                    match node.style.min_height() {
                         Dimension::Px(value) => value,
                         _ => 0.0,
                     },
@@ -13325,14 +13218,14 @@ mod shell_ux_tests {
         assert!(empty_blob.contains("没有新通知。"), "{empty_blob}");
         assert!(!empty_blob.contains("已打开"), "{empty_blob}");
         assert!(!empty_blob.contains("23%"), "{empty_blob}");
-        let top = px(empty.style.top);
+        let top = px(empty.style.top());
         let panel_h = px(empty.style.height);
         let floor = intent_block_top(800.0) - 12.0;
         assert!(
             top + panel_h <= floor + 0.5,
             "panel covers the intent bar: {top} + {panel_h} > {floor}"
         );
-        assert!(px(empty.style.left) > 600.0, "panel is not on the right");
+        assert!(px(empty.style.left()) > 600.0, "panel is not on the right");
         state::set_signal(NOTIFY_SIGNAL, 0);
         assert_eq!(
             codes_for(&build_floating_taskbar(), "通知"),
@@ -13344,7 +13237,7 @@ mod shell_ux_tests {
         assert!(on_shell_swipe(180.0, 12.0, 2.0, 80.0));
         assert_eq!(state::get_signal(NOTIFY_SIGNAL), 1);
         let phone = build_notify_panel();
-        assert_eq!(px(phone.style.top), 0.0);
+        assert_eq!(px(phone.style.top()), 0.0);
         assert_eq!(px(phone.style.width), 390.0);
         assert!(px(phone.style.height) < 760.0 * 0.7);
         assert!(text_blob(&phone).contains("没有新通知。"));
@@ -13475,7 +13368,7 @@ mod shell_ux_tests {
             {
                 let width = match node.style.width {
                     Dimension::Px(value) => value,
-                    _ => match node.style.min_width {
+                    _ => match node.style.min_width() {
                         Dimension::Px(value) => value,
                         _ => 0.0,
                     },
@@ -13484,7 +13377,7 @@ mod shell_ux_tests {
                     Dimension::Px(value) => value,
                     _ => 0.0,
                 };
-                let min_height = match node.style.min_height {
+                let min_height = match node.style.min_height() {
                     Dimension::Px(value) => value,
                     _ => 0.0,
                 };
@@ -13831,12 +13724,13 @@ mod shell_ux_tests {
         height: f32,
     ) -> (Component, Vec<(w3cos_runtime::layout::LayoutRect, usize)>) {
         let root = Component::column(
-            Style {
-                position: Position::Relative,
-                width: Dimension::Px(width),
-                height: Dimension::Px(height),
-                overflow: Overflow::Hidden,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.position = Position::Relative;
+                __style.width = Dimension::Px(width);
+                __style.height = Dimension::Px(height);
+                __style.set_overflow(Overflow::Hidden);
+                __style
             },
             vec![node.clone()],
         );
@@ -13983,7 +13877,7 @@ mod shell_ux_tests {
                     let nodes = flatten_nodes(&root);
                     let dialog = nodes.iter().find(|node| {
                         node.style
-                            .custom_properties
+                            .custom_properties()
                             .as_ref()
                             .and_then(|props| props.get("--w3cos-dialog"))
                             .is_some()
@@ -13995,7 +13889,7 @@ mod shell_ux_tests {
                     let placed = layout.iter().find_map(|(rect, index)| {
                         nodes.get(*index).and_then(|node| {
                             node.style
-                                .custom_properties
+                                .custom_properties()
                                 .as_ref()
                                 .and_then(|props| props.get("--w3cos-dialog"))
                                 .map(|_| *rect)

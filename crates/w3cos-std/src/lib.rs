@@ -64,7 +64,7 @@ mod tests {
     fn small_caps_participate_in_style_identity() {
         let plain = Style::default();
         let mut caps = plain.clone();
-        caps.font_variant = crate::style::FontVariant::SmallCaps;
+        caps.set_font_variant(crate::style::FontVariant::SmallCaps);
         assert_ne!(plain, caps);
         assert!(!plain.eq_except_display(&caps));
         assert_eq!(plain.font_size, caps.font_size);
@@ -78,9 +78,9 @@ mod tests {
             let mut other = initial.clone();
             other.display = crate::style::Display::Inline;
             match variant {
-                0 => other.column_width = Dimension::Px(100.0),
-                1 => other.column_count = Some(3),
-                _ => other.column_fill = crate::style::ColumnFill::Auto,
+                0 => other.set_column_width(Dimension::Px(100.0)),
+                1 => other.set_column_count(Some(3)),
+                _ => other.set_column_fill(crate::style::ColumnFill::Auto),
             }
             assert!(!initial.eq_except_display(&other), "variant={variant}");
         }
@@ -279,20 +279,20 @@ mod tests {
         assert!(matches!(style.display, crate::style::Display::Flex));
         assert!(matches!(style.position, crate::style::Position::Static));
         assert!(matches!(
-            style.flex_direction,
+            style.flex_direction(),
             crate::style::FlexDirection::Column
         ));
         assert!(matches!(
-            style.justify_content,
+            style.justify_content(),
             crate::style::JustifyContent::FlexStart
         ));
         assert!(matches!(
-            style.align_items,
+            style.align_items(),
             crate::style::AlignItems::Stretch
         ));
-        assert_eq!(style.flex_grow, 0.0);
-        assert_eq!(style.flex_shrink, 1.0);
-        assert_eq!(style.gap, 0.0);
+        assert_eq!(style.flex_grow(), 0.0);
+        assert_eq!(style.flex_shrink(), 1.0);
+        assert_eq!(style.gap(), 0.0);
         assert_eq!(style.font_size, 16.0);
         assert_eq!(style.font_weight, 400);
         assert_eq!(style.opacity, 1.0);
@@ -404,7 +404,7 @@ mod tests {
             ComponentKind::Text { content } if content == "Child"
         ));
         assert!(matches!(
-            column.style.flex_direction,
+            column.style.flex_direction(),
             crate::style::FlexDirection::Column
         ));
     }
@@ -418,7 +418,7 @@ mod tests {
         assert!(matches!(row.kind, ComponentKind::Row));
         assert_eq!(row.children.len(), 2);
         assert!(matches!(
-            row.style.flex_direction,
+            row.style.flex_direction(),
             crate::style::FlexDirection::Row
         ));
     }

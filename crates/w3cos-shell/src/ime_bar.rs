@@ -1153,15 +1153,16 @@ fn candidate_children(show_preedit: bool) -> Vec<Component> {
             .max(24.0);
         children.push(Component::text(
             locale::t_args("ime-preedit", &[("spelling", &shown)]),
-            Style {
-                width: Dimension::Px(width),
-                min_width: Dimension::Px(width),
-                flex_shrink: 0.0,
-                font_size: 13.0,
-                font_weight: 650,
-                color: ink_token(),
-                white_space: WhiteSpace::NoWrap,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.width = Dimension::Px(width);
+                __style.set_min_width(Dimension::Px(width));
+                __style.set_flex_shrink(0.0);
+                __style.font_size = 13.0;
+                __style.font_weight = 650;
+                __style.color = ink_token();
+                __style.set_white_space(WhiteSpace::NoWrap);
+                __style
             },
         ));
     }
@@ -1200,28 +1201,29 @@ pub(crate) fn candidate_layer() -> Option<Component> {
     let (x, y) = candidate_origin(width, height);
     let bar_w = bar_width(width);
     let mut bar = Component::row(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(x),
-            top: Dimension::Px(y),
-            width: Dimension::Px(bar_w),
-            height: Dimension::Px(BAR_H),
-            gap: 4.0,
-            padding: Edges::xy(6.0, 0.0),
-            flex_wrap: FlexWrap::NoWrap,
-            overflow: Overflow::Hidden,
-            align_items: AlignItems::Center,
-            background: Color::from_hex("#162433"),
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: 12.0,
-            box_sizing: BoxSizing::BorderBox,
-            z_index: CHROME_Z + 5,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(x));
+            __style.set_top(Dimension::Px(y));
+            __style.width = Dimension::Px(bar_w);
+            __style.height = Dimension::Px(BAR_H);
+            __style.set_gap(4.0);
+            __style.padding = Edges::xy(6.0, 0.0);
+            __style.set_flex_wrap(FlexWrap::NoWrap);
+            __style.set_overflow(Overflow::Hidden);
+            __style.set_align_items(AlignItems::Center);
+            __style.background = Color::from_hex("#162433");
+            __style.set_border_width(1.0);
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(12.0);
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_z_index(CHROME_Z + 5);
+            __style
         },
         candidate_children(true),
     );
-    bar.style.z_index = CHROME_Z + 5;
+    bar.style.set_z_index(CHROME_Z + 5);
     Some(bar)
 }
 
@@ -1250,40 +1252,42 @@ pub(crate) fn modality_layer() -> Option<Component> {
     }
     let (x, y) = candidate_origin(width, height);
     let mut bar = Component::row(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(x),
-            top: Dimension::Px(y),
-            width: Dimension::Px(bar_width(width)),
-            z_index: CHROME_Z + 4,
-            ..smart_bar_style(true)
+        {
+            let mut __style = smart_bar_style(true);
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(x));
+            __style.set_top(Dimension::Px(y));
+            __style.width = Dimension::Px(bar_width(width));
+            __style.set_z_index(CHROME_Z + 4);
+            __style
         },
         modality_children(),
     );
-    bar.style.z_index = CHROME_Z + 4;
+    bar.style.set_z_index(CHROME_Z + 4);
     Some(bar)
 }
 
 fn smart_bar_style(desktop: bool) -> Style {
-    Style {
-        flex_shrink: 0.0,
-        height: Dimension::Px(BAR_H),
-        gap: 4.0,
-        margin: if desktop {
+    {
+        let mut __style = Style::default();
+        __style.set_flex_shrink(0.0);
+        __style.height = Dimension::Px(BAR_H);
+        __style.set_gap(4.0);
+        __style.margin = if desktop {
             Edges::ZERO
         } else {
             Edges::xy(8.0, 4.0)
-        },
-        padding: Edges::xy(6.0, 0.0),
-        flex_wrap: FlexWrap::NoWrap,
-        overflow: Overflow::Hidden,
-        align_items: AlignItems::Center,
-        background: Color::from_hex("#162433"),
-        border_width: 1.0,
-        border_color: line_strong(),
-        border_radius: 12.0,
-        box_sizing: BoxSizing::BorderBox,
-        ..Style::default()
+        };
+        __style.padding = Edges::xy(6.0, 0.0);
+        __style.set_flex_wrap(FlexWrap::NoWrap);
+        __style.set_overflow(Overflow::Hidden);
+        __style.set_align_items(AlignItems::Center);
+        __style.background = Color::from_hex("#162433");
+        __style.set_border_width(1.0);
+        __style.set_border_color(line_strong());
+        __style.set_border_radius(12.0);
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style
     }
 }
 
@@ -1306,28 +1310,29 @@ fn modality_children() -> Vec<Component> {
 }
 
 fn modality_button(key: &str, code: u8, ready: bool, hold: bool) -> Component {
-    let mut style = Style {
-        background: Color::from_hex(if ready { "#14362c" } else { "#243444" }),
-        border_width: 1.0,
-        border_color: Color::from_hex(if ready { "#1c8f62" } else { "#3d5570" }),
-        border_radius: 8.0,
-        font_size: 13.0,
-        font_weight: 650,
-        color: Color::from_hex(if ready { "#e9fff5" } else { "#c5d0dc" }),
-        padding: Edges::xy(8.0, 0.0),
-        height: Dimension::Px(CHIP_H),
-        min_height: Dimension::Px(CHIP_H),
-        flex_shrink: 0.0,
-        flex_grow: 0.0,
-        box_sizing: BoxSizing::BorderBox,
-        white_space: WhiteSpace::NoWrap,
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.background = Color::from_hex(if ready { "#14362c" } else { "#243444" });
+        __style.set_border_width(1.0);
+        __style.set_border_color(Color::from_hex(if ready { "#1c8f62" } else { "#3d5570" }));
+        __style.set_border_radius(8.0);
+        __style.font_size = 13.0;
+        __style.font_weight = 650;
+        __style.color = Color::from_hex(if ready { "#e9fff5" } else { "#c5d0dc" });
+        __style.padding = Edges::xy(8.0, 0.0);
+        __style.height = Dimension::Px(CHIP_H);
+        __style.set_min_height(Dimension::Px(CHIP_H));
+        __style.set_flex_shrink(0.0);
+        __style.set_flex_grow(0.0);
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style.set_white_space(WhiteSpace::NoWrap);
+        __style
     };
     keep_ime(&mut style);
     if hold {
-        let mut props = style.custom_properties.take().unwrap_or_default();
+        let mut props = style.custom_properties_mut().take().unwrap_or_default();
         props.insert("--w3cos-hold".to_string(), code.to_string());
-        style.custom_properties = Some(props);
+        style.set_custom_properties(Some(props));
     }
     Component::button_with_click(locale::t(key), style, invoke(code))
 }
@@ -1338,29 +1343,30 @@ pub(crate) fn phone_candidate_strip() -> Option<Component> {
         return None;
     }
     Some(Component::row(
-        Style {
-            flex_shrink: 0.0,
-            height: Dimension::Px(BAR_H),
-            gap: 4.0,
-            margin: Edges::xy(8.0, 4.0),
-            padding: Edges::xy(6.0, 0.0),
-            flex_wrap: FlexWrap::NoWrap,
-            overflow: Overflow::Hidden,
-            align_items: AlignItems::Center,
-            background: Color::from_hex("#162433"),
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: 12.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_shrink(0.0);
+            __style.height = Dimension::Px(BAR_H);
+            __style.set_gap(4.0);
+            __style.margin = Edges::xy(8.0, 4.0);
+            __style.padding = Edges::xy(6.0, 0.0);
+            __style.set_flex_wrap(FlexWrap::NoWrap);
+            __style.set_overflow(Overflow::Hidden);
+            __style.set_align_items(AlignItems::Center);
+            __style.background = Color::from_hex("#162433");
+            __style.set_border_width(1.0);
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(12.0);
+            __style
         },
         candidate_children(false),
     ))
 }
 
 fn keep_ime(style: &mut Style) {
-    let mut props = style.custom_properties.take().unwrap_or_default();
+    let mut props = style.custom_properties_mut().take().unwrap_or_default();
     props.insert("--w3cos-ime-keep".to_string(), "1".to_string());
-    style.custom_properties = Some(props);
+    style.set_custom_properties(Some(props));
 }
 
 fn keyboard_inner(viewport: f32) -> f32 {
@@ -1377,42 +1383,44 @@ fn even_key(inner: f32, count: usize) -> f32 {
 }
 
 fn soft_key(label: String, key: &str, width: f32, special: bool) -> Component {
-    let mut style = Style {
-        width: Dimension::Px(width),
-        min_width: Dimension::Px(width),
-        max_width: Dimension::Px(width),
-        flex_grow: 0.0,
-        flex_shrink: 0.0,
-        height: Dimension::Px(KEY_ROW),
-        min_height: Dimension::Px(KEY_ROW),
-        background: Color::from_hex(if special { "#1b2c3e" } else { "#24384a" }),
-        border_radius: 8.0,
-        font_size: 16.0,
-        font_weight: 650,
-        color: Color::from_hex("#f4f7fb"),
-        padding: Edges::ZERO,
-        box_sizing: BoxSizing::BorderBox,
-        overflow: Overflow::Hidden,
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(width);
+        __style.set_min_width(Dimension::Px(width));
+        __style.set_max_width(Dimension::Px(width));
+        __style.set_flex_grow(0.0);
+        __style.set_flex_shrink(0.0);
+        __style.height = Dimension::Px(KEY_ROW);
+        __style.set_min_height(Dimension::Px(KEY_ROW));
+        __style.background = Color::from_hex(if special { "#1b2c3e" } else { "#24384a" });
+        __style.set_border_radius(8.0);
+        __style.font_size = 16.0;
+        __style.font_weight = 650;
+        __style.color = Color::from_hex("#f4f7fb");
+        __style.padding = Edges::ZERO;
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style.set_overflow(Overflow::Hidden);
+        __style
     };
-    style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([
+    style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
         ("--w3cos-softkey".to_string(), key.to_string()),
         ("--w3cos-ime-keep".to_string(), "1".to_string()),
-    ]));
+    ])));
     Component::button_with_click(label, style, invoke(OP_SOFTKEY))
 }
 
 fn key_row(width: f32, children: Vec<Component>) -> Component {
     Component::row(
-        Style {
-            width: Dimension::Px(width),
-            height: Dimension::Px(KEY_ROW),
-            gap: KEY_GAP,
-            align_items: AlignItems::Center,
-            flex_shrink: 0.0,
-            overflow: Overflow::Hidden,
-            box_sizing: BoxSizing::BorderBox,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(width);
+            __style.height = Dimension::Px(KEY_ROW);
+            __style.set_gap(KEY_GAP);
+            __style.set_align_items(AlignItems::Center);
+            __style.set_flex_shrink(0.0);
+            __style.set_overflow(Overflow::Hidden);
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style
         },
         children,
     )
@@ -1449,31 +1457,32 @@ pub(crate) fn phone_keyboard() -> Option<Component> {
     let space_w = (inner - enter_w - KEY_GAP).max(0.0);
     let mut mode = mode_button();
     mode.style.width = Dimension::Px(mode_w);
-    mode.style.min_width = Dimension::Px(mode_w);
-    mode.style.max_width = Dimension::Px(mode_w);
-    mode.style.flex_grow = 0.0;
-    mode.style.flex_shrink = 0.0;
+    mode.style.set_min_width(Dimension::Px(mode_w));
+    mode.style.set_max_width(Dimension::Px(mode_w));
+    mode.style.set_flex_grow(0.0);
+    mode.style.set_flex_shrink(0.0);
     mode.style.height = Dimension::Px(KEY_ROW);
-    mode.style.min_height = Dimension::Px(KEY_ROW);
+    mode.style.set_min_height(Dimension::Px(KEY_ROW));
     let mut board = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(0.0),
-            top: Dimension::Px((height - KEYBOARD_HEIGHT).max(0.0)),
-            width: Dimension::Px(width),
-            height: Dimension::Px(KEYBOARD_HEIGHT),
-            padding: Edges::xy(KEY_MARGIN, 4.0),
-            gap: 6.0,
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            background: Color::from_hex("#10161d"),
-            border_width: KEY_BORDER,
-            border_color: line_strong(),
-            box_sizing: BoxSizing::BorderBox,
-            overflow: Overflow::Hidden,
-            z_index: CHROME_Z + 6,
-            flex_shrink: 0.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(0.0));
+            __style.set_top(Dimension::Px((height - KEYBOARD_HEIGHT).max(0.0)));
+            __style.width = Dimension::Px(width);
+            __style.height = Dimension::Px(KEYBOARD_HEIGHT);
+            __style.padding = Edges::xy(KEY_MARGIN, 4.0);
+            __style.set_gap(6.0);
+            __style.set_justify_content(JustifyContent::Center);
+            __style.set_align_items(AlignItems::Center);
+            __style.background = Color::from_hex("#10161d");
+            __style.set_border_width(KEY_BORDER);
+            __style.set_border_color(line_strong());
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_overflow(Overflow::Hidden);
+            __style.set_z_index(CHROME_Z + 6);
+            __style.set_flex_shrink(0.0);
+            __style
         },
         vec![
             letter_row(&["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"], key10),
@@ -1501,7 +1510,7 @@ pub(crate) fn phone_keyboard() -> Option<Component> {
             ),
         ],
     );
-    board.style.z_index = CHROME_Z + 6;
+    board.style.set_z_index(CHROME_Z + 6);
     Some(board)
 }
 
@@ -1511,18 +1520,19 @@ fn mode_button() -> Component {
     } else {
         locale::t("ime-mode-direct")
     };
-    let mut style = Style {
-        background: Color::from_hex("#24384a"),
-        border_radius: 8.0,
-        font_size: 13.0,
-        font_weight: 700,
-        color: Color::WHITE,
-        padding: Edges::xy(8.0, 0.0),
-        height: Dimension::Px(CHIP_H),
-        min_height: Dimension::Px(CHIP_H),
-        flex_shrink: 0.0,
-        box_sizing: BoxSizing::BorderBox,
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.background = Color::from_hex("#24384a");
+        __style.set_border_radius(8.0);
+        __style.font_size = 13.0;
+        __style.font_weight = 700;
+        __style.color = Color::WHITE;
+        __style.padding = Edges::xy(8.0, 0.0);
+        __style.height = Dimension::Px(CHIP_H);
+        __style.set_min_height(Dimension::Px(CHIP_H));
+        __style.set_flex_shrink(0.0);
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style
     };
     keep_ime(&mut style);
     Component::button_with_click(label, style, invoke(OP_IME_MODE))
@@ -1531,41 +1541,43 @@ fn mode_button() -> Component {
 fn action_button(offer: &CommandOffer) -> Component {
     let mark = locale::t("ime-action-mark");
     let label = locale::t_args("ime-action", &[("text", &offer.summary), ("mark", &mark)]);
-    let mut style = Style {
-        background: Color::from_hex("#f4f1ea"),
-        border_width: 1.0,
-        border_color: Color::from_hex("#d4a017"),
-        border_radius: 8.0,
-        font_size: 13.0,
-        font_weight: 650,
-        color: Color::from_hex("#1a2836"),
-        padding: Edges::xy(6.0, 0.0),
-        height: Dimension::Px(CHIP_H),
-        min_height: Dimension::Px(CHIP_H),
-        flex_shrink: 0.0,
-        flex_grow: 0.0,
-        box_sizing: BoxSizing::BorderBox,
-        white_space: WhiteSpace::NoWrap,
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.background = Color::from_hex("#f4f1ea");
+        __style.set_border_width(1.0);
+        __style.set_border_color(Color::from_hex("#d4a017"));
+        __style.set_border_radius(8.0);
+        __style.font_size = 13.0;
+        __style.font_weight = 650;
+        __style.color = Color::from_hex("#1a2836");
+        __style.padding = Edges::xy(6.0, 0.0);
+        __style.height = Dimension::Px(CHIP_H);
+        __style.set_min_height(Dimension::Px(CHIP_H));
+        __style.set_flex_shrink(0.0);
+        __style.set_flex_grow(0.0);
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style.set_white_space(WhiteSpace::NoWrap);
+        __style
     };
     keep_ime(&mut style);
     Component::button_with_click(label, style, invoke(OP_IME_ACTION))
 }
 
 fn candidate_button(label: String, code: u8) -> Component {
-    let mut style = Style {
-        background: Color::from_hex("#1c8f62"),
-        border_radius: 8.0,
-        font_size: 13.0,
-        font_weight: 650,
-        color: Color::WHITE,
-        padding: Edges::xy(6.0, 0.0),
-        height: Dimension::Px(CHIP_H),
-        min_height: Dimension::Px(CHIP_H),
-        flex_shrink: 0.0,
-        flex_grow: 0.0,
-        box_sizing: BoxSizing::BorderBox,
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.background = Color::from_hex("#1c8f62");
+        __style.set_border_radius(8.0);
+        __style.font_size = 13.0;
+        __style.font_weight = 650;
+        __style.color = Color::WHITE;
+        __style.padding = Edges::xy(6.0, 0.0);
+        __style.height = Dimension::Px(CHIP_H);
+        __style.set_min_height(Dimension::Px(CHIP_H));
+        __style.set_flex_shrink(0.0);
+        __style.set_flex_grow(0.0);
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style
     };
     keep_ime(&mut style);
     Component::button_with_click(label, style, invoke(code))
@@ -2288,39 +2300,37 @@ fn screen_ask_card() -> Component {
     let (width, height) = state::shell_viewport();
     let card_w = (width - 48.0).clamp(280.0, 440.0);
     let mut card = Component::column(
-        Style {
-            width: Dimension::Px(card_w),
-            padding: Edges::all(16.0),
-            gap: 12.0,
-            background: Color::from_hex("#162433"),
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: 16.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(card_w);
+            __style.padding = Edges::all(16.0);
+            __style.set_gap(12.0);
+            __style.background = Color::from_hex("#162433");
+            __style.set_border_width(1.0);
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(16.0);
+            __style
         },
         vec![
-            Component::text(
-                locale::t("ime-screen-title"),
-                Style {
-                    font_size: 18.0,
-                    font_weight: 700,
-                    color: Color::from_hex("#f4f7fb"),
-                    ..Style::default()
-                },
-            ),
-            Component::text(
-                locale::t("ime-screen-impact"),
-                Style {
-                    font_size: 14.0,
-                    color: Color::from_hex("#c5d0dc"),
-                    ..Style::default()
-                },
-            ),
+            Component::text(locale::t("ime-screen-title"), {
+                let mut __style = Style::default();
+                __style.font_size = 18.0;
+                __style.font_weight = 700;
+                __style.color = Color::from_hex("#f4f7fb");
+                __style
+            }),
+            Component::text(locale::t("ime-screen-impact"), {
+                let mut __style = Style::default();
+                __style.font_size = 14.0;
+                __style.color = Color::from_hex("#c5d0dc");
+                __style
+            }),
             Component::row(
-                Style {
-                    height: Dimension::Px(40.0),
-                    gap: 8.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(40.0);
+                    __style.set_gap(8.0);
+                    __style
                 },
                 vec![
                     ink_pad_button(
@@ -2340,12 +2350,13 @@ fn screen_ask_card() -> Component {
     keep_ime(&mut card.style);
     mark_prop(&mut card.style, "--w3cos-screen", "ask");
     let mut wrap = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(((width - card_w) * 0.5).max(16.0)),
-            top: Dimension::Px((height * 0.28).clamp(24.0, 220.0)),
-            z_index: CHROME_Z + 8,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(((width - card_w) * 0.5).max(16.0)));
+            __style.set_top(Dimension::Px((height * 0.28).clamp(24.0, 220.0)));
+            __style.set_z_index(CHROME_Z + 8);
+            __style
         },
         vec![card],
     );
@@ -2366,39 +2377,39 @@ fn screen_drag_layer() -> Component {
         let rect_h = (session.screen_y0 - session.screen_y1).abs().min(sh - top);
         Some((left, top, rect_w.max(1.0), rect_h.max(1.0)))
     });
-    let mut surface_style = Style {
-        width: Dimension::Px(sw),
-        height: Dimension::Px(sh),
-        min_height: Dimension::Px(sh),
-        flex_shrink: 0.0,
-        background: Color::from_hex("#07101899"),
-        ..Style::default()
+    let mut surface_style = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(sw);
+        __style.height = Dimension::Px(sh);
+        __style.set_min_height(Dimension::Px(sh));
+        __style.set_flex_shrink(0.0);
+        __style.background = Color::from_hex("#07101899");
+        __style
     };
     keep_ime(&mut surface_style);
     mark_prop(&mut surface_style, "--w3cos-ink", "1");
     mark_prop(&mut surface_style, "--w3cos-screen", "region");
-    let mut surface_children = vec![Component::text(
-        locale::t("ime-screen-hint"),
-        Style {
-            font_size: 15.0,
-            font_weight: 650,
-            color: Color::from_hex("#f4f7fb"),
-            margin: Edges::xy(16.0, 12.0),
-            ..Style::default()
-        },
-    )];
+    let mut surface_children = vec![Component::text(locale::t("ime-screen-hint"), {
+        let mut __style = Style::default();
+        __style.font_size = 15.0;
+        __style.font_weight = 650;
+        __style.color = Color::from_hex("#f4f7fb");
+        __style.margin = Edges::xy(16.0, 12.0);
+        __style
+    })];
     if let Some((left, top, rect_w, rect_h)) = selection {
         surface_children.push(Component::column(
-            Style {
-                position: Position::Absolute,
-                left: Dimension::Px(left),
-                top: Dimension::Px(top),
-                width: Dimension::Px(rect_w),
-                height: Dimension::Px(rect_h),
-                border_width: 2.0,
-                border_color: Color::from_hex("#f0d7b4"),
-                background: Color::from_hex("#f0d7b433"),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.position = Position::Absolute;
+                __style.set_left(Dimension::Px(left));
+                __style.set_top(Dimension::Px(top));
+                __style.width = Dimension::Px(rect_w);
+                __style.height = Dimension::Px(rect_h);
+                __style.set_border_width(2.0);
+                __style.set_border_color(Color::from_hex("#f0d7b4"));
+                __style.background = Color::from_hex("#f0d7b433");
+                __style
             },
             Vec::new(),
         ));
@@ -2406,37 +2417,37 @@ fn screen_drag_layer() -> Component {
     let mut surface = Component::column(surface_style, surface_children);
     surface.on_click = invoke(OP_SCRIM);
     let mut layer = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(0.0),
-            top: Dimension::Px(0.0),
-            width: Dimension::Px(width),
-            height: Dimension::Px(height),
-            background: Color::from_hex("#071018cc"),
-            z_index: CHROME_Z + 8,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(0.0));
+            __style.set_top(Dimension::Px(0.0));
+            __style.width = Dimension::Px(width);
+            __style.height = Dimension::Px(height);
+            __style.background = Color::from_hex("#071018cc");
+            __style.set_z_index(CHROME_Z + 8);
+            __style
         },
         vec![
             Component::row(
-                Style {
-                    height: Dimension::Px(sy),
-                    padding: Edges::xy(12.0, 6.0),
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    flex_shrink: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(sy);
+                    __style.padding = Edges::xy(12.0, 6.0);
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_flex_shrink(0.0);
+                    __style
                 },
                 vec![
-                    Component::text(
-                        locale::t("ime-screen-live"),
-                        Style {
-                            font_size: 14.0,
-                            font_weight: 700,
-                            color: Color::from_hex("#f4f7fb"),
-                            flex_grow: 1.0,
-                            ..Style::default()
-                        },
-                    ),
+                    Component::text(locale::t("ime-screen-live"), {
+                        let mut __style = Style::default();
+                        __style.font_size = 14.0;
+                        __style.font_weight = 700;
+                        __style.color = Color::from_hex("#f4f7fb");
+                        __style.set_flex_grow(1.0);
+                        __style
+                    }),
                     ink_pad_button(&locale::t("cancel"), OP_IME_SCREEN_NO, 96.0),
                 ],
             ),
@@ -2515,9 +2526,9 @@ fn ink_svg(strokes: &[InkStroke], width: f32, height: f32) -> String {
 }
 
 fn mark_prop(style: &mut Style, key: &str, value: &str) {
-    let mut props = style.custom_properties.take().unwrap_or_default();
+    let mut props = style.custom_properties_mut().take().unwrap_or_default();
     props.insert(key.to_string(), value.to_string());
-    style.custom_properties = Some(props);
+    style.set_custom_properties(Some(props));
 }
 
 /// Drawing surface. Hidden for secure fields. Phone pad replaces the keyboard rect.
@@ -2533,41 +2544,41 @@ pub(crate) fn ink_pad_layer() -> Option<Component> {
     }
     let (geom, strokes) = drawn;
     let phone = state::shell_viewport().0 < 600.0;
-    let mut surface_style = Style {
-        width: Dimension::Px(geom.sw),
-        height: Dimension::Px(geom.sh),
-        min_height: Dimension::Px(geom.sh),
-        flex_shrink: 0.0,
-        background: Color::from_hex("#f7f4ee"),
-        border_radius: 10.0,
-        border_width: 1.0,
-        border_color: Color::from_hex("#d7c7a2"),
-        overflow: Overflow::Hidden,
-        align_items: AlignItems::Center,
-        justify_content: JustifyContent::Center,
-        ..Style::default()
+    let mut surface_style = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(geom.sw);
+        __style.height = Dimension::Px(geom.sh);
+        __style.set_min_height(Dimension::Px(geom.sh));
+        __style.set_flex_shrink(0.0);
+        __style.background = Color::from_hex("#f7f4ee");
+        __style.set_border_radius(10.0);
+        __style.set_border_width(1.0);
+        __style.set_border_color(Color::from_hex("#d7c7a2"));
+        __style.set_overflow(Overflow::Hidden);
+        __style.set_align_items(AlignItems::Center);
+        __style.set_justify_content(JustifyContent::Center);
+        __style
     };
     keep_ime(&mut surface_style);
     mark_prop(&mut surface_style, "--w3cos-ink", "1");
     let surface_child = if strokes.is_empty() {
-        Component::text(
-            locale::t("ime-ink-hint"),
-            Style {
-                font_size: 15.0,
-                font_weight: 650,
-                color: Color::from_hex("#8a7b62"),
-                ..Style::default()
-            },
-        )
+        Component::text(locale::t("ime-ink-hint"), {
+            let mut __style = Style::default();
+            __style.font_size = 15.0;
+            __style.font_weight = 650;
+            __style.color = Color::from_hex("#8a7b62");
+            __style
+        })
     } else {
         Component::svg_document(
             ink_svg(&strokes, geom.sw, geom.sh),
             geom.sw.max(1.0) as u32,
             geom.sh.max(1.0) as u32,
-            Style {
-                width: Dimension::Px(geom.sw),
-                height: Dimension::Px(geom.sh),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.width = Dimension::Px(geom.sw);
+                __style.height = Dimension::Px(geom.sh);
+                __style
             },
         )
     };
@@ -2575,32 +2586,34 @@ pub(crate) fn ink_pad_layer() -> Option<Component> {
     surface.on_click = invoke(OP_SCRIM);
     let button_w = ((geom.w - 16.0 - 8.0) * 0.5).max(48.0);
     let mut pad = Component::column(
-        Style {
-            position: Position::Absolute,
-            left: Dimension::Px(geom.x),
-            top: Dimension::Px(geom.y),
-            width: Dimension::Px(geom.w),
-            height: Dimension::Px(geom.h),
-            padding: Edges::all(8.0),
-            gap: 8.0,
-            background: Color::from_hex("#10161d"),
-            border_width: 1.0,
-            border_color: line_strong(),
-            border_radius: if phone { 0.0 } else { 12.0 },
-            box_sizing: BoxSizing::BorderBox,
-            overflow: Overflow::Hidden,
-            z_index: if phone { CHROME_Z + 6 } else { CHROME_Z + 4 },
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.position = Position::Absolute;
+            __style.set_left(Dimension::Px(geom.x));
+            __style.set_top(Dimension::Px(geom.y));
+            __style.width = Dimension::Px(geom.w);
+            __style.height = Dimension::Px(geom.h);
+            __style.padding = Edges::all(8.0);
+            __style.set_gap(8.0);
+            __style.background = Color::from_hex("#10161d");
+            __style.set_border_width(1.0);
+            __style.set_border_color(line_strong());
+            __style.set_border_radius(if phone { 0.0 } else { 12.0 });
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.set_overflow(Overflow::Hidden);
+            __style.set_z_index(if phone { CHROME_Z + 6 } else { CHROME_Z + 4 });
+            __style
         },
         vec![
             surface,
             Component::row(
-                Style {
-                    height: Dimension::Px(40.0),
-                    gap: 8.0,
-                    align_items: AlignItems::Center,
-                    flex_shrink: 0.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.height = Dimension::Px(40.0);
+                    __style.set_gap(8.0);
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_flex_shrink(0.0);
+                    __style
                 },
                 vec![
                     ink_pad_button(&locale::t("ime-ink-clear"), OP_IME_INK_CLEAR, button_w),
@@ -2611,23 +2624,25 @@ pub(crate) fn ink_pad_layer() -> Option<Component> {
     );
     keep_ime(&mut pad.style);
     pad.on_click = invoke(OP_SCRIM);
-    pad.style.z_index = if phone { CHROME_Z + 6 } else { CHROME_Z + 4 };
+    pad.style
+        .set_z_index(if phone { CHROME_Z + 6 } else { CHROME_Z + 4 });
     Some(pad)
 }
 
 fn ink_pad_button(label: &str, code: u8, width: f32) -> Component {
-    let mut style = Style {
-        width: Dimension::Px(width),
-        min_width: Dimension::Px(width),
-        height: Dimension::Px(36.0),
-        min_height: Dimension::Px(36.0),
-        flex_grow: 1.0,
-        background: Color::from_hex("#24384a"),
-        border_radius: 8.0,
-        font_size: 14.0,
-        font_weight: 650,
-        color: Color::from_hex("#f4f7fb"),
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(width);
+        __style.set_min_width(Dimension::Px(width));
+        __style.height = Dimension::Px(36.0);
+        __style.set_min_height(Dimension::Px(36.0));
+        __style.set_flex_grow(1.0);
+        __style.background = Color::from_hex("#24384a");
+        __style.set_border_radius(8.0);
+        __style.font_size = 14.0;
+        __style.font_weight = 650;
+        __style.color = Color::from_hex("#f4f7fb");
+        __style
     };
     keep_ime(&mut style);
     Component::button_with_click(label.to_string(), style, invoke(code))
@@ -2888,10 +2903,10 @@ mod tests {
         assert!(dumped.contains("你好"), "{dumped}");
         assert!(!dumped.contains("你号"), "{dumped}");
         assert!(!dumped.contains("你豪"), "{dumped}");
-        assert_eq!(layer.style.flex_wrap, FlexWrap::NoWrap);
-        let top = px(layer.style.top);
+        assert_eq!(layer.style.flex_wrap(), FlexWrap::NoWrap);
+        let top = px(layer.style.top());
         let height = px(layer.style.height);
-        let left = px(layer.style.left);
+        let left = px(layer.style.left());
         let width = px(layer.style.width);
         let intent_top = (800.0_f32 - 84.0 - 78.0).max(8.0);
         assert!(top + height <= intent_top - 8.0 + 0.5);
@@ -2981,7 +2996,7 @@ mod tests {
         let dumped = format!("{layer:?}");
         assert!(dumped.contains("文件"), "{dumped}");
         assert!(dumped.contains(&locale::t("ime-action-mark")), "{dumped}");
-        assert_eq!(layer.style.flex_wrap, FlexWrap::NoWrap);
+        assert_eq!(layer.style.flex_wrap(), FlexWrap::NoWrap);
         assert!(on_key("1"));
         assert_eq!(composed_text(), "文件");
         assert_eq!(command_utterance().as_deref(), Some("open files"));
@@ -3007,14 +3022,14 @@ mod tests {
         state::note_shell_viewport(390.0, 760.0);
         note("intent", "", false, 4, 640.0);
         let board = phone_keyboard().expect("keyboard");
-        let left = px(board.style.left);
+        let left = px(board.style.left());
         let width = px(board.style.width);
-        let top = px(board.style.top);
+        let top = px(board.style.top());
         let height = px(board.style.height);
         assert!(left >= -0.5 && left + width <= 390.0 + 0.5);
         assert!(top >= -0.5 && top + height <= 760.0 + 0.5);
         let pad = spacing_px(board.style.padding.left) + spacing_px(board.style.padding.right);
-        let inner = width - pad - board.style.border_width * 2.0;
+        let inner = width - pad - board.style.border_width() * 2.0;
         assert!(pad >= 16.0, "margins should remain visible");
         assert_eq!(board.children.len(), 4);
         assert_eq!(board.children[0].children.len(), 10, "top row keeps p");
@@ -3026,11 +3041,11 @@ mod tests {
             for key in &row.children {
                 sum += px(key.style.width);
                 count += 1;
-                assert_eq!(key.style.flex_grow, 0.0);
-                assert_eq!(key.style.flex_shrink, 0.0);
+                assert_eq!(key.style.flex_grow(), 0.0);
+                assert_eq!(key.style.flex_shrink(), 0.0);
             }
             if count > 1 {
-                sum += row.style.gap * (count - 1) as f32;
+                sum += row.style.gap() * (count - 1) as f32;
             }
             assert!(sum <= row_w + 0.5, "keys {sum} row {row_w}");
         }
@@ -3061,7 +3076,7 @@ mod tests {
         assert!(dumped.contains(&locale::t("ime-ink")), "{dumped}");
         assert!(dumped.contains(&locale::t("ime-clip")), "{dumped}");
         assert!(dumped.contains(&locale::t("ime-screen")), "{dumped}");
-        assert_eq!(bar.style.flex_wrap, FlexWrap::NoWrap);
+        assert_eq!(bar.style.flex_wrap(), FlexWrap::NoWrap);
         assert!(modality_layer().is_none());
         assert!(matches!(local_clipboard_gate(), ClipboardGate::Read));
         assert!(!crate::handoff::clipboard_sync_enabled());

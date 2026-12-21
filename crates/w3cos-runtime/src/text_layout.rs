@@ -35,18 +35,18 @@ pub(crate) fn authored_line_styles(
 ) -> Option<Vec<Style>> {
     let ends =
         w3cos_std::inline_text::fragment_ends(text, style).unwrap_or_else(|| vec![text.len()]);
-    let normalized = prepare_text_for_white_space(text, style.white_space);
+    let normalized = prepare_text_for_white_space(text, style.white_space());
     let ends = ends
         .into_iter()
-        .map(|end| prepare_text_for_white_space(&text[..end], style.white_space).len())
+        .map(|end| prepare_text_for_white_space(&text[..end], style.white_space()).len())
         .collect::<Vec<_>>();
     let owner_ranges = w3cos_std::inline_text::cssom_owner_ranges(text, style)
         .into_iter()
         .map(|(owner, start, end)| {
             (
                 owner,
-                prepare_text_for_white_space(&text[..start], style.white_space).len(),
-                prepare_text_for_white_space(&text[..end], style.white_space).len(),
+                prepare_text_for_white_space(&text[..start], style.white_space()).len(),
+                prepare_text_for_white_space(&text[..end], style.white_space()).len(),
             )
         })
         .collect::<Vec<_>>();
@@ -126,10 +126,11 @@ pub(crate) fn inline_text_continuation_box(
     }
     let padding = style.padding_lengths();
     let margin = style.margin_lengths();
-    match style.direction {
+    match style.direction() {
         w3cos_std::style::TextDirection::Ltr => {
-            let start =
-                padding.left + margin.left + style.border_left_width.unwrap_or(style.border_width);
+            let start = padding.left
+                + margin.left
+                + style.border_left_width().unwrap_or(style.border_width());
             crate::layout::LayoutRect {
                 x: content.x - start,
                 width: content.width + start,
@@ -139,7 +140,7 @@ pub(crate) fn inline_text_continuation_box(
         w3cos_std::style::TextDirection::Rtl => {
             let start = padding.right
                 + margin.right
-                + style.border_right_width.unwrap_or(style.border_width);
+                + style.border_right_width().unwrap_or(style.border_width());
             crate::layout::LayoutRect {
                 width: content.width + start,
                 ..content
@@ -151,17 +152,17 @@ pub(crate) fn inline_text_continuation_box(
 /// Slice an inline decoration around a shaped line's advance box. Horizontal
 /// edges occur only at the logical first/last fragment; margins never paint.
 pub(crate) fn inline_fragment_border_widths(style: &Style, first: bool, last: bool) -> [f32; 4] {
-    let rtl = style.direction == w3cos_std::style::TextDirection::Rtl;
+    let rtl = style.direction() == w3cos_std::style::TextDirection::Rtl;
     [
-        style.border_top_width.unwrap_or(style.border_width),
+        style.border_top_width().unwrap_or(style.border_width()),
         if (last && !rtl) || (first && rtl) {
-            style.border_right_width.unwrap_or(style.border_width)
+            style.border_right_width().unwrap_or(style.border_width())
         } else {
             0.0
         },
-        style.border_bottom_width.unwrap_or(style.border_width),
+        style.border_bottom_width().unwrap_or(style.border_width()),
         if (first && !rtl) || (last && rtl) {
-            style.border_left_width.unwrap_or(style.border_width)
+            style.border_left_width().unwrap_or(style.border_width())
         } else {
             0.0
         },
@@ -178,19 +179,19 @@ pub(crate) fn inline_fragment_background_box(
     last: bool,
 ) -> crate::layout::LayoutRect {
     let padding = style.padding_lengths();
-    let rtl = style.direction == w3cos_std::style::TextDirection::Rtl;
+    let rtl = style.direction() == w3cos_std::style::TextDirection::Rtl;
     let left = if (first && !rtl) || (last && rtl) {
-        padding.left + style.border_left_width.unwrap_or(style.border_width)
+        padding.left + style.border_left_width().unwrap_or(style.border_width())
     } else {
         0.0
     };
     let right = if (last && !rtl) || (first && rtl) {
-        padding.right + style.border_right_width.unwrap_or(style.border_width)
+        padding.right + style.border_right_width().unwrap_or(style.border_width())
     } else {
         0.0
     };
-    let top = padding.top + style.border_top_width.unwrap_or(style.border_width);
-    let bottom = padding.bottom + style.border_bottom_width.unwrap_or(style.border_width);
+    let top = padding.top + style.border_top_width().unwrap_or(style.border_width());
+    let bottom = padding.bottom + style.border_bottom_width().unwrap_or(style.border_width());
     crate::layout::LayoutRect {
         x: line.x - left,
         y: line.y - top,
@@ -1048,21 +1049,28 @@ pub(crate) fn font_render_text_for_style_with_boundaries<'a>(
     style: &w3cos_std::style::Style,
 ) -> (Cow<'a, str>, Vec<usize>) {
     let language = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-text-language"));
-    let continues_word = style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-text-transform-continues-word")
-            .is_some_and(|value| value == "1")
-    });
+    let continues_word = style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-text-transform-continues-word")
+                .is_some_and(|value| value == "1")
+        });
     let transformed =
-        w3cos_std::style::transformed_text(text, style.text_transform, language, continues_word);
-    if style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-bidi-visual-order")
-            .is_some_and(|value| value == "1")
-    }) {
+        w3cos_std::style::transformed_text(text, style.text_transform(), language, continues_word);
+    if style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-bidi-visual-order")
+                .is_some_and(|value| value == "1")
+        })
+    {
         if transformed
             .chars()
             .any(|character| font_glyph_character(character) != character)
@@ -1075,9 +1083,9 @@ pub(crate) fn font_render_text_for_style_with_boundaries<'a>(
         return (transformed, Vec::new());
     }
     match transformed {
-        Cow::Borrowed(text) => font_render_text_with_boundaries(text, style.direction),
+        Cow::Borrowed(text) => font_render_text_with_boundaries(text, style.direction()),
         Cow::Owned(text) => {
-            let (rendered, boundaries) = font_render_text_with_boundaries(&text, style.direction);
+            let (rendered, boundaries) = font_render_text_with_boundaries(&text, style.direction());
             (Cow::Owned(rendered.into_owned()), boundaries)
         }
     }
@@ -1132,7 +1140,7 @@ pub fn wrapped_block_height_estimate(content: &str, width: f32, style: &Style) -
         inner_w,
         style.font_size,
         style.line_height,
-        style.white_space,
+        style.white_space(),
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
@@ -1147,7 +1155,7 @@ pub fn text_intrinsic_size_estimate(content: &str, style: &Style, wrap_width: f3
         inner_w,
         style.font_size,
         style.line_height,
-        style.white_space,
+        style.white_space(),
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
@@ -1182,10 +1190,10 @@ fn text_intrinsic_size_font_slow(
 ) -> (f32, f32) {
     let inner_w =
         (wrap_width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space);
+    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
-    let h = if used_line_count == 1 && style.line_height_computed_px.is_none() {
+    let h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
         single_line_content_height(&lines[0], style.font_size, style.line_height, font)
     } else {
         used_line_count as f32 * line_h
@@ -1195,7 +1203,7 @@ fn text_intrinsic_size_font_slow(
         .map(|line| measure_text_width_font(line, style.font_size, font))
         .fold(0.0f32, f32::max);
     let mut width = max_line_w + style.padding_lengths().left + style.padding_lengths().right;
-    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width {
+    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width() {
         width = width.max(min_width);
     }
     (
@@ -1223,10 +1231,10 @@ fn wrapped_block_height_font_slow(
     font: &fontdue::Font,
 ) -> f32 {
     let inner_w = (width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space);
+    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
-    let block_h = if used_line_count == 1 && style.line_height_computed_px.is_none() {
+    let block_h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
         single_line_content_height(&lines[0], style.font_size, style.line_height, font)
     } else {
         // An authored length (`line-height: 20px`) is the line box. Ink may
@@ -1364,7 +1372,7 @@ pub(crate) fn fast_text_intrinsic_size(
     let (advance, content_height) = fast_single_line(content, style, wrap_width, font)?;
     let padding = style.padding_lengths();
     let mut width = advance + padding.left + padding.right;
-    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width {
+    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width() {
         width = width.max(min_width);
     }
     Some((width, content_height + padding.top + padding.bottom))
@@ -1389,7 +1397,7 @@ fn fast_single_line(
     wrap_width: f32,
     font: &fontdue::Font,
 ) -> Option<(f32, f32)> {
-    if !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap) {
+    if !matches!(style.white_space(), WhiteSpace::Normal | WhiteSpace::NoWrap) {
         return None;
     }
     if !css_collapse_is_identity(content) {
@@ -1398,14 +1406,14 @@ fn fast_single_line(
     let padding = style.padding_lengths();
     let raw_inner = wrap_width - padding.left - padding.right;
     let advance = measure_text_width_font(content, style.font_size, font);
-    if style.white_space == WhiteSpace::Normal {
+    if style.white_space() == WhiteSpace::Normal {
         // `wrap_greedy` treats a max width of 1px as the narrow-constraint
         // path, and a run wraps only when the next glyph would exceed it.
         if raw_inner <= 1.0 || advance > raw_inner {
             return None;
         }
     }
-    let content_height = if style.line_height_computed_px.is_none() {
+    let content_height = if style.line_height_computed_px().is_none() {
         single_line_content_height(content, style.font_size, style.line_height, font)
     } else {
         crate::layout::inline_style_line_height(style)
@@ -2049,14 +2057,14 @@ mod tests {
         // white-space: break-spaces and overflow-wrap: break-word wraps after
         // the leading space so the word stays intact on the next line.
         let mut style = w3cos_std::style::Style::default();
-        style.white_space = WhiteSpace::PreWrap;
-        style.break_spaces = true;
-        style.word_break = w3cos_std::style::WordBreak::BreakWord;
+        style.set_white_space(WhiteSpace::PreWrap);
+        style.set_break_spaces(true);
+        style.set_word_break(w3cos_std::style::WordBreak::BreakWord);
         let lines = wrap_text_with_run_width_and_first_line_in(
             " XXXXX ",
             100.0,
             100.0,
-            style.white_space,
+            style.white_space(),
             crate::line_break::BreakMode::of(&style),
             |run| run.chars().count() as f32 * 20.0,
         );
@@ -2340,19 +2348,20 @@ mod tests {
     fn inline_continuation_restores_first_fragment_margin_and_edges_only() {
         use w3cos_std::style::{Spacing, TextDirection};
         for direction in [TextDirection::Ltr, TextDirection::Rtl] {
-            let mut style = Style {
-                display: Display::Inline,
-                direction,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.set_direction(direction);
+                __style
             };
             if direction == TextDirection::Ltr {
                 style.margin.left = Spacing::Px(100.0);
                 style.padding.left = Spacing::Px(6.0);
-                style.border_left_width = Some(4.0);
+                style.set_border_left_width(Some(4.0));
             } else {
                 style.margin.right = Spacing::Px(100.0);
                 style.padding.right = Spacing::Px(6.0);
-                style.border_right_width = Some(4.0);
+                style.set_border_right_width(Some(4.0));
             }
             let content = crate::layout::LayoutRect {
                 x: if direction == TextDirection::Ltr {
@@ -2716,10 +2725,10 @@ mod tests {
     #[test]
     fn visual_order_marker_skips_a_second_bidi_reorder() {
         let mut style = w3cos_std::style::Style::default();
-        style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-bidi-visual-order".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         assert_eq!(font_render_text_for_style("םול🇱🇮", &style), "םול🇱🇮");
         assert_eq!(
             font_render_text_for_style("א ÷ × - + \u{00a0}", &style),
@@ -2781,10 +2790,11 @@ mod tests {
         assert_eq!(
             used_text_line_count(
                 content,
-                &Style {
-                    display: Display::Inline,
-                    white_space: WhiteSpace::Pre,
-                    ..Style::default()
+                &{
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style.set_white_space(WhiteSpace::Pre);
+                    __style
                 },
                 &lines,
             ),
@@ -2793,10 +2803,11 @@ mod tests {
         assert_eq!(
             used_text_line_count(
                 content,
-                &Style {
-                    display: Display::Block,
-                    white_space: WhiteSpace::Pre,
-                    ..Style::default()
+                &{
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.set_white_space(WhiteSpace::Pre);
+                    __style
                 },
                 &lines,
             ),
@@ -2946,9 +2957,10 @@ mod tests {
             (TextTransform::Uppercase, "FILLER TEXT FILLER"),
             (TextTransform::Lowercase, "filler text filler"),
         ] {
-            let style = Style {
-                text_transform: transform,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.set_text_transform(transform);
+                __style
             };
             assert_eq!(
                 font_render_text_for_style("filler text FILLER", &style),
@@ -2956,33 +2968,30 @@ mod tests {
             );
         }
 
-        let turkish = Style {
-            text_transform: TextTransform::Uppercase,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let turkish = {
+            let mut __style = Style::default();
+            __style.set_text_transform(TextTransform::Uppercase);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-text-language".to_string(),
                 "tr".to_string(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         assert_eq!(font_render_text_for_style("i ı", &turkish), "İ I");
         assert_eq!(
-            font_render_text_for_style(
-                "I İ",
-                &Style {
-                    text_transform: TextTransform::Lowercase,
-                    ..turkish
-                }
-            ),
+            font_render_text_for_style("I İ", &{
+                let mut __style = (turkish).clone();
+                __style.set_text_transform(TextTransform::Lowercase);
+                __style
+            }),
             "ı i"
         );
         assert_eq!(
-            font_render_text_for_style(
-                "ᾀᾐᾠᾳῃῳ",
-                &Style {
-                    text_transform: TextTransform::Uppercase,
-                    ..Style::default()
-                }
-            ),
+            font_render_text_for_style("ᾀᾐᾠᾳῃῳ", &{
+                let mut __style = Style::default();
+                __style.set_text_transform(TextTransform::Uppercase);
+                __style
+            }),
             // Chromium141 full uppercase; old simple-case WPT references
             // remain a separate strict-reference result.
             "ἈΙἨΙὨΙΑΙΗΙΩΙ"
@@ -3069,10 +3078,10 @@ mod tests {
         style.padding.right = w3cos_std::style::Spacing::Px(4.0);
         style.padding.bottom = w3cos_std::style::Spacing::Px(4.0);
         style.padding.left = w3cos_std::style::Spacing::Px(4.0);
-        style.min_width = w3cos_std::style::Dimension::Px(8.0);
+        style.set_min_width(w3cos_std::style::Dimension::Px(8.0));
 
         for white_space in [WhiteSpace::Normal, WhiteSpace::NoWrap] {
-            style.white_space = white_space;
+            style.set_white_space(white_space);
             for (text, width) in [
                 ("Item 12", 360.0),
                 ("Item 12", 80.0),
@@ -3097,22 +3106,22 @@ mod tests {
             }
         }
 
-        style.white_space = WhiteSpace::Normal;
+        style.set_white_space(WhiteSpace::Normal);
         let narrow = "Item 12 Item 12 Item 12 Item 12";
         assert!(fast_text_intrinsic_size(narrow, &style, 40.0, &font).is_none());
         let wrapped = text_intrinsic_size_font_slow(narrow, &style, 40.0, &font);
         let unwrapped = text_intrinsic_size_font_slow("Item", &style, 400.0, &font);
         assert!(wrapped.1 > unwrapped.1);
 
-        style.line_height_computed_px = Some(20.0);
+        style.set_line_height_computed_px(Some(20.0));
         let authored = text_intrinsic_size_font_slow("Item 3", &style, 360.0, &font);
         assert_same_size(
             fast_text_intrinsic_size("Item 3", &style, 360.0, &font).unwrap(),
             authored,
         );
 
-        style.line_height_computed_px = None;
-        style.white_space = WhiteSpace::Normal;
+        style.set_line_height_computed_px(None);
+        style.set_white_space(WhiteSpace::Normal);
         for text in [" Item", "Item ", "Item  2", "a\nb", "你好", "pre\t"] {
             assert!(
                 fast_text_intrinsic_size(text, &style, 360.0, &font).is_none(),
@@ -3123,7 +3132,7 @@ mod tests {
                 "{text}"
             );
         }
-        style.white_space = WhiteSpace::Pre;
+        style.set_white_space(WhiteSpace::Pre);
         assert!(fast_text_intrinsic_size("Item 1", &style, 360.0, &font).is_none());
     }
 }
