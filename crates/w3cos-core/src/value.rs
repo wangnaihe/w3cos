@@ -277,6 +277,16 @@ impl Immediate {
         !self.is_tagged() || self.tag() == Self::TAG_NAN
     }
 
+    /// Clone this immediate into an owned `Value`, retaining any page-arena
+    /// handle reference.
+    #[inline]
+    pub(crate) fn clone_value(self) -> Value {
+        if let Some((kind, handle)) = self.arena_slot() {
+            crate::page_arena::retain(kind, handle);
+        }
+        Value::Imm(self)
+    }
+
     #[inline]
     pub const fn as_bool(self) -> Option<bool> {
         if !self.is_tagged() {
@@ -465,6 +475,18 @@ impl Value {
         match self {
             Value::Imm(imm) => imm.as_number(),
             _ => None,
+        }
+    }
+
+    /// Extract the `Immediate` transferring ownership of any page-arena handle
+    /// reference without refcount churn. Returns `Err(self)` for non-immediate
+    /// variants.
+    #[inline]
+    pub(crate) fn try_into_immediate(self) -> Result<Immediate, Self> {
+        let this = std::mem::ManuallyDrop::new(self);
+        match &*this {
+            Value::Imm(imm) => Ok(*imm),
+            _ => Err(std::mem::ManuallyDrop::into_inner(this)),
         }
     }
 
@@ -1708,11 +1730,15 @@ impl AotCaptureRef {
     }
 }
 
-const PACKED_TAG_MASK: usize = 0b11;
-const PACKED_TAG_CELL: usize = 0b00;
-const PACKED_TAG_NUMBER: usize = 0b01;
-const PACKED_TAG_ACCESSORS: usize = 0b10;
-const PACKED_TAG_CONST_CELL: usize = 0b11;
+const PACKED_TAG_MASK: usize = 0b111;
+const PACKED_TAG_CELL: usize = 0b000;
+const PACKED_TAG_NUMBER: usize = 0b001;
+const PACKED_TAG_ACCESSORS: usize = 0b010;
+const PACKED_TAG_CONST_CELL: usize = 0b011;
+/// Compact 16-byte `Box<(Immediate, Immediate)>` for accessor pairs whose
+/// getter and setter are both NaN-boxed immediates (e.g. page-arena functions),
+/// replacing a 48-byte `Rc<(Value, Value)>`.
+const PACKED_TAG_IMM_PAIR: usize = 0b110;
 /// Inline getter-only accessor capture: the setter is `undefined` and the
 /// getter is a NaN-boxed immediate (heap handles included). Every such word
 /// has its top 16 bits in `0x7ff8..=0x7fff` (quiet-NaN prefix), while every
@@ -1733,9 +1759,10 @@ const INLINE_ACCESSOR_TOP_MIN: u64 = 0x7ff8;
 struct PackedCapture(std::num::NonZeroUsize);
 
 const _: () = assert!(std::mem::size_of::<PackedCapture>() == std::mem::size_of::<usize>());
-const _: () = assert!(std::mem::align_of::<RefCell<(Value, bool)>>() >= 4);
-const _: () = assert!(std::mem::align_of::<Cell<Option<f64>>>() >= 4);
-const _: () = assert!(std::mem::align_of::<(Value, Value)>() >= 4);
+const _: () = assert!(std::mem::align_of::<RefCell<(Value, bool)>>() >= 8);
+const _: () = assert!(std::mem::align_of::<Cell<Option<f64>>>() >= 8);
+const _: () = assert!(std::mem::align_of::<(Value, Value)>() >= 8);
+const _: () = assert!(std::mem::align_of::<(Immediate, Immediate)>() >= 8);
 
 #[inline]
 fn is_inline_accessor_word(word: usize) -> bool {
@@ -1759,25 +1786,34 @@ impl PackedCapture {
             AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
             AotCapture::ConstCell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CONST_CELL),
             AotCapture::Accessors(get, set) => {
-                // Getter-only pair with an immediate getter: store the getter
-                // word itself instead of allocating a 48-byte `Rc` pair.
-                if let (Some(imm), Some(setter)) = (get.as_immediate(), set.as_immediate())
-                    && setter.is_undefined()
-                    && (imm.bits() >> 48) >= INLINE_ACCESSOR_TOP_MIN
-                {
-                    // Transfer `get`'s own reference (heap handle or not) to
-                    // the stored word.
-                    std::mem::forget(get);
-                    drop(set);
-                    return Self(
-                        std::num::NonZeroUsize::new(imm.bits() as usize)
-                            .expect("tagged immediate is non-zero"),
-                    );
+                match get.try_into_immediate() {
+                    Ok(g) => match set.try_into_immediate() {
+                        Ok(s) => {
+                            // Getter-only pair with an immediate getter: store
+                            // the getter word itself (0 heap bytes).
+                            if s.is_undefined() && (g.bits() >> 48) >= INLINE_ACCESSOR_TOP_MIN {
+                                return Self(
+                                    std::num::NonZeroUsize::new(g.bits() as usize)
+                                        .expect("tagged immediate is non-zero"),
+                                );
+                            }
+                            // Both getter and setter are immediates: pack into a
+                            // 16-byte Box instead of a 48-byte Rc<(Value, Value)>.
+                            (
+                                Box::into_raw(Box::new((g, s))) as usize,
+                                PACKED_TAG_IMM_PAIR,
+                            )
+                        }
+                        Err(set) => (
+                            Rc::into_raw(Rc::new((Value::Imm(g), set))) as usize,
+                            PACKED_TAG_ACCESSORS,
+                        ),
+                    },
+                    Err(get) => (
+                        Rc::into_raw(Rc::new((get, set))) as usize,
+                        PACKED_TAG_ACCESSORS,
+                    ),
                 }
-                (
-                    Rc::into_raw(Rc::new((get, set))) as usize,
-                    PACKED_TAG_ACCESSORS,
-                )
             }
         };
         debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
@@ -1814,6 +1850,10 @@ impl PackedCapture {
                 let pair = unsafe { &*(addr as *const (Value, Value)) };
                 AotCaptureRef::Accessors(pair.0.clone(), pair.1.clone())
             }
+            PACKED_TAG_IMM_PAIR => {
+                let pair = unsafe { &*(addr as *const (Immediate, Immediate)) };
+                AotCaptureRef::Accessors(pair.0.clone_value(), pair.1.clone_value())
+            }
             _ => unreachable!("invalid PackedCapture tag"),
         }
     }
@@ -1847,6 +1887,10 @@ impl PackedCapture {
                     Err(rc) => AotCapture::Accessors(rc.0.clone(), rc.1.clone()),
                 }
             }
+            PACKED_TAG_IMM_PAIR => {
+                let (g, s) = *unsafe { Box::from_raw(addr as *mut (Immediate, Immediate)) };
+                AotCapture::Accessors(Value::Imm(g), Value::Imm(s))
+            }
             _ => unreachable!("invalid PackedCapture tag"),
         }
     }
@@ -1877,6 +1921,16 @@ impl Clone for PackedCapture {
                     Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
                 }
                 PACKED_TAG_ACCESSORS => Rc::increment_strong_count(addr as *const (Value, Value)),
+                PACKED_TAG_IMM_PAIR => {
+                    let pair = &*(addr as *const (Immediate, Immediate));
+                    std::mem::forget(pair.0.clone_value());
+                    std::mem::forget(pair.1.clone_value());
+                    let ptr = Box::into_raw(Box::new(*pair)) as usize;
+                    debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
+                    return Self(std::num::NonZeroUsize::new_unchecked(
+                        ptr | PACKED_TAG_IMM_PAIR,
+                    ));
+                }
                 _ => unreachable!("invalid PackedCapture tag"),
             }
         }
@@ -1900,6 +1954,11 @@ impl Drop for PackedCapture {
                 PACKED_TAG_NUMBER => drop(Rc::from_raw(addr as *const Cell<Option<f64>>)),
                 PACKED_TAG_CONST_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
                 PACKED_TAG_ACCESSORS => drop(Rc::from_raw(addr as *const (Value, Value))),
+                PACKED_TAG_IMM_PAIR => {
+                    let (g, s) = *Box::from_raw(addr as *mut (Immediate, Immediate));
+                    drop(Value::Imm(g));
+                    drop(Value::Imm(s));
+                }
                 _ => unreachable!("invalid PackedCapture tag"),
             }
         }
@@ -2982,7 +3041,7 @@ impl FunctionData {
         if key == "prototype" && self.prototype_pending() {
             self.materialize_prototype();
         }
-        if let Some(value) = self.borrow_props().get(key).cloned() {
+        if let Some(value) = self.borrow_props().get(key) {
             return value;
         }
         if matches!(key, "name" | "length")
@@ -3024,7 +3083,7 @@ impl FunctionData {
             _ => self
                 .borrow_props()
                 .get(crate::class::FUNCTION_CONSTRUCTOR_MARKER)
-                .is_some_and(Value::to_bool),
+                .is_some_and(|v| v.to_bool()),
         }
     }
 
@@ -4029,15 +4088,14 @@ impl Value {
                 return None;
             }
             let value = if proto_shape == 0 {
-                object.properties.slot_if_shape(shape, slot)?.clone()
+                object.properties.slot_if_shape(shape, slot)?
             } else {
                 if object.properties.shape_id()? != shape {
                     return None;
                 }
                 let proto = object.prototype.as_ref()?;
-                proto.with_try_borrowed(|proto| {
-                    proto.properties.slot_if_shape(proto_shape, slot).cloned()
-                })?
+                proto
+                    .with_try_borrowed(|proto| proto.properties.slot_if_shape(proto_shape, slot))?
             };
             // `undefined` may need the accessor fallback of the generic path.
             (!value.is_undefined()).then_some(value)
@@ -4112,8 +4170,21 @@ impl Value {
             if object.proxy_handler().is_some() {
                 return None;
             }
-            let target = object.properties.slot_mut_if_shape(shape, slot)?;
-            Some(std::mem::replace(target, value.take().expect("value")))
+            match object
+                .properties
+                .replace_slot_if_shape(shape, slot, value.take().expect("value"))
+            {
+                Ok((old, widened)) => {
+                    if widened {
+                        object.refresh_heap_accounting();
+                    }
+                    Some(old)
+                }
+                Err(returned) => {
+                    value = Some(returned);
+                    None
+                }
+            }
         });
         match old {
             // Drop the previous value after the object borrow is released.
@@ -8154,6 +8225,50 @@ mod tests {
     }
 
     #[test]
+    fn packed_capture_immediate_accessor_pair_round_trips() {
+        let cell = Rc::new(Cell::new(10.0_f64));
+        let cell_get = Rc::clone(&cell);
+        let cell_set = Rc::clone(&cell);
+        let getter = Value::function(move |_, _| Value::Number(cell_get.get()));
+        let setter = Value::function(move |_, args| {
+            if let Some(v) = args.first() {
+                cell_set.set(v.to_number());
+            }
+            Value::Undefined
+        });
+        assert!(getter.as_immediate().is_some());
+        assert!(setter.as_immediate().is_some());
+
+        let mut map = AotCaptureMap::new();
+        map.insert(7, AotCapture::Accessors(getter, setter));
+        let cloned = map.clone();
+        drop(map);
+
+        match cloned.get_ref(&7).expect("capture") {
+            AotCaptureRef::Accessors(g, s) => {
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 10.0);
+                s.call(Value::Undefined, vec![Value::Number(42.0)]);
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 42.0);
+            }
+            _ => panic!("expected Accessors"),
+        }
+        // Fallback path when one side is a non-immediate host Value.
+        let host_getter = Value::Function(Rc::new(FunctionData::new(|_, _| Value::Number(99.0))));
+        let imm_setter = Value::function(|_, _| Value::Undefined);
+        let mut fallback = AotCaptureMap::new();
+        fallback.insert(3, AotCapture::Accessors(host_getter, imm_setter));
+        let fallback_clone = fallback.clone();
+        drop(fallback);
+        match fallback_clone.get_ref(&3).expect("fallback") {
+            AotCaptureRef::Accessors(g, s) => {
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 99.0);
+                assert!(s.is_callable());
+            }
+            _ => panic!("expected Accessors"),
+        }
+    }
+
+    #[test]
     fn string_clone_shares_rc_bytes() {
         let a = Value::string("interned-clone-test");
         let b = a.clone();
@@ -9041,7 +9156,7 @@ pub(crate) mod leak_edges {
             if let Some(props) = self.try_borrow_props() {
                 for key in props.keys() {
                     if let Some(value) = props.get(key) {
-                        push_value(out, format!(".{key}"), value);
+                        push_value(out, format!(".{key}"), &value);
                     }
                 }
             }

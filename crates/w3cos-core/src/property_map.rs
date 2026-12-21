@@ -30,7 +30,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::js_string::{JsString, SharedKey};
-use crate::value::Value;
+use crate::value::{Immediate, Value};
 
 /// Own keys before an object leaves the shape tree for dictionary mode.
 pub const MAX_SHAPE_KEYS: usize = 64;
@@ -410,18 +410,24 @@ pub(crate) struct PropertyMap {
     inner: Option<PropertyStore>,
 }
 
+/// Bit 31 of `ShapedHeader::cap_flags`: 0 = 8-byte `Immediate` slots,
+/// 1 = 16-byte `Value` slots (widened on demand if a non-immediate value is stored).
+const SHAPED_CAP_WIDE: u32 = 1 << 31;
+const SHAPED_CAP_MASK: u32 = !SHAPED_CAP_WIDE;
+
 /// Header of a shape-backed store. The slot values follow it in the same
-/// allocation, so a shaped object costs one malloc of 16 + 16 * capacity
-/// bytes (a separate `Box` holding a shape pointer plus a slot `Vec` took
-/// two: 32 bytes for the box and the slot buffer on top).
+/// allocation: 16 + 8 * capacity bytes while every slot is a NaN-boxed
+/// [`Immediate`] (the common case for page-arena JS objects), widening to
+/// 16 + 16 * capacity bytes if a non-immediate [`Value`] is stored.
 #[repr(C)]
 struct ShapedHeader {
     shape: Rc<Shape>,
     len: u32,
-    cap: u32,
+    cap_flags: u32,
 }
 
 const _: () = assert!(std::mem::size_of::<ShapedHeader>() % std::mem::align_of::<Value>() == 0);
+const _: () = assert!(std::mem::size_of::<ShapedHeader>() % std::mem::align_of::<Immediate>() == 0);
 const _: () = assert!(std::mem::align_of::<ShapedHeader>() >= 2);
 const _: () = assert!(std::mem::align_of::<DictStore>() >= 2);
 
@@ -430,8 +436,12 @@ const _: () = assert!(std::mem::align_of::<DictStore>() >= 2);
 struct ShapedBuf(std::ptr::NonNull<ShapedHeader>);
 
 impl ShapedBuf {
-    fn layout(cap: usize) -> std::alloc::Layout {
-        let slots = std::alloc::Layout::array::<Value>(cap).expect("slot layout");
+    fn layout(cap: usize, wide: bool) -> std::alloc::Layout {
+        let slots = if wide {
+            std::alloc::Layout::array::<Value>(cap).expect("wide slot layout")
+        } else {
+            std::alloc::Layout::array::<Immediate>(cap).expect("compact slot layout")
+        };
         std::alloc::Layout::new::<ShapedHeader>()
             .extend(slots)
             .expect("shaped layout")
@@ -439,27 +449,29 @@ impl ShapedBuf {
             .pad_to_align()
     }
 
-    fn with_capacity(shape: Rc<Shape>, cap: usize) -> Self {
-        assert!(cap <= u32::MAX as usize, "shaped slot capacity");
-        let layout = Self::layout(cap);
+    fn with_capacity_mode(shape: Rc<Shape>, cap: usize, wide: bool) -> Self {
+        assert!(cap <= SHAPED_CAP_MASK as usize, "shaped slot capacity");
+        let layout = Self::layout(cap, wide);
         // Safety: the layout is never zero-sized (it holds the header).
         let raw = unsafe { std::alloc::alloc(layout) }.cast::<ShapedHeader>();
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
             std::alloc::handle_alloc_error(layout);
         };
+        let cap_flags = (cap as u32) | if wide { SHAPED_CAP_WIDE } else { 0 };
         // Safety: freshly allocated with room for the header.
         unsafe {
             ptr.as_ptr().write(ShapedHeader {
                 shape,
                 len: 0,
-                cap: cap as u32,
+                cap_flags,
             })
         };
         Self(ptr)
     }
 
     fn from_vec(shape: Rc<Shape>, slots: Vec<Value>) -> Self {
-        let mut buf = Self::with_capacity(shape, slots.len());
+        let wide = slots.iter().any(|value| value.as_immediate().is_none());
+        let mut buf = Self::with_capacity_mode(shape, slots.len(), wide);
         for value in slots {
             buf.push(value);
         }
@@ -473,10 +485,28 @@ impl ShapedBuf {
     }
 
     #[inline]
-    fn values(&self) -> *mut Value {
+    fn is_wide(&self) -> bool {
+        self.header().cap_flags & SHAPED_CAP_WIDE != 0
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        (self.header().cap_flags & SHAPED_CAP_MASK) as usize
+    }
+
+    #[inline]
+    fn wide_values(&self) -> *mut Value {
+        debug_assert!(self.is_wide());
         // Safety: the slots start right after the header (no padding; see
         // the const asserts) inside the same allocation.
         unsafe { self.0.as_ptr().add(1).cast::<Value>() }
+    }
+
+    #[inline]
+    fn imm_values(&self) -> *mut Immediate {
+        debug_assert!(!self.is_wide());
+        // Safety: as `wide_values`.
+        unsafe { self.0.as_ptr().add(1).cast::<Immediate>() }
     }
 
     #[inline]
@@ -496,47 +526,180 @@ impl ShapedBuf {
     }
 
     #[inline]
-    fn slots(&self) -> &[Value] {
+    fn wide_slots(&self) -> &[Value] {
+        debug_assert!(self.is_wide());
         // Safety: the first `len` slots are initialised.
-        unsafe { std::slice::from_raw_parts(self.values(), self.len()) }
+        unsafe { std::slice::from_raw_parts(self.wide_values(), self.len()) }
     }
 
     #[inline]
-    fn slots_mut(&mut self) -> &mut [Value] {
-        // Safety: as `slots`, with unique access through `&mut self`.
-        unsafe { std::slice::from_raw_parts_mut(self.values(), self.len()) }
+    fn wide_slots_mut(&mut self) -> &mut [Value] {
+        debug_assert!(self.is_wide());
+        // Safety: as `wide_slots`, with unique access through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.wide_values(), self.len()) }
+    }
+
+    #[inline]
+    fn compact_slots(&self) -> &[Immediate] {
+        debug_assert!(!self.is_wide());
+        // Safety: the first `len` slots are initialised.
+        unsafe { std::slice::from_raw_parts(self.imm_values(), self.len()) }
+    }
+
+    #[inline]
+    fn compact_slots_mut(&mut self) -> &mut [Immediate] {
+        debug_assert!(!self.is_wide());
+        // Safety: as `compact_slots`, with unique access through `&mut self`.
+        unsafe { std::slice::from_raw_parts_mut(self.imm_values(), self.len()) }
+    }
+
+    #[inline]
+    fn get_slot(&self, index: usize) -> Option<Value> {
+        if self.is_wide() {
+            self.wide_slots().get(index).cloned()
+        } else {
+            self.compact_slots()
+                .get(index)
+                .copied()
+                .map(Immediate::clone_value)
+        }
+    }
+
+    /// Overwrite an existing slot. Returns `Ok((previous, widened))` on hit or
+    /// `Err(value)` when `index >= len`.
+    #[inline]
+    fn replace_slot(&mut self, index: usize, value: Value) -> Result<(Value, bool), Value> {
+        if index >= self.len() {
+            return Err(value);
+        }
+        if self.is_wide() {
+            return Ok((
+                std::mem::replace(&mut self.wide_slots_mut()[index], value),
+                false,
+            ));
+        }
+        match value.try_into_immediate() {
+            Ok(imm) => {
+                let prev = std::mem::replace(&mut self.compact_slots_mut()[index], imm);
+                Ok((Value::Imm(prev), false))
+            }
+            Err(value) => {
+                self.widen(self.cap());
+                Ok((
+                    std::mem::replace(&mut self.wide_slots_mut()[index], value),
+                    true,
+                ))
+            }
+        }
+    }
+
+    #[inline]
+    fn next_cap(cap: usize, len: usize) -> usize {
+        // Exact for 1..=4, then ~1.5x (6, 9, 13, 19, 28, 42, 64) to cut
+        // power-of-two capacity slack on medium objects.
+        if cap < 4 {
+            cap + 1
+        } else {
+            cap.saturating_add(cap >> 1)
+                .min(MAX_SHAPE_KEYS)
+                .max(len + 1)
+        }
+    }
+
+    fn realloc_same_mode(&mut self, new_cap: usize) {
+        let wide = self.is_wide();
+        let old_cap = self.cap();
+        assert!(new_cap <= SHAPED_CAP_MASK as usize, "shaped slot capacity");
+        let new_layout = Self::layout(new_cap, wide);
+        // Safety: `self.0` was allocated with `layout(old_cap, wide)`; the
+        // header and the initialised slots move with the bytes.
+        let raw = unsafe {
+            std::alloc::realloc(
+                self.0.as_ptr().cast(),
+                Self::layout(old_cap, wide),
+                new_layout.size(),
+            )
+        }
+        .cast::<ShapedHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(new_layout);
+        };
+        self.0 = ptr;
+        let cap_flags = (new_cap as u32) | if wide { SHAPED_CAP_WIDE } else { 0 };
+        // Safety: unique access.
+        unsafe { self.0.as_mut().cap_flags = cap_flags };
+    }
+
+    /// Convert a compact (`Immediate`) buffer into a wide (`Value`) buffer
+    /// with capacity `new_cap`. Ownership of each `Immediate`'s reference
+    /// transfers into `Value::Imm` without touching refcounts.
+    #[cold]
+    #[inline(never)]
+    fn widen(&mut self, new_cap: usize) {
+        debug_assert!(!self.is_wide());
+        let len = self.len();
+        let old_cap = self.cap();
+        debug_assert!(new_cap >= len);
+        assert!(new_cap <= SHAPED_CAP_MASK as usize, "shaped slot capacity");
+        let new_layout = Self::layout(new_cap, true);
+        let raw = unsafe { std::alloc::alloc(new_layout) }.cast::<ShapedHeader>();
+        let Some(new_ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(new_layout);
+        };
+        unsafe {
+            let shape = std::ptr::read(&self.header().shape);
+            new_ptr.as_ptr().write(ShapedHeader {
+                shape,
+                len: len as u32,
+                cap_flags: (new_cap as u32) | SHAPED_CAP_WIDE,
+            });
+            let src = self.imm_values();
+            let dst = new_ptr.as_ptr().add(1).cast::<Value>();
+            for i in 0..len {
+                dst.add(i).write(Value::Imm(src.add(i).read()));
+            }
+            std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(old_cap, false));
+        }
+        self.0 = new_ptr;
     }
 
     fn push(&mut self, value: Value) {
-        let (len, cap) = (self.header().len as usize, self.header().cap as usize);
-        if len == cap {
-            // Exact for 1..=4, then ~1.5x (6, 9, 13, 19, 28, 42, 64) to cut
-            // power-of-two capacity slack on medium objects.
-            let new_cap = if cap < 4 {
-                cap + 1
-            } else {
-                cap.saturating_add(cap >> 1)
-                    .min(MAX_SHAPE_KEYS)
-                    .max(len + 1)
-            };
-            assert!(new_cap <= u32::MAX as usize, "shaped slot capacity");
-            let new_layout = Self::layout(new_cap);
-            // Safety: `self.0` was allocated with `layout(cap)`; the header
-            // and the initialised slots move with the bytes.
-            let raw = unsafe {
-                std::alloc::realloc(self.0.as_ptr().cast(), Self::layout(cap), new_layout.size())
+        let (len, cap) = (self.len(), self.cap());
+        if !self.is_wide() {
+            match value.try_into_immediate() {
+                Ok(imm) => {
+                    if len == cap {
+                        self.realloc_same_mode(Self::next_cap(cap, len));
+                    }
+                    // Safety: `len < cap`, slot `len` is uninitialised.
+                    unsafe {
+                        self.imm_values().add(len).write(imm);
+                        self.0.as_mut().len = (len + 1) as u32;
+                    }
+                    return;
+                }
+                Err(value) => {
+                    let target_cap = if len == cap {
+                        Self::next_cap(cap, len)
+                    } else {
+                        cap
+                    };
+                    self.widen(target_cap);
+                    // Safety: widened with `len < target_cap`.
+                    unsafe {
+                        self.wide_values().add(len).write(value);
+                        self.0.as_mut().len = (len + 1) as u32;
+                    }
+                    return;
+                }
             }
-            .cast::<ShapedHeader>();
-            let Some(ptr) = std::ptr::NonNull::new(raw) else {
-                std::alloc::handle_alloc_error(new_layout);
-            };
-            self.0 = ptr;
-            // Safety: unique access.
-            unsafe { self.0.as_mut().cap = new_cap as u32 };
+        }
+        if len == cap {
+            self.realloc_same_mode(Self::next_cap(cap, len));
         }
         // Safety: `len < cap`, so slot `len` is in bounds and uninitialised.
         unsafe {
-            self.values().add(len).write(value);
+            self.wide_values().add(len).write(value);
             self.0.as_mut().len = (len + 1) as u32;
         }
     }
@@ -545,42 +708,67 @@ impl ShapedBuf {
     fn into_parts(self) -> (Rc<Shape>, Vec<Value>) {
         let this = std::mem::ManuallyDrop::new(self);
         let len = this.len();
-        let cap = this.header().cap as usize;
+        let cap = this.cap();
+        let wide = this.is_wide();
         let mut slots = Vec::with_capacity(len + 1);
         // Safety: the first `len` slots are initialised and are moved out
         // exactly once; the header's shape is read out once; then the
         // buffer is freed without dropping anything again.
         unsafe {
-            std::ptr::copy_nonoverlapping(this.values(), slots.as_mut_ptr(), len);
-            slots.set_len(len);
+            if wide {
+                std::ptr::copy_nonoverlapping(this.wide_values(), slots.as_mut_ptr(), len);
+                slots.set_len(len);
+            } else {
+                let src = this.imm_values();
+                for i in 0..len {
+                    slots.push(Value::Imm(src.add(i).read()));
+                }
+            }
             let shape = std::ptr::read(&this.header().shape);
-            std::alloc::dealloc(this.0.as_ptr().cast(), Self::layout(cap));
+            std::alloc::dealloc(this.0.as_ptr().cast(), Self::layout(cap, wide));
             (shape, slots)
         }
     }
 
     fn heap_bytes(&self) -> usize {
-        Self::layout(self.header().cap as usize).size()
+        Self::layout(self.cap(), self.is_wide()).size()
     }
 }
 
 impl Drop for ShapedBuf {
     fn drop(&mut self) {
-        let cap = self.header().cap as usize;
+        let cap = self.cap();
+        let wide = self.is_wide();
         // Safety: drop the initialised slots and the header once, then free.
         unsafe {
-            std::ptr::drop_in_place(self.slots_mut() as *mut [Value]);
+            if wide {
+                std::ptr::drop_in_place(self.wide_slots_mut() as *mut [Value]);
+            } else {
+                let len = self.len();
+                let ptr = self.imm_values();
+                for i in 0..len {
+                    drop(Value::Imm(ptr.add(i).read()));
+                }
+            }
             std::ptr::drop_in_place(self.0.as_ptr());
-            std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap));
+            std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap, wide));
         }
     }
 }
 
 impl Clone for ShapedBuf {
     fn clone(&self) -> Self {
-        let mut out = Self::with_capacity(Rc::clone(self.shape()), self.len());
-        for value in self.slots() {
-            out.push(value.clone());
+        let len = self.len();
+        let wide = self.is_wide();
+        let mut out = Self::with_capacity_mode(Rc::clone(self.shape()), len, wide);
+        if wide {
+            for value in self.wide_slots() {
+                out.push(value.clone());
+            }
+        } else {
+            for &imm in self.compact_slots() {
+                out.push(imm.clone_value());
+            }
         }
         out
     }
@@ -594,10 +782,7 @@ struct PropertyStore(std::ptr::NonNull<u8>);
 const DICT_TAG: usize = 1;
 
 enum StoreRef<'a> {
-    Shaped {
-        shape: &'a Rc<Shape>,
-        slots: &'a [Value],
-    },
+    Shaped(&'a ShapedBuf),
     Dict(&'a DictStore),
 }
 
@@ -636,11 +821,7 @@ impl PropertyStore {
             StoreRef::Dict(unsafe { &*self.dict_ptr() })
         } else {
             // Safety: untagged, the word is exactly a `ShapedBuf`.
-            let buf = unsafe { &*(self as *const Self).cast::<ShapedBuf>() };
-            StoreRef::Shaped {
-                shape: buf.shape(),
-                slots: buf.slots(),
-            }
+            StoreRef::Shaped(unsafe { &*(self as *const Self).cast::<ShapedBuf>() })
         }
     }
 
@@ -687,10 +868,7 @@ impl PropertyStore {
     fn heap_bytes(&self) -> usize {
         match self.view() {
             StoreRef::Dict(dict) => dict.heap_bytes(),
-            StoreRef::Shaped { .. } => {
-                // Safety: untagged, see `view`.
-                unsafe { &*(self as *const Self).cast::<ShapedBuf>() }.heap_bytes()
-            }
+            StoreRef::Shaped(buf) => buf.heap_bytes(),
         }
     }
 }
@@ -710,11 +888,7 @@ impl Clone for PropertyStore {
     fn clone(&self) -> Self {
         match self.view() {
             StoreRef::Dict(dict) => Self::dict(Box::new(dict.clone())),
-            StoreRef::Shaped { .. } => {
-                // Safety: untagged, see `view`.
-                let buf = unsafe { &*(self as *const Self).cast::<ShapedBuf>() };
-                Self::shaped(buf.clone())
-            }
+            StoreRef::Shaped(buf) => Self::shaped(buf.clone()),
         }
     }
 }
@@ -900,7 +1074,10 @@ impl PropertyMap {
             pairs.push((key, value));
         }
         if let Some(shape) = shape {
-            let mut buf = ShapedBuf::with_capacity(shape, pairs.len());
+            let wide = pairs
+                .iter()
+                .any(|(_, value)| value.as_immediate().is_none());
+            let mut buf = ShapedBuf::with_capacity_mode(shape, pairs.len(), wide);
             for (_, value) in pairs {
                 buf.push(value);
             }
@@ -982,7 +1159,7 @@ impl PropertyMap {
     pub(crate) fn len(&self) -> usize {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => 0,
-            Some(StoreRef::Shaped { slots, .. }) => slots.len(),
+            Some(StoreRef::Shaped(buf)) => buf.len(),
             Some(StoreRef::Dict(dict)) => dict.len(),
         }
     }
@@ -1015,7 +1192,7 @@ impl PropertyMap {
     pub(crate) fn shape_id(&self) -> Option<ShapeId> {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => Some(ROOT_SHAPE_ID),
-            Some(StoreRef::Shaped { shape, .. }) => Some(shape.id),
+            Some(StoreRef::Shaped(buf)) => Some(buf.shape().id),
             Some(StoreRef::Dict(_)) => None,
         }
     }
@@ -1024,26 +1201,32 @@ impl PropertyMap {
     #[inline]
     pub(crate) fn shaped_slot(&self, key: &str) -> Option<(ShapeId, usize)> {
         match self.inner.as_ref().map(PropertyStore::view) {
-            Some(StoreRef::Shaped { shape, .. }) => Some((shape.id, shape.lookup(key)?)),
+            Some(StoreRef::Shaped(buf)) => Some((buf.shape().id, buf.shape().lookup(key)?)),
             _ => None,
         }
     }
 
     /// Slot value when the map currently has shape `id` (IC hit path).
     #[inline]
-    pub(crate) fn slot_if_shape(&self, id: ShapeId, slot: usize) -> Option<&Value> {
+    pub(crate) fn slot_if_shape(&self, id: ShapeId, slot: usize) -> Option<Value> {
         match self.inner.as_ref().map(PropertyStore::view) {
-            Some(StoreRef::Shaped { shape, slots }) if shape.id == id => slots.get(slot),
+            Some(StoreRef::Shaped(buf)) if buf.shape().id == id => buf.get_slot(slot),
             _ => None,
         }
     }
 
-    /// Mutable slot when the map currently has shape `id` (IC hit path).
+    /// Overwrite a slot when the map currently has shape `id` (IC hit path).
+    /// Returns `Ok((previous, widened))` on hit or `Err(value)` on miss.
     #[inline]
-    pub(crate) fn slot_mut_if_shape(&mut self, id: ShapeId, slot: usize) -> Option<&mut Value> {
+    pub(crate) fn replace_slot_if_shape(
+        &mut self,
+        id: ShapeId,
+        slot: usize,
+        value: Value,
+    ) -> Result<(Value, bool), Value> {
         match self.inner.as_mut().map(PropertyStore::view_mut) {
-            Some(StoreMut::Shaped(buf)) if buf.shape().id == id => buf.slots_mut().get_mut(slot),
-            _ => None,
+            Some(StoreMut::Shaped(buf)) if buf.shape().id == id => buf.replace_slot(slot, value),
+            _ => Err(value),
         }
     }
 
@@ -1054,29 +1237,38 @@ impl PropertyMap {
     }
 
     #[inline]
-    pub(crate) fn get(&self, key: &str) -> Option<&Value> {
+    pub(crate) fn get(&self, key: &str) -> Option<Value> {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => None,
-            Some(StoreRef::Shaped { shape, slots }) => shape.lookup(key).and_then(|i| slots.get(i)),
-            Some(StoreRef::Dict(dict)) => dict.get(key),
+            Some(StoreRef::Shaped(buf)) => buf.shape().lookup(key).and_then(|i| buf.get_slot(i)),
+            Some(StoreRef::Dict(dict)) => dict.get(key).cloned(),
         }
     }
 
     #[inline]
-    pub(crate) fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+    fn replace_existing(&mut self, key: &str, value: Value) -> Result<Value, Value> {
         match self.inner.as_mut().map(PropertyStore::view_mut) {
-            None => None,
+            None => Err(value),
             Some(StoreMut::Shaped(buf)) => {
-                let i = buf.shape().lookup(key)?;
-                buf.slots_mut().get_mut(i)
+                let Some(i) = buf.shape().lookup(key) else {
+                    return Err(value);
+                };
+                buf.replace_slot(i, value).map(|(old, _)| old)
             }
-            Some(StoreMut::Dict(dict)) => dict.get_mut(key),
+            Some(StoreMut::Dict(dict)) => match dict.get_mut(key) {
+                Some(slot) => Ok(std::mem::replace(slot, value)),
+                None => Err(value),
+            },
         }
     }
 
     #[inline]
     pub(crate) fn contains_key(&self, key: &str) -> bool {
-        self.get(key).is_some()
+        match self.inner.as_ref().map(PropertyStore::view) {
+            None => false,
+            Some(StoreRef::Shaped(buf)) => buf.shape().lookup(key).is_some(),
+            Some(StoreRef::Dict(dict)) => dict.position(key).is_some(),
+        }
     }
 
     pub(crate) fn contains_key_or_prefixed(
@@ -1096,20 +1288,24 @@ impl PropertyMap {
     }
 
     pub(crate) fn insert(&mut self, key: JsString, value: Value) -> Option<Value> {
-        if let Some(slot) = self.get_mut(key.as_str()) {
-            return Some(std::mem::replace(slot, value));
+        match self.replace_existing(key.as_str(), value) {
+            Ok(old) => Some(old),
+            Err(value) => {
+                self.add_new(key.as_str(), Some(key.clone()), value);
+                None
+            }
         }
-        self.add_new(key.as_str(), Some(key.clone()), value);
-        None
     }
 
     /// Insert by `&str`; only allocates a key string when the key is new.
     pub(crate) fn insert_str(&mut self, key: &str, value: Value) -> Option<Value> {
-        if let Some(slot) = self.get_mut(key) {
-            return Some(std::mem::replace(slot, value));
+        match self.replace_existing(key, value) {
+            Ok(old) => Some(old),
+            Err(value) => {
+                self.add_new(key, None, value);
+                None
+            }
         }
-        self.add_new(key, None, value);
-        None
     }
 
     /// Append a key known to be absent.
@@ -1122,7 +1318,8 @@ impl PropertyMap {
                     // Exact for one key: many objects (e.g. function
                     // prototypes holding only `constructor`) never get a
                     // second.
-                    let mut buf = ShapedBuf::with_capacity(shape, 1);
+                    let mut buf =
+                        ShapedBuf::with_capacity_mode(shape, 1, value.as_immediate().is_none());
                     buf.push(value);
                     self.inner = Some(PropertyStore::shaped(buf));
                     return;
@@ -1152,9 +1349,9 @@ impl PropertyMap {
 
     pub(crate) fn remove(&mut self, key: &str) -> Option<Value> {
         let only_key = match self.inner.as_ref()?.view() {
-            StoreRef::Shaped { shape, slots } => {
-                shape.lookup(key)?;
-                slots.len() == 1
+            StoreRef::Shaped(buf) => {
+                buf.shape().lookup(key)?;
+                buf.len() == 1
             }
             StoreRef::Dict(_) => false,
         };
@@ -1181,9 +1378,9 @@ impl PropertyMap {
         let (base, has_index): (PropertyMapKeys<'_>, bool) =
             match self.inner.as_ref().map(PropertyStore::view) {
                 None => (PropertyMapKeys::Plain([].iter()), false),
-                Some(StoreRef::Shaped { shape, .. }) => (
-                    PropertyMapKeys::Plain(shape.keys().iter()),
-                    shape.has_index_key(),
+                Some(StoreRef::Shaped(buf)) => (
+                    PropertyMapKeys::Plain(buf.shape().keys().iter()),
+                    buf.shape().has_index_key(),
                 ),
                 Some(StoreRef::Dict(dict)) => (
                     PropertyMapKeys::Entries(dict.entries.iter()),
@@ -1213,7 +1410,7 @@ impl PropertyMap {
     pub(crate) fn may_have_marker_key(&self) -> bool {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => false,
-            Some(StoreRef::Shaped { shape, .. }) => shape.has_marker_key(),
+            Some(StoreRef::Shaped(buf)) => buf.shape().has_marker_key(),
             Some(StoreRef::Dict(_)) => true,
         }
     }
@@ -1221,7 +1418,7 @@ impl PropertyMap {
     pub(crate) fn any_key(&self, mut f: impl FnMut(&str) -> bool) -> bool {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => false,
-            Some(StoreRef::Shaped { shape, .. }) => shape.keys().iter().any(|key| f(key.as_str())),
+            Some(StoreRef::Shaped(buf)) => buf.shape().keys().iter().any(|key| f(key.as_str())),
             Some(StoreRef::Dict(dict)) => dict.entries.iter().any(|(key, _)| f(key.as_str())),
         }
     }
@@ -1304,7 +1501,7 @@ mod tests {
         one.insert_str("constructor", Value::Number(1.0));
         assert_eq!(
             one.heap_bytes(),
-            std::mem::size_of::<ShapedHeader>() + std::mem::size_of::<Value>()
+            std::mem::size_of::<ShapedHeader>() + std::mem::size_of::<Immediate>()
         );
         let mut grown = PropertyMap::new();
         for (index, key) in ["a", "b", "c", "d", "e"].iter().enumerate() {
@@ -1318,6 +1515,63 @@ mod tests {
         assert!(grown.is_dictionary());
         assert_eq!(grown.get("d").map(|v| v.to_number()), Some(3.0));
         assert!(grown.get("c").is_none());
+    }
+
+    #[test]
+    fn compact_shaped_widens_on_non_immediate_and_preserves_arena_refs() {
+        let mut map = PropertyMap::new();
+        let child_obj = Value::object(HashMap::new());
+        let child_fn = Value::function(|_, _| Value::Number(9.0));
+        map.insert_str("a", Value::Number(1.0));
+        map.insert_str("b", child_obj.clone());
+        map.insert_str("c", child_fn.clone());
+        assert!(map.is_compact());
+        assert_eq!(
+            map.heap_bytes(),
+            std::mem::size_of::<ShapedHeader>() + 3 * std::mem::size_of::<Immediate>()
+        );
+        // Clone compact map and drop original; arena handles must remain valid.
+        let mut cloned = map.clone();
+        drop(map);
+        assert_eq!(cloned.get("a").map(|v| v.to_number()), Some(1.0));
+        assert!(cloned.get("b").is_some_and(|v| v.is_object()));
+        assert_eq!(
+            cloned
+                .get("c")
+                .map(|v| v.call(Value::Undefined, Vec::new()).to_number()),
+            Some(9.0)
+        );
+        // Overwriting an existing slot with a non-immediate widens the buffer.
+        let host_obj = Value::Object(Rc::new(RefCell::new(crate::JsObject::new())));
+        let (shape, slot) = cloned.shaped_slot("a").expect("shaped");
+        let (old, widened) = cloned
+            .replace_slot_if_shape(shape, slot, host_obj)
+            .expect("ic hit");
+        assert_eq!(old.to_number(), 1.0);
+        assert!(widened);
+        assert_eq!(
+            cloned.heap_bytes(),
+            std::mem::size_of::<ShapedHeader>() + 3 * std::mem::size_of::<Value>()
+        );
+        assert!(cloned.get("a").is_some_and(|v| v.is_object()));
+        assert!(cloned.get("b").is_some_and(|v| v.is_object()));
+        // Pushing a non-immediate onto a compact map also widens cleanly.
+        let mut push_widen = PropertyMap::new();
+        push_widen.insert_str("x", Value::Number(7.0));
+        assert_eq!(
+            push_widen.heap_bytes(),
+            std::mem::size_of::<ShapedHeader>() + std::mem::size_of::<Immediate>()
+        );
+        push_widen.insert_str(
+            "y",
+            Value::Object(Rc::new(RefCell::new(crate::JsObject::new()))),
+        );
+        assert_eq!(
+            push_widen.heap_bytes(),
+            std::mem::size_of::<ShapedHeader>() + 2 * std::mem::size_of::<Value>()
+        );
+        assert_eq!(push_widen.get("x").map(|v| v.to_number()), Some(7.0));
+        assert!(push_widen.get("y").is_some_and(|v| v.is_object()));
     }
 
     #[test]
@@ -1367,7 +1621,7 @@ mod tests {
             map.insert_str(key, Value::Number(i as f64));
         }
         let shape = match map.inner.as_ref().map(PropertyStore::view) {
-            Some(StoreRef::Shaped { shape, .. }) => Rc::clone(shape),
+            Some(StoreRef::Shaped(buf)) => Rc::clone(buf.shape()),
             _ => panic!("40 keys stay shape-backed"),
         };
         // Every prefix shape was searched once on the way: none indexed.
@@ -1381,7 +1635,7 @@ mod tests {
         for round in 0..3 {
             for (i, key) in keys.iter().enumerate() {
                 assert_eq!(
-                    map.get(key).map(Value::to_number),
+                    map.get(key).map(|v| v.to_number()),
                     Some(i as f64),
                     "round {round}"
                 );
@@ -1431,7 +1685,7 @@ mod tests {
         assert!(map.insert_str("a", Value::Number(3.0)).is_some());
         assert_eq!(map.shape_id(), shape);
         assert_eq!(keys(&map), vec!["a", "b"]);
-        assert_eq!(map.get("a").map(Value::to_number), Some(3.0));
+        assert_eq!(map.get("a").map(|v| v.to_number()), Some(3.0));
     }
 
     #[test]
@@ -1441,7 +1695,7 @@ mod tests {
         let mut map = build(&refs);
         assert!(map.is_compact());
         for (i, name) in names.iter().enumerate() {
-            assert_eq!(map.get(name).map(Value::to_number), Some(i as f64));
+            assert_eq!(map.get(name).map(|v| v.to_number()), Some(i as f64));
         }
         // One past the limit goes to dictionary mode, order preserved.
         map.insert_str("overflow", Value::Bool(true));
@@ -1496,7 +1750,7 @@ mod tests {
         crate::page_arena::reset();
         assert_eq!(keys(&map), vec!["survives_reset_key"]);
         assert_eq!(
-            map.get("survives_reset_key").map(Value::to_number),
+            map.get("survives_reset_key").map(|v| v.to_number()),
             Some(0.0)
         );
     }
@@ -1506,11 +1760,12 @@ mod tests {
         let mut map = build(&["x", "y"]);
         let (shape, slot) = map.shaped_slot("y").expect("shaped");
         assert_eq!(
-            map.slot_if_shape(shape, slot).map(Value::to_number),
+            map.slot_if_shape(shape, slot).map(|v| v.to_number()),
             Some(1.0)
         );
-        *map.slot_mut_if_shape(shape, slot).expect("hit") = Value::Number(5.0);
-        assert_eq!(map.get("y").map(Value::to_number), Some(5.0));
+        map.replace_slot_if_shape(shape, slot, Value::Number(5.0))
+            .expect("hit");
+        assert_eq!(map.get("y").map(|v| v.to_number()), Some(5.0));
         map.insert_str("z", Value::Null);
         assert!(
             map.slot_if_shape(shape, slot).is_none(),
@@ -1518,7 +1773,8 @@ mod tests {
         );
         map.remove("x");
         assert!(
-            map.slot_mut_if_shape(shape, slot).is_none(),
+            map.replace_slot_if_shape(shape, slot, Value::Number(9.0))
+                .is_err(),
             "dictionary -> miss"
         );
     }
@@ -1540,7 +1796,7 @@ mod tests {
         assert!(map.is_compact());
         assert_eq!(keys(&map), vec!["a", "b", "c"]);
         assert_eq!(map.shape_id(), build(&["a", "b", "c"]).shape_id());
-        assert_eq!(map.get("b").map(Value::to_number), Some(0.0));
+        assert_eq!(map.get("b").map(|v| v.to_number()), Some(0.0));
         let wide: HashMap<JsString, Value> = (0..MAX_SHAPE_KEYS + 3)
             .map(|i| {
                 (
@@ -1554,7 +1810,7 @@ mod tests {
         assert_eq!(map.len(), MAX_SHAPE_KEYS + 3);
         for i in 0..MAX_SHAPE_KEYS + 3 {
             assert_eq!(
-                map.get(&format!("w{i:03}")).map(Value::to_number),
+                map.get(&format!("w{i:03}")).map(|v| v.to_number()),
                 Some(i as f64)
             );
         }
@@ -1587,7 +1843,7 @@ mod tests {
         assert_eq!(map.len(), 40);
         for (i, name) in names.iter().enumerate() {
             assert_eq!(
-                map.get(name).map(Value::to_number),
+                map.get(name).map(|v| v.to_number()),
                 Some(i as f64),
                 "{name}"
             );
@@ -1603,7 +1859,7 @@ mod tests {
                 continue;
             }
             assert_eq!(
-                map.get(name).map(Value::to_number),
+                map.get(name).map(|v| v.to_number()),
                 Some(i as f64),
                 "{name}"
             );
@@ -1636,7 +1892,7 @@ mod tests {
         sorted.sort();
         assert_eq!(order, sorted);
         assert_eq!(order.len(), MAX_SHAPE_KEYS + 10);
-        assert_eq!(map.get("p070").map(Value::to_number), Some(70.0));
+        assert_eq!(map.get("p070").map(|v| v.to_number()), Some(70.0));
     }
 
     #[test]
@@ -1660,7 +1916,8 @@ mod tests {
             }
             assert_eq!(
                 map.heap_bytes(),
-                std::mem::size_of::<ShapedHeader>() + expected_cap * std::mem::size_of::<Value>()
+                std::mem::size_of::<ShapedHeader>()
+                    + expected_cap * std::mem::size_of::<Immediate>()
             );
         }
         assert!(
@@ -1673,7 +1930,7 @@ mod tests {
         map.insert_str("sb_key_3", Value::Number(3.0));
         map.remove("sb_key_0");
         assert!(map.is_dictionary());
-        assert_eq!(map.get("sb_key_3").map(Value::to_number), Some(3.0));
+        assert_eq!(map.get("sb_key_3").map(|v| v.to_number()), Some(3.0));
         assert_eq!(
             map.get("sb_key_39").map(|v| v.to_js_string()),
             Some("v39".to_string())
