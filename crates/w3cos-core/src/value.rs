@@ -1438,11 +1438,15 @@ impl AotCaptureRef {
     }
 }
 
-const PACKED_TAG_MASK: usize = 0b11;
-const PACKED_TAG_CELL: usize = 0b00;
-const PACKED_TAG_NUMBER: usize = 0b01;
-const PACKED_TAG_ACCESSORS: usize = 0b10;
-const PACKED_TAG_CONST_CELL: usize = 0b11;
+const PACKED_TAG_MASK: usize = 0b111;
+const PACKED_TAG_CELL: usize = 0b000;
+const PACKED_TAG_NUMBER: usize = 0b001;
+const PACKED_TAG_ACCESSORS: usize = 0b010;
+const PACKED_TAG_CONST_CELL: usize = 0b011;
+/// Compact 16-byte `Box<(Immediate, Immediate)>` for accessor pairs whose
+/// getter and setter are both NaN-boxed immediates (e.g. page-arena functions),
+/// replacing a 48-byte `Rc<(Value, Value)>`.
+const PACKED_TAG_IMM_PAIR: usize = 0b110;
 /// Inline getter-only accessor capture: the setter is `undefined` and the
 /// getter is a NaN-boxed immediate. Every such word has its top 16 bits in
 /// `0x7ff8..=0x7fff` (quiet-NaN prefix), while every tagged `Rc` pointer is a
@@ -1461,6 +1465,10 @@ fn is_inline_accessor_word(word: usize) -> bool {
 struct PackedCapture(std::num::NonZeroUsize);
 
 const _: () = assert!(std::mem::size_of::<PackedCapture>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::align_of::<RefCell<(Value, bool)>>() >= 8);
+const _: () = assert!(std::mem::align_of::<Cell<Option<f64>>>() >= 8);
+const _: () = assert!(std::mem::align_of::<(Value, Value)>() >= 8);
+const _: () = assert!(std::mem::align_of::<(Immediate, Immediate)>() >= 8);
 
 impl PackedCapture {
     #[inline]
@@ -1470,21 +1478,27 @@ impl PackedCapture {
             AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
             AotCapture::ConstCell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CONST_CELL),
             AotCapture::Accessors(get, set) => {
-                // Getter-only pair with an immediate getter: store the getter
-                // word itself instead of allocating a 48-byte `Rc` pair.
-                if let (Some(imm), Some(setter)) = (get.as_immediate(), set.as_immediate())
-                    && setter.is_undefined()
-                    && (imm.bits() >> 48) >= INLINE_ACCESSOR_TOP_MIN
-                {
-                    return Self(
-                        std::num::NonZeroUsize::new(imm.bits() as usize)
-                            .expect("tagged immediate is non-zero"),
-                    );
+                if let (Some(g), Some(s)) = (get.as_immediate(), set.as_immediate()) {
+                    // Getter-only pair with an immediate getter: store the
+                    // getter word itself (0 heap bytes).
+                    if s.is_undefined() && (g.bits() >> 48) >= INLINE_ACCESSOR_TOP_MIN {
+                        return Self(
+                            std::num::NonZeroUsize::new(g.bits() as usize)
+                                .expect("tagged immediate is non-zero"),
+                        );
+                    }
+                    // Both getter and setter are immediates: pack into a
+                    // 16-byte Box instead of a 48-byte Rc<(Value, Value)>.
+                    (
+                        Box::into_raw(Box::new((g, s))) as usize,
+                        PACKED_TAG_IMM_PAIR,
+                    )
+                } else {
+                    (
+                        Rc::into_raw(Rc::new((get, set))) as usize,
+                        PACKED_TAG_ACCESSORS,
+                    )
                 }
-                (
-                    Rc::into_raw(Rc::new((get, set))) as usize,
-                    PACKED_TAG_ACCESSORS,
-                )
             }
         };
         debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
@@ -1521,6 +1535,10 @@ impl PackedCapture {
                 let pair = unsafe { &*(addr as *const (Value, Value)) };
                 AotCaptureRef::Accessors(pair.0.clone(), pair.1.clone())
             }
+            PACKED_TAG_IMM_PAIR => {
+                let pair = unsafe { &*(addr as *const (Immediate, Immediate)) };
+                AotCaptureRef::Accessors(Value::Imm(pair.0), Value::Imm(pair.1))
+            }
             _ => unreachable!("invalid PackedCapture tag"),
         }
     }
@@ -1553,6 +1571,10 @@ impl PackedCapture {
                     Err(rc) => AotCapture::Accessors(rc.0.clone(), rc.1.clone()),
                 }
             }
+            PACKED_TAG_IMM_PAIR => {
+                let (g, s) = *unsafe { Box::from_raw(addr as *mut (Immediate, Immediate)) };
+                AotCapture::Accessors(Value::Imm(g), Value::Imm(s))
+            }
             _ => unreachable!("invalid PackedCapture tag"),
         }
     }
@@ -1581,6 +1603,14 @@ impl Clone for PackedCapture {
                     Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
                 }
                 PACKED_TAG_ACCESSORS => Rc::increment_strong_count(addr as *const (Value, Value)),
+                PACKED_TAG_IMM_PAIR => {
+                    let pair = &*(addr as *const (Immediate, Immediate));
+                    let ptr = Box::into_raw(Box::new(*pair)) as usize;
+                    debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
+                    return Self(std::num::NonZeroUsize::new_unchecked(
+                        ptr | PACKED_TAG_IMM_PAIR,
+                    ));
+                }
                 _ => unreachable!("invalid PackedCapture tag"),
             }
         }
@@ -1602,6 +1632,9 @@ impl Drop for PackedCapture {
                 PACKED_TAG_NUMBER => drop(Rc::from_raw(addr as *const Cell<Option<f64>>)),
                 PACKED_TAG_CONST_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
                 PACKED_TAG_ACCESSORS => drop(Rc::from_raw(addr as *const (Value, Value))),
+                PACKED_TAG_IMM_PAIR => {
+                    drop(Box::from_raw(addr as *mut (Immediate, Immediate)));
+                }
                 _ => unreachable!("invalid PackedCapture tag"),
             }
         }
@@ -6899,6 +6932,50 @@ mod tests {
         assert!(value.delete_property("model").to_bool());
         assert!(value.get_property("model").is_undefined());
         assert!(value.delete_property("model").to_bool());
+    }
+
+    #[test]
+    fn packed_capture_immediate_accessor_pair_round_trips() {
+        let cell = Rc::new(Cell::new(10.0_f64));
+        let cell_get = Rc::clone(&cell);
+        let cell_set = Rc::clone(&cell);
+        let getter = Value::function(move |_, _| Value::Number(cell_get.get()));
+        let setter = Value::function(move |_, args| {
+            if let Some(v) = args.first() {
+                cell_set.set(v.to_number());
+            }
+            Value::Undefined
+        });
+        assert!(getter.as_immediate().is_some());
+        assert!(setter.as_immediate().is_some());
+
+        let mut map = AotCaptureMap::new();
+        map.insert(7, AotCapture::Accessors(getter, setter));
+        let cloned = map.clone();
+        drop(map);
+
+        match cloned.get_ref(&7).expect("capture") {
+            AotCaptureRef::Accessors(g, s) => {
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 10.0);
+                s.call(Value::Undefined, vec![Value::Number(42.0)]);
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 42.0);
+            }
+            _ => panic!("expected Accessors"),
+        }
+        // Fallback path when one side is a non-immediate host Value.
+        let host_getter = Value::Function(Rc::new(FunctionData::new(|_, _| Value::Number(99.0))));
+        let imm_setter = Value::function(|_, _| Value::Undefined);
+        let mut fallback = AotCaptureMap::new();
+        fallback.insert(3, AotCapture::Accessors(host_getter, imm_setter));
+        let fallback_clone = fallback.clone();
+        drop(fallback);
+        match fallback_clone.get_ref(&3).expect("fallback") {
+            AotCaptureRef::Accessors(g, s) => {
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 99.0);
+                assert!(s.is_callable());
+            }
+            _ => panic!("expected Accessors"),
+        }
     }
 
     #[test]
