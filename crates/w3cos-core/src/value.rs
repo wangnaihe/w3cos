@@ -1652,6 +1652,13 @@ pub enum AotCapture {
     Cell(Rc<RefCell<(Value, bool)>>),
     /// Shared numeric local. `None` is JavaScript `undefined`.
     Number(Rc<Cell<Option<f64>>>),
+    /// Immutable (`const` / imported) local captured by reference to its
+    /// binding cell instead of through a getter closure. Reads are
+    /// TDZ-checked like the local itself; writes fail with the same
+    /// `TypeError` an accessor capture with an `undefined` setter raises.
+    /// Created by `aot_frame::nest_capture*`; storing the cell avoids one
+    /// getter function object (plus its closure box) per nested capture.
+    ConstCell(Rc<RefCell<(Value, bool)>>),
 }
 
 /// Borrowed view of a capture entry stored inside [`AotCaptureMap`].
@@ -1661,12 +1668,27 @@ pub enum AotCaptureRef {
     Accessors(Value, Value),
     Cell(*const RefCell<(Value, bool)>),
     Number(*const Cell<Option<f64>>),
+    /// Immutable binding cell (see [`AotCapture::ConstCell`]).
+    ConstCell(*const RefCell<(Value, bool)>),
 }
 
 impl AotCaptureRef {
     #[inline]
     pub fn clone_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
         let Self::Cell(ptr) = *self else {
+            return None;
+        };
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    #[inline]
+    /// Clone the immutable binding cell of a [`Self::ConstCell`] capture.
+    #[inline]
+    pub fn clone_const_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
+        let Self::ConstCell(ptr) = *self else {
             return None;
         };
         unsafe {
@@ -1691,6 +1713,7 @@ const PACKED_TAG_MASK: usize = 0b11;
 const PACKED_TAG_CELL: usize = 0b00;
 const PACKED_TAG_NUMBER: usize = 0b01;
 const PACKED_TAG_ACCESSORS: usize = 0b10;
+const PACKED_TAG_CONST_CELL: usize = 0b11;
 /// Inline getter-only accessor capture: the setter is `undefined` and the
 /// getter is a NaN-boxed immediate (heap handles included). Every such word
 /// has its top 16 bits in `0x7ff8..=0x7fff` (quiet-NaN prefix), while every
@@ -1735,6 +1758,7 @@ impl PackedCapture {
         let (ptr, tag) = match capture {
             AotCapture::Cell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CELL),
             AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
+            AotCapture::ConstCell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CONST_CELL),
             AotCapture::Accessors(get, set) => {
                 // Getter-only pair with an immediate getter: store the getter
                 // word itself instead of allocating a 48-byte `Rc` pair.
@@ -1784,6 +1808,9 @@ impl PackedCapture {
         match self.tag() {
             PACKED_TAG_CELL => AotCaptureRef::Cell(addr as *const RefCell<(Value, bool)>),
             PACKED_TAG_NUMBER => AotCaptureRef::Number(addr as *const Cell<Option<f64>>),
+            PACKED_TAG_CONST_CELL => {
+                AotCaptureRef::ConstCell(addr as *const RefCell<(Value, bool)>)
+            }
             PACKED_TAG_ACCESSORS => {
                 let pair = unsafe { &*(addr as *const (Value, Value)) };
                 AotCaptureRef::Accessors(pair.0.clone(), pair.1.clone())
@@ -1810,6 +1837,11 @@ impl PackedCapture {
             }
             PACKED_TAG_NUMBER => {
                 AotCapture::Number(unsafe { Rc::from_raw(addr as *const Cell<Option<f64>>) })
+            }
+            PACKED_TAG_CONST_CELL => {
+                AotCapture::ConstCell(unsafe {
+                    Rc::from_raw(addr as *const RefCell<(Value, bool)>)
+                })
             }
             PACKED_TAG_ACCESSORS => {
                 let rc = unsafe { Rc::from_raw(addr as *const (Value, Value)) };
@@ -1844,6 +1876,9 @@ impl Clone for PackedCapture {
                     Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
                 }
                 PACKED_TAG_NUMBER => Rc::increment_strong_count(addr as *const Cell<Option<f64>>),
+                PACKED_TAG_CONST_CELL => {
+                    Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
+                }
                 PACKED_TAG_ACCESSORS => Rc::increment_strong_count(addr as *const (Value, Value)),
                 _ => unreachable!("invalid PackedCapture tag"),
             }
@@ -1866,6 +1901,9 @@ impl Drop for PackedCapture {
             match self.tag() {
                 PACKED_TAG_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
                 PACKED_TAG_NUMBER => drop(Rc::from_raw(addr as *const Cell<Option<f64>>)),
+                PACKED_TAG_CONST_CELL => {
+                    drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>))
+                }
                 PACKED_TAG_ACCESSORS => drop(Rc::from_raw(addr as *const (Value, Value))),
                 _ => unreachable!("invalid PackedCapture tag"),
             }

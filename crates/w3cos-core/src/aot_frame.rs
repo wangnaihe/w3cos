@@ -356,6 +356,14 @@ pub fn bind_captures<G, S, B>(
             AotCaptureRef::Cell(_) => {
                 bindings.put(key, capture.clone_cell().expect("cell capture"));
             }
+            AotCaptureRef::ConstCell(_) => {
+                // Read through the cell (TDZ-checked by `cell_value`); the
+                // non-callable setter marks the capture immutable for
+                // `store` / `store_catch`, exactly like the accessor form
+                // `(getter, undefined)` this replaces.
+                bindings.put(key, capture.clone_const_cell().expect("const cell capture"));
+                setters.put(key, Value::Undefined);
+            }
             AotCaptureRef::Number(_) => {
                 let number = capture.clone_number().expect("number capture");
                 let number_set = Rc::clone(&number);
@@ -482,6 +490,29 @@ pub fn nest_capture_weak<G, S, B>(
     );
 }
 
+/// Capture an immutable local (or an inherited immutable const-cell capture)
+/// by reference to its binding cell. A weak back-edge still snapshots an
+/// object target through a WeakRef getter, matching the getter form.
+#[inline(never)]
+fn nest_const_cell(nested: &mut AotCaptureMap, capture_id: u32, cell: BindingCell, weaken: bool) {
+    if weaken {
+        let target = {
+            let binding = cell.borrow();
+            if binding.1 {
+                binding.0.clone()
+            } else {
+                Value::Undefined
+            }
+        };
+        if target.is_object() || target.is_array() || target.is_function() {
+            let getter = crate::weak::weak_capture_getter(target);
+            nested.insert(capture_id, AotCapture::Accessors(getter, Value::Undefined));
+            return;
+        }
+    }
+    nested.insert(capture_id, AotCapture::ConstCell(cell));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn nest_capture_with<G, S, B>(
     nested: &mut AotCaptureMap,
@@ -501,6 +532,12 @@ fn nest_capture_with<G, S, B>(
         let setter = setters.slot(key).cloned().unwrap_or(Value::Undefined);
         insert_capture_pair(nested, capture_id, (getter, setter), weaken, true);
     } else if let Some(cell) = bindings.slot(key).cloned() {
+        // Immutable captured binding stored by `bind_captures` as a const
+        // cell: keep it a const cell in deeper closures too.
+        if !mutable && setters.slot(key).is_some_and(|setter| !setter.is_callable()) {
+            nest_const_cell(nested, capture_id, cell, weaken);
+            return;
+        }
         if mutable {
             if weaken {
                 let target = cell.borrow().0.clone();
@@ -512,21 +549,7 @@ fn nest_capture_with<G, S, B>(
             }
             nested.insert(capture_id, AotCapture::Cell(cell));
         } else {
-            let getter = Value::function(move |_, _| {
-                let binding = cell.borrow();
-                if binding.1 {
-                    binding.0.clone()
-                } else {
-                    crate::throw_value(tdz_error())
-                }
-            });
-            insert_capture_pair(
-                nested,
-                capture_id,
-                (getter, Value::Undefined),
-                weaken,
-                false,
-            );
+            nest_const_cell(nested, capture_id, cell, weaken);
         }
     } else {
         crate::throw_value(intrinsics::reference_error(
