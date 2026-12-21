@@ -104,8 +104,8 @@ fn load_by_id(id: fontdb::ID) -> Option<LoadedFont> {
         database.with_face_data(id, |data, index| (Arc::new(data.to_vec()), index))?;
     drop(database);
     let parsed = Arc::new(
-        fontdue::Font::from_bytes(
-            data.as_slice(),
+        fontdue::Font::from_shared(
+            Arc::clone(&data) as super::FontBytes,
             fontdue::FontSettings {
                 collection_index: index,
                 ..fontdue::FontSettings::default()
@@ -233,8 +233,8 @@ pub(super) fn bundled_cjk_face() -> Option<LoadedFont> {
 }
 
 fn loaded_from_bytes(family: String, data: Arc<Vec<u8>>, index: u32) -> Option<LoadedFont> {
-    let parsed = fontdue::Font::from_bytes(
-        data.as_slice(),
+    let parsed = fontdue::Font::from_shared(
+        Arc::clone(&data) as super::FontBytes,
         fontdue::FontSettings {
             collection_index: index,
             ..fontdue::FontSettings::default()
