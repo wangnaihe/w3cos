@@ -338,7 +338,7 @@ fn common_prefix(a: &mut Vec<u32>, b: &[u32]) {
     a.truncate(len);
 }
 
-/// `W3COS_TAIL_SHIFT_FAST=1|verify` (off by default): the boxes after a
+/// `W3COS_TAIL_SHIFT_FAST` (on by default, `=0`/`=false` off, `=verify`): the boxes after a
 /// splice that only move (Blink moves their fragments as a whole) are
 /// deduplicated with a bitmap instead of a sort, and their DOM rects move in
 /// one batched write. `verify` also sorts and compares the two sets.
@@ -349,9 +349,9 @@ fn tail_shift_fast_mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("W3COS_TAIL_SHIFT_FAST").as_deref() {
-        Ok("1") => 1,
+        Ok("0" | "false") => 0,
         Ok("verify") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
@@ -360,7 +360,7 @@ thread_local! {
     static TAIL_SHIFT_FAST_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
 }
 
-/// `W3COS_TAIL_SHIFT_RANGES=1|verify` (default off; needs
+/// `W3COS_TAIL_SHIFT_RANGES` (on by default, `=0`/`=false` off, `=verify`; needs
 /// `W3COS_TAIL_SHIFT_FAST` and `W3COS_PREORDER_HOSTS`): the boxes after a
 /// splice move as whole preorder ranges of the kept host ids, so the DOM
 /// rects move straight from those ranges (Blink moves the following
@@ -374,9 +374,9 @@ fn tail_shift_ranges_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_TAIL_SHIFT_RANGES").as_deref() {
-            Ok("1") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }

@@ -410,7 +410,7 @@ pub(super) fn preorder_hosts_of(root: &Component) -> Vec<u32> {
     hosts
 }
 
-/// `W3COS_PREORDER_HOSTS=1|verify` (off by default; only read under
+/// `W3COS_PREORDER_HOSTS` (on by default, `=0`/`=false` off, `=verify`; only read under
 /// `W3COS_PREORDER_SIZES`): keep each box's host id by preorder index with
 /// the retained tree, so the boxes a splice only moves are read as preorder
 /// ranges instead of walking their subtrees (Blink moves the fragments of a
@@ -422,9 +422,9 @@ pub(super) fn preorder_hosts_mode() -> u8 {
     }
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("W3COS_PREORDER_HOSTS").as_deref() {
-        Ok("1") => 1,
+        Ok("0" | "false") => 0,
         Ok("verify") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
