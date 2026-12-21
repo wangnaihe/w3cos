@@ -983,8 +983,7 @@ fn sync_views_range(changed: &Rc<RefCell<Vec<u8>>>, start: usize, end: usize) {
                 let offset = view.offset + index * width;
                 #[cfg(test)]
                 SYNC_VIEW_DECODE_COUNT.with(|count| count.set(count.get() + 1));
-                *storage.get_mut(index).expect("in-bounds materialized view") =
-                    view.kind.decode(&bytes[offset..offset + width]);
+                storage.set_value(index, view.kind.decode(&bytes[offset..offset + width]));
             }
             storage.mark_binary_cache_synced();
         }
@@ -2047,7 +2046,7 @@ mod tests {
             .unwrap()
             .borrow()
             .iter()
-            .map(Value::to_js_string)
+            .map(|v| v.to_js_string())
             .collect();
         assert_eq!(actual, expected);
     }
@@ -2094,7 +2093,10 @@ mod tests {
         assert_eq!(big.get_property("1").to_js_string(), "0");
         assert_materialized_view_matches_bytes(&big);
         assert_materialized_view_matches_bytes(&alias);
-        assert_eq!(alias.as_array().unwrap().borrow()[0], Value::from(7));
+        assert_eq!(
+            alias.as_array().unwrap().borrow().get(0).unwrap(),
+            Value::from(7)
+        );
     }
 
     #[test]
@@ -2105,7 +2107,10 @@ mod tests {
         let observed = alias.clone();
         let comparator = Value::function(move |_, args| {
             target.set_property("0", Value::from(11));
-            assert_eq!(observed.as_array().unwrap().borrow()[0], Value::from(11));
+            assert_eq!(
+                observed.as_array().unwrap().borrow().get(0).unwrap(),
+                Value::from(11)
+            );
             assert_materialized_view_matches_bytes(&observed);
             Value::Number(args[0].to_number() - args[1].to_number())
         });

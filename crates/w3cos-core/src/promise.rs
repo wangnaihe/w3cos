@@ -480,7 +480,6 @@ pub fn all(args: Vec<Value>) -> Value {
             .expect("array")
             .borrow()
             .iter()
-            .cloned()
             .map(crate::value::array_slot_value)
             .collect(),
         Some(_) => {
@@ -531,7 +530,6 @@ pub fn race(args: Vec<Value>) -> Value {
             .expect("array")
             .borrow()
             .iter()
-            .cloned()
             .map(crate::value::array_slot_value)
             .collect(),
         _ => Vec::new(),
