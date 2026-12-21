@@ -3540,7 +3540,12 @@ impl Value {
     }
 
     pub fn function(f: impl Fn(Value, Vec<Value>) -> Value + 'static) -> Self {
-        let handle = crate::page_arena::alloc_function(FunctionData::new(f));
+        Self::function_erased(Box::new(f))
+    }
+
+    #[inline(never)]
+    fn function_erased(inner: Box<dyn HostFn>) -> Self {
+        let handle = crate::page_arena::alloc_function(FunctionData::from_erased(inner));
         Value::Imm(Immediate::from_function_handle(handle))
     }
 
@@ -3550,7 +3555,12 @@ impl Value {
         length: u32,
         f: impl Fn(Value, Vec<Value>) -> Value + 'static,
     ) -> Self {
-        let data = FunctionData::new(f);
+        Self::function_named_erased(name, length, Box::new(f))
+    }
+
+    #[inline(never)]
+    fn function_named_erased(name: &'static str, length: u32, inner: Box<dyn HostFn>) -> Self {
+        let data = FunctionData::from_erased(inner);
         data.set_name_and_length(name, length);
         let handle = crate::page_arena::alloc_function(data);
         Value::Imm(Immediate::from_function_handle(handle))
@@ -3558,8 +3568,12 @@ impl Value {
 
     /// Create a host callable whose implementation borrows its arguments.
     pub fn function_slice(f: impl Fn(Value, &[Value]) -> Value + 'static) -> Self {
-        let handle =
-            crate::page_arena::alloc_function(FunctionData::from_erased_slice(Box::new(f)));
+        Self::function_slice_erased(Box::new(f))
+    }
+
+    #[inline(never)]
+    fn function_slice_erased(inner: Box<dyn HostSliceFn>) -> Self {
+        let handle = crate::page_arena::alloc_function(FunctionData::from_erased_slice(inner));
         Value::Imm(Immediate::from_function_handle(handle))
     }
 
@@ -3596,9 +3610,14 @@ impl Value {
         props: HashMap<String, Value>,
         f: impl Fn(Value, Vec<Value>) -> Value + 'static,
     ) -> Self {
+        Self::callable_erased(props, Box::new(f))
+    }
+
+    #[inline(never)]
+    fn callable_erased(props: HashMap<String, Value>, inner: Box<dyn HostFn>) -> Self {
         Value::Object(Rc::new(RefCell::new(crate::JsObject::with_call_slot(
             props,
-            Rc::new(FunctionData::new(f)),
+            Rc::new(FunctionData::from_erased(inner)),
         ))))
     }
 
