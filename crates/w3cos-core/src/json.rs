@@ -27,7 +27,7 @@ pub fn parse(args: Vec<Value>) -> Value {
         Err(error) => crate::throw_value(js_error(&format!("SyntaxError: {error}"))),
     };
     let obj_proto = crate::builtins::object_value().get_property("prototype");
-    let value = from_json(&parsed, &obj_proto);
+    let value = from_json(parsed, &obj_proto);
     let reviver = args.get(1).cloned().unwrap_or(Value::Undefined);
     if reviver.is_function() {
         return walk_reviver(&reviver, "", value);
@@ -35,20 +35,20 @@ pub fn parse(args: Vec<Value>) -> Value {
     value
 }
 
-fn from_json(json: &serde_json::Value, obj_proto: &Value) -> Value {
+fn from_json(json: serde_json::Value, obj_proto: &Value) -> Value {
     match json {
         serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Bool(b) => Value::Bool(b),
         serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
-        serde_json::Value::String(s) => Value::string(s),
+        serde_json::Value::String(s) => Value::from(s),
         serde_json::Value::Array(items) => {
-            Value::array(items.iter().map(|v| from_json(v, obj_proto)).collect())
+            Value::array(items.into_iter().map(|v| from_json(v, obj_proto)).collect())
         }
         serde_json::Value::Object(map) => {
             let props = crate::property_map::PropertyMap::from_ordered_str_entries(
                 map.len(),
-                map.iter()
-                    .map(|(key, value)| (key.as_str(), from_json(value, obj_proto))),
+                map.into_iter()
+                    .map(|(key, value)| (key, from_json(value, obj_proto))),
             );
             let value = Value::object_from_property_map(props);
             crate::class::set_prototype_of(&value, obj_proto);
@@ -466,5 +466,19 @@ mod tests {
         let value = parse(vec![Value::string(r#"{"a":1,"b":2}"#)]);
         let text = stringify(vec![value, Value::array(vec![Value::string("a")])]).to_js_string();
         assert_eq!(text, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn long_json_strings_are_not_interned_in_page_arena() {
+        let before = crate::page_arena::allocated_bytes();
+        let payload = "a".repeat(8192);
+        let json = format!(r#"{{"payload":"{payload}"}}"#);
+        let parsed = parse(vec![Value::from(json)]);
+        assert_eq!(parsed.get_property("payload").to_js_string().len(), 8192);
+        let retained = crate::page_arena::allocated_bytes() - before;
+        assert!(
+            retained < 4096,
+            "{retained} bytes interned for one 8 KiB JSON string"
+        );
     }
 }
