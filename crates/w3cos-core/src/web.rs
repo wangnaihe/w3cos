@@ -294,7 +294,9 @@ fn make_blob(bytes: Vec<u8>, type_name: String, prototype: Value) -> Value {
     let state_for_text = state.clone();
     value.set_property(
         "text",
-        Value::function(move |_, _| Value::string(&String::from_utf8_lossy(&state_for_text.bytes))),
+        Value::function(move |_, _| {
+            Value::from(String::from_utf8_lossy(&state_for_text.bytes).into_owned())
+        }),
     );
     let state_for_buffer = state.clone();
     value.set_property(

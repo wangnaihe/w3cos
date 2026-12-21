@@ -1134,7 +1134,7 @@ impl FontRegistry {
             static MEMO: RefCell<(
                 u64,
                 usize,
-                w3cos_std::fxhash::FxHashMap<u64, w3cos_std::fxhash::FxHashMap<String, u64>>,
+                w3cos_std::fxhash::FxHashMap<u64, w3cos_std::fxhash::FxHashMap<Box<str>, u64>>,
             )> = RefCell::new((u64::MAX, 0, Default::default()));
         }
         #[cfg(feature = "dynamic-js")]
@@ -1150,8 +1150,8 @@ impl FontRegistry {
         style.font_kerning.hash(&mut meta);
         style.font_feature_kern.hash(&mut meta);
         let meta = meta.finish();
-        const MAX_MEMO_ENTRIES: usize = 4_096;
-        const MAX_MEMO_TEXT_BYTES: usize = 256;
+        const MAX_MEMO_ENTRIES: usize = 1_024;
+        const MAX_MEMO_TEXT_BYTES: usize = 128;
         if text.len() <= MAX_MEMO_TEXT_BYTES
             && let Some(hit) = MEMO.with(|memo| {
                 let memo = memo.borrow();
@@ -1172,9 +1172,10 @@ impl FontRegistry {
                     memo.0 = revision;
                     memo.1 = 0;
                     memo.2.clear();
+                    memo.2.shrink_to_fit();
                 }
                 let inner = memo.2.entry(meta).or_default();
-                if inner.insert(text.to_owned(), key).is_none() {
+                if inner.insert(text.into(), key).is_none() {
                     memo.1 += 1;
                 }
             });

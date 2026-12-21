@@ -4882,6 +4882,9 @@ fn array_call_method(
 
 impl From<&str> for Value {
     fn from(value: &str) -> Self {
+        if value.len() >= LONG_OWNED_STRING_HEAP_BYTES {
+            return Value::from_js_string(JsString::heap(value));
+        }
         Value::from_js_string(JsString::intern(value))
     }
 }

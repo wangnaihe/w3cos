@@ -65,9 +65,9 @@ impl PropertyMap {
 
     /// Build directly from an iterator of already-ordered `(&str, Value)` pairs
     /// (e.g. `serde_json::Map`), avoiding intermediate `HashMap`s.
-    pub(crate) fn from_ordered_str_entries<'a>(
+    pub(crate) fn from_ordered_str_entries<S: AsRef<str>>(
         len: usize,
-        iter: impl IntoIterator<Item = (&'a str, Value)>,
+        iter: impl IntoIterator<Item = (S, Value)>,
     ) -> Self {
         if len == 0 {
             return Self::new();
@@ -77,7 +77,7 @@ impl PropertyMap {
                 std::array::from_fn(|_| (JsString::intern(""), Value::Undefined));
             let mut count = 0usize;
             for (key, value) in iter {
-                entries[count] = (JsString::intern(key), value);
+                entries[count] = (JsString::intern(key.as_ref()), value);
                 count += 1;
             }
             return Self {
@@ -90,7 +90,7 @@ impl PropertyMap {
         let mut map = SpillMap::with_capacity_and_hasher(len, Default::default());
         let mut order = Vec::with_capacity(len);
         for (key, value) in iter {
-            let key = JsString::intern(key);
+            let key = JsString::intern(key.as_ref());
             order.push(key.clone());
             map.insert(key, value);
         }
