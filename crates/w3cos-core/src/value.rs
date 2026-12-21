@@ -628,6 +628,12 @@ impl ArrayStorage {
     }
 
     pub(crate) fn push(&mut self, value: Value) {
+        let len = self.values.len();
+        let cap = self.values.capacity();
+        if len == cap {
+            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
+            self.values.reserve_exact(extra);
+        }
         self.values.push(value);
         self.refresh_heap_accounting();
     }
@@ -3431,6 +3437,12 @@ impl Value {
 
     pub fn object(props: HashMap<String, Value>) -> Self {
         let handle = crate::page_arena::alloc_object(crate::JsObject::from_map(props));
+        Value::Imm(Immediate::from_object_handle(handle))
+    }
+
+    pub(crate) fn object_from_property_map(properties: crate::property_map::PropertyMap) -> Self {
+        let handle =
+            crate::page_arena::alloc_object(crate::JsObject::from_property_map(properties));
         Value::Imm(Immediate::from_object_handle(handle))
     }
 
