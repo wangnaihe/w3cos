@@ -7233,11 +7233,16 @@ fn paint_nodes_as_flat<'a>(
             subtree_end: 0,
         })
         .collect();
-    // Paint-only filtering does not keep preorder ranges; scans stay
-    // bounded by the whole list here.
-    let len = flat.len();
-    for node in &mut flat {
-        node.subtree_end = len;
+    // Paint-only children are appended and filtered out above. Recover the
+    // source preorder ranges from the remaining parent links. LayoutNG uses
+    // these boundaries to step over each sibling's own descendants.
+    for (index, node) in flat.iter_mut().enumerate() {
+        node.subtree_end = index + 1;
+    }
+    for index in (0..flat.len()).rev() {
+        if let Some(parent) = flat[index].parent {
+            flat[parent].subtree_end = flat[parent].subtree_end.max(flat[index].subtree_end);
+        }
     }
     flat
 }
@@ -7288,9 +7293,33 @@ fn retained_layout_excludes_video_controls_paint_children() {
         "UA paint children must never enter layout reuse"
     );
     assert_eq!(flat[2].parent, Some(0));
+    assert_eq!(
+        flat.iter().map(|node| node.subtree_end).collect::<Vec<_>>(),
+        [3, 2, 3],
+    );
     assert!(
         std::ptr::eq(flat[2].style, &artifact.nodes[2].style),
         "source indices must remain stable"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn retained_layout_preserves_nested_preorder_ranges() {
+    let nodes = [None, Some(0), Some(1), Some(2), Some(1), Some(0)]
+        .into_iter()
+        .map(|parent| PaintNode {
+            kind: ComponentKind::Box,
+            style: w3cos_std::style::Style::default(),
+            parent,
+            sticky_counter_signal: None,
+        })
+        .collect::<Vec<_>>();
+    let action = EventAction::None;
+    let flat = paint_nodes_as_flat(&nodes, &action);
+    assert_eq!(
+        flat.iter().map(|node| node.subtree_end).collect::<Vec<_>>(),
+        [6, 5, 4, 4, 5, 6],
     );
 }
 
