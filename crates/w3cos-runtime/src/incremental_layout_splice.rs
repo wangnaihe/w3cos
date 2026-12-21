@@ -4206,7 +4206,7 @@ fn splice_layouts_eagerly(
     }
 }
 
-/// `W3COS_SPLICE_TEXTS_BSEARCH` (off by default, `=1`/`=true` on, `=verify`):
+/// `W3COS_SPLICE_TEXTS_BSEARCH` (on by default, `=0`/`=false` off, `=verify`):
 /// binary-search the spliced index range in `splice_texts` when the paint
 /// cache's `text_fragments` vector is known sorted by box index
 /// (`texts_sorted`), skipping O(N) linear scans and untouched-prefix loops.
@@ -4221,9 +4221,9 @@ fn splice_texts_bsearch_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_SPLICE_TEXTS_BSEARCH").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
