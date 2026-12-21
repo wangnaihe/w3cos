@@ -42,16 +42,19 @@ const SET_STATE_KEY: &str = "__w3cos_set_id";
 
 #[derive(Clone)]
 struct MapEntry {
-    key: Value,
+    /// None marks a tombstone (eliminates a separate bool + 7B padding).
+    key: Option<Value>,
     value: Value,
-    active: bool,
 }
 
 #[derive(Clone)]
 struct SetEntry {
-    value: Value,
-    active: bool,
+    /// None marks a tombstone (eliminates a separate bool + 7B padding).
+    value: Option<Value>,
 }
+
+const _: () = assert!(std::mem::size_of::<MapEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<SetEntry>() == 16);
 
 /// Map/Set stores retain tombstones so live iterators keep a stable cursor
 /// across deletion, clear, and delete-then-reinsert operations.
@@ -115,14 +118,17 @@ fn set_state_of(value: &Value) -> Option<Rc<RefCell<SetValues>>> {
 fn find_index(entries: &MapEntries, key: &Value) -> Option<usize> {
     entries
         .iter()
-        .position(|entry| entry.active && entry.key.same_value_zero(key))
+        .position(|entry| entry.key.as_ref().is_some_and(|k| k.same_value_zero(key)))
 }
 
 /// Index of `item` in a Set store, by SameValueZero.
 fn set_index(values: &SetValues, item: &Value) -> Option<usize> {
-    values
-        .iter()
-        .position(|entry| entry.active && entry.value.same_value_zero(item))
+    values.iter().position(|entry| {
+        entry
+            .value
+            .as_ref()
+            .is_some_and(|v| v.same_value_zero(item))
+    })
 }
 
 // ── Map ──────────────────────────────────────────────────────────────────
@@ -147,9 +153,8 @@ fn map_set(entries: &Rc<RefCell<MapEntries>>, key: Value, value: Value) {
         None => push_compact(
             &mut entries,
             MapEntry {
-                key,
+                key: Some(key),
                 value,
-                active: true,
             },
         ),
     }
@@ -180,7 +185,7 @@ fn seed_map(entries: &Rc<RefCell<MapEntries>>, seed: &Value) {
         let copied = other
             .borrow()
             .iter()
-            .filter(|entry| entry.active)
+            .filter(|entry| entry.key.is_some())
             .cloned()
             .collect::<MapEntries>();
         entries.borrow_mut().extend(copied);
@@ -238,13 +243,12 @@ fn map_proto_delete(this: Value, args: Vec<Value>) -> Value {
         let mut borrowed = entries.borrow_mut();
         match find_index(&borrowed, &key) {
             Some(index) => {
-                borrowed[index].active = false;
-                let old_key = std::mem::replace(&mut borrowed[index].key, Value::Undefined);
+                let old_key = borrowed[index].key.take();
                 let old_val = std::mem::replace(&mut borrowed[index].value, Value::Undefined);
                 if Rc::strong_count(&entries) == 2 && borrowed.len() >= 8 {
-                    let active = borrowed.iter().filter(|e| e.active).count();
+                    let active = borrowed.iter().filter(|e| e.key.is_some()).count();
                     if active * 2 <= borrowed.len() {
-                        borrowed.retain(|e| e.active);
+                        borrowed.retain(|e| e.key.is_some());
                         if borrowed.capacity() > borrowed.len().saturating_mul(4)
                             && borrowed.capacity() > 16
                         {
@@ -270,14 +274,11 @@ fn map_proto_clear(this: Value, _args: Vec<Value>) -> Value {
             let mut borrowed = entries.borrow_mut();
             let mut out = Vec::new();
             for entry in borrowed.iter_mut() {
-                if entry.active {
-                    entry.active = false;
-                    let key = std::mem::replace(&mut entry.key, Value::Undefined);
+                if let Some(key) = entry.key.take() {
                     let value = std::mem::replace(&mut entry.value, Value::Undefined);
                     out.push(MapEntry {
-                        key,
+                        key: Some(key),
                         value,
-                        active: false,
                     });
                 }
             }
@@ -297,12 +298,12 @@ fn map_proto_for_each(this: Value, args: Vec<Value>) -> Value {
     loop {
         let next = {
             let entries = entries.borrow();
-            while index < entries.len() && !entries[index].active {
+            while index < entries.len() && entries[index].key.is_none() {
                 index += 1;
             }
-            entries.get(index).map(|entry| {
+            entries.get(index).and_then(|entry| {
                 index += 1;
-                (entry.key.clone(), entry.value.clone())
+                Some((entry.key.as_ref()?.clone(), entry.value.clone()))
             })
         };
         let Some((key, value)) = next else { break };
@@ -319,8 +320,12 @@ fn map_proto_entries(this: Value, _args: Vec<Value>) -> Value {
         entries
             .borrow()
             .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| Value::array(vec![entry.key.clone(), entry.value.clone()]))
+            .filter_map(|entry| {
+                Some(Value::array(vec![
+                    entry.key.as_ref()?.clone(),
+                    entry.value.clone(),
+                ]))
+            })
             .collect(),
     )
 }
@@ -333,8 +338,7 @@ fn map_proto_keys(this: Value, _args: Vec<Value>) -> Value {
         entries
             .borrow()
             .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| entry.key.clone())
+            .filter_map(|entry| entry.key.clone())
             .collect(),
     )
 }
@@ -347,7 +351,7 @@ fn map_proto_values(this: Value, _args: Vec<Value>) -> Value {
         entries
             .borrow()
             .iter()
-            .filter(|entry| entry.active)
+            .filter(|entry| entry.key.is_some())
             .map(|entry| entry.value.clone())
             .collect(),
     )
@@ -356,7 +360,13 @@ fn map_proto_values(this: Value, _args: Vec<Value>) -> Value {
 fn map_proto_size(this: Value, _args: Vec<Value>) -> Value {
     map_state_of(&this)
         .map(|entries| {
-            Value::Number(entries.borrow().iter().filter(|entry| entry.active).count() as f64)
+            Value::Number(
+                entries
+                    .borrow()
+                    .iter()
+                    .filter(|entry| entry.key.is_some())
+                    .count() as f64,
+            )
         })
         .unwrap_or(Value::Undefined)
 }
@@ -367,13 +377,7 @@ fn map_proto_size(this: Value, _args: Vec<Value>) -> Value {
 fn set_add(values: &Rc<RefCell<SetValues>>, item: Value) {
     let mut values = values.borrow_mut();
     if set_index(&values, &item).is_none() {
-        push_compact(
-            &mut values,
-            SetEntry {
-                value: item,
-                active: true,
-            },
-        );
+        push_compact(&mut values, SetEntry { value: Some(item) });
     }
 }
 
@@ -395,7 +399,7 @@ fn set_instance(args: &[Value], proto: &Value) -> Value {
                 let copied = other
                     .borrow()
                     .iter()
-                    .filter(|entry| entry.active)
+                    .filter(|entry| entry.value.is_some())
                     .cloned()
                     .collect::<SetValues>();
                 values.borrow_mut().extend(copied);
@@ -434,12 +438,11 @@ fn set_proto_delete(this: Value, args: Vec<Value>) -> Value {
         let mut borrowed = values.borrow_mut();
         match set_index(&borrowed, &item) {
             Some(index) => {
-                borrowed[index].active = false;
-                let old = std::mem::replace(&mut borrowed[index].value, Value::Undefined);
+                let old = borrowed[index].value.take();
                 if Rc::strong_count(&values) == 2 && borrowed.len() >= 8 {
-                    let active = borrowed.iter().filter(|e| e.active).count();
+                    let active = borrowed.iter().filter(|e| e.value.is_some()).count();
                     if active * 2 <= borrowed.len() {
-                        borrowed.retain(|e| e.active);
+                        borrowed.retain(|e| e.value.is_some());
                         if borrowed.capacity() > borrowed.len().saturating_mul(4)
                             && borrowed.capacity() > 16
                         {
@@ -465,13 +468,8 @@ fn set_proto_clear(this: Value, _args: Vec<Value>) -> Value {
             let mut borrowed = values.borrow_mut();
             let mut out = Vec::new();
             for entry in borrowed.iter_mut() {
-                if entry.active {
-                    entry.active = false;
-                    let value = std::mem::replace(&mut entry.value, Value::Undefined);
-                    out.push(SetEntry {
-                        value,
-                        active: false,
-                    });
+                if let Some(value) = entry.value.take() {
+                    out.push(SetEntry { value: Some(value) });
                 }
             }
             out
@@ -490,10 +488,10 @@ fn set_proto_for_each(this: Value, args: Vec<Value>) -> Value {
     loop {
         let next = {
             let values = values.borrow();
-            while index < values.len() && !values[index].active {
+            while index < values.len() && values[index].value.is_none() {
                 index += 1;
             }
-            values.get(index).map(|entry| {
+            values.get(index).and_then(|entry| {
                 index += 1;
                 entry.value.clone()
             })
@@ -512,8 +510,7 @@ fn set_proto_values(this: Value, _args: Vec<Value>) -> Value {
         values
             .borrow()
             .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| entry.value.clone())
+            .filter_map(|entry| entry.value.clone())
             .collect(),
     )
 }
@@ -526,8 +523,10 @@ fn set_proto_entries(this: Value, _args: Vec<Value>) -> Value {
         values
             .borrow()
             .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| Value::array(vec![entry.value.clone(), entry.value.clone()]))
+            .filter_map(|entry| {
+                let v = entry.value.as_ref()?;
+                Some(Value::array(vec![v.clone(), v.clone()]))
+            })
             .collect(),
     )
 }
@@ -535,7 +534,13 @@ fn set_proto_entries(this: Value, _args: Vec<Value>) -> Value {
 fn set_proto_size(this: Value, _args: Vec<Value>) -> Value {
     set_state_of(&this)
         .map(|values| {
-            Value::Number(values.borrow().iter().filter(|entry| entry.active).count() as f64)
+            Value::Number(
+                values
+                    .borrow()
+                    .iter()
+                    .filter(|entry| entry.value.is_some())
+                    .count() as f64,
+            )
         })
         .unwrap_or(Value::Undefined)
 }
@@ -648,23 +653,26 @@ pub fn is_typed_array(value: &Value) -> bool {
 fn next_map_entry(entries: &Rc<RefCell<MapEntries>>, index: &Cell<usize>) -> Option<Value> {
     let entries = entries.borrow();
     let mut cursor = index.get();
-    while cursor < entries.len() && !entries[cursor].active {
+    while cursor < entries.len() && entries[cursor].key.is_none() {
         cursor += 1;
     }
     let entry = entries.get(cursor)?;
     index.set(cursor + 1);
-    Some(Value::array(vec![entry.key.clone(), entry.value.clone()]))
+    Some(Value::array(vec![
+        entry.key.as_ref()?.clone(),
+        entry.value.clone(),
+    ]))
 }
 
 fn next_set_value(values: &Rc<RefCell<SetValues>>, index: &Cell<usize>) -> Option<Value> {
     let values = values.borrow();
     let mut cursor = index.get();
-    while cursor < values.len() && !values[cursor].active {
+    while cursor < values.len() && values[cursor].value.is_none() {
         cursor += 1;
     }
     let entry = values.get(cursor)?;
     index.set(cursor + 1);
-    Some(entry.value.clone())
+    entry.value.clone()
 }
 
 /// Live iterator used by AOT and wrapped by the dynamic W3IR iterator protocol
@@ -703,7 +711,7 @@ impl Iterator for LiveMapIterator {
             .borrow()
             .iter()
             .skip(self.index.get())
-            .filter(|entry| entry.active)
+            .filter(|entry| entry.key.is_some())
             .count();
         (remaining, Some(remaining))
     }
@@ -727,7 +735,7 @@ impl Iterator for LiveSetIterator {
             .borrow()
             .iter()
             .skip(self.index.get())
-            .filter(|entry| entry.active)
+            .filter(|entry| entry.value.is_some())
             .count();
         (remaining, Some(remaining))
     }
@@ -744,8 +752,7 @@ pub fn collection_snapshot(value: &Value) -> Option<CollectionSnapshot> {
             entries
                 .borrow()
                 .iter()
-                .filter(|entry| entry.active)
-                .map(|entry| (entry.key.clone(), entry.value.clone()))
+                .filter_map(|entry| Some((entry.key.as_ref()?.clone(), entry.value.clone())))
                 .collect(),
         ));
     }
@@ -754,8 +761,7 @@ pub fn collection_snapshot(value: &Value) -> Option<CollectionSnapshot> {
             values
                 .borrow()
                 .iter()
-                .filter(|entry| entry.active)
-                .map(|entry| entry.value.clone())
+                .filter_map(|entry| entry.value.clone())
                 .collect(),
         )
     })

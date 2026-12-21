@@ -359,10 +359,10 @@ mod tests {
         // Catch a header regression on each tested target instead of relying
         // on unspecified Rust field layout or assuming x86_64 measurements.
         assert_eq!(std::mem::size_of::<HeapAllocation>(), 8);
-        // The 8-byte ticket adds one word next to the Vec header.
+        // The 8-byte ticket adds one word next to the thin element-slab pointer.
         assert_eq!(
             std::mem::size_of::<crate::ArrayStorage>(),
-            std::mem::size_of::<Vec<Value>>() + std::mem::size_of::<usize>()
+            std::mem::size_of::<*mut u8>() + std::mem::size_of::<HeapAllocation>()
         );
     }
 

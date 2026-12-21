@@ -67,15 +67,17 @@ fn walk_reviver(reviver: &Value, key: &str, value: Value) -> Value {
                 let child = items
                     .borrow()
                     .get(index)
-                    .cloned()
                     .map(crate::value::array_slot_value)
                     .unwrap_or(Value::Undefined);
                 let revived = walk_reviver(reviver, &index.to_string(), child);
-                items.borrow_mut()[index] = if revived.is_undefined() {
-                    crate::value::array_hole()
-                } else {
-                    revived
-                };
+                items.borrow_mut().set_value(
+                    index,
+                    if revived.is_undefined() {
+                        crate::value::array_hole()
+                    } else {
+                        revived
+                    },
+                );
             }
             value
         }
@@ -173,10 +175,10 @@ fn serialize(context: &mut SerializeContext, key: &str, value: &Value) -> Option
             let inner = push_indent(context);
             let mut parts = Vec::new();
             for (index, item) in items.borrow().iter().enumerate() {
-                let text = if crate::value::is_array_hole(item) {
+                let text = if crate::value::is_array_hole(&item) {
                     "null".to_string()
                 } else {
-                    serialize(context, &index.to_string(), item)
+                    serialize(context, &index.to_string(), &item)
                         .unwrap_or_else(|| "null".to_string())
                 };
                 parts.push(text);
@@ -194,7 +196,7 @@ fn serialize(context: &mut SerializeContext, key: &str, value: &Value) -> Option
                         .expect("array")
                         .borrow()
                         .iter()
-                        .map(Value::to_js_string)
+                        .map(|v| v.to_js_string())
                         .collect(),
                 ),
                 _ => None,

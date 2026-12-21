@@ -4,9 +4,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::ops::{Deref, Index, IndexMut};
+use std::ops::Deref;
 use std::rc::{Rc, Weak};
-use std::slice::SliceIndex;
 use std::sync::OnceLock;
 
 use crate::heap::{HeapAllocation, HeapKind};
@@ -585,33 +584,199 @@ impl Value {
 ///
 /// Construction remains centralized through [`Value::array`] so heap
 /// accounting cannot be bypassed.
+const ARRAY_BUF_WIDE_BIT: u32 = 1 << 31;
+const ARRAY_BUF_CAP_MASK: u32 = !ARRAY_BUF_WIDE_BIT;
+
+/// 8-byte header prepended to an array's element slab.
+///
+/// When bit 31 of cap is clear (the default), the cap slots that follow
+/// hold 8-byte NaN-boxed Immediate values (8 + 8*cap B total), cutting
+/// element storage in half. Writing any non-immediate Value widens the slab
+/// on demand to 16-byte Value slots (bit 31 set, 8 + 16*cap B total).
+#[repr(C, align(8))]
+struct ArrayBufHeader {
+    len: u32,
+    cap: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ArrayBufHeader>() == 8);
+const _: () = assert!(std::mem::align_of::<ArrayBufHeader>() == 8);
+
+#[inline]
+unsafe fn array_buf_layout(cap: u32, wide: bool) -> std::alloc::Layout {
+    let slot_size = if wide {
+        std::mem::size_of::<Value>()
+    } else {
+        std::mem::size_of::<Immediate>()
+    };
+    let bytes = std::mem::size_of::<ArrayBufHeader>()
+        .checked_add(
+            (cap as usize)
+                .checked_mul(slot_size)
+                .expect("array cap overflow"),
+        )
+        .expect("array layout overflow");
+    std::alloc::Layout::from_size_align(bytes, 8).expect("array layout")
+}
+
+#[inline]
+unsafe fn alloc_array_buf(cap: u32, wide: bool) -> *mut ArrayBufHeader {
+    debug_assert!(cap > 0 && cap <= ARRAY_BUF_CAP_MASK);
+    let layout = unsafe { array_buf_layout(cap, wide) };
+    let ptr = unsafe { std::alloc::alloc(layout) } as *mut ArrayBufHeader;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe {
+        std::ptr::write(
+            ptr,
+            ArrayBufHeader {
+                len: 0,
+                cap: cap | if wide { ARRAY_BUF_WIDE_BIT } else { 0 },
+            },
+        );
+    }
+    ptr
+}
+
+#[inline]
+unsafe fn dealloc_array_buf(hdr: *mut ArrayBufHeader) {
+    let cap_raw = unsafe { (*hdr).cap };
+    let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+    let cap = cap_raw & ARRAY_BUF_CAP_MASK;
+    let layout = unsafe { array_buf_layout(cap, wide) };
+    unsafe { std::alloc::dealloc(hdr as *mut u8, layout) };
+}
+
+#[inline]
+unsafe fn buf_imm_ptr(hdr: *mut ArrayBufHeader) -> *mut Immediate {
+    unsafe { (hdr as *mut u8).add(std::mem::size_of::<ArrayBufHeader>()) as *mut Immediate }
+}
+
+#[inline]
+unsafe fn buf_val_ptr(hdr: *mut ArrayBufHeader) -> *mut Value {
+    unsafe { (hdr as *mut u8).add(std::mem::size_of::<ArrayBufHeader>()) as *mut Value }
+}
+
+unsafe fn drop_array_buf(hdr: *mut ArrayBufHeader) {
+    let len = unsafe { (*hdr).len as usize };
+    let wide = unsafe { ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 };
+    if wide {
+        let base = unsafe { buf_val_ptr(hdr) };
+        for i in 0..len {
+            unsafe { std::ptr::drop_in_place(base.add(i)) };
+        }
+    }
+    unsafe { dealloc_array_buf(hdr) };
+}
+
+unsafe fn widen_array_buf(hdr: *mut ArrayBufHeader, new_cap: u32) -> *mut ArrayBufHeader {
+    let len = unsafe { (*hdr).len as usize };
+    debug_assert!(unsafe { ((*hdr).cap & ARRAY_BUF_WIDE_BIT) == 0 });
+    debug_assert!((new_cap as usize) >= len);
+    let new_hdr = unsafe { alloc_array_buf(new_cap, true) };
+    let src = unsafe { buf_imm_ptr(hdr) };
+    let dst = unsafe { buf_val_ptr(new_hdr) };
+    for i in 0..len {
+        let imm = unsafe { *src.add(i) };
+        unsafe { std::ptr::write(dst.add(i), Value::Imm(imm)) };
+    }
+    unsafe {
+        (*new_hdr).len = len as u32;
+        dealloc_array_buf(hdr);
+    }
+    new_hdr
+}
+
+fn build_array_buf(values: Vec<Value>) -> *mut ArrayBufHeader {
+    let len = values.len();
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let cap = u32::try_from(len).expect("array length exceeds u32::MAX");
+    let all_imm = values.iter().all(|v| matches!(v, Value::Imm(_)));
+    if all_imm {
+        let hdr = unsafe { alloc_array_buf(cap, false) };
+        let dst = unsafe { buf_imm_ptr(hdr) };
+        for (i, v) in values.into_iter().enumerate() {
+            let Value::Imm(imm) = v else { unreachable!() };
+            unsafe { std::ptr::write(dst.add(i), imm) };
+        }
+        unsafe { (*hdr).len = cap };
+        hdr
+    } else {
+        let hdr = unsafe { alloc_array_buf(cap, true) };
+        let dst = unsafe { buf_val_ptr(hdr) };
+        for (i, v) in values.into_iter().enumerate() {
+            unsafe { std::ptr::write(dst.add(i), v) };
+        }
+        unsafe { (*hdr).len = cap };
+        hdr
+    }
+}
+
 pub struct ArrayStorage {
-    values: Vec<Value>,
+    /// Null when empty (0 heap bytes); otherwise points to an 8B-aligned
+    /// ArrayBufHeader followed by cap 8B Immediate or 16B Value slots.
+    buf: *mut ArrayBufHeader,
     allocation: HeapAllocation,
+}
+
+const _: () = assert!(std::mem::size_of::<ArrayStorage>() == 16);
+
+impl Drop for ArrayStorage {
+    fn drop(&mut self) {
+        if !self.buf.is_null() {
+            unsafe { drop_array_buf(self.buf) };
+        }
+    }
 }
 
 impl ArrayStorage {
     pub fn new(values: Vec<Value>) -> Self {
+        let buf = build_array_buf(values);
+        let bytes = Self::buf_bytes(buf);
         let allocation = HeapAllocation::new(
             HeapKind::Array,
-            std::mem::size_of::<Self>().saturating_add(
-                values
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Value>()),
-            ),
+            std::mem::size_of::<Self>().saturating_add(bytes),
         );
-        Self { values, allocation }
+        Self { buf, allocation }
+    }
+
+    #[inline]
+    fn buf_bytes(hdr: *mut ArrayBufHeader) -> usize {
+        if hdr.is_null() {
+            return 0;
+        }
+        let cap_raw = unsafe { (*hdr).cap };
+        let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+        let cap = (cap_raw & ARRAY_BUF_CAP_MASK) as usize;
+        let slot_size = if wide {
+            std::mem::size_of::<Value>()
+        } else {
+            std::mem::size_of::<Immediate>()
+        };
+        std::mem::size_of::<ArrayBufHeader>().saturating_add(cap.saturating_mul(slot_size))
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        if self.buf.is_null() {
+            0
+        } else {
+            unsafe { (*self.buf).len as usize }
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     pub(crate) fn refresh_heap_accounting(&self) {
         self.allocation.set_cache_dirty(true);
-        self.allocation.set_bytes(
-            std::mem::size_of::<Self>().saturating_add(
-                self.values
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Value>()),
-            ),
-        );
+        self.allocation
+            .set_bytes(std::mem::size_of::<Self>().saturating_add(Self::buf_bytes(self.buf)));
     }
 
     pub(crate) fn binary_cache_dirty(&self) -> bool {
@@ -622,108 +787,387 @@ impl ArrayStorage {
         self.allocation.set_cache_dirty(false);
     }
 
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<Value> {
+        if self.buf.is_null() {
+            return None;
+        }
+        unsafe {
+            if index >= (*self.buf).len as usize {
+                return None;
+            }
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                Some((*buf_val_ptr(self.buf).add(index)).clone())
+            } else {
+                Some(Value::Imm(*buf_imm_ptr(self.buf).add(index)))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<Value> {
+        self.get(0)
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<Value> {
+        let len = self.len();
+        if len == 0 { None } else { self.get(len - 1) }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> ArrayStorageIter<'_> {
+        ArrayStorageIter {
+            storage: self,
+            front: 0,
+            back: self.len(),
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<Value> {
+        if self.buf.is_null() {
+            return Vec::new();
+        }
+        unsafe {
+            let len = (*self.buf).len as usize;
+            let mut out = Vec::with_capacity(len);
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(self.buf);
+                for i in 0..len {
+                    out.push((*base.add(i)).clone());
+                }
+            } else {
+                let base = buf_imm_ptr(self.buf);
+                for i in 0..len {
+                    out.push(Value::Imm(*base.add(i)));
+                }
+            }
+            out
+        }
+    }
+
+    fn ensure_cap(&mut self, min_cap: usize, force_wide: bool) -> *mut ArrayBufHeader {
+        if self.buf.is_null() {
+            let cap = u32::try_from(min_cap.max(1)).expect("array cap overflow");
+            let new_hdr = unsafe { alloc_array_buf(cap, force_wide) };
+            self.buf = new_hdr;
+            self.refresh_heap_accounting();
+            return new_hdr;
+        }
+        let hdr = self.buf;
+        unsafe {
+            let cap_raw = (*hdr).cap;
+            let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+            let cap = (cap_raw & ARRAY_BUF_CAP_MASK) as usize;
+            let len = (*hdr).len as usize;
+            if cap >= min_cap && (wide || !force_wide) {
+                return hdr;
+            }
+            let next_cap = if cap < min_cap {
+                let grown = if cap < 4 {
+                    cap + 1
+                } else {
+                    cap.saturating_add((cap >> 1).max(1))
+                };
+                grown.max(min_cap)
+            } else {
+                cap
+            };
+            let next_cap_u32 = u32::try_from(next_cap).expect("array cap overflow");
+            let new_hdr = if !wide && force_wide {
+                widen_array_buf(hdr, next_cap_u32)
+            } else if wide {
+                let nh = alloc_array_buf(next_cap_u32, true);
+                std::ptr::copy_nonoverlapping(buf_val_ptr(hdr), buf_val_ptr(nh), len);
+                (*nh).len = len as u32;
+                dealloc_array_buf(hdr);
+                nh
+            } else {
+                let nh = alloc_array_buf(next_cap_u32, false);
+                std::ptr::copy_nonoverlapping(buf_imm_ptr(hdr), buf_imm_ptr(nh), len);
+                (*nh).len = len as u32;
+                dealloc_array_buf(hdr);
+                nh
+            };
+            self.buf = new_hdr;
+            self.refresh_heap_accounting();
+            new_hdr
+        }
+    }
+
     pub fn replace_values(&mut self, values: Vec<Value>) {
-        self.values = values;
+        let old = std::mem::replace(&mut self.buf, std::ptr::null_mut());
+        if !old.is_null() {
+            unsafe { drop_array_buf(old) };
+        }
+        self.buf = build_array_buf(values);
         self.refresh_heap_accounting();
+    }
+
+    /// Overwrite one existing slot; out-of-range indexes are ignored.
+    pub(crate) fn set_value(&mut self, index: usize, value: Value) {
+        if self.buf.is_null() {
+            return;
+        }
+        let hdr = self.buf;
+        unsafe {
+            if index >= (*hdr).len as usize {
+                return;
+            }
+            self.allocation.set_cache_dirty(true);
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                *buf_val_ptr(hdr).add(index) = value;
+            } else if let Value::Imm(imm) = value {
+                *buf_imm_ptr(hdr).add(index) = imm;
+            } else {
+                let cap = (*hdr).cap & ARRAY_BUF_CAP_MASK;
+                let new_hdr = widen_array_buf(hdr, cap);
+                self.buf = new_hdr;
+                self.refresh_heap_accounting();
+                *buf_val_ptr(new_hdr).add(index) = value;
+            }
+        }
     }
 
     pub(crate) fn push(&mut self, value: Value) {
-        let len = self.values.len();
-        let cap = self.values.capacity();
-        if len == cap {
-            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
-            self.values.reserve_exact(extra);
+        let len = self.len();
+        let is_wide_val = !matches!(value, Value::Imm(_));
+        let hdr = self.ensure_cap(len + 1, is_wide_val);
+        self.allocation.set_cache_dirty(true);
+        unsafe {
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                std::ptr::write(buf_val_ptr(hdr).add(len), value);
+            } else {
+                let Value::Imm(imm) = value else {
+                    unreachable!()
+                };
+                std::ptr::write(buf_imm_ptr(hdr).add(len), imm);
+            }
+            (*hdr).len = (len + 1) as u32;
         }
-        self.values.push(value);
-        self.refresh_heap_accounting();
     }
 
-    /// Grow once toward `min_capacity` instead of doubling through every
+    /// Grow once toward min_capacity instead of doubling through every
     /// power of two. Create loops push thousands of handles.
     pub(crate) fn push_reserved(&mut self, value: Value, min_capacity: usize) {
-        if self.values.len() >= 16 && self.values.capacity() < min_capacity {
-            self.values.reserve(min_capacity - self.values.capacity());
+        let len = self.len();
+        let is_wide_val = !matches!(value, Value::Imm(_));
+        let target = if len >= 16 {
+            min_capacity.max(len + 1)
+        } else {
+            len + 1
+        };
+        let hdr = self.ensure_cap(target, is_wide_val);
+        self.allocation.set_cache_dirty(true);
+        unsafe {
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                std::ptr::write(buf_val_ptr(hdr).add(len), value);
+            } else {
+                let Value::Imm(imm) = value else {
+                    unreachable!()
+                };
+                std::ptr::write(buf_imm_ptr(hdr).add(len), imm);
+            }
+            (*hdr).len = (len + 1) as u32;
         }
-        self.push(value);
     }
 
     pub(crate) fn pop(&mut self) -> Option<Value> {
+        if self.buf.is_null() {
+            return None;
+        }
         self.allocation.set_cache_dirty(true);
-        self.values.pop()
+        unsafe {
+            let len = (*self.buf).len as usize;
+            if len == 0 {
+                return None;
+            }
+            let new_len = len - 1;
+            (*self.buf).len = new_len as u32;
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                Some(std::ptr::read(buf_val_ptr(self.buf).add(new_len)))
+            } else {
+                Some(Value::Imm(*buf_imm_ptr(self.buf).add(new_len)))
+            }
+        }
+    }
+
+    pub(crate) fn truncate(&mut self, new_len: usize) {
+        if self.buf.is_null() {
+            return;
+        }
+        unsafe {
+            let len = (*self.buf).len as usize;
+            if new_len >= len {
+                return;
+            }
+            (*self.buf).len = new_len as u32;
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(self.buf);
+                for i in new_len..len {
+                    std::ptr::drop_in_place(base.add(i));
+                }
+            }
+        }
+        self.refresh_heap_accounting();
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> Value {
+        assert!(!self.buf.is_null(), "remove index out of bounds");
         self.allocation.set_cache_dirty(true);
-        self.values.remove(index)
+        unsafe {
+            let len = (*self.buf).len as usize;
+            assert!(index < len, "remove index out of bounds");
+            let tail = len - index - 1;
+            (*self.buf).len = (len - 1) as u32;
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let ptr = buf_val_ptr(self.buf).add(index);
+                let out = std::ptr::read(ptr);
+                if tail > 0 {
+                    std::ptr::copy(ptr.add(1), ptr, tail);
+                }
+                out
+            } else {
+                let ptr = buf_imm_ptr(self.buf).add(index);
+                let out = Value::Imm(*ptr);
+                if tail > 0 {
+                    std::ptr::copy(ptr.add(1), ptr, tail);
+                }
+                out
+            }
+        }
     }
 
     pub(crate) fn split_off(&mut self, at: usize) -> Vec<Value> {
         self.allocation.set_cache_dirty(true);
-        self.values.split_off(at)
+        if self.buf.is_null() {
+            assert_eq!(at, 0, "split_off index out of bounds");
+            return Vec::new();
+        }
+        unsafe {
+            let len = (*self.buf).len as usize;
+            assert!(at <= len, "split_off index out of bounds");
+            let count = len - at;
+            let mut out = Vec::with_capacity(count);
+            (*self.buf).len = at as u32;
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(self.buf);
+                for i in at..len {
+                    out.push(std::ptr::read(base.add(i)));
+                }
+            } else {
+                let base = buf_imm_ptr(self.buf);
+                for i in at..len {
+                    out.push(Value::Imm(*base.add(i)));
+                }
+            }
+            out
+        }
     }
 
-    pub(crate) fn resize_with(&mut self, new_len: usize, f: impl FnMut() -> Value) {
+    pub(crate) fn resize_with(&mut self, new_len: usize, mut f: impl FnMut() -> Value) {
         self.allocation.set_cache_dirty(true);
-        self.values.resize_with(new_len, f);
-        self.refresh_heap_accounting();
-    }
-
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
-        self.allocation.set_cache_dirty(true);
-        self.values.get_mut(index)
+        let len = self.len();
+        if new_len <= len {
+            self.truncate(new_len);
+            return;
+        }
+        let extra = new_len - len;
+        let _ = self.ensure_cap(new_len, false);
+        for _ in 0..extra {
+            self.push(f());
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.allocation.set_cache_dirty(true);
-        self.values.clear();
+        self.truncate(0);
     }
 
     pub(crate) fn reverse(&mut self) {
         self.allocation.set_cache_dirty(true);
-        self.values.reverse();
+        if self.buf.is_null() {
+            return;
+        }
+        unsafe {
+            let len = (*self.buf).len as usize;
+            if ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                std::slice::from_raw_parts_mut(buf_val_ptr(self.buf), len).reverse();
+            } else {
+                std::slice::from_raw_parts_mut(buf_imm_ptr(self.buf), len).reverse();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_narrow(&self) -> bool {
+        if self.buf.is_null() {
+            return true;
+        }
+        unsafe { ((*self.buf).cap & ARRAY_BUF_WIDE_BIT) == 0 }
     }
 }
 
-impl Deref for ArrayStorage {
-    type Target = Vec<Value>;
+pub struct ArrayStorageIter<'a> {
+    storage: &'a ArrayStorage,
+    front: usize,
+    back: usize,
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.values
+impl Iterator for ArrayStorageIter<'_> {
+    type Item = Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Value> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        self.storage.get(idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back.saturating_sub(self.front);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ArrayStorageIter<'_> {}
+
+impl DoubleEndedIterator for ArrayStorageIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Value> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.storage.get(self.back)
     }
 }
 
 impl Extend<Value> for ArrayStorage {
     fn extend<T: IntoIterator<Item = Value>>(&mut self, iter: T) {
         self.allocation.set_cache_dirty(true);
-        self.values.extend(iter);
-        self.refresh_heap_accounting();
-    }
-}
-
-impl<I> Index<I> for ArrayStorage
-where
-    I: SliceIndex<[Value]>,
-{
-    type Output = I::Output;
-
-    fn index(&self, index: I) -> &Self::Output {
-        &self.values[index]
-    }
-}
-
-impl<I> IndexMut<I> for ArrayStorage
-where
-    I: SliceIndex<[Value]>,
-{
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        self.allocation.set_cache_dirty(true);
-        &mut self.values[index]
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            let target = self.len().saturating_add(lower);
+            let _ = self.ensure_cap(target, false);
+        }
+        for v in iter {
+            self.push(v);
+        }
     }
 }
 
 impl fmt::Debug for ArrayStorage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.values.fmt(formatter)
+        formatter.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -1312,7 +1756,7 @@ impl Iterator for LiveArrayIterator {
     type Item = Value;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let value = self.values.borrow().get(self.index).cloned()?;
+        let value = self.values.borrow().get(self.index)?;
         self.index += 1;
         Some(array_slot_value(value))
     }
@@ -3033,7 +3477,7 @@ impl Value {
                     .borrow()
                     .iter()
                     .map(|value| {
-                        if is_array_hole(value) || value.is_nullish() {
+                        if is_array_hole(&value) || value.is_nullish() {
                             String::new()
                         } else {
                             value.to_js_string()
@@ -3137,7 +3581,7 @@ impl Value {
                 Value::Bool(
                     arr.borrow()
                         .get(idx)
-                        .is_some_and(|value| !is_array_hole(value)),
+                        .is_some_and(|value| !is_array_hole(&value)),
                 )
             } else {
                 Value::Bool(false)
@@ -3220,7 +3664,6 @@ impl Value {
             return if let Ok(idx) = key.parse::<usize>() {
                 arr.borrow()
                     .get(idx)
-                    .cloned()
                     .map(array_slot_value)
                     .unwrap_or(Value::Undefined)
             } else if key == "length" {
@@ -3395,7 +3838,7 @@ impl Value {
                 if idx >= a.len() {
                     a.resize_with(idx + 1, array_hole);
                 }
-                a[idx] = value;
+                a.set_value(idx, value);
             }
             return true;
         }
@@ -3431,9 +3874,7 @@ impl Value {
             _ if self.as_array().is_some() => {
                 let array = self.as_array().expect("array");
                 if let Ok(index) = key.parse::<usize>() {
-                    if let Some(slot) = array.borrow_mut().get_mut(index) {
-                        *slot = array_hole();
-                    }
+                    array.borrow_mut().set_value(index, array_hole());
                 }
                 true
             }
@@ -3861,7 +4302,7 @@ impl Value {
                             values
                                 .borrow()
                                 .get(index)
-                                .is_some_and(|value| !is_array_hole(value))
+                                .is_some_and(|value| !is_array_hole(&value))
                         })
                 }
                 _ if self.as_function().is_some() => self
@@ -3889,12 +4330,7 @@ impl Value {
             (this, "apply") if this.is_function() => {
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
                 let applied_args = match args.get(1).and_then(Value::as_array) {
-                    Some(values) => values
-                        .borrow()
-                        .iter()
-                        .cloned()
-                        .map(array_slot_value)
-                        .collect(),
+                    Some(values) => values.borrow().iter().map(array_slot_value).collect(),
                     None => Vec::new(),
                 };
                 return self.call(this_arg, applied_args);
@@ -4228,7 +4664,7 @@ impl Value {
                     .iter()
                     .enumerate()
                     .filter_map(|(index, value)| {
-                        if is_array_hole(value) {
+                        if is_array_hole(&value) {
                             return None;
                         }
                         predicate
@@ -4265,16 +4701,14 @@ impl Value {
                 }
                 let mut target = values.borrow_mut();
                 for (index, value) in source.into_iter().enumerate() {
-                    if let Some(slot) = target.get_mut(offset + index) {
-                        *slot = value;
-                    }
+                    target.set_value(offset + index, value);
                 }
                 return Value::Undefined;
             }
             _ if self.as_array().is_some() && key == "forEach" => {
                 let values = self.as_array().expect("array");
                 let callback = args.first().cloned().unwrap_or(Value::Undefined);
-                for (index, value) in values.borrow().iter().cloned().enumerate() {
+                for (index, value) in values.borrow().iter().enumerate() {
                     if is_array_hole(&value) {
                         continue;
                     }
@@ -4385,7 +4819,7 @@ impl Value {
                 let iterable_snapshot = object.borrow().get_direct("__w3cosIterableSnapshot");
                 if iterable_snapshot.is_function() {
                     if let Some(values) = iterable_snapshot.call(self.clone(), vec![]).as_array() {
-                        return ValueIterator::new(values.borrow().clone().into_iter());
+                        return ValueIterator::new(values.borrow().to_vec().into_iter());
                     }
                 }
                 // Monaco's command registry stores commands in its own
@@ -4420,7 +4854,7 @@ impl Value {
                     object.borrow().get_direct("__w3cosMapValues")
                 };
                 match values.as_array() {
-                    Some(values) => ValueIterator::new(values.borrow().clone().into_iter()),
+                    Some(values) => ValueIterator::new(values.borrow().to_vec().into_iter()),
                     None => ValueIterator::new(Vec::new().into_iter()),
                 }
             }
@@ -4687,15 +5121,18 @@ fn array_call_method(
         }
         "unshift" => {
             let mut values = values.borrow_mut();
-            values.values.splice(0..0, args.iter().cloned());
-            values.refresh_heap_accounting();
+            let mut next = Vec::with_capacity(args.len() + values.len());
+            next.extend(args.iter().cloned());
+            next.extend(values.iter());
+            values.replace_values(next);
             Value::Number(values.len() as f64)
         }
         "slice" => {
             let values = values.borrow();
             let start = array_index(args.first(), values.len(), 0);
             let end = array_index(args.get(1), values.len(), values.len());
-            Value::array(values[start.min(end)..end].to_vec())
+            let lo = start.min(end);
+            Value::array((lo..end).filter_map(|i| values.get(i)).collect())
         }
         "splice" => {
             let mut values = values.borrow_mut();
@@ -4720,10 +5157,10 @@ fn array_call_method(
                 .iter()
                 .enumerate()
                 .map(|(index, value)| {
-                    if is_array_hole(value) {
+                    if is_array_hole(&value) {
                         array_hole()
                     } else {
-                        f.call(Value::Undefined, callback_args(value, index))
+                        f.call(Value::Undefined, callback_args(&value, index))
                     }
                 })
                 .collect();
@@ -4766,7 +5203,7 @@ fn array_call_method(
                 .enumerate()
                 .filter(|(_, value)| !is_array_hole(value))
                 .any(|(index, value)| {
-                    f.call(Value::Undefined, callback_args(value, index))
+                    f.call(Value::Undefined, callback_args(&value, index))
                         .to_bool()
                 });
             Value::Bool(hit)
@@ -4779,7 +5216,7 @@ fn array_call_method(
                 .enumerate()
                 .filter(|(_, value)| !is_array_hole(value))
                 .all(|(index, value)| {
-                    f.call(Value::Undefined, callback_args(value, index))
+                    f.call(Value::Undefined, callback_args(&value, index))
                         .to_bool()
                 });
             Value::Bool(all)
@@ -4789,7 +5226,6 @@ fn array_call_method(
             let hit = values
                 .borrow()
                 .iter()
-                .cloned()
                 .map(array_slot_value)
                 .any(|value| value.strict_eq(&needle));
             Value::Bool(hit)
@@ -4799,7 +5235,7 @@ fn array_call_method(
             let index = values
                 .borrow()
                 .iter()
-                .position(|value| !is_array_hole(value) && value.strict_eq(&needle))
+                .position(|value| !is_array_hole(&value) && value.strict_eq(&needle))
                 .map(|index| index as f64)
                 .unwrap_or(-1.0);
             Value::Number(index)
@@ -4809,7 +5245,7 @@ fn array_call_method(
             let index = values
                 .borrow()
                 .iter()
-                .rposition(|value| !is_array_hole(value) && value.strict_eq(&needle))
+                .rposition(|value| !is_array_hole(&value) && value.strict_eq(&needle))
                 .map(|index| index as f64)
                 .unwrap_or(-1.0);
             Value::Number(index)
@@ -4825,7 +5261,7 @@ fn array_call_method(
                     .borrow()
                     .iter()
                     .map(|value| {
-                        if is_array_hole(value) || value.is_nullish() {
+                        if is_array_hole(&value) || value.is_nullish() {
                             String::new()
                         } else {
                             value.to_js_string()
@@ -4836,10 +5272,10 @@ fn array_call_method(
             )
         }
         "concat" => {
-            let mut out = values.borrow().clone();
+            let mut out = values.borrow().to_vec();
             for item in &args {
                 if let Some(inner) = item.as_array() {
-                    out.extend(inner.borrow().iter().cloned());
+                    out.extend(inner.borrow().iter());
                 } else {
                     out.push(item.clone());
                 }
@@ -4861,7 +5297,7 @@ fn array_call_method(
                 },
             };
             for (index, value) in values.iter().enumerate().skip(start) {
-                if is_array_hole(value) {
+                if is_array_hole(&value) {
                     continue;
                 }
                 acc = f.call(
@@ -4892,24 +5328,22 @@ fn array_call_method(
                 },
             };
             for index in (0..start).rev() {
-                if is_array_hole(&values[index]) {
+                let Some(val) = values.get(index) else {
+                    continue;
+                };
+                if is_array_hole(&val) {
                     continue;
                 }
                 acc = f.call(
                     Value::Undefined,
-                    vec![
-                        acc,
-                        values[index].clone(),
-                        Value::Number(index as f64),
-                        this.clone(),
-                    ],
+                    vec![acc, val, Value::Number(index as f64), this.clone()],
                 );
             }
             acc
         }
         "sort" => {
             let comparator = args.first().cloned();
-            let mut sorted = values.borrow().clone();
+            let mut sorted = values.borrow().to_vec();
             sorted.sort_by(|left, right| match &comparator {
                 _ if is_array_hole(left) && is_array_hole(right) => std::cmp::Ordering::Equal,
                 _ if is_array_hole(left) => std::cmp::Ordering::Greater,
@@ -4923,8 +5357,7 @@ fn array_call_method(
                 _ => left.to_js_string().cmp(&right.to_js_string()),
             });
             let mut values = values.borrow_mut();
-            values.values = sorted;
-            values.refresh_heap_accounting();
+            values.replace_values(sorted);
             this.clone()
         }
         "reverse" => {
@@ -4937,10 +5370,9 @@ fn array_call_method(
             let end = array_index(args.get(2), length, length).max(start);
             let fill_value = arg(0);
             let mut values = values.borrow_mut();
-            for slot in &mut values[start..end] {
-                *slot = fill_value.clone();
+            for i in start..end {
+                values.set_value(i, fill_value.clone());
             }
-            values.refresh_heap_accounting();
             this.clone()
         }
         "flat" => {
@@ -4948,9 +5380,9 @@ fn array_call_method(
                 .first()
                 .map(|v| v.to_number().max(0.0) as usize)
                 .unwrap_or(1);
-            fn flatten(into: &mut Vec<Value>, items: &[Value], depth: usize) {
-                for item in items {
-                    if is_array_hole(item) {
+            fn flatten(into: &mut Vec<Value>, items: &ArrayStorage, depth: usize) {
+                for item in items.iter() {
+                    if is_array_hole(&item) {
                         continue;
                     }
                     if depth > 0 {
@@ -4959,7 +5391,7 @@ fn array_call_method(
                             continue;
                         }
                     }
-                    into.push(item.clone());
+                    into.push(item);
                 }
             }
             let mut out = Vec::new();
@@ -4970,12 +5402,12 @@ fn array_call_method(
             let f = arg(0);
             let mut out = Vec::new();
             for (index, value) in values.borrow().iter().enumerate() {
-                if is_array_hole(value) {
+                if is_array_hole(&value) {
                     continue;
                 }
-                let mapped = f.call(Value::Undefined, callback_args(value, index));
+                let mapped = f.call(Value::Undefined, callback_args(&value, index));
                 if let Some(inner) = mapped.as_array() {
-                    out.extend(inner.borrow().iter().cloned());
+                    out.extend(inner.borrow().iter());
                 } else {
                     out.push(mapped);
                 }
@@ -4987,7 +5419,6 @@ fn array_call_method(
             let index = array_index(args.first(), values.len(), values.len());
             values
                 .get(index)
-                .cloned()
                 .map(array_slot_value)
                 .unwrap_or(Value::Undefined)
         }
@@ -7738,5 +8169,46 @@ mod string_last_index_of_tests {
                 .to_number(),
             3.0
         );
+    }
+
+    #[test]
+    fn compact_array_storage_stays_narrow_and_widens_on_demand() {
+        crate::page_arena::reset();
+        assert_eq!(std::mem::size_of::<ArrayStorage>(), 16);
+
+        let arr = Value::array(vec![
+            Value::Number(1.0),
+            Value::Bool(true),
+            Value::string("hi"),
+            Value::object(HashMap::new()),
+        ]);
+        {
+            let store = arr.as_array().unwrap();
+            let guard = store.borrow();
+            assert!(guard.is_narrow(), "immediate-only array must stay narrow");
+            assert_eq!(guard.len(), 4);
+            assert_eq!(guard.get(0), Some(Value::Number(1.0)));
+            assert_eq!(guard.get(1), Some(Value::Bool(true)));
+            assert_eq!(guard.get(2), Some(Value::string("hi")));
+        }
+
+        // Pushing a wide host string widens the backing slab on demand.
+        arr.as_array()
+            .unwrap()
+            .borrow_mut()
+            .push(Value::String(JsString::heap("wide-host")));
+        {
+            let store = arr.as_array().unwrap();
+            let guard = store.borrow();
+            assert!(!guard.is_narrow(), "host Value must widen the slab");
+            assert_eq!(guard.len(), 5);
+            assert_eq!(guard.get(0), Some(Value::Number(1.0)));
+            assert_eq!(
+                guard.get(4).map(|v| v.to_js_string()),
+                Some("wide-host".to_string())
+            );
+        }
+        drop(arr);
+        crate::page_arena::reset();
     }
 }
