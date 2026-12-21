@@ -757,18 +757,15 @@ fn take_repaint_for_present(
     repaint_for_present(std::mem::take(queued_repaint_mode), has_active_animations)
 }
 
-fn repaint_after_host_tree_content_change(
-    current: RepaintMode,
-    recent_scroll_damage: &[ScrollDamage],
-) -> RepaintMode {
+fn repaint_after_host_tree_content_change(current: RepaintMode) -> RepaintMode {
+    // Only queued movement belongs to the framebuffer. The last painted
+    // delta remains in recent_scroll_damage for gesture and prepaint context,
+    // but a later payload commit must not shift those pixels a second time.
     match current {
         RepaintMode::ScrollOnly(damages) | RepaintMode::ScrollContentChanged(damages)
             if !damages.is_empty() =>
         {
             RepaintMode::ScrollContentChanged(damages)
-        }
-        RepaintMode::Clean if !recent_scroll_damage.is_empty() => {
-            RepaintMode::ScrollContentChanged(recent_scroll_damage.to_vec())
         }
         RepaintMode::ExternalAfterScroll {
             scroll_indices,
@@ -2470,10 +2467,7 @@ impl App {
                 // different rows. Once their text/image/input payload changes,
                 // framebuffer strip-copying would move pixels rendered for the
                 // previous rows and can leave duplicates or blank islands.
-                repaint_after_host_tree_content_change(
-                    std::mem::take(&mut self.repaint_mode),
-                    &self.recent_scroll_damage,
-                )
+                repaint_after_host_tree_content_change(std::mem::take(&mut self.repaint_mode))
             } else if host_dirty {
                 // A fixed-size virtual window only unmounts rows that have
                 // already left the viewport. When the retained host slots keep
@@ -5577,10 +5571,9 @@ impl App {
                 if self.materialize_virtual_list(ordinal, viewport_extent, new_oy) {
                     self.needs_layout = true;
                     self.needs_tree_rebuild = true;
-                    self.repaint_mode = repaint_after_host_tree_content_change(
-                        std::mem::take(&mut self.repaint_mode),
-                        &self.recent_scroll_damage,
-                    );
+                    self.repaint_mode = repaint_after_host_tree_content_change(std::mem::take(
+                        &mut self.repaint_mode,
+                    ));
                 }
             }
             if self.sticky_marker_index.contains_key(&idx) {
@@ -11715,12 +11708,27 @@ mod scroll_physics_tests {
         let mut pending = RepaintMode::Clean;
         pending.queue_scroll_damage(7, 84.0);
 
-        let repaint = repaint_after_host_tree_content_change(pending, &[]);
+        let repaint = repaint_after_host_tree_content_change(pending);
 
         assert!(matches!(
             repaint,
             RepaintMode::ScrollContentChanged(ref damages)
                 if damages.len() == 1 && damages[0].index == 7 && damages[0].delta_y == 84.0
+        ));
+    }
+
+    #[test]
+    fn delayed_host_commit_with_no_queued_scroll_repaints_without_replaying_motion() {
+        let mut mode = RepaintMode::Clean;
+        mode.queue_scroll_damage(7, 1.0);
+        assert!(matches!(
+            take_repaint_for_present(&mut mode, false),
+            RepaintMode::ScrollOnly(_)
+        ));
+        assert!(matches!(mode, RepaintMode::Clean));
+        assert!(matches!(
+            repaint_after_host_tree_content_change(mode),
+            RepaintMode::Full
         ));
     }
 
