@@ -384,7 +384,7 @@ impl MatchedPropertiesCache {
 struct StyleForMemo {
     key: Option<(u64, u64, u64)>,
     /// FxHash for the integer node ids.
-    styles: w3cos_std::fxhash::FxHashMap<u32, w3cos_std::style::Style>,
+    styles: w3cos_std::fxhash::FxHashMap<u32, SharedStyle>,
 }
 
 /// The fields of a computed style that inline whitespace and boundary
@@ -3497,7 +3497,7 @@ impl Document {
             .then(|| self.get_node(id).parent)
             .flatten()
             .filter(|parent| self.get_node(*parent).node_type == NodeType::Element)
-            .map(|parent| self.computed_style_for(parent));
+            .map(|parent| self.computed_style_shared_for(parent));
         let mut component = self.node_to_component(id, &mut ancestors, inherited.as_ref());
         wrap_inline_runs_between_block_boxes(&mut component);
         normalize_single_inline_text_indent(&mut component);
@@ -3691,15 +3691,10 @@ impl Document {
             .with_html_element(self.html_document && node.is_html_element)
     }
 
-    /// User and author declarations share one origin/importance cascade.
-    /// Inline precedence applies only within the author origin. Consumers below
-    /// uses this order, including inheritance and relative shorthand fixups.
+    #[cfg(test)]
     fn computed_style(
         &self,
         id: NodeId,
-        // Kept for call-site shape only: matching walks the live tree
-        // (SelectorChecker on the Element), so the component walk passes
-        // empty placeholder contexts instead of building per-ancestor copies.
         _ancestors: &[stylesheet::SelectorContext],
         inherited: Option<&w3cos_std::style::Style>,
     ) -> w3cos_std::style::Style {
@@ -6133,10 +6128,39 @@ impl Document {
             // hints, form controls) opt out.
             || !matches!(
                 node.tag.as_static(),
-                "span" | "strong" | "em" | "b" | "i" | "u" | "s" | "code" | "a" | "p"
-                    | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre"
-                    | "blockquote" | "li" | "small" | "sub" | "sup" | "mark" | "del"
-                    | "ins" | "kbd" | "samp" | "var" | "q" | "cite" | "br" | "hr"
+                "span"
+                    | "strong"
+                    | "em"
+                    | "b"
+                    | "i"
+                    | "u"
+                    | "s"
+                    | "code"
+                    | "a"
+                    | "p"
+                    | "div"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "blockquote"
+                    | "li"
+                    | "small"
+                    | "sub"
+                    | "sup"
+                    | "mark"
+                    | "del"
+                    | "ins"
+                    | "kbd"
+                    | "samp"
+                    | "var"
+                    | "q"
+                    | "cite"
+                    | "br"
+                    | "hr"
             )
         {
             return None;
@@ -6171,7 +6195,6 @@ impl Document {
             },
         })
     }
-
     #[cfg(test)]
     fn computed_style_cache_stats(&self) -> (usize, usize) {
         (
@@ -6234,6 +6257,10 @@ impl Document {
         self.with_computed_style_for(id, Clone::clone)
     }
 
+    pub fn computed_style_shared_for(&self, id: NodeId) -> SharedStyle {
+        self.with_computed_style_shared_for(id, std::sync::Arc::clone)
+    }
+
     /// The flow-relevant fields of [`Self::computed_style_for`], read in
     /// place from the per-epoch memo (no `Style` copy).
     pub(crate) fn computed_flow_style(&self, id: NodeId) -> FlowStyle {
@@ -6251,6 +6278,14 @@ impl Document {
         &self,
         id: NodeId,
         read: impl FnOnce(&w3cos_std::style::Style) -> R,
+    ) -> R {
+        self.with_computed_style_shared_for(id, |shared| read(shared))
+    }
+
+    fn with_computed_style_shared_for<R>(
+        &self,
+        id: NodeId,
+        read: impl FnOnce(&SharedStyle) -> R,
     ) -> R {
         let key = (
             self.style_revision_clock,
@@ -6280,7 +6315,7 @@ impl Document {
         let mut current = (Some(id) != document_element)
             .then(|| self.get_node(id).parent)
             .flatten();
-        let mut inherited = None;
+        let mut inherited: Option<SharedStyle> = None;
         while let Some(parent) = current {
             // Resume from the nearest ancestor already resolved this epoch.
             if let Some(style) = self.style_for_memo.borrow().styles.get(&parent.0) {
@@ -6294,20 +6329,18 @@ impl Document {
             current = self.get_node(parent).parent;
         }
         ancestor_ids.reverse();
-        // `computed_style` ignores the selector contexts (matching walks the
-        // tree itself); do not build them.
         for ancestor in ancestor_ids {
             if self.get_node(ancestor).node_type != NodeType::Element {
                 continue;
             }
-            let style = self.computed_style(ancestor, &[], inherited.as_ref());
+            let style = self.computed_style_shared(ancestor, inherited.as_ref());
             self.style_for_memo
                 .borrow_mut()
                 .styles
                 .insert(ancestor.0, style.clone());
             inherited = Some(style);
         }
-        let style = self.computed_style(id, &[], inherited.as_ref());
+        let style = self.computed_style_shared(id, inherited.as_ref());
         let mut memo = self.style_for_memo.borrow_mut();
         read(memo.styles.entry(id.0).insert_entry(style).get())
     }
@@ -6322,7 +6355,7 @@ impl Document {
         id: NodeId,
         inherited: Option<&w3cos_std::style::Style>,
     ) -> w3cos_std::style::Style {
-        self.computed_style(id, &[], inherited)
+        (*self.computed_style_impl(id, inherited, None)).clone()
     }
 
     /// `computed_style_inherited` for walks that keep styles shared.
@@ -8465,7 +8498,7 @@ impl Document {
         parent_id: NodeId,
         child_ids: Vec<NodeId>,
         ancestors: &[stylesheet::SelectorContext],
-        parent_style: &w3cos_std::style::Style,
+        parent_style: &SharedStyle,
     ) -> Vec<NodeId> {
         use w3cos_std::style::{Display, WhiteSpace};
 
@@ -8517,8 +8550,7 @@ impl Document {
                     NodeType::Text if is_collapsible_whitespace(*child_id) => None,
                     NodeType::Text => Some(true),
                     NodeType::Element => {
-                        let child_style =
-                            self.computed_style(*child_id, &child_ancestors, Some(parent_style));
+                        let child_style = self.computed_style_shared(*child_id, Some(parent_style));
                         if child_style.display == Display::None
                             || matches!(
                                 child_style.position,
@@ -8598,11 +8630,8 @@ impl Document {
                                     if grandchild.node_type != NodeType::Element {
                                         return false;
                                     }
-                                    let style = self.computed_style(
-                                        *grandchild_id,
-                                        &grandchild_ancestors,
-                                        Some(&child_style),
-                                    );
+                                    let style = self
+                                        .computed_style_shared(*grandchild_id, Some(&child_style));
                                     matches!(
                                         style.display,
                                         Display::Block | Display::Flex | Display::Grid
@@ -8654,6 +8683,17 @@ impl Document {
         ancestors: &[stylesheet::SelectorContext],
         parent_style: &w3cos_std::style::Style,
     ) -> String {
+        self.rendered_text_content_with_shared(child_ids, index, ancestors, parent_style, None)
+    }
+
+    fn rendered_text_content_with_shared(
+        &self,
+        child_ids: &[NodeId],
+        index: usize,
+        ancestors: &[stylesheet::SelectorContext],
+        parent_style: &w3cos_std::style::Style,
+        parent_shared: Option<&SharedStyle>,
+    ) -> String {
         use w3cos_std::style::{Display, WhiteSpace};
 
         let child = self.get_node(child_ids[index]);
@@ -8670,7 +8710,8 @@ impl Document {
             match sibling.node_type {
                 NodeType::Text => Some(true),
                 NodeType::Element => {
-                    let style = self.computed_style(sibling_id, ancestors, Some(parent_style));
+                    let style =
+                        self.computed_style_impl(sibling_id, Some(parent_style), parent_shared);
                     let display = style.display;
                     if display == Display::None
                         || matches!(
@@ -8767,14 +8808,14 @@ impl Document {
         child_ids: &[NodeId],
         text_context_ids: &[NodeId],
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        parent_style: &w3cos_std::style::Style,
+        parent_style: &SharedStyle,
     ) -> Vec<w3cos_std::Component> {
         fn collapsed_normal_space(document: &Document, id: NodeId) -> bool {
             let node = document.get_node(id);
             if node.node_type != NodeType::Element {
                 return false;
             }
-            let style = document.computed_style_for(id);
+            let style = document.computed_flow_style(id);
             style.display == w3cos_std::style::Display::Inline
                 && style.white_space == w3cos_std::style::WhiteSpace::Normal
                 && node.first_child.is_some()
@@ -8792,8 +8833,8 @@ impl Document {
         let mut components = Vec::new();
         for &child_id in child_ids {
             let child = self.get_node(child_id);
-            if child.node_type == NodeType::Element {
-                let child_style = self.computed_style(child_id, ancestors, Some(parent_style));
+            let precomputed_style = if child.node_type == NodeType::Element {
+                let child_style = self.computed_style_shared(child_id, Some(parent_style));
                 if child_style.display == w3cos_std::style::Display::Contents {
                     ancestors.push(stylesheet::SelectorContext::default());
                     let nested_ids = self.render_child_ids(
@@ -8811,9 +8852,17 @@ impl Document {
                     ancestors.pop();
                     continue;
                 }
-            }
+                Some(child_style)
+            } else {
+                None
+            };
 
-            let mut component = self.node_to_component(child_id, ancestors, Some(parent_style));
+            let mut component = self.node_to_component_with_style(
+                child_id,
+                ancestors,
+                Some(parent_style),
+                precomputed_style,
+            );
             if component.style.display == w3cos_std::style::Display::Contents {
                 components.extend(std::mem::take(&mut component.children));
                 continue;
@@ -8825,8 +8874,13 @@ impl Document {
                     .iter()
                     .position(|candidate| *candidate == child_id)
                     .unwrap_or_default();
-                *content =
-                    self.rendered_text_content(text_context_ids, index, ancestors, parent_style);
+                *content = self.rendered_text_content_with_shared(
+                    text_context_ids,
+                    index,
+                    ancestors,
+                    parent_style,
+                    Some(parent_style),
+                );
             }
             if parent_style.white_space == w3cos_std::style::WhiteSpace::Pre
                 && collapsed_normal_space(self, child_id)
@@ -9457,11 +9511,23 @@ impl Document {
         &self,
         id: NodeId,
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        inherited: Option<&w3cos_std::style::Style>,
+        inherited: Option<&SharedStyle>,
     ) -> w3cos_std::Component {
+        self.node_to_component_with_style(id, ancestors, inherited, None)
+    }
+
+    fn node_to_component_with_style(
+        &self,
+        id: NodeId,
+        ancestors: &mut Vec<stylesheet::SelectorContext>,
+        inherited_shared: Option<&SharedStyle>,
+        precomputed_style: Option<SharedStyle>,
+    ) -> w3cos_std::Component {
+        let inherited = inherited_shared.map(|style| &**style);
         let node = self.get_node(id);
         let mut style = w3cos_std::component::ComponentStyle::shared(
-            self.computed_style_impl(id, inherited, None),
+            precomputed_style
+                .unwrap_or_else(|| self.computed_style_impl(id, inherited, inherited_shared)),
         );
         if matches!(style.height, w3cos_std::style::Dimension::Percent(_)) {
             if self.quirks_mode {
@@ -9973,7 +10039,7 @@ impl Document {
                         .into_iter()
                         .collect();
                 }
-                child_ids = self.render_child_ids(id, child_ids, ancestors, &style);
+                child_ids = self.render_child_ids(id, child_ids, ancestors, style.as_shared());
                 if child_ids.is_empty()
                     && !self.events.has_listeners(id)
                     && principal_box_can_collapse_generated_text(&style)
@@ -10091,8 +10157,13 @@ impl Document {
                             .iter()
                             .enumerate()
                             .map(|(index, _)| {
-                                let text = self
-                                    .rendered_text_content(&child_ids, index, ancestors, &style);
+                                let text = self.rendered_text_content_with_shared(
+                                    &child_ids,
+                                    index,
+                                    ancestors,
+                                    &style,
+                                    Some(style.as_shared()),
+                                );
                                 source_offset += text.len();
                                 source_ends.push(source_offset);
                                 text
@@ -10171,21 +10242,24 @@ impl Document {
                             let grandchild = self.get_node(grandchild_ids[0]);
                             if grandchild.node_type == NodeType::Text {
                                 ancestors.push(stylesheet::SelectorContext::default());
-                                let child_style =
-                                    self.computed_style(child_ids[0], ancestors, Some(&style));
+                                let child_style = self
+                                    .computed_style_shared(child_ids[0], Some(style.as_shared()));
                                 ancestors.pop();
                                 if child_style.float == w3cos_std::style::Float::None
                                     && child_style.display == w3cos_std::style::Display::Inline
                                 {
+                                    let white_space = child_style.white_space;
                                     return self.attach_native_host(
                                         id,
-                                        w3cos_std::Component::text(
+                                        w3cos_std::Component::text_shared(
                                             preserved_authored_text(
                                                 grandchild.text_content.as_deref().unwrap_or(""),
-                                                child_style.white_space,
+                                                white_space,
                                             )
                                             .as_ref(),
-                                            child_style,
+                                            w3cos_std::component::ComponentStyle::shared(
+                                                child_style,
+                                            ),
                                         ),
                                     );
                                 }
@@ -10205,7 +10279,8 @@ impl Document {
                         if child.node_type != NodeType::Element {
                             return false;
                         }
-                        let child_style = self.computed_style(*child_id, ancestors, Some(&style));
+                        let child_style =
+                            self.computed_style_shared(*child_id, Some(style.as_shared()));
                         matches!(
                             child_style.display,
                             w3cos_std::style::Display::Block
@@ -10270,7 +10345,7 @@ impl Document {
                         let child = self.get_node(*child_id);
                         child.node_type != NodeType::Element || {
                             let child_style =
-                                self.computed_style(*child_id, ancestors, Some(&style));
+                                self.computed_style_shared(*child_id, Some(style.as_shared()));
                             child_style.float == w3cos_std::style::Float::None
                                 && matches!(
                                     child_style.display,
@@ -10284,8 +10359,12 @@ impl Document {
                 // A blockified inline is the containing block. Its in-flow
                 // block child must be built against that block, not the
                 // inline display the host had before blockification.
-                let mut children =
-                    self.child_components(&rendered_child_ids, &child_ids, ancestors, &style);
+                let mut children = self.child_components(
+                    &rendered_child_ids,
+                    &child_ids,
+                    ancestors,
+                    style.as_shared(),
+                );
                 if !block_in_inline
                     && style.display == w3cos_std::style::Display::Inline
                     && children.iter().any(|child| {
@@ -10865,7 +10944,7 @@ impl Document {
                         child.node_type == NodeType::Text
                             || (child.node_type == NodeType::Element && {
                                 let child_display = self
-                                    .computed_style(*child_id, ancestors, Some(&style))
+                                    .computed_style_shared(*child_id, Some(style.as_shared()))
                                     .display;
                                 child_display == w3cos_std::style::Display::None
                                     // Atomic controls retain their own event
@@ -11055,18 +11134,17 @@ impl Document {
                     && rendered_child_ids.len() >= 2
                     && rendered_child_ids.iter().all(|child_id| {
                         let child = self.get_node(*child_id);
-                        child.node_type == NodeType::Text
-                            || (matches!(
-                                self.computed_style(*child_id, ancestors, Some(&style))
-                                    .display,
+                        child.node_type == NodeType::Text || {
+                            let child_style =
+                                self.computed_style_shared(*child_id, Some(style.as_shared()));
+                            matches!(
+                                child_style.display,
                                 w3cos_std::style::Display::Inline
                                     | w3cos_std::style::Display::InlineBlock
                                     | w3cos_std::style::Display::InlineFlex
-                            ) && self
-                                .computed_style(*child_id, ancestors, Some(&style))
-                                .float
-                                == w3cos_std::style::Float::None
-                                && self.passive_generated_inline_subtree(*child_id))
+                            ) && child_style.float == w3cos_std::style::Float::None
+                                && self.passive_generated_inline_subtree(*child_id)
+                        }
                     })
                     && let Some(text_run) = self.coalesced_inline_text_run(
                         &rendered_child_ids,
