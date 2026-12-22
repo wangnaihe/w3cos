@@ -129,6 +129,12 @@ struct TextMeasureCache {
         TextMeasureKey,
         w3cos_std::fxhash::FxHashMap<String, (f32, f32)>,
     >,
+    /// `W3COS_TEXT_MINMAX_BATCH`: single-run (`font_family.is_none()`)
+    /// intrinsic width cache keyed by style-only `TextMeasureKey` (omitting
+    /// string length from `font` since the inner map keys by string), allowing
+    /// `text_min_max` to probe all words of a paragraph under one outer lookup.
+    single_run_width:
+        w3cos_std::fxhash::FxHashMap<TextMeasureKey, w3cos_std::fxhash::FxHashMap<String, f32>>,
     wrapped_height: w3cos_std::fxhash::FxHashMap<String, Vec<WrappedTextMeasure>>,
     entries: usize,
 }
@@ -137,6 +143,7 @@ impl TextMeasureCache {
     fn make_room(&mut self) {
         if self.entries >= TEXT_MEASURE_CACHE_CAPACITY {
             self.intrinsic.clear();
+            self.single_run_width.clear();
             self.wrapped_height.clear();
             self.entries = 0;
         }
@@ -4369,6 +4376,111 @@ pub(crate) fn resolve_spacing_for_layout(
 
 pub(crate) fn text_intrinsic_size(content: &str, style: &w3cos_std::style::Style) -> (f32, f32) {
     text_intrinsic_size_impl(content, style, None)
+}
+
+fn single_run_base_key(style: &w3cos_std::style::Style) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    style.font_kerning.hash(&mut hasher);
+    style.font_feature_kern.hash(&mut hasher);
+    0u64.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `W3COS_TEXT_MINMAX_BATCH`: measure `full` (if `Some`) and the maximum
+/// intrinsic width over `segments` (if `Some`) for a single-run style
+/// (`style.font_family.is_none() && !cfg!(feature = "dynamic-js")`) while
+/// hoisting `list_marker::inside_advance`, `text_measure_key`, and the
+/// `TEXT_MEASURE_CACHE` borrow + outer lookup out of the per-word loop.
+pub(crate) fn text_intrinsic_single_run_max_widths<'a, I>(
+    style: &w3cos_std::style::Style,
+    full: Option<&str>,
+    segments: Option<I>,
+) -> (Option<f32>, f32)
+where
+    I: Iterator<Item = &'a str>,
+{
+    debug_assert!(style.font_family.is_none() && !cfg!(feature = "dynamic-js"));
+    if let Some(advance) = crate::list_marker::inside_advance(style) {
+        let padding = style.padding_lengths();
+        let w = advance + padding.left + padding.right;
+        let max_seg = match segments {
+            Some(mut iter) => {
+                if iter.next().is_some() {
+                    0.0f32.max(w)
+                } else {
+                    0.0f32
+                }
+            }
+            None => 0.0f32,
+        };
+        return (full.map(|_| w), max_seg);
+    }
+    let base_key = text_measure_key(DEFAULT_TEXT_WRAP_WIDTH, style, single_run_base_key(style));
+    let mut full_w = None;
+    let mut max_seg = 0.0f32;
+    let mut full_missed = false;
+    let mut missed_segs: Vec<&'a str> = Vec::new();
+    TEXT_MEASURE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entries = cache.single_run_width.get(&base_key);
+        if let Some(text) = full {
+            if let Some(&w) = entries.and_then(|map| map.get(text)) {
+                full_w = Some(w);
+            } else {
+                full_missed = true;
+            }
+        }
+        if let Some(iter) = segments {
+            if let Some(map) = entries {
+                for seg in iter {
+                    if let Some(&w) = map.get(seg) {
+                        max_seg = max_seg.max(w);
+                    } else {
+                        missed_segs.push(seg);
+                    }
+                }
+            } else {
+                missed_segs.extend(iter);
+            }
+        }
+    });
+    if full_missed || !missed_segs.is_empty() {
+        let mut computed: Vec<(&str, f32)> =
+            Vec::with_capacity(usize::from(full_missed) + missed_segs.len());
+        if full_missed {
+            let text = full.expect("full_missed implies full.is_some()");
+            let w = text_intrinsic_size(text, style).0;
+            full_w = Some(w);
+            computed.push((text, w));
+        }
+        if !missed_segs.is_empty() {
+            if missed_segs.len() > 1 {
+                missed_segs.sort_unstable();
+                missed_segs.dedup();
+            }
+            for seg in missed_segs {
+                let w = text_intrinsic_size(seg, style).0;
+                max_seg = max_seg.max(w);
+                computed.push((seg, w));
+            }
+        }
+        TEXT_MEASURE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.make_room();
+            let mut added = 0usize;
+            {
+                let entries = cache.single_run_width.entry(base_key).or_default();
+                for (text, w) in computed {
+                    if entries.insert(text.to_owned(), w).is_none() {
+                        added += 1;
+                    }
+                }
+            }
+            cache.entries += added;
+        });
+    }
+    (full_w, max_seg)
 }
 
 /// `W3COS_TEXT_RUNS`: [`text_intrinsic_size`] of a fragment of the text run

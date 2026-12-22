@@ -5844,7 +5844,132 @@ fn layout_lines_uncached(
 /// spaces are the only opportunities (Latin-1 without other soft-wrap
 /// characters), the widest segment between crate::line_break opportunities
 /// otherwise, the whole text for nowrap / pre.
+/// `W3COS_TEXT_MINMAX_BATCH` (default off; `1` / `true` on; `verify` checks
+/// bit-for-bit equality against baseline and increments `verify-hit`):
+/// hoists style-invariant key/cache setup out of `text_min_max`'s per-word
+/// loop via `text_intrinsic_single_run_max_widths` and uses a single-pass
+/// ASCII byte check when no non-ASCII or hyphen characters are present.
+fn text_minmax_batch_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_TEXT_MINMAX_BATCH").ok().as_deref() {
+            Some("1" | "true") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
 pub(super) fn text_min_max(content: &str, style: &Style) -> MinMax {
+    match text_minmax_batch_mode() {
+        0 => text_min_max_baseline(content, style),
+        1 => text_min_max_fast(content, style),
+        _ => {
+            let fast = text_min_max_fast(content, style);
+            let base = text_min_max_baseline(content, style);
+            w3cos_dom::verify_hit!("W3COS_TEXT_MINMAX_BATCH");
+            let min_eq = match (fast.min, base.min) {
+                (Some(a), Some(b)) => a.to_bits() == b.to_bits(),
+                (None, None) => true,
+                _ => false,
+            };
+            if !min_eq || fast.max.to_bits() != base.max.to_bits() {
+                eprintln!(
+                    "[text-minmax-batch-verify] mismatch fast={fast:?} base={base:?} content={content:?}"
+                );
+                return base;
+            }
+            fast
+        }
+    }
+}
+
+fn text_min_max_fast(content: &str, style: &Style) -> MinMax {
+    if style.font_family.is_some() || cfg!(feature = "dynamic-js") {
+        return text_min_max_baseline(content, style);
+    }
+    let collapsed = as_collapsed_spaces(content, style);
+    let measure = collapsed.as_ref();
+    let ws = style.white_space();
+    let collapses = collapses_whitespace(style);
+    // Printable ASCII without '-': guaranteed !forced, latin1, and no
+    // soft-wrap characters other than ' '.
+    let ascii_space_only = measure
+        .bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'-');
+    if collapses && !matches!(ws, WhiteSpace::NoWrap | WhiteSpace::Pre) && ascii_space_only {
+        let (max_raw, min_raw) = crate::layout::text_intrinsic_single_run_max_widths(
+            style,
+            Some(measure),
+            Some(measure.split(' ')),
+        );
+        return MinMax {
+            min: Some(snap(min_raw)),
+            max: snap(max_raw.unwrap_or(0.0)),
+        };
+    }
+    let max = if collapses {
+        let (max_raw, _) = crate::layout::text_intrinsic_single_run_max_widths(
+            style,
+            Some(measure),
+            None::<std::iter::Empty<&str>>,
+        );
+        snap(max_raw.unwrap_or(0.0))
+    } else {
+        let (_, max_raw) = crate::layout::text_intrinsic_single_run_max_widths(
+            style,
+            None,
+            Some(content.split(['\n', '\u{2028}', '\u{2029}'])),
+        );
+        snap(max_raw)
+    };
+    let forced = !ascii_space_only
+        && (has_forced_break(content, style)
+            || (content.contains('\n') && !collapses && !matches!(ws, WhiteSpace::Pre)));
+    let min = if matches!(ws, WhiteSpace::NoWrap | WhiteSpace::Pre) {
+        Some(max)
+    } else if !forced
+        && (ascii_space_only
+            || (latin1(measure)
+                && !measure.chars().any(|c| {
+                    c != ' '
+                        && is_soft_wrap_char(c)
+                        && !(c == '\u{ad}' && suppresses_hyphenation(style))
+                })))
+    {
+        let body = if ws == WhiteSpace::PreWrap {
+            measure.trim_end_matches(' ')
+        } else {
+            measure
+        };
+        let (_, min_raw) =
+            crate::layout::text_intrinsic_single_run_max_widths(style, None, Some(body.split(' ')));
+        Some(snap(min_raw))
+    } else if !forced {
+        let body = if ws == WhiteSpace::PreWrap {
+            measure.trim_end_matches(' ')
+        } else {
+            measure
+        };
+        let mut cuts = ifc_break_opportunities(body, style);
+        cuts.retain(|&o| o > 0 && o < body.len());
+        cuts.push(body.len());
+        let mut start = 0;
+        let segments = cuts.into_iter().filter_map(|cut| {
+            let segment = body[start..cut].trim_end_matches(' ');
+            start = cut;
+            (!segment.is_empty()).then_some(segment)
+        });
+        let (_, min_raw) =
+            crate::layout::text_intrinsic_single_run_max_widths(style, None, Some(segments));
+        Some(snap(min_raw))
+    } else {
+        None
+    };
+    MinMax { min, max }
+}
+
+fn text_min_max_baseline(content: &str, style: &Style) -> MinMax {
     let width = |t: &str| snap(text_intrinsic_size(t, style).0);
     let collapsed = as_collapsed_spaces(content, style);
     let measure = collapsed.as_ref();
