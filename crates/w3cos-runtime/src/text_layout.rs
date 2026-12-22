@@ -67,11 +67,9 @@ pub(crate) fn authored_line_styles(
             .filter_map(|(owner, owner_start, owner_end)| {
                 let local_start = (*owner_start).max(start);
                 let local_end = (*owner_end).min(end);
-                (local_start < local_end).then_some((
-                    *owner,
-                    local_start - start,
-                    local_end - start,
-                ))
+                // Disjoint owners can precede this line. Do not subtract
+                // the line start until the intersection is known nonempty.
+                (local_start < local_end).then(|| (*owner, local_start - start, local_end - start))
             })
             .collect::<Vec<_>>();
         if lines.len() == 1
@@ -2172,6 +2170,38 @@ mod tests {
                 Some(vec![3, 7])
             );
         }
+    }
+
+    #[test]
+    fn authored_owner_ranges_skip_disjoint_wrapped_lines() {
+        let text = "alpha bravo charlie delta echo tail";
+        let mut style = Style::default();
+        w3cos_std::inline_text::set_cssom_owner_ranges(
+            &mut style,
+            text,
+            &[(17, 0, 30), (18, 31, 35)],
+        );
+        let lines = vec![
+            "alpha bravo".into(),
+            "charlie".into(),
+            "delta echo".into(),
+            "tail".into(),
+        ];
+        let styles = authored_line_styles(text, &style, &lines).unwrap();
+        let owners = lines
+            .iter()
+            .zip(styles.iter())
+            .map(|(line, style)| w3cos_std::inline_text::cssom_owner_ranges(line, style))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            owners,
+            [
+                vec![(17, 0, 11)],
+                vec![(17, 0, 7)],
+                vec![(17, 0, 10)],
+                vec![(18, 0, 4)],
+            ]
+        );
     }
 
     #[test]
