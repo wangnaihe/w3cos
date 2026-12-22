@@ -16845,8 +16845,11 @@ window.__dynamicInlineHandler = dynamicInlineResult;
                 '3',
             )
             .expect("network TTF digit subset registered");
-        assert_eq!(w_subset.data.len(), expected_font_len);
-        assert_eq!(digit_subset.data.len(), expected_digit_font_len);
+        assert_eq!(w_subset.data.as_ref().as_ref().len(), expected_font_len);
+        assert_eq!(
+            digit_subset.data.as_ref().as_ref().len(),
+            expected_digit_font_len
+        );
         assert_ne!(w_subset.cache_key(), digit_subset.cache_key());
         let document = crate::jsdom::document_value();
         let tree = crate::dom::to_component_tree();
