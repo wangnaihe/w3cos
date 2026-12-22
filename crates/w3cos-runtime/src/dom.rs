@@ -980,6 +980,7 @@ pub fn to_component_tree() -> w3cos_std::Component {
             normal_line_height,
             crate::font_face::FontRegistry::global().revision(),
         );
+        doc.intern_shared_inline_styles();
     });
     let mut tree = with_document(|doc| doc.to_component_tree());
     #[cfg(feature = "dynamic-js")]
@@ -1004,7 +1005,67 @@ pub fn to_component_tree() -> w3cos_std::Component {
         }
     }
     resolve_text_leading(&mut tree);
+    share_equivalent_component_styles(&mut tree);
     tree
+}
+
+fn style_fingerprint(style: &w3cos_std::style::Style) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    hash ^= style.display as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= style.font_size.to_bits() as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= u64::from(style.background.r)
+        | (u64::from(style.background.g) << 8)
+        | (u64::from(style.background.b) << 16)
+        | (u64::from(style.background.a) << 24);
+    hash
+}
+
+fn intern_component_style(
+    style: &mut w3cos_std::ComponentStyle,
+    pool: &mut std::collections::HashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
+) {
+    let key = style_fingerprint(style);
+    let ptr = std::sync::Arc::as_ptr(style.as_shared()) as usize;
+    if let Some(hits) = pool.get(&key) {
+        if hits
+            .iter()
+            .any(|candidate| std::sync::Arc::as_ptr(candidate) as usize == ptr)
+        {
+            return;
+        }
+        // Equal computed styles are common on repeated rows, but a bucket of
+        // genuinely unique styles must not turn interning into a quadratic walk.
+        if hits.len() <= 64
+            && let Some(shared) = hits
+                .iter()
+                .find(|candidate| candidate.as_ref() == style.as_style())
+        {
+            *style = w3cos_std::ComponentStyle::shared(std::sync::Arc::clone(shared));
+            return;
+        }
+        if hits.len() > 64 {
+            return;
+        }
+    }
+    pool.entry(key)
+        .or_default()
+        .push(std::sync::Arc::clone(style.as_shared()));
+}
+
+fn share_equivalent_component_styles(node: &mut w3cos_std::Component) {
+    fn walk(
+        node: &mut w3cos_std::Component,
+        pool: &mut std::collections::HashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
+    ) {
+        intern_component_style(&mut node.style, pool);
+        for child in &mut node.children {
+            walk(child, pool);
+        }
+    }
+    let mut pool = std::collections::HashMap::new();
+    walk(node, &mut pool);
 }
 
 #[cfg(test)]

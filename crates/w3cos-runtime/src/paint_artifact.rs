@@ -5,7 +5,7 @@
 //! and raster scheduling never need to walk the application component tree.
 
 use w3cos_std::color::Color;
-use w3cos_std::component::ComponentKind;
+use w3cos_std::component::{ComponentKind, ComponentStyle};
 use w3cos_std::style::{
     Contain, Display, Overflow, Position, Spacing, Style, Transform2D, Visibility, WhiteSpace,
 };
@@ -22,7 +22,9 @@ pub type PaintOrderLevel = (u8, i32, usize);
 #[derive(Clone)]
 pub struct PaintNode {
     pub kind: ComponentKind,
-    pub style: Style,
+    /// Shared with the component tree until paint applies a node-local
+    /// used-value adjustment (table fixup, decorations, animations).
+    pub style: ComponentStyle,
     pub parent: Option<usize>,
     pub sticky_counter_signal: Option<usize>,
 }
@@ -124,7 +126,7 @@ pub fn reuse_or_clone_paint_nodes<'a>(
             .into_iter()
             .map(|(kind, style, parent, sticky)| PaintNode {
                 kind: kind.clone(),
-                style: style.clone(),
+                style: style.clone().into(),
                 parent,
                 sticky_counter_signal: sticky,
             })
@@ -139,7 +141,7 @@ pub fn reuse_or_clone_paint_nodes<'a>(
             old.parent == parent
                 && old.sticky_counter_signal == sticky
                 && old.kind == *kind
-                && (std::ptr::eq(&old.style, style) || old.style == *style)
+                && (std::ptr::eq(old.style.as_style(), style) || old.style == *style)
         });
         if reusable {
             out.push(existing[i].take().expect("paint node slot"));
@@ -147,7 +149,7 @@ pub fn reuse_or_clone_paint_nodes<'a>(
             clones += 1;
             out.push(PaintNode {
                 kind: kind.clone(),
-                style: style.clone(),
+                style: style.clone().into(),
                 parent,
                 sticky_counter_signal: sticky,
             });
@@ -1151,7 +1153,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
 
     let grid_nodes = nodes
         .iter()
-        .map(|node| (&node.style, node.parent))
+        .map(|node| (node.style.as_style(), node.parent))
         .collect::<Vec<_>>();
     let spanning_grids = crate::table_grid::calculate(&grid_nodes)
         .into_iter()
@@ -2165,7 +2167,7 @@ impl PaintArtifact {
                 && !represented_locally
             {
                 owners.push(AppliedTextDecoration {
-                    style: std::borrow::Cow::Borrowed(&node.style),
+                    style: std::borrow::Cow::Borrowed(node.style.as_style()),
                     baseline_shift,
                 });
             }
@@ -2500,8 +2502,43 @@ impl PaintArtifact {
         }
         let mut has_percentage_padding = false;
         for node in &mut nodes {
-            crate::background_image::annotate_fixed_background_viewport(&mut node.style, viewport);
-            node.style.resolve_used_border_widths();
+            let needs_fixed_annotation =
+                node.style
+                    .background_attachment()
+                    .as_deref()
+                    .is_some_and(|attachments| {
+                        attachments
+                            .split(',')
+                            .any(|attachment| attachment.trim().eq_ignore_ascii_case("fixed"))
+                    })
+                    || node
+                        .style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.contains_key("--w3cos-internal-fixed-background-viewport")
+                                || properties
+                                    .contains_key("--w3cos-internal-fixed-background-position")
+                        });
+            if needs_fixed_annotation {
+                crate::background_image::annotate_fixed_background_viewport(
+                    node.style.make_mut(),
+                    viewport,
+                );
+            }
+            let border_styles = node.style.border_styles();
+            let used_widths = [
+                node.style.border_top_width(),
+                node.style.border_right_width(),
+                node.style.border_bottom_width(),
+                node.style.border_left_width(),
+            ];
+            if border_styles.iter().enumerate().any(|(side, style)| {
+                style.is_some_and(|style| !style.is_visible())
+                    && used_widths[side].unwrap_or(node.style.border_width()) != 0.0
+            }) {
+                node.style.make_mut().resolve_used_border_widths();
+            }
             has_percentage_padding |= [
                 node.style.padding.top,
                 node.style.padding.right,
@@ -2555,23 +2592,34 @@ impl PaintArtifact {
                 let basis = nodes[index]
                     .parent
                     .map_or(root_basis, |parent| child_bases[parent]);
-                let style = &mut nodes[index].style;
-                for edge in [
-                    &mut style.padding.top,
-                    &mut style.padding.right,
-                    &mut style.padding.bottom,
-                    &mut style.padding.left,
-                ] {
-                    match *edge {
-                        Spacing::Percent(percent) => {
-                            *edge = Spacing::Px(basis * percent / 100.0);
+                let needs_resolve = [
+                    nodes[index].style.padding.top,
+                    nodes[index].style.padding.right,
+                    nodes[index].style.padding.bottom,
+                    nodes[index].style.padding.left,
+                ]
+                .into_iter()
+                .any(|edge| matches!(edge, Spacing::Percent(_) | Spacing::PaddingCalc { .. }));
+                if needs_resolve {
+                    let style = nodes[index].style.make_mut();
+                    for edge in [
+                        &mut style.padding.top,
+                        &mut style.padding.right,
+                        &mut style.padding.bottom,
+                        &mut style.padding.left,
+                    ] {
+                        match *edge {
+                            Spacing::Percent(percent) => {
+                                *edge = Spacing::Px(basis * percent / 100.0);
+                            }
+                            Spacing::PaddingCalc { percent, px } => {
+                                *edge = Spacing::Px((basis * percent / 100.0 + px).max(0.0));
+                            }
+                            _ => {}
                         }
-                        Spacing::PaddingCalc { percent, px } => {
-                            *edge = Spacing::Px((basis * percent / 100.0 + px).max(0.0));
-                        }
-                        _ => {}
                     }
                 }
+                let style = nodes[index].style.as_style();
                 child_bases[index] = if matches!(style.display, Display::Inline | Display::Contents)
                 {
                     basis
@@ -2609,7 +2657,7 @@ impl PaintArtifact {
             height: (rect.height - root_borders.1 - root_borders.3).max(0.0),
         });
         let canvas_background_style = canvas_background_source.map(|index| {
-            let mut style = nodes[index].style.clone();
+            let mut style = nodes[index].style.as_style().clone();
             style.set_border_width(0.0);
             style.set_border_top_width(None);
             style.set_border_right_width(None);
@@ -2669,14 +2717,22 @@ impl PaintArtifact {
             }
         }
         for node in &mut nodes {
-            if let Some(properties) = node.style.custom_properties_mut().as_mut() {
+            if node
+                .style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-float-line-bands")
+                })
+                && let Some(properties) = node.style.make_mut().custom_properties_mut().as_mut()
+            {
                 properties.remove("--w3cos-internal-float-line-bands");
             }
         }
         if let Some((width, height)) = viewport {
             let refs: Vec<_> = nodes
                 .iter()
-                .map(|node| (&node.kind, &node.style, node.parent))
+                .map(|node| (&node.kind, node.style.as_style(), node.parent))
                 .collect();
             let flows =
                 crate::layout::resolve_float_text_layouts(&refs, &rect_by_index, width, height);
@@ -2736,7 +2792,7 @@ impl PaintArtifact {
             let column_nodes: Vec<_> = artifact
                 .nodes
                 .iter()
-                .map(|node| (&node.style, node.parent))
+                .map(|node| (node.style.as_style(), node.parent))
                 .collect();
             let fragment_plans = crate::layout::resolve_column_fragment_plans(
                 &column_nodes,
@@ -3473,7 +3529,7 @@ mod tests {
         let nodes = [
             PaintNode {
                 kind: ComponentKind::Row,
-                style: parent,
+                style: parent.into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -3481,7 +3537,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "wrapped text without BR".into(),
                 },
-                style: text,
+                style: text.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -3539,7 +3595,7 @@ mod tests {
             let nodes = [
                 PaintNode {
                     kind: ComponentKind::Row,
-                    style: parent,
+                    style: parent.into(),
                     parent: None,
                     sticky_counter_signal: None,
                 },
@@ -3547,7 +3603,7 @@ mod tests {
                     kind: ComponentKind::Text {
                         content: "\u{200b}".into(),
                     },
-                    style: text.clone(),
+                    style: text.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
                 },
@@ -3555,7 +3611,7 @@ mod tests {
                     kind: ComponentKind::Text {
                         content: "XX\nXX".into(),
                     },
-                    style: text,
+                    style: text.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
                 },
@@ -3611,7 +3667,7 @@ mod tests {
         let nodes = vec![
             PaintNode {
                 kind: ComponentKind::Row,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -3620,7 +3676,8 @@ mod tests {
                 style: Style {
                     display: Display::Block,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -3628,7 +3685,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "x".into(),
                 },
-                style: text_style,
+                style: text_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -3679,19 +3736,19 @@ mod tests {
         let nodes = vec![
             PaintNode {
                 kind: ComponentKind::Row,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
-                style: parent_style,
+                style: parent_style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
-                style: inline_style,
+                style: inline_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -3699,7 +3756,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "x".into(),
                 },
-                style: text_style,
+                style: text_style.into(),
                 parent: Some(2),
                 sticky_counter_signal: None,
             },
@@ -3865,7 +3922,7 @@ mod tests {
         // area of their own border when the box was clipped with its contents.
         let outer = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -3876,13 +3933,14 @@ mod tests {
                 __style.set_overflow(Overflow::Hidden);
                 __style.set_border_width(10.0);
                 __style
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
         let child = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -3919,7 +3977,7 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Row,
-                style: parent_style,
+                style: parent_style.into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -3927,7 +3985,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "  next line".to_string(),
                 },
-                style: inline_style,
+                style: inline_style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -3976,13 +4034,13 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Row,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
-                style: inline_style.clone(),
+                style: inline_style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -3990,7 +4048,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: " X".into(),
                 },
-                style: inline_style,
+                style: inline_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -4135,7 +4193,8 @@ mod tests {
                 style: Style {
                     display: Display::Table,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -4144,7 +4203,8 @@ mod tests {
                 style: Style {
                     display: Display::TableCell,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -4154,7 +4214,8 @@ mod tests {
                     display: Display::TableRowGroup,
                     background: Color::rgb(255, 0, 0),
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -4174,7 +4235,8 @@ mod tests {
                 __style.background = Color::rgb(255, 0, 0);
                 __style.set_border_width(5.0);
                 __style
-            },
+            }
+            .into(),
             parent: None,
             sticky_counter_signal: None,
         }];
@@ -4196,7 +4258,8 @@ mod tests {
                 __style.set_border_width(width);
                 __style.set_border_color(color);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4256,7 +4319,8 @@ mod tests {
                 __style.display = display;
                 __style.set_border_collapse(true);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4320,7 +4384,8 @@ mod tests {
                 __style.set_border_width(border_width);
                 __style.set_border_color(border_color);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4363,7 +4428,8 @@ mod tests {
                 __style.set_border_color(Color::rgb(0, 128, 0));
                 __style.set_border_styles([Some(line_style); 4]);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4423,7 +4489,8 @@ mod tests {
                 __style.set_border_color(Color::rgb(0, 128, 0));
                 __style.set_border_styles([Some(line_style); 4]);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4479,7 +4546,8 @@ mod tests {
                 __style.set_border_color(Color::rgb(0, 128, 0));
                 __style.set_border_styles([Some(line_style); 4]);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4563,7 +4631,8 @@ mod tests {
                 __style.set_border_color(Color::rgb(0, 128, 0));
                 __style.set_border_styles([Some(BorderLineStyle::Groove); 4]);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4642,7 +4711,8 @@ mod tests {
                 __style.set_border_color(Color::rgb(0, 128, 0));
                 __style.set_border_styles([Some(line_style); 4]);
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4676,7 +4746,8 @@ mod tests {
                     __style.display = Display::TableRow;
                     __style.set_border_collapse(true);
                     __style
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -4688,7 +4759,8 @@ mod tests {
                     __style.set_border_right_width(Some(20.0));
                     __style.set_border_right_color(Some(start_color));
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -4700,7 +4772,8 @@ mod tests {
                     __style.set_border_left_width(Some(20.0));
                     __style.set_border_left_color(Some(end_color));
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -4740,7 +4813,8 @@ mod tests {
                     __style.display = Display::TableRow;
                     __style.set_border_collapse(true);
                     __style
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -4753,7 +4827,8 @@ mod tests {
                     __style.set_border_right_width(Some(2.0));
                     __style.set_border_color(Color::TRANSPARENT);
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -4766,7 +4841,8 @@ mod tests {
                     __style.set_border_left_width(Some(2.0));
                     __style.set_border_color(Color::TRANSPARENT);
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -4792,7 +4868,8 @@ mod tests {
                 __style.set_border_left_width(Some(25.0));
                 __style.set_border_right_width(Some(25.0));
                 __style
-            },
+            }
+            .into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -4825,7 +4902,8 @@ mod tests {
                 __style.set_border_width(border_width);
                 __style.set_border_color(Color::rgb(0, 128, 0));
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4900,7 +4978,8 @@ mod tests {
                     __style.display = Display::TableRow;
                     __style.set_visibility(Visibility::Collapse);
                     __style
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -4911,7 +4990,8 @@ mod tests {
                     __style.display = Display::TableCell;
                     __style.set_visibility(Visibility::Visible);
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -4937,7 +5017,8 @@ mod tests {
                     )])
                 }));
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -4984,7 +5065,8 @@ mod tests {
                     style: Style {
                         display: Display::Table,
                         ..Style::default()
-                    },
+                    }
+                    .into(),
                     parent: None,
                     sticky_counter_signal: None,
                 },
@@ -4995,7 +5077,8 @@ mod tests {
                         __style.display = Display::TableCaption;
                         __style.set_caption_side_bottom(bottom);
                         __style
-                    },
+                    }
+                    .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
                 },
@@ -5004,7 +5087,8 @@ mod tests {
                     style: Style {
                         display: Display::TableRowGroup,
                         ..Style::default()
-                    },
+                    }
+                    .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
                 },
@@ -5056,7 +5140,8 @@ mod tests {
                     Overflow::Visible
                 });
                 __style
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -5145,7 +5230,8 @@ mod tests {
                     __style.display = Display::Table;
                     __style.set_border_top_width(Some(16.0));
                     __style
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -5154,7 +5240,8 @@ mod tests {
                 style: Style {
                     display: Display::TableCaption,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -5163,7 +5250,8 @@ mod tests {
                 style: Style {
                     display: Display::TableRow,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -5205,7 +5293,8 @@ mod tests {
                     display: Display::Table,
                     background: Color::rgb(0, 0, 255),
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -5216,7 +5305,8 @@ mod tests {
                     __style.display = Display::TableCaption;
                     __style.set_caption_side_bottom(true);
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -5266,7 +5356,8 @@ mod tests {
                     __style.display = Display::Table;
                     __style.set_border_collapse(false);
                     __style
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -5277,7 +5368,8 @@ mod tests {
                     __style.display = Display::TableRowGroup;
                     __style.set_background_image(Some("blue.png".into()));
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -5286,7 +5378,8 @@ mod tests {
                 style: Style {
                     display: Display::TableRow,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -5295,7 +5388,8 @@ mod tests {
                 style: Style {
                     display: Display::TableCell,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(2),
                 sticky_counter_signal: None,
             },
@@ -5400,7 +5494,8 @@ mod tests {
                     display: Display::None,
                     background,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: None,
                 sticky_counter_signal: None,
             };
@@ -5411,7 +5506,8 @@ mod tests {
                     __style.background = Color::rgb(255, 0, 0);
                     __style.set_background_image(Some("url(square-white.png)".into()));
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             };
@@ -5424,9 +5520,9 @@ mod tests {
 
     #[test]
     fn display_none_body_does_not_propagate_its_canvas_background() {
-        let node = |parent, style| PaintNode {
+        let node = |parent, style: Style| PaintNode {
             kind: ComponentKind::Column,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -5459,7 +5555,7 @@ mod tests {
         let artifact = PaintArtifact::build(
             [PaintNode {
                 kind: ComponentKind::Column,
-                style,
+                style: style.into(),
                 parent: None,
                 sticky_counter_signal: None,
             }],
@@ -5492,7 +5588,7 @@ mod tests {
     fn root_sentinel_does_not_raise_negative_descendants_above_normal_flow() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -5501,13 +5597,13 @@ mod tests {
         negative_style.set_z_index(-1);
         let negative = PaintNode {
             kind: ComponentKind::Box,
-            style: negative_style,
+            style: negative_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
         let normal = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -5528,7 +5624,7 @@ mod tests {
     fn transparent_block_text_paints_after_later_in_flow_block_background() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -5538,7 +5634,7 @@ mod tests {
             kind: ComponentKind::Text {
                 content: "instruction".into(),
             },
-            style: text_style,
+            style: text_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -5546,7 +5642,7 @@ mod tests {
         bar_style.background = Color::rgb(255, 165, 0);
         let bar = PaintNode {
             kind: ComponentKind::Box,
-            style: bar_style,
+            style: bar_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -5564,7 +5660,7 @@ mod tests {
         let nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -5574,7 +5670,8 @@ mod tests {
                     let mut __style = Style::default();
                     __style.set_overflow(Overflow::Hidden);
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -5583,7 +5680,8 @@ mod tests {
                 style: Style {
                     position: Position::Absolute,
                     ..Style::default()
-                },
+                }
+                .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -5599,9 +5697,9 @@ mod tests {
 
     #[test]
     fn overflow_clip_clips_paint_without_becoming_a_scroll_container() {
-        let node = |parent, style| PaintNode {
+        let node = |parent, style: Style| PaintNode {
             kind: ComponentKind::Box,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -5628,9 +5726,9 @@ mod tests {
 
     #[test]
     fn overflow_clip_margin_moves_the_clip_edge_and_body_clip_propagates() {
-        let node = |parent, style| PaintNode {
+        let node = |parent, style: Style| PaintNode {
             kind: ComponentKind::Box,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -5681,7 +5779,8 @@ mod tests {
                 display,
                 background,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -5714,7 +5813,7 @@ mod tests {
         root_style.set_border_width(3.0);
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: root_style,
+            style: root_style.into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -5723,7 +5822,7 @@ mod tests {
         body_style.set_background_position(Some("top left".into()));
         let body = PaintNode {
             kind: ComponentKind::Column,
-            style: body_style,
+            style: body_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -5759,7 +5858,7 @@ mod tests {
     fn propagated_body_percentage_position_uses_the_root_box() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -5768,7 +5867,7 @@ mod tests {
         body_style.set_background_position(Some("50% 50%".into()));
         let body = PaintNode {
             kind: ComponentKind::Column,
-            style: body_style,
+            style: body_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -5804,7 +5903,7 @@ mod tests {
             let artifact = PaintArtifact::build(
                 [PaintNode {
                     kind: ComponentKind::Column,
-                    style: source.clone(),
+                    style: source.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
                 }],
@@ -5851,13 +5950,13 @@ mod tests {
         let mut nodes = vec![
             PaintNode {
                 kind: ComponentKind::Box,
-                style,
+                style: style.into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -5878,7 +5977,7 @@ mod tests {
     fn builds_independent_property_trees_and_display_chunks() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -5886,7 +5985,7 @@ mod tests {
         scroll_style.set_overflow(Overflow::Scroll);
         let scroll = PaintNode {
             kind: ComponentKind::Column,
-            style: scroll_style,
+            style: scroll_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -5897,7 +5996,7 @@ mod tests {
             kind: ComponentKind::Text {
                 content: "row".into(),
             },
-            style: child_style,
+            style: child_style.into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -5927,9 +6026,9 @@ mod tests {
     #[test]
     fn fixed_auto_multicol_artifact_retains_physical_fragments_and_source_identity() {
         use w3cos_std::style::{ColumnFill, Dimension};
-        let node = |style, parent| PaintNode {
+        let node = |style: Style, parent| PaintNode {
             kind: ComponentKind::Column,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -6048,9 +6147,9 @@ mod tests {
     #[test]
     fn balanced_multicol_artifact_uses_shorter_fragmentainers_with_fixed_principal_height() {
         use w3cos_std::style::{ColumnFill, Dimension};
-        let node = |style, parent| PaintNode {
+        let node = |style: Style, parent| PaintNode {
             kind: ComponentKind::Column,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -6143,13 +6242,13 @@ mod tests {
         let nodes = [
             PaintNode {
                 kind: ComponentKind::Column,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
             PaintNode {
                 kind: ComponentKind::Column,
-                style: sticky_style,
+                style: sticky_style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -6157,7 +6256,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "inside".into(),
                 },
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
             },
@@ -6173,7 +6272,7 @@ mod tests {
     fn bidi_visual_fragments_paint_in_logical_order_without_changing_layout() {
         let mut nodes = vec![PaintNode {
             kind: ComponentKind::Row,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         }];
@@ -6188,7 +6287,7 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: rank.to_string(),
                 },
-                style,
+                style: style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             });
@@ -6213,7 +6312,7 @@ mod tests {
     fn auto_positioned_subtree_paints_after_later_normal_flow_content() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6221,13 +6320,13 @@ mod tests {
         absolute_style.position = Position::Absolute;
         let absolute = PaintNode {
             kind: ComponentKind::Column,
-            style: absolute_style,
+            style: absolute_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
         let normal = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6257,7 +6356,8 @@ mod tests {
             style: Style {
                 position,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         });
@@ -6279,7 +6379,7 @@ mod tests {
     fn nested_stacking_context_orders_background_auto_and_positive_children() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6290,7 +6390,8 @@ mod tests {
                 __style.position = Position::Relative;
                 __style.set_z_index(1);
                 __style
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6301,7 +6402,8 @@ mod tests {
                 __style.position = Position::Absolute;
                 __style.set_z_index(1);
                 __style
-            },
+            }
+            .into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -6310,7 +6412,8 @@ mod tests {
             style: Style {
                 position: Position::Absolute,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -6331,11 +6434,11 @@ mod tests {
 
     #[test]
     fn split_positioned_inline_fragments_precede_independently_positioned_descendant() {
-        let node = |style, parent| PaintNode {
+        let node = |style: Style, parent| PaintNode {
             kind: ComponentKind::Text {
                 content: "B".into(),
             },
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -6381,9 +6484,9 @@ mod tests {
 
     #[test]
     fn transformed_static_float_paints_in_zero_level_stacking_phase() {
-        let node = |kind, style, parent| PaintNode {
+        let node = |kind, style: Style, parent| PaintNode {
             kind,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -6428,9 +6531,9 @@ mod tests {
     fn static_flex_item_z_index_orders_like_a_positioned_box() {
         // z-index applies to flex items even when `position` is static, so a
         // negative-z item paints below its parent's normal-flow ink.
-        let node = |kind, style, parent| PaintNode {
+        let node = |kind, style: Style, parent| PaintNode {
             kind,
-            style,
+            style: style.into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -6464,7 +6567,7 @@ mod tests {
     fn fixed_auto_stacking_context_contains_negative_descendants() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6472,7 +6575,7 @@ mod tests {
         relative_style.position = Position::Relative;
         let relative = PaintNode {
             kind: ComponentKind::Column,
-            style: relative_style,
+            style: relative_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6480,7 +6583,7 @@ mod tests {
         fixed_style.position = Position::Fixed;
         let fixed = PaintNode {
             kind: ComponentKind::Column,
-            style: fixed_style,
+            style: fixed_style.into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -6489,7 +6592,7 @@ mod tests {
         negative_style.set_z_index(-1);
         let negative = PaintNode {
             kind: ComponentKind::Column,
-            style: negative_style,
+            style: negative_style.into(),
             parent: Some(2),
             sticky_counter_signal: None,
         };
@@ -6513,7 +6616,7 @@ mod tests {
     fn css2_paint_phases_group_float_descendants_between_blocks_and_inlines() {
         let root = PaintNode {
             kind: ComponentKind::Column,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6521,13 +6624,13 @@ mod tests {
         float_style.float = w3cos_std::style::Float::Left;
         let floating = PaintNode {
             kind: ComponentKind::Column,
-            style: float_style,
+            style: float_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
         let float_child = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -6537,7 +6640,7 @@ mod tests {
             kind: ComponentKind::Text {
                 content: "inline".to_string(),
             },
-            style: inline_style,
+            style: inline_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6545,7 +6648,7 @@ mod tests {
         relative_style.position = Position::Relative;
         let relative = PaintNode {
             kind: ComponentKind::Column,
-            style: relative_style,
+            style: relative_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6555,7 +6658,7 @@ mod tests {
             kind: ComponentKind::Text {
                 content: "positioned inline".to_string(),
             },
-            style: positioned_inline_style,
+            style: positioned_inline_style.into(),
             parent: Some(4),
             sticky_counter_signal: None,
         };
@@ -6590,7 +6693,7 @@ mod tests {
     fn inline_block_descendants_remain_in_the_atomic_inline_paint_phase() {
         let root = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6599,13 +6702,14 @@ mod tests {
             style: Style {
                 display: Display::InlineBlock,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
         let block_child = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -6627,7 +6731,8 @@ mod tests {
             style: Style {
                 display,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent,
             sticky_counter_signal: None,
         };
@@ -6638,7 +6743,8 @@ mod tests {
             style: Style {
                 display: Display::Inline,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(parent),
             sticky_counter_signal: None,
         };
@@ -6676,7 +6782,7 @@ mod tests {
     fn positioned_auto_descendants_paint_after_the_positioned_background() {
         let root = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6685,7 +6791,8 @@ mod tests {
             style: Style {
                 position: Position::Relative,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6693,7 +6800,7 @@ mod tests {
             kind: ComponentKind::Image {
                 src: "green.png".into(),
             },
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
         };
@@ -6710,7 +6817,7 @@ mod tests {
     fn float_descendants_do_not_escape_a_positioned_auto_subtree() {
         let root = PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         };
@@ -6719,7 +6826,8 @@ mod tests {
             style: Style {
                 position: Position::Absolute,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6728,7 +6836,8 @@ mod tests {
             style: Style {
                 position: Position::Absolute,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         };
@@ -6737,7 +6846,8 @@ mod tests {
             style: Style {
                 float: w3cos_std::style::Float::Left,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(2),
             sticky_counter_signal: None,
         };
@@ -6748,7 +6858,8 @@ mod tests {
             style: Style {
                 display: Display::Inline,
                 ..Style::default()
-            },
+            }
+            .into(),
             parent: Some(3),
             sticky_counter_signal: None,
         };
@@ -6790,7 +6901,7 @@ mod tests {
                 [
                     PaintNode {
                         kind: ComponentKind::Column,
-                        style: Style::default(),
+                        style: Style::default().into(),
                         parent: None,
                         sticky_counter_signal: None,
                     },
@@ -6798,13 +6909,13 @@ mod tests {
                         kind: ComponentKind::Text {
                             content: "Eight".into(),
                         },
-                        style: text.clone(),
+                        style: text.clone().into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Row,
-                        style: border,
+                        style: border.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
                     },
@@ -6812,7 +6923,7 @@ mod tests {
                         kind: ComponentKind::Text {
                             content: "Nine".into(),
                         },
-                        style: text,
+                        style: text.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
                     },
@@ -6850,13 +6961,13 @@ mod tests {
             [
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: Style::default(),
+                    style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Row,
-                    style: edge_style,
+                    style: edge_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
                 },
@@ -6864,7 +6975,7 @@ mod tests {
                     kind: ComponentKind::Text {
                         content: "Second line".into(),
                     },
-                    style: text_style,
+                    style: text_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
                 },

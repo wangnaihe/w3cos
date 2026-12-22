@@ -129,13 +129,35 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
         bail!("headless viewport dimensions must be positive");
     }
 
-    crate::incremental_layout::with_paint_layout(
+    crate::mem_dump::mark("paint-enter");
+    let frame = crate::incremental_layout::with_paint_layout(
         width as f32,
         height as f32,
         |root, layout_results| {
+            crate::mem_dump::mark("layout");
+            if crate::mem_dump::enabled() {
+                eprintln!(
+                    "W3COS_MEM_LAYOUT rects={} text_fragments={} scrollable={} component_bytes={} unique_styles={}",
+                    layout_results.layout_cache.len(),
+                    layout_results.text_fragments.len(),
+                    layout_results.scrollable_nodes.len(),
+                    crate::mem_dump::component_bytes(root),
+                    crate::mem_dump::unique_component_styles(root),
+                );
+            }
             finish_headless_frame(width, height, force_cpu, root, layout_results)
         },
-    )
+    )?;
+    crate::mem_dump::mark("paint-exit");
+    if crate::mem_dump::enabled() {
+        RETAINED_PAINT.with(|slot| {
+            if let Some(retained) = slot.borrow().as_ref() {
+                crate::mem_dump::dump_paint_artifact(&retained.artifact);
+            }
+        });
+        crate::mem_dump::dump_dom_and_js("painted");
+    }
+    Ok(frame)
 }
 
 fn finish_headless_frame(
@@ -222,7 +244,10 @@ fn finish_headless_frame(
     let mut artifact = PaintArtifact::build_with_body_background_and_viewport(
         flat.iter().map(|node| PaintNode {
             kind: node.kind.clone(),
-            style: node.style.clone(),
+            style: node
+                .component
+                .map(|component| component.style.clone())
+                .unwrap_or_else(|| node.style.clone().into()),
             parent: node.parent,
             sticky_counter_signal: node.sticky_counter_signal,
         }),
@@ -240,7 +265,7 @@ fn finish_headless_frame(
         .filter_map(|(index, rect)| {
             let rect = (*rect)?;
             let node = artifact.nodes.get(index)?;
-            Some((index, rect, &node.kind, &node.style))
+            Some((index, rect, &node.kind, node.style.as_style()))
         })
         .collect::<Vec<(usize, LayoutRect, _, _)>>();
     nodes.sort_by(|(left, _, _, _), (right, _, _, _)| {
@@ -454,7 +479,7 @@ fn paint_retained_artifact(
         .filter_map(|(index, rect)| {
             let rect = (*rect)?;
             let node = artifact.nodes.get(index)?;
-            Some((index, rect, &node.kind, &node.style))
+            Some((index, rect, &node.kind, node.style.as_style()))
         })
         .collect::<Vec<(usize, LayoutRect, _, _)>>();
     nodes.sort_by(|(left, _, _, _), (right, _, _, _)| {

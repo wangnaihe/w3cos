@@ -2230,7 +2230,7 @@ impl App {
             }
             requests.push(render_gpu::DisplayChunkPrepaintRequest {
                 kind: node.kind.clone(),
-                style: node.style.clone(),
+                style: node.style.as_style().clone(),
                 width: rect.width,
                 height: rect.height,
             });
@@ -4001,7 +4001,7 @@ impl App {
             if hover_idx < flat.len() {
                 let entry = style_overrides
                     .entry(hover_idx)
-                    .or_insert_with(|| flat[hover_idx].style.clone());
+                    .or_insert_with(|| flat[hover_idx].style.as_style().clone());
                 if self.pressed_index == Some(hover_idx) {
                     entry.opacity = 0.6;
                 } else if entry.background.a > 0 {
@@ -4101,7 +4101,7 @@ impl App {
                                 .get(idx)
                                 .copied()
                                 .flatten()?;
-                            let style = style_overrides.get(&idx).unwrap_or(&node.style);
+                            let style = style_overrides.get(&idx).unwrap_or(node.style.as_style());
                             Some((idx, rect, &node.kind, style))
                         })
                         .collect()
@@ -4428,7 +4428,7 @@ impl App {
             if hover_idx < flat.len() {
                 let entry = style_overrides
                     .entry(hover_idx)
-                    .or_insert_with(|| flat[hover_idx].style.clone());
+                    .or_insert_with(|| flat[hover_idx].style.as_style().clone());
                 if self.pressed_index == Some(hover_idx) {
                     entry.opacity = 0.6;
                 } else if entry.background.a > 0 {
@@ -4511,7 +4511,7 @@ impl App {
                 scaled_slot.push(None);
                 continue;
             };
-            let base = style_overrides.get(&idx).unwrap_or(&node.style);
+            let base = style_overrides.get(&idx).unwrap_or(node.style.as_style());
             if scale_pixels && cpu_paint_style_needs_scale(&node.kind, base) {
                 let mut s = base.clone();
                 s.font_size *= scale;
@@ -4541,7 +4541,9 @@ impl App {
                         .copied()
                         .flatten()
                         .and_then(|slot| scaled_styles.get(slot))
-                        .unwrap_or_else(|| style_overrides.get(&idx).unwrap_or(&node.style));
+                        .unwrap_or_else(|| {
+                            style_overrides.get(&idx).unwrap_or(node.style.as_style())
+                        });
                     Some((idx, scaled_rect, &node.kind, style))
                 })
                 .collect();
@@ -4563,7 +4565,7 @@ impl App {
                         height: rect.height * scale,
                     },
                     &node.kind,
-                    &node.style,
+                    node.style.as_style(),
                 ));
             }
         }
@@ -7377,7 +7379,7 @@ fn paint_nodes_as_flat<'a>(
             component: None,
             stable_id: 0,
             kind: &node.kind,
-            style: &node.style,
+            style: node.style.as_style(),
             on_click: dummy_action,
             sticky_counter_signal: node.sticky_counter_signal,
             parent: node.parent,
@@ -7400,7 +7402,7 @@ fn retained_layout_excludes_video_controls_paint_children() {
     let nodes = vec![
         PaintNode {
             kind: ComponentKind::Root,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
         },
@@ -7412,13 +7414,14 @@ fn retained_layout_excludes_video_controls_paint_children() {
                     [("--w3cos-internal-video-controls".into(), "no-source".into())],
                 )));
                 __style
-            },
+            }
+            .into(),
             parent: Some(0),
             sticky_counter_signal: None,
         },
         PaintNode {
             kind: ComponentKind::Box,
-            style: Style::default(),
+            style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
         },
@@ -7440,7 +7443,7 @@ fn retained_layout_excludes_video_controls_paint_children() {
     );
     assert_eq!(flat[2].parent, Some(0));
     assert!(
-        std::ptr::eq(flat[2].style, &artifact.nodes[2].style),
+        std::ptr::eq(flat[2].style, artifact.nodes[2].style.as_style()),
         "source indices must remain stable"
     );
 }
@@ -7462,7 +7465,7 @@ impl PaintNodeView for layout::FlatNodeInfo<'_> {
 
 impl PaintNodeView for PaintNode {
     fn paint_style(&self) -> &w3cos_std::style::Style {
-        &self.style
+        self.style.as_style()
     }
 
     fn paint_parent(&self) -> Option<usize> {
