@@ -37,7 +37,7 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         };
         nodes.push(PaintNode {
             kind: ComponentKind::Box,
-            style,
+            style: style.into(),
             parent: Some(host),
             sticky_counter_signal: None,
         });
@@ -60,7 +60,7 @@ mod tests {
         let nodes = vec![
             PaintNode {
                 kind: ComponentKind::Root,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
             },
@@ -78,7 +78,8 @@ mod tests {
                         )]),
                     ));
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },
@@ -90,7 +91,8 @@ mod tests {
                     __style.position = Position::Relative;
                     __style.set_z_index(1);
                     __style
-                },
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
             },

@@ -673,6 +673,31 @@ fn shared_declared_style(
     })
 }
 
+fn inline_declaration_fingerprint(style: &CSSStyleDeclaration) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for (name, value) in &style.inline_declarations {
+        for byte in name.as_bytes().iter().chain(value.as_bytes()) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= style.inner.display as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash
+}
+
+fn same_shareable_declaration(left: &CSSStyleDeclaration, right: &CSSStyleDeclaration) -> bool {
+    left.shadow.is_none()
+        && right.shadow.is_none()
+        && left.map_logical == right.map_logical
+        && left.map_block_axis == right.map_block_axis
+        && left.shadow_logical == right.shadow_logical
+        && left.inline_declarations == right.inline_declarations
+        && left.inner == right.inner
+}
+
 /// Shared row style for `height` plus `flex: 0 0 auto` on a column-flex child.
 ///
 /// The declaration strings are the ones the assignment wrote. A value that
@@ -13890,6 +13915,194 @@ impl Document {
 
     pub fn node_count(&self) -> usize {
         self.nodes.iter().filter(|n| n.is_some()).count()
+    }
+
+    /// Share identical inline `CSSStyleDeclaration`s across elements.
+    ///
+    /// Repeated rows commonly assign the same `style.height` / `fontSize` /
+    /// `background` strings. The first write copies the UA declaration; later
+    /// identical records can reuse one immutable `Arc` until a node mutates.
+    pub fn intern_shared_inline_styles(&mut self) {
+        let mut pool: HashMap<u64, Vec<Arc<CSSStyleDeclaration>>> = HashMap::new();
+        for slot in &mut self.styles {
+            let style = slot.as_ref();
+            if style.inline_declarations.is_empty() || style.shadow.is_some() {
+                continue;
+            }
+            if Arc::strong_count(slot) > 1 {
+                continue;
+            }
+            let key = inline_declaration_fingerprint(style);
+            if let Some(hits) = pool.get(&key)
+                && let Some(shared) = hits
+                    .iter()
+                    .find(|candidate| same_shareable_declaration(candidate, style))
+            {
+                *slot = Arc::clone(shared);
+                continue;
+            }
+            pool.entry(key).or_default().push(Arc::clone(slot));
+        }
+    }
+
+    /// Resolve and cache computed style for every live node.
+    pub fn warm_computed_styles(&self) {
+        for (index, slot) in self.nodes.iter().enumerate() {
+            if slot.is_some() {
+                let _ = self.computed_style_shared_for(NodeId::from_u32(index as u32));
+            }
+        }
+    }
+
+    /// Retained DOM / style / cache sizes for `W3COS_MEM_DUMP`.
+    ///
+    /// Byte counts are capacity-based estimates of the live structures, not
+    /// allocator RSS. Unique `Arc` pointers show how much computed and inline
+    /// style is actually shared.
+    pub fn retained_memory_report(&self) -> String {
+        fn vec_bytes<T>(values: &Vec<T>) -> usize {
+            values.capacity() * std::mem::size_of::<T>()
+        }
+        let mut live_nodes = 0usize;
+        let mut element_nodes = 0usize;
+        let mut text_nodes = 0usize;
+        let mut text_heap = 0usize;
+        let mut attr_spill = 0usize;
+        let mut class_spill = 0usize;
+        for node in self.nodes.iter().flatten() {
+            live_nodes += 1;
+            match node.node_type {
+                NodeType::Element => element_nodes += 1,
+                NodeType::Text => text_nodes += 1,
+                _ => {}
+            }
+            if let Some(text) = node.text_content.as_ref() {
+                if text.len() > 22 {
+                    text_heap += text.len();
+                }
+            }
+            if !node.attributes.is_shared() && node.attributes.len() > 2 {
+                attr_spill += node.attributes.len() * 8;
+            }
+            if node.class_list.len() > 2 {
+                class_spill += node.class_list.len() * 4;
+            }
+        }
+
+        let mut unique_inline = std::collections::HashSet::new();
+        let mut inline_decl_bytes = 0usize;
+        let mut unique_inline_bytes = 0usize;
+        for style in &self.styles {
+            let ptr = Arc::as_ptr(style) as usize;
+            if unique_inline.insert(ptr) {
+                unique_inline_bytes += std::mem::size_of::<crate::css_style::CSSStyleDeclaration>();
+                for (name, value) in &style.inline_declarations {
+                    inline_decl_bytes += name.capacity() + value.capacity();
+                }
+                inline_decl_bytes +=
+                    style.inline_declarations.capacity() * std::mem::size_of::<(String, String)>();
+            }
+        }
+
+        let computed = self.computed_style_cache.borrow();
+        let mut unique_computed = std::collections::HashSet::new();
+        let mut unique_computed_bytes = 0usize;
+        for cached in computed.values() {
+            let ptr = Arc::as_ptr(&cached.style) as usize;
+            if unique_computed.insert(ptr) {
+                unique_computed_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+            }
+            if let Some(inherited) = cached.inherited_style.as_ref() {
+                let ptr = Arc::as_ptr(inherited) as usize;
+                if unique_computed.insert(ptr) {
+                    unique_computed_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+                }
+            }
+        }
+
+        let memo = self.style_for_memo.borrow();
+        let mut unique_memo = std::collections::HashSet::new();
+        let mut unique_memo_bytes = 0usize;
+        for style in memo.styles.values() {
+            let ptr = Arc::as_ptr(style) as usize;
+            if unique_memo.insert(ptr) {
+                unique_memo_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+            }
+        }
+
+        let mpc = self.matched_properties_cache.borrow();
+        let mut mpc_slots = 0usize;
+        let mut unique_mpc = std::collections::HashSet::new();
+        let mut unique_mpc_bytes = 0usize;
+        let mut mpc_key_bytes = 0usize;
+        for (key, styles) in &mpc.styles {
+            mpc_slots += styles.len();
+            mpc_key_bytes += key.attributes.capacity() * 12
+                + key.matched.capacity() * 4
+                + key.inline.capacity() * std::mem::size_of::<(String, String)>();
+            for (name, value) in &key.inline {
+                mpc_key_bytes += name.capacity() + value.capacity();
+            }
+            for (style, inherited) in styles {
+                for shared in [style, inherited] {
+                    let ptr = Arc::as_ptr(shared) as usize;
+                    if unique_mpc.insert(ptr) {
+                        unique_mpc_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+                    }
+                }
+            }
+        }
+
+        let matched_rules = self.matched_rules_cache.borrow();
+        let mut matched_rule_bytes = vec_bytes(&matched_rules);
+        for entry in matched_rules.iter().flatten() {
+            matched_rule_bytes += entry.2.capacity() * 4;
+        }
+
+        let selector = self.selector_context_cache.borrow();
+        format!(
+            "nodes_cap={} live={} elements={} texts={} node_bytes={} text_heap={} attr_spill={} class_spill={} styles_cap={} unique_inline={} unique_inline_bytes={} inline_decl_bytes={} layout_rects={} scroll_offsets={} stamps={} page_strings={} computed_cache={} unique_computed={} unique_computed_bytes={} style_memo={} unique_memo={} unique_memo_bytes={} mpc_entries={} mpc_slots={} unique_mpc={} unique_mpc_bytes={} mpc_key_bytes={} matched_rules={} matched_rule_bytes={} selector_ctx={} extent={} sizeof_node={} sizeof_style={} sizeof_decl={}",
+            self.nodes.capacity(),
+            live_nodes,
+            element_nodes,
+            text_nodes,
+            vec_bytes(&self.nodes),
+            text_heap,
+            attr_spill,
+            class_spill,
+            self.styles.capacity(),
+            unique_inline.len(),
+            unique_inline_bytes,
+            inline_decl_bytes,
+            vec_bytes(&self.layout_rects.borrow()),
+            vec_bytes(&self.scroll_offsets),
+            vec_bytes(&self.style_revisions)
+                + vec_bytes(&self.text_stable_stamp)
+                + vec_bytes(&self.precise_stamp)
+                + vec_bytes(&self.escape_stamp)
+                + vec_bytes(&self.scope_stamp),
+            self.page_strings.capacity(),
+            computed.len(),
+            unique_computed.len(),
+            unique_computed_bytes,
+            memo.styles.len(),
+            unique_memo.len(),
+            unique_memo_bytes,
+            mpc.styles.len(),
+            mpc_slots,
+            unique_mpc.len(),
+            unique_mpc_bytes,
+            mpc_key_bytes,
+            matched_rules.len(),
+            matched_rule_bytes,
+            selector.entries.len(),
+            vec_bytes(&self.extent.borrow().dirty)
+                + vec_bytes(&self.extent.borrow().value)
+                + vec_bytes(&self.extent.borrow().descendants),
+            std::mem::size_of::<Option<DomNode>>(),
+            std::mem::size_of::<w3cos_std::style::Style>(),
+            std::mem::size_of::<crate::css_style::CSSStyleDeclaration>(),
+        )
     }
 
     /// Full W3C event dispatch with capturing and bubbling phases.
@@ -33270,4 +33483,133 @@ fn add_internal_markers(
             properties.insert(property.to_string(), value.to_string());
         }
     });
+}
+
+#[cfg(test)]
+mod intern_inline_style_tests {
+    use super::*;
+
+    #[test]
+    fn identical_inline_declarations_share_one_arc_until_mutated() {
+        let mut document = Document::new();
+        let first = document.create_element("div");
+        let second = document.create_element("div");
+        let third = document.create_element("div");
+        document.append_child(document.body().id, first.id);
+        document.append_child(document.body().id, second.id);
+        document.append_child(document.body().id, third.id);
+        document
+            .get_style_mut(first.id)
+            .set_property("height", "24px");
+        document
+            .get_style_mut(second.id)
+            .set_property("height", "24px");
+        document
+            .get_style_mut(third.id)
+            .set_property("height", "25px");
+
+        document.intern_shared_inline_styles();
+
+        assert!(Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[second.id.0 as usize]
+        ));
+        assert!(!Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[third.id.0 as usize]
+        ));
+
+        document
+            .get_style_mut(second.id)
+            .set_property("height", "26px");
+        assert_eq!(document.get_style(first.id).get_property("height"), "24px");
+        assert_eq!(document.get_style(second.id).get_property("height"), "26px");
+        assert!(!Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[second.id.0 as usize]
+        ));
+    }
+
+    #[test]
+    fn repeated_overflow_rows_keep_shared_computed_styles() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#list",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#list div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", "#eef3ff"),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        list.set_attribute(&mut document, "id", "list");
+        document.append_child(document.body().id, list.id);
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            let row = document.create_element("div");
+            document.append_child(list.id, row.id);
+            let text = document.create_text_node(&format!("Row {i}"));
+            document.append_child(row.id, text.id);
+            rows.push(row.id);
+        }
+        let computed: Vec<_> = rows
+            .iter()
+            .map(|id| document.computed_style_shared_for(*id))
+            .collect();
+        assert!(
+            computed
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
+            "computed cache should share equal row styles"
+        );
+        fn unique_styles(
+            node: &w3cos_std::Component,
+            unique: &mut std::collections::HashSet<usize>,
+        ) {
+            unique.insert(Arc::as_ptr(node.style.as_shared()) as usize);
+            for child in &node.children {
+                unique_styles(child, unique);
+            }
+        }
+        fn row_styles<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::style::Style>,
+        ) {
+            if matches!(node.style.display, w3cos_std::style::Display::Block)
+                && matches!(node.style.height, w3cos_std::style::Dimension::Px(h) if (h - 24.0).abs() < 0.01)
+            {
+                out.push(node.style.as_style());
+            }
+            for child in &node.children {
+                row_styles(child, out);
+            }
+        }
+        let tree = document.to_component_tree();
+        let mut unique = std::collections::HashSet::new();
+        unique_styles(&tree, &mut unique);
+        let mut styles = Vec::new();
+        row_styles(&tree, &mut styles);
+        crate::stylesheet::clear_rules();
+        assert_eq!(styles.len(), 8);
+        assert!(
+            styles.windows(2).all(|pair| std::ptr::eq(pair[0], pair[1])),
+            "lowered row styles should keep sharing one Arc"
+        );
+        assert!(
+            unique.len() <= 16,
+            "repeated overflow rows should not unique-clone every style, unique={}",
+            unique.len()
+        );
+    }
 }
