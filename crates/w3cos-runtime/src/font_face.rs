@@ -286,8 +286,11 @@ pub struct LoadedFont {
     pub family: String,
     pub weight: FontWeight,
     pub style: FontFaceStyle,
-    /// Canonical sfnt font bytes (TTF / OTF).
-    pub data: Arc<Vec<u8>>,
+    /// Canonical sfnt font bytes (TTF / OTF). Installed and `@font-face`
+    /// files are mapped read-only, so they stay in the shared page cache
+    /// instead of becoming private heap copies; decoded WOFF/WOFF2 and
+    /// in-memory sources own a `Vec<u8>`.
+    pub data: FontBytes,
     /// Whether this is a monospace font (detected from family name heuristic).
     pub is_monospace: bool,
     parsed: Option<Arc<fontdue::Font>>,
@@ -350,7 +353,7 @@ impl LoadedFont {
         self.skia_typeface
             .get_or_init(|| {
                 pinned_font_mgr().new_from_data(
-                    self.data.as_slice(),
+                    self.data.as_ref().as_ref(),
                     self.collection_index.map(|index| index as usize),
                 )
             })
@@ -706,18 +709,14 @@ impl FontRegistry {
     /// Register a font for a lifecycle owner.
     pub fn register_for_owner(&self, owner: u64, face: FontFace) -> Result<(), String> {
         clear_face_hit();
-        let data = match &face.src {
-            FontSource::Bytes(b) => normalize_font_bytes(b).map(Arc::new)?,
-            FontSource::Path(p) => {
-                let bytes =
-                    read_font_path(p).ok_or_else(|| format!("font load error {}", p.display()))?;
-                normalize_font_bytes(&bytes).map(Arc::new)?
-            }
+        let data: FontBytes = match &face.src {
+            FontSource::Bytes(b) => Arc::new(normalize_font_bytes(b)?),
+            FontSource::Path(p) => load_font_path_shared(p)
+                .ok_or_else(|| format!("font load error {}", p.display()))?,
             FontSource::Local(name) => {
                 // Try to resolve from common system font paths
-                let resolved = resolve_system_font(name);
-                match resolved {
-                    Some(bytes) => normalize_font_bytes(&bytes).map(Arc::new)?,
+                match resolve_system_font_shared(name) {
+                    Some(bytes) => bytes,
                     None => {
                         // Register as a placeholder — renderer will use fallback
                         Arc::new(Vec::new())
@@ -733,14 +732,14 @@ impl FontRegistry {
             .map(parse_unicode_ranges)
             .transpose()?
             .map(Arc::new);
-        let parsed = if data.is_empty() {
+        let parsed = if data.as_ref().as_ref().is_empty() {
             None
         } else {
             // Keep the registered `Arc<Vec<u8>>` instead of a private copy.
             cached_parsed_shared_font(&(Arc::clone(&data) as FontBytes))
         };
         let mut cache_hasher = DefaultHasher::new();
-        data.hash(&mut cache_hasher);
+        data.as_ref().as_ref().hash(&mut cache_hasher);
         face.family.hash(&mut cache_hasher);
         face.weight.hash(&mut cache_hasher);
         face.style.hash(&mut cache_hasher);
@@ -1503,6 +1502,32 @@ fn read_font_path(path: &std::path::Path) -> Option<Vec<u8>> {
     None
 }
 
+/// Largest decoded `@font-face` source accepted by [`normalize_font_bytes`].
+const MAX_DECODED_FONT_BYTES: usize = 64 * 1024 * 1024;
+
+fn is_woff_container(bytes: &[u8]) -> bool {
+    matches!(bytes.get(..4), Some(b"wOFF" | b"wOF2"))
+}
+
+/// Loads a `@font-face` `url()` file. A plain sfnt (TTF / OTF / TTC) file is
+/// mapped read-only instead of copied into the heap; WOFF/WOFF2 containers are
+/// decoded into an owned buffer. Falls back to [`read_font_path`] when the
+/// file cannot be mapped.
+fn load_font_path_shared(path: &std::path::Path) -> Option<FontBytes> {
+    if let Some(mapped) = system_fonts::map_font_file(path) {
+        let bytes: &[u8] = (*mapped).as_ref();
+        if !is_woff_container(bytes) {
+            return Some(mapped);
+        }
+        let decoded = normalize_font_bytes(bytes).ok()?;
+        return (decoded.len() <= MAX_DECODED_FONT_BYTES).then(|| Arc::new(decoded) as FontBytes);
+    }
+    let bytes = read_font_path(path)?;
+    normalize_font_bytes(&bytes)
+        .ok()
+        .map(|decoded| Arc::new(decoded) as FontBytes)
+}
+
 /// Try to load a system font by name from the installed font database, then
 /// common OS font directories.
 static SYSTEM_FONT_BYTES: std::sync::Mutex<Option<HashMap<String, Arc<Vec<u8>>>>> =
@@ -1525,6 +1550,37 @@ fn resolve_system_font(name: &str) -> Option<Vec<u8>> {
         .get_or_insert_with(HashMap::new)
         .insert(key, Arc::new(bytes.clone()));
     Some(bytes)
+}
+
+/// [`resolve_system_font`] for `@font-face` `local()` registration: an
+/// installed sfnt file is mapped read-only (shared page cache) rather than
+/// copied to the heap. WOFF/WOFF2 and the directory-scan fallbacks keep the
+/// owned, normalized bytes.
+fn resolve_system_font_shared(name: &str) -> Option<FontBytes> {
+    {
+        let database = system_fonts::database();
+        if let Some(id) = database.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            ..fontdb::Query::default()
+        }) {
+            if let Some(mapped) = system_fonts::map_face_file(&database, id)
+                && !is_woff_container((*mapped).as_ref())
+            {
+                return Some(mapped);
+            }
+            if let Some(bytes) = database.with_face_data(id, |data, _index| data.to_vec())
+                && !bytes.is_empty()
+            {
+                return normalize_font_bytes(&bytes)
+                    .ok()
+                    .map(|decoded| Arc::new(decoded) as FontBytes);
+            }
+        }
+    }
+    let bytes = resolve_system_font(name)?;
+    normalize_font_bytes(&bytes)
+        .ok()
+        .map(|decoded| Arc::new(decoded) as FontBytes)
 }
 
 fn resolve_system_font_uncached(name: &str) -> Option<Vec<u8>> {
@@ -2346,7 +2402,8 @@ mod tests {
                 .resolve("OwnerScoped", FontWeight::NORMAL, FontFaceStyle::Normal)
                 .unwrap()
                 .data
-                .as_slice(),
+                .as_ref()
+                .as_ref(),
             &[2]
         );
         registry.clear_owner(2);
@@ -2355,7 +2412,8 @@ mod tests {
                 .resolve("OwnerScoped", FontWeight::NORMAL, FontFaceStyle::Normal)
                 .unwrap()
                 .data
-                .as_slice(),
+                .as_ref()
+                .as_ref(),
             &[1]
         );
     }
@@ -2532,7 +2590,7 @@ impl FontTally {
         {
             return;
         }
-        let data: &[u8] = (**data).as_ref();
+        let data: &[u8] = data.as_ref().as_ref();
         self.stats.blobs += 1;
         self.stats.blob_bytes += data.len();
         // Length plus head and tail is enough to tell distinct fonts apart
