@@ -856,7 +856,7 @@ impl PropertyStore {
         let (shape, slots) = buf.into_parts();
         let mut entries = Vec::with_capacity(slots.len() + 1);
         for (key, value) in shape.keys().iter().zip(slots) {
-            entries.push((key.to_js_string(), value));
+            entries.push((JsString::intern(key.as_str()), value));
         }
         let dict = Self::dict(Box::new(DictStore::from_entries(
             entries,
@@ -901,15 +901,53 @@ impl Clone for PropertyStore {
 /// hashbrown's load factor. The index only holds `u32` positions, so a
 /// large dictionary costs about 32 bytes per entry plus about 5 per index
 /// bucket.
-#[derive(Clone)]
-struct DictStore {
-    entries: Vec<(JsString, Value)>,
-    /// Positions into `entries`, hashed by key. Boxed on demand only once
-    /// `entries.len() > DICT_LINEAR` so small dictionaries pay one pointer
-    /// instead of an inline `HashTable` header.
-    index: Option<Box<hashbrown::HashTable<u32>>>,
-    has_index_key: bool,
+/// Compact 16-byte dictionary entry: an interned page-string `(handle, epoch)`
+/// key plus an 8-byte NaN-boxed `Immediate` value (half the 32 bytes of
+/// `(JsString, Value)`). Owns one arena reference for `value` when it is a
+/// page-arena handle; released by [`DictStore::drop`].
+#[derive(Copy, Clone)]
+struct CompactDictEntry {
+    handle: u32,
+    epoch: u32,
+    value: Immediate,
 }
+
+const _: () = assert!(std::mem::size_of::<CompactDictEntry>() == 16);
+
+impl CompactDictEntry {
+    #[inline]
+    fn key_str(&self) -> &str {
+        crate::page_arena::str_at(self.handle, self.epoch)
+    }
+}
+
+const DICT_FLAG_WIDE: u32 = 1 << 31;
+const DICT_FLAG_INDEX_KEY: u32 = 1 << 30;
+const DICT_CAP_MASK: u32 = (1 << 30) - 1;
+
+#[inline]
+fn vec_to_raw<T>(vec: Vec<T>) -> (std::ptr::NonNull<u8>, u32, u32) {
+    let mut vec = std::mem::ManuallyDrop::new(vec);
+    let len = u32::try_from(vec.len()).expect("DictStore len overflow");
+    let cap = u32::try_from(vec.capacity()).expect("DictStore cap overflow");
+    debug_assert!(cap <= DICT_CAP_MASK);
+    let ptr = std::ptr::NonNull::new(vec.as_mut_ptr().cast::<u8>()).expect("Vec ptr non-null");
+    (ptr, len, cap)
+}
+
+/// Compact 24-byte dictionary header (down from 40B) storing entries as either
+/// 16-byte `CompactDictEntry` or 32-byte `(JsString, Value)` in one raw `Vec`.
+struct DictStore {
+    ptr: std::ptr::NonNull<u8>,
+    /// Positions into `entries`, hashed by key. Boxed on demand only once
+    /// `len > DICT_LINEAR` so small dictionaries pay one pointer instead of an
+    /// inline `HashTable` header.
+    index: Option<Box<hashbrown::HashTable<u32>>>,
+    len: u32,
+    cap_flags: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DictStore>() == 24);
 
 /// Dictionaries with at most this many entries have no hash index.
 const DICT_LINEAR: usize = 8;
@@ -920,86 +958,364 @@ fn key_hash(key: &str) -> u64 {
     rustc_hash::FxBuildHasher.hash_one(key)
 }
 
+impl Drop for DictStore {
+    fn drop(&mut self) {
+        let len = self.len as usize;
+        let cap = (self.cap_flags & DICT_CAP_MASK) as usize;
+        if self.is_wide() {
+            // Safety: allocated from Vec<(JsString, Value)>.
+            drop(unsafe {
+                Vec::from_raw_parts(self.ptr.as_ptr().cast::<(JsString, Value)>(), len, cap)
+            });
+        } else {
+            // Safety: allocated from Vec<CompactDictEntry>.
+            let mut vec = unsafe {
+                Vec::from_raw_parts(self.ptr.as_ptr().cast::<CompactDictEntry>(), len, cap)
+            };
+            for entry in vec.drain(..) {
+                drop(Value::Imm(entry.value));
+            }
+        }
+    }
+}
+
+impl Clone for DictStore {
+    fn clone(&self) -> Self {
+        if self.is_wide() {
+            let wide = self.wide_slice().to_vec();
+            let (ptr, len, cap) = vec_to_raw(wide);
+            Self {
+                ptr,
+                index: self.index.clone(),
+                len,
+                cap_flags: cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY),
+            }
+        } else {
+            let src = self.compact_slice();
+            let mut out = Vec::with_capacity(src.len());
+            for entry in src {
+                let v = entry.value.clone_value();
+                std::mem::forget(v);
+                out.push(*entry);
+            }
+            let (ptr, len, cap) = vec_to_raw(out);
+            Self {
+                ptr,
+                index: self.index.clone(),
+                len,
+                cap_flags: cap | (self.cap_flags & DICT_FLAG_INDEX_KEY),
+            }
+        }
+    }
+}
+
 impl DictStore {
+    #[inline]
+    fn is_wide(&self) -> bool {
+        (self.cap_flags & DICT_FLAG_WIDE) != 0
+    }
+
+    #[inline]
+    fn has_index_key(&self) -> bool {
+        (self.cap_flags & DICT_FLAG_INDEX_KEY) != 0
+    }
+
+    #[inline]
+    fn set_has_index_key(&mut self) {
+        self.cap_flags |= DICT_FLAG_INDEX_KEY;
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        (self.cap_flags & DICT_CAP_MASK) as usize
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn compact_slice(&self) -> &[CompactDictEntry] {
+        debug_assert!(!self.is_wide());
+        unsafe {
+            std::slice::from_raw_parts(
+                self.ptr.as_ptr().cast::<CompactDictEntry>(),
+                self.len as usize,
+            )
+        }
+    }
+
+    #[inline]
+    fn compact_slice_mut(&mut self) -> &mut [CompactDictEntry] {
+        debug_assert!(!self.is_wide());
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr.as_ptr().cast::<CompactDictEntry>(),
+                self.len as usize,
+            )
+        }
+    }
+
+    #[inline]
+    fn wide_slice(&self) -> &[(JsString, Value)] {
+        debug_assert!(self.is_wide());
+        unsafe {
+            std::slice::from_raw_parts(
+                self.ptr.as_ptr().cast::<(JsString, Value)>(),
+                self.len as usize,
+            )
+        }
+    }
+
+    #[inline]
+    fn wide_slice_mut(&mut self) -> &mut [(JsString, Value)] {
+        debug_assert!(self.is_wide());
+        unsafe {
+            std::slice::from_raw_parts_mut(
+                self.ptr.as_ptr().cast::<(JsString, Value)>(),
+                self.len as usize,
+            )
+        }
+    }
+
+    #[inline]
+    fn key_str(&self, index: usize) -> &str {
+        if self.is_wide() {
+            self.wide_slice()[index].0.as_str()
+        } else {
+            self.compact_slice()[index].key_str()
+        }
+    }
+
     fn from_entries(entries: Vec<(JsString, Value)>, has_index_key: bool) -> Self {
-        let mut dict = Self {
-            entries,
-            index: None,
-            has_index_key,
+        let idx_flag = if has_index_key {
+            DICT_FLAG_INDEX_KEY
+        } else {
+            0
         };
-        if dict.entries.len() > DICT_LINEAR {
+        let all_compact = entries
+            .iter()
+            .all(|(k, v)| k.page_parts().is_some() && v.as_immediate().is_some());
+        let (ptr, len, cap, wide_flag) = if all_compact {
+            let mut compact = Vec::with_capacity(entries.len());
+            for (k, v) in entries {
+                let (handle, epoch) = k.page_parts().expect("checked interned");
+                let value = v.try_into_immediate().ok().expect("checked immediate");
+                compact.push(CompactDictEntry {
+                    handle,
+                    epoch,
+                    value,
+                });
+            }
+            let (p, l, c) = vec_to_raw(compact);
+            (p, l, c, 0)
+        } else {
+            let (p, l, c) = vec_to_raw(entries);
+            (p, l, c, DICT_FLAG_WIDE)
+        };
+        let mut dict = Self {
+            ptr,
+            index: None,
+            len,
+            cap_flags: cap | wide_flag | idx_flag,
+        };
+        if dict.len() > DICT_LINEAR {
             dict.rebuild_index();
         }
         dict
     }
 
-    #[inline]
-    fn len(&self) -> usize {
-        self.entries.len()
+    #[cold]
+    #[inline(never)]
+    fn widen(&mut self) {
+        if self.is_wide() {
+            return;
+        }
+        let compact = unsafe {
+            Vec::from_raw_parts(
+                self.ptr.as_ptr().cast::<CompactDictEntry>(),
+                self.len as usize,
+                self.cap(),
+            )
+        };
+        let mut wide = Vec::with_capacity(compact.len());
+        for entry in compact {
+            wide.push((
+                JsString::from_page_parts(entry.handle, entry.epoch),
+                Value::Imm(entry.value),
+            ));
+        }
+        let (ptr, len, cap) = vec_to_raw(wide);
+        self.ptr = ptr;
+        self.len = len;
+        self.cap_flags = cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY);
     }
 
     fn rebuild_index(&mut self) {
-        let Self { entries, index, .. } = self;
-        let table = index.get_or_insert_with(|| Box::new(hashbrown::HashTable::new()));
+        let len = self.len();
+        let mut table = self
+            .index
+            .take()
+            .unwrap_or_else(|| Box::new(hashbrown::HashTable::new()));
         table.clear();
-        table.reserve(entries.len(), |&i| key_hash(entries[i as usize].0.as_str()));
-        for (i, (key, _)) in entries.iter().enumerate() {
-            table.insert_unique(key_hash(key.as_str()), i as u32, |&j| {
-                key_hash(entries[j as usize].0.as_str())
-            });
+        table.reserve(len, |&i| key_hash(self.key_str(i as usize)));
+        for i in 0..len {
+            let hash = key_hash(self.key_str(i));
+            table.insert_unique(hash, i as u32, |&j| key_hash(self.key_str(j as usize)));
         }
+        self.index = Some(table);
     }
 
     #[inline]
     fn position(&self, key: &str) -> Option<usize> {
         let Some(index) = self.index.as_deref() else {
-            return self.entries.iter().position(|(k, _)| k.as_str() == key);
+            return if self.is_wide() {
+                self.wide_slice()
+                    .iter()
+                    .position(|(k, _)| k.as_str() == key)
+            } else {
+                self.compact_slice().iter().position(|e| e.key_str() == key)
+            };
         };
         index
-            .find(key_hash(key), |&i| {
-                self.entries[i as usize].0.as_str() == key
-            })
+            .find(key_hash(key), |&i| self.key_str(i as usize) == key)
             .map(|&i| i as usize)
     }
 
     #[inline]
-    fn get(&self, key: &str) -> Option<&Value> {
+    fn get(&self, key: &str) -> Option<Value> {
         let i = self.position(key)?;
-        Some(&self.entries[i].1)
+        Some(if self.is_wide() {
+            self.wide_slice()[i].1.clone()
+        } else {
+            self.compact_slice()[i].value.clone_value()
+        })
     }
 
     #[inline]
-    fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
-        let i = self.position(key)?;
-        Some(&mut self.entries[i].1)
+    fn replace(&mut self, key: &str, value: Value) -> Result<Value, Value> {
+        let Some(i) = self.position(key) else {
+            return Err(value);
+        };
+        if self.is_wide() {
+            return Ok(std::mem::replace(&mut self.wide_slice_mut()[i].1, value));
+        }
+        match value.try_into_immediate() {
+            Ok(imm) => {
+                let prev = std::mem::replace(&mut self.compact_slice_mut()[i].value, imm);
+                Ok(Value::Imm(prev))
+            }
+            Err(value) => {
+                self.widen();
+                Ok(std::mem::replace(&mut self.wide_slice_mut()[i].1, value))
+            }
+        }
     }
 
     /// Append a key known to be absent.
     fn push(&mut self, key: JsString, value: Value) {
-        let i = self.entries.len();
-        let cap = self.entries.capacity();
-        if i == cap {
-            // Exact for 1..=4 (small objects that fell back to dictionary
-            // mode after MAX_SHAPES), then ~1.5x to curb Vec doubling slack.
-            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
-            self.entries.reserve_exact(extra);
-        }
+        let i = self.len();
         let hash = key_hash(key.as_str());
-        self.entries.push((key, value));
-        if let Some(index) = self.index.as_deref_mut() {
-            let entries = &self.entries;
-            index.insert_unique(hash, i as u32, |&j| {
-                key_hash(entries[j as usize].0.as_str())
-            });
-        } else if self.entries.len() > DICT_LINEAR {
+        if !self.is_wide() {
+            if let Some((handle, epoch)) = key.page_parts() {
+                match value.try_into_immediate() {
+                    Ok(imm) => {
+                        let mut v = unsafe {
+                            Vec::from_raw_parts(
+                                self.ptr.as_ptr().cast::<CompactDictEntry>(),
+                                self.len as usize,
+                                self.cap(),
+                            )
+                        };
+                        let cap = v.capacity();
+                        if v.len() == cap {
+                            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
+                            v.reserve_exact(extra);
+                        }
+                        v.push(CompactDictEntry {
+                            handle,
+                            epoch,
+                            value: imm,
+                        });
+                        let (ptr, len, new_cap) = vec_to_raw(v);
+                        self.ptr = ptr;
+                        self.len = len;
+                        self.cap_flags = new_cap | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+                    }
+                    Err(value) => {
+                        self.widen();
+                        self.push_wide(key, value);
+                    }
+                }
+            } else {
+                self.widen();
+                self.push_wide(key, value);
+            }
+        } else {
+            self.push_wide(key, value);
+        }
+        if let Some(mut table) = self.index.take() {
+            table.insert_unique(hash, i as u32, |&j| key_hash(self.key_str(j as usize)));
+            self.index = Some(table);
+        } else if self.len() > DICT_LINEAR {
             self.rebuild_index();
         }
     }
 
+    fn push_wide(&mut self, key: JsString, value: Value) {
+        debug_assert!(self.is_wide());
+        let mut v = unsafe {
+            Vec::from_raw_parts(
+                self.ptr.as_ptr().cast::<(JsString, Value)>(),
+                self.len as usize,
+                self.cap(),
+            )
+        };
+        let cap = v.capacity();
+        if v.len() == cap {
+            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
+            v.reserve_exact(extra);
+        }
+        v.push((key, value));
+        let (ptr, len, new_cap) = vec_to_raw(v);
+        self.ptr = ptr;
+        self.len = len;
+        self.cap_flags = new_cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+    }
+
     fn remove(&mut self, key: &str) -> Option<Value> {
         let pos = self.position(key)?;
-        let (_, value) = self.entries.remove(pos);
-        if self.entries.len() <= DICT_LINEAR {
+        let value = if self.is_wide() {
+            let mut v = unsafe {
+                Vec::from_raw_parts(
+                    self.ptr.as_ptr().cast::<(JsString, Value)>(),
+                    self.len as usize,
+                    self.cap(),
+                )
+            };
+            let val = v.remove(pos).1;
+            let (ptr, len, new_cap) = vec_to_raw(v);
+            self.ptr = ptr;
+            self.len = len;
+            self.cap_flags = new_cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+            val
+        } else {
+            let mut v = unsafe {
+                Vec::from_raw_parts(
+                    self.ptr.as_ptr().cast::<CompactDictEntry>(),
+                    self.len as usize,
+                    self.cap(),
+                )
+            };
+            let val = Value::Imm(v.remove(pos).value);
+            let (ptr, len, new_cap) = vec_to_raw(v);
+            self.ptr = ptr;
+            self.len = len;
+            self.cap_flags = new_cap | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+            val
+        };
+        if self.len() <= DICT_LINEAR {
             self.index = None;
         } else if let Some(index) = self.index.as_deref_mut() {
             let pos = pos as u32;
@@ -1024,12 +1340,13 @@ impl DictStore {
                     .saturating_mul(std::mem::size_of::<u32>() + 1),
             )
         });
+        let entry_size = if self.is_wide() {
+            std::mem::size_of::<(JsString, Value)>()
+        } else {
+            std::mem::size_of::<CompactDictEntry>()
+        };
         std::mem::size_of::<Self>()
-            .saturating_add(
-                self.entries
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(JsString, Value)>()),
-            )
+            .saturating_add(self.cap().saturating_mul(entry_size))
             .saturating_add(index_bytes)
     }
 }
@@ -1241,7 +1558,7 @@ impl PropertyMap {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => None,
             Some(StoreRef::Shaped(buf)) => buf.shape().lookup(key).and_then(|i| buf.get_slot(i)),
-            Some(StoreRef::Dict(dict)) => dict.get(key).cloned(),
+            Some(StoreRef::Dict(dict)) => dict.get(key),
         }
     }
 
@@ -1255,10 +1572,7 @@ impl PropertyMap {
                 };
                 buf.replace_slot(i, value).map(|(old, _)| old)
             }
-            Some(StoreMut::Dict(dict)) => match dict.get_mut(key) {
-                Some(slot) => Ok(std::mem::replace(slot, value)),
-                None => Err(value),
-            },
+            Some(StoreMut::Dict(dict)) => dict.replace(key, value),
         }
     }
 
@@ -1343,7 +1657,9 @@ impl PropertyMap {
             unreachable!("dictionary after make_dictionary");
         };
         let key = interned.unwrap_or_else(|| JsString::intern(key));
-        dict.has_index_key |= is_index_key(key.as_str());
+        if is_index_key(key.as_str()) {
+            dict.set_has_index_key();
+        }
         dict.push(key, value);
     }
 
@@ -1383,8 +1699,12 @@ impl PropertyMap {
                     buf.shape().has_index_key(),
                 ),
                 Some(StoreRef::Dict(dict)) => (
-                    PropertyMapKeys::Entries(dict.entries.iter()),
-                    dict.has_index_key,
+                    if dict.is_wide() {
+                        PropertyMapKeys::Entries(dict.wide_slice().iter())
+                    } else {
+                        PropertyMapKeys::CompactEntries(dict.compact_slice().iter())
+                    },
+                    dict.has_index_key(),
                 ),
             };
         if !has_index {
@@ -1419,7 +1739,13 @@ impl PropertyMap {
         match self.inner.as_ref().map(PropertyStore::view) {
             None => false,
             Some(StoreRef::Shaped(buf)) => buf.shape().keys().iter().any(|key| f(key.as_str())),
-            Some(StoreRef::Dict(dict)) => dict.entries.iter().any(|(key, _)| f(key.as_str())),
+            Some(StoreRef::Dict(dict)) => {
+                if dict.is_wide() {
+                    dict.wide_slice().iter().any(|(key, _)| f(key.as_str()))
+                } else {
+                    dict.compact_slice().iter().any(|entry| f(entry.key_str()))
+                }
+            }
         }
     }
 }
@@ -1432,6 +1758,7 @@ impl Default for PropertyMap {
 
 pub(crate) enum PropertyMapKeys<'a> {
     Plain(std::slice::Iter<'a, SharedKey>),
+    CompactEntries(std::slice::Iter<'a, CompactDictEntry>),
     Entries(std::slice::Iter<'a, (JsString, Value)>),
     Ordered(std::vec::IntoIter<&'a str>),
 }
@@ -1443,6 +1770,7 @@ impl<'a> Iterator for PropertyMapKeys<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             PropertyMapKeys::Plain(iter) => iter.next().map(SharedKey::as_str),
+            PropertyMapKeys::CompactEntries(iter) => iter.next().map(CompactDictEntry::key_str),
             PropertyMapKeys::Entries(iter) => iter.next().map(|(key, _)| key.as_str()),
             PropertyMapKeys::Ordered(iter) => iter.next(),
         }
@@ -1953,5 +2281,38 @@ mod tests {
         assert_eq!(one.remove("only").map(|v| v.to_number()), Some(7.0));
         assert!(one.is_empty());
         assert_eq!(one.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn dict_store_stays_compact_and_widens_lazily() {
+        assert_eq!(std::mem::size_of::<DictStore>(), 24);
+        assert_eq!(std::mem::size_of::<CompactDictEntry>(), 16);
+        let mut map = PropertyMap::new();
+        for i in 0..12 {
+            map.insert_str(&format!("dk_{i}"), Value::Number(i as f64));
+        }
+        // Force dictionary mode via delete.
+        assert_eq!(map.remove("dk_0").map(|v| v.to_number()), Some(0.0));
+        assert!(map.is_dictionary());
+        let Some(StoreRef::Dict(dict)) = map.inner.as_ref().map(PropertyStore::view) else {
+            panic!("expected dictionary store");
+        };
+        assert!(
+            !dict.is_wide(),
+            "interned keys + immediate values stay compact"
+        );
+        let copy = map.clone();
+        assert_eq!(copy.get("dk_11").map(|v| v.to_number()), Some(11.0));
+        // Insert a non-immediate host string value -> lazily widens without losing entries.
+        map.insert_str("host", Value::String(JsString::heap("outliving")));
+        let Some(StoreRef::Dict(dict)) = map.inner.as_ref().map(PropertyStore::view) else {
+            panic!("expected dictionary store");
+        };
+        assert!(dict.is_wide());
+        assert_eq!(
+            map.get("host").map(|v| v.to_js_string()),
+            Some("outliving".to_string())
+        );
+        assert_eq!(map.get("dk_5").map(|v| v.to_number()), Some(5.0));
     }
 }
