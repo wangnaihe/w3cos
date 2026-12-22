@@ -4449,9 +4449,10 @@ impl Value {
             (this, "bind") if this.is_function() => {
                 let target = self.clone();
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-                let bound_args: Vec<Value> = args.into_iter().skip(1).collect();
+                let bound_args: Box<[Value]> = args.into_iter().skip(1).collect();
                 return Value::function(move |_, call_args| {
-                    let mut combined = bound_args.clone();
+                    let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
+                    combined.extend(bound_args.iter().cloned());
                     combined.extend(call_args);
                     target.call(this_arg.clone(), combined)
                 });
