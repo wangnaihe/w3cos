@@ -10204,7 +10204,145 @@ pub(crate) fn measure_skia_cssom_fragment_advances(
     measure_skia_fragment_advances(fragments, style, true)
 }
 
+fn fragment_advances_cursor_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_FRAGMENT_ADVANCES_CURSOR")
+            .ok()
+            .as_deref()
+        {
+            Some("1" | "true") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        }
+    })
+}
+
 fn measure_skia_fragment_advances(
+    fragments: &[&str],
+    style: &Style,
+    assign_crossing_cluster_to_start: bool,
+) -> Option<Vec<f32>> {
+    match fragment_advances_cursor_mode() {
+        0 => measure_skia_fragment_advances_baseline(
+            fragments,
+            style,
+            assign_crossing_cluster_to_start,
+        ),
+        1 => {
+            measure_skia_fragment_advances_fast(fragments, style, assign_crossing_cluster_to_start)
+        }
+        _ => {
+            let fast = measure_skia_fragment_advances_fast(
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+            );
+            let base = measure_skia_fragment_advances_baseline(
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+            );
+            w3cos_dom::verify_hit!("W3COS_FRAGMENT_ADVANCES_CURSOR");
+            let same = match (&fast, &base) {
+                (Some(a), Some(b)) => {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b.iter())
+                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                eprintln!(
+                    "[fragment-advances-cursor-verify] mismatch fast={fast:?} base={base:?} fragments={fragments:?}"
+                );
+                return base;
+            }
+            fast
+        }
+    }
+}
+
+fn measure_skia_fragment_advances_fast(
+    fragments: &[&str],
+    style: &Style,
+    assign_crossing_cluster_to_start: bool,
+) -> Option<Vec<f32>> {
+    if fragments.is_empty() || style_uses_ahem(style) {
+        return None;
+    }
+    let text = fragments.concat();
+    if text_layout::font_render_text_for_style(&text, style).as_ref() != text {
+        return None;
+    }
+    let registered = registered_typeface_covering(style, &text);
+    let generic = generic_serif_typeface(style);
+    INTRINSIC_PRIMARY_TYPEFACE.with(|intrinsic| {
+        let primary = registered
+            .as_ref()
+            .map(|(_, face)| face)
+            .or(generic.as_ref())
+            .unwrap_or(intrinsic);
+        let frag_count = fragments.len();
+        let mut advances = vec![0.0; frag_count];
+        let mut run_offset = 0usize;
+        let mut frag = 0usize;
+        let mut frag_end = fragments[0].len();
+        let mut prev_pos = 0usize;
+        for run in css_font_runs(&text, primary, style) {
+            let shaped = crate::skia_text_run::shape_visual_run_with_clusters(
+                run.text,
+                &run.typeface,
+                style,
+            )?;
+            let clusters = shaped.clusters.as_slice();
+            if clusters.first()?.0 != 0 {
+                return None;
+            }
+            if run_offset < prev_pos {
+                frag = 0;
+                frag_end = fragments[0].len();
+            }
+            let run_len = run.text.len();
+            for (index, &(start, advance)) in clusters.iter().enumerate() {
+                let end = match clusters.get(index + 1) {
+                    Some(&(next_start, _)) => {
+                        if start >= next_start {
+                            return None;
+                        }
+                        next_start
+                    }
+                    None => run_len,
+                };
+                let pos = run_offset + start;
+                if frag_end <= pos {
+                    while frag < frag_count && frag_end <= pos {
+                        frag += 1;
+                        if frag < frag_count {
+                            frag_end += fragments[frag].len();
+                        }
+                    }
+                    if frag >= frag_count {
+                        return None;
+                    }
+                }
+                if (!assign_crossing_cluster_to_start && run_offset + end > frag_end)
+                    || !advance.is_finite()
+                {
+                    return None;
+                }
+                advances[frag] += advance;
+                prev_pos = pos;
+            }
+            run_offset += run_len;
+        }
+        (run_offset == text.len() && advances.iter().all(|width| *width >= 0.0)).then_some(advances)
+    })
+}
+
+fn measure_skia_fragment_advances_baseline(
     fragments: &[&str],
     style: &Style,
     assign_crossing_cluster_to_start: bool,
