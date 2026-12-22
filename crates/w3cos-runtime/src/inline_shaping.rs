@@ -1026,7 +1026,8 @@ fn share_unit_decoration(group: &[Unit], fragments: &mut [Fragment], artifact: &
     }
 }
 
-/// `W3COS_CLUSTER_ORIGINS_VEC` (default off; `1` / `true` on): `shape_group`
+/// `W3COS_CLUSTER_ORIGINS_VEC` (default on; `0` / `false` off; `verify` as
+/// described below): `shape_group`
 /// and `shape_unit_group` map each shaped cluster to the logical cursor
 /// before it. They built a SipHash `HashMap<usize, f64>` per font run for
 /// that. With this switch on they keep the (cluster, origin) pairs in a Vec
@@ -1039,9 +1040,9 @@ fn cluster_origins_vec_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_CLUSTER_ORIGINS_VEC").ok().as_deref() {
-            Some("1" | "true") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
