@@ -5844,7 +5844,7 @@ fn layout_lines_uncached(
 /// spaces are the only opportunities (Latin-1 without other soft-wrap
 /// characters), the widest segment between crate::line_break opportunities
 /// otherwise, the whole text for nowrap / pre.
-/// `W3COS_TEXT_MINMAX_BATCH` (default off; `1` / `true` on; `verify` checks
+/// `W3COS_TEXT_MINMAX_BATCH` (default on; `0` / `false` off; `verify` checks
 /// bit-for-bit equality against baseline and increments `verify-hit`):
 /// hoists style-invariant key/cache setup out of `text_min_max`'s per-word
 /// loop via `text_intrinsic_single_run_max_widths` and uses a single-pass
@@ -5853,9 +5853,9 @@ fn text_minmax_batch_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_TEXT_MINMAX_BATCH").ok().as_deref() {
-            Some("1" | "true") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
