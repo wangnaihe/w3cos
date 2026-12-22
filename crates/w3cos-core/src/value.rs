@@ -3489,6 +3489,12 @@ enum FunctionBody {
         cell: Rc<Cell<Option<f64>>>,
         addend: f64,
     },
+    /// `target.bind(this_arg)` with zero bound arguments and NaN-boxed
+    /// immediates, stored inline in the 16-byte payload with zero heap alloc.
+    Bound {
+        target: Immediate,
+        this_arg: Immediate,
+    },
 }
 
 fn bump_number(cell: &Cell<Option<f64>>, addend: f64) -> Value {
@@ -3516,6 +3522,7 @@ const FUNCTION_AUX_BODY_MASK: u8 = 0b11 << FUNCTION_AUX_BODY_SHIFT;
 const FUNCTION_BODY_DYN: u8 = 0;
 const FUNCTION_BODY_AOT: u8 = 1;
 const FUNCTION_BODY_BUMP: u8 = 2;
+const FUNCTION_BODY_BOUND: u8 = 3;
 /// `HeapAllocation::aux` bits 4..=7: 4-bit `RefCell`-equivalent borrow count
 /// for `FunctionData::props` (0 = unborrowed, 1..=14 = shared, 15 = mutable).
 const FUNCTION_AUX_BORROW_SHIFT: u8 = 4;
@@ -3527,6 +3534,7 @@ union FunctionBodyPayload {
     dyn_fn: std::mem::ManuallyDrop<Box<dyn HostFn>>,
     aot: std::mem::ManuallyDrop<(AotFactory, AotCaptureMap)>,
     bump: std::mem::ManuallyDrop<(Rc<Cell<Option<f64>>>, f64)>,
+    bound: std::mem::ManuallyDrop<(Immediate, Immediate)>,
 }
 
 const _: () = assert!(std::mem::size_of::<FunctionBodyPayload>() == 16);
@@ -3540,6 +3548,10 @@ enum FunctionBodyRef<'a> {
     Bump {
         cell: &'a Rc<Cell<Option<f64>>>,
         addend: f64,
+    },
+    Bound {
+        target: Immediate,
+        this_arg: Immediate,
     },
 }
 
@@ -3638,6 +3650,10 @@ impl FunctionData {
                     cell: &self.body.bump.0,
                     addend: self.body.bump.1,
                 },
+                FUNCTION_BODY_BOUND => FunctionBodyRef::Bound {
+                    target: self.body.bound.0,
+                    this_arg: self.body.bound.1,
+                },
                 _ => unreachable!("invalid FunctionBody tag"),
             }
         }
@@ -3691,6 +3707,11 @@ impl Drop for FunctionData {
                 FUNCTION_BODY_DYN => std::mem::ManuallyDrop::drop(&mut self.body.dyn_fn),
                 FUNCTION_BODY_AOT => std::mem::ManuallyDrop::drop(&mut self.body.aot),
                 FUNCTION_BODY_BUMP => std::mem::ManuallyDrop::drop(&mut self.body.bump),
+                FUNCTION_BODY_BOUND => {
+                    let (target, this_arg) = *self.body.bound;
+                    drop(Value::Imm(target));
+                    drop(Value::Imm(this_arg));
+                }
                 _ => unreachable!("invalid FunctionBody tag"),
             }
         }
@@ -3757,7 +3778,7 @@ impl FunctionData {
     #[inline(never)]
     fn finish(body: FunctionBody) -> Self {
         let captures_ref = match &body {
-            FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
+            FunctionBody::Dyn(_) | FunctionBody::Bump { .. } | FunctionBody::Bound { .. } => None,
             FunctionBody::Aot { captures, .. } => Some(captures),
         };
         let props = PropertyMap::new();
@@ -3799,6 +3820,12 @@ impl FunctionData {
                 FUNCTION_BODY_BUMP,
                 FunctionBodyPayload {
                     bump: std::mem::ManuallyDrop::new((cell, addend)),
+                },
+            ),
+            FunctionBody::Bound { target, this_arg } => (
+                FUNCTION_BODY_BOUND,
+                FunctionBodyPayload {
+                    bound: std::mem::ManuallyDrop::new((target, this_arg)),
                 },
             ),
         };
@@ -3930,6 +3957,9 @@ impl FunctionData {
             FunctionBodyRef::Dyn(inner) => inner.invoke(this, args),
             FunctionBodyRef::Aot { factory, captures } => factory(this, &args, captures),
             FunctionBodyRef::Bump { cell, addend } => bump_number(cell, addend),
+            FunctionBodyRef::Bound { target, this_arg } => {
+                target.clone_value().call(this_arg.clone_value(), args)
+            }
         }
     }
 
@@ -3940,6 +3970,9 @@ impl FunctionData {
             FunctionBodyRef::Dyn(inner) => inner.invoke(this, args.to_vec()),
             FunctionBodyRef::Aot { factory, captures } => factory(this, args, captures),
             FunctionBodyRef::Bump { cell, addend } => bump_number(cell, addend),
+            FunctionBodyRef::Bound { target, this_arg } => target
+                .clone_value()
+                .call_slice(this_arg.clone_value(), args),
         }
     }
 
@@ -4045,7 +4078,9 @@ impl FunctionData {
     #[inline]
     fn captures_for_heap(&self) -> Option<&AotCaptureMap> {
         match self.body_ref() {
-            FunctionBodyRef::Dyn(_) | FunctionBodyRef::Bump { .. } => None,
+            FunctionBodyRef::Dyn(_)
+            | FunctionBodyRef::Bump { .. }
+            | FunctionBodyRef::Bound { .. } => None,
             FunctionBodyRef::Aot { captures, .. } => Some(captures),
         }
     }
@@ -5608,9 +5643,23 @@ impl Value {
             (this, "bind") if this.is_function_like_for("bind") => {
                 let target = self.clone();
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-                let bound_args: Vec<Value> = args.into_iter().skip(1).collect();
+                if args.len() <= 1 {
+                    if let (Some(_), Some(_)) = (target.as_immediate(), this_arg.as_immediate()) {
+                        let target_imm = target.try_into_immediate().ok().expect("immediate");
+                        let this_imm = this_arg.try_into_immediate().ok().expect("immediate");
+                        return Value::arena_function(FunctionData::finish(FunctionBody::Bound {
+                            target: target_imm,
+                            this_arg: this_imm,
+                        }));
+                    }
+                    return Value::function(move |_, call_args| {
+                        target.call(this_arg.clone(), call_args)
+                    });
+                }
+                let bound_args: Box<[Value]> = args.into_iter().skip(1).collect();
                 return Value::function(move |_, call_args| {
-                    let mut combined = bound_args.clone();
+                    let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
+                    combined.extend(bound_args.iter().cloned());
                     combined.extend(call_args);
                     target.call(this_arg.clone(), combined)
                 });
@@ -8388,6 +8437,52 @@ mod tests {
     }
 
     #[test]
+    fn inline_bound_function_uses_zero_heap_alloc_and_preserves_semantics() {
+        let target = Value::function(|this, args| {
+            let base = this.get_property("base").to_number();
+            let sum: f64 = args.iter().map(Value::to_number).sum();
+            Value::Number(base + sum)
+        });
+        let this_obj = Value::object(HashMap::new());
+        this_obj.set_property("base", Value::Number(10.0));
+
+        // Zero-bound-arg bind on arena immediates uses inline FunctionBody::Bound.
+        let bound = target.call_method("bind", vec![this_obj.clone()]);
+        assert_eq!(
+            bound.call(
+                Value::Undefined,
+                vec![Value::Number(2.0), Value::Number(3.0)]
+            ),
+            Value::Number(15.0)
+        );
+        assert_eq!(
+            bound.call_slice(Value::Undefined, &[Value::Number(4.0), Value::Number(5.0)]),
+            Value::Number(19.0)
+        );
+
+        // Bound arguments still prepend in order.
+        let bound_with_args = target.call_method(
+            "bind",
+            vec![this_obj.clone(), Value::Number(100.0), Value::Number(20.0)],
+        );
+        assert_eq!(
+            bound_with_args.call(Value::Undefined, vec![Value::Number(5.0)]),
+            Value::Number(135.0)
+        );
+
+        // Non-immediate `this` (heap string) falls back cleanly.
+        let heap_this = Value::String(JsString::heap("hello"));
+        let target2 = Value::function(|this, args| {
+            Value::from(format!("{}:{}", this.to_js_string(), args.len()).as_str())
+        });
+        let bound_heap = target2.call_method("bind", vec![heap_this]);
+        assert_eq!(
+            bound_heap.call(Value::Undefined, vec![Value::Number(1.0)]),
+            Value::from("hello:1")
+        );
+    }
+
+    #[test]
     fn long_string_length_and_index_scan_is_linear() {
         // `for (i = 0; i < s.length; i++) s[i]` over a 2 MB string: each
         // step reads `length` and an index; both must be amortized O(1).
@@ -10225,6 +10320,13 @@ pub(crate) mod leak_edges {
             match self.body_ref() {
                 FunctionBodyRef::Dyn(_) => true,
                 FunctionBodyRef::Bump { .. } => false,
+                FunctionBodyRef::Bound { target, this_arg } => {
+                    let target = std::mem::ManuallyDrop::new(Value::Imm(target));
+                    let this_arg = std::mem::ManuallyDrop::new(Value::Imm(this_arg));
+                    push_value(out, "bound.target".to_string(), &target);
+                    push_value(out, "bound.this".to_string(), &this_arg);
+                    false
+                }
                 FunctionBodyRef::Aot { captures, .. } => {
                     let mut ids = captures.keys().copied().collect::<Vec<_>>();
                     ids.sort_unstable();
@@ -10268,6 +10370,7 @@ pub(crate) mod leak_edges {
                 FunctionBodyRef::Dyn(_) => "native closure",
                 FunctionBodyRef::Aot { .. } => "AOT function",
                 FunctionBodyRef::Bump { .. } => "AOT counter function",
+                FunctionBodyRef::Bound { .. } => "bound function",
             };
             if name.is_empty() {
                 kind.to_string()

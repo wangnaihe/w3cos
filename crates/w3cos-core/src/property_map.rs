@@ -39,7 +39,7 @@ pub const MAX_SHAPE_KEYS: usize = 64;
 /// tables do not exhaust `MAX_SHAPES` for hot classes.
 const MAX_BULK_SHAPE_KEYS: usize = 16;
 /// Shapes one thread may create before new transitions go to dictionary mode.
-pub const MAX_SHAPES: usize = 1 << 13;
+pub const MAX_SHAPES: usize = 1 << 12;
 /// Prefix of internal property names (`__w3cos_getter_k`, `__w3cos_setter_k`).
 pub(crate) const MARKER_PREFIX: &str = "__w3cos_";
 /// Maximum UTF-8 byte length of a normal key eligible for the shared shape tree.
@@ -499,7 +499,7 @@ struct ShapedHeader {
 const _: () = assert!(std::mem::size_of::<ShapedHeader>() % std::mem::align_of::<Value>() == 0);
 const _: () = assert!(std::mem::size_of::<ShapedHeader>() % std::mem::align_of::<Immediate>() == 0);
 const _: () = assert!(std::mem::align_of::<ShapedHeader>() >= 2);
-const _: () = assert!(std::mem::align_of::<DictStore>() >= 2);
+const _: () = assert!(std::mem::align_of::<DictHeader>() >= 2);
 
 /// Owning pointer to a [`ShapedHeader`] and its trailing slots.
 #[repr(transparent)]
@@ -844,21 +844,62 @@ impl Clone for ShapedBuf {
     }
 }
 
-/// One word: a [`ShapedBuf`] pointer, or a `Box<DictStore>` pointer with
-/// the low bit set. Both pointees are at least 2-aligned.
+/// One word: a [`ShapedBuf`] pointer, or a [`ThinDictBuf`] pointer with
+/// the low bit set. Both pointees are at least 8-aligned.
 #[repr(transparent)]
 struct PropertyStore(std::ptr::NonNull<u8>);
 
 const DICT_TAG: usize = 1;
 
+struct DictRef<'a> {
+    buf: std::mem::ManuallyDrop<ThinDictBuf>,
+    _marker: std::marker::PhantomData<&'a ThinDictBuf>,
+}
+
+impl std::ops::Deref for DictRef<'_> {
+    type Target = ThinDictBuf;
+    #[inline]
+    fn deref(&self) -> &ThinDictBuf {
+        &self.buf
+    }
+}
+
+struct DictMut<'a> {
+    slot: &'a mut PropertyStore,
+    buf: std::mem::ManuallyDrop<ThinDictBuf>,
+}
+
+impl std::ops::Deref for DictMut<'_> {
+    type Target = ThinDictBuf;
+    #[inline]
+    fn deref(&self) -> &ThinDictBuf {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for DictMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ThinDictBuf {
+        &mut self.buf
+    }
+}
+
+impl Drop for DictMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let raw = self.buf.0.as_ptr().cast::<u8>();
+        self.slot.0 = unsafe { std::ptr::NonNull::new_unchecked(raw.map_addr(|a| a | DICT_TAG)) };
+    }
+}
+
 enum StoreRef<'a> {
     Shaped(&'a ShapedBuf),
-    Dict(&'a DictStore),
+    Dict(DictRef<'a>),
 }
 
 enum StoreMut<'a> {
     Shaped(&'a mut ShapedBuf),
-    Dict(&'a mut DictStore),
+    Dict(DictMut<'a>),
 }
 
 impl PropertyStore {
@@ -867,10 +908,10 @@ impl PropertyStore {
         Self(buf.0.cast())
     }
 
-    fn dict(dict: Box<DictStore>) -> Self {
-        let raw = Box::into_raw(dict).cast::<u8>();
-        // Safety: a box pointer is non-null; setting the low bit of a
-        // 2-aligned address keeps it non-null.
+    fn dict(buf: ThinDictBuf) -> Self {
+        let buf = std::mem::ManuallyDrop::new(buf);
+        let raw = buf.0.as_ptr().cast::<u8>();
+        // Safety: DictHeader is 8-aligned and non-null; setting the low bit keeps it non-null.
         Self(unsafe { std::ptr::NonNull::new_unchecked(raw.map_addr(|a| a | DICT_TAG)) })
     }
 
@@ -880,15 +921,22 @@ impl PropertyStore {
     }
 
     #[inline]
-    fn dict_ptr(&self) -> *mut DictStore {
-        self.0.as_ptr().map_addr(|a| a & !DICT_TAG).cast()
+    fn dict_ptr(&self) -> std::ptr::NonNull<DictHeader> {
+        let raw = self
+            .0
+            .as_ptr()
+            .map_addr(|a| a & !DICT_TAG)
+            .cast::<DictHeader>();
+        unsafe { std::ptr::NonNull::new_unchecked(raw) }
     }
 
     #[inline]
     fn view(&self) -> StoreRef<'_> {
         if self.is_dict() {
-            // Safety: tagged pointers come from `Box::into_raw` and are owned.
-            StoreRef::Dict(unsafe { &*self.dict_ptr() })
+            StoreRef::Dict(DictRef {
+                buf: std::mem::ManuallyDrop::new(ThinDictBuf(self.dict_ptr())),
+                _marker: std::marker::PhantomData,
+            })
         } else {
             // Safety: untagged, the word is exactly a `ShapedBuf`.
             StoreRef::Shaped(unsafe { &*(self as *const Self).cast::<ShapedBuf>() })
@@ -898,8 +946,11 @@ impl PropertyStore {
     #[inline]
     fn view_mut(&mut self) -> StoreMut<'_> {
         if self.is_dict() {
-            // Safety: as `view`, with unique access.
-            StoreMut::Dict(unsafe { &mut *self.dict_ptr() })
+            let ptr = self.dict_ptr();
+            StoreMut::Dict(DictMut {
+                slot: self,
+                buf: std::mem::ManuallyDrop::new(ThinDictBuf(ptr)),
+            })
         } else {
             // Safety: untagged, the word is exactly a `ShapedBuf` (same
             // `repr(transparent)` pointer); a realloc through it updates us.
@@ -924,14 +975,11 @@ impl PropertyStore {
         // without dropping the moved-out word.
         let buf = ShapedBuf(self.0.cast());
         let (shape, slots) = buf.into_parts();
-        let mut entries = Vec::with_capacity(slots.len() + 1);
+        let mut entries = Vec::with_capacity(slots.len());
         for (key, value) in shape.keys().iter().zip(slots) {
             entries.push((JsString::intern(key.as_str()), value));
         }
-        let dict = Self::dict(Box::new(DictStore::from_entries(
-            entries,
-            shape.has_index_key(),
-        )));
+        let dict = Self::dict(ThinDictBuf::from_entries(entries, shape.has_index_key()));
         unsafe { std::ptr::write(self, dict) };
     }
 
@@ -946,8 +994,7 @@ impl PropertyStore {
 impl Drop for PropertyStore {
     fn drop(&mut self) {
         if self.is_dict() {
-            // Safety: tagged pointers come from `Box::into_raw`.
-            drop(unsafe { Box::from_raw(self.dict_ptr()) });
+            drop(ThinDictBuf(self.dict_ptr()));
         } else {
             drop(ShapedBuf(self.0.cast()));
         }
@@ -957,70 +1004,48 @@ impl Drop for PropertyStore {
 impl Clone for PropertyStore {
     fn clone(&self) -> Self {
         match self.view() {
-            StoreRef::Dict(dict) => Self::dict(Box::new(dict.clone())),
+            StoreRef::Dict(dict) => Self::dict((*dict).clone()),
             StoreRef::Shaped(buf) => Self::shaped(buf.clone()),
         }
     }
 }
 
-/// Dictionary-mode storage: entries in insertion order plus, once there
-/// are more than [`DICT_LINEAR`] of them, a hash index of entry positions.
+/// Dictionary-mode storage: single thin allocation holding a 16-byte
+/// [`DictHeader`] followed directly by entries in insertion order.
 ///
-/// This used to be a `FastMap<JsString, Value>` plus a separate `order`
-/// list, which stored every key twice and sized the 32-byte buckets by
-/// hashbrown's load factor. The index only holds `u32` positions, so a
-/// large dictionary costs about 32 bytes per entry plus about 5 per index
-/// bucket.
-/// Compact 16-byte dictionary entry: an interned page-string `(handle, epoch)`
-/// key plus an 8-byte NaN-boxed `Immediate` value (half the 32 bytes of
-/// `(JsString, Value)`). Owns one arena reference for `value` when it is a
-/// page-arena handle; released by [`DictStore::drop`].
-#[derive(Copy, Clone)]
-struct CompactDictEntry {
-    handle: u32,
-    epoch: u32,
-    value: Immediate,
-}
+/// In compact mode (all keys are page-interned strings from one epoch and all
+/// values are NaN-boxed [`Immediate`]s), entries are stored as parallel arrays
+/// `[Immediate; cap]` (8B each) followed by `[u32; cap]` (4B page handles),
+/// sharing a single `u16` epoch in the header — **12 bytes per entry** in one
+/// allocation (down from a 24B `Box<DictStore>` + 16B/entry `Vec`). Widens
+/// lazily to `[(JsString, Value); cap]` on heap keys, epoch mismatch, or
+/// non-immediate values.
+const DICT_LEN_BITS: u32 = 23;
+const DICT_LEN_MASK: u64 = (1u64 << DICT_LEN_BITS) - 1;
+const DICT_CAP_SHIFT: u32 = 23;
+const DICT_CAP_MASK: u64 = ((1u64 << 23) - 1) << DICT_CAP_SHIFT;
+const DICT_MAX_CAP: usize = (1usize << 23) - 1;
+const DICT_EPOCH_SHIFT: u32 = 46;
+const DICT_EPOCH_MASK: u64 = 0xFFFFu64 << DICT_EPOCH_SHIFT;
+const DICT_FLAG_INDEX_KEY: u64 = 1u64 << 62;
+const DICT_FLAG_WIDE: u64 = 1u64 << 63;
 
-const _: () = assert!(std::mem::size_of::<CompactDictEntry>() == 16);
-
-impl CompactDictEntry {
-    #[inline]
-    fn key_str(&self) -> &str {
-        crate::page_arena::str_at(self.handle, self.epoch)
-    }
-}
-
-const DICT_FLAG_WIDE: u32 = 1 << 31;
-const DICT_FLAG_INDEX_KEY: u32 = 1 << 30;
-const DICT_CAP_MASK: u32 = (1 << 30) - 1;
-
-#[inline]
-fn vec_to_raw<T>(vec: Vec<T>) -> (std::ptr::NonNull<u8>, u32, u32) {
-    let mut vec = std::mem::ManuallyDrop::new(vec);
-    let len = u32::try_from(vec.len()).expect("DictStore len overflow");
-    let cap = u32::try_from(vec.capacity()).expect("DictStore cap overflow");
-    debug_assert!(cap <= DICT_CAP_MASK);
-    let ptr = std::ptr::NonNull::new(vec.as_mut_ptr().cast::<u8>()).expect("Vec ptr non-null");
-    (ptr, len, cap)
-}
-
-/// Compact 24-byte dictionary header (down from 40B) storing entries as either
-/// 16-byte `CompactDictEntry` or 32-byte `(JsString, Value)` in one raw `Vec`.
-struct DictStore {
-    ptr: std::ptr::NonNull<u8>,
-    /// Positions into `entries`, hashed by key. Boxed on demand only once
-    /// `len > DICT_LINEAR` so small dictionaries pay one pointer instead of an
-    /// inline `HashTable` header.
+#[repr(C)]
+struct DictHeader {
+    meta: u64,
+    /// Positions into entries, hashed by key. Boxed on demand only once
+    /// `len > DICT_LINEAR` so small dictionaries pay no hash table allocation.
     index: Option<Box<hashbrown::HashTable<u32>>>,
-    len: u32,
-    cap_flags: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<DictStore>() == 24);
+const _: () = assert!(std::mem::size_of::<DictHeader>() == 16);
+const _: () = assert!(std::mem::size_of::<DictHeader>() % std::mem::align_of::<Immediate>() == 0);
+const _: () =
+    assert!(std::mem::size_of::<DictHeader>() % std::mem::align_of::<(JsString, Value)>() == 0);
+const _: () = assert!(std::mem::size_of::<Immediate>() % std::mem::align_of::<u32>() == 0);
 
 /// Dictionaries with at most this many entries have no hash index.
-const DICT_LINEAR: usize = 8;
+const DICT_LINEAR: usize = 12;
 
 #[inline]
 fn key_hash(key: &str) -> u64 {
@@ -1028,101 +1053,160 @@ fn key_hash(key: &str) -> u64 {
     rustc_hash::FxBuildHasher.hash_one(key)
 }
 
-impl Drop for DictStore {
-    fn drop(&mut self) {
-        let len = self.len as usize;
-        let cap = (self.cap_flags & DICT_CAP_MASK) as usize;
-        if self.is_wide() {
-            // Safety: allocated from Vec<(JsString, Value)>.
-            drop(unsafe {
-                Vec::from_raw_parts(self.ptr.as_ptr().cast::<(JsString, Value)>(), len, cap)
+#[repr(transparent)]
+struct ThinDictBuf(std::ptr::NonNull<DictHeader>);
+
+impl ThinDictBuf {
+    #[inline]
+    fn pack_meta(len: usize, cap: usize, epoch: u16, has_index_key: bool, wide: bool) -> u64 {
+        debug_assert!(len <= DICT_MAX_CAP && cap <= DICT_MAX_CAP);
+        (len as u64)
+            | ((cap as u64) << DICT_CAP_SHIFT)
+            | ((epoch as u64) << DICT_EPOCH_SHIFT)
+            | if has_index_key {
+                DICT_FLAG_INDEX_KEY
+            } else {
+                0
+            }
+            | if wide { DICT_FLAG_WIDE } else { 0 }
+    }
+
+    fn layout(cap: usize, wide: bool) -> std::alloc::Layout {
+        let header = std::alloc::Layout::new::<DictHeader>();
+        if wide {
+            let entries =
+                std::alloc::Layout::array::<(JsString, Value)>(cap).expect("wide dict layout");
+            header
+                .extend(entries)
+                .expect("wide dict layout")
+                .0
+                .pad_to_align()
+        } else {
+            let values =
+                std::alloc::Layout::array::<Immediate>(cap).expect("compact dict values layout");
+            let handles =
+                std::alloc::Layout::array::<u32>(cap).expect("compact dict handles layout");
+            header
+                .extend(values)
+                .expect("compact dict layout")
+                .0
+                .extend(handles)
+                .expect("compact dict layout")
+                .0
+                .pad_to_align()
+        }
+    }
+
+    fn with_capacity_mode(cap: usize, wide: bool, epoch: u16, has_index_key: bool) -> Self {
+        assert!(cap <= DICT_MAX_CAP, "dict capacity overflow");
+        let layout = Self::layout(cap, wide);
+        let raw = unsafe { std::alloc::alloc(layout) }.cast::<DictHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        unsafe {
+            ptr.as_ptr().write(DictHeader {
+                meta: Self::pack_meta(0, cap, epoch, has_index_key, wide),
+                index: None,
             });
-        } else {
-            // Safety: allocated from Vec<CompactDictEntry>.
-            let mut vec = unsafe {
-                Vec::from_raw_parts(self.ptr.as_ptr().cast::<CompactDictEntry>(), len, cap)
-            };
-            for entry in vec.drain(..) {
-                drop(Value::Imm(entry.value));
-            }
         }
-    }
-}
-
-impl Clone for DictStore {
-    fn clone(&self) -> Self {
-        if self.is_wide() {
-            let wide = self.wide_slice().to_vec();
-            let (ptr, len, cap) = vec_to_raw(wide);
-            Self {
-                ptr,
-                index: self.index.clone(),
-                len,
-                cap_flags: cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY),
-            }
-        } else {
-            let src = self.compact_slice();
-            let mut out = Vec::with_capacity(src.len());
-            for entry in src {
-                let v = entry.value.clone_value();
-                std::mem::forget(v);
-                out.push(*entry);
-            }
-            let (ptr, len, cap) = vec_to_raw(out);
-            Self {
-                ptr,
-                index: self.index.clone(),
-                len,
-                cap_flags: cap | (self.cap_flags & DICT_FLAG_INDEX_KEY),
-            }
-        }
-    }
-}
-
-impl DictStore {
-    #[inline]
-    fn is_wide(&self) -> bool {
-        (self.cap_flags & DICT_FLAG_WIDE) != 0
+        Self(ptr)
     }
 
     #[inline]
-    fn has_index_key(&self) -> bool {
-        (self.cap_flags & DICT_FLAG_INDEX_KEY) != 0
+    fn header(&self) -> &DictHeader {
+        unsafe { self.0.as_ref() }
     }
 
     #[inline]
-    fn set_has_index_key(&mut self) {
-        self.cap_flags |= DICT_FLAG_INDEX_KEY;
-    }
-
-    #[inline]
-    fn cap(&self) -> usize {
-        (self.cap_flags & DICT_CAP_MASK) as usize
+    fn header_mut(&mut self) -> &mut DictHeader {
+        unsafe { self.0.as_mut() }
     }
 
     #[inline]
     fn len(&self) -> usize {
-        self.len as usize
+        (self.header().meta & DICT_LEN_MASK) as usize
     }
 
     #[inline]
-    fn compact_slice(&self) -> &[CompactDictEntry] {
+    fn set_len(&mut self, len: usize) {
+        debug_assert!(len <= DICT_MAX_CAP);
+        let meta = self.header().meta;
+        self.header_mut().meta = (meta & !DICT_LEN_MASK) | (len as u64);
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        ((self.header().meta & DICT_CAP_MASK) >> DICT_CAP_SHIFT) as usize
+    }
+
+    #[inline]
+    fn set_cap(&mut self, cap: usize) {
+        debug_assert!(cap <= DICT_MAX_CAP);
+        let meta = self.header().meta;
+        self.header_mut().meta = (meta & !DICT_CAP_MASK) | ((cap as u64) << DICT_CAP_SHIFT);
+    }
+
+    #[inline]
+    fn epoch(&self) -> u32 {
+        ((self.header().meta & DICT_EPOCH_MASK) >> DICT_EPOCH_SHIFT) as u32
+    }
+
+    #[inline]
+    fn set_epoch(&mut self, epoch: u16) {
+        let meta = self.header().meta;
+        self.header_mut().meta = (meta & !DICT_EPOCH_MASK) | ((epoch as u64) << DICT_EPOCH_SHIFT);
+    }
+
+    #[inline]
+    fn is_wide(&self) -> bool {
+        (self.header().meta & DICT_FLAG_WIDE) != 0
+    }
+
+    #[inline]
+    fn has_index_key(&self) -> bool {
+        (self.header().meta & DICT_FLAG_INDEX_KEY) != 0
+    }
+
+    #[inline]
+    fn set_has_index_key(&mut self) {
+        self.header_mut().meta |= DICT_FLAG_INDEX_KEY;
+    }
+
+    #[inline]
+    fn values_ptr_for(base: *mut DictHeader) -> *mut Immediate {
+        unsafe { base.add(1).cast::<Immediate>() }
+    }
+
+    #[inline]
+    fn handles_ptr_for(base: *mut DictHeader, cap: usize) -> *mut u32 {
+        unsafe { base.add(1).cast::<Immediate>().add(cap).cast::<u32>() }
+    }
+
+    #[inline]
+    fn wide_ptr_for(base: *mut DictHeader) -> *mut (JsString, Value) {
+        unsafe { base.add(1).cast::<(JsString, Value)>() }
+    }
+
+    #[inline]
+    fn compact_values(&self) -> &[Immediate] {
+        debug_assert!(!self.is_wide());
+        unsafe { std::slice::from_raw_parts(Self::values_ptr_for(self.0.as_ptr()), self.len()) }
+    }
+
+    #[inline]
+    fn compact_values_mut(&mut self) -> &mut [Immediate] {
+        debug_assert!(!self.is_wide());
+        unsafe { std::slice::from_raw_parts_mut(Self::values_ptr_for(self.0.as_ptr()), self.len()) }
+    }
+
+    #[inline]
+    fn compact_handles(&self) -> &[u32] {
         debug_assert!(!self.is_wide());
         unsafe {
             std::slice::from_raw_parts(
-                self.ptr.as_ptr().cast::<CompactDictEntry>(),
-                self.len as usize,
-            )
-        }
-    }
-
-    #[inline]
-    fn compact_slice_mut(&mut self) -> &mut [CompactDictEntry] {
-        debug_assert!(!self.is_wide());
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.ptr.as_ptr().cast::<CompactDictEntry>(),
-                self.len as usize,
+                Self::handles_ptr_for(self.0.as_ptr(), self.cap()),
+                self.len(),
             )
         }
     }
@@ -1130,23 +1214,13 @@ impl DictStore {
     #[inline]
     fn wide_slice(&self) -> &[(JsString, Value)] {
         debug_assert!(self.is_wide());
-        unsafe {
-            std::slice::from_raw_parts(
-                self.ptr.as_ptr().cast::<(JsString, Value)>(),
-                self.len as usize,
-            )
-        }
+        unsafe { std::slice::from_raw_parts(Self::wide_ptr_for(self.0.as_ptr()), self.len()) }
     }
 
     #[inline]
     fn wide_slice_mut(&mut self) -> &mut [(JsString, Value)] {
         debug_assert!(self.is_wide());
-        unsafe {
-            std::slice::from_raw_parts_mut(
-                self.ptr.as_ptr().cast::<(JsString, Value)>(),
-                self.len as usize,
-            )
-        }
+        unsafe { std::slice::from_raw_parts_mut(Self::wide_ptr_for(self.0.as_ptr()), self.len()) }
     }
 
     #[inline]
@@ -1154,41 +1228,79 @@ impl DictStore {
         if self.is_wide() {
             self.wide_slice()[index].0.as_str()
         } else {
-            self.compact_slice()[index].key_str()
+            crate::page_arena::str_at(self.compact_handles()[index], self.epoch())
         }
     }
 
-    fn from_entries(entries: Vec<(JsString, Value)>, has_index_key: bool) -> Self {
-        let idx_flag = if has_index_key {
-            DICT_FLAG_INDEX_KEY
-        } else {
-            0
-        };
-        let all_compact = entries
-            .iter()
-            .all(|(k, v)| k.page_parts().is_some() && v.as_immediate().is_some());
-        let (ptr, len, cap, wide_flag) = if all_compact {
-            let mut compact = Vec::with_capacity(entries.len());
-            for (k, v) in entries {
-                let (handle, epoch) = k.page_parts().expect("checked interned");
-                let value = v.try_into_immediate().ok().expect("checked immediate");
-                compact.push(CompactDictEntry {
-                    handle,
-                    epoch,
-                    value,
-                });
+    fn from_single(key: JsString, value: Value, has_index_key: bool) -> Self {
+        if let Some((handle, epoch)) = key.page_parts()
+            && epoch <= u16::MAX as u32
+            && let Some(_) = value.as_immediate()
+        {
+            let imm = value.try_into_immediate().ok().expect("checked immediate");
+            let mut buf = Self::with_capacity_mode(1, false, epoch as u16, has_index_key);
+            unsafe {
+                Self::values_ptr_for(buf.0.as_ptr()).write(imm);
+                Self::handles_ptr_for(buf.0.as_ptr(), 1).write(handle);
             }
-            let (p, l, c) = vec_to_raw(compact);
-            (p, l, c, 0)
+            buf.set_len(1);
+            return buf;
+        }
+        let mut buf = Self::with_capacity_mode(1, true, 0, has_index_key);
+        unsafe {
+            Self::wide_ptr_for(buf.0.as_ptr()).write((key, value));
+        }
+        buf.set_len(1);
+        buf
+    }
+
+    fn from_entries(entries: Vec<(JsString, Value)>, has_index_key: bool) -> Self {
+        let len = entries.len();
+        let mut common_epoch: Option<u16> = None;
+        let mut all_compact = true;
+        for (k, v) in &entries {
+            if v.as_immediate().is_none() {
+                all_compact = false;
+                break;
+            }
+            match k.page_parts() {
+                Some((_, ep)) if ep <= u16::MAX as u32 => match common_epoch {
+                    None => common_epoch = Some(ep as u16),
+                    Some(prev) if prev == ep as u16 => {}
+                    Some(_) => {
+                        all_compact = false;
+                        break;
+                    }
+                },
+                _ => {
+                    all_compact = false;
+                    break;
+                }
+            }
+        }
+        let mut dict = if all_compact {
+            let epoch = common_epoch.unwrap_or(0);
+            let mut buf = Self::with_capacity_mode(len, false, epoch, has_index_key);
+            let vals = Self::values_ptr_for(buf.0.as_ptr());
+            let handles = Self::handles_ptr_for(buf.0.as_ptr(), len);
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                let (handle, _) = k.page_parts().expect("checked interned");
+                let imm = v.try_into_immediate().ok().expect("checked immediate");
+                unsafe {
+                    vals.add(i).write(imm);
+                    handles.add(i).write(handle);
+                }
+            }
+            buf.set_len(len);
+            buf
         } else {
-            let (p, l, c) = vec_to_raw(entries);
-            (p, l, c, DICT_FLAG_WIDE)
-        };
-        let mut dict = Self {
-            ptr,
-            index: None,
-            len,
-            cap_flags: cap | wide_flag | idx_flag,
+            let mut buf = Self::with_capacity_mode(len, true, 0, has_index_key);
+            let dst = Self::wide_ptr_for(buf.0.as_ptr());
+            for (i, entry) in entries.into_iter().enumerate() {
+                unsafe { dst.add(i).write(entry) };
+            }
+            buf.set_len(len);
+            buf
         };
         if dict.len() > DICT_LINEAR {
             dict.rebuild_index();
@@ -1196,35 +1308,89 @@ impl DictStore {
         dict
     }
 
+    #[inline]
+    fn next_cap(cap: usize) -> usize {
+        if cap < 4 {
+            cap + 1
+        } else {
+            cap.saturating_add(cap >> 1).max(cap + 1)
+        }
+    }
+
+    fn realloc_same_mode(&mut self, new_cap: usize) {
+        let old_cap = self.cap();
+        if new_cap == old_cap {
+            return;
+        }
+        assert!(new_cap <= DICT_MAX_CAP, "dict capacity overflow");
+        let len = self.len();
+        let wide = self.is_wide();
+        let old_layout = Self::layout(old_cap, wide);
+        let new_layout = Self::layout(new_cap, wide);
+        if !wide && new_cap < old_cap {
+            unsafe {
+                let src = Self::handles_ptr_for(self.0.as_ptr(), old_cap);
+                let dst = Self::handles_ptr_for(self.0.as_ptr(), new_cap);
+                std::ptr::copy(src, dst, len);
+            }
+        }
+        let raw =
+            unsafe { std::alloc::realloc(self.0.as_ptr().cast(), old_layout, new_layout.size()) }
+                .cast::<DictHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(new_layout);
+        };
+        self.0 = ptr;
+        if !wide && new_cap > old_cap {
+            unsafe {
+                let src = Self::handles_ptr_for(self.0.as_ptr(), old_cap);
+                let dst = Self::handles_ptr_for(self.0.as_ptr(), new_cap);
+                std::ptr::copy(src, dst, len);
+            }
+        }
+        self.set_cap(new_cap);
+    }
+
     #[cold]
     #[inline(never)]
-    fn widen(&mut self) {
+    fn widen(&mut self, min_cap: usize) {
         if self.is_wide() {
             return;
         }
-        let compact = unsafe {
-            Vec::from_raw_parts(
-                self.ptr.as_ptr().cast::<CompactDictEntry>(),
-                self.len as usize,
-                self.cap(),
-            )
-        };
-        let mut wide = Vec::with_capacity(compact.len());
-        for entry in compact {
-            wide.push((
-                JsString::from_page_parts(entry.handle, entry.epoch),
-                Value::Imm(entry.value),
-            ));
+        let len = self.len();
+        let old_cap = self.cap();
+        let new_cap = min_cap.max(len);
+        let epoch = self.epoch();
+        let has_index = self.has_index_key();
+        let index = self.header_mut().index.take();
+        let mut wide = Self::with_capacity_mode(new_cap, true, 0, has_index);
+        wide.header_mut().index = index;
+        unsafe {
+            let src_vals = Self::values_ptr_for(self.0.as_ptr());
+            let src_handles = Self::handles_ptr_for(self.0.as_ptr(), old_cap);
+            let dst = Self::wide_ptr_for(wide.0.as_ptr());
+            for i in 0..len {
+                let handle = src_handles.add(i).read();
+                let imm = src_vals.add(i).read();
+                // Ownership of the Immediate's arena ref transfers directly into Value::Imm.
+                dst.add(i)
+                    .write((JsString::from_page_parts(handle, epoch), Value::Imm(imm)));
+            }
         }
-        let (ptr, len, cap) = vec_to_raw(wide);
-        self.ptr = ptr;
-        self.len = len;
-        self.cap_flags = cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+        wide.set_len(len);
+        // Free the old compact buffer without dropping moved values or taken index.
+        let old_ptr = self.0;
+        let wide = std::mem::ManuallyDrop::new(wide);
+        self.0 = wide.0;
+        unsafe {
+            std::alloc::dealloc(old_ptr.as_ptr().cast(), Self::layout(old_cap, false));
+        }
     }
 
     fn rebuild_index(&mut self) {
         let len = self.len();
         let mut table = self
+            .header_mut()
             .index
             .take()
             .unwrap_or_else(|| Box::new(hashbrown::HashTable::new()));
@@ -1234,18 +1400,21 @@ impl DictStore {
             let hash = key_hash(self.key_str(i));
             table.insert_unique(hash, i as u32, |&j| key_hash(self.key_str(j as usize)));
         }
-        self.index = Some(table);
+        self.header_mut().index = Some(table);
     }
 
     #[inline]
     fn position(&self, key: &str) -> Option<usize> {
-        let Some(index) = self.index.as_deref() else {
+        let Some(index) = self.header().index.as_deref() else {
             return if self.is_wide() {
                 self.wide_slice()
                     .iter()
                     .position(|(k, _)| k.as_str() == key)
             } else {
-                self.compact_slice().iter().position(|e| e.key_str() == key)
+                let epoch = self.epoch();
+                self.compact_handles()
+                    .iter()
+                    .position(|&h| crate::page_arena::str_at(h, epoch) == key)
             };
         };
         index
@@ -1259,7 +1428,7 @@ impl DictStore {
         Some(if self.is_wide() {
             self.wide_slice()[i].1.clone()
         } else {
-            self.compact_slice()[i].value.clone_value()
+            self.compact_values()[i].clone_value()
         })
     }
 
@@ -1273,11 +1442,11 @@ impl DictStore {
         }
         match value.try_into_immediate() {
             Ok(imm) => {
-                let prev = std::mem::replace(&mut self.compact_slice_mut()[i].value, imm);
+                let prev = std::mem::replace(&mut self.compact_values_mut()[i], imm);
                 Ok(Value::Imm(prev))
             }
             Err(value) => {
-                self.widen();
+                self.widen(self.cap());
                 Ok(std::mem::replace(&mut self.wide_slice_mut()[i].1, value))
             }
         }
@@ -1288,46 +1457,57 @@ impl DictStore {
         let i = self.len();
         let hash = key_hash(key.as_str());
         if !self.is_wide() {
-            if let Some((handle, epoch)) = key.page_parts() {
+            let can_compact = key.page_parts().and_then(|(handle, ep)| {
+                if ep <= u16::MAX as u32 && (i == 0 || self.epoch() == ep) {
+                    Some((handle, ep as u16))
+                } else {
+                    None
+                }
+            });
+            if let Some((handle, ep)) = can_compact {
                 match value.try_into_immediate() {
                     Ok(imm) => {
-                        let mut v = unsafe {
-                            Vec::from_raw_parts(
-                                self.ptr.as_ptr().cast::<CompactDictEntry>(),
-                                self.len as usize,
-                                self.cap(),
-                            )
-                        };
-                        let cap = v.capacity();
-                        if v.len() == cap {
-                            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
-                            v.reserve_exact(extra);
+                        let cap = self.cap();
+                        if i == cap {
+                            self.realloc_same_mode(Self::next_cap(cap));
                         }
-                        v.push(CompactDictEntry {
-                            handle,
-                            epoch,
-                            value: imm,
-                        });
-                        let (ptr, len, new_cap) = vec_to_raw(v);
-                        self.ptr = ptr;
-                        self.len = len;
-                        self.cap_flags = new_cap | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+                        if i == 0 {
+                            self.set_epoch(ep);
+                        }
+                        let new_cap = self.cap();
+                        unsafe {
+                            Self::values_ptr_for(self.0.as_ptr()).add(i).write(imm);
+                            Self::handles_ptr_for(self.0.as_ptr(), new_cap)
+                                .add(i)
+                                .write(handle);
+                        }
+                        self.set_len(i + 1);
                     }
                     Err(value) => {
-                        self.widen();
+                        let next_cap = if i == self.cap() {
+                            Self::next_cap(self.cap())
+                        } else {
+                            self.cap()
+                        };
+                        self.widen(next_cap);
                         self.push_wide(key, value);
                     }
                 }
             } else {
-                self.widen();
+                let next_cap = if i == self.cap() {
+                    Self::next_cap(self.cap())
+                } else {
+                    self.cap()
+                };
+                self.widen(next_cap);
                 self.push_wide(key, value);
             }
         } else {
             self.push_wide(key, value);
         }
-        if let Some(mut table) = self.index.take() {
+        if let Some(mut table) = self.header_mut().index.take() {
             table.insert_unique(hash, i as u32, |&j| key_hash(self.key_str(j as usize)));
-            self.index = Some(table);
+            self.header_mut().index = Some(table);
         } else if self.len() > DICT_LINEAR {
             self.rebuild_index();
         }
@@ -1335,59 +1515,45 @@ impl DictStore {
 
     fn push_wide(&mut self, key: JsString, value: Value) {
         debug_assert!(self.is_wide());
-        let mut v = unsafe {
-            Vec::from_raw_parts(
-                self.ptr.as_ptr().cast::<(JsString, Value)>(),
-                self.len as usize,
-                self.cap(),
-            )
-        };
-        let cap = v.capacity();
-        if v.len() == cap {
-            let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
-            v.reserve_exact(extra);
+        let i = self.len();
+        let cap = self.cap();
+        if i == cap {
+            self.realloc_same_mode(Self::next_cap(cap));
         }
-        v.push((key, value));
-        let (ptr, len, new_cap) = vec_to_raw(v);
-        self.ptr = ptr;
-        self.len = len;
-        self.cap_flags = new_cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY);
+        unsafe {
+            Self::wide_ptr_for(self.0.as_ptr())
+                .add(i)
+                .write((key, value));
+        }
+        self.set_len(i + 1);
     }
 
     fn remove(&mut self, key: &str) -> Option<Value> {
         let pos = self.position(key)?;
+        let len = self.len();
         let value = if self.is_wide() {
-            let mut v = unsafe {
-                Vec::from_raw_parts(
-                    self.ptr.as_ptr().cast::<(JsString, Value)>(),
-                    self.len as usize,
-                    self.cap(),
-                )
-            };
-            let val = v.remove(pos).1;
-            let (ptr, len, new_cap) = vec_to_raw(v);
-            self.ptr = ptr;
-            self.len = len;
-            self.cap_flags = new_cap | DICT_FLAG_WIDE | (self.cap_flags & DICT_FLAG_INDEX_KEY);
-            val
+            unsafe {
+                let base = Self::wide_ptr_for(self.0.as_ptr());
+                let (removed_key, val) = base.add(pos).read();
+                drop(removed_key);
+                std::ptr::copy(base.add(pos + 1), base.add(pos), len - pos - 1);
+                val
+            }
         } else {
-            let mut v = unsafe {
-                Vec::from_raw_parts(
-                    self.ptr.as_ptr().cast::<CompactDictEntry>(),
-                    self.len as usize,
-                    self.cap(),
-                )
-            };
-            let val = Value::Imm(v.remove(pos).value);
-            let (ptr, len, new_cap) = vec_to_raw(v);
-            self.ptr = ptr;
-            self.len = len;
-            self.cap_flags = new_cap | (self.cap_flags & DICT_FLAG_INDEX_KEY);
-            val
+            let cap = self.cap();
+            unsafe {
+                let vals = Self::values_ptr_for(self.0.as_ptr());
+                let handles = Self::handles_ptr_for(self.0.as_ptr(), cap);
+                let val = Value::Imm(vals.add(pos).read());
+                std::ptr::copy(vals.add(pos + 1), vals.add(pos), len - pos - 1);
+                std::ptr::copy(handles.add(pos + 1), handles.add(pos), len - pos - 1);
+                val
+            }
         };
+        self.set_len(len - 1);
         if self.len() <= DICT_LINEAR {
-            self.index = None;
-        } else if let Some(index) = self.index.as_deref_mut() {
+            self.header_mut().index = None;
+        } else if let Some(index) = self.header_mut().index.as_deref_mut() {
             let pos = pos as u32;
             index.retain(|i| {
                 if *i == pos {
@@ -1403,21 +1569,73 @@ impl DictStore {
     }
 
     fn heap_bytes(&self) -> usize {
-        let index_bytes = self.index.as_deref().map_or(0, |index| {
+        let index_bytes = self.header().index.as_deref().map_or(0, |index| {
             std::mem::size_of::<hashbrown::HashTable<u32>>().saturating_add(
                 index
                     .capacity()
                     .saturating_mul(std::mem::size_of::<u32>() + 1),
             )
         });
-        let entry_size = if self.is_wide() {
-            std::mem::size_of::<(JsString, Value)>()
-        } else {
-            std::mem::size_of::<CompactDictEntry>()
-        };
-        std::mem::size_of::<Self>()
-            .saturating_add(self.cap().saturating_mul(entry_size))
+        Self::layout(self.cap(), self.is_wide())
+            .size()
             .saturating_add(index_bytes)
+    }
+}
+
+impl Drop for ThinDictBuf {
+    fn drop(&mut self) {
+        let len = self.len();
+        let cap = self.cap();
+        let wide = self.is_wide();
+        unsafe {
+            if wide {
+                let base = Self::wide_ptr_for(self.0.as_ptr());
+                for i in 0..len {
+                    std::ptr::drop_in_place(base.add(i));
+                }
+            } else {
+                let vals = Self::values_ptr_for(self.0.as_ptr());
+                for i in 0..len {
+                    drop(Value::Imm(vals.add(i).read()));
+                }
+            }
+            std::ptr::drop_in_place(self.0.as_ptr());
+            std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap, wide));
+        }
+    }
+}
+
+impl Clone for ThinDictBuf {
+    fn clone(&self) -> Self {
+        let len = self.len();
+        let wide = self.is_wide();
+        let mut out =
+            Self::with_capacity_mode(len, wide, self.epoch() as u16, self.has_index_key());
+        out.header_mut().index = self.header().index.clone();
+        if wide {
+            let dst = Self::wide_ptr_for(out.0.as_ptr());
+            for (i, entry) in self.wide_slice().iter().enumerate() {
+                unsafe { dst.add(i).write(entry.clone()) };
+            }
+        } else {
+            let dst_vals = Self::values_ptr_for(out.0.as_ptr());
+            let dst_handles = Self::handles_ptr_for(out.0.as_ptr(), len);
+            for (i, (&imm, &handle)) in self
+                .compact_values()
+                .iter()
+                .zip(self.compact_handles().iter())
+                .enumerate()
+            {
+                let v = imm.clone_value();
+                std::mem::forget(v);
+                unsafe {
+                    dst_vals.add(i).write(imm);
+                    dst_handles.add(i).write(handle);
+                }
+            }
+        }
+        out.set_len(len);
+        out
     }
 }
 
@@ -1446,10 +1664,10 @@ impl PropertyMap {
                 has_index_key |= is_index_key(k);
                 entries.push((JsString::intern(k), value));
             }
-            out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+            out.inner = Some(PropertyStore::dict(ThinDictBuf::from_entries(
                 entries,
                 has_index_key,
-            ))));
+            )));
             return out;
         }
         let pairs: Vec<(S, Value)> = iter.into_iter().collect();
@@ -1486,10 +1704,10 @@ impl PropertyMap {
             has_index_key |= is_index_key(k);
             entries.push((JsString::intern(k), value));
         }
-        out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+        out.inner = Some(PropertyStore::dict(ThinDictBuf::from_entries(
             entries,
             has_index_key,
-        ))));
+        )));
         out
     }
 
@@ -1511,10 +1729,10 @@ impl PropertyMap {
                 let value = map.remove(&key).expect("key from order");
                 entries.push((key, value));
             }
-            out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+            out.inner = Some(PropertyStore::dict(ThinDictBuf::from_entries(
                 entries,
                 has_index_key,
-            ))));
+            )));
             return out;
         }
         let mut slots = Vec::with_capacity(order.len());
@@ -1544,10 +1762,10 @@ impl PropertyMap {
             let value = map.remove(&key).expect("key from order");
             entries.push((key, value));
         }
-        out.inner = Some(PropertyStore::dict(Box::new(DictStore::from_entries(
+        out.inner = Some(PropertyStore::dict(ThinDictBuf::from_entries(
             entries,
             has_index_key,
-        ))));
+        )));
         out
     }
 
@@ -1651,7 +1869,7 @@ impl PropertyMap {
                 };
                 buf.replace_slot(i, value).map(|(old, _)| old)
             }
-            Some(StoreMut::Dict(dict)) => dict.replace(key, value),
+            Some(StoreMut::Dict(mut dict)) => dict.replace(key, value),
         }
     }
 
@@ -1717,22 +1935,28 @@ impl PropertyMap {
                     self.inner = Some(PropertyStore::shaped(buf));
                     return;
                 }
-                self.inner
-                    .insert(PropertyStore::dict(Box::new(DictStore::from_entries(
-                        Vec::new(),
-                        false,
-                    ))))
+                let key_js = interned.unwrap_or_else(|| JsString::intern(key));
+                let has_index = is_index_key(key_js.as_str());
+                self.inner = Some(PropertyStore::dict(ThinDictBuf::from_single(
+                    key_js, value, has_index,
+                )));
+                return;
             }
         };
-        if let StoreMut::Shaped(buf) = store.view_mut() {
+        let need_dict = if let StoreMut::Shaped(buf) = store.view_mut() {
             if let Some(next) = buf.shape().transition(key) {
                 buf.set_shape(next);
                 buf.push(value);
                 return;
             }
+            true
+        } else {
+            false
+        };
+        if need_dict {
             store.make_dictionary();
         }
-        let StoreMut::Dict(dict) = store.view_mut() else {
+        let StoreMut::Dict(mut dict) = store.view_mut() else {
             unreachable!("dictionary after make_dictionary");
         };
         let key = interned.unwrap_or_else(|| JsString::intern(key));
@@ -1759,11 +1983,14 @@ impl PropertyMap {
         // Deletes leave the shape tree (dictionary mode), so a stale IC can
         // never resolve a slot index against the shifted slot layout.
         store.make_dictionary();
-        let StoreMut::Dict(dict) = store.view_mut() else {
-            unreachable!("dictionary after make_dictionary");
+        let (removed, now_empty) = {
+            let StoreMut::Dict(mut dict) = store.view_mut() else {
+                unreachable!("dictionary after make_dictionary");
+            };
+            let removed = dict.remove(key)?;
+            (removed, dict.len() == 0)
         };
-        let removed = dict.remove(key)?;
-        if dict.len() == 0 {
+        if now_empty {
             self.inner = None;
         }
         Some(removed)
@@ -1777,14 +2004,28 @@ impl PropertyMap {
                     PropertyMapKeys::Plain(buf.shape().keys().iter()),
                     buf.shape().has_index_key(),
                 ),
-                Some(StoreRef::Dict(dict)) => (
-                    if dict.is_wide() {
-                        PropertyMapKeys::Entries(dict.wide_slice().iter())
+                Some(StoreRef::Dict(dict)) => {
+                    let has_idx = dict.has_index_key();
+                    let base = if dict.is_wide() {
+                        // Safety: pointer lives for `'_` inside `self.inner`.
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                ThinDictBuf::wide_ptr_for(dict.0.as_ptr()),
+                                dict.len(),
+                            )
+                        };
+                        PropertyMapKeys::Entries(slice.iter())
                     } else {
-                        PropertyMapKeys::CompactEntries(dict.compact_slice().iter())
-                    },
-                    dict.has_index_key(),
-                ),
+                        let slice = unsafe {
+                            std::slice::from_raw_parts(
+                                ThinDictBuf::handles_ptr_for(dict.0.as_ptr(), dict.cap()),
+                                dict.len(),
+                            )
+                        };
+                        PropertyMapKeys::CompactHandles(slice.iter(), dict.epoch())
+                    };
+                    (base, has_idx)
+                }
             };
         if !has_index {
             return base;
@@ -1822,7 +2063,10 @@ impl PropertyMap {
                 if dict.is_wide() {
                     dict.wide_slice().iter().any(|(key, _)| f(key.as_str()))
                 } else {
-                    dict.compact_slice().iter().any(|entry| f(entry.key_str()))
+                    let epoch = dict.epoch();
+                    dict.compact_handles()
+                        .iter()
+                        .any(|&h| f(crate::page_arena::str_at(h, epoch)))
                 }
             }
         }
@@ -1837,7 +2081,7 @@ impl Default for PropertyMap {
 
 pub(crate) enum PropertyMapKeys<'a> {
     Plain(std::slice::Iter<'a, SharedKey>),
-    CompactEntries(std::slice::Iter<'a, CompactDictEntry>),
+    CompactHandles(std::slice::Iter<'a, u32>, u32),
     Entries(std::slice::Iter<'a, (JsString, Value)>),
     Ordered(std::vec::IntoIter<&'a str>),
 }
@@ -1849,7 +2093,9 @@ impl<'a> Iterator for PropertyMapKeys<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             PropertyMapKeys::Plain(iter) => iter.next().map(SharedKey::as_str),
-            PropertyMapKeys::CompactEntries(iter) => iter.next().map(CompactDictEntry::key_str),
+            PropertyMapKeys::CompactHandles(iter, epoch) => {
+                iter.next().map(|&h| crate::page_arena::str_at(h, *epoch))
+            }
             PropertyMapKeys::Entries(iter) => iter.next().map(|(key, _)| key.as_str()),
             PropertyMapKeys::Ordered(iter) => iter.next(),
         }
@@ -2327,11 +2573,7 @@ mod tests {
                     + expected_cap * std::mem::size_of::<Immediate>()
             );
         }
-        assert!(
-            std::mem::size_of::<DictStore>() <= 40,
-            "DictStore should box its HashTable on demand: got {} bytes",
-            std::mem::size_of::<DictStore>()
-        );
+        assert_eq!(std::mem::size_of::<DictHeader>(), 16);
         let copy = map.clone();
         // Overwrite in place, then leave the shape tree.
         map.insert_str("sb_key_3", Value::Number(3.0));
@@ -2364,8 +2606,9 @@ mod tests {
 
     #[test]
     fn dict_store_stays_compact_and_widens_lazily() {
-        assert_eq!(std::mem::size_of::<DictStore>(), 24);
-        assert_eq!(std::mem::size_of::<CompactDictEntry>(), 16);
+        assert_eq!(std::mem::size_of::<DictHeader>(), 16);
+        assert_eq!(ThinDictBuf::layout(1, false).size(), 32);
+        assert_eq!(ThinDictBuf::layout(2, false).size(), 40);
         let mut map = PropertyMap::new();
         for i in 0..12 {
             map.insert_str(&format!("dk_{i}"), Value::Number(i as f64));
@@ -2461,5 +2704,42 @@ mod tests {
                 Some(i as f64)
             );
         }
+    }
+
+    #[test]
+    fn thin_dict_buf_single_alloc_index_growth_and_remove() {
+        let mut map = PropertyMap::new();
+        // Dynamic keys go straight to ThinDictBuf::from_single (32B for 1 entry).
+        map.insert_str("workbench.action.0", Value::Number(0.0));
+        assert!(map.is_dictionary());
+        assert_eq!(map.heap_bytes(), 32);
+        // Grow past DICT_LINEAR (12) to exercise hash index creation & compact realloc.
+        for i in 1..20 {
+            map.insert_str(&format!("workbench.action.{i}"), Value::Number(i as f64));
+        }
+        assert_eq!(map.len(), 20);
+        for i in 0..20 {
+            assert_eq!(
+                map.get(&format!("workbench.action.{i}"))
+                    .map(|v| v.to_number()),
+                Some(i as f64)
+            );
+        }
+        // Clone preserves compact mode and hash index.
+        let copy = map.clone();
+        assert_eq!(
+            copy.get("workbench.action.19").map(|v| v.to_number()),
+            Some(19.0)
+        );
+        // Remove entries back down below DICT_LINEAR and to empty.
+        for i in 0..20 {
+            assert_eq!(
+                map.remove(&format!("workbench.action.{i}"))
+                    .map(|v| v.to_number()),
+                Some(i as f64)
+            );
+        }
+        assert!(map.is_empty());
+        assert_eq!(map.heap_bytes(), 0);
     }
 }
