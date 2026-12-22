@@ -8790,7 +8790,10 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
     let artifact = crate::paint_artifact::PaintArtifact::build_with_body_background(
         flat.iter().map(|entry| crate::paint_artifact::PaintNode {
             kind: entry.kind.clone(),
-            style: entry.style.clone(),
+            style: entry
+                .component
+                .map(|component| component.style.clone())
+                .unwrap_or_else(|| entry.style.clone().into()),
             parent: entry.parent,
             sticky_counter_signal: entry.sticky_counter_signal,
         }),
@@ -22813,6 +22816,7 @@ pub fn finish_headless_entry() -> Result<(), String> {
             tick_timers();
         }
         emit_proc_stats("script");
+        crate::mem_dump::dump_dom_and_js("script");
         return Ok(());
     }
 
@@ -22823,6 +22827,19 @@ pub fn finish_headless_entry() -> Result<(), String> {
         .filter(|value| *value > 0)
         .unwrap_or(120);
     emit_proc_stats("script");
+    crate::mem_dump::dump_dom_and_js("script");
+    if crate::mem_dump::enabled() {
+        crate::mem_dump::resolve_all_computed_styles();
+        crate::mem_dump::dump_dom_and_js("style");
+        let tree = crate::dom::to_component_tree();
+        crate::mem_dump::mark("component");
+        eprintln!(
+            "W3COS_MEM_COMPONENT phase=component bytes={} unique_styles={}",
+            crate::mem_dump::component_bytes(&tree),
+            crate::mem_dump::unique_component_styles(&tree)
+        );
+        drop(tree);
+    }
     let mut frames = 0u32;
     let mut totals = Vec::new();
     let mut paints = Vec::new();
@@ -22861,7 +22878,21 @@ pub fn finish_headless_entry() -> Result<(), String> {
         );
     }
     emit_proc_stats("done");
+    crate::mem_dump::dump_dom_and_js("done");
     Ok(())
+}
+
+pub(crate) fn dump_js_dom_memory(phase: &str) {
+    if !crate::mem_dump::enabled() {
+        return;
+    }
+    let wrappers = ELEMENT_VALUES.with(|map| map.borrow().len());
+    let props = ELEMENT_PROPS.with(|map| map.borrow().len());
+    let expands = KNOWN_EXPANDS.with(|map| map.borrow().len());
+    let style_objects = STYLE_OBJECT_NODES.with(|map| map.borrow().len());
+    eprintln!(
+        "W3COS_MEM_JS phase={phase} wrappers={wrappers} props={props} expands={expands} style_objects={style_objects}"
+    );
 }
 
 /// Queue a microtask (also used internally for thenable callbacks).

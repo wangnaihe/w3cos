@@ -139,6 +139,7 @@ pub mod media_devices_web;
 pub mod media_recording_web;
 pub mod media_session_web;
 pub mod media_source_web;
+mod mem_dump;
 pub mod menu;
 pub mod midi_web;
 pub mod multi_window;
