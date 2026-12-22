@@ -1035,12 +1035,13 @@ fn intern_component_style(
         {
             return;
         }
-        // Equal computed styles are common on repeated rows, but a bucket of
-        // genuinely unique styles must not turn interning into a quadratic walk.
-        if hits.len() <= 64
-            && let Some(shared) = hits
-                .iter()
-                .find(|candidate| candidate.as_ref() == style.as_style())
+        // Equal computed styles are common on repeated rows. Always reuse an
+        // existing equal Arc; only the unique-candidate list is capped so a
+        // bucket of genuinely different styles cannot turn interning into a
+        // quadratic walk.
+        if let Some(shared) = hits
+            .iter()
+            .find(|candidate| candidate.as_ref() == style.as_style())
         {
             *style = w3cos_std::ComponentStyle::shared(std::sync::Arc::clone(shared));
             return;
@@ -1137,6 +1138,45 @@ mod tests {
 
         let tree = to_component_tree();
         assert!(!tree.children.is_empty());
+    }
+
+    #[test]
+    fn repeated_rows_share_component_styles_after_runtime_lowering() {
+        reset_document();
+        w3cos_dom::stylesheet::clear_rules();
+        w3cos_dom::stylesheet::register_rule(
+            "#list",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        w3cos_dom::stylesheet::register_rule(
+            "#list div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", "#eef3ff"),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+        let list = create_element("div");
+        set_attribute(list, "id", "list");
+        append_child(body_id(), list);
+        for i in 0..32 {
+            let row = create_element("div");
+            set_text_content(row, &format!("Row {i}"));
+            append_child(list, row);
+        }
+        let tree = to_component_tree();
+        let unique = crate::mem_dump::unique_component_styles(&tree);
+        w3cos_dom::stylesheet::clear_rules();
+        assert!(
+            unique <= 16,
+            "repeated rows should share computed styles, unique={unique}"
+        );
     }
 
     #[test]

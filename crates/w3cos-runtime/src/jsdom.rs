@@ -22921,8 +22921,9 @@ pub fn finish_headless_entry() -> Result<(), String> {
         let tree = crate::dom::to_component_tree();
         crate::mem_dump::mark("component");
         eprintln!(
-            "W3COS_MEM_COMPONENT phase=component bytes={}",
-            crate::mem_dump::component_bytes(&tree)
+            "W3COS_MEM_COMPONENT phase=component bytes={} unique_styles={}",
+            crate::mem_dump::component_bytes(&tree),
+            crate::mem_dump::unique_component_styles(&tree)
         );
         drop(tree);
     }

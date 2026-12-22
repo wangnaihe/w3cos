@@ -33529,4 +33529,87 @@ mod intern_inline_style_tests {
             &document.styles[second.id.0 as usize]
         ));
     }
+
+    #[test]
+    fn repeated_overflow_rows_keep_shared_computed_styles() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#list",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#list div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", "#eef3ff"),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        list.set_attribute(&mut document, "id", "list");
+        document.append_child(document.body().id, list.id);
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            let row = document.create_element("div");
+            document.append_child(list.id, row.id);
+            let text = document.create_text_node(&format!("Row {i}"));
+            document.append_child(row.id, text.id);
+            rows.push(row.id);
+        }
+        let computed: Vec<_> = rows
+            .iter()
+            .map(|id| document.computed_style_shared_for(*id))
+            .collect();
+        assert!(
+            computed
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
+            "computed cache should share equal row styles"
+        );
+        fn unique_styles(
+            node: &w3cos_std::Component,
+            unique: &mut std::collections::HashSet<usize>,
+        ) {
+            unique.insert(Arc::as_ptr(node.style.as_shared()) as usize);
+            for child in &node.children {
+                unique_styles(child, unique);
+            }
+        }
+        fn row_styles<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::style::Style>,
+        ) {
+            if matches!(node.style.display, w3cos_std::style::Display::Block)
+                && matches!(node.style.height, w3cos_std::style::Dimension::Px(h) if (h - 24.0).abs() < 0.01)
+            {
+                out.push(node.style.as_style());
+            }
+            for child in &node.children {
+                row_styles(child, out);
+            }
+        }
+        let tree = document.to_component_tree();
+        let mut unique = std::collections::HashSet::new();
+        unique_styles(&tree, &mut unique);
+        let mut styles = Vec::new();
+        row_styles(&tree, &mut styles);
+        crate::stylesheet::clear_rules();
+        assert_eq!(styles.len(), 8);
+        assert!(
+            styles.windows(2).all(|pair| std::ptr::eq(pair[0], pair[1])),
+            "lowered row styles should keep sharing one Arc"
+        );
+        assert!(
+            unique.len() <= 16,
+            "repeated overflow rows should not unique-clone every style, unique={}",
+            unique.len()
+        );
+    }
 }
