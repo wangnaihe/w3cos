@@ -26,7 +26,7 @@
 //! `S:29 | PS:29 | slot:6`. Shape ids that do not fit in 29 bits are simply
 //! not cached.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::property_map::{MAX_SHAPE_KEYS, ShapeId};
@@ -37,17 +37,113 @@ const SHAPE_MASK: u64 = (1 << SHAPE_BITS) - 1;
 const _: () = assert!(MAX_SHAPE_KEYS <= 1 << SLOT_BITS);
 
 /// One property-access site's cache. `const`-constructible for `static`s.
+///
+/// The AOT output emits one `static PropIc` per constant-key property
+/// access site: ~798,000 slots of 8 bytes (6.1 MiB of `.lbss`) in the
+/// Code-OSS split executable. Only ~57,000 of them are ever filled, but the
+/// filled slots are spread over ~1,300 of the 1,558 pages, so nearly the
+/// whole section stays resident (~5.1 MiB of `RssAnon`) when the cached word
+/// is stored in the static itself.
+///
+/// The cached word therefore lives out of line, in a process-wide table
+/// keyed by the address of the `PropIc`, fronted by a small thread-local
+/// direct-mapped cache. The static itself is never written, so its pages
+/// stay untouched zero pages. A `PropIc` that is not a static (tests) is
+/// removed from the table when dropped.
 pub struct PropIc(AtomicU64);
+
+/// Entries in the thread-local direct-mapped front cache (power of two).
+const FRONT_LEN: usize = 1024;
+
+#[derive(Clone, Copy)]
+struct FrontEntry {
+    key: usize,
+    word: u64,
+}
+
+thread_local! {
+    static FRONT: RefCell<Box<[FrontEntry]>> =
+        RefCell::new(vec![FrontEntry { key: 0, word: 0 }; FRONT_LEN].into_boxed_slice());
+}
+
+static IC_TABLE: std::sync::RwLock<Option<crate::fast_hash::FastMap<usize, u64>>> =
+    std::sync::RwLock::new(None);
+
+#[inline(always)]
+fn front_index(key: usize) -> usize {
+    // Static slots are 8-byte aligned; mix a little so nearby sites spread.
+    let h = (key >> 3) ^ (key >> 13);
+    h & (FRONT_LEN - 1)
+}
+
+fn table_load(key: usize) -> u64 {
+    let guard = IC_TABLE.read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .and_then(|t| t.get(&key).copied())
+        .unwrap_or(0)
+}
+
+fn table_store(key: usize, word: u64) {
+    let mut guard = IC_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get_or_insert_with(crate::fast_hash::FastMap::default)
+        .insert(key, word);
+}
+
+fn table_remove(key: usize) {
+    let mut guard = IC_TABLE.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = guard.as_mut() {
+        t.remove(&key);
+    }
+}
+
+#[inline(always)]
+fn front_put(key: usize, word: u64) {
+    let _ = FRONT.try_with(|front| {
+        front.borrow_mut()[front_index(key)] = FrontEntry { key, word };
+    });
+}
 
 impl PropIc {
     pub const fn new() -> Self {
         Self(AtomicU64::new(0))
     }
 
+    #[inline(always)]
+    fn key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    #[inline(always)]
+    fn load_word(&self) -> u64 {
+        let key = self.key();
+        let hit = FRONT
+            .try_with(|front| {
+                let e = front.borrow()[front_index(key)];
+                if e.key == key { Some(e.word) } else { None }
+            })
+            .ok()
+            .flatten();
+        if let Some(word) = hit {
+            return word;
+        }
+        let word = table_load(key);
+        front_put(key, word);
+        word
+    }
+
+    #[inline(always)]
+    fn store_word(&self, word: u64) {
+        let key = self.key();
+        table_store(key, word);
+        front_put(key, word);
+    }
+
     /// `(receiver shape, prototype shape or 0 for own, slot)`.
     #[inline(always)]
     pub(crate) fn load(&self) -> Option<(ShapeId, ShapeId, usize)> {
-        let word = self.0.load(Ordering::Relaxed);
+        let word = self.load_word();
         if word == 0 {
             return None;
         }
@@ -64,12 +160,27 @@ impl PropIc {
         let word = slot as u64
             | ((shape as u64) << SLOT_BITS)
             | ((proto as u64) << (SLOT_BITS + SHAPE_BITS));
-        self.0.store(word, Ordering::Relaxed);
+        if word == 0 {
+            return;
+        }
+        self.store_word(word);
     }
 
     /// Forget the cached location (tests).
     pub fn clear(&self) {
-        self.0.store(0, Ordering::Relaxed);
+        let key = self.key();
+        table_remove(key);
+        // Other threads' front caches may still hold the old word; this
+        // thread drops its own copy. Only tests call `clear`.
+        front_put(key, 0);
+    }
+}
+
+impl Drop for PropIc {
+    fn drop(&mut self) {
+        let key = std::ptr::from_mut(self) as usize;
+        table_remove(key);
+        front_put(key, 0);
     }
 }
 
