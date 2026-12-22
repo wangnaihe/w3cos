@@ -22,6 +22,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -32,13 +33,110 @@ use std::sync::{Arc, OnceLock};
 /// still resistant to crafted collisions) makes equal maps that were built or
 /// cloned the same way lay out identically, and [`CustomProperties`] equality
 /// can then compare them entry by entry in iteration order without hashing.
-fn shared_state() -> RandomState {
+/// `W3COS_CUSTOM_PROPS_FXHASH`: custom-property maps hash their `&str` keys
+/// with `RandomState` (SipHash). With this switch on they use the crate's
+/// `FxHasher` instead (Blink keys its caches with WTF's StringHasher rather
+/// than a DoS-resistant hash). One process-wide hasher is still shared, so
+/// maps built or cloned alike keep identical layouts and equality keeps its
+/// ordered fast path. Default off (`0` / unset); `1` / `true` enables it;
+/// `verify` uses FxHash and checks every lookup against a scan of the map
+/// entries (`[custom-props-fxhash-verify]`).
+fn custom_props_fxhash_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_CUSTOM_PROPS_FXHASH").ok().as_deref() {
+            Some("1" | "true") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+thread_local! {
+    static CPFX_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `[verify-hit] W3COS_CUSTOM_PROPS_FXHASH`, once per process, in verify mode.
+#[cold]
+fn w3cos_dom_verify_hit() {
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SEEN.load(std::sync::atomic::Ordering::Relaxed)
+        && !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("[verify-hit] W3COS_CUSTOM_PROPS_FXHASH");
+    }
+}
+
+#[inline]
+fn fxhash_on() -> bool {
+    custom_props_fxhash_mode() != 0
+}
+
+/// The hasher of every custom-property map. In SipHash mode the Fx state is
+/// never touched; the layout check in `with_shared_state` compares the hash
+/// of `"--"`, which differs between the two hashers.
+#[derive(Clone)]
+struct CpBuildHasher {
+    std: RandomState,
+    fx: crate::fxhash::FxBuildHasher,
+}
+
+#[derive(Clone)]
+enum CpHasher {
+    Std(<RandomState as BuildHasher>::Hasher),
+    Fx(crate::fxhash::FxHasher),
+}
+
+impl BuildHasher for CpBuildHasher {
+    type Hasher = CpHasher;
+    #[inline]
+    fn build_hasher(&self) -> CpHasher {
+        if fxhash_on() {
+            CpHasher::Fx(self.fx.build_hasher())
+        } else {
+            CpHasher::Std(self.std.build_hasher())
+        }
+    }
+}
+
+macro_rules! cp_hash_delegate {
+    ($($name:ident: $t:ty),*) => {$(#[inline]
+        fn $name(&mut self, value: $t) {
+            match self {
+                CpHasher::Std(h) => h.$name(value),
+                CpHasher::Fx(h) => h.$name(value),
+            }
+        })*};
+}
+
+impl Hasher for CpHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            CpHasher::Std(h) => h.write(bytes),
+            CpHasher::Fx(h) => h.write(bytes),
+        }
+    }
+    cp_hash_delegate!(write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64, write_u128: u128, write_usize: usize);
+    #[inline]
+    fn finish(&self) -> u64 {
+        match self {
+            CpHasher::Std(h) => h.finish(),
+            CpHasher::Fx(h) => h.finish(),
+        }
+    }
+}
+
+fn shared_state() -> CpBuildHasher {
     static STATE: OnceLock<RandomState> = OnceLock::new();
-    STATE.get_or_init(RandomState::new).clone()
+    CpBuildHasher {
+        std: STATE.get_or_init(RandomState::new).clone(),
+        fx: crate::fxhash::FxBuildHasher::default(),
+    }
 }
 
 type Text = Arc<str>;
-type Map = HashMap<Text, Text>;
+type Map = HashMap<Text, Text, CpBuildHasher>;
 
 fn with_shared_state(map: Map) -> Map {
     use std::hash::BuildHasher;
@@ -62,7 +160,7 @@ const OVERLAY_MAX_LOCAL: usize = 64;
 #[derive(Clone)]
 struct Overlay {
     base: Arc<Inner>,
-    local: HashMap<Text, Option<Text>>,
+    local: HashMap<Text, Option<Text>, CpBuildHasher>,
     len: usize,
 }
 
@@ -185,6 +283,32 @@ impl Inner {
     }
 
     fn get_entry(&self, property: &str) -> Option<(&Text, &Text)> {
+        let found = self.get_entry_hashed(property);
+        if custom_props_fxhash_mode() == 2 {
+            self.verify_get_entry(property, found);
+        }
+        found
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_get_entry(&self, property: &str, found: Option<(&Text, &Text)>) {
+        w3cos_dom_verify_hit();
+        let scanned = self
+            .iter()
+            .find(|(key, _)| *key == property)
+            .map(|(_, value)| value);
+        let hashed = found.map(|(_, value)| &**value);
+        if scanned != hashed {
+            CPFX_MISMATCHES.with(|n| n.set(n.get() + 1));
+            eprintln!(
+                "[custom-props-fxhash-verify] mismatch: {property:?} hashed {hashed:?} scanned {scanned:?}"
+            );
+        }
+    }
+
+    #[inline]
+    fn get_entry_hashed(&self, property: &str) -> Option<(&Text, &Text)> {
         match &self.overlay {
             None => self.map.get_key_value(property),
             Some(overlay) => match overlay.local.get_key_value(property) {
@@ -311,7 +435,7 @@ enum IterState<'a> {
     Flat(std::collections::hash_map::Iter<'a, Text, Text>),
     Base(
         std::collections::hash_map::Iter<'a, Text, Text>,
-        &'a HashMap<Text, Option<Text>>,
+        &'a HashMap<Text, Option<Text>, CpBuildHasher>,
     ),
     Local(std::collections::hash_map::Iter<'a, Text, Option<Text>>),
 }
