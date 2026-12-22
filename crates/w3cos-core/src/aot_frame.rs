@@ -364,6 +364,10 @@ pub fn bind_captures<G, S, B>(
                 bindings.put(key, capture.clone_const_cell().expect("const cell capture"));
                 setters.put(key, Value::Undefined);
             }
+            AotCaptureRef::ConstValue(value) => {
+                bindings.put(key, Rc::new(RefCell::new((value, true))));
+                setters.put(key, Value::Undefined);
+            }
             AotCaptureRef::Number(_) => {
                 let number = capture.clone_number().expect("number capture");
                 let number_set = Rc::clone(&number);
@@ -704,5 +708,58 @@ mod tests {
         }
         assert_eq!(run(Ok(Value::Number(1.0))).unwrap(), 2.0);
         assert_eq!(run(Err(Value::Number(7.0))).unwrap_err().to_number(), 7.0);
+    }
+
+    #[test]
+    fn const_cell_inlines_initialized_immediates_and_preserves_tdz_and_neg_zero() {
+        let mut map = AotCaptureMap::new();
+        let obj = Value::object(Default::default());
+        let obj_cell = Rc::new(RefCell::new((obj.clone(), true)));
+        let weak_obj_cell = Rc::downgrade(&obj_cell);
+        let int_cell = Rc::new(RefCell::new((Value::Number(-42.0), true)));
+        let weak_int_cell = Rc::downgrade(&int_cell);
+        let neg_zero_cell = Rc::new(RefCell::new((Value::Number(-0.0), true)));
+        let tdz_cell = Rc::new(RefCell::new((Value::Undefined, false)));
+
+        map.insert(1, AotCapture::ConstCell(obj_cell));
+        map.insert(2, AotCapture::ConstCell(int_cell));
+        map.insert(3, AotCapture::ConstCell(neg_zero_cell));
+        map.insert(4, AotCapture::ConstCell(Rc::clone(&tdz_cell)));
+
+        // Initialized tagged immediate and i32 cells are packed inline (Rc dropped immediately).
+        assert!(weak_obj_cell.upgrade().is_none());
+        assert!(weak_int_cell.upgrade().is_none());
+        assert!(matches!(
+            map.get_ref(&1),
+            Some(AotCaptureRef::ConstValue(_))
+        ));
+        assert!(
+            matches!(map.get_ref(&2), Some(AotCaptureRef::ConstValue(v)) if v.to_number() == -42.0)
+        );
+        // -0.0 and uninitialized TDZ cells stay as Rc<RefCell<...>>.
+        assert!(matches!(map.get_ref(&3), Some(AotCaptureRef::ConstCell(_))));
+        assert!(matches!(map.get_ref(&4), Some(AotCaptureRef::ConstCell(_))));
+        // Late TDZ initialization is observed through the retained cell.
+        *tdz_cell.borrow_mut() = (Value::Number(99.0), true);
+        let mut getters: Vec<Option<Value>> = vec![None; 5];
+        let mut setters: Vec<Option<Value>> = vec![None; 5];
+        let mut bindings: Vec<Option<BindingCell>> = vec![None; 5];
+        bind_captures(&map, &[], &mut getters, &mut setters, &mut bindings);
+        assert_eq!(bindings[2].as_ref().unwrap().borrow().0.to_number(), -42.0);
+        assert!(
+            bindings[3]
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .0
+                .to_number()
+                .is_sign_negative()
+        );
+        assert_eq!(bindings[4].as_ref().unwrap().borrow().0.to_number(), 99.0);
+        // Cloned capture map keeps inline const values intact.
+        let cloned = map.clone();
+        assert!(
+            matches!(cloned.get_ref(&2), Some(AotCaptureRef::ConstValue(v)) if v.to_number() == -42.0)
+        );
     }
 }

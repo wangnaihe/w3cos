@@ -153,6 +153,21 @@ impl JsString {
         }
     }
 
+    /// Page intern `(handle, epoch)` when this string is page-local.
+    #[inline]
+    pub(crate) fn page_parts(&self) -> Option<(u32, u32)> {
+        match self.0 {
+            Repr::Interned(interned) => Some((interned.handle, interned.epoch)),
+            Repr::Heap(_) => None,
+        }
+    }
+
+    /// Reconstruct an interned `JsString` from its `(handle, epoch)` parts.
+    #[inline]
+    pub(crate) fn from_page_parts(handle: u32, epoch: u32) -> Self {
+        Self(Repr::Interned(InternedHandle { handle, epoch }))
+    }
+
     /// Rebuild a page-interned `JsString` from a NaN-box handle.
     pub(crate) fn from_page_handle(handle: u32) -> Option<Self> {
         let page = page_arena::get(handle)?;
