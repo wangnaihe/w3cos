@@ -39,15 +39,61 @@ pub const MAX_SHAPE_KEYS: usize = 64;
 /// tables do not exhaust `MAX_SHAPES` for hot classes.
 const MAX_BULK_SHAPE_KEYS: usize = 16;
 /// Shapes one thread may create before new transitions go to dictionary mode.
-pub const MAX_SHAPES: usize = 1 << 15;
+pub const MAX_SHAPES: usize = 1 << 13;
 /// Prefix of internal property names (`__w3cos_getter_k`, `__w3cos_setter_k`).
 pub(crate) const MARKER_PREFIX: &str = "__w3cos_";
+/// Maximum UTF-8 byte length of a normal key eligible for the shared shape tree.
+const MAX_SHAPE_KEY_BYTES: usize = 48;
+/// Maximum UTF-8 byte length for internal `__w3cos_` accessor marker keys.
+const MAX_MARKER_KEY_BYTES: usize = 64;
 /// Shapes with at most this many keys are searched linearly.
 const LINEAR_SCAN: usize = 8;
 /// Linear lookups a wide shape serves before it builds its key index.
 const INDEX_AFTER_SCANS: u8 = 8;
 /// Transition lists longer than this get a hash index.
 const LINEAR_TRANSITIONS: usize = 8;
+/// Maximum distinct child transitions from the root shape.
+const MAX_ROOT_TRANSITIONS: usize = 1024;
+/// Maximum distinct child transitions from a depth-1 shape (e.g. a base class's
+/// first field branched by subclasses).
+const MAX_DEPTH1_TRANSITIONS: usize = 32;
+/// Maximum distinct child transitions from any deeper shape (`key_len >= 2`).
+/// Equal to [`LINEAR_TRANSITIONS`] so deeper shapes never allocate a transition
+/// `HashTable`.
+const MAX_CHILD_TRANSITIONS: usize = LINEAR_TRANSITIONS;
+
+/// Keys eligible for the shared shape transition tree.
+///
+/// Hot class properties accessed via static `obj.prop` (and AOT inline caches)
+/// are short ASCII identifiers (or internal `__w3cos_getter_*` / `__w3cos_setter_*`
+/// markers, plus simple kebab-case names). Dynamic dictionary keys such as file
+/// paths, URIs, command IDs (`workbench.action.*`), CSS custom properties
+/// (`--vscode-*`), symbol keys (`__w3cos_symbol_*:*`), numeric array indices,
+/// or long strings are almost never shared across objects and would permanently
+/// pin `Shape` + `KeyBuf` + `SharedKey(Rc<String>)` memory; rejecting them sends
+/// the object directly to the 24-byte compact `DictStore`.
+#[inline]
+fn is_shape_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let max_len = if key.starts_with(MARKER_PREFIX) {
+        MAX_MARKER_KEY_BYTES
+    } else {
+        MAX_SHAPE_KEY_BYTES
+    };
+    if bytes.len() > max_len {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'-')
+}
 
 /// Process-unique shape identity. `0` never names a shape (IC "empty").
 /// [`ROOT_SHAPE_ID`] is the empty shape on every thread (the key list is
@@ -154,6 +200,18 @@ enum Transitions {
     One(Rc<Shape>),
     Few(Box<Vec<Rc<Shape>>>),
     Many(Box<hashbrown::HashTable<Rc<Shape>>>),
+}
+
+impl Transitions {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Transitions::Empty => 0,
+            Transitions::One(_) => 1,
+            Transitions::Few(list) => list.len(),
+            Transitions::Many(table) => table.len(),
+        }
+    }
 }
 
 const SHAPE_KEY_LEN_MASK: u32 = 0xFF;
@@ -315,11 +373,23 @@ impl Shape {
             }
         }
         let key_len = self.key_len();
-        if key_len >= MAX_SHAPE_KEYS {
+        if key_len >= MAX_SHAPE_KEYS || !is_shape_key(key) {
+            return None;
+        }
+        let max_children = match key_len {
+            0 => MAX_ROOT_TRANSITIONS,
+            1 => MAX_DEPTH1_TRANSITIONS,
+            _ => MAX_CHILD_TRANSITIONS,
+        };
+        if self.transitions.borrow().len() >= max_children {
             return None;
         }
         let count = SHAPE_COUNT.with(|count| {
-            let next = count.get() + 1;
+            let cur = count.get();
+            if cur >= MAX_SHAPES {
+                return cur + 1;
+            }
+            let next = cur + 1;
             count.set(next);
             next
         });
@@ -1382,13 +1452,21 @@ impl PropertyMap {
             ))));
             return out;
         }
-        let mut shape = Some(root_shape());
-        let mut pairs: Vec<(S, Value)> = Vec::with_capacity(len);
-        for (key, value) in iter {
-            if let Some(current) = shape {
-                shape = current.transition(key.as_ref());
+        let pairs: Vec<(S, Value)> = iter.into_iter().collect();
+        let all_shape_keys = pairs.iter().all(|(key, _)| is_shape_key(key.as_ref()));
+        let mut shape = if all_shape_keys {
+            Some(root_shape())
+        } else {
+            None
+        };
+        if shape.is_some() {
+            for (key, _) in &pairs {
+                if let Some(current) = shape {
+                    shape = current.transition(key.as_ref());
+                } else {
+                    break;
+                }
             }
-            pairs.push((key, value));
         }
         if let Some(shape) = shape {
             let wide = pairs
@@ -1424,7 +1502,8 @@ impl PropertyMap {
         // (deterministic, and shared by every literal with the same keys).
         let mut order: Vec<JsString> = map.keys().cloned().collect();
         order.sort();
-        if order.len() > MAX_BULK_SHAPE_KEYS {
+        if order.len() > MAX_BULK_SHAPE_KEYS || !order.iter().all(|key| is_shape_key(key.as_str()))
+        {
             let mut has_index_key = false;
             let mut entries = Vec::with_capacity(order.len());
             for key in order {
@@ -2314,5 +2393,73 @@ mod tests {
             Some("outliving".to_string())
         );
         assert_eq!(map.get("dk_5").map(|v| v.to_number()), Some(5.0));
+    }
+
+    #[test]
+    fn dynamic_dictionary_keys_bypass_shape_tree() {
+        let before = shape_count();
+        for dynamic_key in [
+            "0",
+            "42",
+            "",
+            "--vscode-editor-background",
+            "workbench.action.files.save",
+            "/var/tmp/m3-coss/vscode/extensions/git",
+            "vscode-file://vscode-app/index.html",
+            "__w3cos_symbol_288:process",
+            "has space",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            let mut map = PropertyMap::new();
+            map.insert_str(dynamic_key, Value::Number(1.0));
+            assert!(
+                map.is_dictionary(),
+                "dynamic key {dynamic_key:?} should go directly to dictionary mode"
+            );
+            assert_eq!(map.get(dynamic_key).map(|v| v.to_number()), Some(1.0));
+        }
+        let mut hm = HashMap::new();
+        hm.insert(JsString::intern("dyn_bulk_prefix_a"), Value::Number(1.0));
+        hm.insert(
+            JsString::intern("workbench.action.test"),
+            Value::Number(2.0),
+        );
+        let bulk = PropertyMap::from_interned_hashmap(hm);
+        assert!(bulk.is_dictionary());
+        assert_eq!(
+            bulk.get("dyn_bulk_prefix_a").map(|v| v.to_number()),
+            Some(1.0)
+        );
+        assert_eq!(
+            shape_count(),
+            before,
+            "dynamic dictionary keys must not allocate shapes"
+        );
+    }
+
+    #[test]
+    fn deep_shape_fanout_is_capped_and_falls_back_to_dict() {
+        let mut maps = Vec::new();
+        for i in 0..(MAX_CHILD_TRANSITIONS + 3) {
+            let mut m = PropertyMap::new();
+            m.insert_str("fanout_root_k1", Value::Number(1.0));
+            m.insert_str("fanout_root_k2", Value::Number(2.0));
+            m.insert_str(&format!("fanout_branch_{i}"), Value::Number(i as f64));
+            if i < MAX_CHILD_TRANSITIONS {
+                assert!(m.is_compact(), "branch {i} within cap should stay shaped");
+            } else {
+                assert!(
+                    m.is_dictionary(),
+                    "branch {i} past cap should fall back to dictionary mode"
+                );
+            }
+            maps.push(m);
+        }
+        for (i, m) in maps.iter().enumerate() {
+            assert_eq!(
+                m.get(&format!("fanout_branch_{i}")).map(|v| v.to_number()),
+                Some(i as f64)
+            );
+        }
     }
 }
