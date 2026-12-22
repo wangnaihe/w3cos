@@ -1026,6 +1026,130 @@ fn share_unit_decoration(group: &[Unit], fragments: &mut [Fragment], artifact: &
     }
 }
 
+/// `W3COS_CLUSTER_ORIGINS_VEC` (default off; `1` / `true` on): `shape_group`
+/// and `shape_unit_group` map each shaped cluster to the logical cursor
+/// before it. They built a SipHash `HashMap<usize, f64>` per font run for
+/// that. With this switch on they keep the (cluster, origin) pairs in a Vec
+/// in shaping order instead and look a cluster up by binary search when the
+/// clusters ascend strictly (the usual LTR case), else by a reverse scan
+/// that, like the map, returns the last pair with that cluster. `verify`
+/// uses the Vec and checks every lookup against the map
+/// (`[cluster-origins-vec-verify]`).
+fn cluster_origins_vec_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_CLUSTER_ORIGINS_VEC").ok().as_deref() {
+            Some("1" | "true") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+thread_local! {
+    static CLUSTER_ORIGINS_VEC_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Cluster byte offset -> logical cursor before that cluster, in shaping order.
+struct ClusterOrigins {
+    entries: Vec<(usize, f64)>,
+    ascending: bool,
+}
+
+impl ClusterOrigins {
+    fn new(clusters: &[(usize, f32)]) -> Self {
+        let mut cursor = 0.0_f64;
+        let mut ascending = true;
+        let mut entries = Vec::with_capacity(clusters.len());
+        for &(cluster, advance) in clusters {
+            if entries
+                .last()
+                .is_some_and(|&(previous, _): &(usize, f64)| previous >= cluster)
+            {
+                ascending = false;
+            }
+            entries.push((cluster, cursor));
+            cursor += f64::from(advance);
+        }
+        Self { entries, ascending }
+    }
+
+    fn get(&self, cluster: &usize) -> Option<&f64> {
+        if self.ascending {
+            let index = self
+                .entries
+                .binary_search_by_key(cluster, |&(entry, _)| entry)
+                .ok()?;
+            Some(&self.entries[index].1)
+        } else {
+            self.entries
+                .iter()
+                .rev()
+                .find(|&&(entry, _)| entry == *cluster)
+                .map(|(_, origin)| origin)
+        }
+    }
+}
+
+enum RunClusterOrigins {
+    Map(HashMap<usize, f64>),
+    Vec(ClusterOrigins),
+}
+
+impl RunClusterOrigins {
+    fn new(clusters: &[(usize, f32)]) -> Self {
+        let mode = cluster_origins_vec_mode();
+        if mode == 0 {
+            let mut cursor = 0.0_f64;
+            return Self::Map(
+                clusters
+                    .iter()
+                    .map(|&(cluster, advance)| {
+                        let entry = (cluster, cursor);
+                        cursor += f64::from(advance);
+                        entry
+                    })
+                    .collect(),
+            );
+        }
+        let origins = ClusterOrigins::new(clusters);
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_CLUSTER_ORIGINS_VEC");
+        }
+        Self::Vec(origins)
+    }
+
+    fn get(&self, cluster: &usize) -> Option<&f64> {
+        match self {
+            Self::Map(map) => map.get(cluster),
+            Self::Vec(origins) => {
+                let found = origins.get(cluster);
+                if cluster_origins_vec_mode() == 2 {
+                    Self::verify(origins, cluster, found);
+                }
+                found
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify(origins: &ClusterOrigins, cluster: &usize, found: Option<&f64>) {
+        let map = origins
+            .entries
+            .iter()
+            .copied()
+            .collect::<HashMap<usize, f64>>();
+        let expected = map.get(cluster);
+        if expected.map(|value| value.to_bits()) != found.map(|value| value.to_bits()) {
+            CLUSTER_ORIGINS_VEC_MISMATCHES.with(|count| count.set(count.get() + 1));
+            eprintln!(
+                "[cluster-origins-vec-verify] mismatch: cluster {cluster} vec {found:?} map {expected:?}"
+            );
+        }
+    }
+}
+
 /// [`shape_group`] over shaping units.
 fn shape_unit_group(group: &[Unit], face: &Typeface) -> Option<Vec<Fragment>> {
     let style = group.first()?.style;
@@ -1059,16 +1183,7 @@ fn shape_unit_group(group: &[Unit], face: &Typeface) -> Option<Vec<Fragment>> {
     let mut source_cursor_bases = HashMap::<usize, f64>::new();
     for run in render_skia::css_font_runs(&text, face, style) {
         let shaped = skia_text_run::shape_visual_run_with_clusters(run.text, &run.typeface, style)?;
-        let mut cursor = 0.0_f64;
-        let cluster_origins = shaped
-            .clusters
-            .iter()
-            .map(|(cluster, advance)| {
-                let entry = (*cluster, cursor);
-                cursor += f64::from(*advance);
-                entry
-            })
-            .collect::<HashMap<_, _>>();
+        let cluster_origins = RunClusterOrigins::new(&shaped.clusters);
         let mut slices = group
             .iter()
             .map(|_| GlyphSlice {
@@ -1102,7 +1217,7 @@ fn shape_unit_group(group: &[Unit], face: &Typeface) -> Option<Vec<Fragment>> {
                 let run_delta = f64::from(run_origin) - f64::from(origin);
                 let base = *source_cursor_bases
                     .entry(range.start)
-                    .or_insert(run_delta + cluster_origins.get(cluster)?);
+                    .or_insert(run_delta + cluster_origins.get(&cluster)?);
                 let unit = &group[range.start];
                 slice.origin_x = render_skia::text_content_box(unit.rect, unit.style).x;
                 slice.positions.push(Point::new(
@@ -1462,16 +1577,7 @@ fn shape_group(
     let mut source_cursor_bases = HashMap::<usize, f64>::new();
     for run in render_skia::css_font_runs(&text, face, style) {
         let shaped = skia_text_run::shape_visual_run_with_clusters(run.text, &run.typeface, style)?;
-        let mut cursor = 0.0_f64;
-        let cluster_origins = shaped
-            .clusters
-            .iter()
-            .map(|(cluster, advance)| {
-                let entry = (*cluster, cursor);
-                cursor += f64::from(*advance);
-                entry
-            })
-            .collect::<HashMap<_, _>>();
+        let cluster_origins = RunClusterOrigins::new(&shaped.clusters);
         let mut slices = group
             .iter()
             .map(|_| GlyphSlice {
@@ -1509,7 +1615,7 @@ fn shape_group(
                 let run_delta = f64::from(run_origin) - f64::from(origin);
                 let base = *source_cursor_bases
                     .entry(range.start)
-                    .or_insert(run_delta + cluster_origins.get(cluster)?);
+                    .or_insert(run_delta + cluster_origins.get(&cluster)?);
                 slice.origin_x = render_skia::text_content_box(
                     artifact.rect_by_index[group[range.start]]?,
                     &artifact.nodes[group[range.start]].style,
