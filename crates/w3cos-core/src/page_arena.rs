@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 const CHUNK: usize = 4096;
 const STRING_CHUNK_INIT: usize = 16 * 1024;
-const STRING_CHUNK_MAX: usize = 256 * 1024;
+const STRING_CHUNK_MAX: usize = 64 * 1024;
 const STRING_HASH_INIT: usize = 512;
 
 /// Compact 8-byte intern-table slot stored inside [`PageArena::slots`].
