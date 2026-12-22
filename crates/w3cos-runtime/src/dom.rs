@@ -1035,13 +1035,12 @@ fn intern_component_style(
         {
             return;
         }
-        // Equal computed styles are common on repeated rows. Always reuse an
-        // existing equal Arc; only the unique-candidate list is capped so a
-        // bucket of genuinely different styles cannot turn interning into a
-        // quadratic walk.
-        if let Some(shared) = hits
-            .iter()
-            .find(|candidate| candidate.as_ref() == style.as_style())
+        // Equal computed styles are common on repeated rows, but a bucket of
+        // genuinely unique styles must not turn interning into a quadratic walk.
+        if hits.len() <= 64
+            && let Some(shared) = hits
+                .iter()
+                .find(|candidate| candidate.as_ref() == style.as_style())
         {
             *style = w3cos_std::ComponentStyle::shared(std::sync::Arc::clone(shared));
             return;
