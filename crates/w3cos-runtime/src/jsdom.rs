@@ -8765,12 +8765,19 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
 
     let root = dom::to_component_tree();
     let flat = crate::layout::pre_flatten(&root);
-    let Ok(layouts) = crate::layout::compute(&root, viewport_width as f32, viewport_height as f32)
-    else {
+    // Use the same engine selection as window layout instead of forcing
+    // the cold legacy solver for synchronous DOM hit testing.
+    let Ok(result) = crate::layout::LayoutEngine::new().compute(
+        &root,
+        &flat,
+        viewport_width as f32,
+        viewport_height as f32,
+    ) else {
         return live_deepest_node_at_point(document_element_id(), x, y)
             .into_iter()
             .collect();
     };
+    let layouts = result.layout_cache;
     let body_index = flat.iter().position(|entry| {
         matches!(
             entry.on_click,
