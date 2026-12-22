@@ -38,16 +38,17 @@ use std::sync::{Arc, OnceLock};
 /// `FxHasher` instead (Blink keys its caches with WTF's StringHasher rather
 /// than a DoS-resistant hash). One process-wide hasher is still shared, so
 /// maps built or cloned alike keep identical layouts and equality keeps its
-/// ordered fast path. Default off (`0` / unset); `1` / `true` enables it;
+/// ordered fast path. On by default (unset or unparsed); `0` / `false`
+/// selects the SipHash baseline; `1` / `true` enables FxHash;
 /// `verify` uses FxHash and checks every lookup against a scan of the map
 /// entries (`[custom-props-fxhash-verify]`).
 fn custom_props_fxhash_mode() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_CUSTOM_PROPS_FXHASH").ok().as_deref() {
-            Some("1" | "true") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
