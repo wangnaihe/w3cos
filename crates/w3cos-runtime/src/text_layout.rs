@@ -69,9 +69,7 @@ pub(crate) fn authored_line_styles(
                 let local_end = (*owner_end).min(end);
                 // Disjoint owners can precede this line. Do not subtract
                 // the line start until the intersection is known nonempty.
-                (local_start < local_end).then(|| {
-                    (*owner, local_start - start, local_end - start)
-                })
+                (local_start < local_end).then(|| (*owner, local_start - start, local_end - start))
             })
             .collect::<Vec<_>>();
         if lines.len() == 1
