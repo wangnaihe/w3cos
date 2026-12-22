@@ -37,7 +37,7 @@ use std::rc::Rc;
 
 const CHUNK: usize = 4096;
 const STRING_CHUNK_INIT: usize = 16 * 1024;
-const STRING_CHUNK_MAX: usize = 256 * 1024;
+const STRING_CHUNK_MAX: usize = 64 * 1024;
 const STRING_HASH_INIT: usize = 512;
 
 /// Compact 8-byte intern-table slot stored inside [`PageArena::slots`].
@@ -331,7 +331,15 @@ thread_local! {
 /// - `FunctionData` = 64 → 64 slots / 4K chunk (compact PropertyMap, `Cell` accessors)
 struct SizeClassSlab<T> {
     kind: SlotKind,
-    chunks: Vec<Box<[UnsafeCell<MaybeUninit<T>>]>>,
+    /// Fixed-size 4 KiB payload chunks; an entry becomes `None` when all of
+    /// its slots have been dropped and finished, returning the chunk to the
+    /// allocator instead of retaining peak-spike slab memory forever.
+    chunks: Vec<Option<Box<[UnsafeCell<MaybeUninit<T>>]>>>,
+    /// Count of initialized (or mid-drop) slots per chunk.
+    chunk_live: Vec<u16>,
+    /// Indices of freed chunks available for reuse once `free` drains.
+    free_chunks: Vec<u32>,
+    live_chunks: usize,
     meta: Vec<SlotMeta>,
     free: Vec<u32>,
     live: usize,
@@ -351,6 +359,9 @@ impl<T> SizeClassSlab<T> {
         let slab = Self {
             kind,
             chunks: Vec::new(),
+            chunk_live: Vec::new(),
+            free_chunks: Vec::new(),
+            live_chunks: 0,
             meta: Vec::new(),
             free: Vec::new(),
             live: 0,
@@ -391,32 +402,65 @@ impl<T> SizeClassSlab<T> {
     #[inline]
     fn slot_ptr(&self, idx: usize) -> *mut T {
         let slots = Self::slots_per_chunk();
-        self.chunks[idx / slots][idx % slots].get().cast::<T>()
+        self.chunks[idx / slots].as_ref().expect("live slab chunk")[idx % slots]
+            .get()
+            .cast::<T>()
     }
 
     /// Store `value` with one strong count. `Err` when the handle space is
     /// exhausted; the caller then falls back to a host `Rc`.
     #[inline]
     fn alloc(&mut self, value: T) -> Result<u32, T> {
-        let idx = match self.free.pop() {
-            Some(idx) => idx as usize,
-            None => {
-                let idx = self.meta.len();
-                if idx >= INDEX_MASK as usize {
-                    return Err(value);
+        let slots = Self::slots_per_chunk();
+        let idx = loop {
+            if let Some(idx) = self.free.pop() {
+                let idx = idx as usize;
+                if self.chunks[idx / slots].is_some() {
+                    break idx;
                 }
-                if idx / Self::slots_per_chunk() == self.chunks.len() {
-                    self.chunks.push(Self::new_chunk());
-                }
-                if self.meta.len() == self.meta.capacity() {
-                    let cap = self.meta.capacity();
-                    let extra = (cap >> 2).max(Self::slots_per_chunk() * 4);
-                    self.meta.reserve_exact(extra);
-                }
-                self.meta.push(SlotMeta::default());
-                self.publish();
-                idx
+                // Stale free-list entry from a reclaimed chunk; skip it.
+                continue;
             }
+            if let Some(ci) = self.free_chunks.pop() {
+                let ci = ci as usize;
+                debug_assert!(self.chunks[ci].is_none());
+                self.chunks[ci] = Some(Self::new_chunk());
+                self.live_chunks += 1;
+                let base = ci * slots;
+                let end = (base + slots).min(self.meta.len());
+                // `self.free` is empty, so no stale entries for `ci` remain.
+                if end > base + 1 {
+                    let count = end - (base + 1);
+                    if self.free.capacity() < count {
+                        self.free.reserve_exact(count - self.free.len());
+                    }
+                    for slot_idx in (base + 1)..end {
+                        self.free.push(slot_idx as u32);
+                    }
+                }
+                break base;
+            }
+            let idx = self.meta.len();
+            if idx >= INDEX_MASK as usize {
+                return Err(value);
+            }
+            let ci = idx / slots;
+            if ci == self.chunks.len() {
+                self.chunks.push(Some(Self::new_chunk()));
+                self.chunk_live.push(0);
+                self.live_chunks += 1;
+            } else if self.chunks[ci].is_none() {
+                self.chunks[ci] = Some(Self::new_chunk());
+                self.live_chunks += 1;
+            }
+            if self.meta.len() == self.meta.capacity() {
+                let cap = self.meta.capacity();
+                let extra = (cap >> 2).max(slots * 4);
+                self.meta.reserve_exact(extra);
+            }
+            self.meta.push(SlotMeta::default());
+            self.publish();
+            break idx;
         };
         // Safety: `idx` is a free slot (never written, or dropped by
         // `begin_drop` and returned by `finish_drop`).
@@ -425,6 +469,7 @@ impl<T> SizeClassSlab<T> {
         meta.set_strong(1);
         meta.set_init(true);
         self.live += 1;
+        self.chunk_live[idx / slots] += 1;
         Ok(encode_handle(idx, meta.generation()))
     }
 
@@ -501,6 +546,25 @@ impl<T> SizeClassSlab<T> {
             && meta.strong() == 0
             && !meta.is_init()
         {
+            let slots = Self::slots_per_chunk();
+            let ci = idx / slots;
+            if let Some(count) = self.chunk_live.get_mut(ci) {
+                *count = count.saturating_sub(1);
+                if *count == 0 && self.chunks[ci].is_some() {
+                    self.chunks[ci] = None;
+                    self.live_chunks = self.live_chunks.saturating_sub(1);
+                    self.free_chunks.push(ci as u32);
+                    // Periodically strip stale free-list entries belonging to
+                    // reclaimed chunks so `free` cannot retain unbounded memory.
+                    let live_cap = self.live_chunks.saturating_mul(slots);
+                    if self.free.len() > 1024 && self.free.len() > live_cap.saturating_mul(2) {
+                        self.free
+                            .retain(|&slot_idx| self.chunks[slot_idx as usize / slots].is_some());
+                        self.free.shrink_to_fit();
+                    }
+                    return;
+                }
+            }
             if self.free.len() == self.free.capacity() {
                 let cap = self.free.capacity();
                 let extra = (cap >> 2).max(64);
@@ -516,8 +580,7 @@ impl<T> SizeClassSlab<T> {
     }
 
     fn reserved_bytes(&self) -> usize {
-        self.chunks
-            .len()
+        self.live_chunks
             .saturating_mul(Self::slots_per_chunk())
             .saturating_mul(std::mem::size_of::<T>())
     }
@@ -538,6 +601,9 @@ impl<T> SizeClassSlab<T> {
         }
         self.meta.clear();
         self.free.clear();
+        self.free_chunks.clear();
+        self.chunk_live.clear();
+        self.live_chunks = 0;
         self.live = 0;
         self.chunks.clear();
         self.chunks.shrink_to_fit();
@@ -1731,6 +1797,34 @@ mod tests {
         assert_eq!(slab_bytes(), 0);
         assert_eq!(live_functions(), 0);
         assert_eq!(live_objects(), 0);
+    }
+
+    #[test]
+    fn empty_slab_chunks_are_reclaimed_and_reused() {
+        reset();
+        let slots = SizeClassSlab::<UnsafeCell<crate::JsObject>>::slots_per_chunk();
+        let chunk_bytes = slots * std::mem::size_of::<UnsafeCell<crate::JsObject>>();
+        // Allocate 3 full chunks of objects, then drop all of them.
+        let mut objs = Vec::with_capacity(slots * 3);
+        for _ in 0..(slots * 3) {
+            objs.push(crate::Value::object(std::collections::HashMap::new()));
+        }
+        assert_eq!(live_objects(), slots * 3);
+        assert_eq!(slab_bytes(), chunk_bytes * 3);
+        objs.clear();
+        assert_eq!(live_objects(), 0);
+        assert_eq!(slab_bytes(), 0, "all empty chunks should be reclaimed");
+
+        // Re-allocating reuses the reclaimed chunk indices without growing slab_bytes unnecessarily.
+        let mut reused = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            reused.push(crate::Value::object(std::collections::HashMap::new()));
+        }
+        assert_eq!(live_objects(), slots);
+        assert_eq!(slab_bytes(), chunk_bytes);
+        drop(reused);
+        assert_eq!(slab_bytes(), 0);
+        reset();
     }
 
     fn object_value(props: &[(&str, crate::Value)]) -> crate::Value {
