@@ -308,6 +308,15 @@ pub fn init_captures_dense(
                     *slot = Some(crate::Value::Undefined);
                 }
             }
+            crate::value::AotCaptureRef::ConstValue(value) => {
+                // Inline initialized const: materialize a fresh immutable cell.
+                if let Some(slot) = bindings.get_mut(index) {
+                    *slot = Some(std::rc::Rc::new(std::cell::RefCell::new((value, true))));
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(crate::Value::Undefined);
+                }
+            }
             crate::value::AotCaptureRef::Number(_) => {
                 let cell = capture.clone_number().expect("number capture");
                 let (getter, setter) = number_capture_accessors(&cell);
@@ -361,6 +370,15 @@ pub fn init_captures_packed(
                     *slot = Some(crate::Value::Undefined);
                 }
             }
+            crate::value::AotCaptureRef::ConstValue(value) => {
+                // Inline initialized const: materialize a fresh immutable cell.
+                if let Some(slot) = bindings.get_mut(index) {
+                    *slot = Some(std::rc::Rc::new(std::cell::RefCell::new((value, true))));
+                }
+                if let Some(slot) = capture_setters.get_mut(index) {
+                    *slot = Some(crate::Value::Undefined);
+                }
+            }
             crate::value::AotCaptureRef::Number(_) => {
                 let cell = capture.clone_number().expect("number capture");
                 let (getter, setter) = number_capture_accessors(&cell);
@@ -398,6 +416,14 @@ pub fn init_captures_sparse(
                 bindings.insert(
                     binding,
                     capture.clone_const_cell().expect("const cell capture"),
+                );
+                capture_setters.insert(binding, crate::Value::Undefined);
+            }
+            crate::value::AotCaptureRef::ConstValue(value) => {
+                // Inline initialized const: materialize a fresh immutable cell.
+                bindings.insert(
+                    binding,
+                    std::rc::Rc::new(std::cell::RefCell::new((value, true))),
                 );
                 capture_setters.insert(binding, crate::Value::Undefined);
             }
@@ -1925,5 +1951,85 @@ mod tests {
         let p = crate::intrinsics::promise_resolve(vec![crate::Value::Undefined]);
         let chained = super::promise_then_fn(&p, get_one);
         assert!(chained.is_object() || chained.is_function());
+    }
+
+    #[test]
+    fn const_cell_inlines_initialized_immediates_and_preserves_tdz_and_neg_zero() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut map = crate::AotCaptureMap::new();
+        let obj = crate::Value::object(std::collections::HashMap::new());
+        let obj_cell = Rc::new(RefCell::new((obj.clone(), true)));
+        let weak_obj_cell = Rc::downgrade(&obj_cell);
+        let int_cell = Rc::new(RefCell::new((crate::Value::Number(-42.0), true)));
+        let weak_int_cell = Rc::downgrade(&int_cell);
+        let neg_zero_cell = Rc::new(RefCell::new((crate::Value::Number(-0.0), true)));
+        let tdz_cell = Rc::new(RefCell::new((crate::Value::Undefined, false)));
+
+        map.insert(1, crate::AotCapture::ConstCell(obj_cell));
+        map.insert(2, crate::AotCapture::ConstCell(int_cell));
+        map.insert(3, crate::AotCapture::ConstCell(neg_zero_cell));
+        map.insert(4, crate::AotCapture::ConstCell(Rc::clone(&tdz_cell)));
+
+        // Initialized tagged immediate and i32 cells are packed inline (Rc dropped immediately).
+        assert!(weak_obj_cell.upgrade().is_none());
+        assert!(weak_int_cell.upgrade().is_none());
+        assert!(matches!(
+            map.get_ref(&1),
+            Some(crate::value::AotCaptureRef::ConstValue(_))
+        ));
+        assert!(
+            matches!(map.get_ref(&2), Some(crate::value::AotCaptureRef::ConstValue(v)) if v.to_number() == -42.0)
+        );
+        // -0.0 and uninitialized TDZ cells stay as Rc<RefCell<...>>.
+        assert!(matches!(
+            map.get_ref(&3),
+            Some(crate::value::AotCaptureRef::ConstCell(_))
+        ));
+        assert!(matches!(
+            map.get_ref(&4),
+            Some(crate::value::AotCaptureRef::ConstCell(_))
+        ));
+        // Late TDZ initialization is observed through the retained cell.
+        *tdz_cell.borrow_mut() = (crate::Value::Number(99.0), true);
+        for sparse in [false, true] {
+            let mut bindings: Vec<Option<Rc<RefCell<(crate::Value, bool)>>>> = vec![None; 5];
+            if sparse {
+                let mut s_bindings = SparseSlots::new(&[1, 2, 3, 4]);
+                let mut s_getters = SparseSlots::new(&[1, 2, 3, 4]);
+                let mut s_setters = SparseSlots::new(&[1, 2, 3, 4]);
+                super::init_captures_sparse(&map, &mut s_bindings, &mut s_getters, &mut s_setters);
+                for i in 1..5 {
+                    bindings[i] = s_bindings.get(&(i as u32)).cloned();
+                    assert_eq!(s_setters.get(&(i as u32)), Some(&crate::Value::Undefined));
+                }
+            } else {
+                let mut d_bindings = [const { None }; 5];
+                let mut d_getters = [const { None }; 5];
+                let mut d_setters = [const { None }; 5];
+                super::init_captures_dense(&map, &mut d_bindings, &mut d_getters, &mut d_setters);
+                for i in 1..5 {
+                    bindings[i] = d_bindings[i].clone();
+                    assert_eq!(d_setters[i], Some(crate::Value::Undefined));
+                }
+            }
+            assert_eq!(bindings[2].as_ref().unwrap().borrow().0.to_number(), -42.0);
+            assert!(bindings[2].as_ref().unwrap().borrow().1);
+            assert!(
+                bindings[3]
+                    .as_ref()
+                    .unwrap()
+                    .borrow()
+                    .0
+                    .to_number()
+                    .is_sign_negative()
+            );
+            assert_eq!(bindings[4].as_ref().unwrap().borrow().0.to_number(), 99.0);
+        }
+        // Cloned capture map keeps inline const values intact.
+        let cloned = map.clone();
+        assert!(
+            matches!(cloned.get_ref(&2), Some(crate::value::AotCaptureRef::ConstValue(v)) if v.to_number() == -42.0)
+        );
     }
 }

@@ -136,6 +136,8 @@ impl Immediate {
     /// DOM node id. Not a page-arena handle: the epoch slot stores the
     /// realm generation so a reset cannot alias a recycled `NodeId`.
     const TAG_DOM: u64 = 9;
+    /// Internal tombstone sentinel for compact Map/Set storage (never exposed as a JS Value).
+    const TAG_TOMBSTONE: u64 = 10;
     const TAG_MASK: u64 = 0xF;
     const HANDLE_SHIFT: u64 = 4;
     /// Bits 36..50 of a tagged handle word: page-arena epoch (15 bits).
@@ -146,6 +148,7 @@ impl Immediate {
 
     pub const UNDEFINED: Self = Self(Self::QNAN | Self::TAG_UNDEF);
     pub const NULL: Self = Self(Self::QNAN | Self::TAG_NULL);
+    pub(crate) const TOMBSTONE: Self = Self(Self::QNAN | Self::TAG_TOMBSTONE);
 
     #[inline]
     pub const fn from_bool(b: bool) -> Self {
@@ -232,6 +235,11 @@ impl Immediate {
     #[inline]
     pub const fn is_null(self) -> bool {
         self.0 == Self::NULL.0
+    }
+
+    #[inline]
+    pub(crate) const fn is_tombstone(self) -> bool {
+        self.0 == Self::TOMBSTONE.0
     }
 
     #[inline]
@@ -1844,6 +1852,9 @@ pub enum AotCaptureRef {
     Number(*const Cell<Option<f64>>),
     /// Immutable binding cell (see [`AotCapture::ConstCell`]).
     ConstCell(*const RefCell<(Value, bool)>),
+    /// Initialized immutable binding value packed inline in `PackedCapture`
+    /// with zero heap allocation.
+    ConstValue(Value),
 }
 
 impl AotCaptureRef {
@@ -1898,11 +1909,14 @@ const PACKED_TAG_IMM_PAIR: usize = 0b110;
 /// word itself identifies this form. The page-arena epoch lives in bits
 /// 36..50, so a stale handle stays stale exactly as the original `Value` did.
 const INLINE_ACCESSOR_TOP_MIN: u64 = 0x7ff8;
-
-#[inline]
-fn is_inline_accessor_word(word: usize) -> bool {
-    (word as u64) >> 48 >= INLINE_ACCESSOR_TOP_MIN
-}
+const INLINE_ACCESSOR_TOP_MAX: u64 = 0x7fff;
+/// Inline initialized `ConstCell` value: top 16 bits in `0xfff8..=0xffff`
+/// (bit 63 set on a quiet-NaN tagged `Immediate`, or `INLINE_CONST_TAG_I32`
+/// carrying a 32-bit signed integer). Disjoint from canonical pointers
+/// (`top16 == 0`) and inline getter-only accessors (`0x7ff8..=0x7fff`).
+const INLINE_CONST_SIGN_BIT: u64 = 1u64 << 63;
+const INLINE_CONST_TOP_MIN: u64 = 0xfff8;
+const INLINE_CONST_TAG_I32: u64 = 10;
 
 /// 8-byte tagged `Rc` representation of [`AotCapture`] (12 B/slot with parallel `u32` key).
 #[repr(transparent)]
@@ -1914,13 +1928,82 @@ const _: () = assert!(std::mem::align_of::<Cell<Option<f64>>>() >= 8);
 const _: () = assert!(std::mem::align_of::<(Value, Value)>() >= 8);
 const _: () = assert!(std::mem::align_of::<(Immediate, Immediate)>() >= 8);
 
+#[inline]
+fn is_inline_const_word(word: usize) -> bool {
+    (word as u64) >> 48 >= INLINE_CONST_TOP_MIN
+}
+
+#[inline]
+fn is_inline_accessor_word(word: usize) -> bool {
+    let top = (word as u64) >> 48;
+    (INLINE_ACCESSOR_TOP_MIN..=INLINE_ACCESSOR_TOP_MAX).contains(&top)
+}
+
+#[inline]
+fn try_pack_inline_const_cell(rc: &Rc<RefCell<(Value, bool)>>) -> Option<std::num::NonZeroUsize> {
+    let binding = rc.borrow();
+    if !binding.1 {
+        return None;
+    }
+    let val = &binding.0;
+    if let Some(imm) = val.as_immediate() {
+        let bits = imm.bits();
+        let top = bits >> 48;
+        if (INLINE_ACCESSOR_TOP_MIN..=INLINE_ACCESSOR_TOP_MAX).contains(&top) {
+            // main: Immediate is Copy and page-arena slots are not refcounted.
+            return std::num::NonZeroUsize::new((bits | INLINE_CONST_SIGN_BIT) as usize);
+        }
+        let n = f64::from_bits(bits);
+        let i = n as i32;
+        if (i as f64) == n && (n != 0.0 || n.is_sign_positive()) {
+            let word = INLINE_CONST_SIGN_BIT
+                | Immediate::QNAN
+                | INLINE_CONST_TAG_I32
+                | ((i as u32 as u64) << 4);
+            return std::num::NonZeroUsize::new(word as usize);
+        }
+    }
+    None
+}
+
+#[inline]
+fn unpack_inline_const_cloned(word: usize) -> Value {
+    let bits = word as u64;
+    if (bits & 0xF) == INLINE_CONST_TAG_I32 {
+        let i = ((bits >> 4) as u32) as i32;
+        return Value::Number(i as f64);
+    }
+    owned_immediate(Immediate::from_bits(bits & !INLINE_CONST_SIGN_BIT))
+}
+
+#[inline]
+fn unpack_inline_const_owned(word: usize) -> Value {
+    let bits = word as u64;
+    if (bits & 0xF) == INLINE_CONST_TAG_I32 {
+        let i = ((bits >> 4) as u32) as i32;
+        return Value::Number(i as f64);
+    }
+    Value::Imm(Immediate::from_bits(bits & !INLINE_CONST_SIGN_BIT))
+}
+
+/// One owned `Value::Imm` for `imm`, taking a heap-handle reference for it.
+#[inline]
+fn owned_immediate(imm: Immediate) -> Value {
+    Value::Imm(imm)
+}
+
 impl PackedCapture {
     #[inline]
     fn from_capture(capture: AotCapture) -> Self {
         let (ptr, tag) = match capture {
             AotCapture::Cell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CELL),
             AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
-            AotCapture::ConstCell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CONST_CELL),
+            AotCapture::ConstCell(rc) => {
+                if let Some(word) = try_pack_inline_const_cell(&rc) {
+                    return Self(word);
+                }
+                (Rc::into_raw(rc) as usize, PACKED_TAG_CONST_CELL)
+            }
             AotCapture::Accessors(get, set) => {
                 if let (Some(g), Some(s)) = (get.as_immediate(), set.as_immediate()) {
                     // Getter-only pair with an immediate getter: store the
@@ -1962,6 +2045,9 @@ impl PackedCapture {
     #[inline]
     fn as_ref(&self) -> AotCaptureRef {
         let word = self.0.get();
+        if is_inline_const_word(word) {
+            return AotCaptureRef::ConstValue(unpack_inline_const_cloned(word));
+        }
         if is_inline_accessor_word(word) {
             return AotCaptureRef::Accessors(
                 Value::Imm(Immediate::from_bits(word as u64)),
@@ -1991,6 +2077,10 @@ impl PackedCapture {
     fn into_capture(self) -> AotCapture {
         let this = std::mem::ManuallyDrop::new(self);
         let word = this.0.get();
+        if is_inline_const_word(word) {
+            let val = unpack_inline_const_owned(word);
+            return AotCapture::ConstCell(Rc::new(RefCell::new((val, true))));
+        }
         if is_inline_accessor_word(word) {
             return AotCapture::Accessors(
                 Value::Imm(Immediate::from_bits(word as u64)),
@@ -2032,8 +2122,9 @@ impl PackedCapture {
 impl Clone for PackedCapture {
     #[inline]
     fn clone(&self) -> Self {
-        // Inline accessor words own no allocation.
-        if is_inline_accessor_word(self.0.get()) {
+        let word = self.0.get();
+        if is_inline_const_word(word) || is_inline_accessor_word(word) {
+            // main: inline words own no allocation.
             return Self(self.0);
         }
         let addr = self.ptr_addr();
@@ -2065,8 +2156,9 @@ impl Clone for PackedCapture {
 impl Drop for PackedCapture {
     #[inline]
     fn drop(&mut self) {
-        // Inline accessor words own no allocation.
-        if is_inline_accessor_word(self.0.get()) {
+        let word = self.0.get();
+        if is_inline_const_word(word) || is_inline_accessor_word(word) {
+            // main: inline words own no allocation.
             return;
         }
         let addr = self.ptr_addr();
