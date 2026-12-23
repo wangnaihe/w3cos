@@ -1532,6 +1532,11 @@ fn patch_and_compute(
     }
     let mut styles = Vec::with_capacity(dirty.len());
     let mut paint_only = true;
+    // Inline-level items, replaced elements, and siblings sharing an inline or
+    // float formatting context must re-collect their formatting context when
+    // geometry changes (see `sync_paint_cache`); an in-place style patch on
+    // `CACHE` cannot be adopted as the paint tree.
+    let mut paint_adopt_safe = cache.paint_results.is_some();
     let key = (cache.structure, cache.source_structure);
     let previous = (dirty.len() == 1)
         .then(|| located_style(key, &cache.component, dirty[0].as_u32()).cloned())
@@ -1562,14 +1567,35 @@ fn patch_and_compute(
             if !geometry_only_change(&old, &style) {
                 return false;
             }
-            paint_only &= local_paint_only(&old, &style);
+            let local_paint = local_paint_only(&old, &style);
+            if paint_adopt_safe
+                && !local_paint
+                && (inline_level_item(&old)
+                    || inline_level_item(&style)
+                    || component_is_replaced(&cache.component, id.as_u32())
+                    || shares_inline_or_float_context(&cache.component, id.as_u32()))
+            {
+                paint_adopt_safe = false;
+            }
+            paint_only &= local_paint;
         } else if let Some(old) = old {
             if old.scroll_marker_group() != ScrollMarkerGroup::None {
                 return false;
             }
-            paint_only &= local_paint_only(old, &style);
+            let local_paint = local_paint_only(old, &style);
+            if paint_adopt_safe
+                && !local_paint
+                && (inline_level_item(old)
+                    || inline_level_item(&style)
+                    || component_is_replaced(&cache.component, id.as_u32())
+                    || shares_inline_or_float_context(&cache.component, id.as_u32()))
+            {
+                paint_adopt_safe = false;
+            }
+            paint_only &= local_paint;
         } else {
             paint_only = false;
+            paint_adopt_safe = false;
         }
         styles.push((id.as_u32(), style));
     }
@@ -1789,6 +1815,7 @@ fn patch_and_compute(
         // The splice replaced the element's subtree in place: the known
         // style paths outside it still lead to their boxes (each use checks
         // the box id), so carry them over to the new structure key.
+        cache.paint_results = None;
         let paths = held_paths.take().unwrap_or_else(take_style_paths);
         crate::layout_ng::forget_patch_memo();
         restore_style_paths(paths, (cache.structure, cache.source_structure));
@@ -1894,7 +1921,7 @@ fn patch_and_compute(
             Vec::new()
         };
         let slots = results.layout_slots.take();
-        cache.paint_results = Some(std::rc::Rc::new(results.clone()));
+        cache.paint_results = paint_adopt_safe.then(|| std::rc::Rc::new(results.clone()));
         defer_client_rects(
             Some(client_key),
             results.layout_cache,
@@ -2029,6 +2056,8 @@ fn recompute(cache: &mut Cache, viewport_w: f32, viewport_h: f32) -> bool {
             let _ = host_rect_snaps(flat, &results.layout_cache, &results.text_fragments);
         }
         let slots = results.layout_slots.take();
+        cache.paint_results =
+            (cache.paint_results.is_some() && !resync).then(|| std::rc::Rc::new(results.clone()));
         defer_client_rects(None, results.layout_cache, results.text_fragments);
         if lazy {
             publish_host_rects(&cache.node_ids, slots);
@@ -3284,6 +3313,8 @@ fn ng_lowering_stable(old: &w3cos_std::style::Style, new: &w3cos_std::style::Sty
         keys
     };
     geometry_only_change(old, new)
+        && !inline_level_item(old)
+        && !inline_level_item(new)
         && matches!(old.width, Dimension::Auto) == matches!(new.width, Dimension::Auto)
         && old.text_indent() == new.text_indent()
         && old.text_align() == new.text_align()
@@ -5695,6 +5726,44 @@ mod paint_layout_tests {
         assert_eq!(paint_layout_stats().0, rebuilds1 + 1);
         assert_eq!(paint_adopt_count(), adopts1);
         assert!(frame.rgba.chunks_exact(4).any(|p| p == [0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn inline_geometry_edit_rebuilds_instead_of_patching_in_place() {
+        if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+            return;
+        }
+        crate::dom::reset_document();
+        invalidate();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let div = crate::dom::create_element("div");
+        crate::dom::set_style_property(div, "width", "192px");
+        let span = crate::dom::create_element("span");
+        crate::dom::set_style_property(span, "border-color", "blue");
+        crate::dom::set_style_property(span, "border-style", "solid solid solid none");
+        crate::dom::set_style_property(span, "border-width", "2px 2px 2px 0px");
+        let text = crate::dom::create_text_node("Last line");
+        crate::dom::append_child(span, text);
+        crate::dom::append_child(div, span);
+        crate::dom::append_child(crate::dom::body_id(), div);
+
+        assert!(flush());
+
+        // Geometry edit on an inline box must re-lower its inline formatting
+        // context rather than patching Component.style in place (which would
+        // also poison layout_ng::cache under the node's style revision).
+        let id = NodeId::from_u32(span);
+        let saved = crate::dom::with_document(|doc| doc.get_style(id).clone());
+        crate::dom::set_style_property(span, "padding-bottom", "3px");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "retained");
+
+        crate::dom::with_document_mut(|doc| {
+            *doc.get_style_mut_for_property(id, "padding-bottom") = saved;
+        });
+        crate::dom::invalidate_animated_style(span);
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "retained");
     }
 
     fn paint_rect(id: u32) -> crate::layout::LayoutRect {
