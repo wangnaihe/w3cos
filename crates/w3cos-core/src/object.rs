@@ -77,6 +77,223 @@ impl BrandSet {
     }
 }
 
+/// Own keys marked non-enumerable, packed into one 8-byte tagged pointer:
+/// - `0`: empty
+/// - bit 0 == 0 (non-zero): `Rc::into_raw` of a single [`SharedKey`] (`String`, 8-aligned)
+/// - bit 0 == 1: `Box::into_raw` of [`KeySetMany`] | 1 (2..=8 keys linear vec, >8 hash set)
+pub(crate) struct KeySet(usize);
+
+const KEY_SET_MANY_TAG: usize = 1;
+
+const _: () = assert!(std::mem::size_of::<KeySet>() == 8);
+const _: () = assert!(std::mem::align_of::<String>() >= 2);
+const _: () = assert!(std::mem::align_of::<KeySetMany>() >= 2);
+
+impl Default for KeySet {
+    #[inline]
+    fn default() -> Self {
+        Self(0)
+    }
+}
+
+impl Drop for KeySet {
+    fn drop(&mut self) {
+        let raw = self.0;
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            if raw & KEY_SET_MANY_TAG == 0 {
+                drop(SharedKey::from_raw(raw as *const String));
+            } else {
+                drop(Box::from_raw((raw & !KEY_SET_MANY_TAG) as *mut KeySetMany));
+            }
+        }
+    }
+}
+
+impl Clone for KeySet {
+    fn clone(&self) -> Self {
+        let raw = self.0;
+        if raw == 0 {
+            return Self(0);
+        }
+        unsafe {
+            if raw & KEY_SET_MANY_TAG == 0 {
+                Rc::increment_strong_count(raw as *const String);
+                Self(raw)
+            } else {
+                let cloned = (&*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany)).clone();
+                Self((Box::into_raw(Box::new(cloned)) as usize) | KEY_SET_MANY_TAG)
+            }
+        }
+    }
+}
+
+enum KeySetIter<'a> {
+    Empty,
+    One(std::iter::Once<&'a str>),
+    Few(std::slice::Iter<'a, SharedKey>),
+    Many(std::collections::hash_set::Iter<'a, SharedKey>),
+}
+
+impl<'a> Iterator for KeySetIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(it) => it.next(),
+            Self::Few(it) => it.next().map(SharedKey::as_str),
+            Self::Many(it) => it.next().map(SharedKey::as_str),
+        }
+    }
+}
+
+impl KeySet {
+    #[inline]
+    fn from_one(key: SharedKey) -> Self {
+        let raw = key.into_raw() as usize;
+        debug_assert!(raw != 0 && raw & KEY_SET_MANY_TAG == 0);
+        Self(raw)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        let raw = self.0;
+        if raw == 0 {
+            return false;
+        }
+        unsafe {
+            if raw & KEY_SET_MANY_TAG == 0 {
+                (*(raw as *const String)).as_str() == key
+            } else {
+                match &*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany) {
+                    KeySetMany::Few(list) => list.iter().any(|k| k.as_str() == key),
+                    KeySetMany::Many(set) => set.contains(key),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: &str) -> bool {
+        let raw = self.0;
+        if raw == 0 {
+            *self = Self::from_one(SharedKey::new(key));
+            return true;
+        }
+        if raw & KEY_SET_MANY_TAG == 0 {
+            let existing_str = unsafe { (*(raw as *const String)).as_str() };
+            if existing_str == key {
+                return false;
+            }
+            let prev = unsafe { SharedKey::from_raw(raw as *const String) };
+            let mut list = Vec::with_capacity(2);
+            list.push(prev);
+            list.push(SharedKey::new(key));
+            let next = Box::into_raw(Box::new(KeySetMany::Few(list))) as usize;
+            self.0 = next | KEY_SET_MANY_TAG;
+            return true;
+        }
+        let inner = unsafe { &mut *((raw & !KEY_SET_MANY_TAG) as *mut KeySetMany) };
+        match inner {
+            KeySetMany::Few(list) => {
+                if list.iter().any(|k| k.as_str() == key) {
+                    return false;
+                }
+                if list.len() >= KEY_SET_LINEAR {
+                    let mut set: FastSet<SharedKey> = std::mem::take(list).into_iter().collect();
+                    set.insert(SharedKey::new(key));
+                    *inner = KeySetMany::Many(set);
+                } else {
+                    if list.len() == list.capacity() {
+                        list.reserve_exact(1);
+                    }
+                    list.push(SharedKey::new(key));
+                }
+                true
+            }
+            KeySetMany::Many(set) => set.insert(SharedKey::new(key)),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        let raw = self.0;
+        if raw == 0 {
+            return false;
+        }
+        if raw & KEY_SET_MANY_TAG == 0 {
+            let matches = unsafe { (*(raw as *const String)).as_str() == key };
+            if matches {
+                unsafe { drop(SharedKey::from_raw(raw as *const String)) };
+                self.0 = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            let inner = unsafe { &mut *((raw & !KEY_SET_MANY_TAG) as *mut KeySetMany) };
+            let (removed, collapse) = match inner {
+                KeySetMany::Few(list) => {
+                    let Some(pos) = list.iter().position(|k| k.as_str() == key) else {
+                        return false;
+                    };
+                    list.swap_remove(pos);
+                    let collapse = match list.len() {
+                        0 => Some(Self(0)),
+                        1 => Some(Self::from_one(list.pop().unwrap())),
+                        _ => None,
+                    };
+                    (true, collapse)
+                }
+                KeySetMany::Many(set) => {
+                    let removed = set.remove(key);
+                    let collapse = if set.is_empty() { Some(Self(0)) } else { None };
+                    (removed, collapse)
+                }
+            };
+            if let Some(next) = collapse {
+                *self = next;
+            }
+            removed
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        let raw = self.0;
+        if raw == 0 {
+            KeySetIter::Empty
+        } else if raw & KEY_SET_MANY_TAG == 0 {
+            let s = unsafe { (*(raw as *const String)).as_str() };
+            KeySetIter::One(std::iter::once(s))
+        } else {
+            match unsafe { &*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany) } {
+                KeySetMany::Few(list) => KeySetIter::Few(list.iter()),
+                KeySetMany::Many(set) => KeySetIter::Many(set.iter()),
+            }
+        }
+    }
+
+    fn boxed_bytes(&self) -> usize {
+        let raw = self.0;
+        if raw == 0 || raw & KEY_SET_MANY_TAG == 0 {
+            0
+        } else {
+            let inner = unsafe { &*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany) };
+            std::mem::size_of::<KeySetMany>()
+                + match inner {
+                    KeySetMany::Few(list) => list.capacity() * std::mem::size_of::<SharedKey>(),
+                    KeySetMany::Many(set) => set.capacity() * std::mem::size_of::<SharedKey>(),
+                }
+        }
+    }
+}
+
 /// Rare class / private / enumerability state. Almost every ordinary object
 /// never touches these; they live behind [`JsObject::rare`] so empty objects
 /// stay slab-dense.
@@ -131,165 +348,6 @@ pub(crate) enum KeySetMany {
 
 const KEY_SET_LINEAR: usize = 8;
 
-/// Own keys marked non-enumerable. A lone key (e.g. `constructor` on every
-/// class prototype) lives inline with zero heap allocation; 2..=8 keys use a
-/// compact linear vector; larger sets promote to a hash set.
-#[derive(Clone, Default)]
-pub(crate) enum KeySet {
-    #[default]
-    Empty,
-    One(SharedKey),
-    Many(Box<KeySetMany>),
-}
-
-const _: () = assert!(std::mem::size_of::<KeySet>() == 16);
-
-enum KeySetIter<'a> {
-    Empty,
-    One(std::iter::Once<&'a SharedKey>),
-    Few(std::slice::Iter<'a, SharedKey>),
-    Many(std::collections::hash_set::Iter<'a, SharedKey>),
-}
-
-impl<'a> Iterator for KeySetIter<'a> {
-    type Item = &'a SharedKey;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Empty => None,
-            Self::One(it) => it.next(),
-            Self::Few(it) => it.next(),
-            Self::Many(it) => it.next(),
-        }
-    }
-}
-
-impl KeySet {
-    pub(crate) fn contains(&self, key: &str) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::One(k) => k.as_str() == key,
-            Self::Many(inner) => match inner.as_ref() {
-                KeySetMany::Few(list) => list.iter().any(|k| k.as_str() == key),
-                KeySetMany::Many(set) => set.contains(key),
-            },
-        }
-    }
-
-    pub(crate) fn insert(&mut self, key: &str) -> bool {
-        // Shared heap string: equal keys on many objects (constructor,
-        // prototype, method names) share one allocation and survive reset.
-        match self {
-            Self::Empty => {
-                *self = Self::One(SharedKey::new(key));
-                true
-            }
-            Self::One(existing) => {
-                if existing.as_str() == key {
-                    return false;
-                }
-                let prev = existing.clone();
-                let mut list = Vec::with_capacity(2);
-                list.push(prev);
-                list.push(SharedKey::new(key));
-                *self = Self::Many(Box::new(KeySetMany::Few(list)));
-                true
-            }
-            Self::Many(inner) => match inner.as_mut() {
-                KeySetMany::Few(list) => {
-                    if list.iter().any(|k| k.as_str() == key) {
-                        return false;
-                    }
-                    if list.len() >= KEY_SET_LINEAR {
-                        let mut set: FastSet<SharedKey> =
-                            std::mem::take(list).into_iter().collect();
-                        set.insert(SharedKey::new(key));
-                        **inner = KeySetMany::Many(set);
-                    } else {
-                        if list.len() == list.capacity() {
-                            list.reserve_exact(1);
-                        }
-                        list.push(SharedKey::new(key));
-                    }
-                    true
-                }
-                KeySetMany::Many(set) => set.insert(SharedKey::new(key)),
-            },
-        }
-    }
-
-    pub(crate) fn remove(&mut self, key: &str) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::One(existing) => {
-                if existing.as_str() == key {
-                    *self = Self::Empty;
-                    true
-                } else {
-                    false
-                }
-            }
-            Self::Many(inner) => {
-                let (removed, collapse) = match inner.as_mut() {
-                    KeySetMany::Few(list) => {
-                        let Some(pos) = list.iter().position(|k| k.as_str() == key) else {
-                            return false;
-                        };
-                        list.swap_remove(pos);
-                        let collapse = match list.len() {
-                            0 => Some(Self::Empty),
-                            1 => Some(Self::One(list.pop().unwrap())),
-                            _ => None,
-                        };
-                        (true, collapse)
-                    }
-                    KeySetMany::Many(set) => {
-                        let removed = set.remove(key);
-                        let collapse = if set.is_empty() {
-                            Some(Self::Empty)
-                        } else {
-                            None
-                        };
-                        (removed, collapse)
-                    }
-                };
-                if let Some(next) = collapse {
-                    *self = next;
-                }
-                removed
-            }
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        matches!(self, Self::Empty)
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &SharedKey> {
-        match self {
-            Self::Empty => KeySetIter::Empty,
-            Self::One(k) => KeySetIter::One(std::iter::once(k)),
-            Self::Many(inner) => match inner.as_ref() {
-                KeySetMany::Few(list) => KeySetIter::Few(list.iter()),
-                KeySetMany::Many(set) => KeySetIter::Many(set.iter()),
-            },
-        }
-    }
-
-    fn boxed_bytes(&self) -> usize {
-        match self {
-            Self::Empty | Self::One(_) => 0,
-            Self::Many(inner) => {
-                std::mem::size_of::<KeySetMany>()
-                    + match inner.as_ref() {
-                        KeySetMany::Few(list) => list.capacity() * std::mem::size_of::<SharedKey>(),
-                        KeySetMany::Many(set) => set.capacity() * std::mem::size_of::<SharedKey>(),
-                    }
-            }
-        }
-    }
-}
-
 /// Rare class / private / enumerability state. Almost every ordinary object
 /// never touches these; they live behind [`JsObject::rare`] so empty objects
 /// stay slab-dense. The record itself is kept small (one 64-byte block)
@@ -304,26 +362,19 @@ pub(crate) struct RareObjectData {
     pub(crate) class_brand: Option<std::num::NonZeroU64>,
     /// Usually one brand per class in the instance's chain, so a short
     /// vector instead of a `HashSet` (no hasher state, no bucket table).
-    pub(crate) private_brands: BrandSet,
-    pub(crate) private_elements: PrivateElements,
     /// Own keys that are not enumerable. Ordinary data properties default to
     /// enumerable; `Object.defineProperty` can clear the flag so `for-in` and
     /// `CopyDataProperties` skip them, matching ECMAScript.
     non_enumerable: KeySet,
-    /// Integrity level recorded by `Object.preventExtensions` / `seal` /
-    /// `freeze` so the matching `isExtensible` / `isSealed` / `isFrozen`
-    /// predicates answer consistently (graph walkers such as Code-OSS
-    /// `deepFreeze` rely on `isFrozen` to terminate on cycles). Writes are
-    /// not yet enforced.
-    pub(crate) integrity: IntegrityLevel,
-    /// Construction / proxy / call-slot state; see [`ColdRareData`].
+    /// Construction / private-element / proxy / call-slot state; see [`ColdRareData`].
     pub(crate) cold: Option<Box<ColdRareData>>,
 }
 
-/// The rarest part of [`RareObjectData`]: transient construction state, the
-/// proxy trap table and the call slot.
+/// The rarest part of [`RareObjectData`]: transient construction state,
+/// private elements, the proxy trap table and the call slot.
 #[derive(Clone, Default)]
 pub(crate) struct ColdRareData {
+    pub(crate) private_elements: PrivateElements,
     /// Derived-class instance initializers waiting for their corresponding
     /// `super(...)` call to return. This is internal execution state, not an
     /// observable JavaScript property.
@@ -368,6 +419,28 @@ pub(crate) enum IntegrityLevel {
     Frozen,
 }
 
+impl IntegrityLevel {
+    #[inline]
+    const fn to_bits(self) -> u8 {
+        match self {
+            Self::Extensible => 0,
+            Self::NonExtensible => 1,
+            Self::Sealed => 2,
+            Self::Frozen => 3,
+        }
+    }
+
+    #[inline]
+    const fn from_bits(bits: u8) -> Self {
+        match bits & 0b11 {
+            0 => Self::Extensible,
+            1 => Self::NonExtensible,
+            2 => Self::Sealed,
+            _ => Self::Frozen,
+        }
+    }
+}
+
 /// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
 /// `HeapAllocation::aux` bit: the object has private brands in
 /// [`SIDE_PRIVATE_BRANDS`] instead of a `Box<RareObjectData>`.
@@ -375,8 +448,12 @@ const AUX_SIDE_BRANDS: u8 = 2;
 /// `HeapAllocation::aux` bit: the object owns a [`crate::promise`] state in
 /// `PROMISE_OWNER` keyed by its address.
 const AUX_PROMISE_STATE: u8 = 4;
+/// `HeapAllocation::aux` bits 3..=4: [`IntegrityLevel`] stored inline so
+/// `Object.freeze` / `seal` / `preventExtensions` allocate no `RareObjectData`.
+const AUX_INTEGRITY_SHIFT: u8 = 3;
+const AUX_INTEGRITY_MASK: u8 = 0b11 << AUX_INTEGRITY_SHIFT;
 
-const _: () = assert!(std::mem::size_of::<RareObjectData>() <= 64);
+const _: () = assert!(std::mem::size_of::<RareObjectData>() == 24);
 
 thread_local! {
     /// Private brands of objects whose only rare state is those brands, keyed
@@ -664,31 +741,19 @@ impl JsObject {
 
     /// Allocate rare class / private / enumerability state on first use.
     pub(crate) fn ensure_rare(&mut self) -> &mut RareObjectData {
-        if self.rare.is_none() {
-            let mut rare = RareObjectData::default();
-            if self.heap_allocation.aux() & AUX_SIDE_BRANDS != 0 {
-                let key = std::ptr::from_ref(&*self) as usize;
-                if let Some(brands) = side_brand_take(key) {
-                    rare.private_brands = brands;
-                }
-                self.heap_allocation
-                    .set_aux(self.heap_allocation.aux() & !AUX_SIDE_BRANDS);
-            }
-            self.rare = Some(Box::new(rare));
-        }
-        self.rare.as_mut().expect("rare just allocated")
+        self.rare.get_or_insert_with(Default::default)
     }
 
     /// Releases construction-only rare state once a derived-class instance
     /// initializer has run: drops an empty cold record and, when the rare
-    /// record then holds nothing but private brands, moves those brands back
-    /// to the side table and drops the rare record.
+    /// record then holds nothing else, drops the rare record.
     pub(crate) fn release_construction_state(&mut self) {
         let Some(rare) = self.rare.as_mut() else {
             return;
         };
         if let Some(cold) = rare.cold.as_ref() {
-            let empty = cold.pending_class_initializers.is_empty()
+            let empty = cold.private_elements.0.is_none()
+                && cold.pending_class_initializers.is_empty()
                 && cold.construct_replacement.is_none()
                 && cold.proxy_handler.is_none()
                 && cold.call_slot.is_none();
@@ -697,30 +762,15 @@ impl JsObject {
             }
             rare.cold = None;
         }
-        let only_brands = rare.class_brand.is_none()
-            && rare.private_elements.0.is_none()
-            && rare.non_enumerable.is_empty()
-            && rare.integrity == IntegrityLevel::Extensible
-            && self.heap_allocation.aux() & AUX_HAS_GETTER == 0;
-        if !only_brands {
-            return;
-        }
-        let rare = self.rare.take().expect("rare checked above");
-        if !rare.private_brands.is_empty_runtime() {
-            side_brand_store(std::ptr::from_ref(&*self) as usize, rare.private_brands);
-            self.heap_allocation
-                .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
+        if rare.class_brand.is_none() && rare.non_enumerable.is_empty() {
+            self.rare = None;
         }
     }
 
     /// Records that this object was branded by the class whose brand is
-    /// `brand`. Objects without other rare state keep the brands in a side
-    /// table rather than allocating a `RareObjectData`.
+    /// `brand`, stored in [`SIDE_PRIVATE_BRANDS`] without allocating
+    /// `RareObjectData`.
     pub(crate) fn add_private_brand(&mut self, brand: u64) {
-        if let Some(rare) = self.rare.as_mut() {
-            rare.private_brands.insert(brand);
-            return;
-        }
         side_brand_insert(std::ptr::from_ref(&*self) as usize, brand);
         self.heap_allocation
             .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
@@ -728,9 +778,6 @@ impl JsObject {
 
     /// Whether [`Self::add_private_brand`] recorded `brand` on this object.
     pub(crate) fn has_private_brand(&self, brand: u64) -> bool {
-        if let Some(rare) = self.rare.as_ref() {
-            return rare.private_brands.contains(&brand);
-        }
         if self.heap_allocation.aux() & AUX_SIDE_BRANDS == 0 {
             return false;
         }
@@ -743,19 +790,23 @@ impl JsObject {
             .map_or(true, |rare| !rare.non_enumerable.contains(key))
     }
 
-    /// Raise (never lower) the recorded integrity level.
+    /// Raise (never lower) the recorded integrity level. Stored inline in
+    /// `HeapAllocation::aux` bits 3..=4 so `Object.freeze` / `seal` /
+    /// `preventExtensions` need no `RareObjectData` allocation.
     pub(crate) fn raise_integrity(&mut self, level: IntegrityLevel) {
-        let rare = self.ensure_rare();
-        if level > rare.integrity {
-            rare.integrity = level;
+        if level > self.integrity() {
+            let aux = self.heap_allocation.aux();
+            self.heap_allocation
+                .set_aux((aux & !AUX_INTEGRITY_MASK) | (level.to_bits() << AUX_INTEGRITY_SHIFT));
         }
     }
 
     /// The recorded integrity level.
+    #[inline]
     pub(crate) fn integrity(&self) -> IntegrityLevel {
-        self.rare
-            .as_ref()
-            .map_or(IntegrityLevel::Extensible, |rare| rare.integrity)
+        IntegrityLevel::from_bits(
+            (self.heap_allocation.aux() & AUX_INTEGRITY_MASK) >> AUX_INTEGRITY_SHIFT,
+        )
     }
 
     /// Mark an own property non-enumerable.
@@ -1255,41 +1306,37 @@ impl JsObject {
         let property_bytes = self.properties.heap_bytes();
         let mut rare_bytes = 0usize;
         if let Some(rare) = self.rare.as_ref() {
-            let pending_bytes = rare.cold().map_or(0, |cold| {
-                std::mem::size_of::<ColdRareData>().saturating_add(
-                    cold.pending_class_initializers
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(u64, Value, Value)>()),
-                )
+            let cold_bytes = rare.cold().map_or(0, |cold| {
+                let private_element_bytes = cold
+                    .private_elements
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<((u64, String), PrivateElement)>())
+                    .saturating_add(cold.private_elements.boxed_bytes())
+                    .saturating_add(
+                        cold.private_elements
+                            .keys()
+                            .map(|(_, name)| name.capacity())
+                            .fold(0usize, usize::saturating_add),
+                    );
+                std::mem::size_of::<ColdRareData>()
+                    .saturating_add(
+                        cold.pending_class_initializers
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(u64, Value, Value)>()),
+                    )
+                    .saturating_add(private_element_bytes)
             });
-            let private_brand_bytes = rare
-                .private_brands
-                .capacity()
-                .saturating_mul(std::mem::size_of::<u64>());
-            let private_element_bytes = rare
-                .private_elements
-                .capacity()
-                .saturating_mul(std::mem::size_of::<((u64, String), PrivateElement)>())
-                .saturating_add(rare.private_elements.boxed_bytes())
-                .saturating_add(
-                    rare.private_elements
-                        .keys()
-                        .map(|(_, name)| name.capacity())
-                        .fold(0usize, usize::saturating_add),
-                );
             let non_enumerable_bytes = rare
                 .non_enumerable
                 .iter()
                 .map(|key| {
                     // Each heap key owns its bytes plus the Rc header; shared
                     // keys are counted once per set (an upper bound).
-                    key.as_str().len() + 2 * std::mem::size_of::<usize>()
+                    key.len() + 2 * std::mem::size_of::<usize>()
                 })
                 .fold(rare.non_enumerable.boxed_bytes(), usize::saturating_add);
             rare_bytes = std::mem::size_of::<RareObjectData>()
-                .saturating_add(pending_bytes)
-                .saturating_add(private_brand_bytes)
-                .saturating_add(private_element_bytes)
+                .saturating_add(cold_bytes)
                 .saturating_add(non_enumerable_bytes);
         }
         self.heap_allocation.set_bytes(
@@ -1305,10 +1352,7 @@ impl JsObject {
         let rare = self.rare.as_ref().map(|rare| {
             Box::new(RareObjectData {
                 class_brand: rare.class_brand,
-                private_brands: BrandSet::default(),
-                private_elements: PrivateElements::default(),
                 non_enumerable: rare.non_enumerable.clone(),
-                integrity: rare.integrity,
                 cold: rare
                     .cold()
                     .and_then(|cold| cold.call_slot.clone())
@@ -1320,13 +1364,14 @@ impl JsObject {
                     }),
             })
         });
-        let clone = Self {
+        let mut clone = Self {
             properties: self.properties.clone(),
             prototype: self.prototype.clone(),
             rare,
             heap_allocation,
         };
         clone.set_has_getter_properties(self.has_getter_properties());
+        clone.raise_integrity(self.integrity());
         clone.refresh_heap_accounting();
         Value::Object(Rc::new(RefCell::new(clone)))
     }
@@ -1342,37 +1387,68 @@ impl Default for JsObject {
 mod tests {
     #[test]
     fn brand_only_rare_records_stay_small() {
-        // Private-brand / non-enumerable / integrity records must not pay for
-        // construction, proxy or call-slot state (one 64-byte block).
+        // Non-enumerable / class-brand records stay in a compact 24-byte block,
+        // while integrity and private brands allocate no RareObjectData at all.
         let size = std::mem::size_of::<RareObjectData>();
-        assert!(size <= 64, "RareObjectData grew to {size} bytes");
+        assert_eq!(size, 24, "RareObjectData grew to {size} bytes");
         let mut obj = JsObject::new();
-        obj.ensure_rare().private_brands.insert(5);
-        obj.mark_non_enumerable("hidden");
+        obj.add_private_brand(5);
         obj.raise_integrity(IntegrityLevel::Frozen);
+        assert!(
+            obj.rare.is_none(),
+            "integrity and private brands must not allocate RareObjectData"
+        );
+        assert!(obj.has_private_brand(5));
+        assert_eq!(obj.integrity(), IntegrityLevel::Frozen);
+
+        obj.mark_non_enumerable("hidden");
         let rare = obj.rare.as_ref().unwrap();
         assert!(
             rare.cold.is_none(),
-            "brand-only objects allocate no cold record"
+            "non-enumerable-only objects allocate no cold record"
         );
-        assert!(rare.private_brands.contains(&5));
         assert!(obj.rare_non_enumerable("hidden") && !obj.rare_non_enumerable("shown"));
-        assert_eq!(obj.integrity(), IntegrityLevel::Frozen);
-        let rare = obj.rare.as_mut().unwrap();
-        assert!(rare.private_elements.get(&(5, "x".into())).is_none());
-        rare.private_elements
+        let cold = obj.ensure_rare().cold_mut();
+        assert!(cold.private_elements.get(&(5, "x".into())).is_none());
+        cold.private_elements
             .insert((5, "x".into()), PrivateElement::Field(Value::Number(1.0)));
         assert!(matches!(
-            rare.private_elements.get(&(5, "x".into())),
+            cold.private_elements.get(&(5, "x".into())),
             Some(PrivateElement::Field(_))
         ));
-        assert_eq!(rare.private_elements.keys().count(), 1);
-        assert!(rare.private_elements.remove(&(5, "x".into())).is_some());
-        assert!(rare.cold.is_none());
+        assert_eq!(cold.private_elements.keys().count(), 1);
+        assert!(cold.private_elements.remove(&(5, "x".into())).is_some());
     }
 
     use super::*;
     use crate::proxy::ProxyBuilder;
+
+    #[test]
+    fn tagged_keyset_transitions_clone_and_drop() {
+        assert_eq!(std::mem::size_of::<KeySet>(), 8);
+        let mut ks = KeySet::default();
+        assert!(ks.is_empty());
+        assert!(ks.insert("a"));
+        assert!(!ks.insert("a"));
+        assert!(ks.contains("a"));
+        assert_eq!(ks.iter().collect::<Vec<_>>(), vec!["a"]);
+        let ks_one = ks.clone();
+        assert!(ks_one.contains("a"));
+        // Promote One -> Few -> Many (> 8)
+        for i in 0..10 {
+            assert!(ks.insert(&format!("k{i}")));
+        }
+        let ks_many = ks.clone();
+        for i in 0..10 {
+            assert!(ks_many.contains(&format!("k{i}")));
+        }
+        // Remove down to Empty
+        for i in 0..10 {
+            assert!(ks.remove(&format!("k{i}")));
+        }
+        assert!(ks.remove("a"));
+        assert!(ks.is_empty());
+    }
 
     #[test]
     fn basic_get_set() {
@@ -1747,7 +1823,10 @@ impl JsObject {
             {
                 push_value(out, "[[ConstructReplacement]]".to_string(), replacement);
             }
-            let mut private = rare.private_elements.iter().collect::<Vec<_>>();
+            let mut private = rare
+                .cold()
+                .map(|cold| cold.private_elements.iter().collect::<Vec<_>>())
+                .unwrap_or_default();
             private.sort_by(|a, b| a.0.1.cmp(&b.0.1));
             for ((_, name), element) in private {
                 match element {
