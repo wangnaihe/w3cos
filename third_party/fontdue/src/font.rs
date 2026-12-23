@@ -765,7 +765,9 @@ impl Font {
                 return cached - 1;
             }
             let glyph = self.lookup_glyph_index_uncached(character);
-            self.ascii_glyphs[codepoint as usize].store(glyph + 1, Ordering::Relaxed);
+            if let Some(tag) = glyph.checked_add(1) {
+                self.ascii_glyphs[codepoint as usize].store(tag, Ordering::Relaxed);
+            }
             return glyph;
         }
         let font = self as *const Font as usize;
