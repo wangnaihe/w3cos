@@ -1678,16 +1678,18 @@ impl RunBits {
     }
 }
 
-/// `W3COS_ASCII_PUNCT_BREAK` (`0` off, `1` on, `verify`): the ASCII fast
+/// `W3COS_ASCII_PUNCT_BREAK` (default on; `0`/`false` off, `verify`): the ASCII fast
 /// path of [`item_internal_opportunity`] also accepts `,` and `.`, which
 /// never open a break opportunity inside printable ASCII text.
 fn ascii_punct_break_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("W3COS_ASCII_PUNCT_BREAK").as_deref() {
-        Ok("1" | "true") => 1,
-        Ok("verify") => 2,
-        _ => 0,
-    })
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_ASCII_PUNCT_BREAK").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
 }
 
 thread_local! {
