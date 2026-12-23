@@ -184,6 +184,7 @@ pub mod process;
     not(target_env = "ohos")
 ))]
 pub mod pty;
+mod public_suffix;
 pub mod push_web;
 pub mod pwa;
 pub mod reporting_web;
