@@ -236,7 +236,8 @@ nokhwa = { version = "0.10.11", default-features = false, optional = true, featu
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
-psl = { workspace = true }
+# Pinned to the exact rule set encoded in public_suffix_table.bin.
+psl = "=2.1.281"
 w3cos-core = { workspace = true }
 
 [[bin]]
