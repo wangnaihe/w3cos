@@ -5304,7 +5304,7 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
     // not only XML's five predefined entities. Keeping this decoder shared by
     // both parsers prevents XHTML references such as `&times;` and `&divide;`
     // from disappearing at `GeneralRef` boundaries before layout and bidi.
-    let decoded = html_escape::decode_html_entities(input);
+    let decoded = crate::html_entities::decode_html_entities(input);
     decode_unhandled_numeric_character_references(&decoded)
 }
 
