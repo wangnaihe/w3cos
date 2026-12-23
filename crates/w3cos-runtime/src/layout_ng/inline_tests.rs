@@ -3656,3 +3656,50 @@ fn block_text_memo_font_revision_invalidation() {
     assert_eq!(off, on);
     assert_eq!(off, verify);
 }
+
+/// `dom::reset_document()` starts a new document whose serial is mixed into
+/// every retained fingerprint, so the previous document's retained layout
+/// results can never match again: the reset drops them.
+#[test]
+fn reset_document_drops_retained_layout_results() {
+    use crate::html_parser_host::InertParserScriptHost;
+    use crate::html_parser_state::StreamingDocumentParser;
+    use std::rc::Rc;
+
+    let mut html = String::from(r#"<!DOCTYPE html><body style="margin:0">"#);
+    for i in 0..12 {
+        html.push_str(&format!(
+            r#"<div style="margin:4px 0;width:300px"><span>message {i} kept layout results</span></div>"#
+        ));
+    }
+    html.push_str("</body>");
+    crate::dom::reset_document();
+    crate::jsdom::reset_bridge();
+    crate::incremental_layout::invalidate();
+    let mut parser = StreamingDocumentParser::new_with_script_host(
+        Rc::new(InertParserScriptHost),
+        "http://localhost/retained-reset.html",
+    )
+    .expect("parser");
+    parser.write(&html).expect("html");
+    parser.finish().expect("finish");
+    cache::clear_retained();
+    let tree = crate::dom::to_component_tree();
+    let flat = pre_flatten(&tree);
+    let first = layout_tree_with_text(&tree, &flat, 1280.0, 720.0).expect("ng");
+    assert!(
+        cache::retained_results_len_for_test() > 0,
+        "a layout pass keeps its results for the next flush"
+    );
+    // A second pass over the same document still finds them.
+    let second = layout_tree_with_text(&tree, &flat, 1280.0, 720.0).expect("ng");
+    assert_eq!(format!("{first:?}"), format!("{second:?}"));
+    assert!(cache::retained_results_len_for_test() > 0);
+
+    crate::dom::reset_document();
+    assert_eq!(
+        cache::retained_results_len_for_test(),
+        0,
+        "reset_document drops the previous document's retained layout results"
+    );
+}

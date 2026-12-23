@@ -79,6 +79,7 @@ pub fn reset_document() {
     clear_document_dirty();
     crate::incremental_layout::invalidate();
     crate::layout_ng::clear_retained_lines();
+    crate::layout_ng::clear_retained_results();
     crate::definite_layout::invalidate();
     crate::jsdom::invalidate_scroll_size_cache();
 }

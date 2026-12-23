@@ -1247,6 +1247,23 @@ pub(super) fn forget_retained_layouts_for_test() {
     RETAINED.with(|retained| retained.borrow_mut().layouts.clear());
 }
 
+/// Drop cross-flush retained layout results (e.g. on document reset),
+/// freeing the old document's results before the next document builds. A
+/// new document's fingerprints carry its serial, so the previous
+/// document's entries can never match again.
+pub(super) fn clear_retained_results() {
+    RETAINED.with(|retained| *retained.borrow_mut() = Retained::default());
+}
+
+/// Test helper: how many fingerprints the retained layout results hold.
+#[cfg(test)]
+pub(super) fn retained_results_len_for_test() -> usize {
+    RETAINED.with(|retained| {
+        let retained = retained.borrow();
+        retained.layouts.len() + retained.min_max.len()
+    })
+}
+
 /// Drop every retained result.
 #[allow(dead_code)]
 pub(super) fn clear_retained() {

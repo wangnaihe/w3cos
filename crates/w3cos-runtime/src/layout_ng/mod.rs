@@ -1791,3 +1791,8 @@ mod tests;
 pub(crate) fn clear_retained_lines() {
     inline::clear_retained_lines();
 }
+
+/// Drop cross-flush retained layout results when the document is reset.
+pub(crate) fn clear_retained_results() {
+    cache::clear_retained_results();
+}
