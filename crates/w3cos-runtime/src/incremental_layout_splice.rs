@@ -795,6 +795,13 @@ fn row_item_stays_tallest(root: &Component, path: &[usize], levels: usize, dh: f
     true
 }
 
+/// Whether `component` or any of its descendants carries a CSSOM fragment owner.
+fn subtree_carries_cssom_owner(component: &Component) -> bool {
+    let mut counts = std::collections::HashMap::new();
+    super::collect_cssom_owners(component, &mut counts);
+    !counts.is_empty()
+}
+
 fn carries_cssom_owner(component: &Component) -> bool {
     let mut counts = std::collections::HashMap::new();
     super::collect_cssom_owners(
@@ -5119,8 +5126,21 @@ pub(super) fn try_style_subtree(
         // own style stays the computed style already assigned, so a later
         // background edit is still paint-only.
         crate::layout_ng::forget_patch_memo();
-        at_path_mut(&mut cache.component, &solve_path).children = relowered.children;
-        cache.owner_counts = None;
+        let target = at_path_mut(&mut cache.component, &solve_path);
+        // Re-lowering replaces only this element's children. When the retained
+        // owner totals were empty and neither the old nor the new children
+        // carry a CSSOM fragment owner, the totals stay empty; keep them so
+        // the next style-subtree edit does not rescan the whole tree.
+        let keep_empty = cache
+            .owner_counts
+            .as_ref()
+            .is_some_and(|counts| counts.is_empty())
+            && !subtree_carries_cssom_owner(target)
+            && !subtree_carries_cssom_owner(&relowered);
+        target.children = relowered.children;
+        if !keep_empty {
+            cache.owner_counts = None;
+        }
     }
     cache.engine.invalidate();
     cache.engine_pending.clear();
@@ -6044,6 +6064,149 @@ mod tests {
             assert_client_rects_match_full(&format!("rects after width {width}"));
         }
         super::STYLE_SUBTREE_OWNERS_OVERRIDE.with(|o| o.set(None));
+    }
+
+    /// Column-flex width edits re-lower the edited element. On a tree without
+    /// CSSOM fragment owners the re-lower keeps the retained (empty) owner
+    /// totals, so the next style-subtree edit does not rescan the tree; once
+    /// an owner appears, is edited, and disappears again, `getClientRects()`
+    /// stays exact and the totals (`W3COS_OWNER_COUNTS_RETAIN=verify`)
+    /// match a fresh walk.
+    #[test]
+    fn style_subtree_column_flex_relower_keeps_owner_counts_exact() {
+        use crate::incremental_layout::{
+            OWNER_COUNTS_RETAIN_HITS, OWNER_COUNTS_RETAIN_MISMATCHES, OWNER_COUNTS_RETAIN_OVERRIDE,
+        };
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                OWNER_COUNTS_RETAIN_OVERRIDE.with(|m| m.set(None));
+                super::STYLE_SUBTREE_OWNERS_OVERRIDE.with(|o| o.set(None));
+            }
+        }
+        let _restore = Restore;
+        OWNER_COUNTS_RETAIN_OVERRIDE.with(|m| m.set(Some(2)));
+        OWNER_COUNTS_RETAIN_HITS.with(|n| n.set(0));
+        OWNER_COUNTS_RETAIN_MISMATCHES.with(|n| n.set(0));
+        super::STYLE_SUBTREE_OWNERS_OVERRIDE.with(|o| o.set(Some(true)));
+
+        // Owner-free column flex page: the chat container and three items.
+        crate::dom::reset_document();
+        crate::incremental_layout::invalidate();
+        let chat = crate::dom::create_element("div");
+        style(
+            chat,
+            &[
+                ("display", "flex"),
+                ("flex-direction", "column"),
+                ("gap", "12px"),
+                ("padding", "16px"),
+                ("font-size", "14px"),
+                ("line-height", "20px"),
+            ],
+        );
+        crate::dom::append_child(crate::dom::body_id(), chat);
+        let mut items = Vec::new();
+        for index in 0..3 {
+            let item = crate::dom::create_element("div");
+            style(item, &[("padding", "8px")]);
+            let text = crate::dom::create_text_node(
+                &format!("plain item {index} with a few words that wrap when narrow ").repeat(3),
+            );
+            crate::dom::append_child(item, text);
+            crate::dom::append_child(chat, item);
+            items.push(item);
+        }
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("plain initial");
+        assert!(
+            super::super::client_rect_snapshot().is_empty(),
+            "plain initial rects: owner-free page published fragment rects"
+        );
+
+        let mut subtree_edits = 0;
+        for (step, width) in ["600px", "420px", "700px", "480px", "600px", "380px"]
+            .into_iter()
+            .enumerate()
+        {
+            let target = if step % 2 == 0 { chat } else { items[1] };
+            crate::dom::set_style_property(target, "width", width);
+            assert!(crate::incremental_layout::flush());
+            if crate::incremental_layout::last_flush_stats().kind == "style-subtree" {
+                subtree_edits += 1;
+            }
+            assert_matches_full(&format!("plain width {width}"));
+            assert!(
+                super::super::client_rect_snapshot().is_empty(),
+                "plain width {width} rects: owner-free page published fragment rects"
+            );
+        }
+        assert!(
+            subtree_edits >= 3,
+            "expected style-subtree edits on the owner-free page, got {subtree_edits}"
+        );
+        let hits = OWNER_COUNTS_RETAIN_HITS.with(std::cell::Cell::get);
+        assert!(
+            hits >= 2,
+            "expected retained empty owner totals across column-flex re-lowers, got {hits} hits"
+        );
+
+        // Add a fragment owner (inline `code` with a background) inside an item.
+        let code = crate::dom::create_element("code");
+        style(
+            code,
+            &[("font-family", "monospace"), ("background", "#f0f0f0")],
+        );
+        crate::dom::append_child(code, crate::dom::create_text_node("fn_call()"));
+        crate::dom::append_child(items[1], code);
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("owner added");
+        assert_client_rects_match_full("owner added rects");
+        for width in ["520px", "680px", "440px"] {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("owner width {width}"));
+            assert_client_rects_match_full(&format!("owner width {width} rects"));
+        }
+        // Edit the owner itself, then move it to another item, then remove it.
+        crate::dom::set_style_property(code, "padding", "0 4px");
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("owner edited");
+        assert_client_rects_match_full("owner edited rects");
+        crate::dom::append_child(items[2], code);
+        assert!(crate::incremental_layout::flush());
+        assert_matches_full("owner moved");
+        assert_client_rects_match_full("owner moved rects");
+        for width in ["600px", "400px"] {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("moved owner width {width}"));
+            assert_client_rects_match_full(&format!("moved owner width {width} rects"));
+        }
+        crate::dom::remove_child(items[2], code);
+        assert!(crate::incremental_layout::flush());
+        // Removing a child is a structural splice whose result is checked by
+        // the existing splice tests; here only the fragment rects matter.
+        assert!(
+            super::super::client_rect_snapshot().is_empty(),
+            "owner removed rects: fragment rects left after the owner was removed"
+        );
+        // Back to an owner-free tree: the fast path must be usable again and
+        // still exact.
+        for width in ["560px", "720px", "460px", "640px"] {
+            crate::dom::set_style_property(chat, "width", width);
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("after removal width {width}"));
+            assert!(
+                super::super::client_rect_snapshot().is_empty(),
+                "after removal width {width} rects: owner-free page published fragment rects"
+            );
+        }
+        assert_eq!(
+            OWNER_COUNTS_RETAIN_MISMATCHES.with(std::cell::Cell::get),
+            0,
+            "retained owner totals diverged from a fresh walk"
+        );
     }
 
     #[test]
