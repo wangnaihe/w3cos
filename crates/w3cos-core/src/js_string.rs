@@ -309,6 +309,16 @@ impl SharedKey {
     pub(crate) fn to_js_string(&self) -> JsString {
         JsString::from_heap_rc(Rc::clone(&self.0))
     }
+
+    #[inline]
+    pub(crate) fn into_raw(self) -> *const String {
+        Rc::into_raw(self.0)
+    }
+
+    #[inline]
+    pub(crate) unsafe fn from_raw(ptr: *const String) -> Self {
+        Self(unsafe { Rc::from_raw(ptr) })
+    }
 }
 
 impl Deref for SharedKey {

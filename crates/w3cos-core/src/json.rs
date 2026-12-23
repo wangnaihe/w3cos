@@ -435,20 +435,27 @@ pub fn stringify(args: Vec<Value>) -> Value {
     } else {
         String::new()
     };
+    let whitelist: Option<Vec<String>> = replacer
+        .as_array()
+        .map(|keys| keys.borrow().iter().map(|v| v.to_js_string()).collect());
     let mut context = SerializeContext {
         replacer,
+        whitelist,
         gap,
         indent: String::new(),
         stack: HashSet::new(),
     };
-    match serialize(&mut context, "", &value) {
-        Some(text) => Value::from(text),
-        None => Value::Undefined,
+    let mut out = String::new();
+    if serialize_into(&mut context, "", &value, &mut out) {
+        Value::from(out)
+    } else {
+        Value::Undefined
     }
 }
 
 struct SerializeContext {
     replacer: Value,
+    whitelist: Option<Vec<String>>,
     gap: String,
     indent: String,
     /// Pointers of the arrays/objects currently being serialized (cycle
@@ -472,75 +479,116 @@ impl SerializeContext {
         self.stack.remove(&pointer);
     }
 
+    #[inline]
     fn colon(&self) -> &'static str {
         if self.gap.is_empty() { ":" } else { ": " }
     }
 }
 
-/// `None` = the value is dropped from the output (undefined / function).
-fn serialize(context: &mut SerializeContext, key: &str, value: &Value) -> Option<String> {
+/// Streams JSON directly into `out`. Returns `false` when the value is omitted
+/// (undefined / function) and leaves `out` unchanged.
+fn serialize_into(
+    context: &mut SerializeContext,
+    key: &str,
+    value: &Value,
+    out: &mut String,
+) -> bool {
     // SerializeJSONProperty step 2: an object's callable `toJSON` runs first.
     let to_json = if value.as_object().is_some() || value.as_array().is_some() {
         value.get_property("toJSON")
     } else {
         Value::Undefined
     };
+    let called;
     let value = if to_json.is_callable() {
-        &to_json.call(value.clone(), vec![Value::from(key.to_string())])
+        called = to_json.call(value.clone(), vec![Value::from(key.to_string())]);
+        &called
     } else {
         value
     };
+    let replaced;
     let value = if context.replacer.is_function() {
-        context.replacer.call(
+        replaced = context.replacer.call(
             Value::Undefined,
             vec![Value::from(key.to_string()), value.clone()],
-        )
+        );
+        &replaced
     } else {
-        value.clone()
+        value
     };
     match value.unpack() {
-        crate::value::ValueUnpack::Undefined | crate::value::ValueUnpack::Function(_) => None,
-        crate::value::ValueUnpack::Null => Some("null".to_string()),
-        crate::value::ValueUnpack::Bool(b) => Some(b.to_string()),
-        crate::value::ValueUnpack::Number(n) => Some(serialize_number(n)),
-        crate::value::ValueUnpack::String(s) => Some(serialize_string(s.as_str())),
+        crate::value::ValueUnpack::Undefined | crate::value::ValueUnpack::Function(_) => false,
+        crate::value::ValueUnpack::Null => {
+            out.push_str("null");
+            true
+        }
+        crate::value::ValueUnpack::Bool(b) => {
+            out.push_str(if b { "true" } else { "false" });
+            true
+        }
+        crate::value::ValueUnpack::Number(n) => {
+            write_json_number(n, out);
+            true
+        }
+        crate::value::ValueUnpack::String(s) => {
+            write_json_string(s.as_str(), out);
+            true
+        }
         crate::value::ValueUnpack::Array(items) => {
             let pointer = items.identity();
             context.enter(pointer);
-            // Children serialize with the deeper indent already applied so
-            // nested containers line up.
-            let inner = push_indent(context);
-            let mut parts = Vec::new();
-            for (index, item) in items.borrow().iter().enumerate() {
-                let text = if crate::value::is_array_hole(&item) {
-                    "null".to_string()
-                } else {
-                    serialize(context, &index.to_string(), &item)
-                        .unwrap_or_else(|| "null".to_string())
-                };
-                parts.push(text);
+            let borrowed = items.borrow();
+            if borrowed.is_empty() {
+                drop(borrowed);
+                context.leave(pointer);
+                out.push_str("[]");
+                return true;
             }
-            let outer = pop_indent(context, &inner);
+            let prev_indent_len = context.indent.len();
+            if !context.gap.is_empty() {
+                context.indent.push_str(&context.gap);
+            }
+            out.push('[');
+            let mut key_buf = String::new();
+            for (index, item) in borrowed.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                if !context.gap.is_empty() {
+                    out.push('\n');
+                    out.push_str(&context.indent);
+                }
+                if crate::value::is_array_hole(&item) {
+                    out.push_str("null");
+                } else {
+                    use std::fmt::Write;
+                    key_buf.clear();
+                    let _ = write!(&mut key_buf, "{index}");
+                    if !serialize_into(context, &key_buf, &item, out) {
+                        out.push_str("null");
+                    }
+                }
+            }
+            drop(borrowed);
+            context.indent.truncate(prev_indent_len);
+            if !context.gap.is_empty() {
+                out.push('\n');
+                out.push_str(&context.indent);
+            }
+            out.push(']');
             context.leave(pointer);
-            Some(render_container('[', ']', &parts, &inner, &outer))
+            true
         }
         crate::value::ValueUnpack::Object(object) => {
             let pointer = object.identity();
             context.enter(pointer);
-            let whitelist: Option<Vec<String>> = match &context.replacer {
-                keys if keys.as_array().is_some() => Some(
-                    keys.as_array()
-                        .expect("array")
-                        .borrow()
-                        .iter()
-                        .map(|v| v.to_js_string())
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let inner = push_indent(context);
-            let mut parts = Vec::new();
             let keys = object.borrow().visible_own_keys();
+            let prev_indent_len = context.indent.len();
+            if !context.gap.is_empty() {
+                context.indent.push_str(&context.gap);
+            }
+            out.push('{');
+            let mut wrote_any = false;
             for key in keys {
                 // Hidden runtime plumbing never reaches JSON output, nor do
                 // non-enumerable properties (SerializeJSONObject uses
@@ -548,7 +596,7 @@ fn serialize(context: &mut SerializeContext, key: &str, value: &Value) -> Option
                 if key.starts_with("__w3cos_") || object.borrow().rare_non_enumerable(&key) {
                     continue;
                 }
-                if let Some(allowed) = &whitelist {
+                if let Some(allowed) = &context.whitelist {
                     if !allowed.contains(&key) {
                         continue;
                     }
@@ -560,71 +608,81 @@ fn serialize(context: &mut SerializeContext, key: &str, value: &Value) -> Option
                     // Accessor property: [[Get]] runs the getter.
                     value.get_property(&key)
                 };
-                if let Some(text) = serialize(context, &key, &child) {
-                    parts.push(format!(
-                        "{}{}{}",
-                        serialize_string(&key),
-                        context.colon(),
-                        text
-                    ));
+                let mark = out.len();
+                if wrote_any {
+                    out.push(',');
+                }
+                if !context.gap.is_empty() {
+                    out.push('\n');
+                    out.push_str(&context.indent);
+                }
+                write_json_string(&key, out);
+                out.push_str(context.colon());
+                if serialize_into(context, &key, &child, out) {
+                    wrote_any = true;
+                } else {
+                    out.truncate(mark);
                 }
             }
-            let outer = pop_indent(context, &inner);
+            context.indent.truncate(prev_indent_len);
+            if wrote_any && !context.gap.is_empty() {
+                out.push('\n');
+                out.push_str(&context.indent);
+            }
+            out.push('}');
             context.leave(pointer);
-            Some(render_container('{', '}', &parts, &inner, &outer))
+            true
         }
     }
 }
 
-/// Deepen the current indent by one gap; returns the new (child) indent.
-fn push_indent(context: &mut SerializeContext) -> String {
-    let gap = context.gap.clone();
-    context.indent.push_str(&gap);
-    context.indent.clone()
-}
-
-/// Restore the indent to before the matching [`push_indent`]; returns the
-/// restored (parent) indent.
-fn pop_indent(context: &mut SerializeContext, inner: &str) -> String {
-    context.indent.truncate(inner.len() - context.gap.len());
-    context.indent.clone()
-}
-
-fn render_container(open: char, close: char, parts: &[String], inner: &str, outer: &str) -> String {
-    if parts.is_empty() {
-        return format!("{open}{close}");
-    }
-    if inner == outer {
-        // Compact mode (no gap).
-        return format!("{open}{}{close}", parts.join(","));
-    }
-    let body = parts
-        .iter()
-        .map(|part| format!("{inner}{part}"))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    format!("{open}\n{body}\n{outer}{close}")
-}
-
 /// JS number → JSON text: integers without a trailing `.0`, non-finite
 /// values as `null`.
-fn serialize_number(n: f64) -> String {
+fn write_json_number(n: f64, out: &mut String) {
+    use std::fmt::Write;
     if !n.is_finite() {
-        return "null".to_string();
-    }
-    if n == 0.0 {
-        return "0".to_string();
-    }
-    if n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64 {
-        format!("{}", n as i64)
+        out.push_str("null");
+    } else if n == 0.0 {
+        out.push('0');
+    } else if n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64 {
+        let _ = write!(out, "{}", n as i64);
     } else {
-        format!("{n}")
+        let _ = write!(out, "{n}");
     }
 }
 
-/// Quote + escape via serde_json (identical escaping rules to JS).
-fn serialize_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+/// Quote + escape directly into `out` per RFC 8259 (matching `serde_json::to_string`).
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(seq) = esc {
+            out.push_str(seq);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
 }
 
 #[cfg(test)]

@@ -1127,12 +1127,9 @@ const DICT_FLAG_WIDE: u64 = 1u64 << 63;
 #[repr(C)]
 struct DictHeader {
     meta: u64,
-    /// Positions into entries, hashed by key. Boxed on demand only once
-    /// `len > DICT_LINEAR` so small dictionaries pay no hash table allocation.
-    index: Option<Box<hashbrown::HashTable<u32>>>,
 }
 
-const _: () = assert!(std::mem::size_of::<DictHeader>() == 16);
+const _: () = assert!(std::mem::size_of::<DictHeader>() == 8);
 const _: () = assert!(std::mem::size_of::<DictHeader>() % std::mem::align_of::<Immediate>() == 0);
 const _: () =
     assert!(std::mem::size_of::<DictHeader>() % std::mem::align_of::<(JsString, Value)>() == 0);
@@ -1167,14 +1164,10 @@ impl ThinDictBuf {
 
     fn layout(cap: usize, wide: bool) -> std::alloc::Layout {
         let header = std::alloc::Layout::new::<DictHeader>();
-        if wide {
+        let entries = if wide {
             let entries =
                 std::alloc::Layout::array::<(JsString, Value)>(cap).expect("wide dict layout");
-            header
-                .extend(entries)
-                .expect("wide dict layout")
-                .0
-                .pad_to_align()
+            header.extend(entries).expect("wide dict layout").0
         } else {
             let values =
                 std::alloc::Layout::array::<Immediate>(cap).expect("compact dict values layout");
@@ -1187,8 +1180,25 @@ impl ThinDictBuf {
                 .extend(handles)
                 .expect("compact dict layout")
                 .0
-                .pad_to_align()
-        }
+        };
+        // Dictionaries that can exceed DICT_LINEAR keep the optional hash-index
+        // pointer in an 8-byte slot after the entries. Smaller dictionaries never
+        // build an index, so they stay one header word smaller than the old
+        // 16-byte DictHeader and often land in a smaller mimalloc size class.
+        let layout = if Self::has_index_slot(cap) {
+            entries
+                .extend(std::alloc::Layout::new::<usize>())
+                .expect("dict index slot layout")
+                .0
+        } else {
+            entries
+        };
+        layout.pad_to_align()
+    }
+
+    #[inline]
+    fn has_index_slot(cap: usize) -> bool {
+        cap > DICT_LINEAR
     }
 
     fn with_capacity_mode(cap: usize, wide: bool, epoch: u16, has_index_key: bool) -> Self {
@@ -1201,10 +1211,13 @@ impl ThinDictBuf {
         unsafe {
             ptr.as_ptr().write(DictHeader {
                 meta: Self::pack_meta(0, cap, epoch, has_index_key, wide),
-                index: None,
             });
         }
-        Self(ptr)
+        let buf = Self(ptr);
+        if Self::has_index_slot(cap) {
+            unsafe { buf.index_slot().write(0) };
+        }
+        buf
     }
 
     #[inline]
@@ -1280,6 +1293,76 @@ impl ThinDictBuf {
     #[inline]
     fn wide_ptr_for(base: *mut DictHeader) -> *mut (JsString, Value) {
         unsafe { base.add(1).cast::<(JsString, Value)>() }
+    }
+
+    /// Byte offset of the trailing index pointer, 8-byte aligned.
+    #[inline]
+    fn index_slot_offset(cap: usize, wide: bool) -> usize {
+        let end = if wide {
+            std::mem::size_of::<DictHeader>() + cap * std::mem::size_of::<(JsString, Value)>()
+        } else {
+            std::mem::size_of::<DictHeader>()
+                + cap * std::mem::size_of::<Immediate>()
+                + cap * std::mem::size_of::<u32>()
+        };
+        (end + 7) & !7
+    }
+
+    #[inline]
+    fn index_slot(&self) -> *mut usize {
+        let cap = self.cap();
+        debug_assert!(Self::has_index_slot(cap));
+        unsafe {
+            self.0
+                .as_ptr()
+                .cast::<u8>()
+                .add(Self::index_slot_offset(cap, self.is_wide()))
+                .cast::<usize>()
+        }
+    }
+
+    #[inline]
+    fn index_ptr(&self) -> *mut hashbrown::HashTable<u32> {
+        if !Self::has_index_slot(self.cap()) {
+            return std::ptr::null_mut();
+        }
+        unsafe { (*self.index_slot()) as *mut hashbrown::HashTable<u32> }
+    }
+
+    #[inline]
+    fn index_ref(&self) -> Option<&hashbrown::HashTable<u32>> {
+        unsafe { self.index_ptr().as_ref() }
+    }
+
+    #[inline]
+    fn index_mut(&mut self) -> Option<&mut hashbrown::HashTable<u32>> {
+        unsafe { self.index_ptr().as_mut() }
+    }
+
+    fn set_index(&mut self, index: Option<Box<hashbrown::HashTable<u32>>>) {
+        let old = self.take_index();
+        drop(old);
+        let raw = index.map_or(0, |b| Box::into_raw(b) as usize);
+        if raw == 0 && !Self::has_index_slot(self.cap()) {
+            return;
+        }
+        debug_assert!(Self::has_index_slot(self.cap()) || raw == 0);
+        if Self::has_index_slot(self.cap()) {
+            unsafe { self.index_slot().write(raw) };
+        } else {
+            debug_assert!(raw == 0);
+        }
+    }
+
+    fn take_index(&mut self) -> Option<Box<hashbrown::HashTable<u32>>> {
+        let ptr = self.index_ptr();
+        if ptr.is_null() {
+            return None;
+        }
+        unsafe {
+            self.index_slot().write(0);
+            Some(Box::from_raw(ptr))
+        }
     }
 
     #[inline]
@@ -1419,6 +1502,7 @@ impl ThinDictBuf {
         assert!(new_cap <= DICT_MAX_CAP, "dict capacity overflow");
         let len = self.len();
         let wide = self.is_wide();
+        let index = self.take_index();
         let old_layout = Self::layout(old_cap, wide);
         let new_layout = Self::layout(new_cap, wide);
         if !wide && new_cap < old_cap {
@@ -1432,6 +1516,7 @@ impl ThinDictBuf {
             unsafe { std::alloc::realloc(self.0.as_ptr().cast(), old_layout, new_layout.size()) }
                 .cast::<DictHeader>();
         let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            drop(index);
             std::alloc::handle_alloc_error(new_layout);
         };
         self.0 = ptr;
@@ -1443,6 +1528,12 @@ impl ThinDictBuf {
             }
         }
         self.set_cap(new_cap);
+        if Self::has_index_slot(new_cap) {
+            let raw_idx = index.map_or(0, |b| Box::into_raw(b) as usize);
+            unsafe { self.index_slot().write(raw_idx) };
+        } else {
+            drop(index);
+        }
     }
 
     #[cold]
@@ -1456,9 +1547,13 @@ impl ThinDictBuf {
         let new_cap = min_cap.max(len);
         let epoch = self.epoch();
         let has_index = self.has_index_key();
-        let index = self.header_mut().index.take();
+        let index = self.take_index();
         let mut wide = Self::with_capacity_mode(new_cap, true, 0, has_index);
-        wide.header_mut().index = index;
+        if Self::has_index_slot(new_cap) {
+            wide.set_index(index);
+        } else {
+            drop(index);
+        }
         unsafe {
             let src_vals = Self::values_ptr_for(self.0.as_ptr());
             let src_handles = Self::handles_ptr_for(self.0.as_ptr(), old_cap);
@@ -1483,10 +1578,9 @@ impl ThinDictBuf {
 
     fn rebuild_index(&mut self) {
         let len = self.len();
+        debug_assert!(Self::has_index_slot(self.cap()));
         let mut table = self
-            .header_mut()
-            .index
-            .take()
+            .take_index()
             .unwrap_or_else(|| Box::new(hashbrown::HashTable::new()));
         table.clear();
         table.reserve(len, |&i| key_hash(self.key_str(i as usize)));
@@ -1494,12 +1588,12 @@ impl ThinDictBuf {
             let hash = key_hash(self.key_str(i));
             table.insert_unique(hash, i as u32, |&j| key_hash(self.key_str(j as usize)));
         }
-        self.header_mut().index = Some(table);
+        self.set_index(Some(table));
     }
 
     #[inline]
     fn position(&self, key: &str) -> Option<usize> {
-        let Some(index) = self.header().index.as_deref() else {
+        let Some(index) = self.index_ref() else {
             return if self.is_wide() {
                 self.wide_slice()
                     .iter()
@@ -1599,9 +1693,9 @@ impl ThinDictBuf {
         } else {
             self.push_wide(key, value);
         }
-        if let Some(mut table) = self.header_mut().index.take() {
+        if let Some(mut table) = self.take_index() {
             table.insert_unique(hash, i as u32, |&j| key_hash(self.key_str(j as usize)));
-            self.header_mut().index = Some(table);
+            self.set_index(Some(table));
         } else if self.len() > DICT_LINEAR {
             self.rebuild_index();
         }
@@ -1646,8 +1740,8 @@ impl ThinDictBuf {
         };
         self.set_len(len - 1);
         if self.len() <= DICT_LINEAR {
-            self.header_mut().index = None;
-        } else if let Some(index) = self.header_mut().index.as_deref_mut() {
+            self.set_index(None);
+        } else if let Some(index) = self.index_mut() {
             let pos = pos as u32;
             index.retain(|i| {
                 if *i == pos {
@@ -1663,7 +1757,7 @@ impl ThinDictBuf {
     }
 
     fn heap_bytes(&self) -> usize {
-        let index_bytes = self.header().index.as_deref().map_or(0, |index| {
+        let index_bytes = self.index_ref().map_or(0, |index| {
             std::mem::size_of::<hashbrown::HashTable<u32>>().saturating_add(
                 index
                     .capacity()
@@ -1693,6 +1787,7 @@ impl Drop for ThinDictBuf {
                     drop(Value::Imm(vals.add(i).read()));
                 }
             }
+            drop(self.take_index());
             std::ptr::drop_in_place(self.0.as_ptr());
             std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap, wide));
         }
@@ -1705,7 +1800,9 @@ impl Clone for ThinDictBuf {
         let wide = self.is_wide();
         let mut out =
             Self::with_capacity_mode(len, wide, self.epoch() as u16, self.has_index_key());
-        out.header_mut().index = self.header().index.clone();
+        if let Some(index) = self.index_ref() {
+            out.set_index(Some(Box::new(index.clone())));
+        }
         if wide {
             let dst = Self::wide_ptr_for(out.0.as_ptr());
             for (i, entry) in self.wide_slice().iter().enumerate() {
@@ -2427,17 +2524,17 @@ mod tests {
     #[test]
     fn wave21_compact_8b_shaped_and_dict_headers() {
         assert_eq!(std::mem::size_of::<ShapedHeader>(), 8);
-        assert_eq!(std::mem::size_of::<DictHeader>(), 16);
+        assert_eq!(std::mem::size_of::<DictHeader>(), 8);
         // 1-property shaped map: 8B header + 8B slot = 16B.
         let mut shaped = PropertyMap::new();
         shaped.insert_str("w21_a", Value::Number(1.0));
         assert_eq!(shaped.heap_bytes(), 16);
         shaped.insert_str("w21_b", Value::Number(2.0));
         assert_eq!(shaped.heap_bytes(), 24);
-        // 1-property compact dict map: 16B header + 12B entry padded to 8 = 32B.
+        // 1-property compact dict map: 8B header + 12B entry padded to 8 = 24B.
         let mut dict = PropertyMap::new();
         dict.insert_str("w21.dyn.0", Value::Number(0.0));
-        assert_eq!(dict.heap_bytes(), 32);
+        assert_eq!(dict.heap_bytes(), 24);
         // Grow past DICT_LINEAR (12) so out-of-line DICT_INDICES is created,
         // reallocated, cloned, widened, shrunk, and cleaned up on drop.
         for i in 1..20 {
@@ -2739,7 +2836,7 @@ mod tests {
                     + expected_cap * std::mem::size_of::<Immediate>()
             );
         }
-        assert_eq!(std::mem::size_of::<DictHeader>(), 16);
+        assert_eq!(std::mem::size_of::<DictHeader>(), 8);
         let copy = map.clone();
         // Overwrite in place, then leave the shape tree.
         map.insert_str("sb_key_3", Value::Number(3.0));
@@ -2772,9 +2869,11 @@ mod tests {
 
     #[test]
     fn dict_store_stays_compact_and_widens_lazily() {
-        assert_eq!(std::mem::size_of::<DictHeader>(), 16);
-        assert_eq!(ThinDictBuf::layout(1, false).size(), 32);
-        assert_eq!(ThinDictBuf::layout(2, false).size(), 40);
+        assert_eq!(std::mem::size_of::<DictHeader>(), 8);
+        assert_eq!(ThinDictBuf::layout(1, false).size(), 24);
+        assert_eq!(ThinDictBuf::layout(2, false).size(), 32);
+        assert_eq!(ThinDictBuf::layout(3, false).size(), 48);
+        assert_eq!(ThinDictBuf::layout(6, false).size(), 80);
         let mut map = PropertyMap::new();
         for i in 0..12 {
             map.insert_str(&format!("dk_{i}"), Value::Number(i as f64));
@@ -2875,10 +2974,10 @@ mod tests {
     #[test]
     fn thin_dict_buf_single_alloc_index_growth_and_remove() {
         let mut map = PropertyMap::new();
-        // Dynamic keys go straight to ThinDictBuf::from_single (32B for 1 entry).
+        // Dynamic keys go straight to ThinDictBuf::from_single (24B for 1 entry).
         map.insert_str("workbench.action.0", Value::Number(0.0));
         assert!(map.is_dictionary());
-        assert_eq!(map.heap_bytes(), 32);
+        assert_eq!(map.heap_bytes(), 24);
         // Grow past DICT_LINEAR (12) to exercise hash index creation & compact realloc.
         for i in 1..20 {
             map.insert_str(&format!("workbench.action.{i}"), Value::Number(i as f64));
