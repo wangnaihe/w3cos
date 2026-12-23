@@ -506,13 +506,23 @@ struct Cache {
     drain_epoch: u32,
     /// `stylesheet::generation` at the last build or splice.
     sheet_generation: u64,
-    /// No float, out-of-flow (except outside list markers), sticky, or
-    /// multicol box anywhere: a block subtree's used box cannot depend on
-    /// anything but its containing block width.
+    /// [`Document::relational_fallback_count`] the tree reflects.
+    relational_fallbacks: u64,
+    /// No float, multicol, or split inline box anywhere: a block subtree's
+    /// used box can depend only on its containing block width and the
+    /// out-of-flow boxes checked per splice.
     splice_ok: bool,
     /// [`splice_ok`] except that split-inline fragments are allowed: the
     /// structural splice republishes their CSSOM fragment rects per owner.
     splice_owners_ok: bool,
+    /// Some absolutely positioned (except outside list markers), fixed, or
+    /// sticky box is in the tree. A splice then lays out only subtrees that
+    /// contain their own positioned boxes and applies a height change only
+    /// when no such box sits among the boxes it moves.
+    has_positioned: bool,
+    /// The full layout ran under LayoutNG mode but fell back to the legacy
+    /// engine for this tree.
+    legacy_fallback: bool,
     /// Engine flags of the whole tree, reused for a spliced subtree.
     skip_projections: bool,
     measure_text: bool,
@@ -521,6 +531,11 @@ struct Cache {
     /// Boxes per CSSOM fragment owner in `component` (see
     /// [`collect_cssom_owners`]); built on the first splice that needs it.
     owner_counts: Option<HashMap<u32, u32>>,
+    /// Complete NG layout results of the last whole-tree solve, shared with
+    /// `PendingClientRects` so a headless paint on the same DOM state can
+    /// reuse this tree and solve without calling `to_component_tree` or
+    /// `LayoutEngine::compute` again.
+    paint_results: Option<std::rc::Rc<crate::layout::LayoutResults>>,
 }
 
 /// The CSSOM line rects one re-wrapped text run published, relative to its
@@ -1075,6 +1090,8 @@ pub fn flush() -> bool {
     // A retained tree that only needs a structural splice skips the
     // document-wide definite-layout fingerprint below.
     let mut taken = None;
+    // The drain window `taken` covers when the splice attempt consumed it.
+    let mut window_start = None;
     let spliced = CACHE.with(|slot| {
         let mut slot = slot.borrow_mut();
         let Some(cache) = slot.as_mut() else {
@@ -1105,10 +1122,17 @@ pub fn flush() -> bool {
             settle_client_rects(&cache.component);
         }
         if splice::try_splice(cache, &dirty, viewport_w, viewport_h) {
+            cache.paint_results = None;
             cache.structure = layout_gen;
             cache.cascade = cascade;
+            // A splice accepts a changed stylesheet only when the new rules
+            // cannot reach the clean part of the tree.
+            cache.sheet_generation = w3cos_dom::stylesheet::generation();
+            cache.relational_fallbacks =
+                crate::dom::with_document(|document| document.relational_fallback_count());
             return true;
         }
+        window_start = Some(before);
         taken = Some((after, dirty, after));
         false
     });
@@ -1168,9 +1192,21 @@ pub fn flush() -> bool {
             let ng_missed_dirty = !drain_complete
                 && !cache.engine.tree_valid()
                 && crate::layout_ng::mode() == crate::layout_ng::Mode::On;
+            // Mutations since this window opened are all in `dirty` only
+            // when no other consumer drained part of it.
+            let hidden_since = drain_complete
+                .then(|| window_start.unwrap_or(drain_before))
+                .filter(|since| *since <= drain_after);
             if !ng_missed_dirty
                 && !text_stale
-                && patch_and_compute(cache, &dirty, viewport_w, viewport_h, geometry_only)
+                && patch_and_compute(
+                    cache,
+                    &dirty,
+                    viewport_w,
+                    viewport_h,
+                    geometry_only,
+                    hidden_since,
+                )
             {
                 cache.cascade = cascade;
                 ok = true;
@@ -1283,25 +1319,34 @@ fn rebuild(
                         .collect::<Vec<_>>();
                     let snaps =
                         host_rect_snaps(flat, &results.layout_cache, &results.text_fragments);
+                    let paint_results = Some(std::rc::Rc::new(results.clone()));
                     defer_client_rects(None, results.layout_cache, results.text_fragments);
-                    Some((node_ids, snaps))
+                    Some((node_ids, snaps, paint_results))
                 }
                 // A failed layout or a column-count resync: the cold path
                 // (which lowers again for the resync).
                 _ => None,
             }
         };
-        if let Some((node_ids, snaps)) = laid {
+        if let Some((node_ids, snaps, paint_results)) = laid {
             let width_memos = memos_for_tree(&tree, layout_gen, viewport_w, viewport_h, snaps);
-            let splice_ok = splice::tree_is_spliceable(&tree);
-            let splice_owners_ok = splice_ok || splice::tree_is_spliceable_with_owners(&tree);
+            let (splice_ok, has_positioned) = splice::tree_splice_flags(&tree);
+            let splice_owners_ok = splice_ok || splice::tree_splice_flags_with_owners(&tree).0;
+            let legacy_fallback =
+                crate::layout_ng::mode() == crate::layout_ng::Mode::On && engine.tree_valid();
             let skip_projections = can_skip_projections(&tree);
             let measure_text = needs_text_metric(&tree);
             *slot = Some(Cache {
                 drain_epoch,
                 sheet_generation: w3cos_dom::stylesheet::generation(),
+                relational_fallbacks: crate::dom::with_document(|doc| {
+                    doc.relational_fallback_count()
+                }),
                 splice_ok,
                 splice_owners_ok,
+                has_positioned,
+                legacy_fallback,
+                paint_results,
                 skip_projections,
                 measure_text,
                 node_ids_stale: false,
@@ -1370,11 +1415,13 @@ fn rebuild(
         })
         .collect::<Vec<_>>();
     let t4 = std::time::Instant::now();
+    let mut paint_results = None;
     let snaps = if crate::layout_ng::mode() == crate::layout_ng::Mode::On
         && std::env::var_os("W3COS_SPLICE_VERIFY").is_none()
     {
         // CSSOM rects on first read, as for a patch flush or a recompute.
         let snaps = host_rect_snaps(&flat, &results.layout_cache, &results.text_fragments);
+        paint_results = Some(std::rc::Rc::new(results.clone()));
         defer_client_rects(None, results.layout_cache, results.text_fragments);
         snaps
     } else {
@@ -1382,8 +1429,10 @@ fn rebuild(
     };
     let t5 = std::time::Instant::now();
     let width_memos = memos_for_tree(&component, layout_gen, viewport_w, viewport_h, snaps);
-    let splice_ok = splice::tree_is_spliceable(&component);
-    let splice_owners_ok = splice_ok || splice::tree_is_spliceable_with_owners(&component);
+    let (splice_ok, has_positioned) = splice::tree_splice_flags(&component);
+    let splice_owners_ok = splice_ok || splice::tree_splice_flags_with_owners(&component).0;
+    let legacy_fallback =
+        crate::layout_ng::mode() == crate::layout_ng::Mode::On && engine.tree_valid();
     if phase {
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros();
         eprintln!(
@@ -1402,12 +1451,18 @@ fn rebuild(
     *slot = Some(Cache {
         drain_epoch,
         sheet_generation: w3cos_dom::stylesheet::generation(),
+        relational_fallbacks: crate::dom::with_document(|document| {
+            document.relational_fallback_count()
+        }),
         splice_ok,
         splice_owners_ok,
+        has_positioned,
+        legacy_fallback,
         skip_projections,
         measure_text,
         node_ids_stale: false,
         owner_counts: None,
+        paint_results,
         component: RetainedTree::new(component),
         engine,
         structure: layout_gen,
@@ -1449,6 +1504,7 @@ fn patch_and_compute(
     viewport_w: f32,
     viewport_h: f32,
     geometry_only: bool,
+    hidden_since: Option<u32>,
 ) -> bool {
     // A patch can restyle boxes in place; recount fragment owners lazily
     // unless W3COS_OWNER_COUNTS_RETAIN keeps the existing counts when no
@@ -1480,14 +1536,17 @@ fn patch_and_compute(
     let previous = (dirty.len() == 1)
         .then(|| located_style(key, &cache.component, dirty[0].as_u32()).cloned())
         .flatten();
+    let mut hosts = None;
     for id in dirty {
-        // An iframe/object host's box style is not its computed style: the
-        // DOM lowering makes it a replaced inline-block with the 300x150
-        // fallback size (`--w3cos-internal-replaced-element`). Patching the
-        // computed style in would lay it out as a plain inline box; lower
-        // the document again, as Blink rebuilds a LayoutIFrame's style.
-        if located_style(key, &cache.component, id.as_u32()).is_some_and(is_replaced_host) {
+        let old = located_style(key, &cache.component, id.as_u32());
+        if old.is_some_and(is_replaced_host) {
             return false;
+        }
+        if old.is_none()
+            && let Some(since) = hidden_since
+            && splice::hidden_without_box(&cache.component, &mut hosts, *id, since)
+        {
+            continue;
         }
         let style = crate::dom::with_document(|document| document.computed_style_for(*id));
         if cache.owner_counts.is_some() && style_has_cssom_owner_props(&style) {
@@ -1497,19 +1556,38 @@ fn patch_and_compute(
             return false;
         }
         if geometry_only {
-            let Some(old) = located_style(key, &cache.component, id.as_u32()).cloned() else {
+            let Some(old) = old.cloned() else {
                 return false;
             };
             if !geometry_only_change(&old, &style) {
                 return false;
             }
             paint_only &= local_paint_only(&old, &style);
-        } else if let Some(old) = located_style(key, &cache.component, id.as_u32()) {
+        } else if let Some(old) = old {
+            if old.scroll_marker_group() != ScrollMarkerGroup::None {
+                return false;
+            }
             paint_only &= local_paint_only(old, &style);
         } else {
             paint_only = false;
         }
         styles.push((id.as_u32(), style));
+    }
+    if styles.is_empty() {
+        // Every dirty element had no box and still has none, and its
+        // selector effects stay inside its equally boxless subtree.
+        if cache.viewport_w_bits == viewport_w.to_bits()
+            && cache.viewport_h_bits == viewport_h.to_bits()
+        {
+            note_flush("hidden", 0, 0);
+            return true;
+        }
+        let ok = recompute(cache, viewport_w, viewport_h);
+        if ok {
+            cache.viewport_w_bits = viewport_w.to_bits();
+            cache.viewport_h_bits = viewport_h.to_bits();
+        }
+        return ok;
     }
     // A width memo holds every box's rects for one width of one node, so it
     // stays valid only while the edits since are width-only on that node.
@@ -1607,8 +1685,14 @@ fn patch_and_compute(
         }
         restore_rects(&rects);
         match client_rects {
-            MemoClientRects::Map(map) => restore_client_rects((*map).clone()),
-            MemoClientRects::Pending(pending) => restore_pending_client_rects(pending),
+            MemoClientRects::Map(map) => {
+                cache.paint_results = None;
+                restore_client_rects((*map).clone());
+            }
+            MemoClientRects::Pending(pending) => {
+                cache.paint_results = None;
+                restore_pending_client_rects(pending);
+            }
         }
         cache.viewport_w_bits = viewport_w.to_bits();
         cache.viewport_h_bits = viewport_h.to_bits();
@@ -1626,6 +1710,7 @@ fn patch_and_compute(
             viewport_h,
         )
     {
+        cache.paint_results = None;
         crate::layout_ng::forget_patch_memo();
         cache.viewport_w_bits = viewport_w.to_bits();
         cache.viewport_h_bits = viewport_h.to_bits();
@@ -1809,6 +1894,7 @@ fn patch_and_compute(
             Vec::new()
         };
         let slots = results.layout_slots.take();
+        cache.paint_results = Some(std::rc::Rc::new(results.clone()));
         defer_client_rects(
             Some(client_key),
             results.layout_cache,
@@ -1819,6 +1905,7 @@ fn patch_and_compute(
         }
         snaps
     } else {
+        cache.paint_results = None;
         CLIENT_KEY.with(|key| key.set(Some(client_key)));
         let snaps = write_rects(&flat, &results.layout_cache, &results.text_fragments);
         CLIENT_KEY.with(|key| key.set(None));
@@ -1947,6 +2034,7 @@ fn recompute(cache: &mut Cache, viewport_w: f32, viewport_h: f32) -> bool {
             publish_host_rects(&cache.node_ids, slots);
         }
     } else {
+        cache.paint_results = None;
         write_rects(flat, &results.layout_cache, &results.text_fragments);
     }
     !resync
@@ -2275,7 +2363,14 @@ pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u
     let mut stack = vec![component];
     while let Some(component) = stack.pop() {
         let style = &component.style;
-        if let Some(properties) = style.custom_properties().as_ref() {
+        // The key filter has no false negatives: a box that can carry none
+        // of the three owner keys skips the map lookups (a splice scans
+        // every shifted sibling this way).
+        if let Some(properties) = style.custom_properties().as_ref().filter(|properties| {
+            properties.may_contain(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
+                || properties.may_contain(w3cos_std::inline_text::CSSOM_BOX_OWNERS)
+                || properties.may_contain(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
+        }) {
             if let Some(owner) = properties
                 .get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
                 .and_then(|value| value.parse::<u32>().ok())
@@ -3166,6 +3261,8 @@ fn geometry_only_change(old: &w3cos_std::style::Style, new: &w3cos_std::style::S
         && old.direction() == new.direction()
         && old.writing_mode() == new.writing_mode()
         && old.logical_overrides() == new.logical_overrides()
+        && old.scroll_marker_group() == ScrollMarkerGroup::None
+        && new.scroll_marker_group() == ScrollMarkerGroup::None
 }
 
 /// A style edit after which the element's lowered children are unchanged.
@@ -3684,6 +3781,7 @@ fn style_patch_is_safe(style: &w3cos_std::style::Style) -> bool {
     !matches!(style.height, Dimension::Percent(_))
         && style.float == Float::None
         && !is_table(style.display)
+        && style.scroll_marker_group() == ScrollMarkerGroup::None
 }
 
 fn is_table(display: Display) -> bool {
@@ -3820,6 +3918,7 @@ thread_local! {
     static PAINT_REBUILDS: Cell<u32> = const { Cell::new(0) };
     static PAINT_PATCHES: Cell<u32> = const { Cell::new(0) };
     static PAINT_SHIFTS: Cell<u32> = const { Cell::new(0) };
+    static PAINT_ADOPTS: Cell<u32> = const { Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3834,6 +3933,19 @@ pub(crate) fn paint_layout_stats() -> (u32, u32) {
 pub(crate) fn paint_shift_count() -> u32 {
     PAINT_SHIFTS.with(Cell::get)
 }
+
+#[cfg(test)]
+pub(crate) fn paint_adopt_count() -> u32 {
+    PAINT_ADOPTS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn note_paint_adopt() {
+    PAINT_ADOPTS.with(|count| count.set(count.get().saturating_add(1)));
+}
+
+#[cfg(not(test))]
+fn note_paint_adopt() {}
 
 #[cfg(test)]
 fn note_paint_rebuild() {
@@ -4008,18 +4120,22 @@ pub fn with_paint_layout_flat<R>(
     // Paint after layout (the document lifecycle): a structural change is
     // laid out by the retained flush first, and its splices are replayed on
     // the paint tree below.
+    let cache_was_current = flush_cache_current(viewport_w, viewport_h);
     let flushed = splice::paint_splice_enabled() && flush_before_paint(viewport_w, viewport_h);
-    let (structure, cascade) = crate::dom::with_document(|document| {
-        (
-            document.structure_generation(),
-            document.cascade_generation(),
-        )
-    });
-    let dirty = crate::dom::with_document_mut(|document| {
+    let (structure, layout_gen, repaint_text_gen, cascade) =
+        crate::dom::with_document(|document| {
+            (
+                document.structure_generation(),
+                document.layout_generation(),
+                document.repaint_text_generation(),
+                document.cascade_generation(),
+            )
+        });
+    let (drain_before, dirty) = crate::dom::with_document_mut(|document| {
         let before = document.precise_drain_epoch();
         let dirty = document.take_precise_dirty();
         stash_paint_drained(before, &dirty, document.precise_drain_epoch());
-        dirty
+        (before, dirty)
     });
     // The flush cache equals the document now, so a paint tree built or
     // spliced now can follow its later splices.
@@ -4092,7 +4208,21 @@ pub fn with_paint_layout_flat<R>(
             settle_paint_client_rects_with(cache);
         }
         *slot = None;
-        rebuild_paint_cache(&mut slot, structure, cascade, viewport_w, viewport_h)?;
+        if !(cache_was_current
+            && dirty.is_empty()
+            && try_adopt_layout_cache(
+                &mut slot,
+                structure,
+                layout_gen,
+                repaint_text_gen,
+                cascade,
+                drain_before,
+                viewport_w,
+                viewport_h,
+            ))
+        {
+            rebuild_paint_cache(&mut slot, structure, cascade, viewport_w, viewport_h)?;
+        }
         let cache = slot.as_mut().expect("paint layout rebuild stores a cache");
         if synced {
             cache.journal = Some(splice::paint_journal_point());
@@ -4407,6 +4537,75 @@ fn verify_paint_splice(cache: &PaintCache, count: usize, viewport_w: f32, viewpo
     if !same {
         PAINT_SPLICE_MISMATCHES.with(|count| count.set(count.get() + 1));
     }
+}
+
+/// Reuse the geometry cache's retained component tree and NG layout results
+/// when no mutation happened since the last `flush`, skipping both
+/// `to_component_tree` and `LayoutEngine::compute`.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn try_adopt_layout_cache(
+    slot: &mut Option<PaintCache>,
+    structure: u64,
+    layout_gen: u64,
+    repaint_text_gen: u64,
+    cascade: u64,
+    drain_before: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> bool {
+    if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+        return false;
+    }
+    let sheet_gen = w3cos_dom::stylesheet::generation();
+    let vw_bits = viewport_w.to_bits();
+    let vh_bits = viewport_h.to_bits();
+    CACHE.with(|layout_slot| {
+        let Ok(layout_slot) = layout_slot.try_borrow() else {
+            return false;
+        };
+        let Some(cache) = layout_slot.as_ref() else {
+            return false;
+        };
+        if cache.engine.tree_valid()
+            || cache.structure != layout_gen
+            || cache.source_structure != repaint_text_gen
+            || cache.cascade != cascade
+            || cache.sheet_generation != sheet_gen
+            || cache.drain_epoch != drain_before
+            || cache.viewport_w_bits != vw_bits
+            || cache.viewport_h_bits != vh_bits
+        {
+            return false;
+        }
+        let Some(results) = cache.paint_results.as_ref() else {
+            return false;
+        };
+        let component = (*cache.component).clone();
+        let flat = pre_flatten(&component);
+        let node_ids = flat.iter().map(flat_host_id).collect::<Vec<_>>();
+        let mut engine = LayoutEngine::new();
+        engine.set_skip_projections(cache.skip_projections);
+        engine.set_measure_text(true);
+        *slot = Some(PaintCache {
+            component,
+            engine,
+            structure,
+            cascade,
+            viewport_w_bits: vw_bits,
+            viewport_h_bits: vh_bits,
+            node_ids,
+            results: (**results).clone(),
+            shift_lists: None,
+            journal: None,
+            subtree_sizes: None,
+            kept_flat: None,
+            texts_sorted: None,
+        });
+        note_paint_adopt();
+        true
+    })
 }
 
 /// After a multicol layout, record how many ::column boxes each
@@ -5249,6 +5448,255 @@ mod paint_layout_tests {
             .unwrap_or_else(|| panic!("node {id} has no layout rect"))
     }
 
+    /// Layout rects after an incremental `flush`, and after a full one.
+    fn flushed_and_fresh(nodes: &[u32]) -> (Vec<(f32, f32, f32, f32)>, Vec<(f32, f32, f32, f32)>) {
+        let rects = || {
+            crate::dom::with_document(|document| {
+                nodes
+                    .iter()
+                    .map(|node| {
+                        let rect = document.get_layout_rect(NodeId::from_u32(*node));
+                        (rect.x, rect.y, rect.width, rect.height)
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let incremental = rects();
+        invalidate();
+        assert!(flush());
+        (incremental, rects())
+    }
+
+    /// A flex column (outside the definite-layout fast path) holding a
+    /// visible box, a `display: none` box with a child, and another box.
+    fn hidden_pane() -> (u32, u32, u32, u32) {
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let column = crate::dom::create_element("div");
+        crate::dom::set_style_property(column, "display", "flex");
+        crate::dom::set_style_property(column, "flex-direction", "column");
+        crate::dom::append_child(crate::dom::body_id(), column);
+        let first = crate::dom::create_element("div");
+        crate::dom::set_style_property(first, "height", "10px");
+        crate::dom::append_child(column, first);
+        let hidden = crate::dom::create_element("div");
+        crate::dom::set_style_property(hidden, "display", "none");
+        crate::dom::append_child(column, hidden);
+        let child = crate::dom::create_element("div");
+        crate::dom::set_style_property(child, "height", "7px");
+        crate::dom::append_child(hidden, child);
+        let last = crate::dom::create_element("div");
+        crate::dom::set_style_property(last, "height", "10px");
+        crate::dom::append_child(column, last);
+        assert!(flush());
+        (first, hidden, child, last)
+    }
+
+    #[test]
+    fn hidden_element_edits_patch_without_rebuild() {
+        let (first, hidden, child, last) = hidden_pane();
+        crate::dom::set_style_property(hidden, "width", "40px");
+        crate::dom::set_style_property(child, "height", "30px");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[first, last]);
+        assert_eq!(incremental, fresh);
+        assert_eq!(fresh[1].1 - fresh[0].1, 10.0);
+
+        // A class change with no sibling or :has() rule stays inside the
+        // hidden subtree too.
+        let (_, hidden, _, _) = hidden_pane();
+        crate::stylesheet::register_rule(".open", &[("width", "40px")]);
+        crate::stylesheet::register_rule(".open > div", &[("height", "50px")]);
+        crate::dom::set_class_name(hidden, "open");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "hidden");
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn revealed_or_sibling_affecting_hidden_edits_relayout() {
+        // Showing the element needs a box: not skipped.
+        let (first, hidden, child, last) = hidden_pane();
+        crate::dom::set_style_property(hidden, "display", "block");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[first, hidden, child, last]);
+        assert_eq!(incremental, fresh);
+        assert_eq!(fresh[3].1 - fresh[0].1, 17.0);
+
+        // A sibling rule lets the hidden element's class restyle a box.
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".x + div", &[("height", "25px")]);
+        let (first, hidden, _, last) = {
+            crate::jsdom::set_viewport(320.0, 240.0);
+            let column = crate::dom::create_element("div");
+            crate::dom::set_style_property(column, "display", "flex");
+            crate::dom::set_style_property(column, "flex-direction", "column");
+            crate::dom::append_child(crate::dom::body_id(), column);
+            let boxes = ["10px", "", "10px"].map(|height| {
+                let node = crate::dom::create_element("div");
+                if height.is_empty() {
+                    crate::dom::set_style_property(node, "display", "none");
+                } else {
+                    crate::dom::set_style_property(node, "min-height", height);
+                }
+                crate::dom::append_child(column, node);
+                node
+            });
+            assert!(flush());
+            (boxes[0], boxes[1], (), boxes[2])
+        };
+        crate::dom::set_class_name(hidden, "x");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[first, last]);
+        assert_eq!(incremental, fresh);
+        assert_eq!(fresh[1].3, 25.0);
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn inline_or_text_sibling_absent_elements_still_rebuild() {
+        // An inline element is part of its parent's text run, so hiding it
+        // changes that run.
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let column = crate::dom::create_element("div");
+        crate::dom::set_style_property(column, "display", "flex");
+        crate::dom::set_style_property(column, "flex-direction", "column");
+        crate::dom::append_child(crate::dom::body_id(), column);
+        let paragraph = crate::dom::create_element("div");
+        crate::dom::set_style_property(paragraph, "width", "40px");
+        crate::dom::append_child(column, paragraph);
+        let text = crate::dom::create_text_node("aaaa ");
+        crate::dom::append_child(paragraph, text);
+        let link = crate::dom::create_element("a");
+        crate::dom::append_child(paragraph, link);
+        let label = crate::dom::create_text_node("bbbb cccc dddd eeee");
+        crate::dom::append_child(link, label);
+        let after = crate::dom::create_element("div");
+        crate::dom::set_style_property(after, "height", "10px");
+        crate::dom::append_child(column, after);
+        assert!(flush());
+        crate::dom::set_style_property(link, "display", "none");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+        let (incremental, fresh) = flushed_and_fresh(&[paragraph, after]);
+        assert_eq!(incremental, fresh);
+
+        // A hidden element beside text: the container's boxes are not all
+        // principal boxes of element children, so nothing is skipped.
+        let hidden = crate::dom::create_element("span");
+        crate::dom::set_style_property(hidden, "display", "none");
+        crate::dom::append_child(paragraph, hidden);
+        assert!(flush());
+        crate::dom::set_style_property(hidden, "width", "9px");
+        assert!(flush());
+        assert_ne!(last_flush_stats().kind, "hidden");
+    }
+
+    #[test]
+    #[cfg(feature = "cpu-render")]
+    fn paint_reuses_fresh_layout_cache_without_rebuild() {
+        if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+            return;
+        }
+        crate::dom::reset_document();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let box_node = crate::dom::create_element("div");
+        crate::dom::set_style_property(box_node, "width", "80px");
+        crate::dom::set_style_property(box_node, "height", "30px");
+        crate::dom::set_style_property(box_node, "background-color", "red");
+        crate::dom::append_child(crate::dom::body_id(), box_node);
+
+        assert!(flush());
+        let (rebuilds0, _) = paint_layout_stats();
+        let adopts0 = paint_adopt_count();
+        let frame = crate::headless::render_document_rgba_cpu(320, 240).expect("CPU frame");
+        let (rebuilds1, _) = paint_layout_stats();
+        let adopts1 = paint_adopt_count();
+        assert_eq!(
+            rebuilds1, rebuilds0,
+            "paint should adopt CACHE, not rebuild"
+        );
+        assert_eq!(adopts1, adopts0 + 1, "paint should adopt fresh CACHE once");
+        assert!(frame.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+
+        // A second paint with no mutations hits PAINT (scroll/clean reuse).
+        let (_, patches1) = paint_layout_stats();
+        let _ = crate::headless::render_document_rgba_cpu(320, 240).expect("CPU frame 2");
+        let (rebuilds2, patches2) = paint_layout_stats();
+        assert_eq!(rebuilds2, rebuilds1);
+        assert_eq!(patches2, patches1 + 1);
+    }
+
+    #[test]
+    #[cfg(feature = "cpu-render")]
+    fn paint_reuses_layout_cache_after_paint_only_patch() {
+        if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+            return;
+        }
+        crate::dom::reset_document();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let box_node = crate::dom::create_element("div");
+        crate::dom::set_style_property(box_node, "width", "80px");
+        crate::dom::set_style_property(box_node, "height", "30px");
+        crate::dom::set_style_property(box_node, "background-color", "red");
+        crate::dom::append_child(crate::dom::body_id(), box_node);
+        assert!(flush());
+
+        // Paint-only edit flushed to CACHE keeps layout results valid with new color.
+        crate::dom::set_style_property(box_node, "background-color", "rgb(0, 0, 255)");
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "paint");
+
+        let (rebuilds0, _) = paint_layout_stats();
+        let adopts0 = paint_adopt_count();
+        let frame = crate::headless::render_document_rgba_cpu(320, 240).expect("CPU frame");
+        assert_eq!(paint_layout_stats().0, rebuilds0);
+        assert_eq!(paint_adopt_count(), adopts0 + 1);
+        assert!(frame.rgba.chunks_exact(4).any(|p| p == [0, 0, 255, 255]));
+        assert!(!frame.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+    }
+
+    #[test]
+    #[cfg(feature = "cpu-render")]
+    fn paint_rebuilds_when_layout_cache_viewport_or_dirty_differs() {
+        if crate::layout_ng::mode() != crate::layout_ng::Mode::On {
+            return;
+        }
+        crate::dom::reset_document();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let box_node = crate::dom::create_element("div");
+        crate::dom::set_style_property(box_node, "width", "50%");
+        crate::dom::set_style_property(box_node, "height", "20px");
+        crate::dom::set_style_property(box_node, "background-color", "red");
+        crate::dom::append_child(crate::dom::body_id(), box_node);
+        assert!(flush());
+
+        // Different viewport must not adopt CACHE.
+        let (rebuilds0, _) = paint_layout_stats();
+        let adopts0 = paint_adopt_count();
+        let _ = crate::headless::render_document_rgba_cpu(400, 240).expect("CPU frame");
+        assert_eq!(paint_layout_stats().0, rebuilds0 + 1);
+        assert_eq!(paint_adopt_count(), adopts0);
+
+        // Unflushed DOM mutation after flush must not adopt stale CACHE.
+        invalidate();
+        assert!(flush());
+        crate::dom::set_style_property(box_node, "background-color", "rgb(0, 255, 0)");
+        let (rebuilds1, _) = paint_layout_stats();
+        let adopts1 = paint_adopt_count();
+        let frame = crate::headless::render_document_rgba_cpu(320, 240).expect("CPU frame");
+        assert_eq!(paint_layout_stats().0, rebuilds1 + 1);
+        assert_eq!(paint_adopt_count(), adopts1);
+        assert!(frame.rgba.chunks_exact(4).any(|p| p == [0, 255, 0, 255]));
+    }
+
     fn paint_rect(id: u32) -> crate::layout::LayoutRect {
         with_paint_layout(1024.0, 768.0, |component, results| {
             Ok(host_rect(component, results, id))
@@ -5276,6 +5724,40 @@ mod paint_layout_tests {
             .children
             .iter()
             .find_map(|child| component_color(child, id))
+    }
+
+    // The existing required-runtime CI suite runs this without the trace
+    // feature. The independent selected-route smoke runner checks emitted
+    // evidence and process-level negative controls when tracing is enabled.
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn default_layout_selects_ng_for_geometry_and_paint() {
+        crate::dom::reset_document();
+        crate::jsdom::set_viewport(320.0, 240.0);
+        let node = crate::dom::create_element("div");
+        crate::dom::set_style_property(node, "width", "80px");
+        crate::dom::set_style_property(node, "height", "30px");
+        crate::dom::set_style_property(node, "background-color", "red");
+        crate::dom::append_child(crate::dom::body_id(), node);
+
+        // LayoutEngine leaves its compatibility tree valid only after a
+        // successful Legacy result. A cache must exist, so None is not NG.
+        let expect_legacy = crate::layout_ng::mode() != crate::layout_ng::Mode::On;
+        assert!(flush());
+        assert_eq!(last_flush_stats().kind, "rebuild");
+        assert_eq!(retained_legacy_tree_valid(), Some(expect_legacy));
+        let rect = crate::dom::with_document(|doc| doc.get_layout_rect(NodeId::from_u32(node)));
+        assert_eq!((rect.width, rect.height), (80.0, 30.0));
+
+        let frame = crate::headless::render_document_rgba_cpu(320, 240).expect("CPU frame");
+        assert_eq!(frame.rgba.len(), 320 * 240 * 4);
+        assert!(frame.rgba.chunks_exact(4).any(|p| p == [255, 0, 0, 255]));
+        let valid = PAINT.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|cache| cache.engine.tree_valid())
+        });
+        assert_eq!(valid, Some(expect_legacy));
     }
 
     #[test]

@@ -62,6 +62,10 @@ fn eligible(kind: &ComponentKind, style: &Style) -> bool {
         ]
         .into_iter()
         .all(|width| width.unwrap_or(0.0) == 0.0)
+        && style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| properties.contains_key(LOGICAL_ORDER))
 }
 
 pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> Vec<ReplayNode<'a>> {
@@ -161,6 +165,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         for (rank, content) in ["a", "b", "c"].into_iter().enumerate() {
             let mut style = Style::default();
@@ -179,6 +184,7 @@ mod tests {
                 style: style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
         }
         let rects: Vec<_> = [0.0, 10.0, 5.0, 0.0]

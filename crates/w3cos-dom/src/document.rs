@@ -398,7 +398,7 @@ impl MatchedPropertiesCache {
 struct StyleForMemo {
     key: Option<(u64, u64, u64)>,
     /// FxHash for the integer node ids.
-    styles: w3cos_std::fxhash::FxHashMap<u32, w3cos_std::style::Style>,
+    styles: w3cos_std::fxhash::FxHashMap<u32, SharedStyle>,
 }
 
 /// The fields of a computed style that inline whitespace and boundary
@@ -727,6 +727,31 @@ fn shared_declared_style(
     })
 }
 
+fn inline_declaration_fingerprint(style: &CSSStyleDeclaration) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for (name, value) in &style.inline_declarations {
+        for byte in name.as_bytes().iter().chain(value.as_bytes()) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= style.inner.display as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash
+}
+
+fn same_shareable_declaration(left: &CSSStyleDeclaration, right: &CSSStyleDeclaration) -> bool {
+    left.shadow.is_none()
+        && right.shadow.is_none()
+        && left.map_logical == right.map_logical
+        && left.map_block_axis == right.map_block_axis
+        && left.shadow_logical == right.shadow_logical
+        && left.inline_declarations == right.inline_declarations
+        && left.inner == right.inner
+}
+
 /// Shared row style for `height` plus `flex: 0 0 auto` on a column-flex child.
 ///
 /// The declaration strings are the ones the assignment wrote. A value that
@@ -844,7 +869,8 @@ fn column_flex_parent(style: &w3cos_std::style::Style) -> bool {
 /// Preallocated node page. Create loops of a few thousand elements (4k rows
 /// plus their text nodes) must not grow the slab, the dirty stamps, or the
 /// string arena. The page is not tens of thousands of empty slots.
-const PAGE_SLOTS: usize = 16384;
+const SMALL_DOC_THRESHOLD: usize = 5;
+const PAGE_SLOTS: usize = 8192;
 const PAGE_STRING_BYTES: usize = 1 << 18;
 
 fn remember_dirty(stamp: &mut Vec<u32>, epoch: u32, list: &mut Vec<NodeId>, id: NodeId) {
@@ -996,6 +1022,12 @@ pub struct Document {
     /// `precise_stamp[id] == precise_epoch` means `id` is already in `precise_dirty`.
     precise_epoch: u32,
     precise_stamp: Vec<u32>,
+    /// `escape_stamp[id]` is the `precise_epoch` of the last selector change
+    /// on `id` that may restyle nodes outside its own subtree.
+    escape_stamp: Vec<u32>,
+    /// Bumped whenever a `:has()` rule forced a document-wide restyle. A
+    /// retained layout that saw an older value cannot splice.
+    relational_fallbacks: u64,
     scope_epoch: u32,
     scope_stamp: Vec<u32>,
     /// Bumps when the tree shape or baked text metrics change.
@@ -1084,6 +1116,10 @@ pub struct Document {
     /// Elements rendered in the top layer (open popovers), in order.
     top_layer: Vec<NodeId>,
 }
+
+#[path = "document/relational_scope.rs"]
+mod relational_scope;
+use relational_scope::{RelationalChange, RelationalScope};
 
 #[path = "document/table_mutation.rs"]
 mod table_mutation;
@@ -1285,9 +1321,11 @@ impl Document {
             free_list: Vec::new(),
             dirty: Vec::new(),
             precise_dirty: Vec::new(),
+            relational_fallbacks: 0,
             extent: std::cell::RefCell::new(ExtentCache::default()),
             precise_epoch: 1,
             precise_stamp: Vec::new(),
+            escape_stamp: Vec::new(),
             scope_epoch: 1,
             scope_stamp: Vec::new(),
             structure_generation: 0,
@@ -1555,13 +1593,21 @@ impl Document {
 
     pub(crate) fn mark_selector_dirty(&mut self, id: NodeId) {
         let detached = self.edit_is_detached(&[Some(id)]);
-        self.detached_scope(detached, |doc| doc.mark_selector_dirty_inner(id));
+        self.detached_scope(detached, |doc| doc.mark_selector_change(id, None));
     }
 
-    /// `mark_selector_dirty` for a classList edit of `class` on `id`.
-    pub(crate) fn mark_class_dirty(&mut self, id: NodeId, class: &str) {
+    /// Selector dirtying for added or removed class tokens.
+    pub(crate) fn mark_class_dirty(&mut self, id: NodeId, tokens: &[Atom]) {
         let detached = self.edit_is_detached(&[Some(id)]);
-        self.detached_scope(detached, |doc| doc.mark_class_dirty_inner(id, class));
+        self.detached_scope(detached, |doc| doc.mark_class_dirty_inner(id, tokens));
+    }
+
+    /// Selector dirtying for one changed attribute.
+    pub(crate) fn mark_attribute_dirty(&mut self, id: NodeId, name: &str) {
+        let detached = self.edit_is_detached(&[Some(id)]);
+        self.detached_scope(detached, |doc| {
+            doc.mark_selector_change(id, Some(RelationalChange::Attribute(name)))
+        });
     }
 
     pub fn mark_inline_style_dirty(&mut self, id: NodeId) {
@@ -1642,9 +1688,9 @@ impl Document {
         if let Some(old_parent) = old_parent
             && parent_changed
         {
-            self.mark_dirty(old_parent);
+            self.mark_child_list_dirty(old_parent, Some(&[child]));
         }
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[child]));
         // A new ancestor chain can change used values such as flex item
         // blockification. Positional selectors are covered by `mark_dirty`:
         // it restyles the parent when a sibling or structural rule exists.
@@ -1659,7 +1705,7 @@ impl Document {
     fn remove_child_inner(&mut self, parent: NodeId, child: NodeId) {
         self.unlink_from_parent(child);
         self.get_node_mut(child).parent = None;
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[child]));
         self.invalidate_style_subtree(child);
         self.note_structure_change();
     }
@@ -1774,9 +1820,9 @@ impl Document {
         if let Some(old_parent) = old_parent
             && old_parent != parent
         {
-            self.mark_dirty(old_parent);
+            self.mark_child_list_dirty(old_parent, Some(&[new_child]));
         }
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[new_child]));
         self.invalidate_style_subtree(new_child);
         self.note_structure_change();
     }
@@ -1825,20 +1871,24 @@ impl Document {
     // Node allocation + freelist
     // -----------------------------------------------------------------------
 
-    fn ensure_page(&mut self) {
-        if self.nodes.capacity() < PAGE_SLOTS {
-            let extra = PAGE_SLOTS - self.nodes.len();
+    fn ensure_page(&mut self, expected_nodes: usize) {
+        if expected_nodes < SMALL_DOC_THRESHOLD {
+            return;
+        }
+        let target = PAGE_SLOTS.max(expected_nodes);
+        if self.nodes.capacity() < target {
+            let extra = target - self.nodes.len();
             self.nodes.reserve(extra);
             self.styles.reserve(extra);
             self.layout_rects.get_mut().reserve(extra);
             self.scroll_offsets.reserve(extra);
             self.style_revisions.reserve(extra);
-            self.dirty.reserve(PAGE_SLOTS);
-            self.precise_dirty.reserve(PAGE_SLOTS);
+            self.dirty.reserve(target);
+            self.precise_dirty.reserve(target);
         }
-        if self.precise_stamp.len() < PAGE_SLOTS {
-            self.precise_stamp.resize(PAGE_SLOTS, 0);
-            self.scope_stamp.resize(PAGE_SLOTS, 0);
+        if self.precise_stamp.len() < target {
+            self.precise_stamp.resize(target, 0);
+            self.scope_stamp.resize(target, 0);
         }
         if self.page_strings.capacity() < PAGE_STRING_BYTES {
             self.page_strings.reserve(PAGE_STRING_BYTES);
@@ -1874,6 +1924,7 @@ impl Document {
         class_name: &str,
         text: &str,
     ) -> NodeId {
+        self.ensure_page(PAGE_SLOTS);
         let element = self.create_element(tag);
         if !id_value.is_empty() {
             element.set_attribute(self, "id", id_value);
@@ -1893,7 +1944,7 @@ impl Document {
             self.link_fresh_child(element.id, text_id);
         }
         self.link_fresh_child(parent, element.id);
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[element.id]));
         self.note_structure_change();
         element.id
     }
@@ -1939,7 +1990,7 @@ impl Document {
             }
             self.class_index_ready.set(false);
             if stylesheet::has_rules() {
-                self.mark_selector_dirty(element.id);
+                self.mark_class_dirty(element.id, &[class_atom]);
             }
         } else if !class_name.is_empty() {
             element.set_class_name(self, class_name);
@@ -1958,7 +2009,7 @@ impl Document {
             self.link_fresh_child(element.id, text_id);
         }
         self.link_fresh_child(parent, element.id);
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[element.id]));
         self.note_structure_change();
         element.id
     }
@@ -2185,7 +2236,7 @@ impl Document {
     /// Reserve element and text slots together. The initial page is 16384;
     /// past that, growth doubles instead of copying the slab 128 nodes at a time.
     fn reserve_build_slots(&mut self, count: usize) {
-        self.ensure_page();
+        self.ensure_page(self.nodes.len().saturating_add(count));
         if self.free_list.len() >= count {
             return;
         }
@@ -2204,9 +2255,13 @@ impl Document {
     }
 
     fn alloc_node(&mut self, mut node: DomNode) -> NodeId {
-        self.ensure_page();
+        self.ensure_page(self.nodes.len().saturating_add(1));
         if self.free_list.is_empty() && self.nodes.len() == self.nodes.capacity() {
-            let extra = (self.nodes.capacity() / 2).max(512);
+            let extra = if self.nodes.len() < SMALL_DOC_THRESHOLD {
+                16
+            } else {
+                (self.nodes.capacity() / 2).max(512)
+            };
             self.nodes.reserve(extra);
             self.styles.reserve(extra);
             self.layout_rects.get_mut().reserve(extra);
@@ -2245,12 +2300,8 @@ impl Document {
             self.layout_rects.get_mut().push(DOMRect::zero());
             self.scroll_offsets.push((0.0, 0.0));
             self.style_revisions.push(style_revision);
-            // Update tag index. One reserve covers a page of the same tag.
-            let ids = self.tag_index.entry(tag).or_default();
-            if ids.capacity() < PAGE_SLOTS {
-                ids.reserve(PAGE_SLOTS);
-            }
-            ids.push(id);
+            // Update tag index on demand without reserving a full page per tag.
+            self.tag_index.entry(tag).or_default().push(id);
             id
         };
         id
@@ -2609,7 +2660,7 @@ impl Document {
     /// subtrees without leaking slots or selector indexes.
     pub fn remove_node(&mut self, id: NodeId) {
         if let Some(parent) = self.get_node(id).parent {
-            self.mark_dirty(parent);
+            self.mark_child_list_dirty(parent, Some(&[id]));
         }
         self.remove_node_inner(id);
     }
@@ -2719,11 +2770,7 @@ impl Document {
             return;
         }
         let mut index = self.class_index.borrow_mut();
-        let ids = index.entry(*class).or_default();
-        if ids.capacity() < PAGE_SLOTS {
-            ids.reserve(PAGE_SLOTS);
-        }
-        ids.push(node_id);
+        index.entry(*class).or_default().push(node_id);
     }
 
     pub(crate) fn remove_from_class_index(&mut self, node_id: NodeId, class: &Atom) {
@@ -2786,8 +2833,23 @@ impl Document {
     /// (or document root) and marks that scope dirty — not the whole tree.
     /// This enables incremental re-layout of only affected subtrees.
     pub fn mark_dirty(&mut self, id: NodeId) {
-        if stylesheet::has_relational_dependencies() {
-            self.invalidate_style_subtree(NodeId::ROOT);
+        self.mark_child_list_dirty(id, None);
+    }
+
+    /// [`Self::mark_dirty`] for a child-list edit of `id`. `subtrees` are the
+    /// inserted or removed children when known, so `:has()` rules restyle
+    /// only the anchors that can observe them.
+    pub(crate) fn mark_child_list_dirty(&mut self, id: NodeId, subtrees: Option<&[NodeId]>) {
+        let scope = if stylesheet::has_relational_dependencies() {
+            match subtrees {
+                Some(subtrees) => self.relational_scope(id, RelationalChange::ChildList(subtrees)),
+                None => RelationalScope::Document,
+            }
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
         } else if stylesheet::has_sibling_dependencies()
             || stylesheet::has_structural_dependencies()
         {
@@ -2800,7 +2862,31 @@ impl Document {
             // any computed declaration.
             self.touch_style_revision(id);
         }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
+    }
+
+    /// A `:has()` rule may have changed anywhere: restyle the document and
+    /// keep retained layouts from splicing past it.
+    fn invalidate_relational_document(&mut self) {
+        self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        self.invalidate_style_subtree(NodeId::ROOT);
+    }
+
+    /// Restyle the `:has()` anchors a mutation can reach and record them for
+    /// layout, so a splice plans around them.
+    fn apply_relational_roots(&mut self, scope: RelationalScope) {
+        if let RelationalScope::Roots(roots) = scope {
+            for root in roots {
+                self.invalidate_style_subtree(root);
+                self.record_layout_dirty(root);
+            }
+        }
+    }
+
+    /// Changes whenever a `:has()` rule forced a document-wide restyle.
+    pub fn relational_fallback_count(&self) -> u64 {
+        self.relational_fallbacks
     }
 
     fn bump_node_style_revision(&mut self, id: NodeId) {
@@ -2818,16 +2904,32 @@ impl Document {
 
     /// Invalidate selectors whose subject, ancestor chain, or preceding
     /// siblings can observe a class/id/attribute mutation.
-    fn mark_selector_dirty_inner(&mut self, id: NodeId) {
-        let invalidation_root = if stylesheet::has_relational_dependencies() {
-            NodeId::ROOT
-        } else if stylesheet::has_sibling_dependencies() {
-            self.get_node(id).parent.unwrap_or(id)
+    fn mark_selector_change(&mut self, id: NodeId, change: Option<RelationalChange<'_>>) {
+        let scope = if stylesheet::has_relational_dependencies() {
+            match change {
+                Some(change) => self.relational_scope(id, change),
+                None => RelationalScope::Document,
+            }
         } else {
-            id
+            RelationalScope::Clean
         };
-        self.invalidate_style_subtree(invalidation_root);
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
+        } else {
+            let invalidation_root = if stylesheet::has_sibling_dependencies() {
+                self.get_node(id).parent.unwrap_or(id)
+            } else {
+                id
+            };
+            self.invalidate_style_subtree(invalidation_root);
+        }
+        let escapes =
+            !matches!(scope, RelationalScope::Clean) || stylesheet::has_sibling_dependencies();
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
+        if escapes {
+            self.note_selector_escape(id);
+        }
         self.note_cascade_change();
     }
 
@@ -2841,7 +2943,15 @@ impl Document {
     /// text leaf carries its parent's style. `W3COS_CLASS_INVALIDATION=1`
     /// enables it; `=verify` restyles the whole subtree as before and
     /// reports every node the narrow walk left untouched whose style changed.
-    fn mark_class_dirty_inner(&mut self, id: NodeId, class: &str) {
+    fn mark_class_dirty_inner(&mut self, id: NodeId, tokens: &[Atom]) {
+        if tokens.len() != 1
+            || stylesheet::has_relational_dependencies()
+            || stylesheet::has_sibling_dependencies()
+        {
+            self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
+            return;
+        }
+        let class = tokens[0].as_static();
         let mode = class_invalidation_mode();
         if mode == 0
             || stylesheet::class_change_reaches_descendants(class)
@@ -2851,7 +2961,7 @@ impl Document {
                 .is_none_or(|node| node.is_none())
             || self.get_node(id).node_type != NodeType::Element
         {
-            self.mark_selector_dirty_inner(id);
+            self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
             return;
         }
         if mode == 2 {
@@ -2978,6 +3088,23 @@ impl Document {
         CLASS_INVALIDATION_KEPT.with(|count| count.set(count.get() + kept));
     }
 
+    fn note_selector_escape(&mut self, id: NodeId) {
+        let idx = id.0 as usize;
+        if self.escape_stamp.len() <= idx {
+            self.escape_stamp.resize(idx + 1, 0);
+        }
+        self.escape_stamp[idx] = self.precise_epoch;
+    }
+
+    /// Whether a selector change on `id` drained at or after `epoch` (a
+    /// [`Self::precise_drain_epoch`] value) may have restyled nodes outside
+    /// `id`'s subtree: following siblings or `:has()` anchors.
+    pub fn selector_change_escaped_since(&self, id: NodeId, epoch: u32) -> bool {
+        self.escape_stamp
+            .get(id.0 as usize)
+            .is_some_and(|stamp| *stamp != 0 && *stamp >= epoch)
+    }
+
     /// Inline declarations cannot change selector matching, but inherited
     /// values and custom properties require the complete descendant subtree.
     fn mark_inline_style_dirty_inner(&mut self, id: NodeId) {
@@ -3001,8 +3128,13 @@ impl Document {
             return;
         }
         let changes_box = self.text_mutation_changes_used_box(id);
-        if stylesheet::has_relational_dependencies() {
-            self.invalidate_style_subtree(NodeId::ROOT);
+        let scope = if stylesheet::has_relational_dependencies() {
+            self.relational_scope(id, RelationalChange::Text)
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
         } else if stylesheet::has_structural_dependencies() {
             let invalidation_root = self.get_node(id).parent.unwrap_or(id);
             self.invalidate_style_subtree(invalidation_root);
@@ -3015,6 +3147,7 @@ impl Document {
         } else {
             self.touch_style_revision(id);
         }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
         self.note_structure_change();
     }
@@ -3151,6 +3284,10 @@ impl Document {
 
     pub fn take_precise_dirty(&mut self) -> Vec<NodeId> {
         bump_dirty_epoch(&mut self.precise_epoch, &mut self.precise_stamp);
+        if self.precise_epoch == 1 {
+            // Wrapped: earlier stamps would compare as newer than any epoch.
+            self.escape_stamp.fill(0);
+        }
         std::mem::take(&mut self.precise_dirty)
     }
 
@@ -3221,6 +3358,9 @@ impl Document {
         self.focus_visible = visible;
         // Focus can affect ancestors (:focus-within), sibling combinators and
         // relational selectors. Conservatively invalidate the document scope.
+        if stylesheet::has_relational_dependencies() {
+            self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        }
         self.invalidate_style_subtree(NodeId::ROOT);
         self.record_layout_dirty(NodeId::ROOT);
     }
@@ -3256,6 +3396,10 @@ impl Document {
             return false;
         }
         let previous = std::mem::replace(&mut self.target_current, current);
+        // `:has(:target-current)` can restyle any ancestor.
+        if stylesheet::has_relational_dependencies() {
+            self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        }
         for id in previous.into_iter().chain(self.target_current.clone()) {
             if self.nodes.get(id.0 as usize).is_some_and(Option::is_some) {
                 self.invalidate_style_subtree(id);
@@ -3766,7 +3910,7 @@ impl Document {
             .then(|| self.get_node(id).parent)
             .flatten()
             .filter(|parent| self.get_node(*parent).node_type == NodeType::Element)
-            .map(|parent| self.computed_style_for(parent));
+            .map(|parent| self.computed_style_shared_for(parent));
         let mut component = self.node_to_component(id, &mut ancestors, inherited.as_ref());
         wrap_inline_runs_between_block_boxes(&mut component);
         normalize_single_inline_text_indent(&mut component);
@@ -3960,15 +4104,10 @@ impl Document {
             .with_html_element(self.html_document && node.is_html_element)
     }
 
-    /// User and author declarations share one origin/importance cascade.
-    /// Inline precedence applies only within the author origin. Consumers below
-    /// uses this order, including inheritance and relative shorthand fixups.
+    #[cfg(test)]
     fn computed_style(
         &self,
         id: NodeId,
-        // Kept for call-site shape only: matching walks the live tree
-        // (SelectorChecker on the Element), so the component walk passes
-        // empty placeholder contexts instead of building per-ancestor copies.
         _ancestors: &[stylesheet::SelectorContext],
         inherited: Option<&w3cos_std::style::Style>,
     ) -> w3cos_std::style::Style {
@@ -6430,10 +6569,39 @@ impl Document {
             // hints, form controls) opt out.
             || !matches!(
                 node.tag.as_static(),
-                "span" | "strong" | "em" | "b" | "i" | "u" | "s" | "code" | "a" | "p"
-                    | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "pre"
-                    | "blockquote" | "li" | "small" | "sub" | "sup" | "mark" | "del"
-                    | "ins" | "kbd" | "samp" | "var" | "q" | "cite" | "br" | "hr"
+                "span"
+                    | "strong"
+                    | "em"
+                    | "b"
+                    | "i"
+                    | "u"
+                    | "s"
+                    | "code"
+                    | "a"
+                    | "p"
+                    | "div"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "blockquote"
+                    | "li"
+                    | "small"
+                    | "sub"
+                    | "sup"
+                    | "mark"
+                    | "del"
+                    | "ins"
+                    | "kbd"
+                    | "samp"
+                    | "var"
+                    | "q"
+                    | "cite"
+                    | "br"
+                    | "hr"
             )
         {
             return None;
@@ -6468,7 +6636,6 @@ impl Document {
             },
         })
     }
-
     #[cfg(test)]
     fn computed_style_cache_stats(&self) -> (usize, usize) {
         (
@@ -6531,6 +6698,10 @@ impl Document {
         self.with_computed_style_for(id, Clone::clone)
     }
 
+    pub fn computed_style_shared_for(&self, id: NodeId) -> SharedStyle {
+        self.with_computed_style_shared_for(id, std::sync::Arc::clone)
+    }
+
     /// The flow-relevant fields of [`Self::computed_style_for`], read in
     /// place from the per-epoch memo (no `Style` copy).
     pub(crate) fn computed_flow_style(&self, id: NodeId) -> FlowStyle {
@@ -6548,6 +6719,14 @@ impl Document {
         &self,
         id: NodeId,
         read: impl FnOnce(&w3cos_std::style::Style) -> R,
+    ) -> R {
+        self.with_computed_style_shared_for(id, |shared| read(shared))
+    }
+
+    fn with_computed_style_shared_for<R>(
+        &self,
+        id: NodeId,
+        read: impl FnOnce(&SharedStyle) -> R,
     ) -> R {
         let key = (
             self.style_revision_clock,
@@ -6577,7 +6756,7 @@ impl Document {
         let mut current = (Some(id) != document_element)
             .then(|| self.get_node(id).parent)
             .flatten();
-        let mut inherited = None;
+        let mut inherited: Option<SharedStyle> = None;
         while let Some(parent) = current {
             // Resume from the nearest ancestor already resolved this epoch.
             if let Some(style) = self.style_for_memo.borrow().styles.get(&parent.0) {
@@ -6591,20 +6770,18 @@ impl Document {
             current = self.get_node(parent).parent;
         }
         ancestor_ids.reverse();
-        // `computed_style` ignores the selector contexts (matching walks the
-        // tree itself); do not build them.
         for ancestor in ancestor_ids {
             if self.get_node(ancestor).node_type != NodeType::Element {
                 continue;
             }
-            let style = self.computed_style(ancestor, &[], inherited.as_ref());
+            let style = self.computed_style_shared(ancestor, inherited.as_ref());
             self.style_for_memo
                 .borrow_mut()
                 .styles
                 .insert(ancestor.0, style.clone());
             inherited = Some(style);
         }
-        let style = self.computed_style(id, &[], inherited.as_ref());
+        let style = self.computed_style_shared(id, inherited.as_ref());
         let mut memo = self.style_for_memo.borrow_mut();
         read(memo.styles.entry(id.0).insert_entry(style).get())
     }
@@ -6619,7 +6796,7 @@ impl Document {
         id: NodeId,
         inherited: Option<&w3cos_std::style::Style>,
     ) -> w3cos_std::style::Style {
-        self.computed_style(id, &[], inherited)
+        (*self.computed_style_impl(id, inherited, None)).clone()
     }
 
     /// `computed_style_inherited` for walks that keep styles shared.
@@ -7279,14 +7456,12 @@ impl Document {
                                             "1".into(),
                                         );
                                 }
-                                item_style
-                                    .custom_properties_mut()
-                                    .get_or_insert_with(Default::default)
-                                    .insert(
-                                        w3cos_std::inline_text::SOURCE_RUN.into(),
-                                        format!("pseudo:{}:{pseudo_element}:{index}", id.as_u32()),
-                                    );
-                                w3cos_std::Component::text(text, item_style)
+                                let mut item = w3cos_std::Component::text(text, item_style);
+                                item.set_source_run(format!(
+                                    "pseudo:{}:{pseudo_element}:{index}",
+                                    id.as_u32()
+                                ));
+                                item
                             }
                             GeneratedContentItem::Image(source) => {
                                 let mut item_style = inherited.clone();
@@ -8802,7 +8977,7 @@ impl Document {
         parent_id: NodeId,
         child_ids: Vec<NodeId>,
         ancestors: &[stylesheet::SelectorContext],
-        parent_style: &w3cos_std::style::Style,
+        parent_style: &SharedStyle,
     ) -> Vec<NodeId> {
         use w3cos_std::style::{Display, WhiteSpace};
 
@@ -8854,8 +9029,7 @@ impl Document {
                     NodeType::Text if is_collapsible_whitespace(*child_id) => None,
                     NodeType::Text => Some(true),
                     NodeType::Element => {
-                        let child_style =
-                            self.computed_style(*child_id, &child_ancestors, Some(parent_style));
+                        let child_style = self.computed_style_shared(*child_id, Some(parent_style));
                         if child_style.display == Display::None
                             || matches!(
                                 child_style.position,
@@ -8935,11 +9109,8 @@ impl Document {
                                     if grandchild.node_type != NodeType::Element {
                                         return false;
                                     }
-                                    let style = self.computed_style(
-                                        *grandchild_id,
-                                        &grandchild_ancestors,
-                                        Some(&child_style),
-                                    );
+                                    let style = self
+                                        .computed_style_shared(*grandchild_id, Some(&child_style));
                                     matches!(
                                         style.display,
                                         Display::Block | Display::Flex | Display::Grid
@@ -8991,6 +9162,17 @@ impl Document {
         ancestors: &[stylesheet::SelectorContext],
         parent_style: &w3cos_std::style::Style,
     ) -> String {
+        self.rendered_text_content_with_shared(child_ids, index, ancestors, parent_style, None)
+    }
+
+    fn rendered_text_content_with_shared(
+        &self,
+        child_ids: &[NodeId],
+        index: usize,
+        ancestors: &[stylesheet::SelectorContext],
+        parent_style: &w3cos_std::style::Style,
+        parent_shared: Option<&SharedStyle>,
+    ) -> String {
         use w3cos_std::style::{Display, WhiteSpace};
 
         let child = self.get_node(child_ids[index]);
@@ -9007,7 +9189,8 @@ impl Document {
             match sibling.node_type {
                 NodeType::Text => Some(true),
                 NodeType::Element => {
-                    let style = self.computed_style(sibling_id, ancestors, Some(parent_style));
+                    let style =
+                        self.computed_style_impl(sibling_id, Some(parent_style), parent_shared);
                     let display = style.display;
                     if display == Display::None
                         || matches!(
@@ -9104,16 +9287,16 @@ impl Document {
         child_ids: &[NodeId],
         text_context_ids: &[NodeId],
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        parent_style: &w3cos_std::style::Style,
+        parent_style: &SharedStyle,
     ) -> Vec<w3cos_std::Component> {
         fn collapsed_normal_space(document: &Document, id: NodeId) -> bool {
             let node = document.get_node(id);
             if node.node_type != NodeType::Element {
                 return false;
             }
-            let style = document.computed_style_for(id);
+            let style = document.computed_flow_style(id);
             style.display == w3cos_std::style::Display::Inline
-                && style.white_space() == w3cos_std::style::WhiteSpace::Normal
+                && style.white_space == w3cos_std::style::WhiteSpace::Normal
                 && node.first_child.is_some()
                 && document.children_ids(id).iter().all(|child_id| {
                     let child = document.get_node(*child_id);
@@ -9129,8 +9312,8 @@ impl Document {
         let mut components = Vec::new();
         for &child_id in child_ids {
             let child = self.get_node(child_id);
-            if child.node_type == NodeType::Element {
-                let child_style = self.computed_style(child_id, ancestors, Some(parent_style));
+            let precomputed_style = if child.node_type == NodeType::Element {
+                let child_style = self.computed_style_shared(child_id, Some(parent_style));
                 if child_style.display == w3cos_std::style::Display::Contents {
                     ancestors.push(stylesheet::SelectorContext::default());
                     let nested_ids = self.render_child_ids(
@@ -9148,9 +9331,17 @@ impl Document {
                     ancestors.pop();
                     continue;
                 }
-            }
+                Some(child_style)
+            } else {
+                None
+            };
 
-            let mut component = self.node_to_component(child_id, ancestors, Some(parent_style));
+            let mut component = self.node_to_component_with_style(
+                child_id,
+                ancestors,
+                Some(parent_style),
+                precomputed_style,
+            );
             if component.style.display == w3cos_std::style::Display::Contents {
                 components.extend(std::mem::take(&mut component.children));
                 continue;
@@ -9162,8 +9353,13 @@ impl Document {
                     .iter()
                     .position(|candidate| *candidate == child_id)
                     .unwrap_or_default();
-                *content =
-                    self.rendered_text_content(text_context_ids, index, ancestors, parent_style);
+                *content = self.rendered_text_content_with_shared(
+                    text_context_ids,
+                    index,
+                    ancestors,
+                    parent_style,
+                    Some(parent_style),
+                );
             }
             if parent_style.white_space() == w3cos_std::style::WhiteSpace::Pre
                 && collapsed_normal_space(self, child_id)
@@ -9261,6 +9457,7 @@ impl Document {
             output: &mut String,
             content: &str,
             style: &w3cos_std::style::Style,
+            source_run: Option<&str>,
             ends: &mut Vec<usize>,
             previous_source: &mut Option<String>,
         ) {
@@ -9287,11 +9484,12 @@ impl Document {
                 continues_word,
             );
             if rendered.as_ref() == content {
-                w3cos_std::inline_text::append_source_fragment_ends(
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
                     ends,
                     output.len(),
                     content,
                     style,
+                    source_run,
                     previous_source,
                 );
             } else if !rendered.is_empty() {
@@ -9354,7 +9552,14 @@ impl Document {
                 if !ranges.is_empty() && rendered.as_ref() != content {
                     return false;
                 }
-                append_rendered_text(output, content, &component.style, ends, previous_source);
+                append_rendered_text(
+                    output,
+                    content,
+                    &component.style,
+                    component.text_source_run(),
+                    ends,
+                    previous_source,
+                );
                 owner_ranges.extend(ranges.into_iter().map(|(owner, range_start, range_end)| {
                     (owner, start + range_start, start + range_end)
                 }));
@@ -9449,6 +9654,7 @@ impl Document {
                         &mut content,
                         text,
                         &component.style,
+                        component.text_source_run(),
                         &mut ends,
                         &mut previous_source,
                     );
@@ -9612,11 +9818,12 @@ impl Document {
             {
                 cssom_owner_ranges.push((owner, offset, offset + component_text.len()));
             }
-            w3cos_std::inline_text::append_source_fragment_ends(
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(
                 &mut ends,
                 content.len(),
                 component_text,
                 &component.style,
+                component.text_source_run(),
                 &mut previous_source,
             );
             content.push_str(component_text);
@@ -9625,7 +9832,20 @@ impl Document {
         w3cos_std::inline_text::set_fragment_ends(&mut style, &content, &ends);
         w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, &content, &cssom_owner_ranges);
         style.set_white_space(parent_style.white_space());
-        Some(w3cos_std::Component::text_shared(content, style))
+        let mut component = w3cos_std::Component::text_shared(content, style);
+        if w3cos_std::inline_text::fragment_ends(
+            match &component.kind {
+                w3cos_std::ComponentKind::Text { content } => content.as_str(),
+                _ => "",
+            },
+            &component.style,
+        )
+        .is_none()
+            && let Some(source) = previous_source
+        {
+            component.set_source_run(source);
+        }
+        Some(component)
     }
 
     fn passive_generated_inline_subtree(&self, id: NodeId) -> bool {
@@ -9799,11 +10019,23 @@ impl Document {
         &self,
         id: NodeId,
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        inherited: Option<&w3cos_std::style::Style>,
+        inherited: Option<&SharedStyle>,
     ) -> w3cos_std::Component {
+        self.node_to_component_with_style(id, ancestors, inherited, None)
+    }
+
+    fn node_to_component_with_style(
+        &self,
+        id: NodeId,
+        ancestors: &mut Vec<stylesheet::SelectorContext>,
+        inherited_shared: Option<&SharedStyle>,
+        precomputed_style: Option<SharedStyle>,
+    ) -> w3cos_std::Component {
+        let inherited = inherited_shared.map(|style| &**style);
         let node = self.get_node(id);
         let mut style = w3cos_std::component::ComponentStyle::shared(
-            self.computed_style_impl(id, inherited, None),
+            precomputed_style
+                .unwrap_or_else(|| self.computed_style_impl(id, inherited, inherited_shared)),
         );
         if matches!(style.height, w3cos_std::style::Dimension::Percent(_)) {
             if self.quirks_mode {
@@ -10173,15 +10405,10 @@ impl Document {
                 if needs_table_normalization {
                     normalize_css_table_internal_used_style(&mut style);
                 }
-                style
-                    .custom_properties_mut()
-                    .get_or_insert_with(Default::default)
-                    .insert(
-                        w3cos_std::inline_text::SOURCE_RUN.into(),
-                        format!("text:{}", id.as_u32()),
-                    );
                 let text = preserved_authored_text(text, style.white_space());
-                w3cos_std::Component::text_shared(text.as_ref(), style)
+                let mut component = w3cos_std::Component::text_shared(text.as_ref(), style);
+                component.set_source_run(format!("text:{}", id.as_u32()));
+                component
             }
             NodeType::Comment | NodeType::DocumentType => {
                 return w3cos_std::Component::column_shared(style, vec![]);
@@ -10319,7 +10546,7 @@ impl Document {
                         .into_iter()
                         .collect();
                 }
-                child_ids = self.render_child_ids(id, child_ids, ancestors, &style);
+                child_ids = self.render_child_ids(id, child_ids, ancestors, style.as_shared());
                 if child_ids.is_empty()
                     && !self.events.has_listeners(id)
                     && principal_box_can_collapse_generated_text(&style)
@@ -10440,8 +10667,13 @@ impl Document {
                             .iter()
                             .enumerate()
                             .map(|(index, _)| {
-                                let text = self
-                                    .rendered_text_content(&child_ids, index, ancestors, &style);
+                                let text = self.rendered_text_content_with_shared(
+                                    &child_ids,
+                                    index,
+                                    ancestors,
+                                    &style,
+                                    Some(style.as_shared()),
+                                );
                                 source_offset += text.len();
                                 source_ends.push(source_offset);
                                 text
@@ -10469,24 +10701,18 @@ impl Document {
                                 &[(id.as_u32(), 0, text.len())],
                             );
                         }
+                        let mut component = match tag.as_str() {
+                            "button" => w3cos_std::Component::button_shared(text, style),
+                            _ => w3cos_std::Component::text_shared(text, style),
+                        };
                         if child_ids.len() == 1 {
                             // The text-only inline fast path uses the element's
                             // principal style, but its generated words still
                             // belong to the one original DOM text node. Retain
                             // that identity for shaping/decoration; never join
                             // independently authored nodes under one source.
-                            style
-                                .custom_properties_mut()
-                                .get_or_insert_with(Default::default)
-                                .insert(
-                                    w3cos_std::inline_text::SOURCE_RUN.into(),
-                                    format!("text:{}", child_ids[0].as_u32()),
-                                );
+                            component.set_source_run(format!("text:{}", child_ids[0].as_u32()));
                         }
-                        let component = match tag.as_str() {
-                            "button" => w3cos_std::Component::button_shared(text, style),
-                            _ => w3cos_std::Component::text_shared(text, style),
-                        };
                         return self.attach_native_host(id, component);
                     }
 
@@ -10520,21 +10746,24 @@ impl Document {
                             let grandchild = self.get_node(grandchild_ids[0]);
                             if grandchild.node_type == NodeType::Text {
                                 ancestors.push(stylesheet::SelectorContext::default());
-                                let child_style =
-                                    self.computed_style(child_ids[0], ancestors, Some(&style));
+                                let child_style = self
+                                    .computed_style_shared(child_ids[0], Some(style.as_shared()));
                                 ancestors.pop();
                                 if child_style.float == w3cos_std::style::Float::None
                                     && child_style.display == w3cos_std::style::Display::Inline
                                 {
+                                    let white_space = child_style.white_space();
                                     return self.attach_native_host(
                                         id,
-                                        w3cos_std::Component::text(
+                                        w3cos_std::Component::text_shared(
                                             preserved_authored_text(
                                                 grandchild.text_content.as_deref().unwrap_or(""),
-                                                child_style.white_space(),
+                                                white_space,
                                             )
                                             .as_ref(),
-                                            child_style,
+                                            w3cos_std::component::ComponentStyle::shared(
+                                                child_style,
+                                            ),
                                         ),
                                     );
                                 }
@@ -10554,7 +10783,8 @@ impl Document {
                         if child.node_type != NodeType::Element {
                             return false;
                         }
-                        let child_style = self.computed_style(*child_id, ancestors, Some(&style));
+                        let child_style =
+                            self.computed_style_shared(*child_id, Some(style.as_shared()));
                         matches!(
                             child_style.display,
                             w3cos_std::style::Display::Block
@@ -10619,7 +10849,7 @@ impl Document {
                         let child = self.get_node(*child_id);
                         child.node_type != NodeType::Element || {
                             let child_style =
-                                self.computed_style(*child_id, ancestors, Some(&style));
+                                self.computed_style_shared(*child_id, Some(style.as_shared()));
                             child_style.float == w3cos_std::style::Float::None
                                 && matches!(
                                     child_style.display,
@@ -10633,8 +10863,12 @@ impl Document {
                 // A blockified inline is the containing block. Its in-flow
                 // block child must be built against that block, not the
                 // inline display the host had before blockification.
-                let mut children =
-                    self.child_components(&rendered_child_ids, &child_ids, ancestors, &style);
+                let mut children = self.child_components(
+                    &rendered_child_ids,
+                    &child_ids,
+                    ancestors,
+                    style.as_shared(),
+                );
                 if !block_in_inline
                     && style.display == w3cos_std::style::Display::Inline
                     && children.iter().any(|child| {
@@ -11217,7 +11451,7 @@ impl Document {
                         child.node_type == NodeType::Text
                             || (child.node_type == NodeType::Element && {
                                 let child_display = self
-                                    .computed_style(*child_id, ancestors, Some(&style))
+                                    .computed_style_shared(*child_id, Some(style.as_shared()))
                                     .display;
                                 child_display == w3cos_std::style::Display::None
                                     // Atomic controls retain their own event
@@ -11407,18 +11641,17 @@ impl Document {
                     && rendered_child_ids.len() >= 2
                     && rendered_child_ids.iter().all(|child_id| {
                         let child = self.get_node(*child_id);
-                        child.node_type == NodeType::Text
-                            || (matches!(
-                                self.computed_style(*child_id, ancestors, Some(&style))
-                                    .display,
+                        child.node_type == NodeType::Text || {
+                            let child_style =
+                                self.computed_style_shared(*child_id, Some(style.as_shared()));
+                            matches!(
+                                child_style.display,
                                 w3cos_std::style::Display::Inline
                                     | w3cos_std::style::Display::InlineBlock
                                     | w3cos_std::style::Display::InlineFlex
-                            ) && self
-                                .computed_style(*child_id, ancestors, Some(&style))
-                                .float
-                                == w3cos_std::style::Float::None
-                                && self.passive_generated_inline_subtree(*child_id))
+                            ) && child_style.float == w3cos_std::style::Float::None
+                                && self.passive_generated_inline_subtree(*child_id)
+                        }
                     })
                     && let Some(text_run) = self.coalesced_inline_text_run(
                         &rendered_child_ids,
@@ -11592,28 +11825,30 @@ impl Document {
                     // The principal owns decoration, not source identity.
                     // Replacing the coalesced child's style must retain its
                     // authored boundaries across the preserved BR lines.
-                    for key in [
-                        w3cos_std::inline_text::SOURCE_RUN,
-                        w3cos_std::inline_text::FRAGMENT_ENDS,
-                    ] {
-                        if let Some(value) = children[0]
+                    if let Some(value) =
+                        children[0]
                             .style
                             .custom_properties()
                             .as_ref()
-                            .and_then(|properties| properties.get(key))
-                        {
-                            style
-                                .custom_properties_mut()
-                                .get_or_insert_with(Default::default)
-                                .insert(key.into(), value.to_string());
-                        } else if let Some(properties) = style.custom_properties_mut().as_mut() {
-                            properties.remove(key);
-                        }
+                            .and_then(|properties| {
+                                properties.get(w3cos_std::inline_text::FRAGMENT_ENDS)
+                            })
+                    {
+                        style
+                            .custom_properties_mut()
+                            .get_or_insert_with(Default::default)
+                            .insert(
+                                w3cos_std::inline_text::FRAGMENT_ENDS.into(),
+                                value.to_string(),
+                            );
+                    } else if let Some(properties) = style.custom_properties_mut().as_mut() {
+                        properties.remove(w3cos_std::inline_text::FRAGMENT_ENDS);
                     }
-                    return self.attach_native_host(
-                        id,
-                        w3cos_std::Component::text_shared(content.clone(), style),
-                    );
+                    let mut component = w3cos_std::Component::text_shared(content.clone(), style);
+                    if let Some(source) = children[0].text_source_run() {
+                        component.set_source_run(source);
+                    }
+                    return self.attach_native_host(id, component);
                 }
 
                 let passive_relative_split_without_abspos = matches!(style.position, w3cos_std::style::Position::Relative)
@@ -14123,6 +14358,194 @@ impl Document {
 
     pub fn node_count(&self) -> usize {
         self.nodes.iter().filter(|n| n.is_some()).count()
+    }
+
+    /// Share identical inline `CSSStyleDeclaration`s across elements.
+    ///
+    /// Repeated rows commonly assign the same `style.height` / `fontSize` /
+    /// `background` strings. The first write copies the UA declaration; later
+    /// identical records can reuse one immutable `Arc` until a node mutates.
+    pub fn intern_shared_inline_styles(&mut self) {
+        let mut pool: HashMap<u64, Vec<Arc<CSSStyleDeclaration>>> = HashMap::new();
+        for slot in &mut self.styles {
+            let style = slot.as_ref();
+            if style.inline_declarations.is_empty() || style.shadow.is_some() {
+                continue;
+            }
+            if Arc::strong_count(slot) > 1 {
+                continue;
+            }
+            let key = inline_declaration_fingerprint(style);
+            if let Some(hits) = pool.get(&key)
+                && let Some(shared) = hits
+                    .iter()
+                    .find(|candidate| same_shareable_declaration(candidate, style))
+            {
+                *slot = Arc::clone(shared);
+                continue;
+            }
+            pool.entry(key).or_default().push(Arc::clone(slot));
+        }
+    }
+
+    /// Resolve and cache computed style for every live node.
+    pub fn warm_computed_styles(&self) {
+        for (index, slot) in self.nodes.iter().enumerate() {
+            if slot.is_some() {
+                let _ = self.computed_style_shared_for(NodeId::from_u32(index as u32));
+            }
+        }
+    }
+
+    /// Retained DOM / style / cache sizes for `W3COS_MEM_DUMP`.
+    ///
+    /// Byte counts are capacity-based estimates of the live structures, not
+    /// allocator RSS. Unique `Arc` pointers show how much computed and inline
+    /// style is actually shared.
+    pub fn retained_memory_report(&self) -> String {
+        fn vec_bytes<T>(values: &Vec<T>) -> usize {
+            values.capacity() * std::mem::size_of::<T>()
+        }
+        let mut live_nodes = 0usize;
+        let mut element_nodes = 0usize;
+        let mut text_nodes = 0usize;
+        let mut text_heap = 0usize;
+        let mut attr_spill = 0usize;
+        let mut class_spill = 0usize;
+        for node in self.nodes.iter().flatten() {
+            live_nodes += 1;
+            match node.node_type {
+                NodeType::Element => element_nodes += 1,
+                NodeType::Text => text_nodes += 1,
+                _ => {}
+            }
+            if let Some(text) = node.text_content.as_ref() {
+                if text.len() > 22 {
+                    text_heap += text.len();
+                }
+            }
+            if !node.attributes.is_shared() && node.attributes.len() > 2 {
+                attr_spill += node.attributes.len() * 8;
+            }
+            if node.class_list.len() > 2 {
+                class_spill += node.class_list.len() * 4;
+            }
+        }
+
+        let mut unique_inline = std::collections::HashSet::new();
+        let mut inline_decl_bytes = 0usize;
+        let mut unique_inline_bytes = 0usize;
+        for style in &self.styles {
+            let ptr = Arc::as_ptr(style) as usize;
+            if unique_inline.insert(ptr) {
+                unique_inline_bytes += std::mem::size_of::<crate::css_style::CSSStyleDeclaration>();
+                for (name, value) in &style.inline_declarations {
+                    inline_decl_bytes += name.capacity() + value.capacity();
+                }
+                inline_decl_bytes +=
+                    style.inline_declarations.capacity() * std::mem::size_of::<(String, String)>();
+            }
+        }
+
+        let computed = self.computed_style_cache.borrow();
+        let mut unique_computed = std::collections::HashSet::new();
+        let mut unique_computed_bytes = 0usize;
+        for cached in computed.values() {
+            let ptr = Arc::as_ptr(&cached.style) as usize;
+            if unique_computed.insert(ptr) {
+                unique_computed_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+            }
+            if let Some(inherited) = cached.inherited_style.as_ref() {
+                let ptr = Arc::as_ptr(inherited) as usize;
+                if unique_computed.insert(ptr) {
+                    unique_computed_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+                }
+            }
+        }
+
+        let memo = self.style_for_memo.borrow();
+        let mut unique_memo = std::collections::HashSet::new();
+        let mut unique_memo_bytes = 0usize;
+        for style in memo.styles.values() {
+            let ptr = Arc::as_ptr(style) as usize;
+            if unique_memo.insert(ptr) {
+                unique_memo_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+            }
+        }
+
+        let mpc = self.matched_properties_cache.borrow();
+        let mut mpc_slots = 0usize;
+        let mut unique_mpc = std::collections::HashSet::new();
+        let mut unique_mpc_bytes = 0usize;
+        let mut mpc_key_bytes = 0usize;
+        for (key, styles) in &mpc.styles {
+            mpc_slots += styles.len();
+            mpc_key_bytes += key.attributes.capacity() * 12
+                + key.matched.capacity() * 4
+                + key.inline.capacity() * std::mem::size_of::<(String, String)>();
+            for (name, value) in &key.inline {
+                mpc_key_bytes += name.capacity() + value.capacity();
+            }
+            for (style, inherited) in styles {
+                for shared in [style, inherited] {
+                    let ptr = Arc::as_ptr(shared) as usize;
+                    if unique_mpc.insert(ptr) {
+                        unique_mpc_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+                    }
+                }
+            }
+        }
+
+        let matched_rules = self.matched_rules_cache.borrow();
+        let mut matched_rule_bytes = vec_bytes(&matched_rules);
+        for entry in matched_rules.iter().flatten() {
+            matched_rule_bytes += entry.2.capacity() * 4;
+        }
+
+        let selector = self.selector_context_cache.borrow();
+        format!(
+            "nodes_cap={} live={} elements={} texts={} node_bytes={} text_heap={} attr_spill={} class_spill={} styles_cap={} unique_inline={} unique_inline_bytes={} inline_decl_bytes={} layout_rects={} scroll_offsets={} stamps={} page_strings={} computed_cache={} unique_computed={} unique_computed_bytes={} style_memo={} unique_memo={} unique_memo_bytes={} mpc_entries={} mpc_slots={} unique_mpc={} unique_mpc_bytes={} mpc_key_bytes={} matched_rules={} matched_rule_bytes={} selector_ctx={} extent={} sizeof_node={} sizeof_style={} sizeof_decl={}",
+            self.nodes.capacity(),
+            live_nodes,
+            element_nodes,
+            text_nodes,
+            vec_bytes(&self.nodes),
+            text_heap,
+            attr_spill,
+            class_spill,
+            self.styles.capacity(),
+            unique_inline.len(),
+            unique_inline_bytes,
+            inline_decl_bytes,
+            vec_bytes(&self.layout_rects.borrow()),
+            vec_bytes(&self.scroll_offsets),
+            vec_bytes(&self.style_revisions)
+                + vec_bytes(&self.text_stable_stamp)
+                + vec_bytes(&self.precise_stamp)
+                + vec_bytes(&self.escape_stamp)
+                + vec_bytes(&self.scope_stamp),
+            self.page_strings.capacity(),
+            computed.len(),
+            unique_computed.len(),
+            unique_computed_bytes,
+            memo.styles.len(),
+            unique_memo.len(),
+            unique_memo_bytes,
+            mpc.styles.len(),
+            mpc_slots,
+            unique_mpc.len(),
+            unique_mpc_bytes,
+            mpc_key_bytes,
+            matched_rules.len(),
+            matched_rule_bytes,
+            selector.entries.len(),
+            vec_bytes(&self.extent.borrow().dirty)
+                + vec_bytes(&self.extent.borrow().value)
+                + vec_bytes(&self.extent.borrow().descendants),
+            std::mem::size_of::<Option<DomNode>>(),
+            std::mem::size_of::<w3cos_std::style::Style>(),
+            std::mem::size_of::<crate::css_style::CSSStyleDeclaration>(),
+        )
     }
 
     /// Full W3C event dispatch with capturing and bubbling phases.
@@ -17554,6 +17977,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             children: Vec::new(),
             on_click: child.on_click.clone(),
             sticky_counter_signal: child.sticky_counter_signal,
+            source_run: child.source_run.clone(),
         };
         let mut pieces = Vec::with_capacity(words.len() * 2 + 1);
         if content.starts_with(' ') {
@@ -19307,6 +19731,8 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             {
                 return false;
             }
+            let previous_run = previous.text_source_run().map(str::to_string);
+            let fragment_run = fragment.text_source_run().map(str::to_string);
             let ComponentKind::Text {
                 content: previous_content,
             } = &mut previous.kind
@@ -19330,7 +19756,7 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             );
             let mut ends = Vec::new();
             let mut previous_source = None;
-            w3cos_std::inline_text::append_source_fragment_ends(&mut ends, 0, previous_content, &previous.style, &mut previous_source);
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, 0, previous_content, &previous.style, previous_run.as_deref(), &mut previous_source);
             // A bidi segment boundary is a used glyph origin even when both
             // segments came from the same authored text node. Source identity
             // must not erase that boundary while sharing visual text storage.
@@ -19341,9 +19767,14 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                 != bidi_level(&fragment.style).map(|level| level % 2) {
                 previous_source = None;
             }
-            w3cos_std::inline_text::append_source_fragment_ends(&mut ends, previous_content.len(), content, &fragment.style, &mut previous_source);
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, previous_content.len(), content, &fragment.style, fragment_run.as_deref(), &mut previous_source);
             previous_content.push_str(content);
             w3cos_std::inline_text::set_fragment_ends(&mut previous.style, previous_content, &ends);
+            if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style).is_some()
+                || previous_run != fragment_run
+            {
+                previous.source_run = None;
+            }
             w3cos_std::inline_text::set_cssom_owner_ranges(
                 &mut previous.style,
                 previous_content,
@@ -25175,7 +25606,14 @@ mod image_component_tests {
             runs: &mut Vec<(String, w3cos_std::style::Style)>,
         ) {
             if let ComponentKind::Text { content } = &component.kind {
-                runs.push((content.clone(), (*component.style).clone()));
+                let mut style = (*component.style).clone();
+                if let Some(source) = component.text_source_run() {
+                    style
+                        .custom_properties_mut()
+                        .get_or_insert_with(Default::default)
+                        .insert(w3cos_std::inline_text::SOURCE_RUN.into(), source.into());
+                }
+                runs.push((content.clone(), style));
             }
             for child in &component.children {
                 collect(child, runs);
@@ -25708,7 +26146,7 @@ mod image_component_tests {
         let joined = document.coalesced_generated_text_run(&[before, text], &parent_style);
         assert!(matches!(joined, Some(w3cos_std::Component {
             kind: ComponentKind::Text { content }, ..
-        }) if content == "these         two"));
+}) if content == "these         two"));
 
         let with_break = w3cos_std::Component::text("these\ntwo", pseudo_style);
         assert!(
@@ -28320,6 +28758,73 @@ mod image_component_tests {
         coalesce_passive_inline_text_children(&mut row);
 
         assert_eq!(row.children.len(), 3);
+    }
+
+    #[test]
+    fn repeated_text_leaves_keep_equal_styles_and_distinct_source_runs() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".row", &[("font", "16px sans-serif"), ("color", "#111")]);
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        let mut text_ids = Vec::new();
+        for index in 0..8 {
+            let row = document.create_element("div");
+            row.set_attribute(&mut document, "class", "row");
+            let text = document.create_text_node(&format!("item {index}"));
+            text_ids.push(text);
+            row.append_child(&mut document, text);
+            list.append_child(&mut document, row);
+        }
+        document.body().append_child(&mut document, list);
+        let tree = document.to_component_tree();
+        fn collect_text<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::Component>,
+        ) {
+            if matches!(node.kind, w3cos_std::ComponentKind::Text { .. }) {
+                out.push(node);
+            }
+            for child in &node.children {
+                collect_text(child, out);
+            }
+        }
+        let mut leaves = Vec::new();
+        collect_text(&tree, &mut leaves);
+        assert!(leaves.len() >= 8, "expected repeated text leaves");
+        let first = leaves[0];
+        for leaf in &leaves[1..8] {
+            assert_eq!(
+                leaf.style.as_style(),
+                first.style.as_style(),
+                "repeated text leaves must share one computed style map"
+            );
+            assert!(
+                leaf.style
+                    .custom_properties()
+                    .as_ref()
+                    .is_none_or(|properties| {
+                        !properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                    }),
+                "source-run identity must not live on Style"
+            );
+        }
+        let sources = leaves[..8]
+            .iter()
+            .map(|leaf| leaf.text_source_run().map(str::to_string))
+            .collect::<Vec<_>>();
+        for (leaf, id) in leaves[..8].iter().zip(text_ids.iter()) {
+            assert_eq!(
+                leaf.text_source_run(),
+                Some(format!("text:{}", id.id.as_u32()).as_str())
+            );
+        }
+        let unique = sources.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            unique.len(),
+            8,
+            "each authored text node keeps its source run"
+        );
+        crate::stylesheet::clear_rules();
     }
 
     #[test]
@@ -33776,6 +34281,32 @@ mod tree_mutation_tests {
     }
 
     #[test]
+    fn tiny_document_and_indexes_do_not_eagerly_reserve_full_page() {
+        let mut doc = Document::new();
+        let html = doc.create_element("html");
+        let head = doc.create_element("head");
+        doc.append_child(NodeId(0), html.id);
+        doc.append_child(html.id, head.id);
+        assert_eq!(doc.nodes.len(), 4);
+        assert!(doc.nodes.capacity() < 64);
+        assert_eq!(doc.page_strings.capacity(), 0);
+        doc.add_to_class_index(html.id, &Atom::intern("worker-cls"));
+        let cls_cap = doc
+            .class_index
+            .borrow()
+            .get(&Atom::intern("worker-cls"))
+            .map(|v| v.capacity())
+            .unwrap_or(0);
+        assert!(cls_cap < 64);
+        let tag_cap = doc
+            .tag_index
+            .get(&Atom::intern("html"))
+            .map(|v| v.capacity())
+            .unwrap_or(0);
+        assert!(tag_cap < 64);
+    }
+
+    #[test]
     fn four_thousand_text_rows_stay_inside_the_first_page() {
         let mut document = Document::new();
         let parent = document.body().id;
@@ -33916,4 +34447,133 @@ fn add_internal_markers(
             properties.insert(property.to_string(), value.to_string());
         }
     });
+}
+
+#[cfg(test)]
+mod intern_inline_style_tests {
+    use super::*;
+
+    #[test]
+    fn identical_inline_declarations_share_one_arc_until_mutated() {
+        let mut document = Document::new();
+        let first = document.create_element("div");
+        let second = document.create_element("div");
+        let third = document.create_element("div");
+        document.append_child(document.body().id, first.id);
+        document.append_child(document.body().id, second.id);
+        document.append_child(document.body().id, third.id);
+        document
+            .get_style_mut(first.id)
+            .set_property("height", "24px");
+        document
+            .get_style_mut(second.id)
+            .set_property("height", "24px");
+        document
+            .get_style_mut(third.id)
+            .set_property("height", "25px");
+
+        document.intern_shared_inline_styles();
+
+        assert!(Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[second.id.0 as usize]
+        ));
+        assert!(!Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[third.id.0 as usize]
+        ));
+
+        document
+            .get_style_mut(second.id)
+            .set_property("height", "26px");
+        assert_eq!(document.get_style(first.id).get_property("height"), "24px");
+        assert_eq!(document.get_style(second.id).get_property("height"), "26px");
+        assert!(!Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[second.id.0 as usize]
+        ));
+    }
+
+    #[test]
+    fn repeated_overflow_rows_keep_shared_computed_styles() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#list",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#list div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", "#eef3ff"),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        list.set_attribute(&mut document, "id", "list");
+        document.append_child(document.body().id, list.id);
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            let row = document.create_element("div");
+            document.append_child(list.id, row.id);
+            let text = document.create_text_node(&format!("Row {i}"));
+            document.append_child(row.id, text.id);
+            rows.push(row.id);
+        }
+        let computed: Vec<_> = rows
+            .iter()
+            .map(|id| document.computed_style_shared_for(*id))
+            .collect();
+        assert!(
+            computed
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
+            "computed cache should share equal row styles"
+        );
+        fn unique_styles(
+            node: &w3cos_std::Component,
+            unique: &mut std::collections::HashSet<usize>,
+        ) {
+            unique.insert(Arc::as_ptr(node.style.as_shared()) as usize);
+            for child in &node.children {
+                unique_styles(child, unique);
+            }
+        }
+        fn row_styles<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::style::Style>,
+        ) {
+            if matches!(node.style.display, w3cos_std::style::Display::Block)
+                && matches!(node.style.height, w3cos_std::style::Dimension::Px(h) if (h - 24.0).abs() < 0.01)
+            {
+                out.push(node.style.as_style());
+            }
+            for child in &node.children {
+                row_styles(child, out);
+            }
+        }
+        let tree = document.to_component_tree();
+        let mut unique = std::collections::HashSet::new();
+        unique_styles(&tree, &mut unique);
+        let mut styles = Vec::new();
+        row_styles(&tree, &mut styles);
+        crate::stylesheet::clear_rules();
+        assert_eq!(styles.len(), 8);
+        assert!(
+            styles.windows(2).all(|pair| std::ptr::eq(pair[0], pair[1])),
+            "lowered row styles should keep sharing one Arc"
+        );
+        assert!(
+            unique.len() <= 16,
+            "repeated overflow rows should not unique-clone every style, unique={}",
+            unique.len()
+        );
+    }
 }

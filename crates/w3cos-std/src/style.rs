@@ -2512,6 +2512,8 @@ impl Style {
                 && self.border_styles().iter().all(hidden))
     }
 
+    /// Resolve only an owned layout/paint snapshot. The source computed style
+    /// must retain its lengths so explicit inheritance can copy them.
     pub fn resolve_used_border_widths(&mut self) {
         let styles = self.border_styles();
         let hide = |index: usize| styles[index].is_some_and(|style| !style.is_visible());
@@ -3107,6 +3109,11 @@ mod tests {
             assert_eq!(props.contains_key(key), unfiltered.is_some(), "{key}");
             assert_eq!(props.get(key), unfiltered, "{key}");
         }
+    }
+
+    #[test]
+    fn style_stays_compact_after_arc_subgroups() {
+        assert_eq!(std::mem::size_of::<Style>(), 216);
     }
 
     #[test]

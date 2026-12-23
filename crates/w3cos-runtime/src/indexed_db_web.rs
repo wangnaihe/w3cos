@@ -1410,7 +1410,7 @@ fn database_web_value(
                 values
                     .borrow()
                     .iter()
-                    .map(Value::to_js_string)
+                    .map(|v| v.to_js_string())
                     .collect::<Vec<_>>()
             } else {
                 vec![names_value.to_js_string()]
@@ -2855,7 +2855,7 @@ impl GraphCloneEncoder {
                 let items = values
                     .borrow()
                     .iter()
-                    .map(|value| self.encode(value))
+                    .map(|value| self.encode(&value))
                     .collect::<indexed_db::Result<Vec<_>>>()?;
                 self.nodes[id] = JsonValue::Object(serde_json::Map::from_iter([
                     ("kind".into(), JsonValue::String("array".into())),
@@ -3111,7 +3111,7 @@ fn value_to_json_inner(
             let result = values
                 .borrow()
                 .iter()
-                .map(|value| value_to_json_inner(value, active))
+                .map(|value| value_to_json_inner(&value, active))
                 .collect::<indexed_db::Result<Vec<_>>>()
                 .map(JsonValue::Array);
             active.remove(&pointer);

@@ -86,7 +86,7 @@ impl Element {
             }
         }
         if name != "id" || stylesheet::has_rules() {
-            doc.mark_selector_dirty(self.id);
+            doc.mark_attribute_dirty(self.id, name);
         }
     }
 
@@ -124,7 +124,7 @@ impl Element {
                 self.class_list_add(doc, class);
             }
         }
-        doc.mark_selector_dirty(self.id);
+        doc.mark_attribute_dirty(self.id, local_name);
     }
 
     pub fn get_attribute<'a>(&self, doc: &'a Document, name: &str) -> Option<&'a str> {
@@ -155,7 +155,7 @@ impl Element {
         }
         let node = doc.get_node_mut(self.id);
         node.remove_attribute(name);
-        doc.mark_selector_dirty(self.id);
+        doc.mark_attribute_dirty(self.id, name);
     }
 
     pub fn remove_attribute_ns(
@@ -168,7 +168,7 @@ impl Element {
             .get_node_mut(self.id)
             .remove_attribute_ns(namespace, local_name);
         if removed {
-            doc.mark_selector_dirty(self.id);
+            doc.mark_attribute_dirty(self.id, local_name);
         }
         removed
     }
@@ -183,7 +183,7 @@ impl Element {
             node.class_list.push(atom);
             doc.add_to_class_index(self.id, &atom);
             if stylesheet::has_rules() {
-                doc.mark_class_dirty(self.id, atom.as_static());
+                doc.mark_class_dirty(self.id, &[atom]);
             }
         }
     }
@@ -192,7 +192,7 @@ impl Element {
         let atom = Atom::intern(class);
         doc.get_node_mut(self.id).class_list.retain(|c| *c != atom);
         doc.remove_from_class_index(self.id, &atom);
-        doc.mark_class_dirty(self.id, class);
+        doc.mark_class_dirty(self.id, &[atom]);
     }
 
     pub fn class_list_toggle(&self, doc: &mut Document, class: &str) -> bool {
@@ -387,7 +387,21 @@ impl Element {
             node.attributes.push((class_attr, value));
         }
         if stylesheet::has_rules() {
-            doc.mark_selector_dirty(self.id);
+            if stylesheet::has_relational_selectors() {
+                let changed: Vec<Atom> = old_classes
+                    .iter()
+                    .filter(|class| !current_classes.contains(class))
+                    .chain(
+                        current_classes
+                            .iter()
+                            .filter(|class| !old_classes.contains(class)),
+                    )
+                    .copied()
+                    .collect();
+                doc.mark_class_dirty(self.id, &changed);
+            } else {
+                doc.mark_selector_dirty(self.id);
+            }
         }
     }
 

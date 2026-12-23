@@ -63,6 +63,42 @@ impl PropertyMap {
         Self { inner: None }
     }
 
+    /// Build directly from an iterator of already-ordered `(&str, Value)` pairs
+    /// (e.g. `serde_json::Map`), avoiding intermediate `HashMap`s.
+    pub(crate) fn from_ordered_str_entries<S: AsRef<str>>(
+        len: usize,
+        iter: impl IntoIterator<Item = (S, Value)>,
+    ) -> Self {
+        if len == 0 {
+            return Self::new();
+        }
+        if len <= INLINE_CAP {
+            let mut entries: [(JsString, Value); INLINE_CAP] =
+                std::array::from_fn(|_| (JsString::intern(""), Value::Undefined));
+            let mut count = 0usize;
+            for (key, value) in iter {
+                entries[count] = (JsString::intern(key.as_ref()), value);
+                count += 1;
+            }
+            return Self {
+                inner: Some(Box::new(PropertyStore::Inline {
+                    entries,
+                    len: count as u8,
+                })),
+            };
+        }
+        let mut map = SpillMap::with_capacity_and_hasher(len, Default::default());
+        let mut order = Vec::with_capacity(len);
+        for (key, value) in iter {
+            let key = JsString::intern(key.as_ref());
+            order.push(key.clone());
+            map.insert(key, value);
+        }
+        Self {
+            inner: Some(Box::new(PropertyStore::Map { map, order })),
+        }
+    }
+
     pub(crate) fn from_interned_hashmap(mut map: HashMap<JsString, Value>) -> Self {
         if map.is_empty() {
             return Self::new();

@@ -3484,6 +3484,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut scroll_style = Style::default();
         scroll_style.set_overflow(Overflow::Scroll);
@@ -3492,6 +3493,7 @@ mod tests {
             style: scroll_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
@@ -3503,6 +3505,7 @@ mod tests {
             style: child_style.into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         PaintArtifact::build(
             [root, scroll, child],
@@ -3518,6 +3521,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let build = |y: f32, shadow: bool| {
             let mut moved = Style::default();
@@ -3553,6 +3557,7 @@ mod tests {
             style: Style::default().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let build = |dy: f32| {
             PaintArtifact::build(
@@ -3601,18 +3606,21 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
                     style: positioned_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
                     style: float_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -3621,6 +3629,7 @@ mod tests {
                     style: Style::default().into(),
                     parent: Some(2),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[
@@ -3714,6 +3723,7 @@ mod tests {
                     style: Style::default().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 });
             }
             crate::paint_artifact::PAINT_CULL_BAND.with(|cell| cell.set(band));
@@ -3870,12 +3880,14 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
                     style: dirty_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -3884,6 +3896,7 @@ mod tests {
                     style: child_style.into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rect(0.0), 0), (rect(0.0), 1), (rect(80.0), 2)],
@@ -3953,12 +3966,14 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Box,
                     style: child_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[

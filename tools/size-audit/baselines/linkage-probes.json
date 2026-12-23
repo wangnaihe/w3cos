@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 12132480,
-          "text_bytes": 7890712,
-          "data_bytes": 3424585,
-          "readonly_data_bytes": 2784625,
-          "gzip_bytes": 5214358,
+          "total_bytes": 12365544,
+          "text_bytes": 8244776,
+          "data_bytes": 3384653,
+          "readonly_data_bytes": 2753253,
+          "gzip_bytes": 5431531,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "LayoutNG stays in the runtime binary: W3COS_LAYOUT_NG selects it at run time, so release-size LTO keeps the S1-S5 block, inline, float, and nowrap-flex code. On x86_64-unknown-linux-gnu with Rust 1.99.1 the stripped AOT probe is 12132480 bytes (+254904, 2.15%) and the dynamic-browser probe is 15618448 bytes (+245816, 1.60%), past the 200 KiB absolute gate and under the 3% gate. Image codecs, web-bluetooth, web-geolocation, host-tray, and host-keyring stay off."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): post-#558/#564/#566/#567/#568 merges head ed8fde35. Measured by CI run 50427194274 (artifact size-audit-linkage-probes) on ed8fde35, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped AOT probe 12365544 bytes (+984 vs previous baseline 12364560). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,19 +42,19 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 15618448,
-          "text_bytes": 10116616,
-          "data_bytes": 4483261,
-          "readonly_data_bytes": 3664897,
-          "gzip_bytes": 6802713,
+          "total_bytes": 15881248,
+          "text_bytes": 10491800,
+          "data_bytes": 4454633,
+          "readonly_data_bytes": 3646469,
+          "gzip_bytes": 7029677,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
-            "dynamic-js": 687346,
+            "dynamic-js": 715263,
             "gpu": 0,
             "host-keyring": 0,
             "host-tray": 0,
-            "image-codecs": 192080,
+            "image-codecs": 191126,
             "skia": 0,
             "web-bluetooth": 0,
             "web-device-access": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "LayoutNG stays in the runtime binary: W3COS_LAYOUT_NG selects it at run time, so release-size LTO keeps the S1-S5 block, inline, float, and nowrap-flex code. On x86_64-unknown-linux-gnu with Rust 1.99.1 the stripped AOT probe is 12132480 bytes (+254904, 2.15%) and the dynamic-browser probe is 15618448 bytes (+245816, 1.60%), past the 200 KiB absolute gate and under the 3% gate. Image codecs, web-bluetooth, web-geolocation, host-tray, and host-keyring stay off."
+          "note": "Owner-approved baseline refresh after each qualified merge (Zhipeng Jia, 2026-12-17): post-#558/#564/#566/#567/#568 merges head ed8fde35. Measured by CI run 50427194274 (artifact size-audit-linkage-probes) on ed8fde35, x86_64-unknown-linux-gnu, Rust 1.99.1, release-size. Stripped dynamic-browser probe 15881248 bytes (-1320 vs previous baseline 15882568). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }

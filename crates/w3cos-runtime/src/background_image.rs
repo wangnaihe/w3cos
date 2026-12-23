@@ -1925,18 +1925,19 @@ mod tests {
         let nodes = [
             PaintNode {
                 kind: ComponentKind::Box,
-                style: ({
-                    let mut __style = Style::default();
-                    __style.background = w3cos_std::color::Color::rgb(0, 0, 128);
-                    __style
-                })
+                style: Style {
+                    background: w3cos_std::color::Color::rgb(0, 0, 128),
+                    ..Style::default()
+                }
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: ({
+                style: {
                     let mut __style = Style::default();
                     __style.set_border_width(3.0);
                     __style.set_background_image(Some("linear-gradient(red, blue)".into()));
@@ -1945,10 +1946,11 @@ mod tests {
                     __style.set_background_position(Some("50% 50%".into()));
                     __style.set_background_attachment(Some("fixed".into()));
                     __style
-                })
+                }
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact = PaintArtifact::build_with_body_background_and_viewport(

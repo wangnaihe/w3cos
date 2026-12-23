@@ -632,6 +632,7 @@ mod tests {
                 style: parent.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             }];
             let mut layouts = vec![(
                 LayoutRect {
@@ -654,6 +655,7 @@ mod tests {
                     style: child.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 });
                 layouts.push((
                     LayoutRect {

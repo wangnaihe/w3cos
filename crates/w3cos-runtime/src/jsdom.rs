@@ -1738,7 +1738,7 @@ fn fast_create_element(object: &Value, tag: &str) -> Value {
 
 fn fast_create_text(object: &Value, text: &str) -> Value {
     if !is_document_value(object) {
-        return object.call_method("createTextNode", vec![Value::string(text)]);
+        return object.call_method("createTextNode", vec![Value::from(text)]);
     }
     dom_handle(dom::create_text_node(text))
 }
@@ -2065,10 +2065,10 @@ fn fast_rewrite_indexed_text(
         let Some(value) = stored.get(index) else {
             return Value::Undefined;
         };
-        let Some(id) = node_id_of(value) else {
+        let Some(id) = node_id_of(&value) else {
             return Value::Undefined;
         };
-        if !matches!(silent_lookup(value, "textContent"), SilentLookup::Missing) {
+        if !matches!(silent_lookup(&value, "textContent"), SilentLookup::Missing) {
             return Value::Undefined;
         }
         ids[index] = id;
@@ -2175,10 +2175,10 @@ fn fast_fill_sequential_text(
         let Some(value) = stored.get(index as usize) else {
             return Value::Undefined;
         };
-        let Some(id) = node_id_of(value) else {
+        let Some(id) = node_id_of(&value) else {
             return Value::Undefined;
         };
-        if !matches!(silent_lookup(value, "textContent"), SilentLookup::Missing) {
+        if !matches!(silent_lookup(&value, "textContent"), SilentLookup::Missing) {
             return Value::Undefined;
         }
         ids.push(id);
@@ -2915,8 +2915,8 @@ fn descendant_text_content(node: u32) -> String {
 
 fn node_text_content(node: u32) -> Value {
     match dom::node_type(node) {
-        1 | 11 => Value::string(&descendant_text_content(node)),
-        3 | 4 | 7 | 8 => Value::string(&dom::get_text_content(node).unwrap_or_default()),
+        1 | 11 => Value::from(descendant_text_content(node)),
+        3 | 4 | 7 | 8 => Value::from(dom::get_text_content(node).unwrap_or_default()),
         _ => Value::Null,
     }
 }
@@ -4210,7 +4210,7 @@ fn native_nodes_are_equal(left: u32, right: u32) -> bool {
 fn document_children_for_equality(document: &Value) -> Vec<Value> {
     let children = document.get_property("__w3cos_document_children");
     if let Some(children) = children.as_array() {
-        return children.borrow().clone();
+        return children.borrow().to_vec();
     }
     if document.strict_eq(&document_value()) {
         return global_document_children();
@@ -6971,7 +6971,7 @@ fn virtual_document_children(document: &Value) -> Vec<Value> {
     document
         .get_property("__w3cos_document_children")
         .as_array()
-        .map(|children| children.borrow().clone())
+        .map(|children| children.borrow().to_vec())
         .unwrap_or_default()
 }
 
@@ -8797,12 +8797,19 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
 
     let root = dom::to_word_box_tree();
     let flat = crate::layout::pre_flatten(&root);
-    let Ok(layouts) = crate::layout::compute(&root, viewport_width as f32, viewport_height as f32)
-    else {
+    // Use the same engine selection as window layout instead of forcing
+    // the cold legacy solver for synchronous DOM hit testing.
+    let Ok(result) = crate::layout::LayoutEngine::new().compute(
+        &root,
+        &flat,
+        viewport_width as f32,
+        viewport_height as f32,
+    ) else {
         return live_deepest_node_at_point(document_element_id(), x, y)
             .into_iter()
             .collect();
     };
+    let layouts = result.layout_cache;
     let body_index = flat.iter().position(|entry| {
         matches!(
             entry.on_click,
@@ -8813,9 +8820,13 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
     let artifact = crate::paint_artifact::PaintArtifact::build_with_body_background(
         flat.iter().map(|entry| crate::paint_artifact::PaintNode {
             kind: entry.kind.clone(),
-            style: crate::paint_artifact::shared_paint_style(entry.component, entry.style),
+            style: entry
+                .component
+                .map(|component| component.style.clone())
+                .unwrap_or_else(|| entry.style.clone().into()),
             parent: entry.parent,
             sticky_counter_signal: entry.sticky_counter_signal,
+            source_run: entry.text_source_run().map(std::sync::Arc::<str>::from),
         }),
         &layouts,
         1,
@@ -22956,6 +22967,7 @@ pub fn finish_headless_entry() -> Result<(), String> {
             tick_timers();
         }
         emit_proc_stats("script");
+        crate::mem_dump::dump_dom_and_js("script");
         return Ok(());
     }
 
@@ -22966,6 +22978,19 @@ pub fn finish_headless_entry() -> Result<(), String> {
         .filter(|value| *value > 0)
         .unwrap_or(120);
     emit_proc_stats("script");
+    crate::mem_dump::dump_dom_and_js("script");
+    if crate::mem_dump::enabled() {
+        crate::mem_dump::resolve_all_computed_styles();
+        crate::mem_dump::dump_dom_and_js("style");
+        let tree = crate::dom::to_component_tree();
+        crate::mem_dump::mark("component");
+        eprintln!(
+            "W3COS_MEM_COMPONENT phase=component bytes={} unique_styles={}",
+            crate::mem_dump::component_bytes(&tree),
+            crate::mem_dump::unique_component_styles(&tree)
+        );
+        drop(tree);
+    }
     let mut frames = 0u32;
     let mut totals = Vec::new();
     let mut paints = Vec::new();
@@ -23004,7 +23029,21 @@ pub fn finish_headless_entry() -> Result<(), String> {
         );
     }
     emit_proc_stats("done");
+    crate::mem_dump::dump_dom_and_js("done");
     Ok(())
+}
+
+pub(crate) fn dump_js_dom_memory(phase: &str) {
+    if !crate::mem_dump::enabled() {
+        return;
+    }
+    let wrappers = ELEMENT_VALUES.with(|map| map.borrow().len());
+    let props = ELEMENT_PROPS.with(|map| map.borrow().len());
+    let expands = KNOWN_EXPANDS.with(|map| map.borrow().len());
+    let style_objects = STYLE_OBJECT_NODES.with(|map| map.borrow().len());
+    eprintln!(
+        "W3COS_MEM_JS phase={phase} wrappers={wrappers} props={props} expands={expands} style_objects={style_objects}"
+    );
 }
 
 /// Queue a microtask (also used internally for thenable callbacks).

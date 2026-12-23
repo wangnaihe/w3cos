@@ -86,11 +86,12 @@ struct SourceDecoration {
     runs: Vec<GlyphSlice>,
 }
 
-pub(crate) fn remove_generated_border_edges(style: &mut Style) {
-    if style
-        .custom_properties()
-        .as_ref()
-        .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
+pub(crate) fn remove_generated_border_edges(style: &mut Style, has_source_run: bool) {
+    if has_source_run
+        || style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
     {
         // Logical slice edges affect fitting and painting, not font shaping.
         style.set_border_width(0.0);
@@ -609,14 +610,14 @@ pub(crate) fn build_with_index(
     let same_source_style = |first: usize, current: usize| {
         let a = &artifact.nodes[first];
         let b = &artifact.nodes[current];
-        if a.style == b.style {
+        if a.style == b.style && a.text_source_run() == b.text_source_run() {
             return true;
         }
-        let mut edge_free_a = a.style.clone();
-        let mut edge_free_b = b.style.clone();
-        remove_generated_border_edges(&mut edge_free_a);
-        remove_generated_border_edges(&mut edge_free_b);
-        if edge_free_a == edge_free_b {
+        let mut edge_free_a = a.style.as_style().clone();
+        let mut edge_free_b = b.style.as_style().clone();
+        remove_generated_border_edges(&mut edge_free_a, a.text_source_run().is_some());
+        remove_generated_border_edges(&mut edge_free_b, b.text_source_run().is_some());
+        if edge_free_a == edge_free_b && a.text_source_run() == b.text_source_run() {
             return true;
         }
         if ![a.parent, b.parent]
@@ -705,17 +706,11 @@ pub(crate) fn build_with_index(
                 rect.width > 0.0 && {
                     let node = &artifact.nodes[index];
                     let mut style = node.style.clone();
-                    if style
-                        .custom_properties()
-                        .as_ref()
-                        .is_some_and(|properties| {
-                            properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                        })
-                    {
+                    if node.text_source_run().is_some() {
                         // Decoration is paint-only for generated pieces of
                         // one source. Do not relax the layout classifier.
                         style.set_text_decoration(w3cos_std::style::TextDecoration::None);
-                        remove_generated_border_edges(&mut style);
+                        remove_generated_border_edges(&mut style, true);
                     }
                     // A forced break terminates layout, but contributes no
                     // glyph to the preceding word's shaping context.
@@ -899,15 +894,9 @@ fn shape_owner_units(
             && matches!(artifact.nodes[unit.index].kind, ComponentKind::Text { .. })
             && {
                 let mut style = unit.style.clone();
-                if style
-                    .custom_properties()
-                    .as_ref()
-                    .is_some_and(|properties| {
-                        properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                    })
-                {
+                if artifact.nodes[unit.index].text_source_run().is_some() {
                     style.set_text_decoration(w3cos_std::style::TextDecoration::None);
-                    remove_generated_border_edges(&mut style);
+                    remove_generated_border_edges(&mut style, true);
                 }
                 let kind = ComponentKind::Text {
                     content: unit
@@ -920,14 +909,16 @@ fn shape_owner_units(
             }
     };
     let same_source_style = |first: &Unit, current: &Unit| {
-        if first.style == current.style {
+        let a = &artifact.nodes[first.index];
+        let b = &artifact.nodes[current.index];
+        if first.style == current.style && a.text_source_run() == b.text_source_run() {
             return true;
         }
         let mut edge_free_a = first.style.clone();
         let mut edge_free_b = current.style.clone();
-        remove_generated_border_edges(&mut edge_free_a);
-        remove_generated_border_edges(&mut edge_free_b);
-        if edge_free_a == edge_free_b {
+        remove_generated_border_edges(&mut edge_free_a, a.text_source_run().is_some());
+        remove_generated_border_edges(&mut edge_free_b, b.text_source_run().is_some());
+        if edge_free_a == edge_free_b && a.text_source_run() == b.text_source_run() {
             return true;
         }
         if ![
@@ -995,10 +986,7 @@ fn share_unit_decoration(group: &[Unit], fragments: &mut [Fragment], artifact: &
         return;
     };
     let style = first_unit.style;
-    if !style
-        .custom_properties()
-        .as_ref()
-        .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
+    if artifact.nodes[first_unit.index].text_source_run().is_none()
         || (style.text_decoration() == w3cos_std::style::TextDecoration::None
             && artifact
                 .ancestor_text_decorations(first_unit.index)
@@ -1677,6 +1665,7 @@ mod tests {
             style: parent.into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         let mut layouts = vec![(
             LayoutRect {
@@ -1699,6 +1688,7 @@ mod tests {
                 style: style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layouts.push((
                 LayoutRect {
@@ -1755,6 +1745,7 @@ mod tests {
             style: parent.into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         let mut layouts = vec![(
             LayoutRect {
@@ -1782,6 +1773,7 @@ mod tests {
                 style: piece.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layouts.push((
                 LayoutRect {
@@ -1901,12 +1893,14 @@ mod tests {
                 style: parent.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
                 style: word.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -1915,6 +1909,7 @@ mod tests {
                 style: quote_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -1928,6 +1923,7 @@ mod tests {
                 .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -1936,6 +1932,7 @@ mod tests {
                 style: text_style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -1944,6 +1941,7 @@ mod tests {
                 style: text_style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let advances = render_skia::measure_skia_inline_fragment_advances(
@@ -2032,6 +2030,7 @@ mod tests {
             style: parent.into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         let mut layouts = vec![(
             LayoutRect {
@@ -2055,6 +2054,7 @@ mod tests {
                 style: style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layouts.push((
                 LayoutRect {
@@ -2183,6 +2183,7 @@ mod tests {
             style: parent.into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         let mut layouts = vec![(
             LayoutRect {
@@ -2202,6 +2203,7 @@ mod tests {
                 style: style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layouts.push((
                 LayoutRect {
@@ -2253,6 +2255,7 @@ mod tests {
                 style: node.style.clone().into(),
                 parent: node.parent,
                 sticky_counter_signal: None,
+                source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
             })
             .collect::<Vec<_>>();
         let layouts = crate::layout::compute(&root, 800.0, 600.0).unwrap();
@@ -2314,6 +2317,7 @@ mod tests {
                 style: node.style.clone().into(),
                 parent: node.parent,
                 sticky_counter_signal: None,
+                source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
             })
             .collect::<Vec<_>>();
         let layouts = crate::layout::compute(&root, 800.0, 600.0).unwrap();
@@ -2407,6 +2411,7 @@ mod tests {
                             style: parent.into(),
                             parent: None,
                             sticky_counter_signal: None,
+                            source_run: None,
                         }];
                         let mut layouts = vec![(
                             LayoutRect {
@@ -2430,6 +2435,7 @@ mod tests {
                                     style: style.clone().into(),
                                     parent: Some(0),
                                     sticky_counter_signal: None,
+                                    source_run: None,
                                 });
                                 layouts.push((
                                     LayoutRect {

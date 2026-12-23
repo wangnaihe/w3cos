@@ -69,51 +69,24 @@ pub fn create(source: &str, flags: &str) -> Value {
 fn create_with_prototype(source: &str, flags: &str, prototype: &Value) -> Value {
     validate(source, flags);
     let flags = canonical_flags(flags);
-    let exec_source = source.to_string();
-    let exec_flags = flags.clone();
-    let test_source = source.to_string();
-    let test_flags = flags.clone();
-    let string_source = display_source(source);
-    let string_flags = flags.clone();
-    let value = Value::object(HashMap::from([
-        (SOURCE.into(), Value::from(source)),
-        (FLAGS.into(), Value::from(flags.clone())),
-        ("source".into(), Value::from(display_source(source))),
-        ("flags".into(), Value::from(flags.clone())),
-        ("global".into(), Value::Bool(flags.contains('g'))),
-        ("ignoreCase".into(), Value::Bool(flags.contains('i'))),
-        ("multiline".into(), Value::Bool(flags.contains('m'))),
-        ("dotAll".into(), Value::Bool(flags.contains('s'))),
-        ("unicode".into(), Value::Bool(flags.contains('u'))),
-        ("unicodeSets".into(), Value::Bool(flags.contains('v'))),
-        ("sticky".into(), Value::Bool(flags.contains('y'))),
-        ("hasIndices".into(), Value::Bool(flags.contains('d'))),
-        ("lastIndex".into(), Value::Number(0.0)),
-        (
-            "exec".into(),
-            Value::function(move |this, args| {
-                exec_pattern_with_receiver(
-                    &this,
-                    &args.first().cloned().unwrap_or_default().to_js_string(),
-                    &exec_source,
-                    &exec_flags,
-                )
-            }),
-        ),
-        (
-            "test".into(),
-            Value::function(move |this, args| {
-                let input = args.first().cloned().unwrap_or_default().to_js_string();
-                Value::Bool(
-                    !exec_pattern_with_receiver(&this, &input, &test_source, &test_flags).is_null(),
-                )
-            }),
-        ),
-        (
-            "toString".into(),
-            Value::function(move |_, _| Value::from(format!("/{string_source}/{string_flags}"))),
-        ),
-    ]));
+    let flags_val = Value::from(flags.as_str());
+    let entries = [
+        (SOURCE, Value::from(source)),
+        (FLAGS, flags_val.clone()),
+        ("source", Value::from(display_source(source))),
+        ("flags", flags_val),
+        ("global", Value::Bool(flags.contains('g'))),
+        ("ignoreCase", Value::Bool(flags.contains('i'))),
+        ("multiline", Value::Bool(flags.contains('m'))),
+        ("dotAll", Value::Bool(flags.contains('s'))),
+        ("unicode", Value::Bool(flags.contains('u'))),
+        ("unicodeSets", Value::Bool(flags.contains('v'))),
+        ("sticky", Value::Bool(flags.contains('y'))),
+        ("hasIndices", Value::Bool(flags.contains('d'))),
+        ("lastIndex", Value::Number(0.0)),
+    ];
+    let props = crate::property_map::PropertyMap::from_ordered_str_entries(entries.len(), entries);
+    let value = Value::object_from_property_map(props);
     crate::class::set_prototype_of(&value, prototype);
     value
 }
@@ -122,11 +95,14 @@ fn create_with_prototype(source: &str, flags: &str, prototype: &Value) -> Value 
 /// makes regex literals pass `value instanceof RegExp` checks.
 pub fn regexp_class() -> Value {
     thread_local! {
-        static REGEXP_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
+        static REGEXP_CLASS: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
     }
 
+    let epoch = crate::page_arena::current_epoch();
     REGEXP_CLASS.with(|cell| {
-        if let Some(value) = cell.borrow().as_ref() {
+        if let Some((cached_epoch, value)) = cell.borrow().as_ref()
+            && *cached_epoch == epoch
+        {
             return value.clone();
         }
 
@@ -147,8 +123,45 @@ pub fn regexp_class() -> Value {
             create_with_prototype(&source, &flags, &constructor_prototype)
         });
         prototype.set_property("constructor", class.clone());
+        prototype.set_property(
+            "exec",
+            Value::function(|this, args| {
+                let Some((source, flags)) = parts(&this) else {
+                    crate::throw_value(type_error(
+                        "RegExp.prototype.exec called on incompatible receiver",
+                    ));
+                };
+                let input = args.first().cloned().unwrap_or_default().to_js_string();
+                exec_pattern_with_receiver(&this, &input, &source, &flags)
+            }),
+        );
+        prototype.set_property(
+            "test",
+            Value::function(|this, args| {
+                let Some((source, flags)) = parts(&this) else {
+                    crate::throw_value(type_error(
+                        "RegExp.prototype.test called on incompatible receiver",
+                    ));
+                };
+                let input = args.first().cloned().unwrap_or_default().to_js_string();
+                Value::Bool(!exec_pattern_with_receiver(&this, &input, &source, &flags).is_null())
+            }),
+        );
+        prototype.set_property(
+            "toString",
+            Value::function(|this, _| {
+                if !this.is_object() && !this.is_function() {
+                    crate::throw_value(type_error(
+                        "RegExp.prototype.toString requires that 'this' be an Object",
+                    ));
+                }
+                let source = this.get_property("source").to_js_string();
+                let flags = this.get_property("flags").to_js_string();
+                Value::from(format!("/{source}/{flags}"))
+            }),
+        );
         class.set_property("prototype", prototype);
-        *cell.borrow_mut() = Some(class.clone());
+        *cell.borrow_mut() = Some((epoch, class.clone()));
         class
     })
 }
@@ -622,10 +635,85 @@ fn translate_javascript_escapes(source: &str) -> String {
 /// per-object state live on the JS RegExp object, not here.
 static REGEX_CACHE: LazyLock<Mutex<RegexCache>> = LazyLock::new(Default::default);
 
-type RegexCache = HashMap<(String, String), Option<Arc<Regex>>>;
+type RegexKey = (String, String);
 
-/// Compiled-regex cache entries kept process-wide before the cache is reset.
-const REGEX_CACHE_LIMIT: usize = 8192;
+/// Compiled-regex cache entries kept process-wide. A compiled Unicode program
+/// (delegate NFAs, prefilters, per-thread search caches) is often hundreds
+/// of KiB, so the cache is bounded by recency instead of holding every
+/// pattern a long session ever ran: when full, the least recently used
+/// quarter is dropped (a dropped pattern simply recompiles on its next use).
+const REGEX_CACHE_LIMIT: usize = 64;
+
+struct RegexCacheEntry {
+    program: Option<Arc<Regex>>,
+    last_used: u64,
+}
+
+/// `(source, flags)` -> compiled program (`None`: the pattern is invalid),
+/// with a use clock for least-recently-used eviction.
+#[derive(Default)]
+struct RegexCache {
+    entries: HashMap<RegexKey, RegexCacheEntry>,
+    clock: u64,
+}
+
+impl RegexCache {
+    fn get(&mut self, key: &RegexKey) -> Option<Option<Arc<Regex>>> {
+        self.clock += 1;
+        let clock = self.clock;
+        self.entries.get_mut(key).map(|entry| {
+            entry.last_used = clock;
+            entry.program.clone()
+        })
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, key: &RegexKey) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Inserts `program` unless another thread already did; returns the
+    /// cached program either way.
+    fn insert(&mut self, key: RegexKey, program: Option<Arc<Regex>>) -> Option<Arc<Regex>> {
+        self.insert_bounded(key, program, REGEX_CACHE_LIMIT)
+    }
+
+    fn insert_bounded(
+        &mut self,
+        key: RegexKey,
+        program: Option<Arc<Regex>>,
+        limit: usize,
+    ) -> Option<Arc<Regex>> {
+        if !self.entries.contains_key(&key) && self.entries.len() >= limit {
+            self.evict_least_recent(limit / 4);
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let entry = self.entries.entry(key).or_insert(RegexCacheEntry {
+            program,
+            last_used: clock,
+        });
+        entry.last_used = clock;
+        entry.program.clone()
+    }
+
+    /// Drops the `count` (at least one) least recently used entries.
+    fn evict_least_recent(&mut self, count: usize) {
+        let count = count.clamp(1, self.entries.len().max(1));
+        let mut ages: Vec<u64> = self.entries.values().map(|entry| entry.last_used).collect();
+        if ages.is_empty() {
+            return;
+        }
+        let (_, cutoff, _) = ages.select_nth_unstable(count - 1);
+        let cutoff = *cutoff;
+        // Use stamps are unique, so this drops exactly `count` entries.
+        self.entries.retain(|_, entry| entry.last_used > cutoff);
+    }
+}
 
 const _: () = {
     const fn shareable<T: Send + Sync>() {}
@@ -651,15 +739,11 @@ fn regex_cache() -> MutexGuard<'static, RegexCache> {
 /// the first insert wins and both get that program.
 fn build_regex(source: &str, flags: &str) -> Option<Arc<Regex>> {
     let key = (source.to_string(), flags.to_string());
-    if let Some(hit) = regex_cache().get(&key).cloned() {
+    if let Some(hit) = regex_cache().get(&key) {
         return hit;
     }
     let built = build_regex_uncached(source, flags).map(Arc::new);
-    let mut cache = regex_cache();
-    if cache.len() >= REGEX_CACHE_LIMIT {
-        cache.clear();
-    }
-    cache.entry(key).or_insert(built).clone()
+    regex_cache().insert(key, built)
 }
 
 fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
@@ -674,8 +758,16 @@ fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
     } else {
         format!("(?{modifiers}:{source})")
     };
-    Regex::new(&pattern).ok()
+    fancy_regex::RegexBuilder::new(&pattern)
+        .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT)
+        .build()
+        .ok()
 }
+
+/// Per-regex lazy DFA cache budget (default in regex-automata is 2 MiB per
+/// compiled program). Keeping it at 64 KiB avoids multi-MiB DFA tables across
+/// cached startup regexes while still accelerating hot patterns.
+const REGEX_DELEGATE_DFA_SIZE_LIMIT: usize = 64 << 10;
 
 fn exec_pattern(input: &str, source: &str, flags: &str) -> Value {
     exec_pattern_with_receiver(&Value::Undefined, input, source, flags)
@@ -773,6 +865,42 @@ fn utf16_offset_to_byte(input: &str, offset: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regex_cache_evicts_least_recently_used() {
+        let mut cache = RegexCache::default();
+        let key = |i: usize| (format!("p{i}"), String::new());
+        for i in 0..8 {
+            cache.insert_bounded(key(i), None, 8);
+        }
+        // Touch the oldest entries so the next-oldest are evicted instead.
+        assert!(cache.get(&key(0)).is_some());
+        assert!(cache.get(&key(1)).is_some());
+        cache.insert_bounded(key(8), None, 8);
+        assert_eq!(cache.len(), 7, "a quarter of the limit is dropped");
+        assert!(cache.contains_key(&key(0)) && cache.contains_key(&key(1)));
+        assert!(!cache.contains_key(&key(2)) && !cache.contains_key(&key(3)));
+        assert!(cache.contains_key(&key(8)));
+        // Re-inserting an existing key never evicts.
+        for i in 9..12 {
+            cache.insert_bounded(key(i), None, 8);
+        }
+        assert!(cache.len() <= 8);
+        let before = cache.len();
+        cache.insert_bounded(key(11), None, 8);
+        assert_eq!(cache.len(), before);
+    }
+
+    #[test]
+    fn regex_cache_stays_bounded() {
+        for i in 0..(REGEX_CACHE_LIMIT + 16) {
+            build_regex(&format!("bounded-probe-{i}"), "");
+        }
+        assert!(regex_cache().len() <= REGEX_CACHE_LIMIT);
+        // Recently used programs survive eviction.
+        let last = format!("bounded-probe-{}", REGEX_CACHE_LIMIT + 15);
+        assert!(regex_cache().contains_key(&(last, String::new())));
+    }
 
     #[test]
     fn repeated_builds_share_one_compiled_program() {

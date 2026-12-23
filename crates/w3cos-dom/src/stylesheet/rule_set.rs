@@ -127,7 +127,7 @@ impl RuleSet {
         self.has_match_volatile_rules |= self.rules[index]
             .declarations
             .iter()
-            .any(|(property, _)| property == super::CONTAINER_QUERY_MARKER)
+            .any(|(property, _)| property.as_ref() == super::CONTAINER_QUERY_MARKER)
             || self.rules[index].chain.iter().any(|compound| {
                 compound
                     .attributes

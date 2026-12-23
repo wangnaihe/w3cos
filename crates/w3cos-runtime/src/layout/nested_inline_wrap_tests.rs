@@ -1321,9 +1321,10 @@ fn nested_columns_fragment_float_child_margin_into_outer_continuation() {
             } else {
                 ComponentKind::Column
             },
-            style: ((*style).clone()).into(),
+            style: (*style).clone().into(),
             parent: *parent,
             sticky_counter_signal: None,
+            source_run: None,
         })
         .collect();
     let layouts: Vec<_> = rects
@@ -1565,6 +1566,7 @@ fn auto_column_artifact_uses_real_breaks_not_uniform_height_division() {
             style: owner.clone().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         let mut layouts = vec![(
             LayoutRect {
@@ -1583,6 +1585,7 @@ fn auto_column_artifact_uses_real_breaks_not_uniform_height_division() {
                 style: text.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layouts.push((
                 LayoutRect {

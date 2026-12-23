@@ -30,22 +30,37 @@ fn json_value_expr(value: &serde_json::Value) -> String {
         serde_json::Value::String(value) => {
             format!("w3cos_core::Value::from({value:?})")
         }
-        serde_json::Value::Array(values) => format!(
-            "w3cos_core::Value::array(vec![{}])",
-            values
-                .iter()
-                .map(json_value_expr)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        serde_json::Value::Object(values) => format!(
-            "w3cos_core::Value::object(::std::collections::HashMap::from([{}]))",
-            values
-                .iter()
-                .map(|(key, value)| format!("({key:?}.to_string(), {})", json_value_expr(value)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        serde_json::Value::Array(values) => {
+            if values.is_empty() {
+                "w3cos_core::aot_slots::empty_array()".to_string()
+            } else {
+                format!(
+                    "w3cos_core::aot_slots::array_from_elements(&mut [{}])",
+                    values
+                        .iter()
+                        .map(json_value_expr)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
+        serde_json::Value::Object(values) => {
+            if values.is_empty() {
+                "w3cos_core::aot_slots::empty_object()".to_string()
+            } else {
+                format!(
+                    "w3cos_core::aot_slots::object_from_entries(&mut [{}])",
+                    values
+                        .iter()
+                        .map(|(key, value)| format!(
+                            "(w3cos_core::Value::from({key:?}), {})",
+                            json_value_expr(value)
+                        ))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
     }
 }
 
@@ -78,22 +93,14 @@ fn emit_runtime_imports(module: &BundledModule) -> String {
     for import in &module.runtime_imports {
         let base = runtime_import_fn_name(module, &import.local);
         let specifier = &import.specifier;
-        let missing_module =
-            format!("ReferenceError: runtime module `{specifier}` is not registered");
-        let value = if import.imported == "*" {
-            format!(
-                "w3cos_core::module_registry::namespace({specifier:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_module:?})))"
-            )
+        let body = if import.imported == "*" {
+            format!("w3cos_core::aot_slots::require_runtime_namespace({specifier:?})")
         } else {
             let imported = &import.imported;
-            let missing_export =
-                format!("SyntaxError: module `{specifier}` has no export `{imported}`");
-            format!(
-                "w3cos_core::module_registry::export({specifier:?}, {imported:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_export:?}))).read()"
-            )
+            format!("w3cos_core::aot_slots::require_runtime_export({specifier:?}, {imported:?})")
         };
         out.push_str(&format!(
-            "    pub fn {base}_get() -> w3cos_core::Value {{\n        let __evaluation = w3cos_core::module_registry::evaluate({specifier:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_module:?})));\n        if let Some(w3cos_core::promise::PromiseStatus::Rejected(__reason)) = w3cos_core::promise::status(&__evaluation) {{ w3cos_core::throw_value(__reason); }}\n        {value}\n    }}\n"
+            "    pub fn {base}_get() -> w3cos_core::Value {{\n        {body}\n    }}\n"
         ));
     }
     out
@@ -359,12 +366,12 @@ pub fn try_generate_with_bodies_and_css(
                     )
                 };
                 format!(
-                    "    __evaluation = w3cos_core::intrinsics::call_method(&__evaluation, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| {init})]);\n"
+                    "    __evaluation = w3cos_core::aot_slots::promise_then_fn(&__evaluation, || {init});\n"
                 )
             })
             .collect::<String>();
         out.push_str(&format!(
-            "pub fn run_entry_async() -> w3cos_core::Value {{\n    register_styles();{register_calls}\n    let mut __evaluation = {initial_evaluation};\n{module_steps}    w3cos_core::intrinsics::call_method(&__evaluation, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| __w3cos_run_entry_body())])\n}}\n"
+            "pub fn run_entry_async() -> w3cos_core::Value {{\n    register_styles();{register_calls}\n    let mut __evaluation = {initial_evaluation};\n{module_steps}    w3cos_core::aot_slots::promise_then_fn(&__evaluation, __w3cos_run_entry_body)\n}}\n"
         ));
     } else if runtime_dependencies.is_empty() {
         // Preserve synchronous startup for ordinary AOT bundles while giving
@@ -376,7 +383,7 @@ pub fn try_generate_with_bodies_and_css(
         let entry_referrer = entry_referrer(bundle);
         let evaluations = runtime_dependency_evaluations(&runtime_dependencies, &entry_referrer);
         out.push_str(&format!(
-            "pub fn run_entry_async() -> w3cos_core::Value {{\n    register_styles();{register_calls}\n    let __dependencies = w3cos_core::intrinsics::promise_all(vec![w3cos_core::Value::array(vec![{evaluations}])]);\n    w3cos_core::intrinsics::call_method(&__dependencies, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| __w3cos_run_entry_body())])\n}}\n"
+            "pub fn run_entry_async() -> w3cos_core::Value {{\n    register_styles();{register_calls}\n    let __dependencies = w3cos_core::intrinsics::promise_all(vec![w3cos_core::Value::array(vec![{evaluations}])]);\n    w3cos_core::aot_slots::promise_then_fn(&__dependencies, __w3cos_run_entry_body)\n}}\n"
         ));
     }
 
@@ -522,7 +529,7 @@ fn generate_module_with_bodies(
     // so inline maps would cost each thread ~300 bytes per module even when
     // the thread never runs it.
     out.push_str(
-        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    fn __w3cos_esm_state<R>(f: impl FnOnce(&w3cos_core::module_registry::EsmModuleState) -> R) -> R { __W3COS_ESM_STATE.with(|state| f(state.get_or_init(Default::default))) }\n    #[allow(dead_code)]\n    fn __w3cos_site_value(index: usize, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_state(|state| state.site_cache.borrow().0.get(index).and_then(|slot| slot.clone())) { return value; } let value = init(); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.0.len() <= index { cache.0.resize(index + 1, None); } cache.0[index] = Some(value.clone()); }); value }\n    #[allow(dead_code)]\n    fn __w3cos_site_captures(index: usize, init: impl FnOnce() -> w3cos_core::AotCaptureMap) -> ::std::rc::Rc<w3cos_core::AotCaptureMap> { if let Some(map) = __w3cos_esm_state(|state| state.site_cache.borrow().1.get(index).and_then(|slot| slot.clone())) { return map; } let map = ::std::rc::Rc::new(init()); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.1.len() <= index { cache.1.resize(index + 1, None); } cache.1[index] = Some(::std::rc::Rc::clone(&map)); }); map }\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { __w3cos_esm_state(|state| state.values.borrow().get(key).cloned()) }\n    fn __w3cos_esm_get_or_init(key: &'static str, init: impl FnOnce() -> w3cos_core::Value) -> w3cos_core::Value { if let Some(value) = __w3cos_esm_get(key) { return value; } let value = init(); __w3cos_esm_set(key, value.clone()); value }\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { __w3cos_esm_state(|state| { state.values.borrow_mut().insert(key, value); }); }\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { __w3cos_esm_state(|state| { state.bindings.borrow_mut().entry(key).or_insert_with(|| if initialized { w3cos_core::module_registry::BindingCell::initialized(w3cos_core::Value::Undefined) } else { w3cos_core::module_registry::BindingCell::uninitialized() }); }); }\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { __w3cos_esm_state(|state| state.bindings.borrow_mut().entry(key).or_insert_with(w3cos_core::module_registry::BindingCell::uninitialized).clone()) }\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { __w3cos_esm_binding(key).read_named(key) }\n    #[allow(dead_code)]\n    fn __w3cos_site_binding(index: usize, key: &'static str) -> w3cos_core::module_registry::BindingCell { if let Some(cell) = __w3cos_esm_state(|state| state.site_cache.borrow().2.get(index).and_then(|slot| slot.clone())) { return cell; } let cell = __w3cos_esm_binding(key); __w3cos_esm_state(|state| { let mut cache = state.site_cache.borrow_mut(); if cache.2.len() <= index { cache.2.resize(index + 1, None); } cache.2[index] = Some(cell.clone()); }); cell }\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { __w3cos_esm_binding(key).initialize_or_set(value) }\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { __w3cos_esm_state(|state| { let mut flags = state.flags.borrow_mut(); let previous = flags.contains(key); if value { flags.insert(key); } else { flags.remove(key); } previous }) }\n",
+        "    std::thread_local! {\n        static __W3COS_ESM_STATE: std::cell::OnceCell<Box<w3cos_core::module_registry::EsmModuleState>> = const { std::cell::OnceCell::new() };\n    }\n    #[allow(dead_code)]\n    #[inline(always)]\n    fn __w3cos_site_value(index: usize, init: &mut dyn FnMut() -> w3cos_core::Value) -> w3cos_core::Value { w3cos_core::module_registry::esm_site_value(&__W3COS_ESM_STATE, index, init) }\n    #[allow(dead_code)]\n    #[inline(always)]\n    fn __w3cos_site_captures(index: usize, init: &mut dyn FnMut() -> w3cos_core::AotCaptureMap) -> ::std::rc::Rc<w3cos_core::AotCaptureMap> { w3cos_core::module_registry::esm_site_captures(&__W3COS_ESM_STATE, index, init) }\n    #[inline(always)]\n    fn __w3cos_esm_get(key: &'static str) -> Option<w3cos_core::Value> { w3cos_core::module_registry::esm_get(&__W3COS_ESM_STATE, key) }\n    #[inline(always)]\n    fn __w3cos_esm_get_or_init(key: &'static str, init: &mut dyn FnMut() -> w3cos_core::Value) -> w3cos_core::Value { w3cos_core::module_registry::esm_get_or_init(&__W3COS_ESM_STATE, key, init) }\n    #[inline(always)]\n    fn __w3cos_esm_set(key: &'static str, value: w3cos_core::Value) { w3cos_core::module_registry::esm_set(&__W3COS_ESM_STATE, key, value) }\n    #[inline(always)]\n    fn __w3cos_esm_declare_binding(key: &'static str, initialized: bool) { w3cos_core::module_registry::esm_declare_binding(&__W3COS_ESM_STATE, key, initialized) }\n    fn __w3cos_esm_declare_bindings(entries: &[(&'static str, bool)]) { w3cos_core::module_registry::esm_declare_bindings(&__W3COS_ESM_STATE, entries) }\n    #[inline(always)]\n    fn __w3cos_esm_binding(key: &'static str) -> w3cos_core::module_registry::BindingCell { w3cos_core::module_registry::esm_binding(&__W3COS_ESM_STATE, key) }\n    #[inline(always)]\n    fn __w3cos_esm_read_binding(key: &'static str) -> w3cos_core::Value { w3cos_core::module_registry::esm_read_binding(&__W3COS_ESM_STATE, key) }\n    #[allow(dead_code)]\n    #[inline(always)]\n    fn __w3cos_site_binding(index: usize, key: &'static str) -> w3cos_core::module_registry::BindingCell { w3cos_core::module_registry::esm_site_binding(&__W3COS_ESM_STATE, index, key) }\n    #[inline(always)]\n    fn __w3cos_esm_write_binding(key: &'static str, value: w3cos_core::Value) -> w3cos_core::Value { w3cos_core::module_registry::esm_write_binding(&__W3COS_ESM_STATE, key, value) }\n    #[inline(always)]\n    fn __w3cos_esm_flag_replace(key: &'static str, value: bool) -> bool { w3cos_core::module_registry::esm_flag_replace(&__W3COS_ESM_STATE, key, value) }\n",
     );
     let namespace_names: HashSet<String> = module
         .namespace_imports
@@ -1058,17 +1065,22 @@ fn emit_module_binding_instantiation(
     }
 
     let namespace = &module.namespace;
-    let declarations = declarations
+    if declarations.is_empty() {
+        return format!(
+            "\n    /// ECMAScript module declaration-instantiation phase.\n    fn {namespace}__instantiate_bindings() {{}}\n"
+        );
+    }
+    let entries = declarations
         .into_iter()
         .map(|(bundled, initialized)| {
             format!(
-                "        __w3cos_esm_declare_binding({:?}, {initialized});\n",
+                "            ({:?}, {initialized}),\n",
                 format!("{bundled}:cell")
             )
         })
         .collect::<String>();
     format!(
-        "\n    /// ECMAScript module declaration-instantiation phase.\n    fn {namespace}__instantiate_bindings() {{\n{declarations}    }}\n"
+        "\n    /// ECMAScript module declaration-instantiation phase.\n    fn {namespace}__instantiate_bindings() {{\n        __w3cos_esm_declare_bindings(&[\n{entries}        ]);\n    }}\n"
     )
 }
 
@@ -1264,12 +1276,12 @@ fn emit_module_init(
             let missing_module =
                 format!("ReferenceError: runtime module `{specifier}` is not registered");
             steps.push_str(&format!(
-                "        __evaluation = w3cos_core::intrinsics::call_method(&__evaluation, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| w3cos_core::module_registry::evaluate({specifier:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_module:?}))))]);\n"
+                "        __evaluation = w3cos_core::aot_slots::promise_then_fn(&__evaluation, || w3cos_core::module_registry::evaluate({specifier:?}).unwrap_or_else(|| w3cos_core::throw_value(w3cos_core::Value::from({missing_module:?}))));\n"
             ));
         }
         for expression in prepared {
             steps.push_str(&format!(
-                "        __evaluation = w3cos_core::intrinsics::call_method(&__evaluation, &w3cos_core::Value::string(\"then\"), vec![w3cos_core::Value::function(move |_, _| {expression})]);\n"
+                "        __evaluation = w3cos_core::aot_slots::promise_then_fn(&__evaluation, || {expression});\n"
             ));
         }
         let evaluation_key = format!("{namespace}:init-evaluation");
@@ -1383,7 +1395,10 @@ fn module_init_external_bindings(
 /// every invocation of a function that reads a module global, and the
 /// arena keeps them (no tracing GC).
 fn cached_stateless_function(function: &str) -> String {
-    format!("__w3cos_site_value({}, || {function})", next_site_index())
+    format!(
+        "__w3cos_site_value({}, &mut || {function})",
+        next_site_index()
+    )
 }
 
 /// Call-site cache slot. All sites of a module share one thread-local
@@ -1448,9 +1463,7 @@ fn module_init_capture_map(
     let entries = w3ir_module
         .imports
         .iter()
-        .filter(|import| {
-            import.specifier == "w3cos:global" || import.specifier == "w3cos:external"
-        })
+        .filter(|import| import.specifier == "w3cos:global" || import.specifier == "w3cos:external")
         .map(|import| {
             if !entry
                 .bindings
@@ -1479,12 +1492,11 @@ fn module_init_capture_map(
                         .find(|symbol| {
                             symbol.bundled_name == bundled
                                 && (symbol.kind == SymbolKind::Variable
-                                    || (reassigned_function
-                                        && symbol.kind == SymbolKind::Function))
+                                    || (reassigned_function && symbol.kind == SymbolKind::Function))
                         })
                         .map(|_| {
                             cached_stateless_function(&format!(
-                                "w3cos_core::Value::function(move |_, arguments| {bundled}_set(arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined)))"
+                                "w3cos_core::aot_slots::setter_fn({bundled}_set)"
                             ))
                         })
                 })
@@ -1493,7 +1505,7 @@ fn module_init_capture_map(
                 "({}, w3cos_core::AotCapture::Accessors({}, {setter}))",
                 import.local.0,
                 cached_stateless_function(&format!(
-                    "w3cos_core::Value::function(move |_, _| {getter})"
+                    "w3cos_core::aot_slots::getter_fn(|| {getter})"
                 ))
             ))
         })
@@ -1502,7 +1514,7 @@ fn module_init_capture_map(
         Ok("w3cos_core::AotCaptureMap::new()".into())
     } else {
         Ok(cached_capture_map(&format!(
-            "w3cos_core::AotCaptureMap::from([{}])",
+            "w3cos_core::aot_slots::capture_map(&mut [{}])",
             entries.join(", ")
         )))
     }
@@ -1513,7 +1525,10 @@ fn module_init_capture_map(
 /// cached `Rc<AotCaptureMap>`, so `&(...)` borrows the shared map). Building it per
 /// call hashed and allocated a HashMap on every invocation.
 fn cached_capture_map(map: &str) -> String {
-    format!("(*__w3cos_site_captures({}, || {map}))", next_site_index())
+    format!(
+        "(*__w3cos_site_captures({}, &mut || {map}))",
+        next_site_index()
+    )
 }
 
 /// One emission chunk of a module init, in source order.
@@ -1669,7 +1684,7 @@ fn emit_namespace_import(
         ns_import.target.display()
     ));
     out.push_str(&format!(
-        "    pub fn {fn_name}() -> w3cos_core::Value {{\n        if let Some(value) = __w3cos_esm_get({cell:?}) {{ return value; }}\n        if __w3cos_esm_flag_replace({building:?}, true) {{ return w3cos_core::Value::Undefined; }}\n        let mut props = ::std::collections::HashMap::new();\n"
+        "    pub fn {fn_name}() -> w3cos_core::Value {{\n        if let Some(value) = __w3cos_esm_get({cell:?}) {{ return value; }}\n        if __w3cos_esm_flag_replace({building:?}, true) {{ return w3cos_core::Value::Undefined; }}\n        let value = w3cos_core::aot_slots::namespace_object(&[\n"
     ));
     for sym in &ns_import.exports {
         let (module_path, bundled, shape) = resolve_namespace_symbol(
@@ -1684,28 +1699,26 @@ fn emit_namespace_import(
             .iter()
             .find(|m| m.path == module_path)
             .map(|m| m.namespace.clone());
-        let value = match (owner_ns, shape) {
+        let getter_fn = match (owner_ns, shape) {
             (Some(owner), NamespacePropShape::ClassValue) => {
-                format!("super::{owner}::{bundled}()")
+                format!("super::{owner}::{bundled}")
             }
             (Some(owner), NamespacePropShape::FnValue) => {
-                format!("super::{owner}::{bundled}_value()")
+                format!("super::{owner}::{bundled}_value")
             }
-            (Some(owner), NamespacePropShape::VariableValue) => {
-                format!("super::{owner}::{bundled}_get()")
+            (Some(owner), NamespacePropShape::VariableValue)
+            | (Some(owner), NamespacePropShape::NamespaceValue) => {
+                format!("super::{owner}::{bundled}_get")
             }
-            (Some(owner), NamespacePropShape::NamespaceValue) => {
-                format!("super::{owner}::{bundled}_get()")
-            }
-            _ => "w3cos_core::Value::Undefined /* export not lowered */".to_string(),
+            _ => "w3cos_core::aot_slots::undefined_value /* export not lowered */".to_string(),
         };
         out.push_str(&format!(
-            "            props.insert({:?}.to_string(), w3cos_core::Value::function(move |_, _| {value}));\n",
-            format!("__w3cos_getter_{}", sym.exported_name)
+            "            ({:?}, {getter_fn} as fn() -> w3cos_core::Value),\n",
+            sym.exported_name
         ));
     }
     out.push_str(&format!(
-        "        let value = w3cos_core::Value::object(props);\n        __w3cos_esm_flag_replace({building:?}, false);\n        __w3cos_esm_set({cell:?}, value.clone());\n        value\n    }}\n"
+        "        ]);\n        __w3cos_esm_flag_replace({building:?}, false);\n        __w3cos_esm_set({cell:?}, value.clone());\n        value\n    }}\n"
     ));
     // Alias so the local name resolves within this module (same convention as
     // class/function symbols).
@@ -2200,37 +2213,41 @@ fn emit_shared_module_registration(
             format!("super::{}::", owner_module.namespace)
         };
         let getter = match shape {
-            NamespacePropShape::FnValue => format!("{owner_prefix}{bundled}_value()"),
-            NamespacePropShape::ClassValue => format!("{owner_prefix}{bundled}()"),
+            NamespacePropShape::FnValue => format!("{owner_prefix}{bundled}_value"),
+            NamespacePropShape::ClassValue => format!("{owner_prefix}{bundled}"),
             NamespacePropShape::VariableValue | NamespacePropShape::NamespaceValue => {
-                format!("{owner_prefix}{bundled}_get()")
+                format!("{owner_prefix}{bundled}_get")
             }
             NamespacePropShape::Missing => continue,
         };
         let setter = if matches!(shape, NamespacePropShape::VariableValue) {
             format!(
-                "w3cos_core::Value::function(move |_, arguments| {owner_prefix}{bundled}_set(arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined)))"
+                "Some({owner_prefix}{bundled}_set as fn(w3cos_core::Value) -> w3cos_core::Value)"
             )
         } else {
-            "w3cos_core::Value::Undefined".into()
+            "None".into()
         };
         entries.push_str(&format!(
-            "        exports.insert({exported:?}.to_string(), w3cos_core::module_registry::ExportBinding::new(w3cos_core::Value::function(move |_, _| {getter}), {setter}));\n"
+            "            ({exported:?}, {getter} as fn() -> w3cos_core::Value, {setter}),\n"
         ));
     }
     let specifier = module.path.to_string_lossy();
     let namespace = &module.namespace;
-    let evaluator = if has_async_init {
-        format!("{namespace}__init()")
+    let register_call = if has_async_init {
+        format!(
+            "w3cos_core::aot_slots::register_shared_module({specifier:?}, {namespace}__shared_exports, {namespace}__init);"
+        )
     } else {
-        format!("{{ {namespace}__init(); w3cos_core::Value::Undefined }}")
+        format!(
+            "w3cos_core::aot_slots::register_shared_module_sync({specifier:?}, {namespace}__shared_exports, {namespace}__init);"
+        )
     };
     // The export table (one getter/setter function per export) is built on
     // first registry read: most records are only reached through static
     // Rust paths, and every thread (Node workers re-run the entry) would
     // otherwise allocate all of them up front.
     format!(
-        "\n    /// Register this native module in the shared AOT/W3VM live-binding ABI.\n    pub fn {namespace}__register_shared_module() {{\n        {namespace}__instantiate_bindings();\n        w3cos_core::module_registry::register_deferred({specifier:?}, {namespace}__shared_exports, Some(w3cos_core::Value::function(move |_, _| {evaluator})));\n    }}\n\n    #[allow(unused_mut)]\n    fn {namespace}__shared_exports() -> ::std::collections::HashMap<String, w3cos_core::module_registry::ExportBinding> {{\n        let mut exports = ::std::collections::HashMap::new();\n{entries}        exports\n    }}\n"
+        "\n    /// Register this native module in the shared AOT/W3VM live-binding ABI.\n    pub fn {namespace}__register_shared_module() {{\n        {namespace}__instantiate_bindings();\n        {register_call}\n    }}\n\n    fn {namespace}__shared_exports() -> ::std::collections::HashMap<String, w3cos_core::module_registry::ExportBinding> {{\n        w3cos_core::aot_slots::shared_exports(&[\n{entries}        ])\n    }}\n"
     )
 }
 
@@ -2264,10 +2281,57 @@ fn function_name_and_length(items: &[TopLevelItem], name: &str) -> Option<(Strin
 
 /// Wrap a function-value expression so the created function owns `name`
 /// and `length`.
+/// Emit a single capture-map accessor for a top-level W3IR function so its
+/// wrapper entries (`_call`, `_call_slice`, `_call_result`, `_call_num`,
+/// `_value`) do not duplicate the capture-map closure up to 6 times.
+fn emit_shared_fn_captures(
+    bundled_name: &str,
+    factory: &str,
+    captures: &str,
+    stateless_code_entry: bool,
+) -> (String, String, String) {
+    if captures == "w3cos_core::AotCaptureMap::new()" {
+        let cap_ref = "&const { w3cos_core::AotCaptureMap::new() }".to_string();
+        let value_body = if stateless_code_entry {
+            format!("w3cos_core::aot_slots::aot_function_empty({factory})")
+        } else {
+            format!(
+                "w3cos_core::aot_slots::call_fn_with_code_entry({bundled_name}_call, {factory} as usize)"
+            )
+        };
+        return (String::new(), cap_ref, value_body);
+    }
+    if let Some(rc_expr) = captures
+        .strip_prefix("(*")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .filter(|rest| rest.starts_with("__w3cos_site_captures("))
+    {
+        let helper = format!(
+            "\n    fn {bundled_name}__captures() -> ::std::rc::Rc<w3cos_core::AotCaptureMap> {{ {rc_expr} }}\n"
+        );
+        let cap_ref = format!("&{bundled_name}__captures()");
+        let value_body = if stateless_code_entry {
+            format!(
+                "w3cos_core::aot_slots::aot_function_from_ref({factory}, &{bundled_name}__captures())"
+            )
+        } else {
+            format!(
+                "w3cos_core::aot_slots::call_fn_with_code_entry({bundled_name}_call, {factory} as usize)"
+            )
+        };
+        return (helper, cap_ref, value_body);
+    }
+    let cap_ref = format!("&{captures}");
+    let value_body = format!(
+        "w3cos_core::aot_slots::call_fn_with_code_entry({bundled_name}_call, {factory} as usize)"
+    );
+    (String::new(), cap_ref, value_body)
+}
+
 fn named_function_value(items: &[TopLevelItem], name: &str, value: String) -> String {
     match function_name_and_length(items, name) {
         Some((function_name, length)) => format!(
-            "{{ let __w3cos_function = {value}; if let Some(__w3cos_f) = __w3cos_function.as_function() {{ __w3cos_f.set_name_and_length({function_name:?}, {length}); }} __w3cos_function }}"
+            "w3cos_core::aot_slots::set_fn_name_length({value}, {function_name:?}, {length})"
         ),
         None => value,
     }
@@ -2334,30 +2398,20 @@ fn emit_w3ir_generator_symbol(
     };
     let mut output = String::new();
     output.push_str(&state_machine);
+    let (cap_helper, cap_ref, value_body) = emit_shared_fn_captures(
+        &symbol.bundled_name,
+        &factory,
+        &captures,
+        !LAST_CAPTURES_SNAPSHOT_FUNCTIONS.with(std::cell::Cell::get),
+    );
+    output.push_str(&cap_helper);
     output.push_str(&format!(
-        "\n    /// generator {} compiled from W3IR suspension metadata\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(w3cos_core::Value::Undefined, &__args, &{captures}) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(__this, &__args, &{captures}) }}\n",
-        symbol.original_name, symbol.bundled_name, symbol.bundled_name,
+        "\n    /// generator {} compiled from W3IR suspension metadata\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call(w3cos_core::Value::Undefined, __args) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(__this, &__args, {cap_ref}) }}\n",
+        symbol.original_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name,
     ));
-    // A stateless (cached or empty) capture map lets the function value
-    // carry the factory itself (FunctionBody::Aot, V8's code entry on the
-    // JSFunction): a call jumps to the factory without a boxed closure, a
-    // `_call` shim and a per-call capture-map lookup.
-    let value_body = if (captures.starts_with("(*__w3cos_site_captures(")
-        || captures == "w3cos_core::AotCaptureMap::new()")
-        && !LAST_CAPTURES_SNAPSHOT_FUNCTIONS.with(std::cell::Cell::get)
-    {
-        format!(
-            "w3cos_core::Value::aot_function({factory}, w3cos_core::AotCaptureMap::clone(&{captures}))"
-        )
-    } else {
-        format!(
-            "{{ let __w3cos_wrapper = w3cos_core::Value::function(move |__this, __args| {}_call(__this, __args)); if let Some(__w3cos_f) = __w3cos_wrapper.as_function() {{ __w3cos_f.set_code_entry({factory} as usize); }} __w3cos_wrapper }}",
-            symbol.bundled_name
-        )
-    };
     let value_body = named_function_value(items, &symbol.original_name, value_body);
     output.push_str(&format!(
-        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, || {value_body})\n    }}\n",
+        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, &mut || {value_body})\n    }}\n",
         symbol.bundled_name,
         format!("{}:value", symbol.bundled_name),
     ));
@@ -2427,11 +2481,11 @@ fn emit_w3ir_async_symbol(
     let mut output = String::new();
     output.push_str(&state_machine);
     output.push_str(&format!(
-        "\n    /// async function {} compiled from W3IR suspension metadata\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(w3cos_core::Value::Undefined, &__args, &{captures}) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(__this, &__args, &{captures}) }}\n",
-        symbol.original_name, symbol.bundled_name, symbol.bundled_name,
+        "\n    /// async function {} compiled from W3IR suspension metadata\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call(w3cos_core::Value::Undefined, __args) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(__this, &__args, &{captures}) }}\n",
+        symbol.original_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name,
     ));
     output.push_str(&format!(
-        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, || w3cos_core::Value::function(move |__this, __args| {}_call(__this, __args)))\n    }}\n",
+        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, &mut || w3cos_core::aot_slots::call_fn({}_call))\n    }}\n",
         symbol.bundled_name,
         format!("{}:value", symbol.bundled_name),
         symbol.bundled_name,
@@ -2535,27 +2589,20 @@ fn emit_w3ir_sync_symbol(
     };
     let mut output = String::new();
     output.push_str(&state_machine);
+    let (cap_helper, cap_ref, value_body) = emit_shared_fn_captures(
+        &symbol.bundled_name,
+        &factory,
+        &captures,
+        !LAST_CAPTURES_SNAPSHOT_FUNCTIONS.with(std::cell::Cell::get),
+    );
+    output.push_str(&cap_helper);
     output.push_str(&format!(
-        "\n    /// synchronous function {} compiled from W3IR\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(w3cos_core::Value::Undefined, &__args, &{captures}) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {factory}(__this, &__args, &{captures}) }}\n    /// Known-target entry for direct calls from this module (no Value dispatch).\n    #[allow(dead_code)]\n    fn {}_call_slice(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> w3cos_core::Value {{ {factory}(__this, __args, &{captures}) }}\n    #[allow(dead_code)]\n    fn {}_call_result(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {factory}__result(__this, __args, &{captures}) }}\n    /// Known-target entry for call sites passing exactly the declared number of Number arguments.\n    #[allow(dead_code)]\n    fn {}_call_num(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {number_target}__result(__this, __args, &{captures}) }}\n",
-        symbol.original_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name,
+        "\n    /// synchronous function {} compiled from W3IR\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call_slice(w3cos_core::Value::Undefined, &__args) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call_slice(__this, &__args) }}\n    /// Known-target entry for direct calls from this module (no Value dispatch).\n    #[allow(dead_code)]\n    fn {}_call_slice(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> w3cos_core::Value {{ {factory}(__this, __args, {cap_ref}) }}\n    #[allow(dead_code)]\n    fn {}_call_result(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {factory}__result(__this, __args, {cap_ref}) }}\n    /// Known-target entry for call sites passing exactly the declared number of Number arguments.\n    #[allow(dead_code)]\n    fn {}_call_num(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {number_target}__result(__this, __args, {cap_ref}) }}\n",
+        symbol.original_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name,
     ));
-    // Same code-entry form as generators above (FunctionBody::Aot).
-    let value_body = if (captures.starts_with("(*__w3cos_site_captures(")
-        || captures == "w3cos_core::AotCaptureMap::new()")
-        && !LAST_CAPTURES_SNAPSHOT_FUNCTIONS.with(std::cell::Cell::get)
-    {
-        format!(
-            "w3cos_core::Value::aot_function({factory}, w3cos_core::AotCaptureMap::clone(&{captures}))"
-        )
-    } else {
-        format!(
-            "{{ let __w3cos_wrapper = w3cos_core::Value::function(move |__this, __args| {}_call(__this, __args)); if let Some(__w3cos_f) = __w3cos_wrapper.as_function() {{ __w3cos_f.set_code_entry({factory} as usize); }} __w3cos_wrapper }}",
-            symbol.bundled_name
-        )
-    };
     let value_body = named_function_value(items, &symbol.original_name, value_body);
     output.push_str(&format!(
-        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, || {value_body})\n    }}\n",
+        "    pub fn {}_value() -> w3cos_core::Value {{\n        __w3cos_esm_get_or_init({:?}, &mut || {value_body})\n    }}\n",
         symbol.bundled_name,
         format!("{}:value", symbol.bundled_name),
     ));
@@ -2876,7 +2923,7 @@ fn generator_capture_map_with_synthetic(
                 .find(|(local, _)| local == &binding.name)
                 .map(|(local, _)| {
                     format!(
-                        "w3cos_core::Value::function(move |_, __args| {}(__args))",
+                        "w3cos_core::aot_slots::args_fn({})",
                         binding_rust_ident(local)
                     )
                 })
@@ -2897,7 +2944,7 @@ fn generator_capture_map_with_synthetic(
                         })
                         .map(|_| {
                             cached_stateless_function(&format!(
-                                "w3cos_core::Value::function(move |_, arguments| {bundled}_set(arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined)))"
+                                "w3cos_core::aot_slots::setter_fn({bundled}_set)"
                             ))
                         })
                 })
@@ -2918,7 +2965,7 @@ fn generator_capture_map_with_synthetic(
             {
                 LAST_CAPTURES_SNAPSHOT_FUNCTIONS.with(|flag| flag.set(true));
                 return Some(format!(
-                    "({}, w3cos_core::AotCapture::Cell(::std::rc::Rc::new(::std::cell::RefCell::new(({load}, true)))))",
+                    "({}, w3cos_core::aot_slots::capture_cell({load}))",
                     capture.0
                 ));
             }
@@ -2947,12 +2994,15 @@ fn generator_capture_map_with_synthetic(
                 "({}, w3cos_core::AotCapture::Accessors({}, {setter}))",
                 capture.0,
                 cached_stateless_function(&format!(
-                    "w3cos_core::Value::function(move |_, _| {load})"
+                    "w3cos_core::aot_slots::getter_fn(|| {load})"
                 ))
             ))
         })
         .collect::<Option<Vec<_>>>()?;
-    let map = format!("w3cos_core::AotCaptureMap::from([{}])", entries.join(", "));
+    let map = format!(
+        "w3cos_core::aot_slots::capture_map(&mut [{}])",
+        entries.join(", ")
+    );
     Some(if stateful.get() {
         map
     } else {
@@ -3324,7 +3374,7 @@ fn emit_class(
         let mut synthetic = HashMap::from([(
             "*class-brand*".to_string(),
             (
-                format!("w3cos_core::Value::function(move |_, _| {bundled}())"),
+                format!("w3cos_core::aot_slots::getter_fn({bundled})"),
                 "w3cos_core::Value::Undefined".to_string(),
             ),
         )]);
@@ -3332,7 +3382,7 @@ fn emit_class(
             synthetic.insert(
                 "*super*".to_string(),
                 (
-                    format!("w3cos_core::Value::function(move |_, _| {parent})"),
+                    format!("w3cos_core::aot_slots::getter_fn(|| {parent})"),
                     "w3cos_core::Value::Undefined".to_string(),
                 ),
             );
@@ -3342,7 +3392,7 @@ fn emit_class(
                 binding.clone(),
                 (
                     format!(
-                        "w3cos_core::Value::function(move |_, _| __w3cos_esm_get({cache_key:?}).unwrap_or(w3cos_core::Value::Undefined))"
+                        "w3cos_core::aot_slots::getter_fn(|| __w3cos_esm_get({cache_key:?}).unwrap_or(w3cos_core::Value::Undefined))"
                     ),
                     "w3cos_core::Value::Undefined".to_string(),
                 ),
@@ -3438,7 +3488,7 @@ fn emit_class(
             let mut synthetic = HashMap::from([(
                 "*class-brand*".to_string(),
                 (
-                    format!("w3cos_core::Value::function(move |_, _| {bundled}())"),
+                    format!("w3cos_core::aot_slots::getter_fn({bundled})"),
                     "w3cos_core::Value::Undefined".to_string(),
                 ),
             )]);
@@ -3446,7 +3496,7 @@ fn emit_class(
                 synthetic.insert(
                     "*super*".to_string(),
                     (
-                        format!("w3cos_core::Value::function(move |_, _| {parent})"),
+                        format!("w3cos_core::aot_slots::getter_fn(|| {parent})"),
                         "w3cos_core::Value::Undefined".to_string(),
                     ),
                 );
@@ -3512,7 +3562,7 @@ fn emit_class(
             let mut synthetic = HashMap::from([(
                 "*class-brand*".to_string(),
                 (
-                    format!("w3cos_core::Value::function(move |_, _| {bundled}())"),
+                    format!("w3cos_core::aot_slots::getter_fn({bundled})"),
                     "w3cos_core::Value::Undefined".to_string(),
                 ),
             )]);
@@ -3520,7 +3570,7 @@ fn emit_class(
                 synthetic.insert(
                     "*super*".to_string(),
                     (
-                        format!("w3cos_core::Value::function(move |_, _| {parent})"),
+                        format!("w3cos_core::aot_slots::getter_fn(|| {parent})"),
                         "w3cos_core::Value::Undefined".to_string(),
                     ),
                 );
@@ -3572,7 +3622,7 @@ fn emit_class(
         ));
     }
     out.push_str(&format!(
-        "        let __ctor = w3cos_core::Value::function({bundled}__ctor);\n"
+        "        let __ctor = w3cos_core::aot_slots::call_fn({bundled}__ctor);\n"
     ));
     out.push_str(&format!(
         "        let __initializer = {};\n",
@@ -3595,7 +3645,7 @@ fn emit_class(
         .filter(|def| def.private.is_none() && def.install_on_proto)
     {
         out.push_str(&format!(
-            "        w3cos_core::intrinsics::set_property(&__proto, &w3cos_core::Value::string({}), w3cos_core::Value::function({}));\n",
+            "        w3cos_core::intrinsics::set_property(&__proto, &w3cos_core::Value::string({}), w3cos_core::aot_slots::call_fn({}));\n",
             def.install_key_arg, def.fn_name
         ));
     }
@@ -3604,7 +3654,7 @@ fn emit_class(
         .filter(|def| def.private.is_none() && !def.install_on_proto)
     {
         out.push_str(&format!(
-            "        w3cos_core::intrinsics::set_property(&__class, &w3cos_core::Value::string({}), w3cos_core::Value::function({}));\n",
+            "        w3cos_core::intrinsics::set_property(&__class, &w3cos_core::Value::string({}), w3cos_core::aot_slots::call_fn({}));\n",
             def.install_key_arg, def.fn_name
         ));
     }
@@ -3612,15 +3662,15 @@ fn emit_class(
         let (name, kind) = def.private.as_ref().expect("filtered private method");
         match kind {
             MethodKind::Method => out.push_str(&format!(
-                "        w3cos_core::intrinsics::define_private_method(&__class, &w3cos_core::Value::string({name:?}), w3cos_core::Value::function({}));\n",
+                "        w3cos_core::intrinsics::define_private_method(&__class, &w3cos_core::Value::string({name:?}), w3cos_core::aot_slots::call_fn({}));\n",
                 def.fn_name
             )),
             MethodKind::Getter => out.push_str(&format!(
-                "        w3cos_core::intrinsics::define_private_accessor(&__class, &w3cos_core::Value::string({name:?}), Some(w3cos_core::Value::function({})), None);\n",
+                "        w3cos_core::intrinsics::define_private_accessor(&__class, &w3cos_core::Value::string({name:?}), Some(w3cos_core::aot_slots::call_fn({})), None);\n",
                 def.fn_name
             )),
             MethodKind::Setter => out.push_str(&format!(
-                "        w3cos_core::intrinsics::define_private_accessor(&__class, &w3cos_core::Value::string({name:?}), None, Some(w3cos_core::Value::function({})));\n",
+                "        w3cos_core::intrinsics::define_private_accessor(&__class, &w3cos_core::Value::string({name:?}), None, Some(w3cos_core::aot_slots::call_fn({})));\n",
                 def.fn_name
             )),
         }
@@ -3820,7 +3870,9 @@ export function boot() { return <App />; }"#,
         assert!(
             code.contains("synchronous function App compiled from W3IR")
                 && code.contains("w3cos_core::Value::string(\"main\")")
-                && code.contains("w3cos_core::Value::object"),
+                && (code.contains("w3cos_core::Value::object")
+                    || code.contains("w3cos_core::aot_slots::empty_object()")
+                    || code.contains("w3cos_core::aot_slots::object_from_entries(")),
             "default function body must be lowered: {code}"
         );
         assert!(
@@ -3877,37 +3929,32 @@ export function boot() {
             "namespace accessor fn: {code}"
         );
         assert!(
-            code.contains("let mut props = ::std::collections::HashMap::new();"),
-            "namespace props map: {code}"
+            code.contains("w3cos_core::aot_slots::namespace_object(&["),
+            "namespace props table: {code}"
         );
         // Class export → class accessor value.
         assert!(
-            code.contains("props.insert(\"__w3cos_getter_Widget\".to_string()")
-                && code.contains("move |_, _| super::m1::m1_Widget()"),
+            code.contains("(\"Widget\", super::m1::m1_Widget as fn() -> w3cos_core::Value)"),
             "class prop: {code}"
         );
         // Plain function export → stable interned function object.
         assert!(
-            code.contains("props.insert(\"__w3cos_getter_greet\".to_string()")
-                && code.contains("move |_, _| super::m1::m1_greet_value()"),
+            code.contains("(\"greet\", super::m1::m1_greet_value as fn() -> w3cos_core::Value)"),
             "function prop: {code}"
         );
         // Variable export → live getter through the _get accessor.
         assert!(
-            code.contains("props.insert(\"__w3cos_getter_version\".to_string()")
-                && code.contains("move |_, _| super::m1::m1_version_get()"),
+            code.contains("(\"version\", super::m1::m1_version_get as fn() -> w3cos_core::Value)"),
             "variable prop: {code}"
         );
         // Alias export (`export const helper = greet`) resolves to the aliased fn.
         assert!(
-            code.contains("props.insert(\"__w3cos_getter_helper\".to_string()")
-                && code.contains("move |_, _| super::m1::m1_greet_value()"),
+            code.contains("(\"helper\", super::m1::m1_greet_value as fn() -> w3cos_core::Value)"),
             "alias prop: {code}"
         );
         // Star re-export (`export * from`) is included.
         assert!(
-            code.contains("props.insert(\"__w3cos_getter_extra\".to_string()")
-                && code.contains("move |_, _| super::m0::m0_extra_get()"),
+            code.contains("(\"extra\", super::m0::m0_extra_get as fn() -> w3cos_core::Value)"),
             "star re-export prop: {code}"
         );
         // Bare `ns` in the importing module resolves through the module-local
@@ -4020,7 +4067,9 @@ export const readSize = ({height: h, width: w = 10}) => h + w;"#,
         );
         assert!(
             code.contains("synchronous function identity compiled from W3IR")
-                && code.contains("__args.get(0).cloned()")
+                && (code.contains("__args.get(0).cloned()")
+                    || code.contains("arg_value(__args, 0)")
+                    || code.contains("new_arg_binding_cell(__args, 0)"))
                 && code.contains("identity_set(value: w3cos_core::Value)"),
             "top-level arrows should lower to callable W3IR functions: {code}"
         );
@@ -4062,7 +4111,7 @@ export function boot() { return invoke("open-input", "prepare"); }"#,
         let code = generate_with_bodies(&bundle);
 
         assert!(
-            code.contains("w3cos_core::Value::function(move |_, __args| invoke(__args))"),
+            code.contains("w3cos_core::aot_slots::args_fn(invoke)"),
             "host imports captured by W3IR functions must be represented as callable values: {code}"
         );
         assert!(
@@ -4118,7 +4167,7 @@ export function main() {
         let code = generate_with_bodies(&bundle);
         for exported in ["Ok", "Err", "Some", "None"] {
             assert!(
-                code.contains(&format!("exports.insert({exported:?}.to_string()")),
+                code.contains(&format!("({exported:?}, ")),
                 "JS export {exported} must keep its source name: {code}"
             );
             assert!(
@@ -4345,7 +4394,7 @@ export function result() {
         // Function declarations are mutable bindings: writes go to the live
         // `{bundled}:value` cell and captures expose a setter.
         assert!(code.contains("pub fn m0_swap_set(value: w3cos_core::Value)"));
-        assert!(code.contains("m0_inner_set(arguments.first()"));
+        assert!(code.contains("aot_slots::setter_fn(m0_inner_set)"));
         // A reassigned declaration is no longer a known call target.
         // (The entries are still emitted for the hoisted value; no call
         // site may bind to them.)
@@ -4355,8 +4404,9 @@ export function result() {
         assert_eq!(code.matches("m0_swap_call_result(").count(), 1);
         // NamedEvaluation + SetFunctionLength on closures created inside
         // functions: `inner = function (x) {}` is named "inner", length 1.
-        assert!(code.contains("__w3cos_f.set_name_and_length(\"inner\", 1)"));
-        assert!(code.contains("__w3cos_f.set_name_and_length(\"\", 0)"));
+        assert!(code.contains("set_slot_fn_name_length(&self.registers["));
+        assert!(code.contains("\"inner\", 1)"));
+        assert!(code.contains("\"\", 0)"));
         // Duplicate declarations bind once; the last one wins (spec order).
         assert_eq!(code.matches("pub fn m0_twice(").count(), 1);
         assert_eq!(code.matches("pub fn m0_swap(").count(), 1);
@@ -4398,8 +4448,9 @@ export function result() {
         // StackGuard check at every compiled function entry.
         assert!(code.contains("w3cos_core::intrinsics::check_stack()?;"));
         // SetFunctionName / SetFunctionLength on the declaration's value.
-        assert!(code.contains("set_name_and_length(\"add\", 2)"));
-        assert!(code.contains("set_name_and_length(\"gen\", 0)"));
+        assert!(code.contains("set_fn_name_length("));
+        assert!(code.contains("\"add\", 2)"));
+        assert!(code.contains("\"gen\", 0)"));
         // `alias` is a binding to a value (not a declaration) and `gen` is a
         // generator: both keep the generic [[Call]] dispatch.
         assert!(!code.contains("m0_alias_call_slice"));
@@ -4584,7 +4635,7 @@ export function boot() {
         );
         assert!(
             code.contains("Value::string(\"kind\")")
-                && code.contains("w3cos_core::Value::function(m0_Animal__m_kind)"),
+                && code.contains("w3cos_core::aot_slots::call_fn(m0_Animal__m_kind)"),
             "method install: {code}"
         );
         assert!(
@@ -5101,8 +5152,8 @@ export function main() {
             .unwrap();
         let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
         let code = generate_with_bodies(&bundle);
-        assert!(code.contains("__w3cos_async_generator_await"));
-        assert!(code.contains("__w3cos_symbol_async_iterator"));
+        assert!(code.contains("w3cos_core::aot_slots::async_gen_awaited"));
+        assert!(code.contains("w3cos_core::aot_slots::new_async_generator_object"));
         assert!(!code.contains("W3IR AOT generator emission failed"));
         assert!(!code.contains("w3cos_vm"));
         assert!(!code.contains("w3cos_ir"));
@@ -5200,7 +5251,7 @@ export default function main() {
         let bundle = EsmBundle::build(&parsed, &resolver, &entry);
         let code = generate_with_bodies(&bundle);
         assert!(code.contains("__register_shared_module"));
-        assert!(code.contains("w3cos_core::module_registry::register"));
+        assert!(code.contains("w3cos_core::aot_slots::register_shared_module"));
 
         let crate_dir = root.join("bundle_run");
         std::fs::create_dir_all(crate_dir.join("src")).unwrap();
@@ -9557,16 +9608,16 @@ export function main() { return result; }"#,
             .expect("coalesced module W3IR segment");
         assert!(
             !body.contains(&format!("{app_ns}__init_w3ir_1("))
-                && body.contains(&format!("{app_ns}_x_set(arguments.first()"))
-                && body.contains(&format!("{app_ns}_result_set(arguments.first()")),
+                && body.contains(&format!("aot_slots::setter_fn({app_ns}_x_set)"))
+                && body.contains(&format!("aot_slots::setter_fn({app_ns}_result_set)")),
             "module evaluation should use one live-binding W3IR segment: {body}"
         );
         // W3IR owns the statement semantics, while live capture adapters keep
         // the imported foo cell and function identity wired to the ESM graph.
         assert!(
-            body.contains("w3cos_core::Value::function(move |_, _| m0_foo_get())")
-                && body.contains("m0_foo_set(arguments.first()")
-                && body.contains("w3cos_core::Value::function(move |_, _| baz_value())")
+            body.contains("w3cos_core::aot_slots::getter_fn(|| m0_foo_get())")
+                && body.contains("aot_slots::setter_fn(m0_foo_set)")
+                && body.contains("w3cos_core::aot_slots::getter_fn(|| baz_value())")
                 && !body.contains("W3IR module-init chunk"),
             "module init must use W3IR with live ESM adapters: {body}"
         );
@@ -9647,8 +9698,8 @@ export function main() { return editor.createModel(4).getLineCount(); }"#,
         assert!(
             body.contains(&format!("{api_ns}__init_w3ir_0("))
                 && !body.contains(&format!("{api_ns}__init_w3ir_1("))
-                && body.contains(&format!("{api_ns}_api_set(arguments.first()"))
-                && body.contains(&format!("{api_ns}_editor_set(arguments.first()")),
+                && body.contains(&format!("aot_slots::setter_fn({api_ns}_api_set)"))
+                && body.contains(&format!("aot_slots::setter_fn({api_ns}_editor_set)")),
             "api init should use one coalesced live-binding segment: {body}"
         );
         assert!(
@@ -9755,13 +9806,15 @@ export function main() { return a; }"#,
             .find(|symbol| symbol.module == a_module.path && symbol.original_name == "hoisted")
             .expect("hoisted export");
         assert!(
-            code.contains(&format!(
-                "__w3cos_esm_declare_binding({:?}, false)",
-                format!("{}:cell", a_symbol.bundled_name)
-            )) && code.contains(&format!(
-                "__w3cos_esm_declare_binding({:?}, true)",
-                format!("{}:cell", hoisted_symbol.bundled_name)
-            )),
+            code.contains("__w3cos_esm_declare_bindings(&[")
+                && code.contains(&format!(
+                    "({:?}, false)",
+                    format!("{}:cell", a_symbol.bundled_name)
+                ))
+                && code.contains(&format!(
+                    "({:?}, true)",
+                    format!("{}:cell", hoisted_symbol.bundled_name)
+                )),
             "lexical and var declarations must enter distinct instantiation states: {code}"
         );
         assert!(
@@ -9878,7 +9931,9 @@ export function main() { return total; }"#,
         assert!(
             code.contains("__init_w3ir_0(")
                 && !code.contains("__init_w3ir_1(")
-                && code.contains("capture_getters.get")
+                && (code.contains("capture_getters.get")
+                    || code.contains("slot_ref(&self.capture_getters")
+                    || code.contains("slot_cloned(&self.capture_getters"))
                 && !code.contains("W3IR module-init chunk"),
             "module-init closure must compile through W3IR: {code}"
         );
@@ -9954,8 +10009,8 @@ export function main() {
         );
         let code = generate_with_bodies(&bundle);
         assert!(
-            code.contains("RefCell::new((stable_value(), true))")
-                && code.contains("RefCell::new((swapped_value(), true))"),
+            code.contains("aot_slots::capture_cell(stable_value())")
+                && code.contains("aot_slots::capture_cell(swapped_value())"),
             "never-reassigned declarations are captured as constant slots: {code}"
         );
 
@@ -10215,7 +10270,7 @@ export function main() { return local + value; }"#,
         assert!(bundle.is_fully_resolved(), "{:?}", bundle.unresolved);
         let code = generate_with_bodies(&bundle);
         assert!(
-            code.contains("w3cos_core::intrinsics::await_value(")
+            code.contains("w3cos_core::aot_slots::run_async_frame(")
                 && code.contains("init-evaluation")
                 && code.contains("pub fn run_entry() -> w3cos_core::Value { run_entry_async() }")
                 && !code.contains("W3IR module-init chunk"),
@@ -10300,7 +10355,7 @@ export function main() { reached = "main"; return value; }"#,
         assert!(bundle.is_fully_resolved(), "{:?}", bundle.unresolved);
         let code = generate_with_bodies(&bundle);
         assert!(
-            code.contains("w3cos_core::intrinsics::await_value(")
+            code.contains("w3cos_core::aot_slots::run_async_frame(")
                 && code.contains("w3cos_core::intrinsics::promise_reject")
                 && !code.contains("W3IR module-init chunk"),
             "rejected native top-level await must stay on W3IR/Core: {code}"
@@ -10388,8 +10443,7 @@ export function main() {{
         let bundle = EsmBundle::build(&parsed, &resolver, &entry);
         assert!(bundle.is_fully_resolved(), "{:?}", bundle.unresolved);
         let code = generate_with_bodies(&bundle);
-        assert!(code.contains("module_registry::evaluate(\"runtime:dynamic\")"));
-        assert!(code.contains("module_registry::export(\"runtime:dynamic\", \"value\")"));
+        assert!(code.contains("aot_slots::require_runtime_export(\"runtime:dynamic\", \"value\")"));
         assert!(
             !code.contains("w3cos_vm") && !code.contains("w3cos_ir"),
             "generated AOT must depend only on Core ABI"

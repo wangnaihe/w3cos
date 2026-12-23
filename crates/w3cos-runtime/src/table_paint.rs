@@ -195,7 +195,7 @@ mod tests {
         .enumerate()
         .map(|(index, display)| PaintNode {
             kind: ComponentKind::Box,
-            style: ({
+            style: {
                 let mut __style = Style::default();
                 __style.display = display;
                 __style.set_border_collapse(true);
@@ -212,7 +212,7 @@ mod tests {
                     Position::Static
                 };
                 __style
-            })
+            }
             .into(),
             parent: match index {
                 0 => None,
@@ -220,6 +220,7 @@ mod tests {
                 _ => Some(1),
             },
             sticky_counter_signal: None,
+            source_run: None,
         })
         .collect::<Vec<_>>();
         let rect = LayoutRect {

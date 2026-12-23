@@ -108,6 +108,9 @@ pub struct PaintNode {
     pub style: w3cos_std::component::ComponentStyle,
     pub parent: Option<usize>,
     pub sticky_counter_signal: Option<usize>,
+    /// Copied from the component tree so paint can recover authored text-run
+    /// identity without putting a unique marker on the shared style.
+    pub source_run: Option<std::sync::Arc<str>>,
 }
 
 impl PaintNode {
@@ -117,6 +120,12 @@ impl PaintNode {
             const KEY: &str = "--w3cos-internal-media-controls-layer";
             p.may_contain(KEY) && p.contains_key(KEY)
         })
+    }
+
+    pub(crate) fn text_source_run(&self) -> Option<&str> {
+        self.source_run
+            .as_deref()
+            .or_else(|| w3cos_std::inline_text::source_run_from_style(&self.style))
     }
 }
 
@@ -235,18 +244,27 @@ pub(crate) fn refill_kind(
 /// allocation and reports 0 clones.
 pub fn reuse_or_clone_paint_nodes<'a>(
     existing: Vec<PaintNode>,
-    incoming: impl IntoIterator<Item = (&'a ComponentKind, &'a Style, Option<usize>, Option<usize>)>,
+    incoming: impl IntoIterator<
+        Item = (
+            &'a ComponentKind,
+            &'a Style,
+            Option<usize>,
+            Option<usize>,
+            Option<&'a str>,
+        ),
+    >,
 ) -> (Vec<PaintNode>, usize) {
     let incoming: Vec<_> = incoming.into_iter().collect();
     if existing.len() != incoming.len() {
         let clones = incoming.len();
         let nodes = incoming
             .into_iter()
-            .map(|(kind, style, parent, sticky)| PaintNode {
+            .map(|(kind, style, parent, sticky, source_run)| PaintNode {
                 kind: kind.clone(),
                 style: style.clone().into(),
                 parent,
                 sticky_counter_signal: sticky,
+                source_run: source_run.map(std::sync::Arc::<str>::from),
             })
             .collect();
         return (nodes, clones);
@@ -254,11 +272,12 @@ pub fn reuse_or_clone_paint_nodes<'a>(
     let mut existing: Vec<Option<PaintNode>> = existing.into_iter().map(Some).collect();
     let mut out = Vec::with_capacity(incoming.len());
     let mut clones = 0;
-    for (i, (kind, style, parent, sticky)) in incoming.into_iter().enumerate() {
+    for (i, (kind, style, parent, sticky, source_run)) in incoming.into_iter().enumerate() {
         let reusable = existing[i].as_ref().is_some_and(|old| {
             old.parent == parent
                 && old.sticky_counter_signal == sticky
                 && old.kind == *kind
+                && old.text_source_run() == source_run
                 && (std::ptr::eq(old.style.as_style(), style) || *old.style == *style)
         });
         if reusable {
@@ -270,6 +289,7 @@ pub fn reuse_or_clone_paint_nodes<'a>(
                 style: style.clone().into(),
                 parent,
                 sticky_counter_signal: sticky,
+                source_run: source_run.map(std::sync::Arc::<str>::from),
             });
         }
     }
@@ -4304,16 +4324,8 @@ impl PaintArtifact {
             return Vec::new();
         }
         let anonymous = source
-            .style
-            .custom_properties()
-            .as_ref()
-            .is_some_and(|properties| {
-                properties
-                    .get(w3cos_std::inline_text::SOURCE_RUN)
-                    .is_some_and(|source| {
-                        source.starts_with("text:") || source.starts_with("pseudo:")
-                    })
-            });
+            .text_source_run()
+            .is_some_and(|run| run.starts_with("text:") || run.starts_with("pseudo:"));
         let baseline_offset = |style: &Style| {
             style
                 .custom_properties()
@@ -9035,6 +9047,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -9144,6 +9157,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -9291,6 +9305,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -9487,6 +9502,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         for _ in 0..200 {
             // Preorder: each box's parent is an earlier box on the current
@@ -9552,6 +9568,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut stray = 0;
         let mut found = 0;
@@ -9696,6 +9713,7 @@ mod tests {
                     style: shared_paint_style(node.component, node.style),
                     parent: node.parent,
                     sticky_counter_signal: node.sticky_counter_signal,
+                    source_run: None,
                 }),
                 &layouts,
                 1,
@@ -9750,6 +9768,7 @@ mod tests {
                 style: parent.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -9758,6 +9777,7 @@ mod tests {
                 style: text.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let mut artifact = PaintArtifact::build(
@@ -9816,6 +9836,7 @@ mod tests {
                     style: parent.into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -9824,6 +9845,7 @@ mod tests {
                     style: text.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -9832,6 +9854,7 @@ mod tests {
                     style: text.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ];
             let artifact = PaintArtifact::build(
@@ -9888,6 +9911,7 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
@@ -9899,6 +9923,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -9907,6 +9932,7 @@ mod tests {
                 style: text_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let layouts = [
@@ -9955,6 +9981,7 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             };
             let rect = LayoutRect {
                 x: 0.0,
@@ -10008,6 +10035,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let nodes = vec![
             node(&block, None),
@@ -10124,6 +10152,7 @@ mod tests {
                     .into(),
                     parent: (index > 0).then_some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -10218,6 +10247,7 @@ mod tests {
                     .into(),
                     parent: (index > 0).then_some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -10299,6 +10329,7 @@ mod tests {
                     style: block.clone().into(),
                     parent: (index > 0).then_some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -10530,6 +10561,7 @@ mod tests {
                     style: block.clone().into(),
                     parent: (index > 0).then_some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -10627,6 +10659,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -10713,6 +10746,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -10796,6 +10830,7 @@ mod tests {
             style: plain.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -10890,6 +10925,7 @@ mod tests {
             style: plain.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -10962,6 +10998,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -11058,6 +11095,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -11148,6 +11186,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -11258,18 +11297,21 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
                 style: parent_style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
                 style: inline_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -11278,6 +11320,7 @@ mod tests {
                 style: text_style.into(),
                 parent: Some(2),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let layouts = [
@@ -11444,6 +11487,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let clipping = PaintNode {
             kind: ComponentKind::Box,
@@ -11456,12 +11500,14 @@ mod tests {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let child = PaintNode {
             kind: ComponentKind::Box,
             style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             vec![outer, clipping, child],
@@ -11499,6 +11545,7 @@ mod tests {
                 style: parent_style.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -11507,6 +11554,7 @@ mod tests {
                 style: inline_style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let rects = vec![
@@ -11556,12 +11604,14 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Row,
                 style: inline_style.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -11570,6 +11620,7 @@ mod tests {
                 style: inline_style.into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let mut rects = vec![
@@ -11717,6 +11768,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -11728,6 +11780,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -11740,6 +11793,7 @@ mod tests {
                 .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         suppress_improper_nested_table_part_backgrounds(&mut nodes);
@@ -11761,6 +11815,7 @@ mod tests {
             .into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         suppress_hidden_empty_cell_paint(&mut nodes);
         assert_eq!(nodes[0].style.background, Color::TRANSPARENT);
@@ -11784,6 +11839,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         for (cell_owner, display) in [
             (false, Display::TableColumn),
@@ -11845,6 +11901,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         for display in [
             Display::TableRow,
@@ -11910,6 +11967,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::Table, 0.0, green, None),
@@ -11954,6 +12012,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::Table, None, BorderLineStyle::Solid),
@@ -12015,6 +12074,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::Table, None, BorderLineStyle::Solid),
@@ -12072,6 +12132,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         for part_display in [
             Display::Table,
@@ -12157,6 +12218,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::Table, None),
@@ -12237,6 +12299,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::TableRow, None, BorderLineStyle::None),
@@ -12272,6 +12335,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12285,6 +12349,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12298,6 +12363,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
 
@@ -12339,6 +12405,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12353,6 +12420,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12367,6 +12435,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
 
@@ -12394,6 +12463,7 @@ mod tests {
             .into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let rect = LayoutRect {
             x: 12.5,
@@ -12428,6 +12498,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::Table, 2.0, None),
@@ -12504,6 +12575,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12516,6 +12588,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
 
@@ -12543,6 +12616,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut nodes = vec![
             node(Display::Table, Visibility::Visible, None, None),
@@ -12592,6 +12666,7 @@ mod tests {
                     .into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Box,
@@ -12604,6 +12679,7 @@ mod tests {
                     .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Box,
@@ -12615,6 +12691,7 @@ mod tests {
                     .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ];
             let grid_y = if bottom { 0.0 } else { 30.0 };
@@ -12668,6 +12745,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             vec![
@@ -12758,6 +12836,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12769,6 +12848,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12780,6 +12860,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let rects = vec![
@@ -12824,6 +12905,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12836,6 +12918,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact = PaintArtifact::build(
@@ -12887,6 +12970,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12899,6 +12983,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12910,6 +12995,7 @@ mod tests {
                 .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -12921,6 +13007,7 @@ mod tests {
                 .into(),
                 parent: Some(2),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let row_group = LayoutRect {
@@ -13028,6 +13115,7 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             };
             let body = PaintNode {
                 kind: ComponentKind::Column,
@@ -13040,6 +13128,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             };
             let artifact = PaintArtifact::build_with_body_background([root, body], &[], 1, Some(1));
             assert_eq!(artifact.canvas_background, Color::WHITE);
@@ -13055,6 +13144,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build_with_body_background(
             [
@@ -13088,6 +13178,7 @@ mod tests {
                 style: style.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             }],
             &[(rect(0.0), 0)],
             1,
@@ -13121,6 +13212,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut negative_style = Style::default();
         negative_style.position = Position::Absolute;
@@ -13130,12 +13222,14 @@ mod tests {
             style: negative_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let normal = PaintNode {
             kind: ComponentKind::Box,
             style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, negative, normal],
@@ -13157,6 +13251,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut text_style = Style::default();
         text_style.display = Display::Block;
@@ -13167,6 +13262,7 @@ mod tests {
             style: text_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut bar_style = Style::default();
         bar_style.background = Color::rgb(255, 165, 0);
@@ -13175,6 +13271,7 @@ mod tests {
             style: bar_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, text, bar],
@@ -13193,6 +13290,7 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -13204,6 +13302,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -13215,6 +13314,7 @@ mod tests {
                 .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact =
@@ -13233,6 +13333,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let nodes = vec![
             node(None, Style::default()),
@@ -13262,6 +13363,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let nodes = vec![
             node(None, Style::default()),
@@ -13315,6 +13417,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let nodes = [
             node(None, Display::Table, Color::TRANSPARENT),
@@ -13348,6 +13451,7 @@ mod tests {
             style: root_style.into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut body_style = Style::default();
         body_style.set_background_image(Some("url(square-white.png)".into()));
@@ -13357,6 +13461,7 @@ mod tests {
             style: body_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build_with_body_background(
             [root, body],
@@ -13393,6 +13498,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut body_style = Style::default();
         body_style.set_background_image(Some("url(square-purple.png)".into()));
@@ -13402,6 +13508,7 @@ mod tests {
             style: body_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let root_rect = LayoutRect {
             x: 16.0,
@@ -13438,6 +13545,7 @@ mod tests {
                     style: source.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 }],
                 &[(rect(0.0), 0)],
                 1,
@@ -13485,12 +13593,14 @@ mod tests {
                 style: style.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
                 style: Style::default().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let rect = |width, height| LayoutRect {
@@ -13516,6 +13626,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut scroll_style = Style::default();
         scroll_style.set_overflow(Overflow::Scroll);
@@ -13524,6 +13635,7 @@ mod tests {
             style: scroll_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut child_style = Style::default();
         child_style.opacity = 0.5;
@@ -13535,6 +13647,7 @@ mod tests {
             style: child_style.into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
 
         let artifact = PaintArtifact::build(
@@ -13567,6 +13680,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [
@@ -13690,6 +13804,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [
@@ -13960,6 +14075,7 @@ mod tests {
                 style: style.into(),
                 parent,
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layout.push((rect(index as f32), index));
         }
@@ -13996,12 +14112,14 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Column,
                 style: sticky_style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Text {
@@ -14010,6 +14128,7 @@ mod tests {
                 style: Style::default().into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact =
@@ -14044,6 +14163,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         for rank in [2, 1, 0] {
             let mut style = Style::default();
@@ -14059,6 +14179,7 @@ mod tests {
                 style: style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
         }
         let artifact = PaintArtifact::build(
@@ -14085,6 +14206,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut absolute_style = Style::default();
         absolute_style.position = Position::Absolute;
@@ -14093,12 +14215,14 @@ mod tests {
             style: absolute_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let normal = PaintNode {
             kind: ComponentKind::Column,
             style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, absolute, normal],
@@ -14131,6 +14255,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         });
         let artifact = PaintArtifact::build(
             nodes,
@@ -14153,6 +14278,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let wrapper = PaintNode {
             kind: ComponentKind::Column,
@@ -14165,6 +14291,7 @@ mod tests {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let positive = PaintNode {
             kind: ComponentKind::Column,
@@ -14177,6 +14304,7 @@ mod tests {
             .into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let auto = PaintNode {
             kind: ComponentKind::Column,
@@ -14188,6 +14316,7 @@ mod tests {
             .into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, wrapper, positive, auto],
@@ -14214,6 +14343,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut fragment = {
             let mut __style = Style::default();
@@ -14264,6 +14394,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut floating = Style::default();
         floating.float = w3cos_std::style::Float::Left;
@@ -14313,6 +14444,7 @@ mod tests {
             style: style.into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let build = |parent_display| {
             let item = {
@@ -14348,6 +14480,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut relative_style = Style::default();
         relative_style.position = Position::Relative;
@@ -14356,6 +14489,7 @@ mod tests {
             style: relative_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut fixed_style = Style::default();
         fixed_style.position = Position::Fixed;
@@ -14364,6 +14498,7 @@ mod tests {
             style: fixed_style.into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut negative_style = Style::default();
         negative_style.position = Position::Absolute;
@@ -14373,6 +14508,7 @@ mod tests {
             style: negative_style.into(),
             parent: Some(2),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, relative, fixed, negative],
@@ -14397,6 +14533,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut float_style = Style::default();
         float_style.float = w3cos_std::style::Float::Left;
@@ -14405,12 +14542,14 @@ mod tests {
             style: float_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let float_child = PaintNode {
             kind: ComponentKind::Box,
             style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut inline_style = Style::default();
         inline_style.display = Display::Inline;
@@ -14421,6 +14560,7 @@ mod tests {
             style: inline_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut relative_style = Style::default();
         relative_style.position = Position::Relative;
@@ -14429,6 +14569,7 @@ mod tests {
             style: relative_style.into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let mut positioned_inline_style = Style::default();
         positioned_inline_style.display = Display::Inline;
@@ -14439,6 +14580,7 @@ mod tests {
             style: positioned_inline_style.into(),
             parent: Some(4),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [
@@ -14474,6 +14616,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let inline_block = PaintNode {
             kind: ComponentKind::Box,
@@ -14485,12 +14628,14 @@ mod tests {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let block_child = PaintNode {
             kind: ComponentKind::Box,
             style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, inline_block, block_child],
@@ -14515,6 +14660,7 @@ mod tests {
             .into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let text = |parent| PaintNode {
             kind: ComponentKind::Text {
@@ -14528,6 +14674,7 @@ mod tests {
             .into(),
             parent: Some(parent),
             sticky_counter_signal: None,
+            source_run: None,
         };
         for container in [Display::Grid, Display::Flex] {
             // root > body > container > [item 3 > text 4, item 5 > text 6]
@@ -14566,6 +14713,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let positioned = PaintNode {
             kind: ComponentKind::Box,
@@ -14577,6 +14725,7 @@ mod tests {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let image = PaintNode {
             kind: ComponentKind::Image {
@@ -14585,6 +14734,7 @@ mod tests {
             style: Style::default().into(),
             parent: Some(1),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, positioned, image],
@@ -14602,6 +14752,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let control = PaintNode {
             kind: ComponentKind::Box,
@@ -14613,6 +14764,7 @@ mod tests {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let container = PaintNode {
             kind: ComponentKind::Box,
@@ -14624,6 +14776,7 @@ mod tests {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let floating = PaintNode {
             kind: ComponentKind::Box,
@@ -14635,6 +14788,7 @@ mod tests {
             .into(),
             parent: Some(2),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let float_text = PaintNode {
             kind: ComponentKind::Text {
@@ -14648,6 +14802,7 @@ mod tests {
             .into(),
             parent: Some(3),
             sticky_counter_signal: None,
+            source_run: None,
         };
         let artifact = PaintArtifact::build(
             [root, control, container, floating, float_text],
@@ -14690,6 +14845,7 @@ mod tests {
                         style: Style::default().into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Text {
@@ -14698,12 +14854,14 @@ mod tests {
                         style: text.clone().into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Row,
                         style: border.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Text {
@@ -14712,6 +14870,7 @@ mod tests {
                         style: text.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[
@@ -14750,12 +14909,14 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Row,
                     style: edge_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -14764,6 +14925,7 @@ mod tests {
                     style: text_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rect(0.0), 0), (rect(0.0), 1), (rect(0.0), 2)],
@@ -14780,7 +14942,7 @@ mod tests {
         let mut style = Style::default();
         style.set_filter(Some("blur(2px)".into()));
         let kind = ComponentKind::Column;
-        let incoming = [(&kind, &style, None, None)];
+        let incoming = [(&kind, &style, None, None, None)];
         let (first, clones) = reuse_or_clone_paint_nodes(Vec::new(), incoming);
         assert_eq!(clones, 1);
         let first_ptr = first[0].style.filter().as_ref().map(|s| s.as_ptr());
@@ -14792,7 +14954,7 @@ mod tests {
         );
         let mut dirty = style.clone();
         dirty.opacity = 0.5;
-        let incoming_dirty = [(&kind, &dirty, None, None)];
+        let incoming_dirty = [(&kind, &dirty, None, None, None)];
         let (_, dirty_clones) = reuse_or_clone_paint_nodes(second, incoming_dirty);
         assert_eq!(dirty_clones, 1);
     }

@@ -18,15 +18,18 @@
 //! declarations are exposed separately for the component-tree bridge.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::{Document, NodeId, NodeType};
 
+mod has_invalidation;
 mod rule_set;
 mod selector_bytecode;
 mod selector_filter;
 mod selector_parse_cache;
 
+pub(crate) use has_invalidation::{HasDependency, has_index};
 use rule_set::RuleSet;
 pub use selector_filter::StyleRecalcScope;
 use selector_filter::{AncestorBloom, LazyAncestorBloom};
@@ -115,7 +118,7 @@ impl SelectorContext {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AttributeSelector {
     Present(String),
     Equals(String, String, bool),
@@ -126,7 +129,7 @@ enum AttributeSelector {
     Substring(String, String, bool),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PseudoClass {
     FirstChild,
     LastChild,
@@ -171,7 +174,7 @@ enum Combinator {
 }
 
 /// A single compound selector (no combinators), e.g. `div.item#main`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct CompoundSelector {
     universal: bool,
     any_namespace: bool,
@@ -418,9 +421,12 @@ fn attribute_value_contains(actual: &str, expected: &str, insensitive: bool) -> 
 struct Rule {
     origin: StylesheetOrigin,
     /// Compounds left-to-right; `combinators[i]` links `chain[i]` to `chain[i+1]`.
-    chain: Vec<CompoundSelector>,
-    combinators: Vec<Combinator>,
-    declarations: Vec<(String, String)>,
+    /// Compounds are interned: equal compounds of different rules share one
+    /// allocation (Code-OSS repeats a few thousand distinct compounds tens of
+    /// thousands of times).
+    chain: SelectorChain,
+    combinators: Box<[Combinator]>,
+    declarations: Rc<[(Rc<str>, Rc<str>)]>,
     specificity: u32,
     order: u32,
     /// `None` identifies process/application styles registered by native AOT.
@@ -430,7 +436,7 @@ struct Rule {
     document_root: Option<NodeId>,
     /// Pseudo-elements participate in their own cascade and never style the
     /// originating element's principal box.
-    pseudo_element: Option<String>,
+    pseudo_element: Option<Box<str>>,
     /// Required features on the target's ancestor chain. This is only a
     /// no-false-negative prefilter; the complete matcher remains authoritative.
     ancestor_filter: AncestorBloom,
@@ -438,6 +444,11 @@ struct Rule {
 
 thread_local! {
     static RULES: RefCell<RuleSet> = RefCell::new(RuleSet::default());
+    /// Intern pool for CSS declaration property names and values. Compiled
+    /// stylesheets (e.g. Code-OSS's 12,500+ rules) repeat the same property
+    /// names and values hundreds of times; sharing `Rc<str>` eliminates tens of
+    /// thousands of duplicate `Box<str>` allocations.
+    static CSS_STR_POOL: RefCell<HashSet<Rc<str>>> = RefCell::new(HashSet::new());
     static STYLE_GENERATION: Cell<u64> = const { Cell::new(1) };
     /// Bit 0: any rule. Bit 1: sibling. Bit 2: relational. Bit 3: structural.
     /// Bit 4: match-volatile. Bit 5: transitions. Bit 6: counters or quotes.
@@ -478,6 +489,106 @@ fn refresh_rule_flags() {
 
 fn bump_generation() {
     STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    // Not a pure append: earlier generations can no longer be diffed.
+    APPEND_HISTORY.with(|history| history.borrow_mut().clear());
+}
+
+thread_local! {
+    /// `(generation, rule count, rule flags)` after each pure rule append since
+    /// the last other stylesheet change. See [`appended_rules_since`].
+    static APPEND_HISTORY: RefCell<Vec<(u64, usize, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Appends remembered for [`appended_rules_since`]; older ones read as unknown.
+const APPEND_HISTORY_MAX: usize = 256;
+
+/// Rules were only appended: bump the generation but remember where the
+/// previous generation's rule list ended.
+fn bump_generation_appended(before: (u64, usize, u8)) {
+    STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    let after = (
+        generation(),
+        RULES.with(|rules| rules.borrow().rules.len()),
+        RULE_FLAGS.with(Cell::get),
+    );
+    APPEND_HISTORY.with(|history| {
+        let mut history = history.borrow_mut();
+        if history.last().map(|entry| entry.0) != Some(before.0) {
+            history.clear();
+            history.push(before);
+        }
+        history.push(after);
+        if history.len() > APPEND_HISTORY_MAX {
+            let excess = history.len() - APPEND_HISTORY_MAX;
+            history.drain(..excess);
+        }
+    });
+}
+
+/// Indices of the rules appended since stylesheet `generation`, when every
+/// change since then appended rules and none changed the rule-set flags
+/// (sibling, relational, structural, volatile, transition). `None` when the
+/// difference is unknown: a removal, a scope or `@keyframes` change, or history
+/// too old.
+pub fn appended_rules_since(generation: u64) -> Option<std::ops::Range<usize>> {
+    if generation == self::generation() {
+        let len = RULES.with(|rules| rules.borrow().rules.len());
+        return Some(len..len);
+    }
+    let flags = RULE_FLAGS.with(Cell::get);
+    let start = APPEND_HISTORY.with(|history| {
+        history
+            .borrow()
+            .iter()
+            .find(|entry| entry.0 == generation)
+            .map(|entry| (entry.1, entry.2))
+    })?;
+    // Bit 0 only says "some rule exists"; the dependency bits must match.
+    if (start.1 | 1) != (flags | 1) {
+        return None;
+    }
+    let len = RULES.with(|rules| rules.borrow().rules.len());
+    (start.0 <= len).then_some(start.0..len)
+}
+
+/// Whether any rule in `range` (from [`appended_rules_since`]) may style element
+/// `node`: its principal box or one of its pseudo-elements. Container-query
+/// rules always count.
+pub fn appended_rules_may_match(
+    document: &Document,
+    node: NodeId,
+    range: std::ops::Range<usize>,
+) -> bool {
+    if document.get_node(node).node_type != NodeType::Element {
+        return false;
+    }
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        let Some(appended) = rules.rules.get(range) else {
+            return true;
+        };
+        let scope = rules.document_scope_for_node(document, node);
+        appended.iter().any(|rule| {
+            if rule.chain.is_empty()
+                || rule
+                    .declarations
+                    .iter()
+                    .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
+            {
+                return true;
+            }
+            rule_matches_document_scope(rule, scope)
+                && matches_chain_node(
+                    document,
+                    node,
+                    &rule.chain,
+                    &rule.combinators,
+                    rule.chain.len() - 1,
+                    None,
+                    None,
+                )
+        })
+    })
 }
 
 /// `@keyframes` changed: computed styles depending on them are stale.
@@ -588,7 +699,7 @@ const CONTAINER_QUERY_MARKER: &str = "__w3cos_container_query";
 fn rule_has_container_query(rule: &Rule) -> bool {
     rule.declarations
         .iter()
-        .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+        .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
 }
 
 /// Register a stylesheet rule. Comma-separated selector groups are split into
@@ -739,26 +850,44 @@ fn register_parsed_rules(
     parsed: Vec<(Vec<CompoundSelector>, Vec<Combinator>, Option<String>)>,
     declarations: &[(&str, &str)],
 ) {
+    let before = (
+        generation(),
+        RULES.with(|rules| rules.borrow().rules.len()),
+        RULE_FLAGS.with(Cell::get),
+    );
     let added = RULES.with(|rules| {
         let mut rules = rules.borrow_mut();
         let initial_len = rules.rules.len();
+        let shared_declarations: Rc<[(Rc<str>, Rc<str>)]> = CSS_STR_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let mut intern = |text: &str| -> Rc<str> {
+                if let Some(existing) = pool.get(text) {
+                    Rc::clone(existing)
+                } else {
+                    let rc: Rc<str> = Rc::from(text);
+                    pool.insert(Rc::clone(&rc));
+                    rc
+                }
+            };
+            declarations
+                .iter()
+                .map(|(p, v)| (intern(p), intern(v)))
+                .collect()
+        });
         for (chain, combinators, pseudo_element) in parsed {
             let specificity = chain.iter().map(CompoundSelector::specificity).sum();
             let ancestor_filter = AncestorBloom::for_rule(&chain, &combinators);
             let order = rules.rules.len() as u32;
             rules.push(Rule {
                 origin,
-                chain,
-                combinators,
-                declarations: declarations
-                    .iter()
-                    .map(|(p, v)| (p.to_string(), v.to_string()))
-                    .collect(),
+                chain: SelectorChain::intern(chain),
+                combinators: combinators.into_boxed_slice(),
+                declarations: Rc::clone(&shared_declarations),
                 specificity,
                 order,
                 owner,
                 document_root,
-                pseudo_element,
+                pseudo_element: pseudo_element.map(String::into_boxed_str),
                 ancestor_filter,
             });
         }
@@ -766,7 +895,7 @@ fn register_parsed_rules(
     });
     if added {
         refresh_rule_flags();
-        bump_generation();
+        bump_generation_appended(before);
     }
 }
 
@@ -872,6 +1001,11 @@ pub fn clear_rules() {
         removed
     });
     let removed = crate::animation::clear_keyframes_owner(None) || removed;
+    CSS_STR_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
     if removed {
         refresh_rule_flags();
         bump_generation();
@@ -919,10 +1053,10 @@ pub(crate) fn important_declarations_for_rules(matched: &[u32]) -> Vec<(String, 
             let Some(rule) = rules.rules.get(index as usize) else {
                 continue;
             };
-            for (property, value) in &rule.declarations {
+            for (property, value) in rule.declarations.iter() {
                 let (value, important) = declaration_value_and_importance(value);
-                if important && property != CONTAINER_QUERY_MARKER {
-                    out.push((property.clone(), value.to_string()));
+                if important && property.as_ref() != CONTAINER_QUERY_MARKER {
+                    out.push((property.to_string(), value.to_string()));
                 }
             }
         }
@@ -1020,10 +1154,10 @@ pub fn matching_declarations_for_context(
         matched.sort_by_key(|rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (prop, value) in &rule.declarations {
-                if prop != CONTAINER_QUERY_MARKER {
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
-                    let declaration = (prop.clone(), value.to_string(), rule.specificity);
+                    let declaration = (prop.to_string(), value.to_string(), rule.specificity);
                     buckets[cascade_rank(rule.origin, is_important)].push(declaration);
                 }
             }
@@ -1252,7 +1386,7 @@ pub(crate) fn matching_rule_indices_for_node(document: &Document, node: NodeId) 
                     && rule
                         .declarations
                         .iter()
-                        .filter(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                        .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                         .all(|(_, query)| container_query_matches(&rules, document, node, query))
                 {
                     matched.push(index as u32);
@@ -1278,12 +1412,12 @@ pub(crate) fn cascade_declarations_for_rules(matched: &[u32]) -> Vec<CascadeDecl
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for &index in matched {
             let rule = &rules.rules[index as usize];
-            for (prop, value) in &rule.declarations {
-                if prop != CONTAINER_QUERY_MARKER {
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
                     let declaration = CascadeDeclaration {
                         origin: rule.origin,
-                        property: prop.clone(),
+                        property: prop.to_string(),
                         value: value.to_string(),
                         specificity: rule.specificity,
                         important: is_important,
@@ -1331,17 +1465,17 @@ pub fn matching_pseudo_declarations_for_node(
                 ) && rule
                     .declarations
                     .iter()
-                    .filter(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                    .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                     .all(|(_, query)| container_query_matches(&rules, document, node, query))
             })
             .collect();
         matched.sort_by_key(|rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (property, value) in &rule.declarations {
-                if property != CONTAINER_QUERY_MARKER {
+            for (property, value) in rule.declarations.iter() {
+                if property.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
-                    let declaration = (property.clone(), value.to_string(), rule.specificity);
+                    let declaration = (property.to_string(), value.to_string(), rule.specificity);
                     buckets[cascade_rank(rule.origin, is_important)].push(declaration);
                 }
             }
@@ -1552,15 +1686,16 @@ pub fn selector_matches_node_relative_to_scope(
     }))
 }
 
-fn matches_chain_node(
+fn matches_chain_node<'c>(
     document: &Document,
     node: NodeId,
-    chain: &[CompoundSelector],
+    chain: impl Into<ChainRef<'c>>,
     combinators: &[Combinator],
     index: usize,
     target_id: Option<&str>,
     scope: Option<NodeId>,
 ) -> bool {
+    let chain: ChainRef<'_> = chain.into();
     if document.get_node(node).node_type != NodeType::Element
         || !compound_matches_node(document, node, &chain[index], target_id)
     {
@@ -2222,12 +2357,13 @@ fn rule_matches(rule: &Rule, ctx: &SelectorContext, ancestors: &[SelectorContext
     selector_chain_matches_context(&rule.chain, &rule.combinators, ctx, ancestors)
 }
 
-fn selector_chain_matches_context(
-    chain: &[CompoundSelector],
+fn selector_chain_matches_context<'c>(
+    chain: impl Into<ChainRef<'c>>,
     combinators: &[Combinator],
     ctx: &SelectorContext,
     ancestors: &[SelectorContext],
 ) -> bool {
+    let chain: ChainRef<'_> = chain.into();
     let Some(subject) = chain.last() else {
         return false;
     };
@@ -4246,5 +4382,146 @@ mod tests {
         assert!(
             matching_pseudo_declarations_for_node(&document, target.id, "::first-line").is_empty()
         );
+    }
+}
+
+/// A rule's compound chain whose compounds are interned per thread.
+///
+/// Indexing and iteration hand out `&CompoundSelector`, so matching code is
+/// unchanged. Interned compounds are held weakly in the pool, so removing
+/// rules releases compounds that no rule references any more.
+#[derive(Debug, Clone, Default)]
+struct SelectorChain(Box<[Rc<CompoundSelector>]>);
+
+thread_local! {
+    /// Hash of a compound to the interned copies with that hash. Keys hold no
+    /// compound data of their own, and dead entries are pruned as they are met.
+    static COMPOUND_POOL: RefCell<std::collections::HashMap<u64, Vec<std::rc::Weak<CompoundSelector>>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+impl SelectorChain {
+    fn intern(chain: Vec<CompoundSelector>) -> Self {
+        use std::hash::BuildHasher;
+        Self(
+            chain
+                .into_iter()
+                .map(|compound| {
+                    COMPOUND_POOL.with(|pool| {
+                        let mut pool = pool.borrow_mut();
+                        let hash = pool.hasher().hash_one(&compound);
+                        let bucket = pool.entry(hash).or_default();
+                        let mut found = None;
+                        bucket.retain(|weak| match weak.upgrade() {
+                            Some(shared) => {
+                                if found.is_none() && *shared == compound {
+                                    found = Some(shared);
+                                }
+                                true
+                            }
+                            None => false,
+                        });
+                        if let Some(shared) = found {
+                            return shared;
+                        }
+                        let shared = Rc::new(compound);
+                        bucket.push(Rc::downgrade(&shared));
+                        shared
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> Vec<CompoundSelector> {
+        self.0.iter().map(|compound| (**compound).clone()).collect()
+    }
+}
+
+impl SelectorChain {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn last(&self) -> Option<&CompoundSelector> {
+        self.0.last().map(|compound| &**compound)
+    }
+
+    fn get(&self, index: usize) -> Option<&CompoundSelector> {
+        self.0.get(index).map(|compound| &**compound)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &CompoundSelector> {
+        self.0.iter().map(|compound| &**compound)
+    }
+}
+
+/// Borrowed selector chain: either a freshly parsed chain or an interned
+/// rule chain. Lets the matchers take both without copying.
+#[derive(Clone, Copy)]
+enum ChainRef<'a> {
+    Plain(&'a [CompoundSelector]),
+    Interned(&'a SelectorChain),
+}
+
+impl<'a> From<&'a [CompoundSelector]> for ChainRef<'a> {
+    fn from(chain: &'a [CompoundSelector]) -> Self {
+        Self::Plain(chain)
+    }
+}
+
+impl<'a> From<&'a Vec<CompoundSelector>> for ChainRef<'a> {
+    fn from(chain: &'a Vec<CompoundSelector>) -> Self {
+        Self::Plain(chain)
+    }
+}
+
+impl<'a> From<&'a SelectorChain> for ChainRef<'a> {
+    fn from(chain: &'a SelectorChain) -> Self {
+        Self::Interned(chain)
+    }
+}
+
+impl<'a> ChainRef<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Plain(chain) => chain.len(),
+            Self::Interned(chain) => chain.len(),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<&'a CompoundSelector> {
+        match self {
+            Self::Plain(chain) => chain.get(index),
+            Self::Interned(chain) => chain.get(index),
+        }
+    }
+
+    fn last(self) -> Option<&'a CompoundSelector> {
+        match self {
+            Self::Plain(chain) => chain.last(),
+            Self::Interned(chain) => chain.last(),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ChainRef<'_> {
+    type Output = CompoundSelector;
+
+    fn index(&self, index: usize) -> &CompoundSelector {
+        self.get(index).expect("selector chain index out of bounds")
+    }
+}
+
+impl std::ops::Index<usize> for SelectorChain {
+    type Output = CompoundSelector;
+
+    fn index(&self, index: usize) -> &CompoundSelector {
+        &self.0[index]
     }
 }

@@ -1886,7 +1886,7 @@ fn push_virtual_group(
     // A leaf outside an authored source run is its own shaping run
     // (`same_run`): each word piece is measured alone, as the word
     // boxes were.
-    let solo = piece_texts.is_some() && !same_run(first, first);
+    let solo = piece_texts.is_some() && !same_run(&flat[children[start]], &flat[children[start]]);
     let advances = if let Some(piece_texts) = &piece_texts {
         *run_key = (None, None);
         if solo {
@@ -2724,24 +2724,20 @@ fn same_font(a: &Style, b: &Style) -> bool {
 /// the same font are shaped as one run.
 // (Inlined into both item builders, as into the one before TEXT_OBJECTS.)
 #[inline(always)]
-fn same_run(a: &Style, b: &Style) -> bool {
-    fn source(s: &Style) -> Option<&str> {
-        s.custom_properties()
-            .as_ref()
-            .and_then(|p| p.get(w3cos_std::inline_text::SOURCE_RUN))
-    }
+fn same_run(a: &FlatNodeInfo, b: &FlatNodeInfo) -> bool {
     // An inline box edge ends the shaping run (its item starts or ends a
     // box fragment).
-    source(a).is_some_and(|run| source(b) == Some(run))
-        && zero_edges(a)
-        && zero_edges(b)
-        && a.font_family == b.font_family
-        && a.font_size == b.font_size
-        && a.font_weight == b.font_weight
-        && a.font_style == b.font_style
-        && a.font_variant() == b.font_variant()
-        && a.letter_spacing() == b.letter_spacing()
-        && a.word_spacing() == b.word_spacing()
+    a.text_source_run()
+        .is_some_and(|run| b.text_source_run() == Some(run))
+        && zero_edges(a.style)
+        && zero_edges(b.style)
+        && a.style.font_family == b.style.font_family
+        && a.style.font_size == b.style.font_size
+        && a.style.font_weight == b.style.font_weight
+        && a.style.font_style == b.style.font_style
+        && a.style.font_variant() == b.style.font_variant()
+        && a.style.letter_spacing() == b.style.letter_spacing()
+        && a.style.word_spacing() == b.style.word_spacing()
 }
 
 /// A text item holding preserved tabs (the gate keeps it on the first line
@@ -4849,7 +4845,7 @@ fn layout_lines_uncached(
             while end < children.len()
                 && opens[end].is_empty()
                 && closes[end - 1].is_empty()
-                && same_run(first, flat[children[end]].style)
+                && same_run(&flat[children[start]], &flat[children[end]])
                 && levels[end].level == levels[start].level
                 && levels[start].level % 2 == 0
                 && !fragments

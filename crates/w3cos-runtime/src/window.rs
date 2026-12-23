@@ -646,7 +646,9 @@ struct HitNode {
     is_interactive: bool,
     is_host_target: bool,
     is_focusable: bool,
-    on_click: EventAction,
+    /// DOM host nodes keep a compact flag instead of cloning `EventAction`.
+    /// The live action stays in `App::flat_actions`.
+    is_native_host: bool,
 }
 
 /// Hover and focus rings belong on a button or text field. A container that
@@ -1058,10 +1060,7 @@ impl SpatialGrid {
                 let hit = &hit_nodes[hit_idx];
                 if hit.is_host_target
                     && match priority {
-                        3 => {
-                            hit.is_focusable
-                                && matches!(hit.on_click, EventAction::NativeHost { .. })
-                        }
+                        3 => hit.is_focusable && hit.is_native_host,
                         2 => hit.is_focusable,
                         1 => hit.is_interactive,
                         _ => true,
@@ -1126,10 +1125,7 @@ impl SpatialGrid {
                         false
                     })
                     && match priority {
-                        3 => {
-                            hit.is_focusable
-                                && matches!(hit.on_click, EventAction::NativeHost { .. })
-                        }
+                        3 => hit.is_focusable && hit.is_native_host,
                         2 => hit.is_focusable,
                         1 => hit.is_interactive,
                         _ => true,
@@ -1169,12 +1165,17 @@ impl SpatialGrid {
 
 fn hit_test_order_key(hit: &HitNode, paint_z: &[i32]) -> (bool, i32, bool, bool, usize) {
     (
-        matches!(hit.on_click, EventAction::NativeHost { .. }),
+        hit.is_native_host,
         paint_z.get(hit.index).copied().unwrap_or_default(),
         hit.is_focusable,
         hit.is_interactive,
         hit.index,
     )
+}
+
+fn none_event_action() -> &'static EventAction {
+    static NONE: EventAction = EventAction::None;
+    &NONE
 }
 
 fn dom_host_disabled(action: &EventAction) -> bool {
@@ -1628,8 +1629,6 @@ struct App {
     hit_nodes: Vec<HitNode>,
     focusable_indices: Vec<usize>,
     layout_cache: Vec<(LayoutRect, usize)>,
-    /// LayoutNG text pieces of the current layout (LayoutResults).
-    layout_text_fragments: Vec<crate::layout_ng::TextFragment>,
     scrollable_nodes: Vec<(usize, LayoutRect, ScrollExtent)>,
     clip_only_nodes: Vec<(usize, LayoutRect)>,
     scroll_offsets: HashMap<usize, (f32, f32)>,
@@ -1719,8 +1718,11 @@ struct App {
     ai_bridge_handle: Option<w3cos_ai_bridge::AiBridgeHandle>,
 
     // GPU-specific
+    /// Created only when the GPU presenter is actually selected. A CPU /
+    /// software window must not pay for a wgpu instance, Vulkan ICDs, or a
+    /// cloned UI font blob.
     #[cfg(feature = "gpu")]
-    render_cx: RenderContext,
+    render_cx: Option<RenderContext>,
     #[cfg(feature = "gpu")]
     renderers: Vec<Option<Renderer>>,
     #[cfg(feature = "gpu")]
@@ -1728,7 +1730,7 @@ struct App {
     #[cfg(feature = "gpu")]
     scene: Scene,
     #[cfg(feature = "gpu")]
-    font_data: FontData,
+    font_data: Option<FontData>,
     #[cfg(feature = "gpu")]
     glyph_cache: render_gpu::GlyphCache,
     #[cfg(feature = "gpu")]
@@ -1798,7 +1800,6 @@ impl App {
             hit_nodes: Vec::new(),
             focusable_indices: Vec::new(),
             layout_cache: Vec::new(),
-            layout_text_fragments: Vec::new(),
             scrollable_nodes: Vec::new(),
             clip_only_nodes: Vec::new(),
             scroll_offsets: HashMap::new(),
@@ -1873,7 +1874,7 @@ impl App {
             ai_bridge_handle: None,
 
             #[cfg(feature = "gpu")]
-            render_cx: RenderContext::new(),
+            render_cx: None,
             #[cfg(feature = "gpu")]
             renderers: vec![],
             #[cfg(feature = "gpu")]
@@ -1881,10 +1882,7 @@ impl App {
             #[cfg(feature = "gpu")]
             scene: Scene::new(),
             #[cfg(feature = "gpu")]
-            font_data: {
-                let host_font = crate::font_face::host_ui_font();
-                render_gpu::make_owned_font_data(host_font.data.clone(), host_font.index)
-            },
+            font_data: None,
             #[cfg(feature = "gpu")]
             glyph_cache: render_gpu::GlyphCache::new(),
             #[cfg(feature = "gpu")]
@@ -3029,13 +3027,161 @@ impl App {
             height,
             Some(&previous),
         );
-        self.paint_artifact
-            .set_text_fragments(&self.layout_text_fragments, Some(&prev_texts));
+        self.paint_artifact.text_fragments = prev_texts;
         self.retained_layers.invalidate_recordings();
+    }
+
+    fn action_at(&self, index: usize) -> &EventAction {
+        match self.flat_actions.get(index) {
+            Some(action) => action,
+            None => none_event_action(),
+        }
+    }
+
+    #[cfg(feature = "cpu-render")]
+    fn dump_retained_memory(&self) {
+        if std::env::var_os("W3COS_MEM_DUMP").is_none() {
+            return;
+        }
+        fn component_bytes(node: &Component) -> usize {
+            let mut bytes = std::mem::size_of::<Component>()
+                + node.children.capacity() * std::mem::size_of::<Component>();
+            match &node.kind {
+                ComponentKind::Text { content } => bytes += content.capacity(),
+                ComponentKind::Button { label } => bytes += label.capacity(),
+                ComponentKind::Image { src } => bytes += src.capacity(),
+                ComponentKind::TextInput {
+                    value, placeholder, ..
+                } => bytes += value.capacity() + placeholder.capacity(),
+                ComponentKind::SvgDocument { source, .. } => bytes += source.capacity(),
+                _ => {}
+            }
+            if let EventAction::Invoke {
+                input_placeholder, ..
+            } = &node.on_click
+            {
+                bytes += input_placeholder.capacity();
+            }
+            if let Some(family) = node.style.font_family.as_ref() {
+                bytes += family.capacity();
+            }
+            for child in &node.children {
+                bytes += component_bytes(child);
+            }
+            bytes
+        }
+        fn paint_node_bytes(nodes: &[PaintNode]) -> usize {
+            let mut bytes = nodes.len() * std::mem::size_of::<PaintNode>();
+            for node in nodes {
+                match &node.kind {
+                    ComponentKind::Text { content } => bytes += content.capacity(),
+                    ComponentKind::Button { label } => bytes += label.capacity(),
+                    ComponentKind::Image { src } => bytes += src.capacity(),
+                    ComponentKind::TextInput {
+                        value, placeholder, ..
+                    } => bytes += value.capacity() + placeholder.capacity(),
+                    ComponentKind::SvgDocument { source, .. } => bytes += source.capacity(),
+                    _ => {}
+                }
+                if let Some(family) = node.style.font_family.as_ref() {
+                    bytes += family.capacity();
+                }
+            }
+            bytes
+        }
+        fn action_bytes(actions: &[EventAction]) -> usize {
+            let mut bytes = actions.len() * std::mem::size_of::<EventAction>();
+            for action in actions {
+                match action {
+                    EventAction::Notify(a, b) => bytes += a.capacity() + b.capacity(),
+                    EventAction::HistoryPush { path, .. } => bytes += path.capacity(),
+                    EventAction::FetchGet { url, .. } => bytes += url.capacity(),
+                    EventAction::SpeechRecognitionStart { lang, .. } => bytes += lang.capacity(),
+                    EventAction::Invoke {
+                        input_placeholder, ..
+                    } => bytes += input_placeholder.capacity(),
+                    _ => {}
+                }
+            }
+            bytes
+        }
+        let rss_kb = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")
+                        .and_then(|value| value.split_whitespace().next())
+                        .and_then(|value| value.parse::<u64>().ok())
+                })
+            })
+            .unwrap_or(0);
+        eprintln!(
+            "W3COS_MEM rss_kb={rss_kb} nodes={} component_bytes={} paint_nodes={} paint_node_bytes={} hit_nodes={} hit_node_bytes={} flat_actions={} flat_action_bytes={} layout_cache={} layout_cache_bytes={} paint_rects={} framebuffer_bytes={}",
+            self.paint_artifact.nodes.len(),
+            component_bytes(&self.root),
+            self.paint_artifact.nodes.len(),
+            paint_node_bytes(&self.paint_artifact.nodes),
+            self.hit_nodes.len(),
+            self.hit_nodes.capacity() * std::mem::size_of::<HitNode>(),
+            self.flat_actions.len(),
+            action_bytes(&self.flat_actions),
+            self.layout_cache.len(),
+            self.layout_cache.capacity() * std::mem::size_of::<(LayoutRect, usize)>(),
+            self.paint_artifact.rect_by_index.len(),
+            {
+                #[cfg(feature = "cpu-render")]
+                {
+                    self.cpu
+                        .as_ref()
+                        .and_then(|cpu| cpu.framebuffer.as_ref())
+                        .map(|pixmap| pixmap.data().len())
+                        .unwrap_or(0)
+                }
+                #[cfg(not(feature = "cpu-render"))]
+                {
+                    0usize
+                }
+            }
+        );
+        eprintln!(
+            "W3COS_MEM_SIZEOF component={} paint_node={} hit_node={} style={} event_action={} layout_rect={}",
+            std::mem::size_of::<Component>(),
+            std::mem::size_of::<PaintNode>(),
+            std::mem::size_of::<HitNode>(),
+            std::mem::size_of::<w3cos_std::style::Style>(),
+            std::mem::size_of::<EventAction>(),
+            std::mem::size_of::<LayoutRect>(),
+        );
+    }
+
+    #[cfg(feature = "gpu")]
+    fn ensure_gpu_runtime(&mut self) {
+        if self.render_cx.is_none() {
+            self.render_cx = Some(RenderContext::new());
+        }
+        if self.font_data.is_none() {
+            let host_font = crate::font_face::host_ui_font();
+            self.font_data = Some(render_gpu::make_owned_font_data(
+                host_font.data.clone(),
+                host_font.index,
+            ));
+        }
     }
 
     fn publish_webgl_canvases(&self) {
         if !crate::webgl_draw::has_live_contexts() {
+            return;
+        }
+        if self.flat_actions.is_empty() {
+            let flat = layout::pre_flatten(&self.root);
+            crate::webgl_draw::publish_drawing_buffers(flat.iter().enumerate().filter_map(
+                |(index, node)| match &node.on_click {
+                    EventAction::NativeHost { id, .. } => {
+                        u32::try_from(*id).ok().map(|id| (index, id))
+                    }
+                    _ => None,
+                },
+            ));
             return;
         }
         crate::webgl_draw::publish_drawing_buffers(
@@ -3178,7 +3324,7 @@ impl App {
         }
 
         self.layout_cache = results.layout_cache;
-        self.layout_text_fragments = results.text_fragments;
+        let results_text_fragments = results.text_fragments;
         self.scrollable_nodes = results.scrollable_nodes;
         for (idx, _, extent) in &self.scrollable_nodes {
             if let Some((x, y)) = self.scroll_offsets.get_mut(idx) {
@@ -3257,8 +3403,7 @@ impl App {
         // TEXT_OBJECTS: a virtual word leaf hit-tests as its word boxes.
         let mut virtual_hits: HashMap<usize, Vec<LayoutRect>> = HashMap::new();
         if crate::layout_ng::text_objects() {
-            for fragment in self
-                .layout_text_fragments
+            for fragment in results_text_fragments
                 .iter()
                 .filter(|fragment| fragment.virtual_words)
             {
@@ -3310,7 +3455,10 @@ impl App {
                                 is_interactive,
                                 is_host_target,
                                 is_focusable,
-                                on_click: node.on_click.clone(),
+                                is_native_host: matches!(
+                                    node.on_click,
+                                    EventAction::NativeHost { .. }
+                                ),
                             });
                         }
                         continue;
@@ -3321,7 +3469,7 @@ impl App {
                         is_interactive,
                         is_host_target,
                         is_focusable,
-                        on_click: node.on_click.clone(),
+                        is_native_host: matches!(node.on_click, EventAction::NativeHost { .. }),
                     });
                 }
             }
@@ -3333,29 +3481,28 @@ impl App {
                 .iter()
                 // Keep disabled DOM controls visible to UI diagnostics while
                 // excluding them from normal activation and focus semantics.
-                .filter(|hit| hit.is_interactive || dom_host_disabled(&hit.on_click))
+                .filter(|hit| hit.is_interactive || dom_host_disabled(self.action_at(hit.index)))
                 .map(|hit| {
+                    let action = self.action_at(hit.index);
                     let label = match self.get_kind_at(hit.index) {
-                        Some(ComponentKind::Button { label }) if label.is_empty() => {
-                            match hit.on_click {
-                                EventAction::NativeHost { id, .. } => {
-                                    crate::dom::get_descendant_text_content(id as u32)
-                                }
-                                _ => String::new(),
+                        Some(ComponentKind::Button { label }) if label.is_empty() => match action {
+                            EventAction::NativeHost { id, .. } => {
+                                crate::dom::get_descendant_text_content(*id as u32)
                             }
-                        }
+                            _ => String::new(),
+                        },
                         Some(ComponentKind::Button { label }) => label.clone(),
                         Some(ComponentKind::TextInput { placeholder, .. }) => placeholder.clone(),
                         _ => String::new(),
                     };
-                    let host_id = match hit.on_click {
-                        EventAction::NativeHost { id, .. } => Some(id),
+                    let host_id = match action {
+                        EventAction::NativeHost { id, .. } => Some(*id),
                         _ => None,
                     };
                     crate::uitest::UiHitTarget {
                         index: hit.index,
                         label,
-                        action: format!("{:?}", hit.on_click),
+                        action: format!("{action:?}"),
                         host_id,
                         disabled: host_id
                             .is_some_and(|id| crate::dom::has_attribute(id as u32, "disabled")),
@@ -3516,6 +3663,7 @@ impl App {
                             node.style,
                             node.parent,
                             node.sticky_counter_signal,
+                            node.text_source_run(),
                         )
                     }),
             )
@@ -3535,7 +3683,7 @@ impl App {
             Some(&previous_artifact),
         );
         self.paint_artifact
-            .set_text_fragments(&self.layout_text_fragments, Some(&prev_texts));
+            .set_text_fragments(&results_text_fragments, Some(&prev_texts));
         drop(prev_texts);
         drop(previous_artifact);
         if had_column_fragments
@@ -4070,14 +4218,14 @@ impl App {
             if !display_chunks.is_empty() {
                 self.glyph_cache.prepaint_display_chunks(
                     &display_chunks,
-                    &self.font_data,
+                    self.font_data.as_ref().expect("GPU font data"),
                     &self.font,
                     Duration::from_micros(1_500),
                 );
             }
         }
 
-        let device_handle = &self.render_cx.devices[dev_id];
+        let device_handle = &self.render_cx.as_ref().expect("GPU context").devices[dev_id];
         if self.gpu_filter_pipelines.is_none() {
             self.gpu_filter_pipelines = Some(crate::gpu_filter::GpuFilterPipelines::new(
                 &device_handle.device,
@@ -4116,7 +4264,7 @@ impl App {
                                 .get(idx)
                                 .copied()
                                 .flatten()?;
-                            let style = style_overrides.get(&idx).unwrap_or(&node.style);
+                            let style = style_overrides.get(&idx).unwrap_or(node.style.as_style());
                             Some((idx, rect, &node.kind, style))
                         })
                         .collect()
@@ -4145,7 +4293,7 @@ impl App {
                 for nodes in &layer_nodes {
                     recordings.push(render_gpu::record_layer_scene(
                         nodes,
-                        &self.font_data,
+                        self.font_data.as_ref().expect("GPU font data"),
                         &self.font,
                         &self.text_input_values,
                         self.focused_index,
@@ -4212,7 +4360,7 @@ impl App {
             return;
         };
 
-        let device_handle = &self.render_cx.devices[dev_id];
+        let device_handle = &self.render_cx.as_ref().expect("GPU context").devices[dev_id];
         let mut presented = false;
         if let Some(renderer) = self.renderers.get_mut(dev_id).and_then(|r| r.as_mut()) {
             let render_result = renderer.render_to_texture(
@@ -4312,8 +4460,9 @@ impl App {
         }
 
         if let GpuState::Active { surface, .. } = &mut self.gpu_state {
-            self.render_cx
-                .resize_surface(surface, size.width, size.height);
+            if let Some(render_cx) = self.render_cx.as_mut() {
+                render_cx.resize_surface(surface, size.width, size.height);
+            }
         }
         self.needs_layout = true;
     }
@@ -4526,7 +4675,7 @@ impl App {
                 scaled_slot.push(None);
                 continue;
             };
-            let base = style_overrides.get(&idx).unwrap_or(&node.style);
+            let base = style_overrides.get(&idx).unwrap_or(node.style.as_style());
             if scale_pixels && cpu_paint_style_needs_scale(&node.kind, base) {
                 let mut s = base.clone();
                 s.font_size *= scale;
@@ -4558,7 +4707,9 @@ impl App {
                         .copied()
                         .flatten()
                         .and_then(|slot| scaled_styles.get(slot))
-                        .unwrap_or_else(|| style_overrides.get(&idx).unwrap_or(&node.style));
+                        .unwrap_or_else(|| {
+                            style_overrides.get(&idx).unwrap_or(node.style.as_style())
+                        });
                     Some((idx, scaled_rect, &node.kind, style))
                 })
                 .collect();
@@ -4959,10 +5110,14 @@ impl App {
             if !self.first_frame_presented {
                 self.first_frame_presented = true;
                 eprintln!("[W3C OS] first frame presented");
+                self.dump_retained_memory();
             }
         }
         #[cfg(feature = "cpu-render")]
         if dump_exit {
+            if crate::perf::enabled() {
+                eprintln!("W3COS_PERF_SUMMARY {}", crate::perf::summary_json());
+            }
             std::thread::sleep(Duration::from_millis(200));
             std::process::exit(0);
         }
@@ -5394,8 +5549,8 @@ impl App {
         let Some(hit) = self.hit_nodes.iter().find(|hit| hit.index == idx) else {
             return idx;
         };
-        if let EventAction::NativeHost { id, .. } = hit.on_click {
-            return self.native_host_index(id).unwrap_or(idx);
+        if let EventAction::NativeHost { id, .. } = self.action_at(hit.index) {
+            return self.native_host_index(*id).unwrap_or(idx);
         }
         if !hit.is_focusable {
             return idx;
@@ -6465,7 +6620,7 @@ impl App {
             // click activation or focus. Keep their host box in hit testing so
             // ancestors do not accidentally activate, but stop here before
             // dispatching the DOM click chain.
-            if dom_host_disabled(&hit.on_click) {
+            if dom_host_disabled(self.action_at(hit.index)) {
                 crate::uitest::set_click_trace(format!(
                     "disabled control index={idx} chain={:?}",
                     self.native_host_chain(idx)
@@ -6488,7 +6643,7 @@ impl App {
                 return;
             }
             if kind_is_button {
-                let action = hit.on_click.clone();
+                let action = self.action_at(hit.index).clone();
                 let mut draft = state::with_shell_win_draft(
                     &self.root,
                     idx,
@@ -6543,7 +6698,7 @@ impl App {
                 self.repaint_after_interaction();
                 return;
             }
-            let action = hit.on_click.clone();
+            let action = self.action_at(hit.index).clone();
             let draft = state::with_shell_win_draft(
                 &self.root,
                 idx,
@@ -6718,7 +6873,12 @@ impl App {
         self.hit_nodes
             .iter()
             .rev()
-            .find(|hit| matches!(hit.on_click, EventAction::NativeHost { id, .. } if id == host_id))
+            .find(|hit| {
+                matches!(
+                    self.action_at(hit.index),
+                    EventAction::NativeHost { id, .. } if *id == host_id
+                )
+            })
             .map(|hit| hit.index)
             .or_else(|| {
                 self.flat_actions.iter().rposition(
@@ -7130,13 +7290,19 @@ impl App {
 
         self.scale_factor = window.scale_factor();
         let size = window_backing_size(&window);
+        self.ensure_gpu_runtime();
 
-        let surface = match pollster::block_on(self.render_cx.create_surface(
-            window.clone(),
-            size.width.max(1),
-            size.height.max(1),
-            wgpu::PresentMode::AutoVsync,
-        )) {
+        let surface = match pollster::block_on(
+            self.render_cx
+                .as_mut()
+                .expect("GPU context")
+                .create_surface(
+                    window.clone(),
+                    size.width.max(1),
+                    size.height.max(1),
+                    wgpu::PresentMode::AutoVsync,
+                ),
+        ) {
             Ok(surface) => surface,
             Err(error) => {
                 eprintln!("[W3C OS] GPU surface initialization failed: {error}");
@@ -7148,7 +7314,7 @@ impl App {
             self.renderers.push(None);
         }
         if self.renderers[surface.dev_id].is_none() {
-            let dev = &self.render_cx.devices[surface.dev_id];
+            let dev = &self.render_cx.as_ref().expect("GPU context").devices[surface.dev_id];
             let downlevel = dev.adapter().get_downlevel_capabilities();
             if !downlevel
                 .flags
@@ -7384,6 +7550,7 @@ fn paint_nodes_as_flat<'a>(
             sticky_counter_signal: node.sticky_counter_signal,
             parent: node.parent,
             subtree_end: 0,
+            source_run: node.text_source_run(),
         })
         .collect();
     // Paint-only filtering does not keep preorder ranges; scans stay
@@ -7405,25 +7572,28 @@ fn retained_layout_excludes_video_controls_paint_children() {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         },
         PaintNode {
             kind: ComponentKind::Box,
-            style: ({
+            style: {
                 let mut __style = Style::default();
                 __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
                     [("--w3cos-internal-video-controls".into(), "no-source".into())],
                 )));
                 __style
-            })
+            }
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         },
         PaintNode {
             kind: ComponentKind::Box,
             style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         },
     ];
     let rect = LayoutRect {
@@ -7465,7 +7635,7 @@ impl PaintNodeView for layout::FlatNodeInfo<'_> {
 
 impl PaintNodeView for PaintNode {
     fn paint_style(&self) -> &w3cos_std::style::Style {
-        &self.style
+        self.style.as_style()
     }
 
     fn paint_parent(&self) -> Option<usize> {
@@ -8494,10 +8664,7 @@ mod cpu_present_swizzle_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: false,
-            on_click: w3cos_std::component::EventAction::Invoke {
-                code: 57,
-                input_placeholder: String::new(),
-            },
+            is_native_host: false,
         };
         let confirm = super::HitNode {
             is_focusable: true,
@@ -9191,11 +9358,13 @@ impl ApplicationHandler for App {
                             ref mut surface, ..
                         } = self.gpu_state
                         {
-                            self.render_cx.resize_surface(
-                                surface,
-                                surface_size.width,
-                                surface_size.height,
-                            );
+                            if let Some(render_cx) = self.render_cx.as_mut() {
+                                render_cx.resize_surface(
+                                    surface,
+                                    surface_size.width,
+                                    surface_size.height,
+                                );
+                            }
                         }
                     }
                 }
@@ -10078,7 +10247,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
             HitNode {
                 rect: button_rect,
@@ -10086,7 +10255,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: false,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
             HitNode {
                 rect: button_rect,
@@ -10094,7 +10263,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
         ];
         let grid = SpatialGrid::build(&targets, 375.0, 812.0);
@@ -10128,7 +10297,7 @@ mod scroll_physics_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: true,
-            on_click: EventAction::None,
+            is_native_host: false,
         }];
         let parents = [None; 4];
         // The button is clipped by node 2, which is itself inside scroll host 1.
@@ -10160,7 +10329,7 @@ mod scroll_physics_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: false,
-            on_click: EventAction::None,
+            is_native_host: false,
         };
         let button = HitNode {
             rect,
@@ -10168,7 +10337,7 @@ mod scroll_physics_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: true,
-            on_click: EventAction::None,
+            is_native_host: false,
         };
         let paint_z = [0; 9];
 
@@ -10190,7 +10359,7 @@ mod scroll_physics_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: true,
-            on_click: EventAction::None,
+            is_native_host: false,
         };
         let mut artifact = PaintArtifact::default();
         artifact.column_fragments = vec![
@@ -10234,17 +10403,7 @@ mod scroll_physics_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: true,
-            on_click: EventAction::NativeHost {
-                id: 42,
-                click: false,
-                scroll: false,
-                input: false,
-                focus: false,
-                keyboard: false,
-                submit: false,
-                pointer: true,
-                wheel: false,
-            },
+            is_native_host: true,
         };
         let lowered_button = HitNode {
             rect,
@@ -10252,7 +10411,7 @@ mod scroll_physics_tests {
             is_interactive: true,
             is_host_target: true,
             is_focusable: true,
-            on_click: EventAction::None,
+            is_native_host: false,
         };
         let paint_z = [0, 0, 0, 0, 10];
 
@@ -10277,7 +10436,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
             HitNode {
                 rect,
@@ -10285,7 +10444,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: false,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
         ];
         let grid = SpatialGrid::build(&targets, 375.0, 812.0);
@@ -10309,17 +10468,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::NativeHost {
-                    id: 42,
-                    click: false,
-                    scroll: false,
-                    input: false,
-                    focus: false,
-                    keyboard: false,
-                    submit: false,
-                    pointer: true,
-                    wheel: false,
-                },
+                is_native_host: true,
             },
             HitNode {
                 rect,
@@ -10327,7 +10476,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
         ];
         let grid = SpatialGrid::build(&targets, 375.0, 812.0);
@@ -10353,7 +10502,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
             HitNode {
                 rect,
@@ -10361,7 +10510,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
         ];
         let grid = SpatialGrid::build(&targets, 375.0, 812.0);
@@ -10385,7 +10534,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
             HitNode {
                 rect,
@@ -10393,7 +10542,7 @@ mod scroll_physics_tests {
                 is_interactive: true,
                 is_host_target: true,
                 is_focusable: true,
-                on_click: EventAction::None,
+                is_native_host: false,
             },
         ];
         let parents = [None, None, None, Some(1), Some(3)];

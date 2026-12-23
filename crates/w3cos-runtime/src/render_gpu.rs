@@ -439,7 +439,7 @@ pub(crate) fn make_owned_font_data(
     FontData::new(Blob::new(font_bytes), index)
 }
 
-fn make_custom_font_data(font_bytes: Arc<Vec<u8>>) -> FontData {
+fn make_custom_font_data(font_bytes: Arc<dyn AsRef<[u8]> + Send + Sync>) -> FontData {
     make_owned_font_data(font_bytes, 0)
 }
 

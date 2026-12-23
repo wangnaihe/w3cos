@@ -130,6 +130,13 @@ pub fn construct(class_value: &Value, args: Vec<Value>) -> Value {
 
 /// `new X(...)` with borrowed arguments. The fast hook sees the slice; the
 /// ordinary path copies only when it has to call a host constructor.
+/// Construct on a borrowed argument slice, as a completion: the catch_unwind
+/// closure lives here once instead of at every generated construct site.
+#[inline(never)]
+pub fn construct_slice_completion(class_value: &Value, args: &[Value]) -> crate::Completion {
+    crate::catch_js(|| construct_slice(class_value, args))
+}
+
 pub fn construct_slice(class_value: &Value, args: &[Value]) -> Value {
     if let Some(hook) = FAST_CONSTRUCT.get()
         && let Some(value) = hook(class_value, args)
@@ -247,6 +254,7 @@ fn queue_class_initializer(this: &Value, brand: u64, class: Value, initializer: 
         let mut object = object.borrow_mut();
         object
             .ensure_rare()
+            .cold_mut()
             .pending_class_initializers
             .push((brand, class, initializer));
         object.refresh_heap_accounting();
@@ -259,9 +267,12 @@ fn run_pending_class_initializer(this: &Value) {
             .borrow_mut()
             .rare
             .as_mut()
-            .and_then(|rare| rare.pending_class_initializers.pop())
+            .and_then(|rare| rare.cold.as_mut()?.pending_class_initializers.pop())
     });
     if let Some((brand, class, initializer)) = pending {
+        if let Some(object) = this.as_object() {
+            object.borrow_mut().release_construction_state();
+        }
         install_private_brand(this, brand);
         if !initializer.is_undefined() {
             initializer.call(this.clone(), vec![class]);
@@ -272,7 +283,7 @@ fn run_pending_class_initializer(this: &Value) {
 fn install_private_brand(receiver: &Value, brand: u64) {
     if let Some(object) = receiver.as_object() {
         let mut object = object.borrow_mut();
-        object.ensure_rare().private_brands.insert(brand);
+        object.add_private_brand(brand);
         object.refresh_heap_accounting();
     }
 }
@@ -292,13 +303,9 @@ fn require_private_brand(receiver: &Value, brand: &Value, name: &str) -> u64 {
     let Some(brand_id) = brand_id(brand) else {
         private_brand_error(name)
     };
-    let has_brand = receiver.as_object().is_some_and(|object| {
-        object
-            .borrow()
-            .rare
-            .as_ref()
-            .is_some_and(|rare| rare.private_brands.contains(&brand_id))
-    });
+    let has_brand = receiver
+        .as_object()
+        .is_some_and(|object| object.borrow().has_private_brand(brand_id));
     if !has_brand {
         private_brand_error(name);
     }
@@ -442,13 +449,9 @@ pub fn has_private(receiver: &Value, brand: &Value) -> bool {
     let Some(brand_id) = brand_id(brand) else {
         return false;
     };
-    receiver.as_object().is_some_and(|object| {
-        object
-            .borrow()
-            .rare
-            .as_ref()
-            .is_some_and(|rare| rare.private_brands.contains(&brand_id))
-    })
+    receiver
+        .as_object()
+        .is_some_and(|object| object.borrow().has_private_brand(brand_id))
 }
 
 /// `super.method(...)` in an instance method: look up `name` on the parent

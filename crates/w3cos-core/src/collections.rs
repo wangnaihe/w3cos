@@ -33,7 +33,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::Value;
+use crate::{Immediate, Value};
 
 /// Hidden own property holding a Map instance's registry id.
 const MAP_STATE_KEY: &str = "__w3cos_map_id";
@@ -42,28 +42,467 @@ const SET_STATE_KEY: &str = "__w3cos_set_id";
 
 #[derive(Clone)]
 struct MapEntry {
-    key: Value,
+    /// None marks a tombstone (eliminates a separate bool + 7B padding).
+    key: Option<Value>,
     value: Value,
-    active: bool,
 }
 
 #[derive(Clone)]
 struct SetEntry {
-    value: Value,
-    active: bool,
+    /// None marks a tombstone (eliminates a separate bool + 7B padding).
+    value: Option<Value>,
+}
+
+const _: () = assert!(std::mem::size_of::<MapEntry>() == 32);
+const _: () = assert!(std::mem::size_of::<SetEntry>() == 16);
+
+/// Map/Set stores retain tombstones so live iterators keep a stable cursor
+/// across deletion, clear, and delete-then-reinsert operations.
+
+/// main: `Value::Imm` owns no reference count (Immediate is Copy, page-arena
+/// slots are bump allocated), so converting an immediate is a plain copy.
+trait TryIntoImm {
+    fn try_into_imm(self) -> Result<Immediate, Value>;
+}
+
+impl TryIntoImm for Value {
+    #[inline]
+    fn try_into_imm(self) -> Result<Immediate, Value> {
+        match self {
+            Value::Imm(imm) => Ok(imm),
+            other => Err(other),
+        }
+    }
+}
+
+/// Compare a compact `Immediate` against a `Value` by SameValueZero without
+/// refcount churn.
+#[inline]
+fn imm_same_value_zero(imm: Immediate, other: &Value) -> bool {
+    let borrowed = std::mem::ManuallyDrop::new(Value::Imm(imm));
+    borrowed.same_value_zero(other)
 }
 
 /// Map/Set stores retain tombstones so live iterators keep a stable cursor
 /// across deletion, clear, and delete-then-reinsert operations.
-type MapEntries = Vec<MapEntry>;
-type SetValues = Vec<SetEntry>;
+///
+/// Starts in compact mode (`(Immediate, Immediate)` = 16B per entry for Map,
+/// `Immediate` = 8B per entry for Set — half the size of wide `Value` slots)
+/// and widens lazily on the first non-immediate key or value.
+enum MapEntries {
+    Compact(Vec<(Immediate, Immediate)>),
+    Wide(Vec<MapEntry>),
+}
+
+impl Default for MapEntries {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MapEntries {
+    fn drop(&mut self) {
+        if let Self::Compact(entries) = self {
+            for (k, v) in entries.drain(..) {
+                if !k.is_tombstone() {
+                    drop(Value::Imm(k));
+                    drop(Value::Imm(v));
+                }
+            }
+        }
+    }
+}
+
+impl MapEntries {
+    fn new() -> Self {
+        Self::Compact(Vec::new())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Compact(v) => v.len(),
+            Self::Wide(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_live(&self, index: usize) -> bool {
+        match self {
+            Self::Compact(v) => !v[index].0.is_tombstone(),
+            Self::Wide(v) => v[index].key.is_some(),
+        }
+    }
+
+    fn active_count(&self, start: usize) -> usize {
+        match self {
+            Self::Compact(v) => v
+                .iter()
+                .skip(start)
+                .filter(|(k, _)| !k.is_tombstone())
+                .count(),
+            Self::Wide(v) => v.iter().skip(start).filter(|e| e.key.is_some()).count(),
+        }
+    }
+
+    fn get_pair(&self, index: usize) -> Option<(Value, Value)> {
+        match self {
+            Self::Compact(v) => {
+                let (k, val) = *v.get(index)?;
+                if k.is_tombstone() {
+                    return None;
+                }
+                Some((Value::Imm(k), Value::Imm(val)))
+            }
+            Self::Wide(v) => {
+                let e = v.get(index)?;
+                Some((e.key.as_ref()?.clone(), e.value.clone()))
+            }
+        }
+    }
+
+    fn get_value(&self, index: usize) -> Value {
+        match self {
+            Self::Compact(v) => Value::Imm(v[index].1),
+            Self::Wide(v) => v[index].value.clone(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen(&mut self) {
+        let compact = match self {
+            Self::Compact(v) => std::mem::take(v),
+            Self::Wide(_) => return,
+        };
+        let mut wide = Vec::with_capacity(compact.len());
+        for (k, v) in compact {
+            if k.is_tombstone() {
+                wide.push(MapEntry {
+                    key: None,
+                    value: Value::Undefined,
+                });
+            } else {
+                wide.push(MapEntry {
+                    key: Some(Value::Imm(k)),
+                    value: Value::Imm(v),
+                });
+            }
+        }
+        *self = Self::Wide(wide);
+    }
+
+    fn set_at(&mut self, index: usize, value: Value) {
+        match self {
+            Self::Compact(v) => match value.try_into_imm() {
+                Ok(imm) => {
+                    let old = std::mem::replace(&mut v[index].1, imm);
+                    drop(Value::Imm(old));
+                }
+                Err(value) => {
+                    self.widen();
+                    let Self::Wide(w) = self else { unreachable!() };
+                    w[index].value = value;
+                }
+            },
+            Self::Wide(v) => v[index].value = value,
+        }
+    }
+
+    fn push_entry(&mut self, key: Value, value: Value) {
+        match self {
+            Self::Compact(v) => match key.try_into_imm() {
+                Ok(k) => match value.try_into_imm() {
+                    Ok(val) => push_compact(v, (k, val)),
+                    Err(value) => {
+                        self.widen();
+                        let Self::Wide(w) = self else { unreachable!() };
+                        push_compact(
+                            w,
+                            MapEntry {
+                                key: Some(Value::Imm(k)),
+                                value,
+                            },
+                        );
+                    }
+                },
+                Err(key) => {
+                    self.widen();
+                    let Self::Wide(w) = self else { unreachable!() };
+                    push_compact(
+                        w,
+                        MapEntry {
+                            key: Some(key),
+                            value,
+                        },
+                    );
+                }
+            },
+            Self::Wide(v) => push_compact(
+                v,
+                MapEntry {
+                    key: Some(key),
+                    value,
+                },
+            ),
+        }
+    }
+
+    fn delete_at(&mut self, index: usize, can_compact: bool) -> (Option<Value>, Value) {
+        match self {
+            Self::Compact(v) => {
+                let (old_k, old_v) =
+                    std::mem::replace(&mut v[index], (Immediate::TOMBSTONE, Immediate::UNDEFINED));
+                let out = (Some(Value::Imm(old_k)), Value::Imm(old_v));
+                if can_compact && v.len() >= 8 {
+                    let active = v.iter().filter(|(k, _)| !k.is_tombstone()).count();
+                    if active * 2 <= v.len() {
+                        v.retain(|(k, _)| !k.is_tombstone());
+                        if v.capacity() > v.len().saturating_mul(4) && v.capacity() > 16 {
+                            let target = v.len().max(4);
+                            v.shrink_to(target);
+                        }
+                    }
+                }
+                out
+            }
+            Self::Wide(v) => {
+                let old_k = v[index].key.take();
+                let old_v = std::mem::replace(&mut v[index].value, Value::Undefined);
+                if can_compact && v.len() >= 8 {
+                    let active = v.iter().filter(|e| e.key.is_some()).count();
+                    if active * 2 <= v.len() {
+                        v.retain(|e| e.key.is_some());
+                        if v.capacity() > v.len().saturating_mul(4) && v.capacity() > 16 {
+                            let target = v.len().max(4);
+                            v.shrink_to(target);
+                        }
+                    }
+                }
+                (old_k, old_v)
+            }
+        }
+    }
+
+    fn tombstone_all(&mut self) -> Vec<MapEntry> {
+        let mut out = Vec::new();
+        match self {
+            Self::Compact(v) => {
+                for slot in v.iter_mut() {
+                    if !slot.0.is_tombstone() {
+                        let (k, val) =
+                            std::mem::replace(slot, (Immediate::TOMBSTONE, Immediate::UNDEFINED));
+                        out.push(MapEntry {
+                            key: Some(Value::Imm(k)),
+                            value: Value::Imm(val),
+                        });
+                    }
+                }
+            }
+            Self::Wide(v) => {
+                for entry in v.iter_mut() {
+                    if let Some(key) = entry.key.take() {
+                        let value = std::mem::replace(&mut entry.value, Value::Undefined);
+                        out.push(MapEntry {
+                            key: Some(key),
+                            value,
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn snapshot_live_pairs(&self) -> Vec<(Value, Value)> {
+        match self {
+            Self::Compact(v) => v
+                .iter()
+                .filter(|(k, _)| !k.is_tombstone())
+                .map(|(k, val)| (Value::Imm(*k), Value::Imm(*val)))
+                .collect(),
+            Self::Wide(v) => v
+                .iter()
+                .filter_map(|e| Some((e.key.as_ref()?.clone(), e.value.clone())))
+                .collect(),
+        }
+    }
+}
+
+enum SetValues {
+    Compact(Vec<Immediate>),
+    Wide(Vec<SetEntry>),
+}
+
+impl Default for SetValues {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SetValues {
+    fn drop(&mut self) {
+        if let Self::Compact(values) = self {
+            for v in values.drain(..) {
+                if !v.is_tombstone() {
+                    drop(Value::Imm(v));
+                }
+            }
+        }
+    }
+}
+
+impl SetValues {
+    fn new() -> Self {
+        Self::Compact(Vec::new())
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Compact(v) => v.len(),
+            Self::Wide(v) => v.len(),
+        }
+    }
+
+    #[inline]
+    fn is_live(&self, index: usize) -> bool {
+        match self {
+            Self::Compact(v) => !v[index].is_tombstone(),
+            Self::Wide(v) => v[index].value.is_some(),
+        }
+    }
+
+    fn active_count(&self, start: usize) -> usize {
+        match self {
+            Self::Compact(v) => v.iter().skip(start).filter(|x| !x.is_tombstone()).count(),
+            Self::Wide(v) => v.iter().skip(start).filter(|e| e.value.is_some()).count(),
+        }
+    }
+
+    fn get_value(&self, index: usize) -> Option<Value> {
+        match self {
+            Self::Compact(v) => {
+                let val = *v.get(index)?;
+                if val.is_tombstone() {
+                    return None;
+                }
+                Some(Value::Imm(val))
+            }
+            Self::Wide(v) => v.get(index)?.value.clone(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn widen(&mut self) {
+        let compact = match self {
+            Self::Compact(v) => std::mem::take(v),
+            Self::Wide(_) => return,
+        };
+        let mut wide = Vec::with_capacity(compact.len());
+        for val in compact {
+            if val.is_tombstone() {
+                wide.push(SetEntry { value: None });
+            } else {
+                wide.push(SetEntry {
+                    value: Some(Value::Imm(val)),
+                });
+            }
+        }
+        *self = Self::Wide(wide);
+    }
+
+    fn push_value(&mut self, item: Value) {
+        match self {
+            Self::Compact(v) => match item.try_into_imm() {
+                Ok(imm) => push_compact(v, imm),
+                Err(item) => {
+                    self.widen();
+                    let Self::Wide(w) = self else { unreachable!() };
+                    push_compact(w, SetEntry { value: Some(item) });
+                }
+            },
+            Self::Wide(v) => push_compact(v, SetEntry { value: Some(item) }),
+        }
+    }
+
+    fn delete_at(&mut self, index: usize, can_compact: bool) -> Option<Value> {
+        match self {
+            Self::Compact(v) => {
+                let old = std::mem::replace(&mut v[index], Immediate::TOMBSTONE);
+                let out = Some(Value::Imm(old));
+                if can_compact && v.len() >= 8 {
+                    let active = v.iter().filter(|x| !x.is_tombstone()).count();
+                    if active * 2 <= v.len() {
+                        v.retain(|x| !x.is_tombstone());
+                        if v.capacity() > v.len().saturating_mul(4) && v.capacity() > 16 {
+                            let target = v.len().max(4);
+                            v.shrink_to(target);
+                        }
+                    }
+                }
+                out
+            }
+            Self::Wide(v) => {
+                let old = v[index].value.take();
+                if can_compact && v.len() >= 8 {
+                    let active = v.iter().filter(|e| e.value.is_some()).count();
+                    if active * 2 <= v.len() {
+                        v.retain(|e| e.value.is_some());
+                        if v.capacity() > v.len().saturating_mul(4) && v.capacity() > 16 {
+                            let target = v.len().max(4);
+                            v.shrink_to(target);
+                        }
+                    }
+                }
+                old
+            }
+        }
+    }
+
+    fn tombstone_all(&mut self) -> Vec<SetEntry> {
+        let mut out = Vec::new();
+        match self {
+            Self::Compact(v) => {
+                for slot in v.iter_mut() {
+                    if !slot.is_tombstone() {
+                        let val = std::mem::replace(slot, Immediate::TOMBSTONE);
+                        out.push(SetEntry {
+                            value: Some(Value::Imm(val)),
+                        });
+                    }
+                }
+            }
+            Self::Wide(v) => {
+                for entry in v.iter_mut() {
+                    if let Some(value) = entry.value.take() {
+                        out.push(SetEntry { value: Some(value) });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn snapshot_live_values(&self) -> Vec<Value> {
+        match self {
+            Self::Compact(v) => v
+                .iter()
+                .filter(|x| !x.is_tombstone())
+                .map(|x| Value::Imm(*x))
+                .collect(),
+            Self::Wide(v) => v.iter().filter_map(|e| e.value.clone()).collect(),
+        }
+    }
+}
 
 thread_local! {
     /// Map registries keyed by the id stored under [`MAP_STATE_KEY`].
     static MAP_STATES: RefCell<HashMap<u64, Rc<RefCell<MapEntries>>>> =
-        RefCell::new(HashMap::new());
+        RefCell::new(HashMap::default());
     static SET_STATES: RefCell<HashMap<u64, Rc<RefCell<SetValues>>>> =
-        RefCell::new(HashMap::new());
+        RefCell::new(HashMap::default());
     static NEXT_COLLECTION_ID: Cell<u64> = const { Cell::new(1) };
     /// Class-value singletons (built once per thread so prototype identity —
     /// and therefore `instanceof` — is stable across references).
@@ -113,31 +552,51 @@ fn set_state_of(value: &Value) -> Option<Rc<RefCell<SetValues>>> {
 
 /// Index of `key` in a Map store, by SameValueZero.
 fn find_index(entries: &MapEntries, key: &Value) -> Option<usize> {
-    entries
-        .iter()
-        .position(|entry| entry.active && entry.key.same_value_zero(key))
+    match entries {
+        MapEntries::Compact(v) => v
+            .iter()
+            .position(|(k, _)| !k.is_tombstone() && imm_same_value_zero(*k, key)),
+        MapEntries::Wide(v) => v
+            .iter()
+            .position(|entry| entry.key.as_ref().is_some_and(|k| k.same_value_zero(key))),
+    }
 }
 
 /// Index of `item` in a Set store, by SameValueZero.
 fn set_index(values: &SetValues, item: &Value) -> Option<usize> {
-    values
-        .iter()
-        .position(|entry| entry.active && entry.value.same_value_zero(item))
+    match values {
+        SetValues::Compact(v) => v
+            .iter()
+            .position(|val| !val.is_tombstone() && imm_same_value_zero(*val, item)),
+        SetValues::Wide(v) => v.iter().position(|entry| {
+            entry
+                .value
+                .as_ref()
+                .is_some_and(|v| v.same_value_zero(item))
+        }),
+    }
 }
 
 // ── Map ──────────────────────────────────────────────────────────────────
 
 /// `Map.prototype.set` core: overwrite in place (position unchanged) or
 /// append (insertion order preserved).
+#[inline]
+fn push_compact<T>(vec: &mut Vec<T>, item: T) {
+    let len = vec.len();
+    let cap = vec.capacity();
+    if len == cap {
+        let extra = if cap < 4 { 1 } else { (cap >> 1).max(1) };
+        vec.reserve_exact(extra);
+    }
+    vec.push(item);
+}
+
 fn map_set(entries: &Rc<RefCell<MapEntries>>, key: Value, value: Value) {
     let mut entries = entries.borrow_mut();
     match find_index(&entries, &key) {
-        Some(index) => entries[index].value = value,
-        None => entries.push(MapEntry {
-            key,
-            value,
-            active: true,
-        }),
+        Some(index) => entries.set_at(index, value),
+        None => entries.push_entry(key, value),
     }
 }
 
@@ -163,13 +622,11 @@ fn map_instance(args: &[Value], proto: &Value) -> Value {
 /// tolerated as empty (JS would throw a TypeError; the runtime stays total).
 fn seed_map(entries: &Rc<RefCell<MapEntries>>, seed: &Value) {
     if let Some(other) = map_state_of(seed) {
-        let copied = other
-            .borrow()
-            .iter()
-            .filter(|entry| entry.active)
-            .cloned()
-            .collect::<MapEntries>();
-        entries.borrow_mut().extend(copied);
+        let copied = other.borrow().snapshot_live_pairs();
+        let mut dst = entries.borrow_mut();
+        for (k, v) in copied {
+            dst.push_entry(k, v);
+        }
         return;
     }
     for pair in seed.iter() {
@@ -193,7 +650,7 @@ fn map_proto_get(this: Value, args: Vec<Value>) -> Value {
     let key = args.first().cloned().unwrap_or(Value::Undefined);
     let entries = entries.borrow();
     find_index(&entries, &key)
-        .map(|index| entries[index].value.clone())
+        .map(|index| entries.get_value(index))
         .unwrap_or(Value::Undefined)
 }
 
@@ -220,20 +677,28 @@ fn map_proto_delete(this: Value, args: Vec<Value>) -> Value {
         return Value::Bool(false);
     };
     let key = args.first().cloned().unwrap_or(Value::Undefined);
-    let mut entries = entries.borrow_mut();
-    match find_index(&entries, &key) {
-        Some(index) => {
-            entries[index].active = false;
-            Value::Bool(true)
+    // Drop evicted values outside the borrow so nested destructors stay reentrancy-safe.
+    let evicted = {
+        let mut borrowed = entries.borrow_mut();
+        match find_index(&borrowed, &key) {
+            Some(index) => Some(borrowed.delete_at(index, Rc::strong_count(&entries) == 2)),
+            None => None,
         }
-        None => Value::Bool(false),
-    }
+    };
+    Value::Bool(evicted.is_some())
 }
 
 fn map_proto_clear(this: Value, _args: Vec<Value>) -> Value {
     if let Some(entries) = map_state_of(&this) {
-        for entry in entries.borrow_mut().iter_mut() {
-            entry.active = false;
+        if Rc::strong_count(&entries) == 2 {
+            let dropped = {
+                let mut borrowed = entries.borrow_mut();
+                std::mem::take(&mut *borrowed)
+            };
+            drop(dropped);
+        } else {
+            let dropped = entries.borrow_mut().tombstone_all();
+            drop(dropped);
         }
     }
     Value::Undefined
@@ -248,12 +713,12 @@ fn map_proto_for_each(this: Value, args: Vec<Value>) -> Value {
     loop {
         let next = {
             let entries = entries.borrow();
-            while index < entries.len() && !entries[index].active {
+            while index < entries.len() && !entries.is_live(index) {
                 index += 1;
             }
-            entries.get(index).map(|entry| {
+            entries.get_pair(index).map(|pair| {
                 index += 1;
-                (entry.key.clone(), entry.value.clone())
+                pair
             })
         };
         let Some((key, value)) = next else { break };
@@ -269,9 +734,9 @@ fn map_proto_entries(this: Value, _args: Vec<Value>) -> Value {
     Value::array(
         entries
             .borrow()
-            .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| Value::array(vec![entry.key.clone(), entry.value.clone()]))
+            .snapshot_live_pairs()
+            .into_iter()
+            .map(|(key, value)| Value::array(vec![key, value]))
             .collect(),
     )
 }
@@ -283,9 +748,9 @@ fn map_proto_keys(this: Value, _args: Vec<Value>) -> Value {
     Value::array(
         entries
             .borrow()
-            .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| entry.key.clone())
+            .snapshot_live_pairs()
+            .into_iter()
+            .map(|(key, _)| key)
             .collect(),
     )
 }
@@ -297,18 +762,16 @@ fn map_proto_values(this: Value, _args: Vec<Value>) -> Value {
     Value::array(
         entries
             .borrow()
-            .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| entry.value.clone())
+            .snapshot_live_pairs()
+            .into_iter()
+            .map(|(_, value)| value)
             .collect(),
     )
 }
 
 fn map_proto_size(this: Value, _args: Vec<Value>) -> Value {
     map_state_of(&this)
-        .map(|entries| {
-            Value::Number(entries.borrow().iter().filter(|entry| entry.active).count() as f64)
-        })
+        .map(|entries| Value::Number(entries.borrow().active_count(0) as f64))
         .unwrap_or(Value::Undefined)
 }
 
@@ -318,10 +781,7 @@ fn map_proto_size(this: Value, _args: Vec<Value>) -> Value {
 fn set_add(values: &Rc<RefCell<SetValues>>, item: Value) {
     let mut values = values.borrow_mut();
     if set_index(&values, &item).is_none() {
-        values.push(SetEntry {
-            value: item,
-            active: true,
-        });
+        values.push_value(item);
     }
 }
 
@@ -340,13 +800,11 @@ fn set_instance(args: &[Value], proto: &Value) -> Value {
         Some(seed) => {
             if let Some(other) = set_state_of(seed) {
                 // `new Set(other)` copies the other set's values.
-                let copied = other
-                    .borrow()
-                    .iter()
-                    .filter(|entry| entry.active)
-                    .cloned()
-                    .collect::<SetValues>();
-                values.borrow_mut().extend(copied);
+                let copied = other.borrow().snapshot_live_values();
+                let mut dst = values.borrow_mut();
+                for v in copied {
+                    dst.push_value(v);
+                }
             } else {
                 for item in seed.iter() {
                     set_add(&values, item);
@@ -378,20 +836,27 @@ fn set_proto_delete(this: Value, args: Vec<Value>) -> Value {
         return Value::Bool(false);
     };
     let item = args.first().cloned().unwrap_or(Value::Undefined);
-    let mut values = values.borrow_mut();
-    match set_index(&values, &item) {
-        Some(index) => {
-            values[index].active = false;
-            Value::Bool(true)
+    let evicted = {
+        let mut borrowed = values.borrow_mut();
+        match set_index(&borrowed, &item) {
+            Some(index) => Some(borrowed.delete_at(index, Rc::strong_count(&values) == 2)),
+            None => None,
         }
-        None => Value::Bool(false),
-    }
+    };
+    Value::Bool(evicted.is_some())
 }
 
 fn set_proto_clear(this: Value, _args: Vec<Value>) -> Value {
     if let Some(values) = set_state_of(&this) {
-        for entry in values.borrow_mut().iter_mut() {
-            entry.active = false;
+        if Rc::strong_count(&values) == 2 {
+            let dropped = {
+                let mut borrowed = values.borrow_mut();
+                std::mem::take(&mut *borrowed)
+            };
+            drop(dropped);
+        } else {
+            let dropped = values.borrow_mut().tombstone_all();
+            drop(dropped);
         }
     }
     Value::Undefined
@@ -406,12 +871,12 @@ fn set_proto_for_each(this: Value, args: Vec<Value>) -> Value {
     loop {
         let next = {
             let values = values.borrow();
-            while index < values.len() && !values[index].active {
+            while index < values.len() && !values.is_live(index) {
                 index += 1;
             }
-            values.get(index).map(|entry| {
+            values.get_value(index).map(|val| {
                 index += 1;
-                entry.value.clone()
+                val
             })
         };
         let Some(value) = next else { break };
@@ -424,14 +889,7 @@ fn set_proto_values(this: Value, _args: Vec<Value>) -> Value {
     let Some(values) = set_state_of(&this) else {
         return Value::array(Vec::new());
     };
-    Value::array(
-        values
-            .borrow()
-            .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| entry.value.clone())
-            .collect(),
-    )
+    Value::array(values.borrow().snapshot_live_values())
 }
 
 fn set_proto_entries(this: Value, _args: Vec<Value>) -> Value {
@@ -441,18 +899,16 @@ fn set_proto_entries(this: Value, _args: Vec<Value>) -> Value {
     Value::array(
         values
             .borrow()
-            .iter()
-            .filter(|entry| entry.active)
-            .map(|entry| Value::array(vec![entry.value.clone(), entry.value.clone()]))
+            .snapshot_live_values()
+            .into_iter()
+            .map(|v| Value::array(vec![v.clone(), v]))
             .collect(),
     )
 }
 
 fn set_proto_size(this: Value, _args: Vec<Value>) -> Value {
     set_state_of(&this)
-        .map(|values| {
-            Value::Number(values.borrow().iter().filter(|entry| entry.active).count() as f64)
-        })
+        .map(|values| Value::Number(values.borrow().active_count(0) as f64))
         .unwrap_or(Value::Undefined)
 }
 
@@ -564,23 +1020,23 @@ pub fn is_typed_array(value: &Value) -> bool {
 fn next_map_entry(entries: &Rc<RefCell<MapEntries>>, index: &Cell<usize>) -> Option<Value> {
     let entries = entries.borrow();
     let mut cursor = index.get();
-    while cursor < entries.len() && !entries[cursor].active {
+    while cursor < entries.len() && !entries.is_live(cursor) {
         cursor += 1;
     }
-    let entry = entries.get(cursor)?;
+    let (key, value) = entries.get_pair(cursor)?;
     index.set(cursor + 1);
-    Some(Value::array(vec![entry.key.clone(), entry.value.clone()]))
+    Some(Value::array(vec![key, value]))
 }
 
 fn next_set_value(values: &Rc<RefCell<SetValues>>, index: &Cell<usize>) -> Option<Value> {
     let values = values.borrow();
     let mut cursor = index.get();
-    while cursor < values.len() && !values[cursor].active {
+    while cursor < values.len() && !values.is_live(cursor) {
         cursor += 1;
     }
-    let entry = values.get(cursor)?;
+    let val = values.get_value(cursor)?;
     index.set(cursor + 1);
-    Some(entry.value.clone())
+    Some(val)
 }
 
 /// Live iterator used by AOT and wrapped by the dynamic W3IR iterator protocol
@@ -614,13 +1070,7 @@ impl Iterator for LiveMapIterator {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self
-            .entries
-            .borrow()
-            .iter()
-            .skip(self.index.get())
-            .filter(|entry| entry.active)
-            .count();
+        let remaining = self.entries.borrow().active_count(self.index.get());
         (remaining, Some(remaining))
     }
 }
@@ -638,13 +1088,7 @@ impl Iterator for LiveSetIterator {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let remaining = self
-            .values
-            .borrow()
-            .iter()
-            .skip(self.index.get())
-            .filter(|entry| entry.active)
-            .count();
+        let remaining = self.values.borrow().active_count(self.index.get());
         (remaining, Some(remaining))
     }
 }
@@ -657,30 +1101,59 @@ pub enum CollectionSnapshot {
 pub fn collection_snapshot(value: &Value) -> Option<CollectionSnapshot> {
     if let Some(entries) = map_state_of(value) {
         return Some(CollectionSnapshot::Map(
-            entries
-                .borrow()
-                .iter()
-                .filter(|entry| entry.active)
-                .map(|entry| (entry.key.clone(), entry.value.clone()))
-                .collect(),
+            entries.borrow().snapshot_live_pairs(),
         ));
     }
-    set_state_of(value).map(|values| {
-        CollectionSnapshot::Set(
-            values
-                .borrow()
-                .iter()
-                .filter(|entry| entry.active)
-                .map(|entry| entry.value.clone())
-                .collect(),
-        )
-    })
+    set_state_of(value)
+        .map(|values| CollectionSnapshot::Set(values.borrow().snapshot_live_values()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::class::{construct, instance_of};
+
+    #[test]
+    fn map_and_set_delete_and_clear_release_values_immediately() {
+        let map = crate::class::construct(&map_class(), vec![]);
+        let marker = Rc::new(());
+        let weak = Rc::downgrade(&marker);
+        {
+            let m = Rc::clone(&marker);
+            let val = Value::Function(Rc::new(crate::FunctionData::new(move |_, _| {
+                let _ = &m;
+                Value::Undefined
+            })));
+            map.call_method("set", vec![Value::string("k"), val]);
+            assert_eq!(
+                map.call_method("delete", vec![Value::string("k")]),
+                Value::Bool(true)
+            );
+        }
+        drop(marker);
+        assert!(
+            weak.upgrade().is_none(),
+            "Map.delete must drop evicted value immediately"
+        );
+
+        let set = crate::class::construct(&set_class(), vec![]);
+        let marker2 = Rc::new(());
+        let weak2 = Rc::downgrade(&marker2);
+        {
+            let m = Rc::clone(&marker2);
+            let val = Value::Function(Rc::new(crate::FunctionData::new(move |_, _| {
+                let _ = &m;
+                Value::Undefined
+            })));
+            set.call_method("add", vec![val]);
+            set.call_method("clear", vec![]);
+        }
+        drop(marker2);
+        assert!(
+            weak2.upgrade().is_none(),
+            "Set.clear must drop evicted values immediately"
+        );
+    }
 
     fn new_map(args: Vec<Value>) -> Value {
         construct(&map_class(), args)
@@ -1210,5 +1683,53 @@ mod tests {
         assert_eq!(view.get_property("length").to_number(), 2.0);
         assert_eq!(view.get_property("0").to_number(), 7.0);
         assert_eq!(view.get_property("1").to_number(), 8.0);
+    }
+
+    #[test]
+    fn map_and_set_stay_compact_and_widen_lazily() {
+        let m = construct(&map_class(), Vec::new());
+        m.call_method("set", vec![Value::string("a"), Value::Number(1.0)]);
+        m.call_method("set", vec![Value::Number(-0.0), Value::Number(2.0)]);
+        m.call_method("set", vec![Value::Number(f64::NAN), Value::Number(3.0)]);
+        let state = map_state_of(&m).expect("map state");
+        assert!(matches!(*state.borrow(), MapEntries::Compact(_)));
+        assert_eq!(
+            m.call_method("get", vec![Value::Number(0.0)]).to_number(),
+            2.0
+        );
+        assert_eq!(
+            m.call_method("get", vec![Value::Number(f64::NAN)])
+                .to_number(),
+            3.0
+        );
+        m.call_method("delete", vec![Value::string("a")]);
+        assert_eq!(m.get_property("size").to_number(), 2.0);
+        // Widen lazily on a host Rc<String> value.
+        m.call_method(
+            "set",
+            vec![
+                Value::string("h"),
+                Value::String(crate::JsString::heap("wide")),
+            ],
+        );
+        assert!(matches!(*state.borrow(), MapEntries::Wide(_)));
+        assert_eq!(
+            m.call_method("get", vec![Value::string("h")])
+                .to_js_string(),
+            "wide"
+        );
+        assert_eq!(
+            m.call_method("get", vec![Value::Number(0.0)]).to_number(),
+            2.0
+        );
+
+        let s = construct(&set_class(), Vec::new());
+        s.call_method("add", vec![Value::string("x")]);
+        s.call_method("add", vec![Value::Number(42.0)]);
+        let s_state = set_state_of(&s).expect("set state");
+        assert!(matches!(*s_state.borrow(), SetValues::Compact(_)));
+        s.call_method("add", vec![Value::String(crate::JsString::heap("wide_s"))]);
+        assert!(matches!(*s_state.borrow(), SetValues::Wide(_)));
+        assert_eq!(s.get_property("size").to_number(), 3.0);
     }
 }

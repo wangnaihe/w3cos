@@ -11561,6 +11561,7 @@ mod tests {
             style: style.clone().into(),
             parent,
             sticky_counter_signal: None,
+            source_run: None,
         };
         let blocks = 24;
         let nodes = || {
@@ -12979,6 +12980,7 @@ mod tests {
                         style: Style::default().into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::TextInput {
@@ -12989,12 +12991,14 @@ mod tests {
                         style: textarea.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
                         style: declaration.to_style().into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[
@@ -13430,18 +13434,21 @@ mod tests {
                         style: Style::default().into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Column,
                         style: host_style.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
                         style: oval_style.into(),
                         parent: Some(1),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[(host, 0), (host, 1), (oval, 2)],
@@ -13549,6 +13556,7 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
@@ -13560,6 +13568,7 @@ mod tests {
                     .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -13568,6 +13577,7 @@ mod tests {
                     style: Style::default().into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rect, 0), (rect, 1), (rect, 2)],
@@ -13674,6 +13684,7 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
@@ -13685,6 +13696,7 @@ mod tests {
                     .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -13701,6 +13713,7 @@ mod tests {
                     .into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(host, 0), (host, 1), (text, 2)],
@@ -13915,6 +13928,7 @@ mod tests {
                         .into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
@@ -13926,6 +13940,7 @@ mod tests {
                         .into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[(rect, 0), (rect, 1)],
@@ -14059,6 +14074,7 @@ mod tests {
                                 .into(),
                                 parent: None,
                                 sticky_counter_signal: None,
+                                source_run: None,
                             },
                             PaintNode {
                                 kind: ComponentKind::Box,
@@ -14071,6 +14087,7 @@ mod tests {
                                 .into(),
                                 parent: Some(0),
                                 sticky_counter_signal: None,
+                                source_run: None,
                             },
                         ],
                         &[(rect, 0), (rect, 1)],
@@ -14831,12 +14848,14 @@ mod tests {
             style: root_style.clone().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         artifact_nodes.extend((0..2).map(|i| crate::paint_artifact::PaintNode {
             kind: kinds[i].clone(),
             style: (styles[i].clone()).into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         }));
         let mut layouts = vec![(root_rect, 0)];
         layouts.extend(nodes.iter().map(|(index, rect, _, _)| (*rect, index + 1)));
@@ -14911,6 +14930,7 @@ mod tests {
                 style: node.style.clone().into(),
                 parent: node.parent,
                 sticky_counter_signal: node.sticky_counter_signal,
+                source_run: None,
             }),
             &layouts,
             1,
@@ -15233,6 +15253,7 @@ mod tests {
                     style: (styles[i].clone()).into(),
                     parent: if i == 0 { None } else { Some(0) },
                     sticky_counter_signal: None,
+                    source_run: None,
                 }),
                 &layouts,
                 1,
@@ -15369,12 +15390,14 @@ mod tests {
                     style: root_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: kind.clone(),
                     style: child_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(root, 0), (child, 1)],
@@ -15512,6 +15535,7 @@ mod tests {
                     style: (styles[i].clone()).into(),
                     parent: (i != 0).then_some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 }),
                 &layouts,
                 1,
@@ -15590,12 +15614,14 @@ mod tests {
                     style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: kind.clone(),
                     style: style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -15609,6 +15635,7 @@ mod tests {
                     .into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(parent, 0), (rect, 1), (child, 2)],
@@ -15659,6 +15686,7 @@ mod tests {
                     style: style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
@@ -15667,6 +15695,7 @@ mod tests {
                     style: child_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rect, 0), (child_rect, 1)],
@@ -15709,12 +15738,14 @@ mod tests {
                     style: parent_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: earlier.clone(),
                     style: style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ];
             let mut layouts = vec![(rect, 0), (rect, 1)];
@@ -15728,6 +15759,7 @@ mod tests {
                     style: style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 });
                 layouts.push((rect, 2));
                 nodes.push((2, rect, later, &style));
@@ -15951,12 +15983,14 @@ mod tests {
                     style: line_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 crate::paint_artifact::PaintNode {
                     kind: text_kind.clone(),
                     style: text_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &layouts,
@@ -16746,6 +16780,7 @@ mod tests {
                 style: (styles[index].clone()).into(),
                 parent: (index == 1).then_some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             }),
             &layouts,
             1,
@@ -16846,6 +16881,7 @@ mod tests {
                 style: (styles[i].clone()).into(),
                 parent: parents[i],
                 sticky_counter_signal: None,
+                source_run: None,
             }),
             &layouts,
             1,
@@ -19900,18 +19936,21 @@ mod tests {
                     style: parent_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: red_kind.clone(),
                     style: red_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: blue_kind.clone(),
                     style: blue_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rects[0], 0), (rects[1], 1), (rects[2], 2)],

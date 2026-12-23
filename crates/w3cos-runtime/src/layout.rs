@@ -1235,6 +1235,15 @@ pub struct FlatNodeInfo<'a> {
     /// box-tree links; here a node's subtree is the contiguous range
     /// `index + 1..subtree_end`, so child scans need not reach `flat.len()`).
     pub subtree_end: usize,
+    /// Authored text-run identity copied from the component or paint node.
+    pub source_run: Option<&'a str>,
+}
+
+impl<'a> FlatNodeInfo<'a> {
+    pub fn text_source_run(&self) -> Option<&str> {
+        self.source_run
+            .or_else(|| w3cos_std::inline_text::source_run_from_style(self.style))
+    }
 }
 
 /// Whether two flat forms describe the same nodes of the same tree (same
@@ -1347,6 +1356,7 @@ fn pre_flatten_with_ids<'a>(
         sticky_counter_signal: comp.sticky_counter_signal,
         parent,
         subtree_end: my_idx + 1,
+        source_run: comp.text_source_run(),
     });
     for child in &comp.children {
         pre_flatten_with_ids(child, Some(my_idx), ids, out);
@@ -1426,6 +1436,7 @@ unsafe fn pre_flatten_patch_recursive<'a, 'o>(
         sticky_counter_signal: comp.sticky_counter_signal,
         parent,
         subtree_end: my_idx + 1,
+        source_run: comp.text_source_run(),
     });
     // (next old child, end of the old parent's subtree)
     let mut cursor = old_index.map(|index| (index + 1, old[index].subtree_end));
@@ -1485,6 +1496,7 @@ unsafe fn pre_flatten_patch_recursive<'a, 'o>(
                 sticky_counter_signal: child.sticky_counter_signal,
                 parent: Some(my_idx),
                 subtree_end: at + size,
+                source_run: child.text_source_run(),
             };
         } else {
             // SAFETY: forwarded.
@@ -3831,6 +3843,7 @@ fn component_min_content_width_with_preferred_width(
         let source_widths = {
             let advances = inline_fragment_shaped_advances(component);
             let mut previous_style = None;
+            let mut previous_source = None;
             let mut cursor = 0.0;
             component
                 .children
@@ -3840,25 +3853,23 @@ fn component_min_content_width_with_preferred_width(
                     let advance = advances.get(index).copied().flatten();
                     let eligible = child.children.is_empty()
                         && is_plain_inline_word_fragment(&child.kind, &child.style)
-                        && child
-                            .style
-                            .custom_properties()
-                            .as_ref()
-                            .is_some_and(|properties| {
-                                properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                            });
+                        && child.text_source_run().is_some();
                     if !eligible || advance.is_none() {
                         previous_style = None;
+                        previous_source = None;
                         cursor = 0.0;
                         return None;
                     }
-                    if previous_style != Some(&child.style) {
+                    if previous_style != Some(&child.style)
+                        || previous_source != child.text_source_run()
+                    {
                         cursor = 0.0;
                     }
                     let start = text_layout::inline_layout_advance(cursor);
                     cursor += advance.unwrap();
                     let end = text_layout::inline_layout_advance(cursor);
                     previous_style = Some(&child.style);
+                    previous_source = child.text_source_run();
                     Some(end - start)
                 })
                 .collect::<Vec<_>>()
@@ -5306,6 +5317,7 @@ fn pre_flatten_recursive<'a>(
         sticky_counter_signal: comp.sticky_counter_signal,
         parent,
         subtree_end: my_idx + 1,
+        source_run: comp.text_source_run(),
     });
     for (child_index, child) in comp.children.iter().enumerate() {
         // FNV-1a over the child ordinal gives each persistent tree slot an
@@ -5367,6 +5379,7 @@ pub struct LayoutEngine {
     pub last_compute_layout_passes: u8,
 }
 
+#[derive(Clone)]
 pub struct LayoutResults {
     pub layout_cache: Vec<(LayoutRect, usize)>,
     pub scrollable_nodes: Vec<(usize, LayoutRect, ScrollExtent)>,
@@ -5478,9 +5491,15 @@ impl LayoutEngine {
         viewport_h: f32,
     ) -> Result<LayoutResults> {
         self.ng_fallback = false;
+        use crate::layout_ng::{Mode, trace_selected};
+
         match crate::layout_ng::mode() {
-            crate::layout_ng::Mode::Off => self.compute_legacy(root, flat, viewport_w, viewport_h),
-            crate::layout_ng::Mode::On => {
+            Mode::Off => {
+                let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
+                trace_selected("legacy", "forced");
+                Ok(legacy)
+            }
+            Mode::On => {
                 match crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h) {
                     Some((layout_cache, text_fragments)) => {
                         // The legacy Taffy tree no longer matches this output.
@@ -5496,6 +5515,7 @@ impl LayoutEngine {
                                 Some((viewport_w, viewport_h)),
                                 &slots,
                             );
+                        trace_selected("ng", "default");
                         Ok(LayoutResults {
                             layout_cache,
                             scrollable_nodes,
@@ -5507,23 +5527,26 @@ impl LayoutEngine {
                     }
                     None => {
                         self.ng_fallback = true;
-                        self.compute_legacy(root, flat, viewport_w, viewport_h)
+                        let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
+                        trace_selected("legacy", "fallback");
+                        Ok(legacy)
                     }
                 }
             }
-            crate::layout_ng::Mode::Verify => {
+            Mode::Verify => {
                 let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
                 if let Some((ng, _)) =
                     crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h)
                 {
                     crate::layout_ng::verify(flat, &legacy.layout_cache, &ng);
                 }
+                trace_selected("legacy", "verify");
                 Ok(legacy)
             }
         }
     }
 
-    fn compute_legacy(
+    pub(crate) fn compute_legacy(
         &mut self,
         root: &Component,
         flat: &[FlatNodeInfo],
@@ -22313,14 +22336,11 @@ fn quote_word_fragment_advances(
     let mut start = 0;
     while start < virtual_line.children.len() {
         let first = &virtual_line.children[start];
-        let source = first
-            .style
-            .custom_properties()
-            .as_ref()
-            .and_then(|properties| properties.get(w3cos_std::inline_text::SOURCE_RUN));
+        let source = first.text_source_run();
         let mut end = start + 1;
         while source.is_some()
             && end < virtual_line.children.len()
+            && virtual_line.children[end].text_source_run() == source
             && virtual_line.children[end].style == first.style
         {
             end += 1;
@@ -22409,19 +22429,13 @@ fn inline_fragment_shaped_advances_for_width(
         .iter()
         .map(|child| {
             let mut style = child.style.clone();
-            if style
-                .custom_properties()
-                .as_ref()
-                .is_some_and(|properties| {
-                    properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                })
-            {
+            if child.text_source_run().is_some() {
                 // Generated pieces retain one authored text run. Inline box
                 // decoration is laid out separately, not a per-word font boundary.
                 style.padding = w3cos_std::style::Edges::ZERO;
                 style.margin = w3cos_std::style::Edges::ZERO;
                 style.set_text_decoration(w3cos_std::style::TextDecoration::None);
-                crate::inline_shaping::remove_generated_border_edges(&mut style);
+                crate::inline_shaping::remove_generated_border_edges(&mut style, true);
             } else if style
                 .custom_properties()
                 .as_ref()
@@ -22449,7 +22463,11 @@ fn inline_fragment_shaped_advances_for_width(
             continue;
         };
         let mut end = start + 1;
-        while end < component.children.len() && shaping_styles[end].as_ref() == Some(first_style) {
+        while end < component.children.len()
+            && shaping_styles[end].as_ref() == Some(first_style)
+            && component.children[end].text_source_run()
+                == component.children[start].text_source_run()
+        {
             end += 1;
         }
         let fragments = component.children[start..end]
@@ -22486,17 +22504,13 @@ fn inline_fragment_shaped_advances_for_width(
             // run. Its used width occupies LayoutUnits, while glyph positions
             // inside the run retain their original fractional precision.
             if !interior_endpoints && ((end == component.children.len()
-                && first_style.custom_properties().as_ref().is_some_and(|properties|
-                    properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)))
+                && component.children[start].text_source_run().is_some())
                 || component.children.get(end).is_some_and(|next|
                 next.children.is_empty() && next.style.display == WDisplay::Inline
                     && next.style.position == WPos::Static && next.style.float == WFloat::None
                     && matches!(&next.kind, ComponentKind::Text { content } if !content.is_empty())
-                    && (first_style.custom_properties().as_ref()
-                            .and_then(|properties| properties.get(w3cos_std::inline_text::SOURCE_RUN))
-                            .is_some_and(|source| next.style.custom_properties().as_ref()
-                                .and_then(|properties| properties.get(w3cos_std::inline_text::SOURCE_RUN))
-                                != Some(source))
+                    && (component.children[start].text_source_run()
+                            .is_some_and(|source| next.text_source_run() != Some(source))
                         || next.style.font_family != first_style.font_family
                         || next.style.font_size != first_style.font_size
                         || next.style.font_weight != first_style.font_weight
@@ -24149,13 +24163,7 @@ fn build_taffy_tree(
                     if passive_inline_edges
                         && parent_display == Some(WDisplay::Inline)
                         && !nowrap
-                        && comp
-                            .style
-                            .custom_properties()
-                            .as_ref()
-                            .is_none_or(|properties| {
-                                !properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
-                            })
+                        && comp.text_source_run().is_none()
                     {
                         // A raw nested inline can retain one unsplit text
                         // leaf. Its normal text fits the containing line,
@@ -36411,6 +36419,7 @@ mod tests {
                     style: node.style.clone().into(),
                     parent: node.parent,
                     sticky_counter_signal: node.sticky_counter_signal,
+                    source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
                 }),
                 &layout,
                 1,
@@ -38792,14 +38801,7 @@ mod tests {
             ComponentKind::Text { content } if content == "Before")
             })
             .unwrap();
-        let source = |style: &w3cos_std::Style| {
-            style
-                .custom_properties()
-                .as_ref()
-                .and_then(|p| p.get(w3cos_std::inline_text::SOURCE_RUN))
-                .map(str::to_owned)
-        };
-        assert_ne!(source(quote.unwrap().style), source(word.style));
+        assert_ne!(quote.unwrap().text_source_run(), word.text_source_run());
         w3cos_dom::stylesheet::clear_rules();
     }
 

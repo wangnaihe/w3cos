@@ -336,6 +336,10 @@ impl Inner {
     /// pairwise walk with no hashing; any divergence in order falls back to
     /// per-key lookups, so the answer never depends on layout.
     fn entries_equal(&self, other: &Inner) -> bool {
+        if let Some(equal) = self.shared_base_equal(other) {
+            EQ_ORDERED.with(|count| count.set(count.get() + 1));
+            return equal;
+        }
         if self
             .iter()
             .zip(other.iter())
@@ -355,11 +359,76 @@ impl Inner {
     /// Order-independent hash of every entry. Two maps with different
     /// fingerprints are different; equal fingerprints still need a compare.
     fn fingerprint(&self) -> u64 {
-        *self.fingerprint.get_or_init(|| {
-            self.iter().fold(self.len() as u64, |acc, (k, v)| {
+        *self.fingerprint.get_or_init(|| match &self.overlay {
+            // The fingerprint is a wrapping sum, so an overlay's value is its
+            // base's (computed once and kept on the shared base) adjusted by
+            // the overlay's own entries: the same number a full walk gives.
+            Some(overlay) => {
+                let base = &overlay.base.map;
+                let mut sum = overlay
+                    .base
+                    .fingerprint()
+                    .wrapping_sub(base.len() as u64)
+                    .wrapping_add(overlay.len as u64);
+                for (key, value) in &overlay.local {
+                    if let Some(old) = base.get(key) {
+                        sum = sum.wrapping_sub(entry_hash(key, old));
+                    }
+                    if let Some(value) = value {
+                        sum = sum.wrapping_add(entry_hash(key, value));
+                    }
+                }
+                sum
+            }
+            None => self.iter().fold(self.len() as u64, |acc, (k, v)| {
                 acc.wrapping_add(entry_hash(k, v))
-            })
+            }),
         })
+    }
+
+    /// Value of `key` in this map (its own entry first, then its base's).
+    fn effective<'a>(&'a self, key: &str) -> Option<&'a Text> {
+        match &self.overlay {
+            Some(overlay) => match overlay.local.get(key) {
+                Some(local) => local.as_ref(),
+                None => overlay.base.map.get(key),
+            },
+            None => self.map.get(key),
+        }
+    }
+
+    /// Exact comparison of two maps that sit on the same shared flat map
+    /// (two overlays of one base, or an overlay and its base). Only the
+    /// overlays' own keys can differ, so the answer needs no walk of the
+    /// shared entries. `None` when the maps do not share a base.
+    fn shared_base_equal(&self, other: &Inner) -> Option<bool> {
+        self.shared_base_equal_ignoring(other, &[])
+    }
+
+    /// [Self::shared_base_equal] with "ignored" keys left out of both maps.
+    fn shared_base_equal_ignoring(&self, other: &Inner, ignored: &[&str]) -> Option<bool> {
+        let base_of = |inner: &Inner| -> *const Inner {
+            match &inner.overlay {
+                Some(overlay) => Arc::as_ptr(&overlay.base),
+                None => inner as *const Inner,
+            }
+        };
+        if self.overlay.is_none() && other.overlay.is_none() {
+            return None;
+        }
+        if base_of(self) != base_of(other) {
+            return None;
+        }
+        let differs = |left: &Inner, right: &Inner| {
+            left.overlay.as_ref().is_some_and(|overlay| {
+                overlay
+                    .local
+                    .keys()
+                    .filter(|key| !ignored.contains(&&***key))
+                    .any(|key| left.effective(key) != right.effective(key))
+            })
+        };
+        Some(!differs(self, other) && !differs(other, self))
     }
 
     /// Fold an overlay into a flat map holding the same entries (and the
@@ -452,7 +521,7 @@ impl<'a> Iterator for Iter<'a> {
                 }
                 IterState::Base(entries, local) => match entries.next() {
                     Some((key, value)) => {
-                        if !local.contains_key(key) {
+                        if local.is_empty() || !local.contains_key(key) {
                             return Some((&**key, &**value));
                         }
                     }
@@ -751,6 +820,9 @@ impl CustomProperties {
     pub fn eq_ignoring(&self, other: &Self, ignored: &[&str]) -> bool {
         if self.ptr_eq(other) {
             return true;
+        }
+        if let Some(equal) = self.0.shared_base_equal_ignoring(&other.0, ignored) {
+            return equal;
         }
         fn adjusted(inner: &Inner, ignored: &[&str]) -> (usize, u64) {
             let mut len = inner.len();
@@ -1415,5 +1487,103 @@ mod tests {
         a.insert("--x".into(), "1".into());
         assert!(a.0.overlay.is_none());
         assert_eq!(a.len(), OVERLAY_MIN_BASE);
+    }
+
+    #[test]
+    fn shared_base_compare_and_fingerprint_match_full_walk() {
+        fn sorted(map: &CustomProperties) -> Vec<(String, String)> {
+            let mut entries: Vec<_> = map
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            entries.sort();
+            entries
+        }
+        fn walked_fingerprint(map: &CustomProperties) -> u64 {
+            map.iter().fold(map.len() as u64, |acc, (k, v)| {
+                acc.wrapping_add(entry_hash(k, v))
+            })
+        }
+        let base: CustomProperties = (0..200)
+            .map(|n| (format!("--v{n}"), n.to_string()))
+            .collect();
+        let _ = base.0.fingerprint();
+        type Edit = fn(&mut CustomProperties);
+        let edits: Vec<Edit> = vec![
+            |_| {},
+            |m| {
+                m.insert("--v3".into(), "3".into());
+            },
+            |m| {
+                m.insert("--v3".into(), "x".into());
+            },
+            |m| {
+                m.insert("--new".into(), "1".into());
+            },
+            |m| {
+                m.insert("--new".into(), "2".into());
+            },
+            |m| {
+                m.remove("--v7");
+            },
+            |m| {
+                m.remove("--v8");
+            },
+            |m| {
+                m.remove("--v7");
+                m.insert("--v7".into(), "7".into());
+            },
+            |m| {
+                m.insert("--new".into(), "1".into());
+                m.remove("--new");
+            },
+            |m| {
+                m.remove("--v7");
+                m.insert("--new".into(), "1".into());
+            },
+            |m| {
+                m.insert("--new".into(), "1".into());
+                m.remove("--v7");
+            },
+        ];
+        let maps: Vec<CustomProperties> = edits
+            .iter()
+            .map(|edit| {
+                let mut map = base.clone();
+                edit(&mut map);
+                map
+            })
+            .collect();
+        let mut all = maps.clone();
+        all.push(base.clone());
+        for left in &all {
+            assert_eq!(left.0.fingerprint(), walked_fingerprint(left));
+            for right in &all {
+                assert_eq!(left == right, sorted(left) == sorted(right));
+                for ignored in [&["--v3"][..], &["--new", "--v7"][..], &[][..]] {
+                    let strip = |map: &CustomProperties| {
+                        let mut entries = sorted(map);
+                        entries.retain(|(key, _)| !ignored.contains(&key.as_str()));
+                        entries
+                    };
+                    assert_eq!(
+                        left.eq_ignoring(right, ignored),
+                        strip(left) == strip(right)
+                    );
+                }
+            }
+        }
+        // A fresh overlay (no inherited fingerprint) derives the same value.
+        let mut fresh = base.clone();
+        fresh.insert("--z".into(), "1".into());
+        let rebuilt = CustomProperties(Arc::new(Inner {
+            map: HashMap::with_hasher(shared_state()),
+            overlay: fresh.0.overlay.clone(),
+            fingerprint: OnceLock::new(),
+            filter: AtomicU64::new(0),
+            flags: AtomicU8::new(0),
+        }));
+        assert_eq!(rebuilt.0.fingerprint(), walked_fingerprint(&fresh));
+        assert_eq!(rebuilt, fresh);
     }
 }
