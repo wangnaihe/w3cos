@@ -17,17 +17,23 @@ use crate::value::js_error;
 
 /// `JSON.parse(text[, reviver])`.
 pub fn parse(args: Vec<Value>) -> Value {
-    let text = args
-        .first()
-        .cloned()
-        .unwrap_or(Value::Undefined)
-        .to_js_string();
-    let parsed: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(parsed) => parsed,
-        Err(error) => crate::throw_value(js_error(&format!("SyntaxError: {error}"))),
+    let owned: String;
+    let text: &str = match args.first() {
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => {
+            owned = other.to_js_string();
+            &owned
+        }
+        None => {
+            owned = Value::Undefined.to_js_string();
+            &owned
+        }
     };
     let obj_proto = crate::builtins::object_value().get_property("prototype");
-    let value = from_json(parsed, &obj_proto);
+    let value = match parse_json_str(text, &obj_proto) {
+        Ok(value) => value,
+        Err(error) => crate::throw_value(js_error(&format!("SyntaxError: {error}"))),
+    };
     let reviver = args.get(1).cloned().unwrap_or(Value::Undefined);
     if reviver.is_function() {
         return walk_reviver(&reviver, "", value);
@@ -35,24 +41,335 @@ pub fn parse(args: Vec<Value>) -> Value {
     value
 }
 
-fn from_json(json: serde_json::Value, obj_proto: &Value) -> Value {
-    match json {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(b),
-        serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
-        serde_json::Value::String(s) => Value::from(s),
-        serde_json::Value::Array(items) => {
-            Value::array(items.into_iter().map(|v| from_json(v, obj_proto)).collect())
+const MAX_JSON_DEPTH: usize = 512;
+
+/// Direct RFC 8259 streaming parser into `w3cos_core::Value`. Avoids both
+/// cloning the input JS string and building an intermediate `serde_json::Value`
+/// tree (which previously tripled peak RSS when decoding MB-sized IPC payloads).
+fn parse_json_str(text: &str, obj_proto: &Value) -> Result<Value, &'static str> {
+    let mut parser = JsonParser {
+        src: text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        depth: 0,
+        obj_proto,
+    };
+    parser.skip_ws();
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("Unexpected trailing characters");
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+    obj_proto: &'a Value,
+}
+
+impl<'a> JsonParser<'a> {
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
         }
-        serde_json::Value::Object(map) => {
-            let props = crate::property_map::PropertyMap::from_ordered_str_entries(
-                map.len(),
-                map.into_iter()
-                    .map(|(key, value)| (key, from_json(value, obj_proto))),
-            );
-            let value = Value::object_from_property_map(props);
-            crate::class::set_prototype_of(&value, obj_proto);
-            value
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<Value, &'static str> {
+        match self.peek() {
+            Some(b'n') => self.parse_literal(b"null", Value::Null),
+            Some(b't') => self.parse_literal(b"true", Value::Bool(true)),
+            Some(b'f') => self.parse_literal(b"false", Value::Bool(false)),
+            Some(b'"') => match self.parse_string()? {
+                std::borrow::Cow::Borrowed(s) => Ok(Value::from(s)),
+                std::borrow::Cow::Owned(s) => Ok(Value::from(s)),
+            },
+            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => Err("Unexpected token"),
+            None => Err("Unexpected end of input"),
+        }
+    }
+
+    fn parse_literal(&mut self, expected: &[u8], value: Value) -> Result<Value, &'static str> {
+        if self.bytes[self.pos..].starts_with(expected) {
+            self.pos += expected.len();
+            Ok(value)
+        } else {
+            Err("Unexpected token")
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<Value, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("Invalid number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("Invalid number fraction");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("Invalid number exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice = &self.src[start..self.pos];
+        let n = slice.parse::<f64>().map_err(|_| "Invalid number")?;
+        Ok(Value::Number(n))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("Incomplete unicode escape");
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("Invalid unicode escape"),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<std::borrow::Cow<'a, str>, &'static str> {
+        debug_assert_eq!(self.peek(), Some(b'"'));
+        self.pos += 1;
+        let start = self.pos;
+        // Fast path: scan for closing quote without escapes.
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = &self.src[start..self.pos];
+                self.pos += 1;
+                return Ok(std::borrow::Cow::Borrowed(s));
+            }
+            if b == b'\\' {
+                break;
+            }
+            if b < 0x20 {
+                return Err("Unescaped control character in string");
+            }
+            self.pos += 1;
+        }
+        if self.pos >= self.bytes.len() {
+            return Err("Unterminated string");
+        }
+        let mut out = String::from(&self.src[start..self.pos]);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(std::borrow::Cow::Owned(out));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or("Unterminated escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 <= self.bytes.len()
+                                && self.bytes[self.pos] == b'\\'
+                                && self.bytes[self.pos + 1] == b'u'
+                            {
+                                let saved = self.pos;
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    } else {
+                                        out.push(char::REPLACEMENT_CHARACTER);
+                                    }
+                                } else {
+                                    self.pos = saved;
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        } else if let Some(ch) = char::from_u32(code as u32) {
+                            out.push(ch);
+                        } else {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        }
+                    }
+                    _ => return Err("Invalid escape sequence"),
+                }
+                continue;
+            }
+            if b < 0x20 {
+                return Err("Unescaped control character in string");
+            }
+            // Copy contiguous run of plain UTF-8 bytes up to next quote/backslash/control.
+            let run_start = self.pos;
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let c = self.bytes[self.pos];
+                if c == b'"' || c == b'\\' || c < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.src[run_start..self.pos]);
+        }
+        Err("Unterminated string")
+    }
+
+    fn parse_array(&mut self) -> Result<Value, &'static str> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("Recursion limit exceeded");
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Value::array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::array(items));
+                }
+                _ => return Err("Expected ',' or ']'"),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Value, &'static str> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("Recursion limit exceeded");
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries: Vec<(std::borrow::Cow<'a, str>, Value)> = Vec::new();
+        let mut index: Option<crate::fxhash::FxHashMap<std::borrow::Cow<'a, str>, usize>> = None;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            let value = Value::object_from_property_map(crate::property_map::PropertyMap::new());
+            crate::class::set_prototype_of(&value, self.obj_proto);
+            return Ok(value);
+        }
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err("Expected string key");
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("Expected ':'");
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_value()?;
+            if let Some(map) = index.as_mut() {
+                if let Some(&pos) = map.get(key.as_ref()) {
+                    entries[pos].1 = val;
+                } else {
+                    let pos = entries.len();
+                    map.insert(key.clone(), pos);
+                    entries.push((key, val));
+                }
+            } else if let Some(existing) =
+                entries.iter_mut().find(|(k, _)| k.as_ref() == key.as_ref())
+            {
+                existing.1 = val;
+            } else {
+                entries.push((key, val));
+                if entries.len() == 16 {
+                    let mut map = crate::fxhash::FxHashMap::default();
+                    map.reserve(32);
+                    for (i, (k, _)) in entries.iter().enumerate() {
+                        map.insert(k.clone(), i);
+                    }
+                    index = Some(map);
+                }
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    let props = crate::property_map::PropertyMap::from_ordered_str_entries(
+                        entries.len(),
+                        entries,
+                    );
+                    let value = Value::object_from_property_map(props);
+                    crate::class::set_prototype_of(&value, self.obj_proto);
+                    return Ok(value);
+                }
+                _ => return Err("Expected ',' or '}'"),
+            }
         }
     }
 }
@@ -482,5 +799,18 @@ mod tests {
             retained < 4096,
             "{retained} bytes interned for one 8 KiB JSON string"
         );
+    }
+
+    #[test]
+    fn streaming_parse_handles_duplicates_surrogates_escapes_and_trailing_garbage() {
+        let dup = parse(vec![Value::string(r#"{"a":1,"b":2,"a":3}"#)]);
+        assert_eq!(dup.get_property("a").to_number(), 3.0);
+        assert_eq!(dup.get_property("b").to_number(), 2.0);
+
+        let emoji = parse(vec![Value::string(r#""\uD83D\uDE00\n\t\/\\""#)]);
+        assert_eq!(emoji.to_js_string(), "😀\n\t/\\");
+
+        let trailing = crate::catch_js(|| parse(vec![Value::string("123 456")]));
+        assert!(trailing.is_err());
     }
 }
