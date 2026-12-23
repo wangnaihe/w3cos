@@ -8794,6 +8794,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
                 .unwrap_or_else(|| entry.style.clone().into()),
             parent: entry.parent,
             sticky_counter_signal: entry.sticky_counter_signal,
+            source_run: entry.text_source_run().map(std::sync::Arc::<str>::from),
         }),
         &layouts,
         1,

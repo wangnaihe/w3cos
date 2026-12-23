@@ -40,6 +40,7 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
             style: style.into(),
             parent: Some(host),
             sticky_counter_signal: None,
+            source_run: None,
         });
         rects.push(Some(rect));
     }
@@ -63,6 +64,7 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -82,6 +84,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -95,6 +98,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact =

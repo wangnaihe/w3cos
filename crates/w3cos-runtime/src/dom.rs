@@ -1187,6 +1187,47 @@ mod tests {
     }
 
     #[test]
+    fn repeated_text_leaves_share_interned_component_styles() {
+        reset_document();
+        w3cos_dom::stylesheet::clear_rules();
+        w3cos_dom::stylesheet::register_rule(".row", &[("font", "16px sans-serif")]);
+        let list = create_element("div");
+        append_child(body_id(), list);
+        for index in 0..12 {
+            let row = create_element("div");
+            set_attribute(row, "class", "row");
+            let text = create_text_node(&format!("item {index}"));
+            append_child(row, text);
+            append_child(list, row);
+        }
+        let tree = to_component_tree();
+        fn collect_text<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::Component>,
+        ) {
+            if matches!(node.kind, w3cos_std::ComponentKind::Text { .. }) {
+                out.push(node);
+            }
+            for child in &node.children {
+                collect_text(child, out);
+            }
+        }
+        let mut leaves = Vec::new();
+        collect_text(&tree, &mut leaves);
+        assert!(leaves.len() >= 12);
+        let first = leaves[0].style.as_shared();
+        for leaf in &leaves[1..12] {
+            assert!(
+                std::sync::Arc::ptr_eq(first, leaf.style.as_shared()),
+                "repeated text leaves should intern to one ComponentStyle"
+            );
+            assert!(leaf.text_source_run().is_some());
+            assert_ne!(leaf.text_source_run(), leaves[0].text_source_run());
+        }
+        w3cos_dom::stylesheet::clear_rules();
+    }
+
+    #[test]
     fn dirty_tracking() {
         reset_document();
         clear_document_dirty();
