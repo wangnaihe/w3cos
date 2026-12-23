@@ -96,6 +96,11 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     || next_rect.y != rect.y
                     || next_rect.height != rect.height
                     || foreground(next_style) != normalized
+                    // Source-run identity moved off Style (#625): distinct
+                    // authored text nodes (e.g. separate RTL flex items) no
+                    // longer differ by style, so never join across runs.
+                    || artifact.nodes[next].text_source_run()
+                        != artifact.nodes[index].text_source_run()
                 {
                     break;
                 }
@@ -234,6 +239,31 @@ mod tests {
         assert_eq!(output[3].rect.width, 15.0);
         assert_eq!(output[3].style.background, Color::TRANSPARENT);
         assert_eq!(artifact.nodes[2].style.background, Color::WHITE);
+    }
+
+    #[test]
+    fn distinct_source_runs_are_not_merged() {
+        let (mut artifact, rects) = fixture();
+        for (offset, node) in artifact.nodes[1..4].iter_mut().enumerate() {
+            node.source_run = Some(format!("text:{offset}").into());
+        }
+        let input: Vec<_> = (1..4)
+            .map(|index| {
+                (
+                    index,
+                    rects[index],
+                    &artifact.nodes[index].kind,
+                    artifact.nodes[index].style.as_style(),
+                )
+            })
+            .collect();
+        let output = replay(&input, &artifact);
+        assert_eq!(output.len(), 3);
+        assert!(
+            output
+                .iter()
+                .all(|node| matches!(&node.kind, Cow::Borrowed(_)))
+        );
     }
 
     #[test]
