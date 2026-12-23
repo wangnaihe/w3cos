@@ -121,7 +121,6 @@ resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 quick-xml = { workspace = true }
-html-escape = { workspace = true }
 libc = "0.2"
 getrandom = "0.3"
 tempfile = { workspace = true }
@@ -236,6 +235,9 @@ nokhwa = { version = "0.10.11", default-features = false, optional = true, featu
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+# Pinned so the differential tests compare against the exact html-escape 0.2.15 table
+# encoded in html_entities_table.bin (Cargo.lock is not committed, so CI resolves newest versions).
+html-escape = "=0.2.15"
 # Pinned to the exact rule set encoded in public_suffix_table.bin.
 psl = "=2.1.281"
 w3cos-core = { workspace = true }

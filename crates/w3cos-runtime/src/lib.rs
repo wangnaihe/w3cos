@@ -103,6 +103,7 @@ mod hid_adapter;
 pub mod highlight_web;
 pub mod history;
 mod html_compat;
+mod html_entities;
 mod html_fragment_policy;
 mod html_parser_host;
 mod html_parser_state;
