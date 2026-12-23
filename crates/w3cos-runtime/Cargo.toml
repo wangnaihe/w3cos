@@ -187,7 +187,6 @@ libsqlite3-sys = { version = "0.35", features = ["bundled"] }
 # Desktop-only system bridges. OHOS reports target_os="linux", so exclude it explicitly.
 [target.'cfg(all(any(target_os = "macos", target_os = "linux", target_os = "windows"), not(target_env = "ohos")))'.dependencies]
 ureq = { workspace = true }
-notify-rust = "4"
 arboard = { version = "3.6.1", default-features = false }
 notify = { workspace = true }
 sysinfo = { workspace = true }
@@ -228,6 +227,12 @@ gilrs = { version = "0.11", optional = true }
 [target.'cfg(all(target_os = "linux", not(target_env = "ohos")))'.dependencies]
 zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api"] }
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["linux-native-basic-udev"] }
+
+# macOS (Notification Center) and Windows (toasts) keep notify-rust. Linux desktop
+# sends org.freedesktop.Notifications.Notify directly (notification_linux.rs)
+# instead of linking notify-rust and its zbus stack.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+notify-rust = "4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", optional = true, features = ["Devices_Geolocation", "Foundation"] }
