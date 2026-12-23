@@ -6077,6 +6077,23 @@ pub(super) fn inline_min_max(
     {
         return Some(text_min_max(content, flat[child].style));
     }
+    // A sole printable-ASCII text leaf (no tab: preserved tabs depend on
+    // the tab stops) without a named family is measured as text: its
+    // min/max-content sizes are the text's own, as the line breaker
+    // computes them at available 0 and at an indefinite size, so the two
+    // line layouts are not needed. Falls through when the text measure
+    // has no min-content size.
+    if let [InlineEntry::Leaf(child)] = entries[..]
+        && !is_atomic_inline(flat, child)
+        && let ComponentKind::Text { content } = flat[child].kind
+        && content.bytes().all(|b| (0x20..0x7f).contains(&b))
+        && flat[child].style.font_family.is_none()
+    {
+        let sizes = text_min_max(content, flat[child].style);
+        if sizes.min.is_some() {
+            return Some(sizes);
+        }
+    }
     let at = |available: f32| {
         layout_inline(
             flat,
