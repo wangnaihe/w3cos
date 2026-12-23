@@ -7072,14 +7072,12 @@ impl Document {
                                             "1".into(),
                                         );
                                 }
-                                item_style
-                                    .custom_properties_mut()
-                                    .get_or_insert_with(Default::default)
-                                    .insert(
-                                        w3cos_std::inline_text::SOURCE_RUN.into(),
-                                        format!("pseudo:{}:{pseudo_element}:{index}", id.as_u32()),
-                                    );
-                                w3cos_std::Component::text(text, item_style)
+                                let mut item = w3cos_std::Component::text(text, item_style);
+                                item.set_source_run(format!(
+                                    "pseudo:{}:{pseudo_element}:{index}",
+                                    id.as_u32()
+                                ));
+                                item
                             }
                             GeneratedContentItem::Image(source) => {
                                 let mut item_style = inherited.clone();
@@ -9034,6 +9032,7 @@ impl Document {
             output: &mut String,
             content: &str,
             style: &w3cos_std::style::Style,
+            source_run: Option<&str>,
             ends: &mut Vec<usize>,
             previous_source: &mut Option<String>,
         ) {
@@ -9060,11 +9059,12 @@ impl Document {
                 continues_word,
             );
             if rendered.as_ref() == content {
-                w3cos_std::inline_text::append_source_fragment_ends(
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
                     ends,
                     output.len(),
                     content,
                     style,
+                    source_run,
                     previous_source,
                 );
             } else if !rendered.is_empty() {
@@ -9127,7 +9127,14 @@ impl Document {
                 if !ranges.is_empty() && rendered.as_ref() != content {
                     return false;
                 }
-                append_rendered_text(output, content, &component.style, ends, previous_source);
+                append_rendered_text(
+                    output,
+                    content,
+                    &component.style,
+                    component.text_source_run(),
+                    ends,
+                    previous_source,
+                );
                 owner_ranges.extend(ranges.into_iter().map(|(owner, range_start, range_end)| {
                     (owner, start + range_start, start + range_end)
                 }));
@@ -9222,6 +9229,7 @@ impl Document {
                         &mut content,
                         text,
                         &component.style,
+                        component.text_source_run(),
                         &mut ends,
                         &mut previous_source,
                     );
@@ -9385,11 +9393,12 @@ impl Document {
             {
                 cssom_owner_ranges.push((owner, offset, offset + component_text.len()));
             }
-            w3cos_std::inline_text::append_source_fragment_ends(
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(
                 &mut ends,
                 content.len(),
                 component_text,
                 &component.style,
+                component.text_source_run(),
                 &mut previous_source,
             );
             content.push_str(component_text);
@@ -9398,7 +9407,20 @@ impl Document {
         w3cos_std::inline_text::set_fragment_ends(&mut style, &content, &ends);
         w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, &content, &cssom_owner_ranges);
         style.set_white_space(parent_style.white_space());
-        Some(w3cos_std::Component::text_shared(content, style))
+        let mut component = w3cos_std::Component::text_shared(content, style);
+        if w3cos_std::inline_text::fragment_ends(
+            match &component.kind {
+                w3cos_std::ComponentKind::Text { content } => content.as_str(),
+                _ => "",
+            },
+            &component.style,
+        )
+        .is_none()
+            && let Some(source) = previous_source
+        {
+            component.set_source_run(source);
+        }
+        Some(component)
     }
 
     fn passive_generated_inline_subtree(&self, id: NodeId) -> bool {
@@ -9958,15 +9980,10 @@ impl Document {
                 if needs_table_normalization {
                     normalize_css_table_internal_used_style(&mut style);
                 }
-                style
-                    .custom_properties_mut()
-                    .get_or_insert_with(Default::default)
-                    .insert(
-                        w3cos_std::inline_text::SOURCE_RUN.into(),
-                        format!("text:{}", id.as_u32()),
-                    );
                 let text = preserved_authored_text(text, style.white_space());
-                w3cos_std::Component::text_shared(text.as_ref(), style)
+                let mut component = w3cos_std::Component::text_shared(text.as_ref(), style);
+                component.set_source_run(format!("text:{}", id.as_u32()));
+                component
             }
             NodeType::Comment | NodeType::DocumentType => {
                 return w3cos_std::Component::column_shared(style, vec![]);
@@ -10259,24 +10276,18 @@ impl Document {
                                 &[(id.as_u32(), 0, text.len())],
                             );
                         }
+                        let mut component = match tag.as_str() {
+                            "button" => w3cos_std::Component::button_shared(text, style),
+                            _ => w3cos_std::Component::text_shared(text, style),
+                        };
                         if child_ids.len() == 1 {
                             // The text-only inline fast path uses the element's
                             // principal style, but its generated words still
                             // belong to the one original DOM text node. Retain
                             // that identity for shaping/decoration; never join
                             // independently authored nodes under one source.
-                            style
-                                .custom_properties_mut()
-                                .get_or_insert_with(Default::default)
-                                .insert(
-                                    w3cos_std::inline_text::SOURCE_RUN.into(),
-                                    format!("text:{}", child_ids[0].as_u32()),
-                                );
+                            component.set_source_run(format!("text:{}", child_ids[0].as_u32()));
                         }
-                        let component = match tag.as_str() {
-                            "button" => w3cos_std::Component::button_shared(text, style),
-                            _ => w3cos_std::Component::text_shared(text, style),
-                        };
                         return self.attach_native_host(id, component);
                     }
 
@@ -11389,28 +11400,30 @@ impl Document {
                     // The principal owns decoration, not source identity.
                     // Replacing the coalesced child's style must retain its
                     // authored boundaries across the preserved BR lines.
-                    for key in [
-                        w3cos_std::inline_text::SOURCE_RUN,
-                        w3cos_std::inline_text::FRAGMENT_ENDS,
-                    ] {
-                        if let Some(value) = children[0]
+                    if let Some(value) =
+                        children[0]
                             .style
                             .custom_properties()
                             .as_ref()
-                            .and_then(|properties| properties.get(key))
-                        {
-                            style
-                                .custom_properties_mut()
-                                .get_or_insert_with(Default::default)
-                                .insert(key.into(), value.to_string());
-                        } else if let Some(properties) = style.custom_properties_mut().as_mut() {
-                            properties.remove(key);
-                        }
+                            .and_then(|properties| {
+                                properties.get(w3cos_std::inline_text::FRAGMENT_ENDS)
+                            })
+                    {
+                        style
+                            .custom_properties_mut()
+                            .get_or_insert_with(Default::default)
+                            .insert(
+                                w3cos_std::inline_text::FRAGMENT_ENDS.into(),
+                                value.to_string(),
+                            );
+                    } else if let Some(properties) = style.custom_properties_mut().as_mut() {
+                        properties.remove(w3cos_std::inline_text::FRAGMENT_ENDS);
                     }
-                    return self.attach_native_host(
-                        id,
-                        w3cos_std::Component::text_shared(content.clone(), style),
-                    );
+                    let mut component = w3cos_std::Component::text_shared(content.clone(), style);
+                    if let Some(source) = children[0].text_source_run() {
+                        component.set_source_run(source);
+                    }
+                    return self.attach_native_host(id, component);
                 }
 
                 let passive_relative_split_without_abspos = matches!(style.position, w3cos_std::style::Position::Relative)
@@ -17408,6 +17421,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             children: Vec::new(),
             on_click: child.on_click.clone(),
             sticky_counter_signal: child.sticky_counter_signal,
+            source_run: child.source_run.clone(),
         };
         let mut pieces = Vec::with_capacity(words.len() * 2 + 1);
         if content.starts_with(' ') {
@@ -19021,6 +19035,8 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             {
                 return false;
             }
+            let previous_run = previous.text_source_run().map(str::to_string);
+            let fragment_run = fragment.text_source_run().map(str::to_string);
             let ComponentKind::Text {
                 content: previous_content,
             } = &mut previous.kind
@@ -19044,7 +19060,7 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             );
             let mut ends = Vec::new();
             let mut previous_source = None;
-            w3cos_std::inline_text::append_source_fragment_ends(&mut ends, 0, previous_content, &previous.style, &mut previous_source);
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, 0, previous_content, &previous.style, previous_run.as_deref(), &mut previous_source);
             // A bidi segment boundary is a used glyph origin even when both
             // segments came from the same authored text node. Source identity
             // must not erase that boundary while sharing visual text storage.
@@ -19055,9 +19071,14 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                 != bidi_level(&fragment.style).map(|level| level % 2) {
                 previous_source = None;
             }
-            w3cos_std::inline_text::append_source_fragment_ends(&mut ends, previous_content.len(), content, &fragment.style, &mut previous_source);
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, previous_content.len(), content, &fragment.style, fragment_run.as_deref(), &mut previous_source);
             previous_content.push_str(content);
             w3cos_std::inline_text::set_fragment_ends(&mut previous.style, previous_content, &ends);
+            if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style).is_some()
+                || previous_run != fragment_run
+            {
+                previous.source_run = None;
+            }
             w3cos_std::inline_text::set_cssom_owner_ranges(
                 &mut previous.style,
                 previous_content,
@@ -24878,7 +24899,14 @@ mod image_component_tests {
             runs: &mut Vec<(String, w3cos_std::style::Style)>,
         ) {
             if let ComponentKind::Text { content } = &component.kind {
-                runs.push((content.clone(), (*component.style).clone()));
+                let mut style = (*component.style).clone();
+                if let Some(source) = component.text_source_run() {
+                    style
+                        .custom_properties_mut()
+                        .get_or_insert_with(Default::default)
+                        .insert(w3cos_std::inline_text::SOURCE_RUN.into(), source.into());
+                }
+                runs.push((content.clone(), style));
             }
             for child in &component.children {
                 collect(child, runs);
@@ -25411,7 +25439,7 @@ mod image_component_tests {
         let joined = document.coalesced_generated_text_run(&[before, text], &parent_style);
         assert!(matches!(joined, Some(w3cos_std::Component {
             kind: ComponentKind::Text { content }, ..
-        }) if content == "these         two"));
+}) if content == "these         two"));
 
         let with_break = w3cos_std::Component::text("these\ntwo", pseudo_style);
         assert!(
@@ -28019,6 +28047,73 @@ mod image_component_tests {
         coalesce_passive_inline_text_children(&mut row);
 
         assert_eq!(row.children.len(), 3);
+    }
+
+    #[test]
+    fn repeated_text_leaves_keep_equal_styles_and_distinct_source_runs() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".row", &[("font", "16px sans-serif"), ("color", "#111")]);
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        let mut text_ids = Vec::new();
+        for index in 0..8 {
+            let row = document.create_element("div");
+            row.set_attribute(&mut document, "class", "row");
+            let text = document.create_text_node(&format!("item {index}"));
+            text_ids.push(text);
+            row.append_child(&mut document, text);
+            list.append_child(&mut document, row);
+        }
+        document.body().append_child(&mut document, list);
+        let tree = document.to_component_tree();
+        fn collect_text<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::Component>,
+        ) {
+            if matches!(node.kind, w3cos_std::ComponentKind::Text { .. }) {
+                out.push(node);
+            }
+            for child in &node.children {
+                collect_text(child, out);
+            }
+        }
+        let mut leaves = Vec::new();
+        collect_text(&tree, &mut leaves);
+        assert!(leaves.len() >= 8, "expected repeated text leaves");
+        let first = leaves[0];
+        for leaf in &leaves[1..8] {
+            assert_eq!(
+                leaf.style.as_style(),
+                first.style.as_style(),
+                "repeated text leaves must share one computed style map"
+            );
+            assert!(
+                leaf.style
+                    .custom_properties()
+                    .as_ref()
+                    .is_none_or(|properties| {
+                        !properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                    }),
+                "source-run identity must not live on Style"
+            );
+        }
+        let sources = leaves[..8]
+            .iter()
+            .map(|leaf| leaf.text_source_run().map(str::to_string))
+            .collect::<Vec<_>>();
+        for (leaf, id) in leaves[..8].iter().zip(text_ids.iter()) {
+            assert_eq!(
+                leaf.text_source_run(),
+                Some(format!("text:{}", id.id.as_u32()).as_str())
+            );
+        }
+        let unique = sources.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            unique.len(),
+            8,
+            "each authored text node keeps its source run"
+        );
+        crate::stylesheet::clear_rules();
     }
 
     #[test]

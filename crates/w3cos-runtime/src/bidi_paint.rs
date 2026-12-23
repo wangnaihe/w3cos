@@ -148,6 +148,7 @@ mod tests {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         for (rank, content) in ["a", "b", "c"].into_iter().enumerate() {
             let mut style = Style::default();
@@ -166,6 +167,7 @@ mod tests {
                 style: style.into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
         }
         let rects: Vec<_> = [0.0, 10.0, 5.0, 0.0]

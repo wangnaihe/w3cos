@@ -189,6 +189,7 @@ mod tests {
                 _ => Some(1),
             },
             sticky_counter_signal: None,
+            source_run: None,
         })
         .collect::<Vec<_>>();
         let rect = LayoutRect {

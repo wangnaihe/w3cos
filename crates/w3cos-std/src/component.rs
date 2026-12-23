@@ -180,6 +180,39 @@ pub struct Component {
     /// sticky threshold. Used by declarative sticky-group summaries.
     #[serde(default)]
     pub sticky_counter_signal: Option<usize>,
+    /// Authored text-run identity. Kept off [`Style`] so repeated text leaves
+    /// can share one interned computed style.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_run: Option<String>,
+}
+
+impl Component {
+    /// Source-run identity for this node, falling back to a leftover style
+    /// marker used by older trees and unit tests.
+    pub fn text_source_run(&self) -> Option<&str> {
+        self.source_run
+            .as_deref()
+            .or_else(|| crate::inline_text::source_run_from_style(&self.style))
+    }
+
+    pub fn set_source_run(&mut self, source: impl Into<String>) {
+        self.source_run = Some(source.into());
+    }
+
+    /// Lift a style-stamped `--w3cos-internal-text-source-run` onto this node
+    /// so the style map can stay shared.
+    pub fn absorb_style_source_run(&mut self) {
+        if self.source_run.is_some() {
+            if crate::inline_text::source_run_from_style(&self.style).is_some() {
+                crate::inline_text::take_source_run_from_style(self.style.make_mut());
+            }
+            return;
+        }
+        if crate::inline_text::source_run_from_style(&self.style).is_some() {
+            self.source_run = crate::inline_text::take_source_run_from_style(self.style.make_mut())
+                .map(|value| value.to_string());
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +320,7 @@ impl Component {
             children,
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -302,6 +336,7 @@ impl Component {
             children,
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -324,6 +359,7 @@ impl Component {
             children,
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -333,7 +369,7 @@ impl Component {
 
     #[doc(hidden)]
     pub fn text_shared(content: impl Into<String>, style: ComponentStyle) -> Self {
-        Self {
+        let mut component = Self {
             kind: ComponentKind::Text {
                 content: content.into(),
             },
@@ -341,7 +377,10 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
-        }
+            source_run: None,
+        };
+        component.absorb_style_source_run();
+        component
     }
 
     pub fn button(label: impl Into<String>, style: Style) -> Self {
@@ -350,7 +389,7 @@ impl Component {
 
     #[doc(hidden)]
     pub fn button_shared(label: impl Into<String>, style: ComponentStyle) -> Self {
-        Self {
+        let mut component = Self {
             kind: ComponentKind::Button {
                 label: label.into(),
             },
@@ -358,7 +397,10 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
-        }
+            source_run: None,
+        };
+        component.absorb_style_source_run();
+        component
     }
 
     pub fn button_with_click(
@@ -383,6 +425,7 @@ impl Component {
             children: vec![],
             on_click,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -398,6 +441,7 @@ impl Component {
             children,
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -413,6 +457,7 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -440,6 +485,7 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -467,6 +513,7 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -482,6 +529,7 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -514,6 +562,7 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -550,6 +599,7 @@ impl Component {
             children: vec![],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 
@@ -588,6 +638,7 @@ impl Component {
             children: vec![item_template],
             on_click: EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         }
     }
 }
@@ -667,6 +718,38 @@ mod tests {
         assert_eq!(
             format!("{style:?}"),
             format!("{:?}", ComponentStyle::from(style))
+        );
+    }
+
+    #[test]
+    fn absorbing_source_run_keeps_repeated_text_styles_shareable() {
+        let shared = ComponentStyle::from(Style::default());
+        let mut first = Component::text_shared("alpha", shared.clone());
+        let mut second = Component::text_shared("beta", shared.clone());
+        first.set_source_run("text:1");
+        second.set_source_run("text:2");
+        assert!(std::sync::Arc::ptr_eq(
+            first.style.as_shared(),
+            second.style.as_shared()
+        ));
+        assert_eq!(first.text_source_run(), Some("text:1"));
+        assert_eq!(second.text_source_run(), Some("text:2"));
+
+        let mut stamped = Style::default();
+        stamped
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default)
+            .insert(crate::inline_text::SOURCE_RUN.into(), "text:lifted".into());
+        let lifted = Component::text("gamma", stamped);
+        assert_eq!(lifted.text_source_run(), Some("text:lifted"));
+        assert!(
+            lifted
+                .style
+                .custom_properties()
+                .as_ref()
+                .is_none_or(|properties| {
+                    !properties.contains_key(crate::inline_text::SOURCE_RUN)
+                })
         );
     }
 

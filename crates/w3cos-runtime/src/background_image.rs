@@ -1911,6 +1911,8 @@ mod tests {
                 .into(),
                 parent: None,
                 sticky_counter_signal: None,
+
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
@@ -1927,6 +1929,7 @@ mod tests {
                 .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact = PaintArtifact::build_with_body_background_and_viewport(
