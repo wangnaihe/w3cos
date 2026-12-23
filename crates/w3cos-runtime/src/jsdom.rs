@@ -858,32 +858,34 @@ fn func(f: impl Fn(Value, Vec<Value>) -> Value + 'static) -> Value {
     realm_function(generation, f)
 }
 
+#[inline(never)]
+fn finish_realm_function(function: Value) -> Value {
+    function.set_property("length", Value::Number(0.0));
+    function
+}
+
 fn func_slice(f: impl Fn(Value, &[Value]) -> Value + 'static) -> Value {
     let generation = realm_generation();
-    let function = Value::function_slice(move |this, args| {
+    finish_realm_function(Value::function_slice(move |this, args| {
         if bridge_realm_is_current(generation) {
             f(this, args)
         } else {
             Value::Undefined
         }
-    });
-    function.set_property("length", Value::Number(0.0));
-    function
+    }))
 }
 
 pub(crate) fn realm_function(
     generation: u32,
     f: impl Fn(Value, Vec<Value>) -> Value + 'static,
 ) -> Value {
-    let function = Value::function(move |this, args| {
+    finish_realm_function(Value::function(move |this, args| {
         if bridge_realm_is_current(generation) {
             f(this, args)
         } else {
             Value::Undefined
         }
-    });
-    function.set_property("length", Value::Number(0.0));
-    function
+    }))
 }
 
 pub(crate) fn associate_callback_global(callback: &Value, global: &Value) {
@@ -20333,15 +20335,28 @@ pub fn window_value() -> Value {
     value
 }
 
-fn build_window_value() -> Value {
-    let mut props: HashMap<String, Value> = HashMap::new();
+#[inline(never)]
+fn insert_window_prop(props: &mut HashMap<String, Value>, name: &str, value: Value) {
+    props.insert(name.to_string(), value);
+}
 
-    props.insert("document".to_string(), document_value());
+#[inline(never)]
+fn insert_window_table(props: &mut HashMap<String, Value>, entries: &[(&str, fn() -> Value)]) {
+    for &(name, ctor) in entries {
+        props.insert(name.to_string(), ctor());
+    }
+}
+
+fn build_window_value() -> Value {
+    let mut props: HashMap<String, Value> = HashMap::with_capacity(512);
+
+    insert_window_prop(&mut props, "document", document_value());
     // ESM globals resolve through this window. Reuse the core console sink so
     // compiled console calls have the same opt-in diagnostic output as direct
     // core calls, rather than silently calling a missing window property.
-    props.insert(
-        "console".to_string(),
+    insert_window_prop(
+        &mut props,
+        "console",
         Value::object(
             ["log", "info", "warn", "error", "debug"]
                 .into_iter()
@@ -20354,13 +20369,19 @@ fn build_window_value() -> Value {
                 .collect(),
         ),
     );
-    props.insert("String".to_string(), string_compat_class());
-    props.insert("Number".to_string(), number_compat_class());
-    props.insert("Boolean".to_string(), boolean_compat_class());
+    insert_window_table(
+        &mut props,
+        &[
+            ("String", string_compat_class),
+            ("Number", number_compat_class),
+            ("Boolean", boolean_compat_class),
+        ],
+    );
     // The global numeric predicates coerce their argument. They are not the
     // stricter Number.isFinite/Number.isNaN static methods above.
-    props.insert(
-        "isFinite".to_string(),
+    insert_window_prop(
+        &mut props,
+        "isFinite",
         Value::function(|_, args| {
             Value::Bool(
                 args.first()
@@ -20371,8 +20392,9 @@ fn build_window_value() -> Value {
             )
         }),
     );
-    props.insert(
-        "isNaN".to_string(),
+    insert_window_prop(
+        &mut props,
+        "isNaN",
         Value::function(|_, args| {
             Value::Bool(
                 args.first()
@@ -20385,10 +20407,15 @@ fn build_window_value() -> Value {
     );
     // parseInt/parseFloat are single realm functions shared with the Number
     // constructor (ECMA-262: Number.parseFloat is the same object as parseFloat).
-    props.insert("parseInt".to_string(), w3cos_core::parse_int_value());
-    props.insert("parseFloat".to_string(), w3cos_core::parse_float_value());
-    props.insert("Promise".to_string(), promise_constructor_value());
-    props.insert("BarProp".to_string(), bar_prop_class());
+    insert_window_table(
+        &mut props,
+        &[
+            ("parseInt", w3cos_core::parse_int_value),
+            ("parseFloat", w3cos_core::parse_float_value),
+            ("Promise", promise_constructor_value),
+            ("BarProp", bar_prop_class),
+        ],
+    );
     for name in [
         "locationbar",
         "menubar",
@@ -20397,21 +20424,28 @@ fn build_window_value() -> Value {
         "statusbar",
         "toolbar",
     ] {
-        props.insert(name.to_string(), bar_prop_value());
+        insert_window_prop(&mut props, name, bar_prop_value());
     }
-    props.insert("navigator".to_string(), navigator_value());
-    props.insert("location".to_string(), location_value());
-    props.insert("performance".to_string(), performance_value());
-    props.insert("crypto".to_string(), crypto_value());
-    props.insert("localStorage".to_string(), storage_value(true));
-    props.insert("sessionStorage".to_string(), storage_value(false));
-    props.insert(
-        "indexedDB".to_string(),
-        crate::indexed_db_web::factory_value(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("navigator", navigator_value),
+            ("location", location_value),
+            ("performance", performance_value),
+            ("crypto", crypto_value),
+        ],
     );
-    props.insert(
-        "IDBKeyRange".to_string(),
-        crate::indexed_db_web::key_range_constructor_value(),
+    insert_window_prop(&mut props, "localStorage", storage_value(true));
+    insert_window_prop(&mut props, "sessionStorage", storage_value(false));
+    insert_window_table(
+        &mut props,
+        &[
+            ("indexedDB", crate::indexed_db_web::factory_value),
+            (
+                "IDBKeyRange",
+                crate::indexed_db_web::key_range_constructor_value,
+            ),
+        ],
     );
     for name in crate::indexed_db_web::IDB_INTERFACE_NAMES {
         if *name != "IDBKeyRange" {
@@ -20421,50 +20455,57 @@ fn build_window_value() -> Value {
             );
         }
     }
-    props.insert("WebSocket".to_string(), crate::websocket::websocket_class());
-    props.insert(
-        "EventSource".to_string(),
-        crate::eventsource::event_source_class(),
-    );
-    props.insert(
-        "XMLHttpRequest".to_string(),
-        crate::xhr::xml_http_request_class(),
-    );
-    props.insert(
-        "XMLHttpRequestEventTarget".to_string(),
-        crate::xhr::xml_http_request_event_target_class(),
-    );
-    props.insert(
-        "XMLHttpRequestUpload".to_string(),
-        crate::xhr::xml_http_request_upload_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("WebSocket", crate::websocket::websocket_class),
+            ("EventSource", crate::eventsource::event_source_class),
+            ("XMLHttpRequest", crate::xhr::xml_http_request_class),
+            (
+                "XMLHttpRequestEventTarget",
+                crate::xhr::xml_http_request_event_target_class,
+            ),
+            (
+                "XMLHttpRequestUpload",
+                crate::xhr::xml_http_request_upload_class,
+            ),
+        ],
     );
     for name in ["Image", "Audio", "Option"] {
-        props.insert(name.to_string(), legacy_element_factory_class(name));
+        insert_window_prop(&mut props, name, legacy_element_factory_class(name));
     }
-    props.insert(
-        "Notification".to_string(),
+    insert_window_prop(
+        &mut props,
+        "Notification",
         crate::notification_web::notification_class(),
     );
     #[cfg(feature = "web-media-advanced")]
     {
-        props.insert(
-            "MediaStream".to_string(),
-            crate::media_devices_web::media_stream_class(),
-        );
-        props.insert(
-            "MediaStreamTrack".to_string(),
-            crate::media_devices_web::media_stream_track_class(),
+        insert_window_table(
+            &mut props,
+            &[
+                ("MediaStream", crate::media_devices_web::media_stream_class),
+                (
+                    "MediaStreamTrack",
+                    crate::media_devices_web::media_stream_track_class,
+                ),
+            ],
         );
     }
     #[cfg(all(feature = "web-graphics-advanced", feature = "web-media-advanced"))]
     {
-        props.insert(
-            "MediaStreamTrackGenerator".to_string(),
-            crate::media_devices_web::media_stream_track_generator_class(),
-        );
-        props.insert(
-            "MediaStreamTrackProcessor".to_string(),
-            crate::media_devices_web::media_stream_track_processor_class(),
+        insert_window_table(
+            &mut props,
+            &[
+                (
+                    "MediaStreamTrackGenerator",
+                    crate::media_devices_web::media_stream_track_generator_class,
+                ),
+                (
+                    "MediaStreamTrackProcessor",
+                    crate::media_devices_web::media_stream_track_processor_class,
+                ),
+            ],
         );
     }
     #[cfg(feature = "web-media-advanced")]
@@ -20474,50 +20515,47 @@ fn build_window_value() -> Value {
             "MediaStreamTrackAudioStats",
             "MediaStreamTrackVideoStats",
         ] {
-            props.insert(
-                name.to_string(),
+            insert_window_prop(
+                &mut props,
+                name,
                 crate::media_devices_web::media_stats_class(name),
             );
         }
-        props.insert(
-            "MediaRecorder".to_string(),
-            crate::media_recording_web::media_recorder_class(),
-        );
-        props.insert(
-            "ImageCapture".to_string(),
-            crate::media_recording_web::image_capture_class(),
-        );
-        props.insert(
-            "CaptureController".to_string(),
-            crate::media_recording_web::capture_controller_class(),
-        );
-        props.insert(
-            "CropTarget".to_string(),
-            crate::media_recording_web::crop_target_class(),
-        );
-        props.insert(
-            "RestrictionTarget".to_string(),
-            crate::media_recording_web::restriction_target_class(),
-        );
-        props.insert(
-            "BrowserCaptureMediaStreamTrack".to_string(),
-            crate::media_recording_web::browser_capture_media_stream_track_class(),
-        );
-        props.insert(
-            "MediaSource".to_string(),
-            crate::media_source_web::media_source_class(),
-        );
-        props.insert(
-            "MediaSourceHandle".to_string(),
-            crate::media_source_web::media_source_handle_class(),
-        );
-        props.insert(
-            "SourceBuffer".to_string(),
-            crate::media_source_web::source_buffer_class(),
-        );
-        props.insert(
-            "SourceBufferList".to_string(),
-            crate::media_source_web::source_buffer_list_class(),
+        insert_window_table(
+            &mut props,
+            &[
+                (
+                    "MediaRecorder",
+                    crate::media_recording_web::media_recorder_class,
+                ),
+                (
+                    "ImageCapture",
+                    crate::media_recording_web::image_capture_class,
+                ),
+                (
+                    "CaptureController",
+                    crate::media_recording_web::capture_controller_class,
+                ),
+                ("CropTarget", crate::media_recording_web::crop_target_class),
+                (
+                    "RestrictionTarget",
+                    crate::media_recording_web::restriction_target_class,
+                ),
+                (
+                    "BrowserCaptureMediaStreamTrack",
+                    crate::media_recording_web::browser_capture_media_stream_track_class,
+                ),
+                ("MediaSource", crate::media_source_web::media_source_class),
+                (
+                    "MediaSourceHandle",
+                    crate::media_source_web::media_source_handle_class,
+                ),
+                ("SourceBuffer", crate::media_source_web::source_buffer_class),
+                (
+                    "SourceBufferList",
+                    crate::media_source_web::source_buffer_list_class,
+                ),
+            ],
         );
     }
     for name in [
@@ -20526,7 +20564,7 @@ fn build_window_value() -> Value {
         "PaymentRequest",
         "PaymentResponse",
     ] {
-        props.insert(name.to_string(), crate::payment_web::class_for(name));
+        insert_window_prop(&mut props, name, crate::payment_web::class_for(name));
     }
     #[cfg(feature = "web-graphics-advanced")]
     {
@@ -20541,15 +20579,15 @@ fn build_window_value() -> Value {
             "VideoEncoder",
             "VideoFrame",
         ] {
-            props.insert(name.to_string(), crate::webcodecs_web::class_for(name));
+            insert_window_prop(&mut props, name, crate::webcodecs_web::class_for(name));
         }
         for name in ["ImageDecoder", "ImageTrack", "ImageTrackList"] {
-            props.insert(name.to_string(), crate::image_decoder_web::class_for(name));
+            insert_window_prop(&mut props, name, crate::image_decoder_web::class_for(name));
         }
     }
     #[cfg(feature = "web-media-advanced")]
     for (name, class) in crate::webrtc_web::classes() {
-        props.insert(name.to_string(), class);
+        insert_window_prop(&mut props, name, class);
     }
     for name in crate::experimental_web::INTERFACES {
         props.insert(
@@ -20566,33 +20604,32 @@ fn build_window_value() -> Value {
     #[cfg(feature = "web-graphics-advanced")]
     {
         for name in crate::webxr_web::INTERFACES {
-            props.insert(name.to_string(), crate::webxr_web::class_for(name));
+            insert_window_prop(&mut props, name, crate::webxr_web::class_for(name));
         }
         for name in crate::webgpu_web::INTERFACES {
-            props.insert(name.to_string(), crate::webgpu_web::class_for(name));
+            insert_window_prop(&mut props, name, crate::webgpu_web::class_for(name));
         }
         for name in crate::webgl_web::INTERFACES {
-            props.insert(name.to_string(), crate::webgl_web::class_for(name));
+            insert_window_prop(&mut props, name, crate::webgl_web::class_for(name));
         }
         for name in crate::webgpu_web::CONSTANTS {
-            props.insert(name.to_string(), crate::webgpu_web::constant_value(name));
+            insert_window_prop(&mut props, name, crate::webgpu_web::constant_value(name));
         }
     }
-    props.insert(
-        "sharedStorage".to_string(),
-        crate::experimental_web::shared_storage_value(),
-    );
-    props.insert(
-        "viewport".to_string(),
-        crate::experimental_web::viewport_value(),
-    );
-    props.insert(
-        "queryLocalFonts".to_string(),
-        crate::experimental_web::query_local_fonts_value(),
-    );
-    props.insert(
-        "fetchLater".to_string(),
-        crate::experimental_web::fetch_later_value(),
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "sharedStorage",
+                crate::experimental_web::shared_storage_value,
+            ),
+            ("viewport", crate::experimental_web::viewport_value),
+            (
+                "queryLocalFonts",
+                crate::experimental_web::query_local_fonts_value,
+            ),
+            ("fetchLater", crate::experimental_web::fetch_later_value),
+        ],
     );
     #[cfg(feature = "web-media-advanced")]
     for name in [
@@ -20631,202 +20668,149 @@ fn build_window_value() -> Value {
         "WaveShaperNode",
         "Worklet",
     ] {
-        props.insert(name.to_string(), crate::audio_web::class_for(name));
+        insert_window_prop(&mut props, name, crate::audio_web::class_for(name));
     }
     #[cfg(feature = "web-media-advanced")]
     {
-        props.insert(
-            "MediaDeviceInfo".to_string(),
-            crate::media_devices_web::media_device_info_class(),
-        );
-        props.insert(
-            "InputDeviceInfo".to_string(),
-            crate::media_devices_web::input_device_info_class(),
-        );
-        props.insert(
-            "MediaDevices".to_string(),
-            crate::media_devices_web::media_devices_class(),
-        );
-        props.insert(
-            "OverconstrainedError".to_string(),
-            crate::media_devices_web::overconstrained_error_class(),
+        insert_window_table(
+            &mut props,
+            &[
+                (
+                    "MediaDeviceInfo",
+                    crate::media_devices_web::media_device_info_class,
+                ),
+                (
+                    "InputDeviceInfo",
+                    crate::media_devices_web::input_device_info_class,
+                ),
+                (
+                    "MediaDevices",
+                    crate::media_devices_web::media_devices_class,
+                ),
+                (
+                    "OverconstrainedError",
+                    crate::media_devices_web::overconstrained_error_class,
+                ),
+            ],
         );
     }
     let speech_recognition = crate::speech_web::speech_recognition_class();
-    props.insert("SpeechRecognition".to_string(), speech_recognition.clone());
-    props.insert("webkitSpeechRecognition".to_string(), speech_recognition);
+    insert_window_prop(&mut props, "SpeechRecognition", speech_recognition.clone());
+    insert_window_prop(&mut props, "webkitSpeechRecognition", speech_recognition);
     let speech_grammar = crate::speech_web::speech_grammar_class();
-    props.insert("SpeechGrammar".to_string(), speech_grammar.clone());
-    props.insert("webkitSpeechGrammar".to_string(), speech_grammar);
+    insert_window_prop(&mut props, "SpeechGrammar", speech_grammar.clone());
+    insert_window_prop(&mut props, "webkitSpeechGrammar", speech_grammar);
     let speech_grammar_list = crate::speech_web::speech_grammar_list_class();
-    props.insert("SpeechGrammarList".to_string(), speech_grammar_list.clone());
-    props.insert("webkitSpeechGrammarList".to_string(), speech_grammar_list);
-    props.insert(
-        "SpeechRecognitionPhrase".to_string(),
-        crate::speech_web::speech_recognition_phrase_class(),
-    );
-    props.insert(
-        "SpeechSynthesis".to_string(),
-        crate::speech_synthesis_web::speech_synthesis_class(),
-    );
-    props.insert(
-        "SpeechSynthesisUtterance".to_string(),
-        crate::speech_synthesis_web::speech_synthesis_utterance_class(),
-    );
-    props.insert(
-        "SpeechSynthesisVoice".to_string(),
-        crate::speech_synthesis_web::speech_synthesis_voice_class(),
-    );
-    props.insert(
-        "speechSynthesis".to_string(),
-        crate::speech_synthesis_web::speech_synthesis_value(),
-    );
-    props.insert(
-        "ClipboardItem".to_string(),
-        crate::clipboard_web::clipboard_item_class(),
-    );
-    props.insert(
-        "Clipboard".to_string(),
-        crate::clipboard_web::clipboard_class(),
-    );
-    props.insert(
-        "DataTransferItem".to_string(),
-        crate::clipboard_web::data_transfer_item_class(),
-    );
-    props.insert(
-        "DataTransferItemList".to_string(),
-        crate::clipboard_web::data_transfer_item_list_class(),
-    );
-    props.insert(
-        "FileList".to_string(),
-        crate::clipboard_web::file_list_class(),
-    );
-    props.insert(
-        "Geolocation".to_string(),
-        crate::geolocation_web::geolocation_class(),
-    );
-    props.insert(
-        "GeolocationCoordinates".to_string(),
-        crate::geolocation_web::coordinates_class(),
-    );
-    props.insert(
-        "GeolocationPosition".to_string(),
-        crate::geolocation_web::position_class(),
-    );
-    props.insert(
-        "GeolocationPositionError".to_string(),
-        crate::geolocation_web::position_error_class(),
-    );
-    props.insert(
-        "DataTransfer".to_string(),
-        crate::clipboard_web::data_transfer_class(),
-    );
-    props.insert("Worker".to_string(), crate::worker_web::worker_class());
-    props.insert(
-        "SharedWorker".to_string(),
-        crate::worker_web::shared_worker_class(),
-    );
-    props.insert(
-        "MessagePort".to_string(),
-        crate::worker_web::message_port_class(),
-    );
-    props.insert(
-        "MessageChannel".to_string(),
-        crate::worker_web::message_channel_class(),
-    );
-    props.insert(
-        "BroadcastChannel".to_string(),
-        crate::worker_web::broadcast_channel_class(),
-    );
-    props.insert(
-        "CustomElementRegistry".to_string(),
-        crate::custom_elements_web::custom_element_registry_class(),
-    );
-    props.insert(
-        "CustomStateSet".to_string(),
-        crate::custom_elements_web::custom_state_set_class(),
-    );
-    props.insert(
-        "ElementInternals".to_string(),
-        crate::custom_elements_web::element_internals_class(),
-    );
-    props.insert(
-        "CSSPseudoElement".to_string(),
-        crate::custom_elements_web::css_pseudo_element_class(),
-    );
-    props.insert(
-        "EditContext".to_string(),
-        crate::edit_context_web::edit_context_class(),
-    );
-    props.insert(
-        "TextFormat".to_string(),
-        crate::edit_context_web::text_format_class(),
-    );
-    props.insert(
-        "customElements".to_string(),
-        crate::custom_elements_web::custom_elements_value(),
-    );
-    props.insert("Cache".to_string(), crate::cache_web::cache_class());
-    props.insert(
-        "CacheStorage".to_string(),
-        crate::cache_web::cache_storage_class(),
-    );
-    props.insert(
-        "caches".to_string(),
-        crate::cache_web::cache_storage_value(),
-    );
-    props.insert(
-        "scheduler".to_string(),
-        crate::scheduler_web::scheduler_value(),
-    );
-    props.insert(
-        "cookieStore".to_string(),
-        crate::cookie_store_web::cookie_store_value(),
-    );
-    props.insert(
-        "CookieStore".to_string(),
-        crate::cookie_store_web::cookie_store_class(),
-    );
-    props.insert(
-        "CookieChangeEvent".to_string(),
-        crate::cookie_store_web::cookie_change_event_class(),
-    );
-    props.insert("Lock".to_string(), crate::locks_web::lock_class());
-    props.insert(
-        "LockManager".to_string(),
-        crate::locks_web::lock_manager_class(),
-    );
-    props.insert(
-        "TaskController".to_string(),
-        crate::scheduler_web::task_controller_class(),
-    );
-    props.insert(
-        "TaskSignal".to_string(),
-        crate::scheduler_web::task_signal_class(),
-    );
-    props.insert(
-        "Scheduler".to_string(),
-        crate::scheduler_web::scheduler_class(),
-    );
-    props.insert(
-        "WakeLock".to_string(),
-        crate::wake_lock_web::wake_lock_class(),
-    );
-    props.insert(
-        "WakeLockSentinel".to_string(),
-        crate::wake_lock_web::wake_lock_sentinel_class(),
-    );
-    props.insert(
-        "PermissionStatus".to_string(),
-        crate::permissions_web::permission_status_class(),
-    );
-    props.insert(
-        "Permissions".to_string(),
-        crate::permissions_web::permissions_class(),
-    );
-    props.insert(
-        "Bluetooth".to_string(),
-        crate::bluetooth_web::bluetooth_class(),
+    insert_window_prop(&mut props, "SpeechGrammarList", speech_grammar_list.clone());
+    insert_window_prop(&mut props, "webkitSpeechGrammarList", speech_grammar_list);
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "SpeechRecognitionPhrase",
+                crate::speech_web::speech_recognition_phrase_class,
+            ),
+            (
+                "SpeechSynthesis",
+                crate::speech_synthesis_web::speech_synthesis_class,
+            ),
+            (
+                "SpeechSynthesisUtterance",
+                crate::speech_synthesis_web::speech_synthesis_utterance_class,
+            ),
+            (
+                "SpeechSynthesisVoice",
+                crate::speech_synthesis_web::speech_synthesis_voice_class,
+            ),
+            (
+                "speechSynthesis",
+                crate::speech_synthesis_web::speech_synthesis_value,
+            ),
+            ("ClipboardItem", crate::clipboard_web::clipboard_item_class),
+            ("Clipboard", crate::clipboard_web::clipboard_class),
+            (
+                "DataTransferItem",
+                crate::clipboard_web::data_transfer_item_class,
+            ),
+            (
+                "DataTransferItemList",
+                crate::clipboard_web::data_transfer_item_list_class,
+            ),
+            ("FileList", crate::clipboard_web::file_list_class),
+            ("Geolocation", crate::geolocation_web::geolocation_class),
+            (
+                "GeolocationCoordinates",
+                crate::geolocation_web::coordinates_class,
+            ),
+            (
+                "GeolocationPosition",
+                crate::geolocation_web::position_class,
+            ),
+            (
+                "GeolocationPositionError",
+                crate::geolocation_web::position_error_class,
+            ),
+            ("DataTransfer", crate::clipboard_web::data_transfer_class),
+            ("Worker", crate::worker_web::worker_class),
+            ("SharedWorker", crate::worker_web::shared_worker_class),
+            ("MessagePort", crate::worker_web::message_port_class),
+            ("MessageChannel", crate::worker_web::message_channel_class),
+            (
+                "BroadcastChannel",
+                crate::worker_web::broadcast_channel_class,
+            ),
+            (
+                "CustomElementRegistry",
+                crate::custom_elements_web::custom_element_registry_class,
+            ),
+            (
+                "CustomStateSet",
+                crate::custom_elements_web::custom_state_set_class,
+            ),
+            (
+                "ElementInternals",
+                crate::custom_elements_web::element_internals_class,
+            ),
+            (
+                "CSSPseudoElement",
+                crate::custom_elements_web::css_pseudo_element_class,
+            ),
+            ("EditContext", crate::edit_context_web::edit_context_class),
+            ("TextFormat", crate::edit_context_web::text_format_class),
+            (
+                "customElements",
+                crate::custom_elements_web::custom_elements_value,
+            ),
+            ("Cache", crate::cache_web::cache_class),
+            ("CacheStorage", crate::cache_web::cache_storage_class),
+            ("caches", crate::cache_web::cache_storage_value),
+            ("scheduler", crate::scheduler_web::scheduler_value),
+            ("cookieStore", crate::cookie_store_web::cookie_store_value),
+            ("CookieStore", crate::cookie_store_web::cookie_store_class),
+            (
+                "CookieChangeEvent",
+                crate::cookie_store_web::cookie_change_event_class,
+            ),
+            ("Lock", crate::locks_web::lock_class),
+            ("LockManager", crate::locks_web::lock_manager_class),
+            (
+                "TaskController",
+                crate::scheduler_web::task_controller_class,
+            ),
+            ("TaskSignal", crate::scheduler_web::task_signal_class),
+            ("Scheduler", crate::scheduler_web::scheduler_class),
+            ("WakeLock", crate::wake_lock_web::wake_lock_class),
+            (
+                "WakeLockSentinel",
+                crate::wake_lock_web::wake_lock_sentinel_class,
+            ),
+            (
+                "PermissionStatus",
+                crate::permissions_web::permission_status_class,
+            ),
+            ("Permissions", crate::permissions_web::permissions_class),
+            ("Bluetooth", crate::bluetooth_web::bluetooth_class),
+        ],
     );
     for name in crate::bluetooth_web::BLUETOOTH_INTERFACE_NAMES {
         props.insert(
@@ -20834,87 +20818,88 @@ fn build_window_value() -> Value {
             crate::bluetooth_web::interface_class(name),
         );
     }
-    props.insert(
-        "NetworkInformation".to_string(),
-        crate::network_information_web::network_information_class(),
-    );
-    props.insert(
-        "StorageManager".to_string(),
-        crate::storage_manager_web::storage_manager_class(),
-    );
-    props.insert(
-        "StorageBucketManager".to_string(),
-        crate::storage_buckets_web::storage_bucket_manager_class(),
-    );
-    props.insert(
-        "StorageBucket".to_string(),
-        crate::storage_buckets_web::storage_bucket_class(),
-    );
-    props.insert(
-        "UserActivation".to_string(),
-        crate::user_activation_web::user_activation_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "NetworkInformation",
+                crate::network_information_web::network_information_class,
+            ),
+            (
+                "StorageManager",
+                crate::storage_manager_web::storage_manager_class,
+            ),
+            (
+                "StorageBucketManager",
+                crate::storage_buckets_web::storage_bucket_manager_class,
+            ),
+            (
+                "StorageBucket",
+                crate::storage_buckets_web::storage_bucket_class,
+            ),
+            (
+                "UserActivation",
+                crate::user_activation_web::user_activation_class,
+            ),
+        ],
     );
     #[cfg(feature = "web-media-advanced")]
     {
-        props.insert(
-            "MediaMetadata".to_string(),
-            crate::media_session_web::media_metadata_class(),
-        );
-        props.insert(
-            "ChapterInformation".to_string(),
-            crate::media_session_web::chapter_information_class(),
-        );
-        props.insert(
-            "MediaSession".to_string(),
-            crate::media_session_web::media_session_class(),
+        insert_window_table(
+            &mut props,
+            &[
+                (
+                    "MediaMetadata",
+                    crate::media_session_web::media_metadata_class,
+                ),
+                (
+                    "ChapterInformation",
+                    crate::media_session_web::chapter_information_class,
+                ),
+                (
+                    "MediaSession",
+                    crate::media_session_web::media_session_class,
+                ),
+            ],
         );
     }
-    props.insert(
-        "BatteryManager".to_string(),
+    insert_window_prop(
+        &mut props,
+        "BatteryManager",
         crate::battery_web::battery_manager_class(),
     );
     #[cfg(feature = "web-media-advanced")]
-    props.insert(
-        "MediaCapabilities".to_string(),
-        crate::media_capabilities_web::media_capabilities_class(),
-    );
-    props.insert(
-        "Navigator".to_string(),
-        crate::navigator_web::navigator_class(),
-    );
-    props.insert(
-        "NavigatorLogin".to_string(),
-        crate::navigator_web::navigator_login_class(),
-    );
-    props.insert(
-        "NavigatorManagedData".to_string(),
-        crate::navigator_web::navigator_managed_data_class(),
-    );
-    props.insert(
-        "Serial".to_string(),
-        crate::device_access_web::serial_class(),
-    );
-    props.insert(
-        "SerialPort".to_string(),
-        crate::device_access_web::serial_port_class(),
-    );
-    props.insert("HID".to_string(), crate::device_access_web::hid_class());
-    props.insert(
-        "HIDDevice".to_string(),
-        crate::device_access_web::hid_device_class(),
-    );
-    props.insert(
-        "HIDInputReportEvent".to_string(),
-        crate::device_access_web::hid_input_report_event_class(),
-    );
-    props.insert(
-        "HIDConnectionEvent".to_string(),
-        crate::device_access_web::hid_connection_event_class(),
-    );
-    props.insert("USB".to_string(), crate::device_access_web::usb_class());
-    props.insert(
-        "USBDevice".to_string(),
-        crate::device_access_web::usb_device_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "MediaCapabilities",
+                crate::media_capabilities_web::media_capabilities_class,
+            ),
+            ("Navigator", crate::navigator_web::navigator_class),
+            (
+                "NavigatorLogin",
+                crate::navigator_web::navigator_login_class,
+            ),
+            (
+                "NavigatorManagedData",
+                crate::navigator_web::navigator_managed_data_class,
+            ),
+            ("Serial", crate::device_access_web::serial_class),
+            ("SerialPort", crate::device_access_web::serial_port_class),
+            ("HID", crate::device_access_web::hid_class),
+            ("HIDDevice", crate::device_access_web::hid_device_class),
+            (
+                "HIDInputReportEvent",
+                crate::device_access_web::hid_input_report_event_class,
+            ),
+            (
+                "HIDConnectionEvent",
+                crate::device_access_web::hid_connection_event_class,
+            ),
+            ("USB", crate::device_access_web::usb_class),
+            ("USBDevice", crate::device_access_web::usb_device_class),
+        ],
     );
     for name in crate::device_access_web::USB_RECORD_NAMES {
         props.insert(
@@ -20922,167 +20907,127 @@ fn build_window_value() -> Value {
             crate::device_access_web::usb_record_class(name),
         );
     }
-    props.insert(
-        "USBConnectionEvent".to_string(),
-        crate::device_access_web::usb_connection_event_class(),
-    );
-    props.insert(
-        "Keyboard".to_string(),
-        crate::window_environment_web::keyboard_class(),
-    );
-    props.insert(
-        "KeyboardLayoutMap".to_string(),
-        crate::window_environment_web::keyboard_layout_map_class(),
-    );
-    props.insert(
-        "VirtualKeyboard".to_string(),
-        crate::window_environment_web::virtual_keyboard_class(),
-    );
-    props.insert(
-        "DevicePosture".to_string(),
-        crate::window_environment_web::device_posture_class(),
-    );
-    props.insert(
-        "WindowControlsOverlay".to_string(),
-        crate::window_environment_web::window_controls_overlay_class(),
-    );
-    props.insert(
-        "Scheduling".to_string(),
-        crate::window_environment_web::scheduling_class(),
-    );
-    props.insert(
-        "Presentation".to_string(),
-        crate::presentation_web::presentation_class(),
-    );
-    props.insert(
-        "PresentationRequest".to_string(),
-        crate::presentation_web::presentation_request_class(),
-    );
-    props.insert(
-        "PresentationAvailability".to_string(),
-        crate::presentation_web::presentation_availability_class(),
-    );
-    props.insert(
-        "PresentationConnection".to_string(),
-        crate::presentation_web::presentation_connection_class(),
-    );
-    props.insert(
-        "PresentationConnectionList".to_string(),
-        crate::presentation_web::presentation_connection_list_class(),
-    );
-    props.insert(
-        "PresentationReceiver".to_string(),
-        crate::presentation_web::presentation_receiver_class(),
-    );
-    props.insert(
-        "PresentationConnectionAvailableEvent".to_string(),
-        crate::presentation_web::presentation_connection_available_event_class(),
-    );
-    props.insert(
-        "PresentationConnectionCloseEvent".to_string(),
-        crate::presentation_web::presentation_connection_close_event_class(),
-    );
-    props.insert(
-        "IdleDetector".to_string(),
-        crate::user_mediated_web::idle_detector_class(),
-    );
-    props.insert(
-        "EyeDropper".to_string(),
-        crate::user_mediated_web::eye_dropper_class(),
-    );
-    props.insert(
-        "CloseWatcher".to_string(),
-        crate::close_watcher_web::close_watcher_class(),
-    );
-    props.insert(
-        "NDEFReader".to_string(),
-        crate::web_nfc::ndef_reader_class(),
-    );
-    props.insert(
-        "NDEFMessage".to_string(),
-        crate::web_nfc::ndef_message_class(),
-    );
-    props.insert(
-        "NDEFRecord".to_string(),
-        crate::web_nfc::ndef_record_class(),
-    );
-    props.insert(
-        "NDEFReadingEvent".to_string(),
-        crate::web_nfc::ndef_reading_event_class(),
-    );
-    props.insert("Plugin".to_string(), crate::navigator_web::plugin_class());
-    props.insert(
-        "PluginArray".to_string(),
-        crate::navigator_web::plugin_array_class(),
-    );
-    props.insert(
-        "MimeType".to_string(),
-        crate::navigator_web::mime_type_class(),
-    );
-    props.insert(
-        "MimeTypeArray".to_string(),
-        crate::navigator_web::mime_type_array_class(),
-    );
-    props.insert(
-        "MIDIAccess".to_string(),
-        crate::midi_web::midi_access_class(),
-    );
-    props.insert("MIDIPort".to_string(), crate::midi_web::midi_port_class());
-    props.insert("MIDIInput".to_string(), crate::midi_web::midi_input_class());
-    props.insert(
-        "MIDIOutput".to_string(),
-        crate::midi_web::midi_output_class(),
-    );
-    props.insert(
-        "MIDIInputMap".to_string(),
-        crate::midi_web::midi_input_map_class(),
-    );
-    props.insert(
-        "MIDIOutputMap".to_string(),
-        crate::midi_web::midi_output_map_class(),
-    );
-    props.insert(
-        "MIDIConnectionEvent".to_string(),
-        crate::midi_web::midi_connection_event_class(),
-    );
-    props.insert(
-        "MIDIMessageEvent".to_string(),
-        crate::midi_web::midi_message_event_class(),
-    );
-    props.insert(
-        "MediaKeyMessageEvent".to_string(),
-        crate::encrypted_media_web::media_key_message_event_class(),
-    );
-    props.insert(
-        "MediaKeySession".to_string(),
-        crate::encrypted_media_web::media_key_session_class(),
-    );
-    props.insert(
-        "MediaKeyStatusMap".to_string(),
-        crate::encrypted_media_web::media_key_status_map_class(),
-    );
-    props.insert(
-        "MediaKeySystemAccess".to_string(),
-        crate::encrypted_media_web::media_key_system_access_class(),
-    );
-    props.insert(
-        "MediaKeys".to_string(),
-        crate::encrypted_media_web::media_keys_class(),
-    );
-    props.insert(
-        "ServiceWorker".to_string(),
-        crate::service_worker_web::service_worker_class(),
-    );
-    props.insert(
-        "ServiceWorkerContainer".to_string(),
-        crate::service_worker_web::service_worker_container_class(),
-    );
-    props.insert(
-        "ServiceWorkerRegistration".to_string(),
-        crate::service_worker_web::service_worker_registration_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "USBConnectionEvent",
+                crate::device_access_web::usb_connection_event_class,
+            ),
+            ("Keyboard", crate::window_environment_web::keyboard_class),
+            (
+                "KeyboardLayoutMap",
+                crate::window_environment_web::keyboard_layout_map_class,
+            ),
+            (
+                "VirtualKeyboard",
+                crate::window_environment_web::virtual_keyboard_class,
+            ),
+            (
+                "DevicePosture",
+                crate::window_environment_web::device_posture_class,
+            ),
+            (
+                "WindowControlsOverlay",
+                crate::window_environment_web::window_controls_overlay_class,
+            ),
+            (
+                "Scheduling",
+                crate::window_environment_web::scheduling_class,
+            ),
+            ("Presentation", crate::presentation_web::presentation_class),
+            (
+                "PresentationRequest",
+                crate::presentation_web::presentation_request_class,
+            ),
+            (
+                "PresentationAvailability",
+                crate::presentation_web::presentation_availability_class,
+            ),
+            (
+                "PresentationConnection",
+                crate::presentation_web::presentation_connection_class,
+            ),
+            (
+                "PresentationConnectionList",
+                crate::presentation_web::presentation_connection_list_class,
+            ),
+            (
+                "PresentationReceiver",
+                crate::presentation_web::presentation_receiver_class,
+            ),
+            (
+                "PresentationConnectionAvailableEvent",
+                crate::presentation_web::presentation_connection_available_event_class,
+            ),
+            (
+                "PresentationConnectionCloseEvent",
+                crate::presentation_web::presentation_connection_close_event_class,
+            ),
+            (
+                "IdleDetector",
+                crate::user_mediated_web::idle_detector_class,
+            ),
+            ("EyeDropper", crate::user_mediated_web::eye_dropper_class),
+            (
+                "CloseWatcher",
+                crate::close_watcher_web::close_watcher_class,
+            ),
+            ("NDEFReader", crate::web_nfc::ndef_reader_class),
+            ("NDEFMessage", crate::web_nfc::ndef_message_class),
+            ("NDEFRecord", crate::web_nfc::ndef_record_class),
+            ("NDEFReadingEvent", crate::web_nfc::ndef_reading_event_class),
+            ("Plugin", crate::navigator_web::plugin_class),
+            ("PluginArray", crate::navigator_web::plugin_array_class),
+            ("MimeType", crate::navigator_web::mime_type_class),
+            ("MimeTypeArray", crate::navigator_web::mime_type_array_class),
+            ("MIDIAccess", crate::midi_web::midi_access_class),
+            ("MIDIPort", crate::midi_web::midi_port_class),
+            ("MIDIInput", crate::midi_web::midi_input_class),
+            ("MIDIOutput", crate::midi_web::midi_output_class),
+            ("MIDIInputMap", crate::midi_web::midi_input_map_class),
+            ("MIDIOutputMap", crate::midi_web::midi_output_map_class),
+            (
+                "MIDIConnectionEvent",
+                crate::midi_web::midi_connection_event_class,
+            ),
+            (
+                "MIDIMessageEvent",
+                crate::midi_web::midi_message_event_class,
+            ),
+            (
+                "MediaKeyMessageEvent",
+                crate::encrypted_media_web::media_key_message_event_class,
+            ),
+            (
+                "MediaKeySession",
+                crate::encrypted_media_web::media_key_session_class,
+            ),
+            (
+                "MediaKeyStatusMap",
+                crate::encrypted_media_web::media_key_status_map_class,
+            ),
+            (
+                "MediaKeySystemAccess",
+                crate::encrypted_media_web::media_key_system_access_class,
+            ),
+            ("MediaKeys", crate::encrypted_media_web::media_keys_class),
+            (
+                "ServiceWorker",
+                crate::service_worker_web::service_worker_class,
+            ),
+            (
+                "ServiceWorkerContainer",
+                crate::service_worker_web::service_worker_container_class,
+            ),
+            (
+                "ServiceWorkerRegistration",
+                crate::service_worker_web::service_worker_registration_class,
+            ),
+        ],
     );
     for name in ["PushManager", "PushSubscription", "PushSubscriptionOptions"] {
-        props.insert(name.to_string(), crate::push_web::class_for(name));
+        insert_window_prop(&mut props, name, crate::push_web::class_for(name));
     }
     for name in [
         "BackgroundFetchManager",
@@ -21091,254 +21036,222 @@ fn build_window_value() -> Value {
         "PeriodicSyncManager",
         "SyncManager",
     ] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::service_worker_web::companion_manager_class(name),
         );
     }
     for name in ["BackgroundFetchRecord", "BackgroundFetchRegistration"] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::service_worker_web::background_fetch_class(name),
         );
     }
-    props.insert(
-        "Credential".to_string(),
-        crate::credentials_web::credential_class(),
-    );
-    props.insert(
-        "PasswordCredential".to_string(),
-        crate::credentials_web::password_credential_class(),
-    );
-    props.insert(
-        "FederatedCredential".to_string(),
-        crate::credentials_web::federated_credential_class(),
-    );
-    props.insert(
-        "CredentialsContainer".to_string(),
-        crate::credentials_web::credentials_container_class(),
-    );
-    props.insert(
-        "DigitalCredential".to_string(),
-        crate::credentials_web::digital_credential_class(),
-    );
-    props.insert(
-        "IdentityCredential".to_string(),
-        crate::credentials_web::identity_credential_class(),
-    );
-    props.insert(
-        "IdentityCredentialError".to_string(),
-        crate::credentials_web::identity_credential_error_class(),
-    );
-    props.insert(
-        "IdentityProvider".to_string(),
-        crate::credentials_web::identity_provider_class(),
-    );
-    props.insert(
-        "AuthenticatorResponse".to_string(),
-        crate::credentials_web::authenticator_response_class(),
-    );
-    props.insert(
-        "AuthenticatorAssertionResponse".to_string(),
-        crate::credentials_web::authenticator_assertion_response_class(),
-    );
-    props.insert(
-        "AuthenticatorAttestationResponse".to_string(),
-        crate::credentials_web::authenticator_attestation_response_class(),
-    );
-    props.insert(
-        "PublicKeyCredential".to_string(),
-        crate::credentials_web::public_key_credential_class(),
-    );
-    props.insert(
-        "OTPCredential".to_string(),
-        crate::credentials_web::otp_credential_class(),
-    );
-    props.insert("Gamepad".to_string(), crate::gamepad_web::gamepad_class());
-    props.insert(
-        "GamepadButton".to_string(),
-        crate::gamepad_web::gamepad_button_class(),
-    );
-    props.insert(
-        "GamepadEvent".to_string(),
-        crate::gamepad_web::gamepad_event_class(),
-    );
-    props.insert(
-        "GamepadHapticActuator".to_string(),
-        crate::gamepad_web::gamepad_haptic_actuator_class(),
-    );
-    props.insert(
-        "DeviceOrientationEvent".to_string(),
-        crate::orientation_web::device_orientation_event_class(),
-    );
-    props.insert(
-        "DeviceMotionEvent".to_string(),
-        crate::orientation_web::device_motion_event_class(),
-    );
-    props.insert(
-        "DeviceMotionEventAcceleration".to_string(),
-        crate::orientation_web::device_motion_acceleration_class(),
-    );
-    props.insert(
-        "DeviceMotionEventRotationRate".to_string(),
-        crate::orientation_web::device_motion_rotation_rate_class(),
-    );
-    props.insert("Sensor".to_string(), crate::sensors_web::sensor_class());
-    props.insert(
-        "SensorErrorEvent".to_string(),
-        crate::sensors_web::sensor_error_event_class(),
-    );
-    props.insert(
-        "Accelerometer".to_string(),
-        crate::sensors_web::accelerometer_class(),
-    );
-    props.insert(
-        "Gyroscope".to_string(),
-        crate::sensors_web::gyroscope_class(),
-    );
-    props.insert(
-        "Magnetometer".to_string(),
-        crate::sensors_web::magnetometer_class(),
-    );
-    props.insert(
-        "GravitySensor".to_string(),
-        crate::sensors_web::gravity_sensor_class(),
-    );
-    props.insert(
-        "LinearAccelerationSensor".to_string(),
-        crate::sensors_web::linear_acceleration_sensor_class(),
-    );
-    props.insert(
-        "OrientationSensor".to_string(),
-        crate::sensors_web::orientation_sensor_class(),
-    );
-    props.insert(
-        "AbsoluteOrientationSensor".to_string(),
-        crate::sensors_web::absolute_orientation_sensor_class(),
-    );
-    props.insert(
-        "RelativeOrientationSensor".to_string(),
-        crate::sensors_web::relative_orientation_sensor_class(),
-    );
-    props.insert(
-        "AmbientLightSensor".to_string(),
-        crate::sensors_web::ambient_light_sensor_class(),
-    );
-    props.insert(
-        "ReadableStream".to_string(),
-        crate::streams_web::readable_stream_class(),
-    );
-    props.insert(
-        "ReadableStreamDefaultReader".to_string(),
-        crate::streams_web::readable_stream_default_reader_class(),
-    );
-    props.insert(
-        "ReadableStreamDefaultController".to_string(),
-        crate::streams_web::readable_stream_default_controller_class(),
-    );
-    props.insert(
-        "ReadableByteStreamController".to_string(),
-        crate::streams_web::readable_byte_stream_controller_class(),
-    );
-    props.insert(
-        "ReadableStreamBYOBReader".to_string(),
-        crate::streams_web::readable_stream_byob_reader_class(),
-    );
-    props.insert(
-        "ReadableStreamBYOBRequest".to_string(),
-        crate::streams_web::readable_stream_byob_request_class(),
-    );
-    props.insert(
-        "WritableStream".to_string(),
-        crate::streams_web::writable_stream_class(),
-    );
-    props.insert(
-        "WritableStreamDefaultWriter".to_string(),
-        crate::streams_web::writable_stream_default_writer_class(),
-    );
-    props.insert(
-        "WritableStreamDefaultController".to_string(),
-        crate::streams_web::writable_stream_default_controller_class(),
-    );
-    props.insert(
-        "TransformStream".to_string(),
-        crate::streams_web::transform_stream_class(),
-    );
-    props.insert(
-        "TransformStreamDefaultController".to_string(),
-        crate::streams_web::transform_stream_default_controller_class(),
-    );
-    props.insert(
-        "CountQueuingStrategy".to_string(),
-        crate::streams_web::count_queuing_strategy_class(),
-    );
-    props.insert(
-        "ByteLengthQueuingStrategy".to_string(),
-        crate::streams_web::byte_length_queuing_strategy_class(),
-    );
-    props.insert(
-        "TextEncoderStream".to_string(),
-        crate::streams_web::text_encoder_stream_class(),
-    );
-    props.insert(
-        "TextDecoderStream".to_string(),
-        crate::streams_web::text_decoder_stream_class(),
-    );
-    props.insert(
-        "CompressionStream".to_string(),
-        crate::streams_web::compression_stream_class(),
-    );
-    props.insert(
-        "DecompressionStream".to_string(),
-        crate::streams_web::decompression_stream_class(),
-    );
-    props.insert("IdleDeadline".to_string(), idle_deadline_class());
-    props.insert(
-        "FontFace".to_string(),
-        crate::font_loading_web::font_face_class(),
-    );
-    props.insert(
-        "FontFaceSet".to_string(),
-        crate::font_loading_web::font_face_set_class(),
-    );
-    props.insert("DOMParser".to_string(), dom_parser_class());
-    props.insert("XMLSerializer".to_string(), xml_serializer_class());
-    props.insert("CSS".to_string(), css_namespace_value());
-    props.insert(
-        "Highlight".to_string(),
-        crate::highlight_web::highlight_class(),
-    );
-    props.insert(
-        "HighlightRegistry".to_string(),
-        crate::highlight_web::highlight_registry_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("Credential", crate::credentials_web::credential_class),
+            (
+                "PasswordCredential",
+                crate::credentials_web::password_credential_class,
+            ),
+            (
+                "FederatedCredential",
+                crate::credentials_web::federated_credential_class,
+            ),
+            (
+                "CredentialsContainer",
+                crate::credentials_web::credentials_container_class,
+            ),
+            (
+                "DigitalCredential",
+                crate::credentials_web::digital_credential_class,
+            ),
+            (
+                "IdentityCredential",
+                crate::credentials_web::identity_credential_class,
+            ),
+            (
+                "IdentityCredentialError",
+                crate::credentials_web::identity_credential_error_class,
+            ),
+            (
+                "IdentityProvider",
+                crate::credentials_web::identity_provider_class,
+            ),
+            (
+                "AuthenticatorResponse",
+                crate::credentials_web::authenticator_response_class,
+            ),
+            (
+                "AuthenticatorAssertionResponse",
+                crate::credentials_web::authenticator_assertion_response_class,
+            ),
+            (
+                "AuthenticatorAttestationResponse",
+                crate::credentials_web::authenticator_attestation_response_class,
+            ),
+            (
+                "PublicKeyCredential",
+                crate::credentials_web::public_key_credential_class,
+            ),
+            (
+                "OTPCredential",
+                crate::credentials_web::otp_credential_class,
+            ),
+            ("Gamepad", crate::gamepad_web::gamepad_class),
+            ("GamepadButton", crate::gamepad_web::gamepad_button_class),
+            ("GamepadEvent", crate::gamepad_web::gamepad_event_class),
+            (
+                "GamepadHapticActuator",
+                crate::gamepad_web::gamepad_haptic_actuator_class,
+            ),
+            (
+                "DeviceOrientationEvent",
+                crate::orientation_web::device_orientation_event_class,
+            ),
+            (
+                "DeviceMotionEvent",
+                crate::orientation_web::device_motion_event_class,
+            ),
+            (
+                "DeviceMotionEventAcceleration",
+                crate::orientation_web::device_motion_acceleration_class,
+            ),
+            (
+                "DeviceMotionEventRotationRate",
+                crate::orientation_web::device_motion_rotation_rate_class,
+            ),
+            ("Sensor", crate::sensors_web::sensor_class),
+            (
+                "SensorErrorEvent",
+                crate::sensors_web::sensor_error_event_class,
+            ),
+            ("Accelerometer", crate::sensors_web::accelerometer_class),
+            ("Gyroscope", crate::sensors_web::gyroscope_class),
+            ("Magnetometer", crate::sensors_web::magnetometer_class),
+            ("GravitySensor", crate::sensors_web::gravity_sensor_class),
+            (
+                "LinearAccelerationSensor",
+                crate::sensors_web::linear_acceleration_sensor_class,
+            ),
+            (
+                "OrientationSensor",
+                crate::sensors_web::orientation_sensor_class,
+            ),
+            (
+                "AbsoluteOrientationSensor",
+                crate::sensors_web::absolute_orientation_sensor_class,
+            ),
+            (
+                "RelativeOrientationSensor",
+                crate::sensors_web::relative_orientation_sensor_class,
+            ),
+            (
+                "AmbientLightSensor",
+                crate::sensors_web::ambient_light_sensor_class,
+            ),
+            ("ReadableStream", crate::streams_web::readable_stream_class),
+            (
+                "ReadableStreamDefaultReader",
+                crate::streams_web::readable_stream_default_reader_class,
+            ),
+            (
+                "ReadableStreamDefaultController",
+                crate::streams_web::readable_stream_default_controller_class,
+            ),
+            (
+                "ReadableByteStreamController",
+                crate::streams_web::readable_byte_stream_controller_class,
+            ),
+            (
+                "ReadableStreamBYOBReader",
+                crate::streams_web::readable_stream_byob_reader_class,
+            ),
+            (
+                "ReadableStreamBYOBRequest",
+                crate::streams_web::readable_stream_byob_request_class,
+            ),
+            ("WritableStream", crate::streams_web::writable_stream_class),
+            (
+                "WritableStreamDefaultWriter",
+                crate::streams_web::writable_stream_default_writer_class,
+            ),
+            (
+                "WritableStreamDefaultController",
+                crate::streams_web::writable_stream_default_controller_class,
+            ),
+            (
+                "TransformStream",
+                crate::streams_web::transform_stream_class,
+            ),
+            (
+                "TransformStreamDefaultController",
+                crate::streams_web::transform_stream_default_controller_class,
+            ),
+            (
+                "CountQueuingStrategy",
+                crate::streams_web::count_queuing_strategy_class,
+            ),
+            (
+                "ByteLengthQueuingStrategy",
+                crate::streams_web::byte_length_queuing_strategy_class,
+            ),
+            (
+                "TextEncoderStream",
+                crate::streams_web::text_encoder_stream_class,
+            ),
+            (
+                "TextDecoderStream",
+                crate::streams_web::text_decoder_stream_class,
+            ),
+            (
+                "CompressionStream",
+                crate::streams_web::compression_stream_class,
+            ),
+            (
+                "DecompressionStream",
+                crate::streams_web::decompression_stream_class,
+            ),
+            ("IdleDeadline", idle_deadline_class),
+            ("FontFace", crate::font_loading_web::font_face_class),
+            ("FontFaceSet", crate::font_loading_web::font_face_set_class),
+            ("DOMParser", dom_parser_class),
+            ("XMLSerializer", xml_serializer_class),
+            ("CSS", css_namespace_value),
+            ("Highlight", crate::highlight_web::highlight_class),
+            (
+                "HighlightRegistry",
+                crate::highlight_web::highlight_registry_class,
+            ),
+        ],
     );
     for name in crate::css_typed_om_web::CLASS_NAMES {
-        props.insert(name.to_string(), crate::css_typed_om_web::class(name));
+        insert_window_prop(&mut props, name, crate::css_typed_om_web::class(name));
     }
     for name in crate::css_rules_web::CLASS_NAMES {
-        props.insert(name.to_string(), crate::css_rules_web::class(name));
+        insert_window_prop(&mut props, name, crate::css_rules_web::class(name));
     }
-    props.insert(
-        "CSSStyleDeclaration".to_string(),
-        css_style_declaration_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("CSSStyleDeclaration", css_style_declaration_class),
+            ("CSSStyleSheet", css_style_sheet_class),
+            ("StyleSheet", style_sheet_class),
+            ("StyleSheetList", style_sheet_list_class),
+            ("MediaList", media_list_class),
+            ("URL", w3cos_core::web::url_class),
+            ("URLSearchParams", w3cos_core::web::url_search_params_class),
+            ("URLPattern", w3cos_core::web::url_pattern_class),
+            ("NodeFilter", node_filter_value),
+        ],
     );
-    props.insert("CSSStyleSheet".to_string(), css_style_sheet_class());
-    props.insert("StyleSheet".to_string(), style_sheet_class());
-    props.insert("StyleSheetList".to_string(), style_sheet_list_class());
-    props.insert("MediaList".to_string(), media_list_class());
-    props.insert("URL".to_string(), w3cos_core::web::url_class());
-    props.insert(
-        "URLSearchParams".to_string(),
-        w3cos_core::web::url_search_params_class(),
-    );
-    props.insert(
-        "URLPattern".to_string(),
-        w3cos_core::web::url_pattern_class(),
-    );
-    props.insert("NodeFilter".to_string(), node_filter_value());
-    props.insert("NodeList".to_string(), dom_collection_class("NodeList"));
-    props.insert(
-        "HTMLCollection".to_string(),
+    insert_window_prop(&mut props, "NodeList", dom_collection_class("NodeList"));
+    insert_window_prop(
+        &mut props,
+        "HTMLCollection",
         dom_collection_class("HTMLCollection"),
     );
     for name in [
@@ -21351,26 +21264,29 @@ fn build_window_value() -> Value {
         "DOMMatrixReadOnly",
         "DOMMatrix",
     ] {
-        props.insert(name.to_string(), crate::geometry_web::class(name));
+        insert_window_prop(&mut props, name, crate::geometry_web::class(name));
     }
     for name in ["SVGPoint", "SVGRect", "SVGMatrix"] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::svg_values_web::geometry_alias_class(name),
         );
     }
     for name in crate::svg_values_web::SVG_VALUE_CLASS_NAMES {
-        props.insert(name.to_string(), crate::svg_values_web::class(name));
+        insert_window_prop(&mut props, name, crate::svg_values_web::class(name));
     }
-    props.insert(
-        "DOMException".to_string(),
-        crate::unsupported::dom_exception_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("DOMException", crate::unsupported::dom_exception_class),
+            ("DOMError", dom_error_class),
+            ("CryptoKey", crypto_key_class),
+            ("CaretPosition", caret_position_class),
+            ("MathMLElement", math_ml_element_class),
+            ("Window", window_class),
+        ],
     );
-    props.insert("DOMError".to_string(), dom_error_class());
-    props.insert("CryptoKey".to_string(), crypto_key_class());
-    props.insert("CaretPosition".to_string(), caret_position_class());
-    props.insert("MathMLElement".to_string(), math_ml_element_class());
-    props.insert("Window".to_string(), window_class());
     for name in [
         "External",
         "DocumentPictureInPicture",
@@ -21386,19 +21302,25 @@ fn build_window_value() -> Value {
         "TimeRanges",
         "WebSocketError",
     ] {
-        props.insert(name.to_string(), crate::compat_web::class(name));
+        insert_window_prop(&mut props, name, crate::compat_web::class(name));
     }
-    props.insert("external".to_string(), crate::compat_web::external_value());
-    props.insert(
-        "documentPictureInPicture".to_string(),
-        crate::compat_web::document_picture_in_picture_value(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("external", crate::compat_web::external_value),
+            (
+                "documentPictureInPicture",
+                crate::compat_web::document_picture_in_picture_value,
+            ),
+            (
+                "OffscreenCanvasRenderingContext2D",
+                crate::canvas_web::offscreen_canvas_rendering_context_2d_class,
+            ),
+        ],
     );
-    props.insert(
-        "OffscreenCanvasRenderingContext2D".to_string(),
-        crate::canvas_web::offscreen_canvas_rendering_context_2d_class(),
-    );
-    props.insert(
-        "WebKitCSSMatrix".to_string(),
+    insert_window_prop(
+        &mut props,
+        "WebKitCSSMatrix",
         crate::geometry_web::class("DOMMatrix"),
     );
     for name in [
@@ -21408,7 +21330,7 @@ fn build_window_value() -> Value {
         "FileSystemObserver",
         "FileSystemWritableFileStream",
     ] {
-        props.insert(name.to_string(), crate::file_system_web::class_for(name));
+        insert_window_prop(&mut props, name, crate::file_system_web::class_for(name));
     }
     for name in [
         "TextTrack",
@@ -21418,7 +21340,7 @@ fn build_window_value() -> Value {
         "VTTCue",
         "VideoPlaybackQuality",
     ] {
-        props.insert(name.to_string(), crate::text_tracks_web::class_for(name));
+        insert_window_prop(&mut props, name, crate::text_tracks_web::class_for(name));
     }
     for name in [
         "AnimationTrigger",
@@ -21435,23 +21357,16 @@ fn build_window_value() -> Value {
         "TimelineTriggerRangeList",
         "ViewTimeline",
     ] {
-        props.insert(name.to_string(), crate::animations_web::class_for(name));
+        insert_window_prop(&mut props, name, crate::animations_web::class_for(name));
     }
-    props.insert(
-        "XPathEvaluator".to_string(),
-        crate::xpath_web::xpath_evaluator_class(),
-    );
-    props.insert(
-        "XPathExpression".to_string(),
-        crate::xpath_web::xpath_expression_class(),
-    );
-    props.insert(
-        "XPathResult".to_string(),
-        crate::xpath_web::xpath_result_class(),
-    );
-    props.insert(
-        "XSLTProcessor".to_string(),
-        crate::xslt_web::xslt_processor_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("XPathEvaluator", crate::xpath_web::xpath_evaluator_class),
+            ("XPathExpression", crate::xpath_web::xpath_expression_class),
+            ("XPathResult", crate::xpath_web::xpath_result_class),
+            ("XSLTProcessor", crate::xslt_web::xslt_processor_class),
+        ],
     );
     for name in [
         "Error",
@@ -21463,39 +21378,42 @@ fn build_window_value() -> Value {
         "URIError",
         "AggregateError",
     ] {
-        props.insert(name.to_string(), w3cos_core::error_class(name));
+        insert_window_prop(&mut props, name, w3cos_core::error_class(name));
     }
-    props.insert("BigInt".to_string(), w3cos_core::bigint::bigint_class());
-    props.insert("RegExp".to_string(), w3cos_core::regexp::regexp_class());
-    props.insert("Map".to_string(), w3cos_core::collections::map_class());
-    props.insert("Set".to_string(), w3cos_core::collections::set_class());
-    props.insert(
-        "WeakMap".to_string(),
-        w3cos_core::collections::weak_map_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("BigInt", w3cos_core::bigint::bigint_class),
+            ("RegExp", w3cos_core::regexp::regexp_class),
+            ("Map", w3cos_core::collections::map_class),
+            ("Set", w3cos_core::collections::set_class),
+            ("WeakMap", w3cos_core::collections::weak_map_class),
+            ("WeakSet", w3cos_core::collections::weak_set_class),
+            ("WeakRef", w3cos_core::weak::weak_ref_class),
+            (
+                "FinalizationRegistry",
+                w3cos_core::weak::finalization_registry_class,
+            ),
+        ],
     );
-    props.insert(
-        "WeakSet".to_string(),
-        w3cos_core::collections::weak_set_class(),
-    );
-    props.insert("WeakRef".to_string(), w3cos_core::weak::weak_ref_class());
-    props.insert(
-        "FinalizationRegistry".to_string(),
-        w3cos_core::weak::finalization_registry_class(),
-    );
-    props.insert(
-        "encodeURI".to_string(),
+    insert_window_prop(
+        &mut props,
+        "encodeURI",
         Value::function(|_, args| crate::uri_codec::encode_uri(args)),
     );
-    props.insert(
-        "encodeURIComponent".to_string(),
+    insert_window_prop(
+        &mut props,
+        "encodeURIComponent",
         Value::function(|_, args| crate::uri_codec::encode_uri_component(args)),
     );
-    props.insert(
-        "decodeURI".to_string(),
+    insert_window_prop(
+        &mut props,
+        "decodeURI",
         Value::function(|_, args| crate::uri_codec::decode_uri(args)),
     );
-    props.insert(
-        "decodeURIComponent".to_string(),
+    insert_window_prop(
+        &mut props,
+        "decodeURIComponent",
         Value::function(|_, args| crate::uri_codec::decode_uri_component(args)),
     );
     for name in crate::unsupported::UNSUPPORTED_CONSTRUCTORS {
@@ -21504,34 +21422,41 @@ fn build_window_value() -> Value {
             crate::unsupported::unsupported_constructor(name),
         );
     }
-    props.insert("eval".to_string(), eval_compat_value());
-    props.insert(
-        "escape".to_string(),
+    insert_window_prop(&mut props, "eval", eval_compat_value());
+    insert_window_prop(
+        &mut props,
+        "escape",
         func(|_, args| Value::string(&legacy_escape(&arg(&args, 0).to_js_string()))),
     );
-    props.insert(
-        "unescape".to_string(),
+    insert_window_prop(
+        &mut props,
+        "unescape",
         func(|_, args| Value::string(&legacy_unescape(&arg(&args, 0).to_js_string()))),
     );
-    props.insert("Function".to_string(), function_compat_class());
-    props.insert("Report".to_string(), crate::reporting_web::report_class());
+    insert_window_table(
+        &mut props,
+        &[
+            ("Function", function_compat_class),
+            ("Report", crate::reporting_web::report_class),
+        ],
+    );
     for name in ["CSPViolationReportBody", "IntegrityViolationReportBody"] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::reporting_web::report_body_class(name),
         );
     }
-    props.insert(
-        "ReportingObserver".to_string(),
-        crate::reporting_web::reporting_observer_class(),
-    );
-    props.insert(
-        "Sanitizer".to_string(),
-        crate::sanitizer_web::sanitizer_class(),
-    );
-    props.insert(
-        "trustedTypes".to_string(),
-        crate::trusted_types_web::factory_value(),
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "ReportingObserver",
+                crate::reporting_web::reporting_observer_class,
+            ),
+            ("Sanitizer", crate::sanitizer_web::sanitizer_class),
+            ("trustedTypes", crate::trusted_types_web::factory_value),
+        ],
     );
     for name in [
         "TrustedHTML",
@@ -21540,149 +21465,128 @@ fn build_window_value() -> Value {
         "TrustedTypePolicy",
         "TrustedTypePolicyFactory",
     ] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::trusted_types_web::trusted_class(name),
         );
     }
-    props.insert(
-        "reportError".to_string(),
-        crate::reporting_web::report_error_value(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("reportError", crate::reporting_web::report_error_value),
+            ("Headers", crate::fetch::headers_class),
+            ("Request", crate::fetch::request_class),
+            ("Response", crate::fetch::response_class),
+        ],
     );
-    props.insert("Headers".to_string(), crate::fetch::headers_class());
-    props.insert("Request".to_string(), crate::fetch::request_class());
-    props.insert("Response".to_string(), crate::fetch::response_class());
-    props.insert(
-        "fetch".to_string(),
+    insert_window_prop(
+        &mut props,
+        "fetch",
         Value::function(|_, arguments| crate::fetch::fetch_value(arguments)),
     );
-    props.insert(
-        "AbortController".to_string(),
-        crate::fetch::abort_controller_class(),
-    );
-    props.insert(
-        "AbortSignal".to_string(),
-        crate::fetch::abort_signal_class(),
-    );
-    props.insert(
-        "TextEncoder".to_string(),
-        crate::text_encoding::text_encoder_class(),
-    );
-    props.insert(
-        "TextDecoder".to_string(),
-        w3cos_core::web::text_decoder_class(),
-    );
-    props.insert(
-        "ArrayBuffer".to_string(),
-        w3cos_core::binary::array_buffer_class(),
-    );
-    props.insert(
-        "SharedArrayBuffer".to_string(),
-        w3cos_core::binary::shared_array_buffer_class(),
-    );
-    props.insert("Atomics".to_string(), w3cos_core::binary::atomics_value());
-    props.insert(
-        "DataView".to_string(),
-        w3cos_core::binary::data_view_class(),
-    );
-    props.insert("Blob".to_string(), crate::files::blob_class());
-    props.insert("File".to_string(), crate::files::file_class());
-    props.insert("FileReader".to_string(), crate::files::file_reader_class());
-    props.insert("FormData".to_string(), crate::form_data::form_data_class());
-    props.insert(
-        "ImageData".to_string(),
-        crate::canvas_web::image_data_class(),
-    );
-    props.insert(
-        "CanvasGradient".to_string(),
-        crate::canvas_web::canvas_gradient_class(),
-    );
-    props.insert(
-        "CanvasPattern".to_string(),
-        crate::canvas_web::canvas_pattern_class(),
-    );
-    props.insert(
-        "CanvasRenderingContext2D".to_string(),
-        crate::canvas_web::canvas_rendering_context_2d_class(),
-    );
-    props.insert(
-        "ImageBitmap".to_string(),
-        crate::canvas_web::image_bitmap_class(),
-    );
-    props.insert(
-        "ImageBitmapRenderingContext".to_string(),
-        crate::canvas_web::image_bitmap_rendering_context_class(),
-    );
-    props.insert(
-        "CanvasCaptureMediaStreamTrack".to_string(),
-        crate::canvas_web::canvas_capture_media_stream_track_class(),
-    );
-    props.insert(
-        "TextMetrics".to_string(),
-        crate::canvas_web::text_metrics_class(),
-    );
-    props.insert("Path2D".to_string(), crate::canvas_web::path_2d_class());
-    props.insert(
-        "OffscreenCanvas".to_string(),
-        crate::canvas_web::offscreen_canvas_class(),
-    );
-    props.insert(
-        "ResizeObserver".to_string(),
-        crate::observers_web::resize_observer_class(),
-    );
-    props.insert(
-        "ResizeObserverEntry".to_string(),
-        crate::observers_web::resize_observer_entry_class(),
-    );
-    props.insert(
-        "ResizeObserverSize".to_string(),
-        crate::observers_web::resize_observer_size_class(),
-    );
-    props.insert(
-        "MutationObserver".to_string(),
-        crate::observers_web::mutation_observer_class(),
-    );
-    props.insert(
-        "WebKitMutationObserver".to_string(),
-        crate::observers_web::mutation_observer_class(),
-    );
-    props.insert(
-        "MutationRecord".to_string(),
-        crate::observers_web::mutation_record_class(),
-    );
-    props.insert(
-        "IntersectionObserver".to_string(),
-        crate::observers_web::intersection_observer_class(),
-    );
-    props.insert(
-        "IntersectionObserverEntry".to_string(),
-        crate::observers_web::intersection_observer_entry_class(),
-    );
-    props.insert(
-        "PerformanceObserver".to_string(),
-        crate::observers_web::performance_observer_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("AbortController", crate::fetch::abort_controller_class),
+            ("AbortSignal", crate::fetch::abort_signal_class),
+            ("TextEncoder", crate::text_encoding::text_encoder_class),
+            ("TextDecoder", w3cos_core::web::text_decoder_class),
+            ("ArrayBuffer", w3cos_core::binary::array_buffer_class),
+            (
+                "SharedArrayBuffer",
+                w3cos_core::binary::shared_array_buffer_class,
+            ),
+            ("Atomics", w3cos_core::binary::atomics_value),
+            ("DataView", w3cos_core::binary::data_view_class),
+            ("Blob", crate::files::blob_class),
+            ("File", crate::files::file_class),
+            ("FileReader", crate::files::file_reader_class),
+            ("FormData", crate::form_data::form_data_class),
+            ("ImageData", crate::canvas_web::image_data_class),
+            ("CanvasGradient", crate::canvas_web::canvas_gradient_class),
+            ("CanvasPattern", crate::canvas_web::canvas_pattern_class),
+            (
+                "CanvasRenderingContext2D",
+                crate::canvas_web::canvas_rendering_context_2d_class,
+            ),
+            ("ImageBitmap", crate::canvas_web::image_bitmap_class),
+            (
+                "ImageBitmapRenderingContext",
+                crate::canvas_web::image_bitmap_rendering_context_class,
+            ),
+            (
+                "CanvasCaptureMediaStreamTrack",
+                crate::canvas_web::canvas_capture_media_stream_track_class,
+            ),
+            ("TextMetrics", crate::canvas_web::text_metrics_class),
+            ("Path2D", crate::canvas_web::path_2d_class),
+            ("OffscreenCanvas", crate::canvas_web::offscreen_canvas_class),
+            (
+                "ResizeObserver",
+                crate::observers_web::resize_observer_class,
+            ),
+            (
+                "ResizeObserverEntry",
+                crate::observers_web::resize_observer_entry_class,
+            ),
+            (
+                "ResizeObserverSize",
+                crate::observers_web::resize_observer_size_class,
+            ),
+            (
+                "MutationObserver",
+                crate::observers_web::mutation_observer_class,
+            ),
+            (
+                "WebKitMutationObserver",
+                crate::observers_web::mutation_observer_class,
+            ),
+            (
+                "MutationRecord",
+                crate::observers_web::mutation_record_class,
+            ),
+            (
+                "IntersectionObserver",
+                crate::observers_web::intersection_observer_class,
+            ),
+            (
+                "IntersectionObserverEntry",
+                crate::observers_web::intersection_observer_entry_class,
+            ),
+            (
+                "PerformanceObserver",
+                crate::observers_web::performance_observer_class,
+            ),
+        ],
     );
     for name in ["PerformanceEntry", "PerformanceMark", "PerformanceMeasure"] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::observers_web::performance_entry_class(name),
         );
     }
-    props.insert(
-        "PerformanceObserverEntryList".to_string(),
-        crate::observers_web::performance_entry_list_class(),
-    );
-    props.insert(
-        "PerformanceLongTaskTiming".to_string(),
-        crate::observers_web::performance_long_task_class(),
-    );
-    props.insert(
-        "TaskAttributionTiming".to_string(),
-        crate::observers_web::task_attribution_class(),
-    );
-    props.insert(
-        "VisibilityStateEntry".to_string(),
-        crate::observers_web::visibility_state_entry_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            (
+                "PerformanceObserverEntryList",
+                crate::observers_web::performance_entry_list_class,
+            ),
+            (
+                "PerformanceLongTaskTiming",
+                crate::observers_web::performance_long_task_class,
+            ),
+            (
+                "TaskAttributionTiming",
+                crate::observers_web::task_attribution_class,
+            ),
+            (
+                "VisibilityStateEntry",
+                crate::observers_web::visibility_state_entry_class,
+            ),
+        ],
     );
     for name in [
         "LargestContentfulPaint",
@@ -21698,14 +21602,16 @@ fn build_window_value() -> Value {
         "PerformanceServerTiming",
         "PerformanceTimingConfidence",
     ] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::observers_web::performance_timeline_class(name),
         );
     }
     for name in ["NotRestoredReasonDetails", "NotRestoredReasons"] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             crate::observers_web::navigation_diagnostic_class(name),
         );
     }
@@ -21715,33 +21621,23 @@ fn build_window_value() -> Value {
             w3cos_core::binary::typed_array_class(name),
         );
     }
-    props.insert("Event".to_string(), crate::web_events::event_class());
-    props.insert(
-        "CustomEvent".to_string(),
-        crate::web_events::custom_event_class(),
-    );
-    props.insert(
-        "EventTarget".to_string(),
-        crate::web_events::event_target_class(),
-    );
-    props.insert(
-        "Observable".to_string(),
-        crate::observable_web::observable_class(),
-    );
-    props.insert(
-        "Subscriber".to_string(),
-        crate::observable_web::subscriber_class(),
-    );
-    props.insert("MediaQueryList".to_string(), media_query_list_class());
-    props.insert("VisualViewport".to_string(), visual_viewport_class());
-    props.insert("Touch".to_string(), crate::web_events::touch_class());
-    props.insert(
-        "TouchList".to_string(),
-        crate::web_events::touch_list_class(),
-    );
-    props.insert(
-        "InputDeviceCapabilities".to_string(),
-        crate::web_events::input_device_capabilities_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("Event", crate::web_events::event_class),
+            ("CustomEvent", crate::web_events::custom_event_class),
+            ("EventTarget", crate::web_events::event_target_class),
+            ("Observable", crate::observable_web::observable_class),
+            ("Subscriber", crate::observable_web::subscriber_class),
+            ("MediaQueryList", media_query_list_class),
+            ("VisualViewport", visual_viewport_class),
+            ("Touch", crate::web_events::touch_class),
+            ("TouchList", crate::web_events::touch_list_class),
+            (
+                "InputDeviceCapabilities",
+                crate::web_events::input_device_capabilities_class,
+            ),
+        ],
     );
     for name in crate::web_events::EVENT_SUBCLASS_NAMES {
         props.insert(
@@ -21776,95 +21672,84 @@ fn build_window_value() -> Value {
             }),
         );
     }
-    props.insert("closed".to_string(), Value::Bool(false));
-    props.insert("isSecureContext".to_string(), Value::Bool(true));
-    props.insert("crossOriginIsolated".to_string(), Value::Bool(false));
-    props.insert("origin".to_string(), Value::string("w3cos://app"));
-    props.insert("name".to_string(), Value::string(""));
-    props.insert("status".to_string(), Value::string(""));
-    props.insert(
-        "__w3cos_getter_frames".to_string(),
+    insert_window_prop(&mut props, "closed", Value::Bool(false));
+    insert_window_prop(&mut props, "isSecureContext", Value::Bool(true));
+    insert_window_prop(&mut props, "crossOriginIsolated", Value::Bool(false));
+    insert_window_prop(&mut props, "origin", Value::string("w3cos://app"));
+    insert_window_prop(&mut props, "name", Value::string(""));
+    insert_window_prop(&mut props, "status", Value::string(""));
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_frames",
         func(|_, _| frame_windows_value()),
     );
-    props.insert(
-        "__w3cos_getter_length".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_length",
         func(|_, _| frame_windows_value().get_property("length")),
     );
-    props.insert(
-        "navigation".to_string(),
-        crate::navigation_web::navigation_value(),
-    );
-    props.insert(
-        "launchQueue".to_string(),
-        crate::launch_handler_web::launch_queue_value(),
-    );
-    props.insert(
-        "LaunchQueue".to_string(),
-        crate::launch_handler_web::launch_queue_class(),
-    );
-    props.insert(
-        "LaunchParams".to_string(),
-        crate::launch_handler_web::launch_params_class(),
-    );
-    props.insert(
-        "ViewTransition".to_string(),
-        crate::view_transition_web::view_transition_class(),
-    );
-    props.insert(
-        "ViewTransitionTypeSet".to_string(),
-        crate::view_transition_web::type_set_class(),
-    );
-    props.insert(
-        "PageRevealEvent".to_string(),
-        crate::view_transition_web::page_reveal_event_class(),
-    );
-    props.insert(
-        "PageSwapEvent".to_string(),
-        crate::view_transition_web::page_swap_event_class(),
-    );
-    props.insert(
-        "BarcodeDetector".to_string(),
-        crate::barcode_detection_web::barcode_detector_class(),
-    );
-    props.insert(
-        "PressureObserver".to_string(),
-        crate::pressure_web::pressure_observer_class(),
-    );
-    props.insert(
-        "PressureRecord".to_string(),
-        crate::pressure_web::pressure_record_class(),
-    );
-    props.insert(
-        "FragmentDirective".to_string(),
-        crate::fragment_directive_web::fragment_directive_class(),
-    );
-    props.insert(
-        "Navigation".to_string(),
-        crate::navigation_web::navigation_class(),
-    );
-    props.insert(
-        "NavigationHistoryEntry".to_string(),
-        crate::navigation_web::history_entry_class(),
-    );
-    props.insert(
-        "NavigationDestination".to_string(),
-        crate::navigation_web::destination_class(),
-    );
-    props.insert(
-        "NavigateEvent".to_string(),
-        crate::navigation_web::navigate_event_class(),
-    );
-    props.insert(
-        "NavigationCurrentEntryChangeEvent".to_string(),
-        crate::navigation_web::current_entry_change_event_class(),
-    );
-    props.insert(
-        "NavigationTransition".to_string(),
-        crate::navigation_web::transition_class(),
-    );
-    props.insert(
-        "NavigationActivation".to_string(),
-        crate::navigation_web::activation_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("navigation", crate::navigation_web::navigation_value),
+            ("launchQueue", crate::launch_handler_web::launch_queue_value),
+            ("LaunchQueue", crate::launch_handler_web::launch_queue_class),
+            (
+                "LaunchParams",
+                crate::launch_handler_web::launch_params_class,
+            ),
+            (
+                "ViewTransition",
+                crate::view_transition_web::view_transition_class,
+            ),
+            (
+                "ViewTransitionTypeSet",
+                crate::view_transition_web::type_set_class,
+            ),
+            (
+                "PageRevealEvent",
+                crate::view_transition_web::page_reveal_event_class,
+            ),
+            (
+                "PageSwapEvent",
+                crate::view_transition_web::page_swap_event_class,
+            ),
+            (
+                "BarcodeDetector",
+                crate::barcode_detection_web::barcode_detector_class,
+            ),
+            (
+                "PressureObserver",
+                crate::pressure_web::pressure_observer_class,
+            ),
+            ("PressureRecord", crate::pressure_web::pressure_record_class),
+            (
+                "FragmentDirective",
+                crate::fragment_directive_web::fragment_directive_class,
+            ),
+            ("Navigation", crate::navigation_web::navigation_class),
+            (
+                "NavigationHistoryEntry",
+                crate::navigation_web::history_entry_class,
+            ),
+            (
+                "NavigationDestination",
+                crate::navigation_web::destination_class,
+            ),
+            ("NavigateEvent", crate::navigation_web::navigate_event_class),
+            (
+                "NavigationCurrentEntryChangeEvent",
+                crate::navigation_web::current_entry_change_event_class,
+            ),
+            (
+                "NavigationTransition",
+                crate::navigation_web::transition_class,
+            ),
+            (
+                "NavigationActivation",
+                crate::navigation_web::activation_class,
+            ),
+        ],
     );
 
     // Session History API. Values are live so navigation performed by a
@@ -21936,74 +21821,66 @@ fn build_window_value() -> Value {
             &history,
             &crate::dom_constructors::prototype("History"),
         );
-        props.insert("history".to_string(), history);
+        insert_window_prop(&mut props, "history", history);
     }
 
-    props.insert(
-        "screen".to_string(),
+    insert_window_prop(
+        &mut props,
+        "screen",
         crate::screen_details_web::screen_value(),
     );
-    props.insert(
-        "getScreenDetails".to_string(),
+    insert_window_prop(
+        &mut props,
+        "getScreenDetails",
         func(|_, _| crate::screen_details_web::get_screen_details()),
     );
-    props.insert(
-        "showOpenFilePicker".to_string(),
+    insert_window_prop(
+        &mut props,
+        "showOpenFilePicker",
         func(|_, _| crate::file_system_web::show_open_file_picker()),
     );
-    props.insert(
-        "showSaveFilePicker".to_string(),
+    insert_window_prop(
+        &mut props,
+        "showSaveFilePicker",
         func(|_, args| {
             crate::file_system_web::show_save_file_picker(
                 args.first().cloned().unwrap_or(Value::Undefined),
             )
         }),
     );
-    props.insert(
-        "showDirectoryPicker".to_string(),
+    insert_window_prop(
+        &mut props,
+        "showDirectoryPicker",
         func(|_, _| crate::file_system_web::show_directory_picker()),
     );
-    props.insert(
-        "TCPSocket".to_string(),
-        crate::direct_sockets_web::tcp_socket_class(),
-    );
-    props.insert(
-        "UDPSocket".to_string(),
-        crate::direct_sockets_web::udp_socket_class(),
-    );
-    props.insert(
-        "TCPServerSocket".to_string(),
-        crate::direct_sockets_web::tcp_server_socket_class(),
-    );
-    props.insert("ML".to_string(), crate::webnn_web::ml_class());
-    props.insert(
-        "MLContext".to_string(),
-        crate::webnn_web::ml_context_class(),
-    );
-    props.insert("MLGraph".to_string(), crate::webnn_web::ml_graph_class());
-    props.insert(
-        "MLGraphBuilder".to_string(),
-        crate::webnn_web::ml_graph_builder_class(),
-    );
-    props.insert(
-        "MLOperand".to_string(),
-        crate::webnn_web::ml_operand_class(),
-    );
-    props.insert(
-        "Screen".to_string(),
-        crate::screen_details_web::screen_class(),
-    );
-    props.insert(
-        "ScreenOrientation".to_string(),
-        crate::screen_details_web::screen_orientation_class(),
-    );
-    props.insert(
-        "ScreenDetailed".to_string(),
-        crate::screen_details_web::screen_detailed_class(),
-    );
-    props.insert(
-        "ScreenDetails".to_string(),
-        crate::screen_details_web::screen_details_class(),
+    insert_window_table(
+        &mut props,
+        &[
+            ("TCPSocket", crate::direct_sockets_web::tcp_socket_class),
+            ("UDPSocket", crate::direct_sockets_web::udp_socket_class),
+            (
+                "TCPServerSocket",
+                crate::direct_sockets_web::tcp_server_socket_class,
+            ),
+            ("ML", crate::webnn_web::ml_class),
+            ("MLContext", crate::webnn_web::ml_context_class),
+            ("MLGraph", crate::webnn_web::ml_graph_class),
+            ("MLGraphBuilder", crate::webnn_web::ml_graph_builder_class),
+            ("MLOperand", crate::webnn_web::ml_operand_class),
+            ("Screen", crate::screen_details_web::screen_class),
+            (
+                "ScreenOrientation",
+                crate::screen_details_web::screen_orientation_class,
+            ),
+            (
+                "ScreenDetailed",
+                crate::screen_details_web::screen_detailed_class,
+            ),
+            (
+                "ScreenDetails",
+                crate::screen_details_web::screen_details_class,
+            ),
+        ],
     );
 
     // visualViewport
@@ -22041,28 +21918,33 @@ fn build_window_value() -> Value {
             &viewport_value,
             &visual_viewport_class().get_property("prototype"),
         );
-        props.insert("visualViewport".to_string(), viewport_value);
+        insert_window_prop(&mut props, "visualViewport", viewport_value);
     }
 
     // Live viewport getters.
-    props.insert(
-        "__w3cos_getter_innerWidth".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_innerWidth",
         func(|_, _| Value::Number(viewport().0)),
     );
-    props.insert(
-        "__w3cos_getter_innerHeight".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_innerHeight",
         func(|_, _| Value::Number(viewport().1)),
     );
-    props.insert(
-        "__w3cos_getter_outerWidth".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_outerWidth",
         func(|_, _| Value::Number(viewport().0)),
     );
-    props.insert(
-        "__w3cos_getter_outerHeight".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_outerHeight",
         func(|_, _| Value::Number(viewport().1)),
     );
-    props.insert(
-        "__w3cos_getter_devicePixelRatio".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_devicePixelRatio",
         func(|_, _| Value::Number(viewport().2)),
     );
     for key in [
@@ -22082,12 +21964,14 @@ fn build_window_value() -> Value {
             }),
         );
     }
-    props.insert(
-        "__w3cos_getter_document".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_document",
         func(|_, _| document_value()),
     );
-    props.insert(
-        "__w3cos_getter_defaultView".to_string(),
+    insert_window_prop(
+        &mut props,
+        "__w3cos_getter_defaultView",
         func(|_, _| window_value()),
     );
     for key in ["self", "window", "top", "parent", "globalThis"] {
@@ -22095,8 +21979,9 @@ fn build_window_value() -> Value {
     }
 
     // Methods.
-    props.insert(
-        "getComputedStyle".to_string(),
+    insert_window_prop(
+        &mut props,
+        "getComputedStyle",
         func(|_, args| match node_id_of(&arg(&args, 0)) {
             Some(node) => {
                 let pseudo = arg(&args, 1).to_js_string();
@@ -22108,8 +21993,9 @@ fn build_window_value() -> Value {
             None => Value::object(HashMap::new()),
         }),
     );
-    props.insert(
-        "requestAnimationFrame".to_string(),
+    insert_window_prop(
+        &mut props,
+        "requestAnimationFrame",
         func(|_, args| {
             let cb = arg(&args, 0);
             let id = NEXT_RAF_ID.with(|c| {
@@ -22121,16 +22007,18 @@ fn build_window_value() -> Value {
             Value::Number(id as f64)
         }),
     );
-    props.insert(
-        "cancelAnimationFrame".to_string(),
+    insert_window_prop(
+        &mut props,
+        "cancelAnimationFrame",
         func(|_, args| {
             let id = arg(&args, 0).to_u32();
             RAF_QUEUE.with(|q| q.borrow_mut().retain(|(rid, _)| *rid != id));
             Value::Undefined
         }),
     );
-    props.insert(
-        "setTimeout".to_string(),
+    insert_window_prop(
+        &mut props,
+        "setTimeout",
         func(|_, args| {
             let cb = arg(&args, 0);
             let ms = arg(&args, 1).to_number().max(0.0) as u64;
@@ -22138,8 +22026,9 @@ fn build_window_value() -> Value {
             Value::Number(js_set_timer(cb, ms, rest, false) as f64)
         }),
     );
-    props.insert(
-        "setInterval".to_string(),
+    insert_window_prop(
+        &mut props,
+        "setInterval",
         func(|_, args| {
             let cb = arg(&args, 0);
             let ms = arg(&args, 1).to_number().max(0.0) as u64;
@@ -22147,29 +22036,33 @@ fn build_window_value() -> Value {
             Value::Number(js_set_timer(cb, ms, rest, true) as f64)
         }),
     );
-    props.insert(
-        "clearTimeout".to_string(),
+    insert_window_prop(
+        &mut props,
+        "clearTimeout",
         func(|_, args| {
             js_clear_timer(arg(&args, 0).to_u32());
             Value::Undefined
         }),
     );
-    props.insert(
-        "clearInterval".to_string(),
+    insert_window_prop(
+        &mut props,
+        "clearInterval",
         func(|_, args| {
             js_clear_timer(arg(&args, 0).to_u32());
             Value::Undefined
         }),
     );
-    props.insert(
-        "queueMicrotask".to_string(),
+    insert_window_prop(
+        &mut props,
+        "queueMicrotask",
         func(|_, args| {
             queue_microtask_value(arg(&args, 0));
             Value::Undefined
         }),
     );
-    props.insert(
-        "requestIdleCallback".to_string(),
+    insert_window_prop(
+        &mut props,
+        "requestIdleCallback",
         func(|_, args| {
             let cb = arg(&args, 0);
             let timeout = arg(&args, 1).get_property("timeout").to_number();
@@ -22183,30 +22076,34 @@ fn build_window_value() -> Value {
             Value::Number(js_set_timer(callback, 0, vec![], false) as f64)
         }),
     );
-    props.insert(
-        "cancelIdleCallback".to_string(),
+    insert_window_prop(
+        &mut props,
+        "cancelIdleCallback",
         func(|_, args| {
             js_clear_timer(arg(&args, 0).to_u32());
             Value::Undefined
         }),
     );
-    props.insert(
-        "setImmediate".to_string(),
+    insert_window_prop(
+        &mut props,
+        "setImmediate",
         func(|_, args| {
             let cb = arg(&args, 0);
             Value::Number(js_set_timer(cb, 0, vec![], false) as f64)
         }),
     );
-    props.insert(
-        "matchMedia".to_string(),
+    insert_window_prop(
+        &mut props,
+        "matchMedia",
         func(|_, args| match_media_value(&arg(&args, 0).to_js_string())),
     );
-    props.insert("getSelection".to_string(), func(|_, _| selection_value()));
+    insert_window_prop(&mut props, "getSelection", func(|_, _| selection_value()));
     for name in [
         "moveTo", "moveBy", "resizeTo", "resizeBy", "focus", "blur", "print", "close", "stop",
     ] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             func(move |_, _| {
                 warn_host_api(name, "undefined");
                 Value::Undefined
@@ -22214,8 +22111,9 @@ fn build_window_value() -> Value {
         );
     }
     for name in ["scrollTo", "scroll", "scrollBy"] {
-        props.insert(
-            name.to_string(),
+        insert_window_prop(
+            &mut props,
+            name,
             func(move |_, args| {
                 let (current_x, current_y) = WINDOW_SCROLL.with(Cell::get);
                 let first = arg(&args, 0);
@@ -22248,8 +22146,9 @@ fn build_window_value() -> Value {
             }),
         );
     }
-    props.insert(
-        "open".to_string(),
+    insert_window_prop(
+        &mut props,
+        "open",
         func(|_, _| {
             let document = document_value()
                 .get_property("implementation")
@@ -22267,29 +22166,33 @@ fn build_window_value() -> Value {
             popup
         }),
     );
-    props.insert(
-        "alert".to_string(),
+    insert_window_prop(
+        &mut props,
+        "alert",
         func(|_, _| {
             warn_host_api("window.alert()", "undefined");
             Value::Undefined
         }),
     );
-    props.insert(
-        "confirm".to_string(),
+    insert_window_prop(
+        &mut props,
+        "confirm",
         func(|_, _| {
             warn_host_api("window.confirm()", "false");
             Value::Bool(false)
         }),
     );
-    props.insert(
-        "prompt".to_string(),
+    insert_window_prop(
+        &mut props,
+        "prompt",
         func(|_, _| {
             warn_host_api("window.prompt()", "null");
             Value::Null
         }),
     );
-    props.insert(
-        "addEventListener".to_string(),
+    insert_window_prop(
+        &mut props,
+        "addEventListener",
         func(|_, args| {
             js_add_event_listener(
                 0,
@@ -22300,8 +22203,9 @@ fn build_window_value() -> Value {
             Value::Undefined
         }),
     );
-    props.insert(
-        "removeEventListener".to_string(),
+    insert_window_prop(
+        &mut props,
+        "removeEventListener",
         func(|_, args| {
             js_remove_event_listener(
                 0,
@@ -22312,12 +22216,14 @@ fn build_window_value() -> Value {
             Value::Undefined
         }),
     );
-    props.insert(
-        "dispatchEvent".to_string(),
+    insert_window_prop(
+        &mut props,
+        "dispatchEvent",
         func(|_, args| Value::Bool(js_dispatch_event(0, arg(&args, 0)))),
     );
-    props.insert(
-        "postMessage".to_string(),
+    insert_window_prop(
+        &mut props,
+        "postMessage",
         func(|target, args| {
             let data = arg(&args, 0);
             let target_origin = arg(&args, 1).to_js_string();
