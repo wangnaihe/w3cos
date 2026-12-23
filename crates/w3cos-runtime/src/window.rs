@@ -662,7 +662,16 @@ fn physical_column_hit_nodes(nodes: Vec<HitNode>, artifact: &PaintArtifact) -> V
     let mut seen = HashSet::new();
     nodes
         .into_iter()
-        .filter(|node| seen.insert(node.index))
+        // (Repeated entries of one box without column fragments are the
+        // TEXT_OBJECTS word pieces; keep each.)
+        .filter(|node| {
+            seen.insert(node.index)
+                || crate::layout_ng::text_objects()
+                    && artifact
+                        .column_fragments
+                        .get(node.index)
+                        .is_none_or(|fragments| fragments.is_empty())
+        })
         .flat_map(|node| {
             let fragments = artifact
                 .column_fragments
@@ -2924,6 +2933,104 @@ impl App {
         self.flat_actions.get(index)
     }
 
+    fn build_window_paint_artifact(
+        &self,
+        paint_nodes: Vec<PaintNode>,
+        canvas_body_index: Option<usize>,
+        width: f32,
+        height: f32,
+        previous: Option<&PaintArtifact>,
+    ) -> PaintArtifact {
+        let cull_mode = crate::paint_artifact::paint_cull_rect_mode();
+        if cull_mode != 0 {
+            let scroll_y = crate::jsdom::window_scroll_offset().1;
+            let kept = previous.and_then(|artifact| artifact.cull_band);
+            crate::paint_artifact::PAINT_CULL_BAND.with(|band| {
+                band.set(Some(crate::paint_artifact::cull_band_for_viewport(
+                    kept, scroll_y, height,
+                )));
+            });
+            let scroller_y: Vec<(u32, f32)> = self
+                .scrollable_nodes
+                .iter()
+                .map(|(index, _, _)| {
+                    let y = self
+                        .scroll_offsets
+                        .get(index)
+                        .map(|(_, y)| *y)
+                        .unwrap_or(0.0);
+                    (*index as u32, y)
+                })
+                .collect();
+            let (shift_y, in_scroller, scroller_y) =
+                crate::paint_artifact::overflow_cull_state(&self.scroll_ancestor, &scroller_y);
+            crate::paint_artifact::set_paint_cull_scroll(shift_y, in_scroller, scroller_y);
+        }
+        let mut artifact = PaintArtifact::build_reusing(
+            paint_nodes,
+            &self.layout_cache,
+            self.layout_generation + 1,
+            canvas_body_index,
+            Some((width, height)),
+            previous,
+        );
+        if cull_mode != 0 {
+            crate::paint_artifact::PAINT_CULL_BAND.with(|band| band.set(None));
+            crate::paint_artifact::clear_paint_cull_scroll();
+        }
+        artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
+        artifact
+    }
+
+    /// A kept cull band that no longer covers the window viewport would omit
+    /// boxes the next frame must paint. Rebuild the artifact from the current
+    /// layout without walking the component tree again.
+    fn refresh_window_cull_band(&mut self) {
+        if crate::paint_artifact::paint_cull_rect_mode() == 0
+            || self.paint_artifact.nodes.is_empty()
+            || self.layout_cache.is_empty()
+        {
+            self.paint_artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
+            return;
+        }
+        let scroll = crate::jsdom::window_scroll_offset();
+        self.paint_artifact.viewport_scroll = scroll;
+        let scroller_y: Vec<(u32, f32)> = self
+            .scrollable_nodes
+            .iter()
+            .map(|(index, _, _)| {
+                let y = self
+                    .scroll_offsets
+                    .get(index)
+                    .map(|(_, y)| *y)
+                    .unwrap_or(0.0);
+                (*index as u32, y)
+            })
+            .collect();
+        if self
+            .paint_artifact
+            .cull_band_covers(scroll.1, self.viewport.layout_h, 0.0)
+            && self.paint_artifact.overflow_cull_covers(&scroller_y)
+        {
+            return;
+        }
+        let paint_nodes = self.paint_artifact.nodes.clone();
+        let canvas_body_index = self.paint_artifact.body_index;
+        let width = self.viewport.layout_w;
+        let height = self.viewport.layout_h;
+        let previous = std::mem::take(&mut self.paint_artifact);
+        let prev_texts = previous.text_fragments.clone();
+        self.paint_artifact = self.build_window_paint_artifact(
+            paint_nodes,
+            canvas_body_index,
+            width,
+            height,
+            Some(&previous),
+        );
+        self.paint_artifact.text_fragments = prev_texts;
+        self.retained_layers.invalidate_recordings();
+    }
+
     fn action_at(&self, index: usize) -> &EventAction {
         match self.flat_actions.get(index) {
             Some(action) => action,
@@ -3155,7 +3262,8 @@ impl App {
         }
 
         let dummy_action = EventAction::None;
-        let old_paint_nodes = std::mem::take(&mut self.paint_artifact.nodes);
+        let mut previous_artifact = std::mem::take(&mut self.paint_artifact);
+        let old_paint_nodes = std::mem::take(&mut previous_artifact.nodes);
         let refresh_text = self.needs_text_refresh;
         self.needs_text_refresh = false;
         let reuse_flatten = !self.needs_tree_rebuild
@@ -3196,6 +3304,24 @@ impl App {
             .layout_engine
             .compute(&self.root, &flat, w, layout_h)
             .unwrap_or_else(|_| layout::LayoutResults::empty());
+        if self.dom_mode
+            && crate::incremental_layout::virtual_words_fell_back(&self.layout_engine, flat)
+        {
+            // TEXT_OBJECTS: lower word boxes and lay out again.
+            drop(results);
+            drop(retained_flat);
+            drop(walked_flat);
+            self.layout_cache = old_layout_cache;
+            previous_artifact.nodes = old_paint_nodes;
+            self.paint_artifact = previous_artifact;
+            self.needs_text_refresh = refresh_text;
+            self.viewport = previous_viewport;
+            self.root = crate::dom::to_component_tree();
+            self.flat_actions.clear();
+            self.needs_tree_rebuild = true;
+            self.needs_layout = true;
+            return self.ensure_layout_pass(measurement_pass);
+        }
 
         self.layout_cache = results.layout_cache;
         let results_text_fragments = results.text_fragments;
@@ -3274,7 +3400,21 @@ impl App {
             viewport,
         );
 
-        if reuse_flatten {
+        // TEXT_OBJECTS: a virtual word leaf hit-tests as its word boxes.
+        let mut virtual_hits: HashMap<usize, Vec<LayoutRect>> = HashMap::new();
+        if crate::layout_ng::text_objects() {
+            for fragment in results_text_fragments
+                .iter()
+                .filter(|fragment| fragment.virtual_words)
+            {
+                let mut rect = fragment.rect;
+                if layout_offset_y > 0.0 {
+                    rect.y += layout_offset_y;
+                }
+                virtual_hits.entry(fragment.index).or_default().push(rect);
+            }
+        }
+        if reuse_flatten && virtual_hits.is_empty() {
             let rects: HashMap<usize, LayoutRect> = self
                 .layout_cache
                 .iter()
@@ -3306,6 +3446,22 @@ impl App {
                         && !disabled;
                     if is_focusable {
                         self.focusable_indices.push(idx);
+                    }
+                    if let Some(pieces) = virtual_hits.get(&idx) {
+                        for piece in pieces {
+                            self.hit_nodes.push(HitNode {
+                                rect: *piece,
+                                index: idx,
+                                is_interactive,
+                                is_host_target,
+                                is_focusable,
+                                is_native_host: matches!(
+                                    node.on_click,
+                                    EventAction::NativeHost { .. }
+                                ),
+                            });
+                        }
+                        continue;
                     }
                     self.hit_nodes.push(HitNode {
                         rect,
@@ -3450,7 +3606,8 @@ impl App {
         {
             drop(retained_flat);
             drop(walked_flat);
-            self.paint_artifact.nodes = old_paint_nodes;
+            previous_artifact.nodes = old_paint_nodes;
+            self.paint_artifact = previous_artifact;
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
             self.needs_layout = true;
@@ -3480,7 +3637,8 @@ impl App {
             // the intermediate estimated geometry for one refresh interval.
             drop(retained_flat);
             drop(walked_flat);
-            self.paint_artifact.nodes = old_paint_nodes;
+            previous_artifact.nodes = old_paint_nodes;
+            self.paint_artifact = previous_artifact;
             for (scroll_index, correction) in virtual_anchor_corrections {
                 self.queue_scroll_damage(scroll_index, correction);
             }
@@ -3510,21 +3668,24 @@ impl App {
                     }),
             )
         };
-        let had_column_fragments = self
-            .paint_artifact
+        let had_column_fragments = previous_artifact
             .column_fragments
             .iter()
             .any(|fragments| !fragments.is_empty());
-        self.paint_artifact = PaintArtifact::build_with_body_background_and_viewport(
+        // Last frame's text pieces, kept for nodes whose pieces did not change.
+        let prev_texts = std::mem::take(&mut previous_artifact.text_fragments);
+        previous_artifact.nodes = paint_nodes.clone();
+        self.paint_artifact = self.build_window_paint_artifact(
             paint_nodes,
-            &self.layout_cache,
-            self.layout_generation + 1,
             canvas_body_index,
-            Some((w, layout_h)),
+            w,
+            layout_h,
+            Some(&previous_artifact),
         );
         self.paint_artifact
-            .set_text_fragments(&results_text_fragments);
-        drop(results_text_fragments);
+            .set_text_fragments(&results_text_fragments, Some(&prev_texts));
+        drop(prev_texts);
+        drop(previous_artifact);
         if had_column_fragments
             || self
                 .paint_artifact
@@ -3949,6 +4110,7 @@ impl App {
         self.sync_gpu_surface_to_window();
         let layout_started = Instant::now();
         self.ensure_layout();
+        self.refresh_window_cull_band();
         self.publish_webgl_canvases();
         crate::perf::record_layout(layout_started.elapsed());
         let paint_started = Instant::now();
@@ -4369,6 +4531,7 @@ impl App {
     fn paint_cpu(&mut self) {
         let layout_started = Instant::now();
         self.ensure_layout();
+        self.refresh_window_cull_band();
         self.publish_webgl_canvases();
         self.paint_artifact.viewport_scroll = crate::jsdom::window_scroll_offset();
         crate::perf::record_layout(layout_started.elapsed());
@@ -4516,8 +4679,10 @@ impl App {
             if scale_pixels && cpu_paint_style_needs_scale(&node.kind, base) {
                 let mut s = base.clone();
                 s.font_size *= scale;
-                *s.border_radius_mut() *= scale;
-                *s.border_width_mut() *= scale;
+                let border_radius = s.border_radius() * scale;
+                let border_width = s.border_width() * scale;
+                s.set_border_radius(border_radius);
+                s.set_border_width(border_width);
                 scaled_slot.push(Some(scaled_styles.len()));
                 scaled_styles.push(s);
             } else {
@@ -6661,7 +6826,7 @@ impl App {
             && rect.height > 0.0
         {
             let (layout_x, layout_y) = self.viewport_to_layout(self.mouse_x, self.mouse_y);
-            let content = crate::svg_renderer::content_box(*rect, &node.style);
+            let content = crate::svg_renderer::content_box(*rect, node.style.as_style());
             if content.width <= 0.0 || content.height <= 0.0 {
                 return Vec::new();
             }
@@ -7748,6 +7913,40 @@ pub(crate) fn build_headless_scroll_info(
     )
 }
 
+/// `W3COS_SCROLL_INFO_SHARED` (on by default, `=0` turns it off, `=verify`
+/// checks it): compute each scroll
+/// container's scroll offset and clip once and share it with every
+/// descendant that is not under a sticky box, like the scroll translation
+/// and clip nodes Blink's paint property trees keep per scroller
+/// (sticky descendants still resolve their own offset). `verify` also
+/// computes every box on its own, reports a difference and uses it.
+pub(crate) fn scroll_info_shared_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = SCROLL_INFO_SHARED_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SCROLL_INFO_SHARED").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SCROLL_INFO_SHARED_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (boxes that took a shared entry, verify mismatches).
+    pub(crate) static SCROLL_INFO_SHARED_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 fn build_scroll_info_fast<T: PaintNodeView>(
     scroll_ancestor: &[Option<usize>],
     scrollable: &[(usize, LayoutRect, ScrollExtent)],
@@ -7789,11 +7988,16 @@ fn build_scroll_info_fast<T: PaintNodeView>(
             )
         })
         .collect();
+    let shared = scroll_info_shared_mode();
+    // The shared path without retained PrePaint data finds a box's sticky
+    // owner by walking up from it, only for boxes under a scroll or clip
+    // container; the full per-box tables are built for the other modes.
+    let full_tables = retained_prepaint.is_some() || shared != 1;
     let mut owned_rect_by_index = Vec::new();
     let mut owned_sticky_owner = Vec::new();
     let (sticky_owner, rect_by_index) = if let Some(retained) = retained_prepaint {
         retained
-    } else {
+    } else if full_tables {
         owned_rect_by_index.resize(flat.len(), None);
         for &(rect, idx) in layout_cache {
             if idx < owned_rect_by_index.len() {
@@ -7813,12 +8017,23 @@ fn build_scroll_info_fast<T: PaintNodeView>(
             owned_sticky_owner.as_slice(),
             owned_rect_by_index.as_slice(),
         )
+    } else {
+        (&[][..], &[][..])
+    };
+    let sticky_from_tables = |idx: usize| {
+        sticky_owner.get(idx).copied().flatten().and_then(|owner| {
+            rect_by_index
+                .get(owner)
+                .copied()
+                .flatten()
+                .map(|rect| (owner, rect))
+        })
     };
 
-    scroll_ancestor
-        .iter()
-        .enumerate()
-        .map(|(idx, ancestor)| match ancestor {
+    let entry = |ancestor: &Option<usize>,
+                 sticky: Option<(usize, LayoutRect)>|
+     -> Option<(f32, f32, LayoutRect)> {
+        match ancestor {
             Some(anc_idx) => {
                 if let Some(&clip) = scrollable_rect.get(anc_idx) {
                     let (outer_sx, outer_sy) = accumulated_outer_scroll_transform(
@@ -7851,9 +8066,7 @@ fn build_scroll_info_fast<T: PaintNodeView>(
                     ) {
                         effective_clip = intersect_layout_rect(effective_clip, outer_clip);
                     }
-                    if let Some(owner) = sticky_owner.get(idx).copied().flatten()
-                        && let Some(owner_rect) = rect_by_index.get(owner).copied().flatten()
-                    {
+                    if let Some((owner, owner_rect)) = sticky {
                         let style = flat[owner].paint_style();
                         if let Some(sticky_scroll_idx) = nearest_scrollable_ancestor(
                             scroll_ancestor.get(owner).copied().flatten(),
@@ -7928,9 +8141,7 @@ fn build_scroll_info_fast<T: PaintNodeView>(
                     ) {
                         effective_clip = intersect_layout_rect(effective_clip, outer_clip);
                     }
-                    if let Some(owner) = sticky_owner.get(idx).copied().flatten()
-                        && let Some(owner_rect) = rect_by_index.get(owner).copied().flatten()
-                    {
+                    if let Some((owner, owner_rect)) = sticky {
                         sx = 0.0;
                         sy = 0.0;
                         effective_clip = clip;
@@ -7978,8 +8189,91 @@ fn build_scroll_info_fast<T: PaintNodeView>(
                 }
             }
             None => None,
-        })
-        .collect()
+        }
+    };
+    if shared == 0 {
+        return scroll_ancestor
+            .iter()
+            .enumerate()
+            .map(|(idx, ancestor)| entry(ancestor, sticky_from_tables(idx)))
+            .collect();
+    }
+    // One scroll node per scroll container (Blink paint property trees):
+    // every non-sticky descendant of the same container shares its offset
+    // and clip.
+    let lazy_rects: std::cell::OnceCell<Vec<Option<LayoutRect>>> = std::cell::OnceCell::new();
+    let sticky_walk = |idx: usize| -> Option<(usize, LayoutRect)> {
+        let mut current = Some(idx);
+        while let Some(index) = current {
+            let node = flat.get(index)?;
+            if matches!(node.paint_style().position, Position::Sticky) {
+                let rects = lazy_rects.get_or_init(|| {
+                    let mut rects = vec![None; flat.len()];
+                    for &(rect, at) in layout_cache {
+                        if let Some(slot) = rects.get_mut(at) {
+                            *slot = Some(rect);
+                        }
+                    }
+                    rects
+                });
+                return rects
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .map(|rect| (index, rect));
+            }
+            current = node.paint_parent();
+        }
+        None
+    };
+    let mut memo: HashMap<usize, Option<(f32, f32, LayoutRect)>> = HashMap::new();
+    let (mut shared_hits, mut mismatches) = (0u64, 0u64);
+    let mut out = Vec::with_capacity(scroll_ancestor.len());
+    for (idx, ancestor) in scroll_ancestor.iter().enumerate() {
+        let Some(anc_idx) = *ancestor else {
+            out.push(None);
+            continue;
+        };
+        if !scrollable_rect.contains_key(&anc_idx) && !clip_only_rect.contains_key(&anc_idx) {
+            out.push(None);
+            continue;
+        }
+        let sticky = if retained_prepaint.is_some() {
+            sticky_from_tables(idx)
+        } else {
+            sticky_walk(idx)
+        };
+        let value = if sticky.is_some() {
+            entry(ancestor, sticky)
+        } else if let Some(value) = memo.get(&anc_idx) {
+            shared_hits += 1;
+            *value
+        } else {
+            let value = entry(ancestor, None);
+            memo.insert(anc_idx, value);
+            value
+        };
+        out.push(value);
+    }
+    if shared == 2 {
+        w3cos_dom::verify_hit!("W3COS_SCROLL_INFO_SHARED");
+        for (idx, ancestor) in scroll_ancestor.iter().enumerate() {
+            let fresh = entry(ancestor, sticky_from_tables(idx));
+            if fresh != out[idx] {
+                mismatches += 1;
+                eprintln!(
+                    "[scroll-info-shared-verify] mismatch: box {idx}: shared {:?} fresh {fresh:?}",
+                    out[idx]
+                );
+                out[idx] = fresh;
+            }
+        }
+    }
+    SCROLL_INFO_SHARED_STATS.with(|stats| {
+        let (hits, bad) = stats.get();
+        stats.set((hits + shared_hits, bad + mismatches));
+    });
+    out
 }
 
 fn accumulated_outer_scroll_transform(
@@ -11408,9 +11702,21 @@ mod scroll_physics_tests {
             viewport,
             viewport,
         );
-        if let ActiveAnimation::LayoutHeight { start, .. } = &mut animations[0] {
-            *start = now - std::time::Duration::from_millis(120);
-        }
+        let start_at = now - std::time::Duration::from_millis(120);
+        let (first_from, first_to) = match &mut animations[0] {
+            ActiveAnimation::LayoutHeight {
+                start, from, to, ..
+            } => {
+                *start = start_at;
+                (*from, *to)
+            }
+            _ => panic!("expected layout height animation"),
+        };
+        // The retarget samples the running animation at its own Instant::now(), so the
+        // exact progress depends on how long the test thread took to get there. Bound it
+        // by clocks read just before and after the call instead of assuming 120ms flat
+        // (a loaded machine used to land a couple of ms later and fail the old ±1px check).
+        let before = Instant::now();
         App::collect_layout_transition_animations(
             &mut animations,
             &flat,
@@ -11419,11 +11725,25 @@ mod scroll_physics_tests {
             viewport,
             viewport,
         );
+        let after = Instant::now();
+        let sample = |at: Instant| {
+            let progress = (at.duration_since(start_at).as_secs_f32() / 0.240).min(1.0);
+            first_from + progress * (first_to - first_from)
+        };
+        let (a, b) = (sample(before), sample(after));
+        let (lo, hi) = (a.min(b) - 0.01, a.max(b) + 0.01);
 
         assert_eq!(animations.len(), 1);
         match animations[0] {
             ActiveAnimation::LayoutHeight { from, to, .. } => {
-                assert!((from - 116.0).abs() < 1.0, "retargeted from={from}");
+                assert!(
+                    (lo..=hi).contains(&from),
+                    "retargeted from={from}, expected the running sample in {lo}..={hi}"
+                );
+                assert!(
+                    (from - 116.0).abs() < 1.0 || after.duration_since(start_at).as_millis() > 121,
+                    "retargeted from={from} on an unloaded run"
+                );
                 assert_eq!(to, 180.0);
             }
             _ => panic!("expected retargeted layout height animation"),

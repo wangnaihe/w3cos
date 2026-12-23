@@ -2492,6 +2492,26 @@ impl Style {
             .chain(self.rare.box_shadows.iter())
     }
 
+    /// Whether `resolve_used_border_widths` would change anything, so a
+    /// shared style is copied only when a used width actually differs.
+    pub fn needs_used_border_widths(&self) -> bool {
+        let hidden =
+            |style: &Option<_>| style.is_some_and(|style: BorderLineStyle| !style.is_visible());
+        self.border_styles()
+            .iter()
+            .zip([
+                self.border_top_width(),
+                self.border_right_width(),
+                self.border_bottom_width(),
+                self.border_left_width(),
+            ])
+            .any(|(line_style, width)| {
+                hidden(line_style) && width.map(f32::to_bits) != Some(0f32.to_bits())
+            })
+            || (self.border_width().to_bits() != 0f32.to_bits()
+                && self.border_styles().iter().all(hidden))
+    }
+
     /// Resolve only an owned layout/paint snapshot. The source computed style
     /// must retain its lengths so explicit inheritance can copy them.
     pub fn resolve_used_border_widths(&mut self) {
@@ -3000,6 +3020,14 @@ impl Style {
         })
     }
 
+    /// `padding_lengths().left` without resolving the other three edges.
+    pub fn padding_left_length(&self) -> f32 {
+        match self.padding.left {
+            Spacing::Px(left) => used_box_spacing(left),
+            _ => self.padding_lengths().left,
+        }
+    }
+
     pub fn margin_lengths(&self) -> EdgeLengths {
         self.margin.px_lengths().unwrap_or_else(|| {
             self.margin
@@ -3029,6 +3057,38 @@ impl Style {
 #[cfg(test)]
 mod tests {
     use super::{CustomProperties, Display, Edges, Overflow, Spacing, Style};
+
+    #[test]
+    fn needs_used_border_widths_matches_resolve() {
+        use super::BorderLineStyle as L;
+        let lines = [None, Some(L::None), Some(L::Hidden), Some(L::Solid)];
+        let widths = [None, Some(0.0), Some(-0.0), Some(3.0)];
+        for (case, &line) in lines.iter().enumerate() {
+            for &width in &widths {
+                for all in [false, true] {
+                    for border_width in [0.0, -0.0, 2.0] {
+                        let mut style = Style::default();
+                        style.set_border_width(border_width);
+                        style.set_border_styles(if all {
+                            [line; 4]
+                        } else {
+                            [line, None, None, None]
+                        });
+                        style.set_border_top_width(width);
+                        let needs = style.needs_used_border_widths();
+                        let mut resolved = style.clone();
+                        resolved.resolve_used_border_widths();
+                        let changed = resolved.border_width().to_bits()
+                            != style.border_width().to_bits()
+                            || resolved.border_top_width().map(f32::to_bits)
+                                != style.border_top_width().map(f32::to_bits)
+                            || resolved != style;
+                        assert_eq!(needs, changed, "case {case} {width:?} {all} {border_width}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn filtered_lookups_match_the_map() {

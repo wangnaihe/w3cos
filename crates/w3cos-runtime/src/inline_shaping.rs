@@ -2,6 +2,11 @@
 use crate::{layout::LayoutRect, paint_artifact::PaintArtifact, render_skia, skia_text_run};
 use skia_safe::{Canvas, GlyphId, Point, Typeface};
 use std::collections::{HashMap, HashSet};
+use w3cos_std::fxhash::{FxBuildHasher, FxHashMap};
+
+/// Paint client sets: membership only (FxHash, like Blink's integer-keyed
+/// HashSet; std's SipHash dominated these per-frame sets).
+type ClientSet = HashSet<usize, FxBuildHasher>;
 use std::sync::Arc;
 use w3cos_std::style::{Display, TextDirection};
 use w3cos_std::{ComponentKind, Style};
@@ -13,6 +18,66 @@ struct GlyphSlice {
     glyphs: Vec<GlyphId>,
     positions: Vec<Point>,
     glyph_font_sizes: Vec<f32>,
+    /// Origin-relative geometric ink for the last font this slice painted
+    /// with: the whole slice (clip culling) and each same-size glyph range.
+    /// Pure in (face, size, scale, skew, embolden), the key of the per-glyph
+    /// outline cache, so a fragment kept across frames does not look up
+    /// every glyph's outline again.
+    ink: std::cell::RefCell<Option<SliceInk>>,
+}
+
+#[derive(Clone)]
+struct SliceInk {
+    font: (u32, u32, u32, u32, bool),
+    whole: Option<skia_safe::Rect>,
+    ranges: Vec<Option<skia_safe::Rect>>,
+}
+
+fn ink_font_key(font: &skia_safe::Font) -> (u32, u32, u32, u32, bool) {
+    (
+        font.typeface().unique_id(),
+        font.size().to_bits(),
+        font.scale_x().to_bits(),
+        font.skew_x().to_bits(),
+        font.is_embolden(),
+    )
+}
+
+impl GlyphSlice {
+    fn slice_ink(&self, font: &skia_safe::Font) -> std::cell::Ref<'_, SliceInk> {
+        let key = ink_font_key(font);
+        if self.ink.borrow().as_ref().is_none_or(|ink| ink.font != key) {
+            let mut ranges = Vec::new();
+            skia_text_run::visit_glyph_fonts(
+                font,
+                &self.glyph_font_sizes,
+                self.glyphs.len(),
+                |font, range| {
+                    ranges.push(skia_text_run::geometric_ink_bounds(
+                        font,
+                        &self.glyphs[range.clone()],
+                        &self.positions[range],
+                    ));
+                },
+            );
+            // Same fold as `geometric_ink_bounds_with_sizes`.
+            let mut whole = skia_safe::Rect::default();
+            let mut known = true;
+            for bounds in &ranges {
+                match bounds {
+                    Some(bounds) => whole.join(bounds),
+                    None => known = false,
+                }
+            }
+            let whole = known.then_some(whole);
+            *self.ink.borrow_mut() = Some(SliceInk {
+                font: key,
+                whole,
+                ranges,
+            });
+        }
+        std::cell::Ref::map(self.ink.borrow(), |ink| ink.as_ref().expect("slice ink"))
+    }
 }
 
 struct SourceDecoration {
@@ -179,15 +244,9 @@ impl Fragment {
             let font = skia_text_run::css_font_for_style(&run.face, style.font_size, style);
             let x = rect.x - self.source_x + run.origin_x;
             let baseline = rect.y + self.ascent;
-            let visible = render_skia::glyph_slice_intersects_clip(
-                canvas,
-                &font,
-                &run.glyphs,
-                &run.positions,
-                &run.glyph_font_sizes,
-                x,
-                baseline,
-            );
+            let visible = render_skia::glyph_ink_intersects_clip(canvas, x, baseline, || {
+                run.slice_ink(&font).whole
+            });
             if trace {
                 eprintln!(
                     "W3COS_HEADLESS_GLYPH rect={rect:?} source_x={} origin={} baseline={baseline} face={:?} glyphs={} first={:?} visible={visible} clip={:?}",
@@ -202,17 +261,16 @@ impl Fragment {
             if !visible {
                 continue;
             }
+            let slice_ink = run.slice_ink(&font);
+            let mut range_index = 0;
             skia_text_run::visit_glyph_fonts(
                 &font,
                 &run.glyph_font_sizes,
                 run.glyphs.len(),
                 |font, range| {
-                    let ink = skia_text_run::geometric_ink_bounds(
-                        font,
-                        &run.glyphs[range.clone()],
-                        &run.positions[range.clone()],
-                    )
-                    .map(|bounds| bounds.with_offset((x, baseline)));
+                    let ink = slice_ink.ranges[range_index]
+                        .map(|bounds| bounds.with_offset((x, baseline)));
+                    range_index += 1;
                     render_skia::draw_fractional_text(
                         canvas,
                         style,
@@ -234,12 +292,211 @@ impl Fragment {
     }
 }
 
-pub(crate) fn build(
-    artifact: &PaintArtifact,
-    clients: impl Iterator<Item = usize>,
-    face: &Typeface,
-) -> HashMap<usize, Fragment> {
-    let clients = clients.collect::<HashSet<_>>();
+/// The artifact-wide inputs of [`build`]: they read every node, so a frame
+/// that records several layers computes them once, not once per layer.
+/// With `W3COS_SHAPING_INDEX_LAZY` they are found per queried owner instead.
+pub(crate) struct ShapingIndex {
+    eager: Option<EagerShapingIndex>,
+    lazy: Option<std::cell::RefCell<LazyShapingIndex>>,
+}
+
+struct EagerShapingIndex {
+    quote_words: HashSet<usize, w3cos_std::fxhash::FxBuildHasher>,
+    /// Per inline owner, its children in tree order: one list of children
+    /// grouped by owner, and each owner's range in it (built per frame from
+    /// every node, so no per-node hashing or per-owner allocation).
+    owner_children: Vec<usize>,
+    owner_ranges: Vec<(u32, u32)>,
+}
+
+/// Per-frame memo of what a query has scanned.
+#[derive(Default)]
+struct LazyShapingIndex {
+    quote_words: HashMap<usize, bool, w3cos_std::fxhash::FxBuildHasher>,
+    children: HashMap<usize, std::rc::Rc<[usize]>, w3cos_std::fxhash::FxBuildHasher>,
+    /// Start of the paint-only nodes appended after the source nodes.
+    paint_only_start: Option<usize>,
+}
+
+/// An owner's children (see [`ShapingIndex::children_of`]).
+pub(crate) enum OwnerChildren<'a> {
+    Borrowed(&'a [usize]),
+    Shared(std::rc::Rc<[usize]>),
+}
+
+impl std::ops::Deref for OwnerChildren<'_> {
+    type Target = [usize];
+    fn deref(&self) -> &[usize] {
+        match self {
+            OwnerChildren::Borrowed(children) => children,
+            OwnerChildren::Shared(children) => children,
+        }
+    }
+}
+
+thread_local! {
+    static SHAPING_INDEX_LAZY_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// `W3COS_SHAPING_INDEX_LAZY` (default on; `=0` off): instead of indexing every
+/// node's inline owner each frame, scan only the subtrees of the owners the
+/// recorded layers ask about (preorder: an owner's subtree is the run after
+/// it whose parents are at or after it, plus the paint-only tail).
+/// `=verify` builds both and compares every answer. Same-session idle
+/// wall A/B (16 rounds, with the style-adjust memo): on-screen message
+/// frame -6.6% (13/16), last message -5.2% (13/16).
+fn shaping_index_lazy_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SHAPING_INDEX_LAZY").as_deref() {
+            Ok("0") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+const GENERATED_QUOTE: &str = "--w3cos-internal-generated-quote";
+const UNBROKEN_WORD: &str = "--w3cos-internal-unbroken-inline-word";
+
+fn has_property(artifact: &PaintArtifact, index: usize, key: &str) -> bool {
+    artifact.nodes[index]
+        .style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|p| p.contains_key(key))
+}
+
+impl LazyShapingIndex {
+    fn paint_only_start(&mut self, artifact: &PaintArtifact) -> usize {
+        *self.paint_only_start.get_or_insert_with(|| {
+            let mut start = artifact.nodes.len();
+            while start > 0 && artifact.nodes[start - 1].is_paint_only() {
+                start -= 1;
+            }
+            start
+        })
+    }
+
+    /// The nodes after `owner` in its preorder subtree, then the
+    /// paint-only tail (whose parents may sit anywhere).
+    fn subtree(&mut self, artifact: &PaintArtifact, owner: usize) -> (usize, usize, usize) {
+        let tail = self.paint_only_start(artifact);
+        let mut end = owner + 1;
+        while end < tail
+            && artifact.nodes[end]
+                .parent
+                .is_some_and(|parent| parent >= owner)
+        {
+            end += 1;
+        }
+        (end, tail, artifact.nodes.len())
+    }
+
+    fn is_quote_word(&mut self, artifact: &PaintArtifact, index: usize) -> bool {
+        if index >= artifact.nodes.len() || !has_property(artifact, index, UNBROKEN_WORD) {
+            return false;
+        }
+        if let Some(&known) = self.quote_words.get(&index) {
+            return known;
+        }
+        let (end, tail, len) = self.subtree(artifact, index);
+        let found = (index + 1..end).chain(tail.max(end)..len).any(|child| {
+            artifact.nodes[child].parent == Some(index)
+                && has_property(artifact, child, GENERATED_QUOTE)
+        });
+        self.quote_words.insert(index, found);
+        found
+    }
+
+    fn inline_owner(&mut self, artifact: &PaintArtifact, mut parent: usize) -> Option<usize> {
+        while self.is_quote_word(artifact, parent) {
+            parent = artifact.nodes[parent].parent?;
+        }
+        Some(parent)
+    }
+
+    fn children_of(&mut self, artifact: &PaintArtifact, owner: usize) -> std::rc::Rc<[usize]> {
+        if let Some(children) = self.children.get(&owner) {
+            return children.clone();
+        }
+        let (end, tail, len) = self.subtree(artifact, owner);
+        let mut children = Vec::new();
+        for index in (owner + 1..end).chain(tail.max(end)..len) {
+            if self.is_quote_word(artifact, index) {
+                continue;
+            }
+            let Some(parent) = artifact.nodes[index].parent else {
+                continue;
+            };
+            if self.inline_owner(artifact, parent) == Some(owner) {
+                children.push(index);
+            }
+        }
+        let children: std::rc::Rc<[usize]> = children.into();
+        self.children.insert(owner, children.clone());
+        children
+    }
+}
+
+impl ShapingIndex {
+    pub(crate) fn is_quote_word(&self, artifact: &PaintArtifact, index: usize) -> bool {
+        let eager = self
+            .eager
+            .as_ref()
+            .map(|eager| eager.quote_words.contains(&index));
+        let Some(lazy) = &self.lazy else {
+            return eager.unwrap_or(false);
+        };
+        let found = lazy.borrow_mut().is_quote_word(artifact, index);
+        if let Some(eager) = eager
+            && eager != found
+        {
+            eprintln!("[shaping-index-lazy] mismatch: quote word {index}");
+            SHAPING_INDEX_LAZY_MISMATCHES.with(|count| count.set(count.get() + 1));
+            return eager;
+        }
+        found
+    }
+
+    pub(crate) fn children_of(
+        &self,
+        artifact: &PaintArtifact,
+        owner: usize,
+    ) -> Option<OwnerChildren<'_>> {
+        let eager = self.eager.as_ref().map(|eager| {
+            eager.owner_ranges.get(owner).and_then(|&(start, len)| {
+                (len > 0).then(|| &eager.owner_children[start as usize..(start + len) as usize])
+            })
+        });
+        let Some(lazy) = &self.lazy else {
+            return eager.flatten().map(OwnerChildren::Borrowed);
+        };
+        if owner >= artifact.nodes.len() {
+            return None;
+        }
+        let found = lazy.borrow_mut().children_of(artifact, owner);
+        if let Some(eager) = eager {
+            w3cos_dom::verify_hit!("W3COS_SHAPING_INDEX_LAZY");
+            if eager.unwrap_or(&[]) != &found[..] {
+                eprintln!("[shaping-index-lazy] mismatch: children of {owner}");
+                SHAPING_INDEX_LAZY_MISMATCHES.with(|count| count.set(count.get() + 1));
+            }
+            return eager.map(OwnerChildren::Borrowed);
+        }
+        (!found.is_empty()).then_some(OwnerChildren::Shared(found))
+    }
+}
+
+pub(crate) fn index(artifact: &PaintArtifact) -> ShapingIndex {
+    let mode = shaping_index_lazy_mode();
+    ShapingIndex {
+        eager: (mode != 1).then(|| eager_index(artifact)),
+        lazy: (mode != 0).then(Default::default),
+    }
+}
+
+fn eager_index(artifact: &PaintArtifact) -> EagerShapingIndex {
     // No-break quote words constrain line fitting, not the shaping extent
     // of the adjacent authored text. Recover the transparent word's inline
     // owner so its text can share glyph slices with later spaces/words.
@@ -264,9 +521,88 @@ pub(crate) fn build(
                 .is_some_and(|p| p.contains_key("--w3cos-internal-unbroken-inline-word"))
                 .then_some(parent)
         })
-        .collect::<HashSet<_>>();
+        .collect::<HashSet<_, w3cos_std::fxhash::FxBuildHasher>>();
     let inline_owner = |mut parent: usize| -> Option<usize> {
         while quote_words.contains(&parent) {
+            parent = artifact.nodes[parent].parent?;
+        }
+        Some(parent)
+    };
+    let owners = artifact
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| {
+            if quote_words.contains(&index) {
+                None
+            } else {
+                node.parent.and_then(inline_owner)
+            }
+        })
+        .collect::<Vec<_>>();
+    // Counting sort by owner; children keep tree order within an owner.
+    let mut owner_ranges = vec![(0u32, 0u32); artifact.nodes.len()];
+    for owner in owners.iter().flatten() {
+        if let Some(range) = owner_ranges.get_mut(*owner) {
+            range.1 += 1;
+        }
+    }
+    let mut next = 0u32;
+    for range in &mut owner_ranges {
+        range.0 = next;
+        next += range.1;
+    }
+    let mut owner_children = vec![0usize; next as usize];
+    let mut fill = owner_ranges.iter().map(|range| range.0).collect::<Vec<_>>();
+    for (index, owner) in owners.iter().enumerate() {
+        if let Some(owner) = *owner
+            && let Some(slot) = fill.get_mut(owner)
+        {
+            owner_children[*slot as usize] = index;
+            *slot += 1;
+        }
+    }
+    EagerShapingIndex {
+        quote_words,
+        owner_children,
+        owner_ranges,
+    }
+}
+
+/// Shared glyph fragments per client box, and (TEXT_OBJECTS) per virtual
+/// word piece of a text leaf.
+#[derive(Default)]
+pub(crate) struct Shaped {
+    nodes: FxHashMap<usize, std::rc::Rc<Fragment>>,
+    pub(crate) pieces: FxHashMap<(usize, u32), std::rc::Rc<Fragment>>,
+}
+
+impl std::ops::Deref for Shaped {
+    type Target = FxHashMap<usize, std::rc::Rc<Fragment>>;
+    fn deref(&self) -> &Self::Target {
+        &self.nodes
+    }
+}
+
+pub(crate) fn build(
+    artifact: &PaintArtifact,
+    clients: impl Iterator<Item = usize>,
+    face: &Typeface,
+) -> Shaped {
+    build_with_index(artifact, clients, face, &index(artifact))
+}
+
+pub(crate) fn build_with_index(
+    artifact: &PaintArtifact,
+    clients: impl Iterator<Item = usize>,
+    face: &Typeface,
+    shaping_index: &ShapingIndex,
+) -> Shaped {
+    let clients = clients.collect::<ClientSet>();
+    let mut pieces = FxHashMap::default();
+    let is_quote_word = |index: usize| shaping_index.is_quote_word(artifact, index);
+    let inline_owner = |mut parent: usize| -> Option<usize> {
+        while is_quote_word(parent) {
             parent = artifact.nodes[parent].parent?;
         }
         Some(parent)
@@ -277,8 +613,8 @@ pub(crate) fn build(
         if a.style == b.style && a.text_source_run() == b.text_source_run() {
             return true;
         }
-        let mut edge_free_a = a.style.clone();
-        let mut edge_free_b = b.style.clone();
+        let mut edge_free_a = a.style.as_style().clone();
+        let mut edge_free_b = b.style.as_style().clone();
         remove_generated_border_edges(&mut edge_free_a, a.text_source_run().is_some());
         remove_generated_border_edges(&mut edge_free_b, b.text_source_run().is_some());
         if edge_free_a == edge_free_b && a.text_source_run() == b.text_source_run() {
@@ -287,7 +623,7 @@ pub(crate) fn build(
         if ![a.parent, b.parent]
             .into_iter()
             .flatten()
-            .any(|parent| quote_words.contains(&parent))
+            .any(|parent| is_quote_word(parent))
         {
             return false;
         }
@@ -302,36 +638,69 @@ pub(crate) fn build(
     let parents = clients
         .iter()
         .filter_map(|index| inline_owner(artifact.nodes.get(*index)?.parent?))
-        .collect::<HashSet<_>>();
-    let mut siblings: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (index, node) in artifact.nodes.iter().enumerate() {
-        if quote_words.contains(&index) {
-            continue;
-        }
-        if let Some(parent) = node
-            .parent
-            .and_then(inline_owner)
-            .filter(|parent| parents.contains(parent))
-        {
-            siblings.entry(parent).or_default().push(index);
-        }
-    }
-    let mut result = HashMap::new();
-    for (parent, children) in siblings {
+        .collect::<ClientSet>();
+    // Only an LTR inline formatting context shapes across its children:
+    // test that before looking its children up.
+    let shapes_children = |parent: usize| {
         let style = &artifact.nodes[parent].style;
-        if !matches!(
+        matches!(
             style.display,
             Display::Block | Display::Flex | Display::Inline
-        ) || style.direction() != TextDirection::Ltr
-            || !style
+        ) && style.direction() == TextDirection::Ltr
+            && style
                 .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
                 })
+    };
+    let siblings = parents
+        .iter()
+        .filter(|parent| shapes_children(**parent))
+        .filter_map(|parent| {
+            shaping_index
+                .children_of(artifact, *parent)
+                .map(|children| (*parent, children))
+        });
+    let cache_mode = owner_shape_cache_mode();
+    let cache_frame = (cache_mode != 0).then(|| OwnerShapeFrame {
+        face_id: face.unique_id(),
+        revision: crate::font_face::FontRegistry::global().revision(),
+    });
+    let mut result = FxHashMap::default();
+    let text_objects = crate::layout_ng::text_objects();
+    for (parent, children) in siblings {
+        if text_objects
+            && children.iter().any(|&child| {
+                crate::paint_artifact::is_virtual_words(&artifact.nodes[child].style)
+                    && !artifact.text_fragments_of(child).is_empty()
+            })
         {
+            shape_owner_units(
+                artifact,
+                &children,
+                &clients,
+                face,
+                &is_quote_word,
+                &mut result,
+                &mut pieces,
+            );
             continue;
         }
+        let cached = cache_frame
+            .as_ref()
+            .and_then(|frame| owner_shape_cache_get(artifact, parent, &children, &clients, frame));
+        if cache_mode == 1 && cached.is_some() {
+            result.extend(
+                cached
+                    .unwrap()
+                    .into_iter()
+                    .map(|(offset, fragment)| (parent + offset as usize, fragment)),
+            );
+            continue;
+        }
+        let mut owner_fragments: Vec<(usize, std::rc::Rc<Fragment>)> = Vec::new();
+        let mut group_firsts = Vec::new();
         let eligible = |index: usize| {
             artifact.rect_by_index[index].is_some_and(|rect| {
                 rect.width > 0.0 && {
@@ -347,11 +716,12 @@ pub(crate) fn build(
                     // glyph to the preceding word's shaping context.
                     let paint_kind = match &node.kind {
                         ComponentKind::Text { content } if content.ends_with('\u{2028}') => {
-                            ComponentKind::Text {
+                            std::borrow::Cow::Owned(ComponentKind::Text {
                                 content: content.strip_suffix('\u{2028}').unwrap().into(),
-                            }
+                            })
                         }
-                        _ => node.kind.clone(),
+                        // No copy of the text for the common case.
+                        kind => std::borrow::Cow::Borrowed(kind),
                     };
                     crate::layout::is_plain_inline_word_fragment(&paint_kind, &style)
                 }
@@ -386,24 +756,730 @@ pub(crate) fn build(
             }
             if let Some(mut fragments) = shape_group(&children[start..end], artifact, face) {
                 share_source_decoration(&mut fragments, artifact, &clients);
-                result.extend(fragments);
+                group_firsts.push(children[start]);
+                owner_fragments.extend(
+                    fragments
+                        .into_iter()
+                        .map(|(index, fragment)| (index, std::rc::Rc::new(fragment))),
+                );
             }
             start = end;
         }
+        if let Some(frame) = &cache_frame {
+            if let Some(cached) = cached {
+                w3cos_dom::verify_hit!("W3COS_OWNER_SHAPE_CACHE");
+                // verify: the reused fragments must be the ones just shaped.
+                let same = cached.len() == owner_fragments.len()
+                    && cached
+                        .iter()
+                        .zip(&owner_fragments)
+                        .all(|((offset, a), (index, b))| {
+                            parent + *offset as usize == *index && same_fragment(a, b)
+                        });
+                if !same {
+                    eprintln!("[owner-shape-cache] mismatch: owner {parent}");
+                    OWNER_SHAPE_CACHE_MISMATCHES.with(|count| count.set(count.get() + 1));
+                }
+            }
+            owner_shape_cache_put(
+                artifact,
+                parent,
+                &children,
+                &clients,
+                frame,
+                &owner_fragments,
+                &group_firsts,
+            );
+        }
+        result.extend(owner_fragments);
     }
-    result
+    Shaped {
+        nodes: result,
+        pieces,
+    }
+}
+
+/// TEXT_OBJECTS: one shaping unit, a client box or a virtual word piece.
+struct Unit<'a> {
+    index: usize,
+    piece: Option<u32>,
+    text: &'a str,
+    rect: LayoutRect,
+    style: &'a Style,
+    client: bool,
+}
+
+/// [`build_with_index`]'s grouping for an owner with virtual word leaves:
+/// each piece takes the place of the word box lowering used to make, so the
+/// groups, glyph slices and shared decorations are those of the word boxes.
+fn shape_owner_units(
+    artifact: &PaintArtifact,
+    children: &[usize],
+    clients: &ClientSet,
+    face: &Typeface,
+    is_quote_word: &dyn Fn(usize) -> bool,
+    result: &mut FxHashMap<usize, std::rc::Rc<Fragment>>,
+    pieces: &mut FxHashMap<(usize, u32), std::rc::Rc<Fragment>>,
+) {
+    let band = artifact
+        .cull_band
+        .filter(|_| crate::headless::skip_culled_paint_nodes_on());
+    let unmarked = children
+        .iter()
+        .filter(|&&child| crate::paint_artifact::is_virtual_words(&artifact.nodes[child].style))
+        .map(|&child| {
+            let mut style = artifact.nodes[child].style.as_style().clone();
+            if let Some(properties) = style.custom_properties_mut().as_mut() {
+                properties.remove(w3cos_dom::document::VIRTUAL_WORDS);
+            }
+            (child, style)
+        })
+        .collect::<FxHashMap<_, _>>();
+    let mut units = Vec::with_capacity(children.len() * 4);
+    for &child in children {
+        let node = &artifact.nodes[child];
+        let fragments = artifact.text_fragments_of(child);
+        if let Some(style) = unmarked.get(&child)
+            && !fragments.is_empty()
+        {
+            for (number, (rect, text)) in fragments.iter().enumerate() {
+                let culled =
+                    band.is_some_and(|(top, bottom)| rect.y + rect.height < top || rect.y > bottom);
+                units.push(Unit {
+                    index: child,
+                    piece: Some(number as u32),
+                    text,
+                    rect: *rect,
+                    style,
+                    client: clients.contains(&child) && !culled,
+                });
+            }
+            continue;
+        }
+        let ComponentKind::Text { content } = &node.kind else {
+            units.push(Unit {
+                index: child,
+                piece: None,
+                text: "",
+                rect: artifact.rect_by_index[child].unwrap_or(LayoutRect {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                }),
+                style: node.style.as_style(),
+                client: clients.contains(&child),
+            });
+            continue;
+        };
+        units.push(Unit {
+            index: child,
+            piece: None,
+            text: content,
+            rect: artifact.rect_by_index[child].unwrap_or(LayoutRect {
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            }),
+            style: node.style.as_style(),
+            client: clients.contains(&child),
+        });
+    }
+    let has_rect =
+        |unit: &Unit| unit.piece.is_some() || artifact.rect_by_index[unit.index].is_some();
+    let eligible = |unit: &Unit| {
+        has_rect(unit)
+            && unit.rect.width > 0.0
+            && matches!(artifact.nodes[unit.index].kind, ComponentKind::Text { .. })
+            && {
+                let mut style = unit.style.clone();
+                if artifact.nodes[unit.index].text_source_run().is_some() {
+                    style.set_text_decoration(w3cos_std::style::TextDecoration::None);
+                    remove_generated_border_edges(&mut style, true);
+                }
+                let kind = ComponentKind::Text {
+                    content: unit
+                        .text
+                        .strip_suffix('\u{2028}')
+                        .unwrap_or(unit.text)
+                        .into(),
+                };
+                crate::layout::is_plain_inline_word_fragment(&kind, &style)
+            }
+    };
+    let same_source_style = |first: &Unit, current: &Unit| {
+        let a = &artifact.nodes[first.index];
+        let b = &artifact.nodes[current.index];
+        if first.style == current.style && a.text_source_run() == b.text_source_run() {
+            return true;
+        }
+        let mut edge_free_a = first.style.clone();
+        let mut edge_free_b = current.style.clone();
+        remove_generated_border_edges(&mut edge_free_a, a.text_source_run().is_some());
+        remove_generated_border_edges(&mut edge_free_b, b.text_source_run().is_some());
+        if edge_free_a == edge_free_b && a.text_source_run() == b.text_source_run() {
+            return true;
+        }
+        if ![
+            artifact.nodes[first.index].parent,
+            artifact.nodes[current.index].parent,
+        ]
+        .into_iter()
+        .flatten()
+        .any(is_quote_word)
+        {
+            return false;
+        }
+        let mut a = first.style.clone();
+        let mut b = current.style.clone();
+        a.set_flex_shrink(1.0);
+        b.set_flex_shrink(1.0);
+        a == b
+    };
+    let mut start = 0;
+    while start < units.len() {
+        if !eligible(&units[start]) {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < units.len() {
+            if units[end - 1].text.ends_with('\u{2028}') {
+                break;
+            }
+            let previous = units[end - 1].rect;
+            let current = &units[end];
+            if !eligible(current) || !same_source_style(&units[start], current) {
+                break;
+            }
+            let rect = current.rect;
+            if (rect.y - previous.y).abs() > 0.01
+                || (rect.x - previous.x - previous.width).abs() > 0.01
+            {
+                break;
+            }
+            end += 1;
+        }
+        let group = &units[start..end];
+        if let Some(mut fragments) = shape_unit_group(group, face) {
+            share_unit_decoration(group, &mut fragments, artifact);
+            for (unit, fragment) in group.iter().zip(fragments) {
+                let fragment = std::rc::Rc::new(fragment);
+                match unit.piece {
+                    Some(number) => {
+                        pieces.insert((unit.index, number), fragment);
+                    }
+                    None => {
+                        result.insert(unit.index, fragment);
+                    }
+                }
+            }
+        }
+        start = end;
+    }
+}
+
+/// [`share_source_decoration`] over shaping units.
+fn share_unit_decoration(group: &[Unit], fragments: &mut [Fragment], artifact: &PaintArtifact) {
+    let Some(first_unit) = group.first() else {
+        return;
+    };
+    let style = first_unit.style;
+    if artifact.nodes[first_unit.index].text_source_run().is_none()
+        || (style.text_decoration() == w3cos_std::style::TextDecoration::None
+            && artifact
+                .ancestor_text_decorations(first_unit.index)
+                .is_empty())
+    {
+        return;
+    }
+    let Some(first) = group.iter().position(|unit| unit.client) else {
+        return;
+    };
+    let last = group.iter().rposition(|unit| unit.client).unwrap();
+    let start = render_skia::text_content_box(first_unit.rect, style);
+    let last_unit = group.last().unwrap();
+    let end = render_skia::text_content_box(last_unit.rect, last_unit.style);
+    let source = Arc::new(SourceDecoration {
+        x: start.x,
+        width: end.x + end.width - start.x,
+        runs: fragments
+            .iter()
+            .flat_map(|fragment| fragment.runs.iter().cloned())
+            .collect(),
+    });
+    for (position, fragment) in fragments.iter_mut().enumerate() {
+        fragment.decoration = Some((source.clone(), position == first, position == last));
+    }
+}
+
+/// `W3COS_CLUSTER_ORIGINS_VEC` (default on; `0` / `false` off; `verify` as
+/// described below): `shape_group`
+/// and `shape_unit_group` map each shaped cluster to the logical cursor
+/// before it. They built a SipHash `HashMap<usize, f64>` per font run for
+/// that. With this switch on they keep the (cluster, origin) pairs in a Vec
+/// in shaping order instead and look a cluster up by binary search when the
+/// clusters ascend strictly (the usual LTR case), else by a reverse scan
+/// that, like the map, returns the last pair with that cluster. `verify`
+/// uses the Vec and checks every lookup against the map
+/// (`[cluster-origins-vec-verify]`).
+fn cluster_origins_vec_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_CLUSTER_ORIGINS_VEC").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+thread_local! {
+    static CLUSTER_ORIGINS_VEC_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Cluster byte offset -> logical cursor before that cluster, in shaping order.
+struct ClusterOrigins {
+    entries: Vec<(usize, f64)>,
+    ascending: bool,
+}
+
+impl ClusterOrigins {
+    fn new(clusters: &[(usize, f32)]) -> Self {
+        let mut cursor = 0.0_f64;
+        let mut ascending = true;
+        let mut entries = Vec::with_capacity(clusters.len());
+        for &(cluster, advance) in clusters {
+            if entries
+                .last()
+                .is_some_and(|&(previous, _): &(usize, f64)| previous >= cluster)
+            {
+                ascending = false;
+            }
+            entries.push((cluster, cursor));
+            cursor += f64::from(advance);
+        }
+        Self { entries, ascending }
+    }
+
+    fn get(&self, cluster: &usize) -> Option<&f64> {
+        if self.ascending {
+            let index = self
+                .entries
+                .binary_search_by_key(cluster, |&(entry, _)| entry)
+                .ok()?;
+            Some(&self.entries[index].1)
+        } else {
+            self.entries
+                .iter()
+                .rev()
+                .find(|&&(entry, _)| entry == *cluster)
+                .map(|(_, origin)| origin)
+        }
+    }
+}
+
+enum RunClusterOrigins {
+    Map(HashMap<usize, f64>),
+    Vec(ClusterOrigins),
+}
+
+impl RunClusterOrigins {
+    fn new(clusters: &[(usize, f32)]) -> Self {
+        let mode = cluster_origins_vec_mode();
+        if mode == 0 {
+            let mut cursor = 0.0_f64;
+            return Self::Map(
+                clusters
+                    .iter()
+                    .map(|&(cluster, advance)| {
+                        let entry = (cluster, cursor);
+                        cursor += f64::from(advance);
+                        entry
+                    })
+                    .collect(),
+            );
+        }
+        let origins = ClusterOrigins::new(clusters);
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_CLUSTER_ORIGINS_VEC");
+        }
+        Self::Vec(origins)
+    }
+
+    fn get(&self, cluster: &usize) -> Option<&f64> {
+        match self {
+            Self::Map(map) => map.get(cluster),
+            Self::Vec(origins) => {
+                let found = origins.get(cluster);
+                if cluster_origins_vec_mode() == 2 {
+                    Self::verify(origins, cluster, found);
+                }
+                found
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify(origins: &ClusterOrigins, cluster: &usize, found: Option<&f64>) {
+        let map = origins
+            .entries
+            .iter()
+            .copied()
+            .collect::<HashMap<usize, f64>>();
+        let expected = map.get(cluster);
+        if expected.map(|value| value.to_bits()) != found.map(|value| value.to_bits()) {
+            CLUSTER_ORIGINS_VEC_MISMATCHES.with(|count| count.set(count.get() + 1));
+            eprintln!(
+                "[cluster-origins-vec-verify] mismatch: cluster {cluster} vec {found:?} map {expected:?}"
+            );
+        }
+    }
+}
+
+/// [`shape_group`] over shaping units.
+fn shape_unit_group(group: &[Unit], face: &Typeface) -> Option<Vec<Fragment>> {
+    let style = group.first()?.style;
+    let texts = group
+        .iter()
+        .map(|unit| unit.text.strip_suffix('\u{2028}').unwrap_or(unit.text))
+        .collect::<Vec<_>>();
+    if texts.len() < 3 || !texts.contains(&" ") {
+        return None;
+    }
+    render_skia::measure_skia_inline_fragment_advances(&texts, style)?;
+    let text = texts.concat();
+    let mut boundaries = vec![0];
+    for part in &texts {
+        boundaries.push(boundaries.last()? + part.len());
+    }
+    let ascent = render_skia::text_baseline(0.0, style.font_size, face, style, &text);
+    let origin = render_skia::text_content_box(group[0].rect, style).x;
+    let mut fragments = group
+        .iter()
+        .map(|unit| Fragment {
+            source_x: render_skia::text_content_box(unit.rect, unit.style).x,
+            ascent,
+            runs: Vec::new(),
+            decoration: None,
+        })
+        .collect::<Vec<_>>();
+    let mut byte_offset = 0;
+    let mut run_origin = origin;
+    let authored_groups = authored_word_groups(&texts, style);
+    let mut source_cursor_bases = HashMap::<usize, f64>::new();
+    for run in render_skia::css_font_runs(&text, face, style) {
+        let shaped = skia_text_run::shape_visual_run_with_clusters(run.text, &run.typeface, style)?;
+        let cluster_origins = RunClusterOrigins::new(&shaped.clusters);
+        let mut slices = group
+            .iter()
+            .map(|_| GlyphSlice {
+                origin_x: run_origin,
+                face: run.typeface.clone(),
+                glyphs: Vec::new(),
+                positions: Vec::new(),
+                glyph_font_sizes: Vec::new(),
+                ink: Default::default(),
+            })
+            .collect::<Vec<_>>();
+        for (glyph_index, ((glyph, position), cluster)) in shaped
+            .glyphs
+            .iter()
+            .zip(&shaped.positions)
+            .zip(&shaped.glyph_clusters)
+            .enumerate()
+        {
+            let fragment = boundaries
+                .partition_point(|boundary| *boundary <= byte_offset + cluster)
+                .checked_sub(1)?;
+            let slice = slices.get_mut(fragment)?;
+            slice.glyphs.push(*glyph);
+            if let Some(size) = shaped.glyph_font_sizes.get(glyph_index) {
+                slice.glyph_font_sizes.push(*size);
+            }
+            if let Some((range, _)) = authored_groups
+                .as_ref()
+                .and_then(|groups| groups.iter().find(|(range, _)| range.contains(&fragment)))
+            {
+                let run_delta = f64::from(run_origin) - f64::from(origin);
+                let base = *source_cursor_bases
+                    .entry(range.start)
+                    .or_insert(run_delta + cluster_origins.get(&cluster)?);
+                let unit = &group[range.start];
+                slice.origin_x = render_skia::text_content_box(unit.rect, unit.style).x;
+                slice.positions.push(Point::new(
+                    (run_delta + f64::from(position.x) - base) as f32,
+                    position.y,
+                ));
+            } else {
+                slice.positions.push(*position);
+            }
+        }
+        for (fragment, slice) in fragments.iter_mut().zip(slices) {
+            if !slice.glyphs.is_empty() {
+                fragment.runs.push(slice);
+            }
+        }
+        byte_offset += run.text.len();
+        run_origin += shaped.advance;
+    }
+    Some(fragments)
+}
+
+/// `W3COS_OWNER_SHAPE_CACHE` (on by default; `=0` turns it off): keep each inline formatting
+/// context's shaped glyph fragments across frames, like Blink keeps an
+/// NGInlineNode's ShapeResult and a cached drawing for an unchanged client.
+/// A re-recorded layer reuses an owner's fragments when everything they are
+/// derived from is unchanged: the owner's style, its children (relative
+/// offsets, kind, shared style, their parents' styles, x, width and the
+/// vertical offset from the first child), which children are clients of
+/// this recording, the face and the font registry revision, and the
+/// ancestor-decoration test of each shared source decoration. Fragments
+/// carry no y, so a box that only moves vertically keeps its glyphs.
+/// `=verify` shapes anyway and compares. Idle 16-round A/B (07:28–07:31
+/// CST Nov 21, same binary): on screen 48.08 -> 46.04 ms (-4.2%, faster in
+/// 13/16 rounds), last message 44.36 -> 41.88 ms (-5.6%, 15/16).
+fn owner_shape_cache_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_OWNER_SHAPE_CACHE").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+struct OwnerShapeFrame {
+    face_id: skia_safe::typeface::TypefaceId,
+    revision: u64,
+}
+
+struct OwnerShapeChild {
+    offset: u32,
+    parent_offset: Option<u32>,
+    /// The parent's style when it is not the owner (a transparent quote
+    /// word between them).
+    parent_style: Option<w3cos_std::component::ComponentStyle>,
+    style: w3cos_std::component::ComponentStyle,
+    kind: ComponentKind,
+    /// x, width, y - first child's y.
+    rect: Option<(f32, f32, f32)>,
+    client: bool,
+}
+
+struct OwnerShapeEntry {
+    owner_style: w3cos_std::component::ComponentStyle,
+    face_id: skia_safe::typeface::TypefaceId,
+    revision: u64,
+    children: Vec<OwnerShapeChild>,
+    /// Per shared source decoration: its first fragment and whether its
+    /// ancestors applied no text decoration.
+    decorated_firsts: Vec<(u32, bool)>,
+    fragments: Vec<(u32, std::rc::Rc<Fragment>)>,
+}
+
+thread_local! {
+    static OWNER_SHAPE_CACHE: std::cell::RefCell<HashMap<u64, OwnerShapeEntry, w3cos_std::fxhash::FxBuildHasher>> = Default::default();
+    static OWNER_SHAPE_CACHE_MISMATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn owner_shape_key(artifact: &PaintArtifact, owner: usize, children: &[usize]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    (artifact.nodes[owner].style.as_style() as *const Style as usize).hash(&mut hasher);
+    children.len().hash(&mut hasher);
+    for &child in children.iter().take(2) {
+        (child - owner).hash(&mut hasher);
+        if let ComponentKind::Text { content } = &artifact.nodes[child].kind {
+            content.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn owner_shape_child_rect(
+    artifact: &PaintArtifact,
+    index: usize,
+    base_y: f32,
+) -> Option<(f32, f32, f32)> {
+    artifact.rect_by_index[index].map(|rect| (rect.x, rect.width, rect.y - base_y))
+}
+
+fn owner_shape_base_y(artifact: &PaintArtifact, children: &[usize]) -> f32 {
+    children
+        .first()
+        .and_then(|&first| artifact.rect_by_index[first])
+        .map_or(0.0, |rect| rect.y)
+}
+
+fn owner_shape_cache_get(
+    artifact: &PaintArtifact,
+    owner: usize,
+    children: &[usize],
+    clients: &ClientSet,
+    frame: &OwnerShapeFrame,
+) -> Option<Vec<(u32, std::rc::Rc<Fragment>)>> {
+    let key = owner_shape_key(artifact, owner, children);
+    OWNER_SHAPE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entry = cache.get(&key)?;
+        if entry.face_id != frame.face_id
+            || entry.revision != frame.revision
+            || !entry.owner_style.ptr_eq(&artifact.nodes[owner].style)
+            || entry.children.len() != children.len()
+        {
+            return None;
+        }
+        let base_y = owner_shape_base_y(artifact, children);
+        for (known, &child) in entry.children.iter().zip(children) {
+            let node = &artifact.nodes[child];
+            let parent_offset = node.parent.map(|parent| parent.wrapping_sub(owner) as u32);
+            if known.offset as usize != child - owner
+                || known.parent_offset != parent_offset
+                || !known.style.ptr_eq(&node.style)
+                || known.client != clients.contains(&child)
+                || known.rect != owner_shape_child_rect(artifact, child, base_y)
+                || known.kind != node.kind
+            {
+                return None;
+            }
+            match (&known.parent_style, node.parent) {
+                (None, Some(parent)) if parent == owner => {}
+                (Some(style), Some(parent)) if parent != owner => {
+                    if !style.ptr_eq(&artifact.nodes[parent].style) {
+                        return None;
+                    }
+                }
+                (None, None) => {}
+                _ => return None,
+            }
+        }
+        for &(first, undecorated) in &entry.decorated_firsts {
+            if artifact
+                .ancestor_text_decorations(owner + first as usize)
+                .is_empty()
+                != undecorated
+            {
+                return None;
+            }
+        }
+        Some(entry.fragments.clone())
+    })
+}
+
+fn owner_shape_cache_put(
+    artifact: &PaintArtifact,
+    owner: usize,
+    children: &[usize],
+    clients: &ClientSet,
+    frame: &OwnerShapeFrame,
+    fragments: &[(usize, std::rc::Rc<Fragment>)],
+    group_firsts: &[usize],
+) {
+    let base_y = owner_shape_base_y(artifact, children);
+    let children_keys = children
+        .iter()
+        .map(|&child| {
+            let node = &artifact.nodes[child];
+            OwnerShapeChild {
+                offset: (child - owner) as u32,
+                parent_offset: node.parent.map(|parent| parent.wrapping_sub(owner) as u32),
+                parent_style: node
+                    .parent
+                    .filter(|parent| *parent != owner)
+                    .map(|parent| artifact.nodes[parent].style.clone()),
+                style: node.style.clone(),
+                kind: node.kind.clone(),
+                rect: owner_shape_child_rect(artifact, child, base_y),
+                client: clients.contains(&child),
+            }
+        })
+        .collect();
+    // share_source_decoration reads a group's ancestor decorations only
+    // for an undecorated source-run piece at its start.
+    let decorated_firsts = group_firsts
+        .iter()
+        .filter(|&&first| {
+            let style = &artifact.nodes[first].style;
+            style.text_decoration() == w3cos_std::style::TextDecoration::None
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                    })
+        })
+        .map(|&first| {
+            (
+                (first - owner) as u32,
+                artifact.ancestor_text_decorations(first).is_empty(),
+            )
+        })
+        .collect();
+    let entry = OwnerShapeEntry {
+        owner_style: artifact.nodes[owner].style.clone(),
+        face_id: frame.face_id,
+        revision: frame.revision,
+        children: children_keys,
+        decorated_firsts,
+        fragments: fragments
+            .iter()
+            .map(|(index, fragment)| ((*index - owner) as u32, fragment.clone()))
+            .collect(),
+    };
+    let key = owner_shape_key(artifact, owner, children);
+    OWNER_SHAPE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= 1 << 15 {
+            cache.clear();
+        }
+        cache.insert(key, entry);
+    });
+}
+
+fn same_slice(a: &GlyphSlice, b: &GlyphSlice) -> bool {
+    a.origin_x.to_bits() == b.origin_x.to_bits()
+        && a.face.unique_id() == b.face.unique_id()
+        && a.glyphs == b.glyphs
+        && a.positions == b.positions
+        && a.glyph_font_sizes == b.glyph_font_sizes
+}
+
+pub(crate) fn same_fragment(a: &Fragment, b: &Fragment) -> bool {
+    a.source_x.to_bits() == b.source_x.to_bits()
+        && a.ascent.to_bits() == b.ascent.to_bits()
+        && a.runs.len() == b.runs.len()
+        && a.runs.iter().zip(&b.runs).all(|(a, b)| same_slice(a, b))
+        && match (&a.decoration, &b.decoration) {
+            (None, None) => true,
+            (Some((a, a_first, a_last)), Some((b, b_first, b_last))) => {
+                a_first == b_first
+                    && a_last == b_last
+                    && a.x.to_bits() == b.x.to_bits()
+                    && a.width.to_bits() == b.width.to_bits()
+                    && a.runs.len() == b.runs.len()
+                    && a.runs.iter().zip(&b.runs).all(|(a, b)| same_slice(a, b))
+            }
+            _ => false,
+        }
 }
 
 fn share_source_decoration(
     fragments: &mut [(usize, Fragment)],
     artifact: &PaintArtifact,
-    clients: &HashSet<usize>,
+    clients: &ClientSet,
 ) {
     let Some((first_index, _)) = fragments.first() else {
         return;
     };
     let style = &artifact.nodes[*first_index].style;
-    if artifact.nodes[*first_index].text_source_run().is_none()
+    if !style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key(w3cos_std::inline_text::SOURCE_RUN))
         || (style.text_decoration() == w3cos_std::style::TextDecoration::None
             && artifact.ancestor_text_decorations(*first_index).is_empty())
     {
@@ -490,16 +1566,7 @@ fn shape_group(
     let mut source_cursor_bases = HashMap::<usize, f64>::new();
     for run in render_skia::css_font_runs(&text, face, style) {
         let shaped = skia_text_run::shape_visual_run_with_clusters(run.text, &run.typeface, style)?;
-        let mut cursor = 0.0_f64;
-        let cluster_origins = shaped
-            .clusters
-            .iter()
-            .map(|(cluster, advance)| {
-                let entry = (*cluster, cursor);
-                cursor += f64::from(*advance);
-                entry
-            })
-            .collect::<HashMap<_, _>>();
+        let cluster_origins = RunClusterOrigins::new(&shaped.clusters);
         let mut slices = group
             .iter()
             .map(|_| GlyphSlice {
@@ -508,6 +1575,7 @@ fn shape_group(
                 glyphs: Vec::new(),
                 positions: Vec::new(),
                 glyph_font_sizes: Vec::new(),
+                ink: Default::default(),
             })
             .collect::<Vec<_>>();
         for (glyph_index, ((glyph, position), cluster)) in shaped
@@ -536,7 +1604,7 @@ fn shape_group(
                 let run_delta = f64::from(run_origin) - f64::from(origin);
                 let base = *source_cursor_bases
                     .entry(range.start)
-                    .or_insert(run_delta + cluster_origins.get(cluster)?);
+                    .or_insert(run_delta + cluster_origins.get(&cluster)?);
                 slice.origin_x = render_skia::text_content_box(
                     artifact.rect_by_index[group[range.start]]?,
                     &artifact.nodes[group[range.start]].style,
@@ -574,17 +1642,16 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Arial", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("sans-serif".into()),
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("sans-serif".into());
+            __style.font_size = 16.0;
+            __style
         };
         let parent = {
-            let mut __style = Style {
-                display: Display::Inline,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
@@ -650,14 +1717,12 @@ mod tests {
             .match_family_style("Arial", FontStyle::normal())
             .unwrap();
         let style = {
-            let mut __style = Style {
-                display: Display::Inline,
-                font_family: Some("sans-serif".into()),
-                font_size: 16.0,
-                color: w3cos_std::Color::rgb(0, 128, 0),
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("sans-serif".into());
+            __style.font_size = 16.0;
             __style.set_border_width(3.0);
+            __style.color = w3cos_std::Color::rgb(0, 128, 0);
             __style.set_border_color(w3cos_std::Color::rgb(0, 128, 0));
             __style.set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
@@ -667,10 +1732,8 @@ mod tests {
             __style
         };
         let parent = {
-            let mut __style = Style {
-                display: Display::Flex,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
@@ -736,7 +1799,7 @@ mod tests {
                     *index,
                     *rect,
                     &artifact.nodes[*index].kind,
-                    &artifact.nodes[*index].style,
+                    artifact.nodes[*index].style.as_style(),
                 )
             })
             .collect::<Vec<_>>();
@@ -790,12 +1853,10 @@ mod tests {
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
         let text_style = {
-            let mut __style = Style {
-                display: Display::Inline,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 w3cos_std::inline_text::SOURCE_RUN.into(),
                 "pseudo:1:before:2".into(),
@@ -809,10 +1870,8 @@ mod tests {
             .unwrap()
             .insert("--w3cos-internal-generated-quote".into(), "1".into());
         let parent = {
-            let mut __style = Style {
-                display: Display::Flex,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
@@ -820,10 +1879,8 @@ mod tests {
             __style
         };
         let word = {
-            let mut __style = Style {
-                display: Display::InlineFlex,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::InlineFlex;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-unbroken-inline-word".into(),
                 "1".into(),
@@ -858,11 +1915,11 @@ mod tests {
                 kind: ComponentKind::Text {
                     content: "Before".into(),
                 },
-                style: {
+                style: ({
                     let mut __style = text_style.clone();
                     __style.set_flex_shrink(0.0);
                     __style
-                }
+                })
                 .into(),
                 parent: Some(1),
                 sticky_counter_signal: None,
@@ -945,13 +2002,11 @@ mod tests {
     #[test]
     fn merged_bidi_replay_does_not_reuse_the_first_word_glyph_slice() {
         let style = {
-            let mut __style = Style {
-                display: Display::Inline,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                color: w3cos_std::Color::BLACK,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.color = w3cos_std::Color::BLACK;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-bidi-logical-order".into(),
                 "0".into(),
@@ -962,10 +2017,8 @@ mod tests {
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
         let parent = {
-            let mut __style = Style {
-                display: Display::Flex,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
@@ -1022,7 +2075,7 @@ mod tests {
                     *index,
                     *rect,
                     &artifact.nodes[*index].kind,
-                    &artifact.nodes[*index].style,
+                    artifact.nodes[*index].style.as_style(),
                 )
             })
             .collect::<Vec<_>>();
@@ -1099,11 +2152,12 @@ mod tests {
             "size", " ",
         ];
         let text = texts.concat();
-        let mut style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 19.2,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 19.2;
+            __style
         };
         w3cos_std::inline_text::set_fragment_ends(&mut style, &text, &[17, 28, text.len()]);
         let groups = authored_word_groups(&texts, &style).unwrap();
@@ -1116,10 +2170,8 @@ mod tests {
             .flat_map(|(_, widths)| widths)
             .collect::<Vec<_>>();
         let parent = {
-            let mut __style = Style {
-                display: Display::Flex,
-                ..Style::default()
-            };
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
             __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
@@ -1295,12 +2347,10 @@ mod tests {
     fn internal_float_markers_preserve_authored_glyph_spacing() {
         for spacing in [0.0, 2.0] {
             let plain = {
-                let mut __style = Style {
-                    display: Display::Inline,
-                    font_family: Some("serif".into()),
-                    font_size: 16.0,
-                    ..Style::default()
-                };
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
                 __style.set_word_spacing(spacing);
                 __style
             };
@@ -1333,21 +2383,20 @@ mod tests {
                     w3cos_std::Color::rgb(0, 0, 255),
                 ] {
                     for parent_display in [Display::Flex, Display::Inline] {
-                        let style = Style {
-                            display: Display::Inline,
-                            font_family: Some("serif".into()),
-                            font_size: 16.0,
-                            line_height: 1.125,
-                            font_kerning: kerning,
-                            color: w3cos_std::Color::BLACK,
-                            background,
-                            ..Style::default()
+                        let style = {
+                            let mut __style = Style::default();
+                            __style.display = Display::Inline;
+                            __style.font_family = Some("serif".into());
+                            __style.font_size = 16.0;
+                            __style.line_height = 1.125;
+                            __style.font_kerning = kerning;
+                            __style.color = w3cos_std::Color::BLACK;
+                            __style.background = background;
+                            __style
                         };
                         let parent = {
-                            let mut __style = Style {
-                                display: parent_display,
-                                ..Style::default()
-                            };
+                            let mut __style = Style::default();
+                            __style.display = parent_display;
                             __style.set_custom_properties(Some(
                                 w3cos_std::style::CustomProperties::from_iter([(
                                     "--w3cos-internal-inline-formatting-context".into(),

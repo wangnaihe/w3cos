@@ -84,10 +84,14 @@ pub(crate) const ROOT_FONT_SIZE: f32 = 16.0;
 /// Typical mobile content width for pre-wrap intrinsic sizing.
 const DEFAULT_TEXT_WRAP_WIDTH: f32 = 360.0;
 
-const TEXT_MEASURE_CACHE_CAPACITY: usize = 4096;
+/// Whole-cache reset bound. One full layout of the 1000-message chat
+/// measures about 24k distinct (string, style) pairs; at 4096 the table was
+/// reset several times per layout, so a second layout re-shaped every string
+/// (full-layout Ir, 2nd run: 1710M at 4096 vs 1402M at 65536).
+const TEXT_MEASURE_CACHE_CAPACITY: usize = 65_536;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TextMeasureKey {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct TextMeasureKey {
     fragment_boundaries: u64,
     typography: u64,
     width: u32,
@@ -118,7 +122,19 @@ struct WrappedTextMeasure {
 
 #[derive(Default)]
 struct TextMeasureCache {
-    intrinsic: w3cos_std::fxhash::FxHashMap<String, Vec<(TextMeasureKey, (f32, f32))>>,
+    /// Keyed by measure key, then string: one string in many styles (a word
+    /// space, a repeated label) is one probe instead of a scan of every
+    /// style it was measured in.
+    intrinsic: w3cos_std::fxhash::FxHashMap<
+        TextMeasureKey,
+        w3cos_std::fxhash::FxHashMap<String, (f32, f32)>,
+    >,
+    /// `W3COS_TEXT_MINMAX_BATCH`: single-run (`font_family.is_none()`)
+    /// intrinsic width cache keyed by style-only `TextMeasureKey` (omitting
+    /// string length from `font` since the inner map keys by string), allowing
+    /// `text_min_max` to probe all words of a paragraph under one outer lookup.
+    single_run_width:
+        w3cos_std::fxhash::FxHashMap<TextMeasureKey, w3cos_std::fxhash::FxHashMap<String, f32>>,
     wrapped_height: w3cos_std::fxhash::FxHashMap<String, Vec<WrappedTextMeasure>>,
     entries: usize,
 }
@@ -127,6 +143,7 @@ impl TextMeasureCache {
     fn make_room(&mut self) {
         if self.entries >= TEXT_MEASURE_CACHE_CAPACITY {
             self.intrinsic.clear();
+            self.single_run_width.clear();
             self.wrapped_height.clear();
             self.entries = 0;
         }
@@ -1229,11 +1246,47 @@ impl<'a> FlatNodeInfo<'a> {
     }
 }
 
+/// Whether two flat forms describe the same nodes of the same tree (same
+/// addresses, links and ids).
+pub(crate) fn same_flat(a: &[FlatNodeInfo<'_>], b: &[FlatNodeInfo<'_>]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            x.component.map(std::ptr::from_ref) == y.component.map(std::ptr::from_ref)
+                && x.stable_id == y.stable_id
+                && std::ptr::eq(x.kind, y.kind)
+                && std::ptr::eq(x.style, y.style)
+                && std::ptr::eq(x.on_click, y.on_click)
+                && x.sticky_counter_signal == y.sticky_counter_signal
+                && x.parent == y.parent
+                && x.subtree_end == y.subtree_end
+        })
+}
+
 pub fn pre_flatten(root: &Component) -> Vec<FlatNodeInfo<'_>> {
+    thread_local! {
+        /// The last two flattened roots (by address) and their node counts:
+        /// a capacity hint for re-flattening the same retained trees (the
+        /// paint cache's and the frame's), so sizing the output does not
+        /// walk the whole tree a second time. Other trees (wrapper solves,
+        /// temporaries) are counted as before. A stale hint only changes
+        /// the initial capacity.
+        static LAST_FLATS: std::cell::Cell<[(usize, usize); 2]> =
+            const { std::cell::Cell::new([(0, 0); 2]) };
+    }
     install_font_unit_provider();
-    let n = count_nodes(root);
-    let mut out = Vec::with_capacity(n);
-    pre_flatten_recursive(root, None, 0xcbf2_9ce4_8422_2325, &mut out);
+    let address = root as *const Component as usize;
+    let mut last = LAST_FLATS.with(std::cell::Cell::get);
+    let capacity = match last.iter().find(|(at, _)| *at == address) {
+        Some(&(_, len)) => len,
+        None => count_nodes(root),
+    };
+    let mut out = Vec::with_capacity(capacity);
+    pre_flatten_recursive(root, None, FLAT_ROOT_STABLE_ID, &mut out);
+    if last[0].0 != address {
+        last[1] = last[0];
+    }
+    last[0] = (address, out.len());
+    LAST_FLATS.with(|slot| slot.set(last));
     out
 }
 
@@ -1307,6 +1360,150 @@ fn pre_flatten_with_ids<'a>(
     });
     for child in &comp.children {
         pre_flatten_with_ids(child, Some(my_idx), ids, out);
+    }
+    out[my_idx].subtree_end = out.len();
+}
+
+/// [`pre_flatten`] of a tree a paint splice just edited, made from the flat
+/// form `old` of the same tree before the splice (Blink keeps its layout
+/// object tree and only reattaches what changed). A child that kept its
+/// slot (address, ordinal and so stable id) and whose whole subtree holds
+/// no box of `changed` (sorted, disjoint preorder `[start, end)` ranges of
+/// the new tree) is copied from `old` with its indices shifted; the rest is
+/// flattened again. The copied entries' own fields are refreshed at each
+/// copied subtree root, so a moved slot (its parent's child list grew)
+/// still points at the live node.
+///
+/// # Safety
+/// `old` must be the flat form of this tree, at its current address, made
+/// right before edits that touched only boxes `changed` names: inserted
+/// boxes, boxes on an edit's path and boxes whose own data changed. Every
+/// other box (and the child list it owns) must be the one `old` points at.
+pub(crate) unsafe fn pre_flatten_patched<'a>(
+    root: &'a Component,
+    old: &[FlatNodeInfo<'_>],
+    changed: &[(u32, u32)],
+) -> Vec<FlatNodeInfo<'a>> {
+    install_font_unit_provider();
+    let mut out = Vec::with_capacity(old.len() + 64);
+    let hint = old
+        .first()
+        .filter(|entry| entry.stable_id == FLAT_ROOT_STABLE_ID)
+        .map(|_| 0);
+    // SAFETY: forwarded from this function's contract.
+    unsafe {
+        pre_flatten_patch_recursive(
+            root,
+            None,
+            FLAT_ROOT_STABLE_ID,
+            hint,
+            old,
+            changed,
+            &mut out,
+        );
+    }
+    out
+}
+
+const FLAT_ROOT_STABLE_ID: u64 = 0xcbf2_9ce4_8422_2325;
+
+/// Whether no range of `changed` meets `[start, end)`.
+fn flat_range_untouched(changed: &[(u32, u32)], start: usize, end: usize) -> bool {
+    let at = changed.partition_point(|&(_, stop)| (stop as usize) <= start);
+    changed
+        .get(at)
+        .is_none_or(|&(first, _)| first as usize >= end)
+}
+
+/// # Safety
+/// See [`pre_flatten_patched`].
+unsafe fn pre_flatten_patch_recursive<'a, 'o>(
+    comp: &'a Component,
+    parent: Option<usize>,
+    stable_id: u64,
+    old_index: Option<usize>,
+    old: &[FlatNodeInfo<'o>],
+    changed: &[(u32, u32)],
+    out: &mut Vec<FlatNodeInfo<'a>>,
+) {
+    let my_idx = out.len();
+    out.push(FlatNodeInfo {
+        component: Some(comp),
+        stable_id,
+        kind: &comp.kind,
+        style: &comp.style,
+        on_click: &comp.on_click,
+        sticky_counter_signal: comp.sticky_counter_signal,
+        parent,
+        subtree_end: my_idx + 1,
+        source_run: comp.text_source_run(),
+    });
+    // (next old child, end of the old parent's subtree)
+    let mut cursor = old_index.map(|index| (index + 1, old[index].subtree_end));
+    for (child_index, child) in comp.children.iter().enumerate() {
+        let id = child_stable_id(stable_id, child_index);
+        let candidate = cursor.and_then(|(next, end)| (next < end).then_some(next));
+        let Some(slot) = candidate else {
+            pre_flatten_recursive(child, Some(my_idx), id, out);
+            continue;
+        };
+        let entry = &old[slot];
+        let size = entry.subtree_end - slot;
+        let at = out.len();
+        let same_slot = entry.stable_id == id
+            && entry
+                .component
+                .is_some_and(|node| std::ptr::eq(node, child));
+        if !same_slot {
+            // An insertion or removal before this child moved the later
+            // ordinals, and with them every stable id below: walk them.
+            cursor = None;
+            pre_flatten_recursive(child, Some(my_idx), id, out);
+            continue;
+        }
+        cursor = cursor.map(|(_, end)| (entry.subtree_end, end));
+        let same_children = if child.children.is_empty() {
+            size == 1
+        } else {
+            size > 1
+                && old[slot + 1]
+                    .component
+                    .is_some_and(|node| std::ptr::eq(node, child.children.as_ptr()))
+        };
+        if same_children && flat_range_untouched(changed, at, at + size) {
+            let source = &old[slot..slot + size];
+            // SAFETY: by the contract no box of this subtree changed, so
+            // every entry below its root still points into the live tree
+            // under `comp`, which `'a` borrows.
+            let source: &[FlatNodeInfo<'a>] = unsafe { std::mem::transmute(source) };
+            if at == slot {
+                out.extend_from_slice(source);
+            } else {
+                let shift = at.wrapping_sub(slot);
+                out.extend(source.iter().map(|entry| {
+                    let mut entry = entry.clone();
+                    entry.parent = entry.parent.map(|index| index.wrapping_add(shift));
+                    entry.subtree_end = entry.subtree_end.wrapping_add(shift);
+                    entry
+                }));
+            }
+            out[at] = FlatNodeInfo {
+                component: Some(child),
+                stable_id: id,
+                kind: &child.kind,
+                style: &child.style,
+                on_click: &child.on_click,
+                sticky_counter_signal: child.sticky_counter_signal,
+                parent: Some(my_idx),
+                subtree_end: at + size,
+                source_run: child.text_source_run(),
+            };
+        } else {
+            // SAFETY: forwarded.
+            unsafe {
+                pre_flatten_patch_recursive(child, Some(my_idx), id, Some(slot), old, changed, out);
+            }
+        }
     }
     out[my_idx].subtree_end = out.len();
 }
@@ -4189,6 +4386,177 @@ pub(crate) fn resolve_spacing_for_layout(
 }
 
 pub(crate) fn text_intrinsic_size(content: &str, style: &w3cos_std::style::Style) -> (f32, f32) {
+    text_intrinsic_size_impl(content, style, None)
+}
+
+fn single_run_base_key(style: &w3cos_std::style::Style) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    style.font_kerning.hash(&mut hasher);
+    style.font_feature_kern.hash(&mut hasher);
+    0u64.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// `W3COS_TEXT_MINMAX_BATCH`: measure `full` (if `Some`) and the maximum
+/// intrinsic width over `segments` (if `Some`) for a single-run style
+/// (`style.font_family.is_none() && !cfg!(feature = "dynamic-js")`) while
+/// hoisting `list_marker::inside_advance`, `text_measure_key`, and the
+/// `TEXT_MEASURE_CACHE` borrow + outer lookup out of the per-word loop.
+pub(crate) fn text_intrinsic_single_run_max_widths<'a, I>(
+    style: &w3cos_std::style::Style,
+    full: Option<&str>,
+    segments: Option<I>,
+) -> (Option<f32>, f32)
+where
+    I: Iterator<Item = &'a str>,
+{
+    debug_assert!(style.font_family.is_none() && !cfg!(feature = "dynamic-js"));
+    if let Some(advance) = crate::list_marker::inside_advance(style) {
+        let padding = style.padding_lengths();
+        let w = advance + padding.left + padding.right;
+        let max_seg = match segments {
+            Some(mut iter) => {
+                if iter.next().is_some() {
+                    0.0f32.max(w)
+                } else {
+                    0.0f32
+                }
+            }
+            None => 0.0f32,
+        };
+        return (full.map(|_| w), max_seg);
+    }
+    let base_key = text_measure_key(DEFAULT_TEXT_WRAP_WIDTH, style, single_run_base_key(style));
+    let mut full_w = None;
+    let mut max_seg = 0.0f32;
+    let mut full_missed = false;
+    let mut missed_segs: Vec<&'a str> = Vec::new();
+    TEXT_MEASURE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        let entries = cache.single_run_width.get(&base_key);
+        if let Some(text) = full {
+            if let Some(&w) = entries.and_then(|map| map.get(text)) {
+                full_w = Some(w);
+            } else {
+                full_missed = true;
+            }
+        }
+        if let Some(iter) = segments {
+            if let Some(map) = entries {
+                for seg in iter {
+                    if let Some(&w) = map.get(seg) {
+                        max_seg = max_seg.max(w);
+                    } else {
+                        missed_segs.push(seg);
+                    }
+                }
+            } else {
+                missed_segs.extend(iter);
+            }
+        }
+    });
+    if full_missed || !missed_segs.is_empty() {
+        let mut computed: Vec<(&str, f32)> =
+            Vec::with_capacity(usize::from(full_missed) + missed_segs.len());
+        if full_missed {
+            let text = full.expect("full_missed implies full.is_some()");
+            let w = text_intrinsic_size(text, style).0;
+            full_w = Some(w);
+            computed.push((text, w));
+        }
+        if !missed_segs.is_empty() {
+            if missed_segs.len() > 1 {
+                missed_segs.sort_unstable();
+                missed_segs.dedup();
+            }
+            for seg in missed_segs {
+                let w = text_intrinsic_size(seg, style).0;
+                max_seg = max_seg.max(w);
+                computed.push((seg, w));
+            }
+        }
+        TEXT_MEASURE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            cache.make_room();
+            let mut added = 0usize;
+            {
+                let entries = cache.single_run_width.entry(base_key).or_default();
+                for (text, w) in computed {
+                    if entries.insert(text.to_owned(), w).is_none() {
+                        added += 1;
+                    }
+                }
+            }
+            cache.entries += added;
+        });
+    }
+    (full_w, max_seg)
+}
+
+/// `W3COS_TEXT_RUNS`: [`text_intrinsic_size`] of a fragment of the text run
+/// whose measure key `run_key` holds (`None`: the first fragment measured;
+/// the caller resets it at a run boundary). `mode` 2 checks the key.
+pub(crate) fn text_intrinsic_size_run(
+    content: &str,
+    style: &w3cos_std::style::Style,
+    run_key: &mut Option<TextMeasureKey>,
+    mode: u8,
+) -> (f32, f32) {
+    text_intrinsic_size_impl(content, style, Some((run_key, mode)))
+}
+
+/// The measure key of a run fragment. Every field of [`text_measure_key`]
+/// but `font` reads only the style (and the fixed wrap width). `font` is
+/// [`FontRegistry::cascade_cache_key`]: with no `font-family` the style
+/// resolves to one run `0..len` with no face for any text
+/// (`resolve_style_runs`), so the key is the hash of the kerning settings,
+/// that range and 0 (`single_run_cascade_key`); its memo only stores that
+/// value. With a family the runs depend on each character's coverage, and
+/// with `dynamic-js` the lookup also requests fonts: those runs are not
+/// shared.
+fn run_measure_key(
+    content: &str,
+    style: &w3cos_std::style::Style,
+    run_key: &mut Option<TextMeasureKey>,
+    mode: u8,
+) -> TextMeasureKey {
+    let registry = crate::font_face::FontRegistry::global();
+    if let Some(mut key) = *run_key {
+        key.font = crate::font_face::FontRegistry::single_run_cascade_key(style, content.len());
+        if mode != 2 {
+            return key;
+        }
+        w3cos_dom::verify_hit!("W3COS_TEXT_RUNS");
+        let own = text_measure_key(
+            DEFAULT_TEXT_WRAP_WIDTH,
+            style,
+            registry.cascade_cache_key(style, content),
+        );
+        if own != key {
+            crate::layout_ng::text_runs_mismatch(
+                "measure-key",
+                format_args!("{content:?} shared {key:?} own {own:?}"),
+            );
+        }
+        return own;
+    }
+    let key = text_measure_key(
+        DEFAULT_TEXT_WRAP_WIDTH,
+        style,
+        registry.cascade_cache_key(style, content),
+    );
+    if style.font_family.is_none() && !cfg!(feature = "dynamic-js") {
+        *run_key = Some(key);
+    }
+    key
+}
+
+fn text_intrinsic_size_impl(
+    content: &str,
+    style: &w3cos_std::style::Style,
+    run: Option<(&mut Option<TextMeasureKey>, u8)>,
+) -> (f32, f32) {
     let mut text_span = TextMeasureSpan::begin(TEXT_MEASURE_INTRINSIC);
     if let Some(advance) = crate::list_marker::inside_advance(style) {
         let padding = style.padding_lengths();
@@ -4218,18 +4586,21 @@ pub(crate) fn text_intrinsic_size(content: &str, style: &w3cos_std::style::Style
         );
     }
     let registry = crate::font_face::FontRegistry::global();
-    let key = text_measure_key(
-        DEFAULT_TEXT_WRAP_WIDTH,
-        style,
-        registry.cascade_cache_key(style, content),
-    );
+    let key = match run {
+        None => text_measure_key(
+            DEFAULT_TEXT_WRAP_WIDTH,
+            style,
+            registry.cascade_cache_key(style, content),
+        ),
+        Some((run_key, mode)) => run_measure_key(content, style, run_key, mode),
+    };
     if let Some(measured) = TEXT_MEASURE_CACHE.with(|cache| {
         cache
             .borrow()
             .intrinsic
-            .get(content)
-            .and_then(|entries| entries.iter().find(|(cached, _)| *cached == key))
-            .map(|(_, measured)| *measured)
+            .get(&key)
+            .and_then(|entries| entries.get(content))
+            .copied()
     }) {
         return measured;
     }
@@ -4278,9 +4649,9 @@ pub(crate) fn text_intrinsic_size(content: &str, style: &w3cos_std::style::Style
         cache.make_room();
         cache
             .intrinsic
-            .entry(content.to_owned())
+            .entry(key)
             .or_default()
-            .push((key, measured));
+            .insert(content.to_owned(), measured);
         cache.entries += 1;
     });
     measured
@@ -4901,6 +5272,35 @@ pub fn is_node_visible(flat: &[FlatNodeInfo<'_>], idx: usize) -> bool {
     true
 }
 
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+/// `FNV_PRIME` to the 8th power (wrapping): seven zero bytes after the first.
+const FNV_PRIME_POW8: u64 = {
+    let mut power = 1u64;
+    let mut step = 0;
+    while step < 8 {
+        power = power.wrapping_mul(FNV_PRIME);
+        step += 1;
+    }
+    power
+};
+
+/// FNV-1a of `parent`'s id over the little-endian bytes of `child_index`.
+/// An ordinal below 256 has seven zero bytes after the first, and a zero
+/// byte only multiplies: one xor and one multiply by the 8th power.
+#[inline(always)]
+fn child_stable_id(parent: u64, child_index: usize) -> u64 {
+    let ordinal = child_index as u64;
+    if ordinal < 256 {
+        return (parent ^ ordinal).wrapping_mul(FNV_PRIME_POW8);
+    }
+    let mut child_id = parent;
+    for byte in ordinal.to_le_bytes() {
+        child_id ^= byte as u64;
+        child_id = child_id.wrapping_mul(FNV_PRIME);
+    }
+    child_id
+}
+
 fn pre_flatten_recursive<'a>(
     comp: &'a Component,
     parent: Option<usize>,
@@ -4922,12 +5322,12 @@ fn pre_flatten_recursive<'a>(
     for (child_index, child) in comp.children.iter().enumerate() {
         // FNV-1a over the child ordinal gives each persistent tree slot an
         // identity independent from its current flattened array index.
-        let mut child_id = stable_id;
-        for byte in (child_index as u64).to_le_bytes() {
-            child_id ^= byte as u64;
-            child_id = child_id.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        pre_flatten_recursive(child, Some(my_idx), child_id, out);
+        pre_flatten_recursive(
+            child,
+            Some(my_idx),
+            child_stable_id(stable_id, child_index),
+            out,
+        );
     }
     out[my_idx].subtree_end = out.len();
 }
@@ -4959,6 +5359,9 @@ fn index_taffy_nodes(tree: &TaffyTree<usize>, root: taffy::NodeId) -> Vec<taffy:
 }
 
 pub struct LayoutEngine {
+    /// The last `compute` under `Mode::On` fell back to the legacy engine
+    /// for the whole tree (`layout_ng::layout_tree_with_text` refused it).
+    ng_fallback: bool,
     tree: TaffyTree<usize>,
     root_node: Option<taffy::NodeId>,
     /// Taffy node for each component preorder index (`get_node_context`).
@@ -5016,6 +5419,7 @@ impl LayoutEngine {
             tree,
             root_node: None,
             node_index: Vec::new(),
+            ng_fallback: false,
             tree_valid: false,
             skip_projections: false,
             measure_text: true,
@@ -5072,6 +5476,13 @@ impl LayoutEngine {
         Ok(())
     }
 
+    /// The last [`Self::compute`] ran the legacy engine because LayoutNG
+    /// refused the tree under `Mode::On`. A subtree of that tree may be one
+    /// LayoutNG accepts, so relaying it out alone would mix engines.
+    pub fn ng_fell_back(&self) -> bool {
+        self.ng_fallback
+    }
+
     pub fn compute(
         &mut self,
         root: &Component,
@@ -5079,6 +5490,7 @@ impl LayoutEngine {
         viewport_w: f32,
         viewport_h: f32,
     ) -> Result<LayoutResults> {
+        self.ng_fallback = false;
         use crate::layout_ng::{Mode, trace_selected};
 
         match crate::layout_ng::mode() {
@@ -5114,6 +5526,7 @@ impl LayoutEngine {
                         })
                     }
                     None => {
+                        self.ng_fallback = true;
                         let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
                         trace_selected("legacy", "fallback");
                         Ok(legacy)
@@ -20994,6 +21407,7 @@ fn refresh_scroll_container_rects(
 /// scroll container, the scroll-container candidates (with whether they
 /// clip as `hidden`), and the accumulated transform shifts. Box-tree mode
 /// keeps it per structure (Blink keeps these bits on the LayoutObject).
+#[derive(PartialEq)]
 struct ScrollPlan {
     scroll_ancestor: Vec<Option<usize>>,
     /// Per box: the scroll container whose extent it extends (its scroll
@@ -21248,6 +21662,160 @@ fn scroll_containers_with_slots(
     Vec<(usize, LayoutRect)>,
     Vec<Option<usize>>,
 ) {
+    let plan = scroll_plan(flat);
+    scroll_containers_with_plan(layouts, flat, viewport, layout_slot, &plan)
+}
+
+/// `W3COS_PAINT_SCROLL_PLAN=1|verify`: a paint splice keeps the scroll
+/// plan of the paint tree it edits when the boxes its change set names
+/// kept their parent and scroll inputs (every other box did by the set's
+/// contract); `verify` also builds the plan and compares. On by default (`=0` turns it off).
+pub(crate) fn paint_scroll_plan_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_SCROLL_PLAN_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_SCROLL_PLAN").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+/// Per box: what [`build_scroll_plan`] reads of it.
+#[derive(Clone, Copy, PartialEq)]
+struct PaintScrollInput {
+    input: ScrollInput,
+    parent: u32,
+    body: bool,
+}
+
+fn paint_scroll_input(info: &FlatNodeInfo<'_>, body_host: u32) -> PaintScrollInput {
+    PaintScrollInput {
+        input: scroll_input(info.style),
+        parent: info.parent.map_or(u32::MAX, |parent| parent as u32),
+        body: matches!(
+            info.on_click,
+            EventAction::NativeHost { id, .. } if *id == u64::from(body_host)
+        ),
+    }
+}
+
+struct PaintScrollPlan {
+    /// The paint layout whose tree `plan` describes.
+    generation: u64,
+    body_host: u32,
+    inputs: Vec<PaintScrollInput>,
+    plan: std::rc::Rc<ScrollPlan>,
+}
+
+thread_local! {
+    static PAINT_SCROLL_PLAN: std::cell::RefCell<Option<PaintScrollPlan>> =
+        const { std::cell::RefCell::new(None) };
+    /// (kept, built, verify mismatches) since the thread started.
+    static PAINT_SCROLL_PLAN_STATS: std::cell::Cell<(u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_SCROLL_PLAN_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn paint_scroll_plan_stats() -> (u64, u64, u64) {
+    PAINT_SCROLL_PLAN_STATS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn forget_paint_scroll_plan() {
+    PAINT_SCROLL_PLAN.with(|slot| *slot.borrow_mut() = None);
+}
+
+/// [`scroll_containers_from_layout`] for the paint tree a splice replay
+/// just edited (paint layout `generation`; `changes`: the replay's change
+/// set). Keeps the plan made for the tree of the paint layout before when
+/// every box the set names kept its parent and scroll inputs.
+pub(crate) fn scroll_containers_after_paint_splice(
+    layouts: &[(LayoutRect, usize)],
+    flat: &[FlatNodeInfo<'_>],
+    viewport: Option<(f32, f32)>,
+    layout_slot: &[u32],
+    changes: Option<&crate::incremental_layout::PaintChanges>,
+    generation: u64,
+) -> (
+    Vec<(usize, LayoutRect, ScrollExtent)>,
+    Vec<(usize, LayoutRect)>,
+    Vec<Option<usize>>,
+) {
+    let body_host = crate::dom::body_id();
+    let kept = PAINT_SCROLL_PLAN.with(|slot| slot.borrow_mut().take());
+    let kept = kept.and_then(|mut kept| {
+        let changes = changes?;
+        if kept.generation + 1 != generation
+            || changes.generation != generation
+            || changes.len != flat.len()
+            || kept.inputs.len() != flat.len()
+            || kept.body_host != body_host
+        {
+            return None;
+        }
+        for &(start, end) in &changes.changed {
+            for index in start as usize..(end as usize).min(flat.len()) {
+                if kept.inputs[index] != paint_scroll_input(&flat[index], body_host) {
+                    return None;
+                }
+            }
+        }
+        kept.generation = generation;
+        Some(kept)
+    });
+    let mut stats = PAINT_SCROLL_PLAN_STATS.with(std::cell::Cell::get);
+    let kept = match kept {
+        Some(kept) => {
+            stats.0 += 1;
+            w3cos_dom::verify_hit!("W3COS_PAINT_SCROLL_PLAN");
+            if paint_scroll_plan_mode() == 2 && build_scroll_plan(flat) != *kept.plan {
+                stats.2 += 1;
+                eprintln!(
+                    "[paint-scroll-plan-verify] kept plan differs at generation {generation}"
+                );
+            }
+            kept
+        }
+        None => {
+            stats.1 += 1;
+            PaintScrollPlan {
+                generation,
+                body_host,
+                inputs: flat
+                    .iter()
+                    .map(|info| paint_scroll_input(info, body_host))
+                    .collect(),
+                plan: std::rc::Rc::new(build_scroll_plan(flat)),
+            }
+        }
+    };
+    PAINT_SCROLL_PLAN_STATS.with(|cell| cell.set(stats));
+    let plan = kept.plan.clone();
+    PAINT_SCROLL_PLAN.with(|slot| *slot.borrow_mut() = Some(kept));
+    scroll_containers_with_plan(layouts, flat, viewport, layout_slot, &plan)
+}
+
+fn scroll_containers_with_plan(
+    layouts: &[(LayoutRect, usize)],
+    flat: &[FlatNodeInfo<'_>],
+    viewport: Option<(f32, f32)>,
+    layout_slot: &[u32],
+    plan: &ScrollPlan,
+) -> (
+    Vec<(usize, LayoutRect, ScrollExtent)>,
+    Vec<(usize, LayoutRect)>,
+    Vec<Option<usize>>,
+) {
     debug_assert_eq!(layout_slot, layout_slots(layouts, flat.len()));
     let slot_of = |index: usize| {
         layout_slot
@@ -21255,7 +21823,6 @@ fn scroll_containers_with_slots(
             .filter(|slot| **slot != u32::MAX)
             .map(|slot| *slot as usize)
     };
-    let plan = scroll_plan(flat);
     let mut shifted = None::<Vec<(LayoutRect, usize)>>;
     for &(index, shift) in &plan.shifts {
         if let Some(slot) = slot_of(index) {
@@ -36439,7 +37006,7 @@ mod tests {
             )
             .unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let rect = |index: usize| layout.iter().find(|(_, item)| *item == index).unwrap().0;
@@ -37192,7 +37759,8 @@ mod tests {
                 host.append_child(&mut document, span);
                 host.append_child(&mut document, after);
                 document.body().append_child(&mut document, host);
-                let root = document.to_component_tree();
+                let root =
+                    w3cos_dom::document::without_virtual_words(|| document.to_component_tree());
                 let flat = pre_flatten(&root);
                 let host_index = flat
                     .iter()
@@ -40873,7 +41441,7 @@ mod tests {
                 );
             }
         }
-        let mut root = crate::dom::to_component_tree();
+        let mut root = crate::dom::to_word_box_tree();
         fn size_fixture_images(component: &mut Component) {
             if matches!(component.kind, ComponentKind::Image { .. }) {
                 component.style.width = WDim::Px(32.0);
@@ -50248,7 +50816,7 @@ mod tests {
             Clockwise from top, the borders around <span style='border:32px solid;line-height:96px'>THIS&nbsp;PHRASE</span> \
             should be: PURPLE, GREEN, BLUE, YELLOW.</p></body>").unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let text = |word: &str| {
@@ -50352,7 +50920,7 @@ mod tests {
         .unwrap();
         parser.write("<!doctype html><div style='display:table;border-spacing:0'><div style='display:table-cell;height:100px;width:180px'>1<img src='left.png' width='32' height='32'>Before generated text</div><div style='display:table-cell;height:80px'>Inner</div><div style='display:table-cell;height:60px;width:180px'>2<img src='right.png' width='32' height='32'>After generated text</div></div>").unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let (index, _) = flat
@@ -50381,7 +50949,7 @@ mod tests {
         .unwrap();
         parser.write("<!doctype html><div style='width:329.609375px'><div style='display:table;border-spacing:0'><div style='display:table-row'><div style='display:table-cell'>1<img src='left.png' width='32' height='32'>\"Before gen row geninline</div><div style='display:table-cell;border:1px solid green'>Inner</div><div style='display:table-cell'>2<img src='right.png' width='32' height='32'>After gen row geninline\"</div></div></div></div>").unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let (index, _) = flat
@@ -58903,7 +59471,7 @@ mod tests {
         block.append_child(&mut document, span);
         document.body().append_child(&mut document, block);
 
-        let root = document.to_component_tree();
+        let root = w3cos_dom::document::without_virtual_words(|| document.to_component_tree());
         let flat = pre_flatten(&root);
         let layout = compute(&root, 200.0, 200.0).unwrap();
         let text = flat
@@ -59763,7 +60331,7 @@ mod tests {
         block.append_child(&mut document, normal);
         document.body().append_child(&mut document, block);
 
-        let root = document.to_component_tree();
+        let root = w3cos_dom::document::without_virtual_words(|| document.to_component_tree());
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let text_rects = flat
@@ -62433,6 +63001,38 @@ mod tests {
     }
 
     #[test]
+    fn pre_flatten_patched_copies_untouched_subtrees() {
+        fn leaf(text: &str) -> Component {
+            Component::text(text, Style::default())
+        }
+        fn group(children: Vec<Component>) -> Component {
+            Component::column(Style::default(), children)
+        }
+        let mut root = group(vec![
+            group(vec![leaf("a"), leaf("b")]),
+            group(vec![leaf("c"), group(vec![leaf("d")])]),
+            group(vec![leaf("e")]),
+        ]);
+        root.children.reserve(8);
+        let old: Vec<FlatNodeInfo<'static>> = {
+            let flat = pre_flatten(&root);
+            // SAFETY: only read below while `root` lives, after edits the
+            // change set names.
+            unsafe { std::mem::transmute(flat) }
+        };
+        // Grow the middle group's inner list and append a top-level group:
+        // preorder 0 root, 1 g0, 2 a, 3 b, 4 g1, 5 c, 6 g, 7 d, 8 f (new),
+        // 9 g2, 10 e, 11 g3 (new), 12 h (new).
+        root.children[1].children[1].children.push(leaf("f"));
+        root.children.push(group(vec![leaf("h")]));
+        let changed = [(0, 1), (4, 5), (6, 9), (11, 13)];
+        let patched = unsafe { pre_flatten_patched(&root, &old, &changed) };
+        let fresh = pre_flatten(&root);
+        assert!(same_flat(&patched, &fresh));
+        drop(old);
+    }
+
+    #[test]
     fn pre_flatten_node_count() {
         let tree = Component::column(
             col(),
@@ -63858,7 +64458,7 @@ mod tests {
             )
             .unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let layout = compute(&root, 800.0, 600.0).unwrap();
         let div = layout.iter().find(|(_, index)| *index == 2).unwrap().0;
@@ -63926,5 +64526,22 @@ mod tests {
         // Two CI runs of this tree measured 8086µs and 8089µs. 9ms still
         // rejects a real regression and covers that host plus the 8197µs flake.
         assert!(best_us < 9_000, "layout avg {best_us}µs exceeds 9ms budget");
+    }
+}
+
+#[cfg(test)]
+mod child_stable_id_tests {
+    #[test]
+    fn child_stable_id_matches_fnv_over_every_byte() {
+        for parent in [0u64, 0xcbf2_9ce4_8422_2325, u64::MAX, 0x1234_5678_9abc_def0] {
+            for child_index in (0..1024usize).chain([65_535, 65_536, usize::MAX]) {
+                let mut expected = parent;
+                for byte in (child_index as u64).to_le_bytes() {
+                    expected ^= byte as u64;
+                    expected = expected.wrapping_mul(super::FNV_PRIME);
+                }
+                assert_eq!(super::child_stable_id(parent, child_index), expected);
+            }
+        }
     }
 }

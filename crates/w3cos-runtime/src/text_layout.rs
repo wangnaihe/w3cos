@@ -33,6 +33,26 @@ pub(crate) fn authored_line_styles(
     style: &Style,
     lines: &[String],
 ) -> Option<Vec<Style>> {
+    // One line and no fragment-end or CSSOM-owner stamp: the line's ends
+    // are just its length and it has no owner ranges, which reads the same as
+    // `style` (`line_metadata_reads_unchanged`), so the answer is `None`
+    // whether or not the line is found below.
+    if lines.len() == 1
+        && style.custom_properties().as_ref().is_none_or(|properties| {
+            properties
+                .get(w3cos_std::inline_text::FRAGMENT_ENDS)
+                .is_none()
+                && properties
+                    .get(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
+                    .is_none()
+        })
+    {
+        return None;
+    }
+    authored_line_styles_full(text, style, lines)
+}
+
+fn authored_line_styles_full(text: &str, style: &Style, lines: &[String]) -> Option<Vec<Style>> {
     let ends =
         w3cos_std::inline_text::fragment_ends(text, style).unwrap_or_else(|| vec![text.len()]);
     let normalized = prepare_text_for_white_space(text, style.white_space());
@@ -699,13 +719,211 @@ fn wrap_greedy_with_line_width(
     max_defer_lines: usize,
     preserve_spaces: bool,
     mode: crate::line_break::BreakMode,
+    line_width: impl FnMut(usize) -> f32,
+    run_width: impl FnMut(&str) -> f32,
+) -> Vec<String> {
+    wrap_greedy_with_line_width_estimated(
+        text,
+        max_defer_lines,
+        preserve_spaces,
+        mode,
+        line_width,
+        run_width,
+        None,
+    )
+}
+
+/// Cluster advances of a whole paragraph, shaped once, and the largest
+/// difference between a line measured from them and the same line shaped
+/// on its own (the contextual shaping lost at the two cut points).
+pub(crate) struct ParagraphWidths {
+    /// UTF-8 start of each cluster of the prepared text, ascending.
+    starts: Vec<usize>,
+    /// `before[i]` is the summed advance of clusters `0..i`.
+    before: Vec<f32>,
+    len: usize,
+    margin: f32,
+    /// `W3COS_PARAGRAPH_INDEX`: `by_byte[b]` is the number of clusters
+    /// starting before byte `b` (`0..=len`), so the per-character checks of
+    /// the line breaker read offsets without a search (Blink's ShapeResult
+    /// keeps per-character data indexed by offset).
+    by_byte: Option<Vec<u32>>,
+}
+
+/// `W3COS_PARAGRAPH_INDEX=1|verify` (default off): see
+/// [`ParagraphWidths::by_byte`]. `verify` also searches and compares.
+fn paragraph_index_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PARAGRAPH_INDEX_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_PARAGRAPH_INDEX").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARAGRAPH_INDEX_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static PARAGRAPH_INDEX_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl ParagraphWidths {
+    pub(crate) fn new(clusters: &[(usize, f32)], len: usize, margin: f32) -> Option<Self> {
+        if clusters.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || clusters.last().is_some_and(|last| last.0 >= len)
+            || !margin.is_finite()
+        {
+            return None;
+        }
+        let mut before = Vec::with_capacity(clusters.len() + 1);
+        let mut sum = 0.0f32;
+        before.push(0.0);
+        for (_, advance) in clusters {
+            if !advance.is_finite() {
+                return None;
+            }
+            sum += advance;
+            before.push(sum);
+        }
+        let starts: Vec<usize> = clusters.iter().map(|(start, _)| *start).collect();
+        let by_byte = (paragraph_index_mode() != 0).then(|| {
+            let mut by_byte = Vec::with_capacity(len + 1);
+            let mut count = 0usize;
+            for byte in 0..=len {
+                while count < starts.len() && starts[count] < byte {
+                    count += 1;
+                }
+                by_byte.push(count as u32);
+            }
+            by_byte
+        });
+        Some(Self {
+            starts,
+            before,
+            len,
+            margin,
+            by_byte,
+        })
+    }
+
+    /// Number of clusters starting before `byte`.
+    fn clusters_before(&self, byte: usize) -> usize {
+        let searched = || self.starts.partition_point(|&start| start < byte);
+        match self.by_byte.as_ref().and_then(|by_byte| by_byte.get(byte)) {
+            Some(&count) => {
+                let count = count as usize;
+                if paragraph_index_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_PARAGRAPH_INDEX");
+                    if count != searched() {
+                        PARAGRAPH_INDEX_MISMATCHES.with(|n| n.set(n.get() + 1));
+                        eprintln!("[paragraph-index-verify] mismatch at byte {byte}");
+                        return searched();
+                    }
+                }
+                count
+            }
+            None => searched(),
+        }
+    }
+
+    /// Advance of the clusters starting before `byte`.
+    fn advance_before(&self, byte: usize) -> f32 {
+        self.before[self.clusters_before(byte)]
+    }
+
+    /// A cut that does not split a cluster (Blink reuses a ShapeResult only
+    /// at safe-to-break offsets; a partial cluster such as half an emoji ZWJ
+    /// sequence shapes to different glyphs on its own).
+    fn is_cluster_boundary(&self, byte: usize) -> bool {
+        if byte == self.len {
+            return true;
+        }
+        if self.by_byte.is_some() && byte < self.len {
+            let index = self.clusters_before(byte);
+            return self.starts.get(index) == Some(&byte);
+        }
+        self.starts.binary_search(&byte).is_ok()
+    }
+
+    /// Whether `text[start..end]` certainly fits `available`: both cuts are
+    /// cluster boundaries and its paragraph advance stays a whole margin
+    /// short of it.
+    fn certainly_fits(&self, start: usize, end: usize, available: f32) -> bool {
+        self.is_cluster_boundary(start)
+            && self.is_cluster_boundary(end)
+            && self.advance_before(end) - self.advance_before(start) + self.margin < available
+    }
+
+    /// Whether the whole paragraph certainly overflows `available`: its
+    /// advance exceeds it by more than a whole margin.
+    fn certainly_overflows(&self, available: f32) -> bool {
+        self.advance_before(self.len) - self.margin > available
+    }
+}
+
+/// `W3COS_WRAP_FIT_ESTIMATE=1|verify` (default off): the one-line check
+/// before greedy wrapping reads the paragraph's single shaping (Blink's
+/// line breaker takes the whole paragraph's ShapeResult width) and shapes
+/// the whole text on its own only when that lands within a margin of the
+/// available width. `verify` also shapes it and reports a differing answer.
+pub(crate) fn wrap_fit_estimate_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = WRAP_FIT_ESTIMATE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_WRAP_FIT_ESTIMATE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRAP_FIT_ESTIMATE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static WRAP_FIT_ESTIMATE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static WRAP_FIT_ESTIMATE_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn wrap_estimate_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("W3COS_WRAP_ESTIMATE_VERIFY").is_some_and(|v| v != "0"))
+}
+
+/// Greedy wrapping that measures a candidate line on its own only when its
+/// advance in the paragraph's single shaping (`estimate`, Blink's
+/// ShapingLineBreaker reading line widths from the paragraph ShapeResult)
+/// comes within a margin of the available width. Lines far from the edge
+/// fit whatever the cut points' contextual shaping does, so skipping their
+/// exact measurement keeps every break where it was.
+fn wrap_greedy_with_line_width_estimated(
+    text: &str,
+    max_defer_lines: usize,
+    preserve_spaces: bool,
+    mode: crate::line_break::BreakMode,
     mut line_width: impl FnMut(usize) -> f32,
     mut run_width: impl FnMut(&str) -> f32,
+    mut estimate: Option<&mut dyn FnMut(&str) -> Option<ParagraphWidths>>,
 ) -> Vec<String> {
     // Shaping prefixes is not monotonic: a trailing directional control can
     // change neutral resolution and reduce the complete run's advance. Never
     // invent a soft break when that complete run fits the first available band.
     // Mandatory breaks still take the ordinary line-by-line path below.
+    // Shaped on the first overflow check, like the opportunities.
+    let mut paragraph: Option<Option<ParagraphWidths>> = None;
     if !text.is_empty()
         && !text
             .chars()
@@ -713,7 +931,45 @@ fn wrap_greedy_with_line_width(
     {
         let available_width = line_width(0).max(1.0);
         let fitting_roundoff = available_width * f32::EPSILON * 4.0;
-        if run_width(text) <= available_width + fitting_roundoff {
+        let limit = available_width + fitting_roundoff;
+        let fit_mode = wrap_fit_estimate_mode();
+        // `Some(fits)` when the paragraph shaping decides it.
+        let estimated = match (fit_mode, estimate.as_mut()) {
+            (0, _) | (_, None) => None,
+            (_, Some(estimate)) => paragraph
+                .get_or_insert_with(|| estimate(text))
+                .as_ref()
+                .and_then(|widths| {
+                    if widths.certainly_fits(0, text.len(), limit) {
+                        Some(true)
+                    } else if widths.certainly_overflows(limit) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }),
+        };
+        let fits = match estimated {
+            Some(fits) if fit_mode == 1 => {
+                WRAP_FIT_ESTIMATE_HITS.with(|n| n.set(n.get() + 1));
+                fits
+            }
+            Some(fits) => {
+                WRAP_FIT_ESTIMATE_HITS.with(|n| n.set(n.get() + 1));
+                w3cos_dom::verify_hit!("W3COS_WRAP_FIT_ESTIMATE");
+                let exact = run_width(text) <= limit;
+                if exact != fits {
+                    WRAP_FIT_ESTIMATE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                    eprintln!(
+                        "[wrap-fit-estimate-verify] mismatch: estimate {fits} exact {exact} for {} bytes",
+                        text.len()
+                    );
+                }
+                exact
+            }
+            None => run_width(text) <= limit,
+        };
+        if fits {
             return vec![text.to_string()];
         }
     }
@@ -754,7 +1010,30 @@ fn wrap_greedy_with_line_width(
         // ulps; do not turn that numerical loss into a CSS soft break. This is
         // far below a 1/64px LayoutUnit, so genuinely narrower lines still wrap.
         let fitting_roundoff = available_width.max(1.0) * f32::EPSILON * 4.0;
-        if current.chars().count() > 1 && run_width(&current) > available_width + fitting_roundoff {
+        let certainly_fits = estimate.as_mut().is_some_and(|estimate| {
+            paragraph
+                .get_or_insert_with(|| estimate(text))
+                .as_ref()
+                .is_some_and(|widths| {
+                    widths.certainly_fits(
+                        current_start,
+                        position + ch.len_utf8(),
+                        available_width + fitting_roundoff,
+                    )
+                })
+        });
+        if certainly_fits && wrap_estimate_verify() {
+            let exact = run_width(&current);
+            if exact > available_width + fitting_roundoff {
+                eprintln!(
+                    "[wrap-estimate-verify] {current:?} exact {exact} > available {available_width}"
+                );
+            }
+        }
+        if !certainly_fits
+            && current.chars().count() > 1
+            && run_width(&current) > available_width + fitting_roundoff
+        {
             if mode.hang_last_punctuation
                 && position + ch.len_utf8() == text.len()
                 && crate::line_break::is_hangable_last(ch)
@@ -1707,6 +1986,29 @@ pub(crate) fn wrap_text_with_run_width_and_first_line_in(
     mode: crate::line_break::BreakMode,
     run_width: impl FnMut(&str) -> f32,
 ) -> Vec<String> {
+    wrap_text_with_run_width_and_first_line_in_estimated(
+        text,
+        max_width,
+        first_line_width,
+        white_space,
+        mode,
+        run_width,
+        None,
+    )
+}
+
+/// `wrap_text_with_run_width_and_first_line_in` that reads candidate line
+/// widths from the paragraph's single shaping (`estimate`) and measures a
+/// line on its own only near the available edge.
+pub(crate) fn wrap_text_with_run_width_and_first_line_in_estimated(
+    text: &str,
+    max_width: f32,
+    first_line_width: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    run_width: impl FnMut(&str) -> f32,
+    estimate: Option<&mut dyn FnMut(&str) -> Option<ParagraphWidths>>,
+) -> Vec<String> {
     let text = prepare_text_for_white_space(text, white_space);
     if matches!(white_space, WhiteSpace::NoWrap | WhiteSpace::Pre) {
         return text
@@ -1714,13 +2016,21 @@ pub(crate) fn wrap_text_with_run_width_and_first_line_in(
             .map(str::to_string)
             .collect();
     }
-    wrap_greedy_with_run_width(
+    let first_line_width = first_line_width.max(1.0);
+    wrap_greedy_with_line_width_estimated(
         &text,
-        max_width,
-        first_line_width.max(1.0),
+        1,
         white_space == WhiteSpace::PreWrap,
         mode,
+        |index| {
+            if index == 0 {
+                first_line_width
+            } else {
+                max_width
+            }
+        },
         run_width,
+        estimate,
     )
 }
 
@@ -1915,6 +2225,7 @@ pub fn retained_text_paint_layout_with_run_width_and_line_widths(
         font_identity,
         run_width,
         measure_ink,
+        None,
     )
 }
 
@@ -1928,6 +2239,7 @@ pub(crate) fn retained_text_paint_layout_with_run_width_and_line_widths_in(
     font_identity: u64,
     run_width: impl FnMut(&str) -> f32,
     mut measure_ink: impl FnMut(&str) -> InkBounds,
+    estimate: Option<&mut dyn FnMut(&str) -> Option<ParagraphWidths>>,
 ) -> Rc<TextPaintLayout> {
     cached_text_paint_layout(
         text,
@@ -1938,14 +2250,23 @@ pub(crate) fn retained_text_paint_layout_with_run_width_and_line_widths_in(
         mode,
         font_identity,
         || {
-            let lines = wrap_text_with_run_width_and_line_widths_in(
-                text,
-                max_width,
-                line_widths,
-                white_space,
-                mode,
-                run_width,
-            );
+            let prepared = prepare_text_for_white_space(text, white_space);
+            let lines = if matches!(white_space, WhiteSpace::NoWrap | WhiteSpace::Pre) {
+                prepared
+                    .split(['\n', FORCED_LINE_BREAK])
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                wrap_greedy_with_line_width_estimated(
+                    &prepared,
+                    line_widths.len().max(1),
+                    white_space == WhiteSpace::PreWrap,
+                    mode,
+                    |index| line_widths.get(index).copied().unwrap_or(max_width),
+                    run_width,
+                    estimate,
+                )
+            };
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -2048,6 +2369,53 @@ pub fn clear_paint_cache() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authored_line_styles_skip_owner_ranges_that_end_before_the_line() {
+        // An owner range that ends before a later line must be dropped
+        // for that line rather than underflow its line-local offsets.
+        let text = "aaa bbb";
+        let mut style = Style::default();
+        w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, text, &[(7, 0, 3)]);
+        let lines = vec!["aaa".to_string(), "bbb".to_string()];
+        let styles = authored_line_styles_full(text, &style, &lines).expect("two line styles");
+        assert_eq!(styles.len(), 2);
+        assert_eq!(
+            w3cos_std::inline_text::cssom_owner_ranges("aaa", &styles[0]),
+            vec![(7, 0, 3)]
+        );
+        assert!(w3cos_std::inline_text::cssom_owner_ranges("bbb", &styles[1]).is_empty());
+    }
+
+    #[test]
+    fn authored_line_styles_one_line_early_out_matches_full_path() {
+        // The early out claims the full path returns `None` for one line of
+        // a run with no fragment-end or owner stamp, whatever the line is.
+        let mut styles = vec![Style::default()];
+        let mut pre = Style::default();
+        pre.set_white_space(WhiteSpace::Pre);
+        styles.push(pre);
+        let mut source = Style::default();
+        source.set_custom_properties(Some(Default::default()));
+        source.custom_properties_mut().as_mut().unwrap().insert(
+            w3cos_std::inline_text::SOURCE_RUN.to_string(),
+            "1".to_string(),
+        );
+        styles.push(source);
+        for style in &styles {
+            for text in ["", "one", "  one  two ", "a\nb", "x"] {
+                for line in ["", "one", "one two", "zzz", text] {
+                    let lines = [line.to_string()];
+                    assert_eq!(
+                        authored_line_styles(text, style, &lines),
+                        authored_line_styles_full(text, style, &lines),
+                        "{text:?} {line:?}"
+                    );
+                    assert_eq!(authored_line_styles(text, style, &lines), None);
+                }
+            }
+        }
+    }
 
     #[test]
     fn break_spaces_leading_space_is_a_wrap_opportunity_that_keeps_the_word() {
@@ -3010,7 +3378,7 @@ mod tests {
         assert_eq!(font_render_text_for_style("i ı", &turkish), "İ I");
         assert_eq!(
             font_render_text_for_style("I İ", &{
-                let mut __style = (turkish).clone();
+                let mut __style = turkish;
                 __style.set_text_transform(TextTransform::Lowercase);
                 __style
             }),
@@ -3100,9 +3468,10 @@ mod tests {
     #[test]
     fn single_line_fast_path_matches_wrapping_measure() {
         let font = inter_font();
-        let mut style = Style {
-            font_size: 14.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style
         };
         style.padding.top = w3cos_std::style::Spacing::Px(4.0);
         style.padding.right = w3cos_std::style::Spacing::Px(4.0);
@@ -3164,5 +3533,169 @@ mod tests {
         }
         style.set_white_space(WhiteSpace::Pre);
         assert!(fast_text_intrinsic_size("Item 1", &style, 360.0, &font).is_none());
+    }
+
+    #[test]
+    fn paragraph_width_estimate_keeps_every_break() {
+        // A run width with contextual shaping at the cuts: a line loses 3px
+        // when it ends in 'o' (a kerning pair) and gains 2px when it starts
+        // in 'W'.
+        let run_width = |line: &str| {
+            let mut width = line.chars().count() as f32 * 10.0;
+            if line.ends_with('o') {
+                width -= 3.0;
+            }
+            if line.starts_with('W') {
+                width += 2.0;
+            }
+            width
+        };
+        let text = "Wo Wo Wooo oWo Wo foo bar Wo baz quux Woo Wo";
+        let mut estimate = |prepared: &str| {
+            let clusters: Vec<(usize, f32)> =
+                prepared.char_indices().map(|(at, _)| (at, 10.0)).collect();
+            ParagraphWidths::new(&clusters, prepared.len(), 10.0)
+        };
+        for width in [25.0, 39.0, 40.0, 41.0, 57.0, 60.0, 97.0, 140.0] {
+            let plain = wrap_greedy_with_line_width(
+                text,
+                1,
+                false,
+                crate::line_break::BreakMode::default(),
+                |_| width,
+                run_width,
+            );
+            let estimated = wrap_greedy_with_line_width_estimated(
+                text,
+                1,
+                false,
+                crate::line_break::BreakMode::default(),
+                |_| width,
+                run_width,
+                Some(&mut estimate),
+            );
+            assert_eq!(plain, estimated, "width {width}");
+        }
+    }
+
+    /// `W3COS_WRAP_FIT_ESTIMATE`: the one-line check read from the
+    /// paragraph shaping keeps every break, and skips shaping the whole
+    /// text on its own when the answer is clear.
+    #[test]
+    fn wrap_fit_estimate_keeps_every_break() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        let text = "Wo Wo Wooo oWo Wo foo bar Wo baz quux Woo Wo";
+        let mut estimate = |prepared: &str| {
+            let clusters: Vec<(usize, f32)> =
+                prepared.char_indices().map(|(at, _)| (at, 10.0)).collect();
+            ParagraphWidths::new(&clusters, prepared.len(), 10.0)
+        };
+        for mode in [2u8, 1] {
+            WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(Some(mode)));
+            WRAP_FIT_ESTIMATE_HITS.with(|n| n.set(0));
+            for width in [25.0, 40.0, 97.0, 140.0, 430.0, 438.0, 440.0, 445.0, 600.0] {
+                let run_width = |line: &str| {
+                    let mut width = line.chars().count() as f32 * 10.0;
+                    if line.ends_with('o') {
+                        width -= 3.0;
+                    }
+                    if line.starts_with('W') {
+                        width += 2.0;
+                    }
+                    width
+                };
+                WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(Some(0)));
+                let plain = wrap_greedy_with_line_width_estimated(
+                    text,
+                    1,
+                    false,
+                    crate::line_break::BreakMode::default(),
+                    |_| width,
+                    run_width,
+                    Some(&mut estimate),
+                );
+                WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(Some(mode)));
+                let whole = std::cell::Cell::new(0);
+                let counted = |line: &str| {
+                    if line == text {
+                        whole.set(whole.get() + 1);
+                    }
+                    run_width(line)
+                };
+                let estimated = wrap_greedy_with_line_width_estimated(
+                    text,
+                    1,
+                    false,
+                    crate::line_break::BreakMode::default(),
+                    |_| width,
+                    counted,
+                    Some(&mut estimate),
+                );
+                assert_eq!(plain, estimated, "mode {mode} width {width}");
+                if mode == 1 && (width < 400.0 || width > 450.0) {
+                    assert_eq!(whole.get(), 0, "width {width}: shaped the whole text");
+                }
+            }
+            assert!(WRAP_FIT_ESTIMATE_HITS.with(std::cell::Cell::get) > 0);
+        }
+        assert_eq!(WRAP_FIT_ESTIMATE_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
+    /// `W3COS_PARAGRAPH_INDEX`: the byte index answers like the searches.
+    #[test]
+    fn paragraph_index_matches_the_search() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                PARAGRAPH_INDEX_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        let clusters = [(0, 10.0), (1, 10.0), (4, 7.5), (5, 3.0), (9, 1.0)];
+        PARAGRAPH_INDEX_OVERRIDE.with(|m| m.set(Some(0)));
+        let plain = ParagraphWidths::new(&clusters, 11, 2.0).unwrap();
+        for mode in [2u8, 1] {
+            PARAGRAPH_INDEX_OVERRIDE.with(|m| m.set(Some(mode)));
+            let indexed = ParagraphWidths::new(&clusters, 11, 2.0).unwrap();
+            assert!(indexed.by_byte.is_some());
+            for byte in 0..=11 {
+                assert_eq!(
+                    indexed.advance_before(byte).to_bits(),
+                    plain.advance_before(byte).to_bits(),
+                    "byte {byte}"
+                );
+                assert_eq!(
+                    indexed.is_cluster_boundary(byte),
+                    plain.is_cluster_boundary(byte),
+                    "byte {byte}"
+                );
+                for end in byte..=11 {
+                    for available in [5.0, 20.0, 40.0] {
+                        assert_eq!(
+                            indexed.certainly_fits(byte, end, available),
+                            plain.certainly_fits(byte, end, available)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(PARAGRAPH_INDEX_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn paragraph_width_estimate_never_cuts_a_cluster() {
+        // "e" + combining acute shaped as one cluster.
+        let widths = ParagraphWidths::new(&[(0, 10.0), (1, 10.0), (4, 10.0)], 5, 0.0).unwrap();
+        assert!(widths.certainly_fits(0, 4, 100.0));
+        assert!(!widths.certainly_fits(0, 2, 100.0));
+        assert!(widths.certainly_fits(1, 5, 100.0));
+        assert!(!widths.certainly_fits(0, 5, 30.0));
+        assert!(ParagraphWidths::new(&[(1, 1.0), (0, 1.0)], 2, 0.0).is_none());
     }
 }

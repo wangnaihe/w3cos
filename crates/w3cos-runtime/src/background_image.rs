@@ -8,6 +8,27 @@ const FIXED_BACKGROUND_POSITION: &str = "--w3cos-internal-fixed-background-posit
 
 /// Snapshot frame geometry before canvas propagation rewrites default origins.
 /// These private paint values are refreshed, not inherited from a prior frame.
+/// Whether `annotate_fixed_background_viewport` may write to `style`.
+pub(crate) fn fixed_background_viewport_touches(style: &Style) -> bool {
+    style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            (properties.may_contain(FIXED_BACKGROUND_VIEWPORT)
+                && properties.contains_key(FIXED_BACKGROUND_VIEWPORT))
+                || (properties.may_contain(FIXED_BACKGROUND_POSITION)
+                    && properties.contains_key(FIXED_BACKGROUND_POSITION))
+        })
+        || style
+            .background_attachment()
+            .as_deref()
+            .is_some_and(|attachments| {
+                attachments
+                    .split(',')
+                    .any(|attachment| attachment.trim().eq_ignore_ascii_case("fixed"))
+            })
+}
+
 pub(crate) fn annotate_fixed_background_viewport(style: &mut Style, viewport: Option<(f32, f32)>) {
     if let Some(properties) = style.custom_properties_mut().as_mut() {
         properties.remove(FIXED_BACKGROUND_VIEWPORT);

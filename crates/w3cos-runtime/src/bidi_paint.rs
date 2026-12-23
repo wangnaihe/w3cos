@@ -1,7 +1,11 @@
 //! Preserve inline backgrounds while shaping compatible bidi fragments as one run.
 use std::borrow::Cow;
 
-use crate::{layout::LayoutRect, paint_artifact::PaintArtifact, table_paint::ReplayNode};
+use crate::{
+    layout::LayoutRect,
+    paint_artifact::PaintArtifact,
+    table_paint::{ReplayNode, ReplayStyle},
+};
 use w3cos_std::{
     Color,
     component::ComponentKind,
@@ -22,7 +26,16 @@ fn foreground(style: &Style) -> Style {
 }
 
 fn eligible(kind: &ComponentKind, style: &Style) -> bool {
+    // Only text carrying a logical order marker (a normalized bidi run)
+    // qualifies: test that first, through the map's key filter, so other
+    // text skips the style checks below without hashing the key.
     matches!(kind, ComponentKind::Text { .. })
+        && style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.may_contain(LOGICAL_ORDER) && properties.contains_key(LOGICAL_ORDER)
+            })
         && style.position == Position::Static
         && style.float == w3cos_std::style::Float::None
         && style.opacity == 1.0
@@ -62,10 +75,11 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
         let (index, rect, kind, style) = nodes[cursor];
         if !eligible(kind, style) {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
-                style: Cow::Borrowed(style),
+                style: ReplayStyle::Borrowed(style),
             });
             cursor += 1;
             continue;
@@ -82,6 +96,11 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     || next_rect.y != rect.y
                     || next_rect.height != rect.height
                     || foreground(next_style) != normalized
+                    // Source-run identity moved off Style (#625): distinct
+                    // authored text nodes (e.g. separate RTL flex items) no
+                    // longer differ by style, so never join across runs.
+                    || artifact.nodes[next].text_source_run()
+                        != artifact.nodes[index].text_source_run()
                 {
                     break;
                 }
@@ -101,10 +120,11 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                 let mut background = style.clone();
                 background.set_text_decoration(w3cos_std::style::TextDecoration::None);
                 output.push(ReplayNode {
+                    piece: None,
                     index,
                     rect,
                     kind: Cow::Owned(ComponentKind::Box),
-                    style: Cow::Owned(background),
+                    style: ReplayStyle::Owned(Box::new(background)),
                 });
             }
             let mut content = String::new();
@@ -117,18 +137,20 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                 union.width = rect.x + rect.width - union.x;
             }
             output.push(ReplayNode {
+                piece: None,
                 index: first,
                 rect: union,
                 kind: Cow::Owned(ComponentKind::Text { content }),
-                style: Cow::Owned(normalized),
+                style: ReplayStyle::Owned(Box::new(normalized)),
             });
         } else {
             for &(index, rect, kind, style) in &nodes[cursor..end] {
                 output.push(ReplayNode {
+                    piece: None,
                     index,
                     rect,
                     kind: Cow::Borrowed(kind),
-                    style: Cow::Borrowed(style),
+                    style: ReplayStyle::Borrowed(style),
                 });
             }
         }
@@ -217,6 +239,31 @@ mod tests {
         assert_eq!(output[3].rect.width, 15.0);
         assert_eq!(output[3].style.background, Color::TRANSPARENT);
         assert_eq!(artifact.nodes[2].style.background, Color::WHITE);
+    }
+
+    #[test]
+    fn distinct_source_runs_are_not_merged() {
+        let (mut artifact, rects) = fixture();
+        for (offset, node) in artifact.nodes[1..4].iter_mut().enumerate() {
+            node.source_run = Some(format!("text:{offset}").into());
+        }
+        let input: Vec<_> = (1..4)
+            .map(|index| {
+                (
+                    index,
+                    rects[index],
+                    &artifact.nodes[index].kind,
+                    artifact.nodes[index].style.as_style(),
+                )
+            })
+            .collect();
+        let output = replay(&input, &artifact);
+        assert_eq!(output.len(), 3);
+        assert!(
+            output
+                .iter()
+                .all(|node| matches!(&node.kind, Cow::Borrowed(_)))
+        );
     }
 
     #[test]

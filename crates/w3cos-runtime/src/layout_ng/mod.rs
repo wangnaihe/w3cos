@@ -37,6 +37,16 @@ mod inline;
 mod oof;
 mod orthogonal;
 mod table;
+mod text_runs;
+
+#[cfg(test)]
+pub(crate) use inline::TEXT_OBJECTS_OVERRIDE;
+pub(crate) use inline::{text_objects, text_objects_mismatch, text_objects_mode};
+
+/// `W3COS_TEXT_RUNS` verify report for shared work outside this module.
+pub(crate) fn text_runs_mismatch(site: &str, detail: std::fmt::Arguments) {
+    text_runs::mismatch(site, detail);
+}
 
 use crate::layout::{FlatNodeInfo, LayoutRect};
 use std::sync::OnceLock;
@@ -461,49 +471,141 @@ fn note(reason: &'static str) {
 /// A text fragment's characters, shared by every copy of the fragment
 /// (paint's, and a retained subtree's on the next flush) instead of
 /// copied (Blink's NGPhysicalTextFragment shares its text content).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FragmentText(std::rc::Rc<str>);
+/// Short text (a word piece) is held inline: no allocation per piece, and
+/// copies and drops touch no shared count.
+#[derive(Clone)]
+pub struct FragmentText(FragmentRepr);
+
+/// Bytes a [`FragmentText`] holds inline (the enum stays 24 bytes).
+const FRAGMENT_INLINE: usize = 15;
+
+/// Inline text: the first `len` bytes (`len` is the last byte), copied
+/// from a `&str` (so valid UTF-8), unused bytes zero. Word-aligned and
+/// `Copy`, so a copy is one 16-byte move rather than a per-field shuffle
+/// around the enum tag, and equality is two word compares.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct InlineText([u8; FRAGMENT_INLINE + 1]);
+
+impl InlineText {
+    fn new(text: &str) -> Self {
+        let mut bytes = [0; FRAGMENT_INLINE + 1];
+        bytes[..text.len()].copy_from_slice(text.as_bytes());
+        bytes[FRAGMENT_INLINE] = text.len() as u8;
+        Self(bytes)
+    }
+
+    fn len(&self) -> usize {
+        usize::from(self.0[FRAGMENT_INLINE])
+    }
+}
+
+impl PartialEq for InlineText {
+    fn eq(&self, other: &Self) -> bool {
+        u128::from_ne_bytes(self.0) == u128::from_ne_bytes(other.0)
+    }
+}
+
+#[derive(Clone)]
+enum FragmentRepr {
+    Inline(InlineText),
+    Shared(std::rc::Rc<str>),
+}
 
 impl FragmentText {
     pub fn as_str(&self) -> &str {
-        &self.0
+        match &self.0 {
+            FragmentRepr::Inline(inline) => {
+                let bytes = &inline.0[..inline.len()];
+                // SAFETY: `bytes` is a whole copy of a `&str` (see `From<&str>`).
+                unsafe { std::str::from_utf8_unchecked(bytes) }
+            }
+            FragmentRepr::Shared(text) => text,
+        }
+    }
+
+    /// Whether the text starts with HTML whitespace (space, tab, LF, CR,
+    /// FF), all ASCII, so the first byte decides (no `str` slice built
+    /// for an inline piece).
+    pub fn starts_with_html_space(&self) -> bool {
+        let first = match &self.0 {
+            FragmentRepr::Inline(inline) => inline.0[0],
+            FragmentRepr::Shared(text) => text.as_bytes().first().copied().unwrap_or(0),
+        };
+        matches!(first, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
+    }
+}
+
+impl Default for FragmentText {
+    fn default() -> Self {
+        "".into()
     }
 }
 
 impl std::ops::Deref for FragmentText {
     type Target = str;
     fn deref(&self) -> &str {
-        &self.0
+        self.as_str()
     }
 }
 
 impl From<&str> for FragmentText {
     fn from(text: &str) -> Self {
-        Self(text.into())
+        if text.len() <= FRAGMENT_INLINE {
+            Self(FragmentRepr::Inline(InlineText::new(text)))
+        } else {
+            Self(FragmentRepr::Shared(text.into()))
+        }
     }
 }
 
 impl From<String> for FragmentText {
     fn from(text: String) -> Self {
-        Self(text.into())
+        if text.len() <= FRAGMENT_INLINE {
+            text.as_str().into()
+        } else {
+            Self(FragmentRepr::Shared(text.into()))
+        }
     }
 }
 
+impl std::fmt::Debug for FragmentText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("FragmentText").field(&self.as_str()).finish()
+    }
+}
+
+impl PartialEq for FragmentText {
+    fn eq(&self, other: &Self) -> bool {
+        // Equal text has the same representation (inline exactly when it
+        // fits, unused inline bytes zero), so compare like with like.
+        match (&self.0, &other.0) {
+            (FragmentRepr::Inline(inline), FragmentRepr::Inline(other)) => inline == other,
+            (FragmentRepr::Shared(text), FragmentRepr::Shared(other)) => {
+                std::rc::Rc::ptr_eq(text, other) || **text == **other
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FragmentText {}
+
 impl PartialEq<str> for FragmentText {
     fn eq(&self, other: &str) -> bool {
-        &*self.0 == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for FragmentText {
     fn eq(&self, other: &&str) -> bool {
-        &*self.0 == *other
+        self.as_str() == *other
     }
 }
 
 impl std::fmt::Display for FragmentText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(self.as_str())
     }
 }
 
@@ -515,6 +617,8 @@ impl std::fmt::Display for FragmentText {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextFragment {
     pub index: usize,
+    /// TEXT_OBJECTS: a virtual word piece (its node stands for word boxes).
+    pub virtual_words: bool,
     pub start: usize,
     pub end: usize,
     pub rect: LayoutRect,
@@ -574,6 +678,8 @@ pub(crate) fn layout_tree_with_text(
                 return None;
             }
             let style = block::svg_fallback_auto_style(node.style)?;
+            // An svg grid or flex item (Blink: an svg root without
+            // width/height attributes computes auto).
             node.parent
                 .is_some_and(|parent| {
                     let parent_style = flat[parent].style;
@@ -800,6 +906,68 @@ fn has_spacing_trim_punctuation(flat: &[FlatNodeInfo]) -> bool {
     })
 }
 
+/// `W3COS_ELIG_IFC_MEMO` counters: (kept IFC verdicts used, verify mismatches).
+pub(crate) fn elig_ifc_memo_stats() -> (u64, u64) {
+    cache::elig_ifc_memo_stats()
+}
+
+/// `W3COS_STRETCH_REUSE` counters: (kept results used, verify mismatches).
+pub(crate) fn stretch_reuse_stats() -> (u64, u64) {
+    (
+        cache::STRETCH_REUSE_HITS.with(std::cell::Cell::get),
+        cache::STRETCH_REUSE_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+/// (`W3COS_TABLE_BLOCK_FREE=verify` hits laid out again, mismatches).
+pub(crate) fn table_block_free_stats() -> (u64, u64) {
+    (
+        cache::TABLE_BLOCK_FREE_CHECKS.with(std::cell::Cell::get),
+        cache::TABLE_BLOCK_FREE_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+/// (`W3COS_VWORDS_SIZE_FREE=verify` hits laid out again, mismatches).
+pub(crate) fn vwords_size_free_stats() -> (u64, u64) {
+    (
+        cache::VWORDS_SIZE_FREE_CHECKS.with(std::cell::Cell::get),
+        cache::VWORDS_SIZE_FREE_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_vwords_size_free_override(mode: Option<u8>) {
+    cache::VWORDS_SIZE_FREE_OVERRIDE.with(|slot| slot.set(mode));
+}
+
+#[cfg(test)]
+pub(crate) fn set_table_block_free_override(mode: Option<u8>) {
+    cache::TABLE_BLOCK_FREE_OVERRIDE.with(|slot| slot.set(mode));
+}
+
+#[cfg(test)]
+pub(crate) fn set_stretch_reuse_override(mode: Option<u8>) {
+    cache::STRETCH_REUSE_OVERRIDE.with(|slot| slot.set(mode));
+}
+
+/// `W3COS_ELIG_IFC_SKIP` counters: (skipped containers, verify mismatches).
+pub(crate) fn elig_ifc_skip_stats() -> (u64, u64) {
+    (
+        cache::IFC_SKIP_HITS.with(std::cell::Cell::get),
+        cache::IFC_SKIP_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn set_elig_ifc_skip_override(mode: Option<u8>) {
+    cache::IFC_SKIP_OVERRIDE.with(|slot| slot.set(mode));
+}
+
+#[cfg(test)]
+pub(crate) fn set_elig_ifc_memo_override(mode: Option<u8>) {
+    cache::IFC_MEMO_OVERRIDE.with(|slot| slot.set(mode));
+}
+
 fn run_in_patched<'a>(
     flat: &[FlatNodeInfo<'a>],
     run_in: &'a [(usize, w3cos_std::style::Style)],
@@ -939,6 +1107,7 @@ fn layout_flat_with_text(
     };
     let mut out = Vec::with_capacity(flat.len());
     let mut texts = Vec::new();
+    VIRTUAL_STYLE_MEMO.with(|memo| memo.set((0, false)));
     match box_tree_key(flat) {
         Some(key) if flat_shift() => {
             flatten_retained_shift(&fragment, x, y, flat, key, &mut out, &mut texts)
@@ -953,8 +1122,16 @@ fn layout_flat_with_text(
         // Paint draws pieces as inline text runs; a block-level text leaf
         // also paints box decorations from its single node rect.
         // Bidi paint reorders whole text clients; keep that on legacy too.
+        // (A leaf's pieces share its style: each style is read once in a row.)
+        let mut last: Option<(usize, bool)> = None;
         if texts.iter().any(|t| {
             let style = flat[t.index].style;
+            let address = std::ptr::from_ref(style) as usize;
+            if let Some((seen, answer)) = last
+                && seen == address
+            {
+                return answer;
+            }
             // A table-cell text leaf (no child list) carries the cell's
             // display. Its line box is one fragment so paint can place the
             // glyphs where an inline child would sit.
@@ -964,11 +1141,13 @@ fn layout_flat_with_text(
                     | w3cos_std::style::Display::TableCell
                     | w3cos_std::style::Display::TableCaption
             );
-            !line_box
+            let answer = !line_box
                 || style
                     .custom_properties()
                     .as_ref()
-                    .is_some_and(|p| p.contains_key("--w3cos-internal-bidi-logical-order"))
+                    .is_some_and(|p| p.contains_key("--w3cos-internal-bidi-logical-order"));
+            last = Some((address, answer));
+            answer
         }) {
             if trace() {
                 eprintln!(
@@ -1118,6 +1297,7 @@ fn flatten_own(
         };
         texts.push(TextFragment {
             index: fragment.index,
+            virtual_words: inline::text_objects() && virtual_words_memo(flat[fragment.index].style),
             start,
             end,
             rect,
@@ -1126,6 +1306,27 @@ fn flatten_own(
         });
     }
     out.push((rect, fragment.index));
+}
+
+thread_local! {
+    /// The last style `is_virtual_words` read during this flatten (by
+    /// address; the flat tree's styles stay put while it is flattened)
+    /// and its answer: a leaf's pieces come one after another.
+    static VIRTUAL_STYLE_MEMO: std::cell::Cell<(usize, bool)> =
+        const { std::cell::Cell::new((0, false)) };
+}
+
+fn virtual_words_memo(style: &w3cos_std::style::Style) -> bool {
+    let address = std::ptr::from_ref(style) as usize;
+    VIRTUAL_STYLE_MEMO.with(|memo| {
+        let (last, answer) = memo.get();
+        if last == address {
+            return answer;
+        }
+        let answer = crate::paint_artifact::is_virtual_words(style);
+        memo.set((address, answer));
+        answer
+    })
 }
 
 /// Box-tree mode: the last patch flush's flattened output, and where each
@@ -1295,6 +1496,11 @@ fn flatten_retained_shift(
     pos.clear();
     pos.reserve(flat.len());
     text_pos.clear();
+    if let Some(prev) = prev.as_ref() {
+        // About as many pieces as last time (no regrowth on the way).
+        texts.reserve(prev.texts.len());
+        text_pos.reserve(prev.texts.len());
+    }
     let mut w = FlatWrite {
         out,
         texts,
@@ -1580,3 +1786,8 @@ pub(crate) fn verify(
 mod inline_tests;
 #[cfg(test)]
 mod tests;
+
+/// Drop cross-pass retained IFC line layouts when the document is reset.
+pub(crate) fn clear_retained_lines() {
+    inline::clear_retained_lines();
+}

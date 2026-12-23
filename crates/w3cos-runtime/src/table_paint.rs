@@ -12,10 +12,37 @@ use crate::paint_artifact::PaintArtifact;
 type InputNode<'a> = (usize, LayoutRect, &'a ComponentKind, &'a Style);
 
 pub(crate) struct ReplayNode<'a> {
+    /// TEXT_OBJECTS: the virtual word piece of a text leaf this node paints.
+    pub piece: Option<u32>,
     pub index: usize,
     pub rect: LayoutRect,
     pub kind: Cow<'a, ComponentKind>,
-    pub style: Cow<'a, Style>,
+    pub style: ReplayStyle<'a>,
+}
+
+/// A replayed node's style: borrowed from the artifact, or rewritten for the
+/// replay. Owned styles are boxed so that the common borrowed node stays
+/// small (`Style` is over a kilobyte, and every frame node is replayed).
+pub(crate) enum ReplayStyle<'a> {
+    Borrowed(&'a Style),
+    Owned(Box<Style>),
+}
+
+impl AsRef<Style> for ReplayStyle<'_> {
+    fn as_ref(&self) -> &Style {
+        match self {
+            Self::Borrowed(style) => style,
+            Self::Owned(style) => style,
+        }
+    }
+}
+
+impl std::ops::Deref for ReplayStyle<'_> {
+    type Target = Style;
+
+    fn deref(&self) -> &Style {
+        self.as_ref()
+    }
 }
 
 fn layer(display: Display) -> Option<u8> {
@@ -108,10 +135,11 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     clear_borders(&mut style);
                     style.set_outline_width(0.0);
                     output.push(ReplayNode {
+                        piece: None,
                         index,
                         rect,
                         kind: Cow::Owned(ComponentKind::Box),
-                        style: Cow::Owned(style),
+                        style: ReplayStyle::Owned(Box::new(style)),
                     });
                 }
                 for member in group {
@@ -120,10 +148,11 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     clear_background(&mut style);
                     style.set_outline_width(0.0);
                     output.push(ReplayNode {
+                        piece: None,
                         index,
                         rect,
                         kind: Cow::Owned(ComponentKind::Box),
-                        style: Cow::Owned(style),
+                        style: ReplayStyle::Owned(Box::new(style)),
                     });
                 }
             }
@@ -131,17 +160,19 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
             clear_background(&mut style);
             clear_borders(&mut style);
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
-                style: Cow::Owned(style),
+                style: ReplayStyle::Owned(Box::new(style)),
             });
         } else {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
-                style: Cow::Borrowed(style),
+                style: ReplayStyle::Borrowed(style),
             });
         }
     }
@@ -263,6 +294,6 @@ mod tests {
             .filter(|node| node.index == 3)
             .collect::<Vec<_>>();
         assert_eq!(cell.len(), 1);
-        assert!(matches!(cell[0].style, Cow::Borrowed(_)));
+        assert!(matches!(cell[0].style, ReplayStyle::Borrowed(_)));
     }
 }
