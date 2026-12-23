@@ -17184,7 +17184,7 @@ mod text_indent_lowering_tests {
     }
 }
 
-/// `W3COS_BIDI_FAST=1` (off by default): like Blink's
+/// `W3COS_BIDI_FAST` (on by default, `=0`/`=false` off): like Blink's
 /// `NGInlineNode::IsBidiEnabled`, a lowered tree with no rtl direction, no
 /// unicode-bidi other than normal, no bidi control, strong rtl or Arabic
 /// number character, no regional indicator and no bidi font-run marker
@@ -17195,9 +17195,9 @@ mod text_indent_lowering_tests {
 fn bidi_fast_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(|| match std::env::var("W3COS_BIDI_FAST").as_deref() {
-        Ok("1" | "true") => 1,
+        Ok("0" | "false") => 0,
         Ok("verify") => 2,
-        _ => 0,
+        _ => 1,
     })
 }
 
