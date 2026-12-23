@@ -2386,8 +2386,23 @@ fn try_splice_with(
                     if !(anchor_old.height > 0.0) {
                         return bail("children anchor height");
                     }
-                    let margins = anchor.style.margin_lengths();
-                    anchor_old.width + margins.left + margins.right
+                    // The anchor's margin box is the container's content
+                    // width only if the anchor stretches to it. A column
+                    // flex item with a definite cross size does not, and
+                    // the wrapper keeps the column flex style under
+                    // LayoutNG, so stretched items would take the anchor's
+                    // width. Use the container's content box there, as
+                    // without an anchor.
+                    if column_flex_tail_parent(target) {
+                        node_rect.width
+                            - padding.left
+                            - padding.right
+                            - border_left
+                            - border_side(&target.style, 1)
+                    } else {
+                        let margins = anchor.style.margin_lengths();
+                        anchor_old.width + margins.left + margins.right
+                    }
                 }
                 _ => {
                     node_rect.width
@@ -6185,6 +6200,7 @@ mod tests {
         }
         crate::dom::remove_child(items[2], code);
         assert!(crate::incremental_layout::flush());
+        assert_matches_full("owner removed");
         // Removing a child is a structural splice whose result is checked by
         // the existing splice tests; here only the fragment rects matter.
         assert!(
