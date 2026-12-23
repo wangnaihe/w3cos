@@ -250,6 +250,7 @@ fn finish_headless_frame(
                 .unwrap_or_else(|| node.style.clone().into()),
             parent: node.parent,
             sticky_counter_signal: node.sticky_counter_signal,
+            source_run: node.text_source_run().map(std::sync::Arc::<str>::from),
         }),
         &layout_cache,
         1,

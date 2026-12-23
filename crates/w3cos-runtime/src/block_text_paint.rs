@@ -168,18 +168,21 @@ mod tests {
                 style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: text("XXX-XXX"),
                 style: inline.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: text("after"),
                 style: inline.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let r = |x: f32, y: f32, width: f32| LayoutRect {

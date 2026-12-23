@@ -3,6 +3,29 @@ use crate::Style;
 
 pub const FRAGMENT_ENDS: &str = "--w3cos-internal-text-fragment-ends";
 pub const SOURCE_RUN: &str = "--w3cos-internal-text-source-run";
+
+/// Authored text-run identity previously stamped into [`Style`] custom
+/// properties. Readers still accept a leftover style marker so tests and
+/// older component trees keep shaping the same way.
+pub fn source_run_from_style(style: &Style) -> Option<&str> {
+    style
+        .custom_properties()
+        .as_ref()
+        .and_then(|properties| properties.get(SOURCE_RUN))
+}
+
+/// Move a style-stamped source-run marker onto the component node.
+pub fn take_source_run_from_style(style: &mut Style) -> Option<std::sync::Arc<str>> {
+    let value = source_run_from_style(style).map(std::sync::Arc::<str>::from)?;
+    if let Some(properties) = style.custom_properties_mut().as_mut() {
+        properties.remove_shared(SOURCE_RUN);
+        if properties.is_empty() {
+            style.set_custom_properties(None);
+        }
+    }
+    Some(value)
+}
+
 pub const DECORATION_COLOR: &str = "--w3cos-internal-text-decoration-color";
 pub const CSSOM_OWNER_RANGES: &str = "--w3cos-internal-cssom-owner-ranges";
 pub const CSSOM_BOX_OWNERS: &str = "--w3cos-internal-cssom-box-owners";
@@ -350,11 +373,32 @@ pub fn append_source_fragment_ends(
     if text.is_empty() {
         return;
     }
-    let source = style
-        .custom_properties()
-        .as_ref()
-        .and_then(|p| p.get(SOURCE_RUN))
-        .map(str::to_string);
+    append_source_fragment_ends_for_run(
+        output,
+        offset,
+        text,
+        style,
+        source_run_from_style(style),
+        previous_source,
+    );
+}
+
+/// Same as [`append_source_fragment_ends`], with the source-run identity
+/// supplied by the component node rather than the style map.
+pub fn append_source_fragment_ends_for_run(
+    output: &mut Vec<usize>,
+    offset: usize,
+    text: &str,
+    style: &Style,
+    source: Option<&str>,
+    previous_source: &mut Option<String>,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let source = source
+        .map(str::to_string)
+        .or_else(|| source_run_from_style(style).map(str::to_string));
     if source.is_some() && source == *previous_source && output.last().copied() == Some(offset) {
         output.pop();
     }

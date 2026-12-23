@@ -630,6 +630,7 @@ fn carries_cssom_owner(component: &Component) -> bool {
             children: Vec::new(),
             on_click: w3cos_std::EventAction::None,
             sticky_counter_signal: None,
+            source_run: None,
         },
         &mut counts,
     );
@@ -1037,6 +1038,8 @@ fn wrapper_for(parent: &Component, width: f32, children: Vec<Component>) -> Comp
         children,
         on_click: w3cos_std::EventAction::None,
         sticky_counter_signal: None,
+
+        source_run: None,
     }
 }
 
@@ -1250,6 +1253,7 @@ fn anchor_stand_in(source: &Component, flex_item: bool) -> Component {
                 children: Vec::new(),
                 on_click: source.on_click.clone(),
                 sticky_counter_signal: None,
+                source_run: None,
             }
         }
         _ => source.clone(),

@@ -3505,6 +3505,7 @@ impl App {
                             node.style,
                             node.parent,
                             node.sticky_counter_signal,
+                            node.text_source_run(),
                         )
                     }),
             )
@@ -7384,6 +7385,7 @@ fn paint_nodes_as_flat<'a>(
             sticky_counter_signal: node.sticky_counter_signal,
             parent: node.parent,
             subtree_end: 0,
+            source_run: node.text_source_run(),
         })
         .collect();
     // Paint-only filtering does not keep preorder ranges; scans stay
@@ -7405,6 +7407,7 @@ fn retained_layout_excludes_video_controls_paint_children() {
             style: Style::default().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         },
         PaintNode {
             kind: ComponentKind::Box,
@@ -7418,12 +7421,14 @@ fn retained_layout_excludes_video_controls_paint_children() {
             .into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         },
         PaintNode {
             kind: ComponentKind::Box,
             style: Style::default().into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         },
     ];
     let rect = LayoutRect {
