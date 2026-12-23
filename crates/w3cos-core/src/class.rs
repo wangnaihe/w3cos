@@ -96,9 +96,8 @@ pub fn create_class_with_initializer(
     }
     if let Some(object) = class.as_object() {
         let mut object = object.borrow_mut();
-        let rare = object.ensure_rare();
-        rare.class_brand = std::num::NonZeroU64::new(brand_id);
-        rare.private_brands.insert(brand_id);
+        object.ensure_rare().class_brand = std::num::NonZeroU64::new(brand_id);
+        object.add_private_brand(brand_id);
         object.refresh_heap_accounting();
     }
     *class_cell.borrow_mut() = class.clone();
@@ -328,6 +327,7 @@ pub fn define_private_field(receiver: &Value, brand: &Value, name: &str, value: 
         let mut object = object.borrow_mut();
         object
             .ensure_rare()
+            .cold_mut()
             .private_elements
             .insert((brand_id, name.to_string()), PrivateElement::Field(value));
         object.refresh_heap_accounting();
@@ -341,6 +341,7 @@ pub fn define_private_method(brand: &Value, name: &str, method: Value) {
         let mut object = object.borrow_mut();
         object
             .ensure_rare()
+            .cold_mut()
             .private_elements
             .insert((brand_id, name.to_string()), PrivateElement::Method(method));
         object.refresh_heap_accounting();
@@ -357,13 +358,13 @@ pub fn define_private_accessor(
     let brand_id = require_private_brand(brand, brand, name);
     if let Some(object) = brand.as_object() {
         let mut object = object.borrow_mut();
-        let rare = object.ensure_rare();
+        let cold = object.ensure_rare().cold_mut();
         let key = (brand_id, name.to_string());
-        let (old_getter, old_setter) = match rare.private_elements.remove(&key) {
+        let (old_getter, old_setter) = match cold.private_elements.remove(&key) {
             Some(PrivateElement::Accessor { getter, setter }) => (getter, setter),
             _ => (None, None),
         };
-        rare.private_elements.insert(
+        cold.private_elements.insert(
             key,
             PrivateElement::Accessor {
                 getter: getter.or(old_getter),
@@ -381,7 +382,8 @@ fn private_element(receiver: &Value, brand: &Value, brand_id: u64, name: &str) -
             .borrow()
             .rare
             .as_ref()
-            .and_then(|rare| rare.private_elements.get(&key))
+            .and_then(|rare| rare.cold())
+            .and_then(|cold| cold.private_elements.get(&key))
         {
             return element.clone();
         }
@@ -391,7 +393,8 @@ fn private_element(receiver: &Value, brand: &Value, brand_id: u64, name: &str) -
             .borrow()
             .rare
             .as_ref()
-            .and_then(|rare| rare.private_elements.get(&key))
+            .and_then(|rare| rare.cold())
+            .and_then(|cold| cold.private_elements.get(&key))
         {
             return element.clone();
         }
@@ -420,13 +423,15 @@ pub fn set_private(receiver: &Value, brand: &Value, name: &str, value: Value) ->
                 .borrow()
                 .rare
                 .as_ref()
-                .and_then(|rare| rare.private_elements.get(&key)),
+                .and_then(|rare| rare.cold())
+                .and_then(|cold| cold.private_elements.get(&key)),
             Some(PrivateElement::Field(_))
         );
         if is_field {
             let mut object = object.borrow_mut();
             object
                 .ensure_rare()
+                .cold_mut()
                 .private_elements
                 .insert(key, PrivateElement::Field(value.clone()));
             object.refresh_heap_accounting();

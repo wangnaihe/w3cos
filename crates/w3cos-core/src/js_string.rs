@@ -277,6 +277,16 @@ impl SharedKey {
     pub(crate) fn as_str(&self) -> &str {
         self.0.as_str()
     }
+
+    #[inline]
+    pub(crate) fn into_raw(self) -> *const String {
+        Rc::into_raw(self.0)
+    }
+
+    #[inline]
+    pub(crate) unsafe fn from_raw(ptr: *const String) -> Self {
+        Self(unsafe { Rc::from_raw(ptr) })
+    }
 }
 
 impl Deref for SharedKey {
