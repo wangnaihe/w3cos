@@ -18,6 +18,7 @@
 //! declarations are exposed separately for the component-tree bridge.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::{Document, NodeId, NodeType};
@@ -481,7 +482,7 @@ struct Rule {
     /// thousands of times).
     chain: SelectorChain,
     combinators: Box<[Combinator]>,
-    declarations: Rc<[(Box<str>, Box<str>)]>,
+    declarations: Rc<[(Rc<str>, Rc<str>)]>,
     specificity: u32,
     order: u32,
     /// `None` identifies process/application styles registered by native AOT.
@@ -499,6 +500,11 @@ struct Rule {
 
 thread_local! {
     static RULE_SET: RefCell<RuleSet> = RefCell::new(RuleSet::default());
+    /// Intern pool for CSS declaration property names and values. Compiled
+    /// stylesheets (e.g. Code-OSS's 12,500+ rules) repeat the same property
+    /// names and values hundreds of times; sharing `Rc<str>` eliminates tens of
+    /// thousands of duplicate `Box<str>` allocations.
+    static CSS_STR_POOL: RefCell<HashSet<Rc<str>>> = RefCell::new(HashSet::new());
     static STYLE_GENERATION: Cell<u64> = const { Cell::new(1) };
     /// Bit 0: any rule. Bit 1: sibling. Bit 2: relational. Bit 3: structural. Bit 4: sibling-scoped :has(). Bit 5: `style` attribute selector.
     /// Hot DOM mutations read this cell instead of borrowing `RULES`.
@@ -978,10 +984,22 @@ fn register_parsed_rules(
     let added = RULES.with(|rules| {
         let mut rules = rules.borrow_mut();
         let initial_len = rules.rules.len();
-        let shared_declarations: Rc<[(Box<str>, Box<str>)]> = declarations
-            .iter()
-            .map(|(p, v)| (Box::from(*p), Box::from(*v)))
-            .collect();
+        let shared_declarations: Rc<[(Rc<str>, Rc<str>)]> = CSS_STR_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let mut intern = |text: &str| -> Rc<str> {
+                if let Some(existing) = pool.get(text) {
+                    Rc::clone(existing)
+                } else {
+                    let rc: Rc<str> = Rc::from(text);
+                    pool.insert(Rc::clone(&rc));
+                    rc
+                }
+            };
+            declarations
+                .iter()
+                .map(|(p, v)| (intern(p), intern(v)))
+                .collect()
+        });
         for (chain, combinators, pseudo_element) in parsed {
             let specificity = chain.iter().map(CompoundSelector::specificity).sum();
             let ancestor_filter = AncestorBloom::for_rule(&chain, &combinators);
@@ -1107,6 +1125,11 @@ pub fn clear_rules() {
         let removed = !rules.rules.is_empty() || !rules.document_roots.is_empty();
         *rules = RuleSet::default();
         removed
+    });
+    CSS_STR_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
     });
     if removed {
         refresh_rule_flags();

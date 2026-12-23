@@ -195,11 +195,14 @@ impl Drop for KeyBuf {
 /// `Shape` stays compact.
 /// Child transitions keyed by each child's final own key (`child.last_key()`),
 /// avoiding duplicate `SharedKey` storage in every transition slot.
+type ShapeIdx = u16;
+const ROOT_SHAPE_IDX: ShapeIdx = 0;
+
 enum Transitions {
     Empty,
-    One(Rc<Shape>),
-    Few(Box<Vec<Rc<Shape>>>),
-    Many(Box<hashbrown::HashTable<Rc<Shape>>>),
+    One(ShapeIdx),
+    Few(Box<Vec<ShapeIdx>>),
+    Many(Box<hashbrown::HashTable<ShapeIdx>>),
 }
 
 impl Transitions {
@@ -345,28 +348,28 @@ impl Shape {
         };
         match &*transitions {
             Transitions::Empty => false,
-            Transitions::One(shape) => shape.last_key() == key,
-            Transitions::Few(list) => list.iter().any(|shape| shape.last_key() == key),
+            Transitions::One(idx) => shape_at(*idx).last_key() == key,
+            Transitions::Few(list) => list.iter().any(|&idx| shape_at(idx).last_key() == key),
             Transitions::Many(table) => table
-                .find(key_hash(key), |shape| shape.last_key() == key)
+                .find(key_hash(key), |&idx| shape_at(idx).last_key() == key)
                 .is_some(),
         }
     }
 
-    /// Child shape with `key` appended, creating it if the budget allows.
-    fn transition(self: &Rc<Self>, key: &str) -> Option<Rc<Shape>> {
+    /// Child shape index with `key` appended, creating it if the budget allows.
+    fn transition(&self, key: &str) -> Option<ShapeIdx> {
         {
             let transitions = self.transitions.borrow();
             let found = match &*transitions {
                 Transitions::Empty => None,
-                Transitions::One(shape) => (shape.last_key() == key).then(|| Rc::clone(shape)),
+                Transitions::One(idx) => (shape_at(*idx).last_key() == key).then_some(*idx),
                 Transitions::Few(list) => list
                     .iter()
-                    .find(|shape| shape.last_key() == key)
-                    .map(Rc::clone),
+                    .copied()
+                    .find(|&idx| shape_at(idx).last_key() == key),
                 Transitions::Many(table) => table
-                    .find(key_hash(key), |shape| shape.last_key() == key)
-                    .map(Rc::clone),
+                    .find(key_hash(key), |&idx| shape_at(idx).last_key() == key)
+                    .copied(),
             };
             if found.is_some() {
                 return found;
@@ -410,7 +413,7 @@ impl Shape {
                 .unwrap_or_else(|_| unreachable!("a new buffer has room for the key"));
             buf
         };
-        let child = Rc::new(Shape {
+        let child_idx = alloc_shape(Shape {
             id: NEXT_SHAPE_ID.fetch_add(1, Ordering::Relaxed),
             meta: Cell::new(Self::pack_meta(
                 key_len + 1,
@@ -421,49 +424,132 @@ impl Shape {
             index: OnceCell::new(),
             transitions: RefCell::new(Transitions::Empty),
         });
+        let child_last_key = shape_at(child_idx).last_key();
         let mut transitions = self.transitions.borrow_mut();
         match &mut *transitions {
             Transitions::Empty => {
-                *transitions = Transitions::One(Rc::clone(&child));
+                *transitions = Transitions::One(child_idx);
             }
             Transitions::One(_) => {
-                let Transitions::One(prev_shape) =
+                let Transitions::One(prev_idx) =
                     std::mem::replace(&mut *transitions, Transitions::Empty)
                 else {
                     unreachable!()
                 };
                 let mut list = Vec::with_capacity(2);
-                list.push(prev_shape);
-                list.push(Rc::clone(&child));
+                list.push(prev_idx);
+                list.push(child_idx);
                 *transitions = Transitions::Few(Box::new(list));
             }
             Transitions::Few(list) => {
                 if list.len() == list.capacity() {
                     list.reserve_exact(list.len().max(1));
                 }
-                list.push(Rc::clone(&child));
+                list.push(child_idx);
                 if list.len() > LINEAR_TRANSITIONS {
                     let entries = std::mem::take(&mut **list);
                     let mut table = hashbrown::HashTable::with_capacity(entries.len());
-                    for shape in entries {
-                        let hash = key_hash(shape.last_key());
-                        table.insert_unique(hash, shape, |s| key_hash(s.last_key()));
+                    for idx in entries {
+                        let hash = key_hash(shape_at(idx).last_key());
+                        table.insert_unique(hash, idx, |&i| key_hash(shape_at(i).last_key()));
                     }
                     *transitions = Transitions::Many(Box::new(table));
                 }
             }
             Transitions::Many(table) => {
-                let hash = key_hash(child.last_key());
-                table.insert_unique(hash, Rc::clone(&child), |s| key_hash(s.last_key()));
+                let hash = key_hash(child_last_key);
+                table.insert_unique(hash, child_idx, |&i| key_hash(shape_at(i).last_key()));
             }
         }
-        Some(child)
+        Some(child_idx)
     }
 }
 
+struct ShapeStore {
+    /// Append-only owning boxes; addresses never move until thread exit.
+    _boxes: Vec<Box<Shape>>,
+    /// Parallel raw-pointer table published into `FAST_SHAPES`.
+    ptrs: Vec<*const Shape>,
+}
+
+impl ShapeStore {
+    fn new() -> Self {
+        let root = Box::new(Shape::root());
+        let ptr = &*root as *const Shape;
+        let ptrs = vec![ptr];
+        publish_fast_shapes(&ptrs);
+        Self {
+            _boxes: vec![root],
+            ptrs,
+        }
+    }
+
+    fn push(&mut self, shape: Shape) -> ShapeIdx {
+        let idx = self._boxes.len();
+        debug_assert!(idx <= MAX_SHAPES && idx <= u16::MAX as usize);
+        let boxed = Box::new(shape);
+        let ptr = &*boxed as *const Shape;
+        self._boxes.push(boxed);
+        self.ptrs.push(ptr);
+        publish_fast_shapes(&self.ptrs);
+        idx as ShapeIdx
+    }
+}
+
+struct FastShapes {
+    ptr: Cell<*const *const Shape>,
+    len: Cell<usize>,
+}
+
+impl FastShapes {
+    const EMPTY: Self = Self {
+        ptr: Cell::new(std::ptr::null()),
+        len: Cell::new(0),
+    };
+}
+
+#[inline]
+fn publish_fast_shapes(ptrs: &[*const Shape]) {
+    FAST_SHAPES.with(|fast| {
+        fast.ptr.set(ptrs.as_ptr());
+        fast.len.set(ptrs.len());
+    });
+}
+
 thread_local! {
-    static ROOT: Rc<Shape> = Rc::new(Shape::root());
+    static SHAPE_STORE: RefCell<ShapeStore> = RefCell::new(ShapeStore::new());
+    static FAST_SHAPES: FastShapes = const { FastShapes::EMPTY };
     static SHAPE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+fn alloc_shape(shape: Shape) -> ShapeIdx {
+    SHAPE_STORE.with(|store| store.borrow_mut().push(shape))
+}
+
+#[cold]
+#[inline(never)]
+fn init_shapes() {
+    SHAPE_STORE.with(|store| {
+        let store = store.borrow();
+        publish_fast_shapes(&store.ptrs);
+    });
+}
+
+/// Resolve a thread-local [`ShapeIdx`] to a `&Shape` without borrowing a
+/// `RefCell`. Sound because shapes are append-only `Box<Shape>`s that live
+/// until thread exit and `PropertyMap` is `!Send`.
+#[inline(always)]
+fn shape_at<'a>(idx: ShapeIdx) -> &'a Shape {
+    FAST_SHAPES.with(|fast| {
+        let i = idx as usize;
+        if i >= fast.len.get() {
+            init_shapes();
+        }
+        debug_assert!(i < fast.len.get());
+        // Safety: `i < fast.len` and `ptrs[i]` points to an immutable `Box<Shape>`
+        // owned by `SHAPE_STORE` for the remainder of the thread's lifetime.
+        unsafe { &**fast.ptr.get().add(i) }
+    })
 }
 
 /// Shapes created on this thread (tests / diagnostics).
@@ -471,8 +557,9 @@ pub fn shape_count() -> usize {
     SHAPE_COUNT.with(Cell::get).min(MAX_SHAPES)
 }
 
-fn root_shape() -> Rc<Shape> {
-    ROOT.with(Rc::clone)
+#[inline]
+fn root_shape_idx() -> ShapeIdx {
+    ROOT_SHAPE_IDX
 }
 
 #[derive(Clone)]
@@ -486,16 +573,17 @@ const SHAPED_CAP_WIDE: u32 = 1 << 31;
 const SHAPED_CAP_MASK: u32 = !SHAPED_CAP_WIDE;
 
 /// Header of a shape-backed store. The slot values follow it in the same
-/// allocation: 16 + 8 * capacity bytes while every slot is a NaN-boxed
+/// allocation: 8 + 8 * capacity bytes while every slot is a NaN-boxed
 /// [`Immediate`] (the common case for page-arena JS objects), widening to
-/// 16 + 16 * capacity bytes if a non-immediate [`Value`] is stored.
+/// 8 + 16 * capacity bytes if a non-immediate [`Value`] is stored.
 #[repr(C)]
 struct ShapedHeader {
-    shape: Rc<Shape>,
-    len: u32,
+    shape_idx: ShapeIdx,
+    len: u16,
     cap_flags: u32,
 }
 
+const _: () = assert!(std::mem::size_of::<ShapedHeader>() == 8);
 const _: () = assert!(std::mem::size_of::<ShapedHeader>() % std::mem::align_of::<Value>() == 0);
 const _: () = assert!(std::mem::size_of::<ShapedHeader>() % std::mem::align_of::<Immediate>() == 0);
 const _: () = assert!(std::mem::align_of::<ShapedHeader>() >= 2);
@@ -519,7 +607,7 @@ impl ShapedBuf {
             .pad_to_align()
     }
 
-    fn with_capacity_mode(shape: Rc<Shape>, cap: usize, wide: bool) -> Self {
+    fn with_capacity_mode(shape_idx: ShapeIdx, cap: usize, wide: bool) -> Self {
         assert!(cap <= SHAPED_CAP_MASK as usize, "shaped slot capacity");
         let layout = Self::layout(cap, wide);
         // Safety: the layout is never zero-sized (it holds the header).
@@ -531,7 +619,7 @@ impl ShapedBuf {
         // Safety: freshly allocated with room for the header.
         unsafe {
             ptr.as_ptr().write(ShapedHeader {
-                shape,
+                shape_idx,
                 len: 0,
                 cap_flags,
             })
@@ -539,9 +627,9 @@ impl ShapedBuf {
         Self(ptr)
     }
 
-    fn from_vec(shape: Rc<Shape>, slots: Vec<Value>) -> Self {
+    fn from_vec(shape_idx: ShapeIdx, slots: Vec<Value>) -> Self {
         let wide = slots.iter().any(|value| value.as_immediate().is_none());
-        let mut buf = Self::with_capacity_mode(shape, slots.len(), wide);
+        let mut buf = Self::with_capacity_mode(shape_idx, slots.len(), wide);
         for value in slots {
             buf.push(value);
         }
@@ -580,14 +668,19 @@ impl ShapedBuf {
     }
 
     #[inline]
-    fn shape(&self) -> &Rc<Shape> {
-        &self.header().shape
+    fn shape_idx(&self) -> ShapeIdx {
+        self.header().shape_idx
     }
 
     #[inline]
-    fn set_shape(&mut self, shape: Rc<Shape>) {
+    fn shape(&self) -> &Shape {
+        shape_at(self.header().shape_idx)
+    }
+
+    #[inline]
+    fn set_shape(&mut self, shape_idx: ShapeIdx) {
         // Safety: unique access through `&mut self`.
-        unsafe { self.0.as_mut().shape = shape };
+        unsafe { self.0.as_mut().shape_idx = shape_idx };
     }
 
     #[inline]
@@ -717,10 +810,10 @@ impl ShapedBuf {
             std::alloc::handle_alloc_error(new_layout);
         };
         unsafe {
-            let shape = std::ptr::read(&self.header().shape);
+            let shape_idx = self.header().shape_idx;
             new_ptr.as_ptr().write(ShapedHeader {
-                shape,
-                len: len as u32,
+                shape_idx,
+                len: len as u16,
                 cap_flags: (new_cap as u32) | SHAPED_CAP_WIDE,
             });
             let src = self.imm_values();
@@ -744,7 +837,7 @@ impl ShapedBuf {
                     // Safety: `len < cap`, slot `len` is uninitialised.
                     unsafe {
                         self.imm_values().add(len).write(imm);
-                        self.0.as_mut().len = (len + 1) as u32;
+                        self.0.as_mut().len = (len + 1) as u16;
                     }
                     return;
                 }
@@ -758,7 +851,7 @@ impl ShapedBuf {
                     // Safety: widened with `len < target_cap`.
                     unsafe {
                         self.wide_values().add(len).write(value);
-                        self.0.as_mut().len = (len + 1) as u32;
+                        self.0.as_mut().len = (len + 1) as u16;
                     }
                     return;
                 }
@@ -770,12 +863,12 @@ impl ShapedBuf {
         // Safety: `len < cap`, so slot `len` is in bounds and uninitialised.
         unsafe {
             self.wide_values().add(len).write(value);
-            self.0.as_mut().len = (len + 1) as u32;
+            self.0.as_mut().len = (len + 1) as u16;
         }
     }
 
-    /// The shape and the slot values; frees the buffer.
-    fn into_parts(self) -> (Rc<Shape>, Vec<Value>) {
+    /// The shape index and the slot values; frees the buffer.
+    fn into_parts(self) -> (ShapeIdx, Vec<Value>) {
         let this = std::mem::ManuallyDrop::new(self);
         let len = this.len();
         let cap = this.cap();
@@ -794,9 +887,9 @@ impl ShapedBuf {
                     slots.push(Value::Imm(src.add(i).read()));
                 }
             }
-            let shape = std::ptr::read(&this.header().shape);
+            let shape_idx = this.header().shape_idx;
             std::alloc::dealloc(this.0.as_ptr().cast(), Self::layout(cap, wide));
-            (shape, slots)
+            (shape_idx, slots)
         }
     }
 
@@ -830,7 +923,7 @@ impl Clone for ShapedBuf {
     fn clone(&self) -> Self {
         let len = self.len();
         let wide = self.is_wide();
-        let mut out = Self::with_capacity_mode(Rc::clone(self.shape()), len, wide);
+        let mut out = Self::with_capacity_mode(self.shape_idx(), len, wide);
         if wide {
             for value in self.wide_slots() {
                 out.push(value.clone());
@@ -974,7 +1067,8 @@ impl PropertyStore {
         // Safety: we own the shaped buffer; `self` is overwritten below
         // without dropping the moved-out word.
         let buf = ShapedBuf(self.0.cast());
-        let (shape, slots) = buf.into_parts();
+        let (shape_idx, slots) = buf.into_parts();
+        let shape = shape_at(shape_idx);
         let mut entries = Vec::with_capacity(slots.len());
         for (key, value) in shape.keys().iter().zip(slots) {
             entries.push((JsString::intern(key.as_str()), value));
@@ -1673,14 +1767,14 @@ impl PropertyMap {
         let pairs: Vec<(S, Value)> = iter.into_iter().collect();
         let all_shape_keys = pairs.iter().all(|(key, _)| is_shape_key(key.as_ref()));
         let mut shape = if all_shape_keys {
-            Some(root_shape())
+            Some(root_shape_idx())
         } else {
             None
         };
         if shape.is_some() {
             for (key, _) in &pairs {
                 if let Some(current) = shape {
-                    shape = current.transition(key.as_ref());
+                    shape = shape_at(current).transition(key.as_ref());
                 } else {
                     break;
                 }
@@ -1736,9 +1830,9 @@ impl PropertyMap {
             return out;
         }
         let mut slots = Vec::with_capacity(order.len());
-        let mut shape = Some(root_shape());
+        let mut shape = Some(root_shape_idx());
         for key in &order {
-            shape = shape.and_then(|shape| shape.transition(key.as_str()));
+            shape = shape.and_then(|idx| shape_at(idx).transition(key.as_str()));
             if shape.is_none() {
                 break;
             }
@@ -1924,7 +2018,7 @@ impl PropertyMap {
         let store = match self.inner.as_mut() {
             Some(store) => store,
             None => {
-                let root = root_shape();
+                let root = shape_at(root_shape_idx());
                 if let Some(shape) = root.transition(key) {
                     // Exact for one key: many objects (e.g. function
                     // prototypes holding only `constructor`) never get a
@@ -2110,22 +2204,24 @@ mod tests {
         // transition table are boxed because few shapes ever build them.
         let size = std::mem::size_of::<Shape>();
         assert!(size <= 48, "Shape grew to {size} bytes");
-        let root = root_shape();
-        let child = root.transition("compact-probe-a").unwrap();
-        let grandchild = child.transition("compact-probe-b").unwrap();
+        let root = shape_at(root_shape_idx());
+        let child_idx = root.transition("compact-probe-a").unwrap();
+        let child = shape_at(child_idx);
+        let grandchild_idx = child.transition("compact-probe-b").unwrap();
+        let grandchild = shape_at(grandchild_idx);
         // A chain shape with a single child stays inline with zero heap allocation.
         match &*child.transitions.borrow() {
             Transitions::One(next) => {
-                assert_eq!(next.last_key(), "compact-probe-b");
-                assert!(Rc::ptr_eq(next, &grandchild));
+                assert_eq!(shape_at(*next).last_key(), "compact-probe-b");
+                assert_eq!(*next, grandchild_idx);
             }
             _ => panic!("one child stays inline"),
         }
         assert_eq!(grandchild.keys().len(), 2);
-        let sibling = child.transition("compact-probe-c").unwrap();
-        assert!(!Rc::ptr_eq(&sibling, &grandchild));
+        let sibling_idx = child.transition("compact-probe-c").unwrap();
+        assert_ne!(sibling_idx, grandchild_idx);
         assert_eq!(
-            child.transition("compact-probe-b").map(|s| s.id),
+            child.transition("compact-probe-b").map(|i| shape_at(i).id),
             Some(grandchild.id)
         );
     }
@@ -2149,7 +2245,7 @@ mod tests {
         // A shape-backed store is one allocation: a 16-byte header (shape
         // pointer, len, capacity) followed by exactly the slots it needs.
         assert_eq!(std::mem::size_of::<PropertyMap>(), 8);
-        assert_eq!(std::mem::size_of::<ShapedHeader>(), 16);
+        assert_eq!(std::mem::size_of::<ShapedHeader>(), 8);
         let mut one = PropertyMap::new();
         one.insert_str("constructor", Value::Number(1.0));
         assert_eq!(
@@ -2230,13 +2326,16 @@ mod tests {
     #[test]
     fn transition_chains_share_one_key_buffer_and_branches_copy() {
         let names: Vec<String> = (0..20).map(|i| format!("chain_share_key_{i}")).collect();
-        let mut chain = vec![root_shape()];
+        let mut chain = vec![root_shape_idx()];
         for name in &names {
-            let next = chain.last().unwrap().transition(name).expect("budget");
+            let next = shape_at(*chain.last().unwrap())
+                .transition(name)
+                .expect("budget");
             chain.push(next);
         }
         // Every shape sees exactly its own prefix of keys.
-        for (len, shape) in chain.iter().enumerate() {
+        for (len, &idx) in chain.iter().enumerate() {
+            let shape = shape_at(idx);
             let keys: Vec<&str> = shape.keys().iter().map(SharedKey::as_str).collect();
             let expected: Vec<&str> = names[..len].iter().map(String::as_str).collect();
             assert_eq!(keys, expected);
@@ -2244,25 +2343,43 @@ mod tests {
         }
         // Shapes 4..=4 share a buffer of capacity 4, 5..=8 one of 8, 9..=16
         // one of 16: a chain of n keys stores under 2n keys, not n^2/2.
-        assert!(Rc::ptr_eq(&chain[3].key_buf, &chain[4].key_buf));
-        assert!(Rc::ptr_eq(&chain[5].key_buf, &chain[8].key_buf));
-        assert!(Rc::ptr_eq(&chain[9].key_buf, &chain[16].key_buf));
-        assert!(!Rc::ptr_eq(&chain[4].key_buf, &chain[5].key_buf));
+        assert!(Rc::ptr_eq(
+            &shape_at(chain[3]).key_buf,
+            &shape_at(chain[4]).key_buf
+        ));
+        assert!(Rc::ptr_eq(
+            &shape_at(chain[5]).key_buf,
+            &shape_at(chain[8]).key_buf
+        ));
+        assert!(Rc::ptr_eq(
+            &shape_at(chain[9]).key_buf,
+            &shape_at(chain[16]).key_buf
+        ));
+        assert!(!Rc::ptr_eq(
+            &shape_at(chain[4]).key_buf,
+            &shape_at(chain[5]).key_buf
+        ));
         // A second child of a non-tip shape gets its own copy of the prefix
         // and leaves the original chain untouched.
-        let branch = chain[2].transition("chain_share_branch").expect("budget");
-        assert!(!Rc::ptr_eq(&branch.key_buf, &chain[2].key_buf));
-        let branch_keys: Vec<&str> = branch.keys().iter().map(SharedKey::as_str).collect();
+        let branch = shape_at(chain[2])
+            .transition("chain_share_branch")
+            .expect("budget");
+        assert!(!Rc::ptr_eq(
+            &shape_at(branch).key_buf,
+            &shape_at(chain[2]).key_buf
+        ));
+        let branch_keys: Vec<&str> = shape_at(branch)
+            .keys()
+            .iter()
+            .map(SharedKey::as_str)
+            .collect();
         assert_eq!(
             branch_keys,
             vec![names[0].as_str(), names[1].as_str(), "chain_share_branch"]
         );
-        assert_eq!(chain[3].keys()[2].as_str(), names[2]);
+        assert_eq!(shape_at(chain[3]).keys()[2].as_str(), names[2]);
         // Re-walking finds the same shapes.
-        assert!(Rc::ptr_eq(
-            &chain[2].transition(&names[2]).unwrap(),
-            &chain[3]
-        ));
+        assert_eq!(shape_at(chain[2]).transition(&names[2]).unwrap(), chain[3]);
     }
 
     #[test]
@@ -2273,17 +2390,23 @@ mod tests {
             assert!(map.get(key).is_none(), "fill-path miss");
             map.insert_str(key, Value::Number(i as f64));
         }
-        let shape = match map.inner.as_ref().map(PropertyStore::view) {
-            Some(StoreRef::Shaped(buf)) => Rc::clone(buf.shape()),
+        let shape_idx = match map.inner.as_ref().map(PropertyStore::view) {
+            Some(StoreRef::Shaped(buf)) => buf.shape_idx(),
             _ => panic!("40 keys stay shape-backed"),
         };
         // Every prefix shape was searched once on the way: none indexed.
-        let mut prefix = root_shape();
+        let mut prefix = root_shape_idx();
         for key in &keys {
-            prefix = prefix.transition(key).expect("existing transition");
-            assert!(prefix.index.get().is_none(), "{} keys", prefix.keys().len());
+            prefix = shape_at(prefix)
+                .transition(key)
+                .expect("existing transition");
+            assert!(
+                shape_at(prefix).index.get().is_none(),
+                "{} keys",
+                shape_at(prefix).keys().len()
+            );
         }
-        assert!(Rc::ptr_eq(&prefix, &shape));
+        assert_eq!(prefix, shape_idx);
         // Lookups stay correct before and after the index exists.
         for round in 0..3 {
             for (i, key) in keys.iter().enumerate() {
@@ -2296,9 +2419,52 @@ mod tests {
             assert!(map.get("wide_index_key_absent").is_none());
         }
         assert!(
-            shape.index.get().is_some(),
+            shape_at(shape_idx).index.get().is_some(),
             "a shape that keeps being searched indexes"
         );
+    }
+
+    #[test]
+    fn wave21_compact_8b_shaped_and_dict_headers() {
+        assert_eq!(std::mem::size_of::<ShapedHeader>(), 8);
+        assert_eq!(std::mem::size_of::<DictHeader>(), 16);
+        // 1-property shaped map: 8B header + 8B slot = 16B.
+        let mut shaped = PropertyMap::new();
+        shaped.insert_str("w21_a", Value::Number(1.0));
+        assert_eq!(shaped.heap_bytes(), 16);
+        shaped.insert_str("w21_b", Value::Number(2.0));
+        assert_eq!(shaped.heap_bytes(), 24);
+        // 1-property compact dict map: 16B header + 12B entry padded to 8 = 32B.
+        let mut dict = PropertyMap::new();
+        dict.insert_str("w21.dyn.0", Value::Number(0.0));
+        assert_eq!(dict.heap_bytes(), 32);
+        // Grow past DICT_LINEAR (12) so out-of-line DICT_INDICES is created,
+        // reallocated, cloned, widened, shrunk, and cleaned up on drop.
+        for i in 1..20 {
+            dict.insert_str(&format!("w21.dyn.{i}"), Value::Number(i as f64));
+        }
+        let cloned = dict.clone();
+        for i in 0..20 {
+            assert_eq!(
+                cloned.get(&format!("w21.dyn.{i}")).map(|v| v.to_number()),
+                Some(i as f64)
+            );
+        }
+        // Widen with a non-immediate value while indexed.
+        let wide_obj = Value::Object(Rc::new(RefCell::new(crate::JsObject::new())));
+        dict.insert_str("w21.dyn.wide", wide_obj);
+        assert!(dict.get("w21.dyn.wide").is_some_and(|v| v.is_object()));
+        for i in 0..20 {
+            assert_eq!(
+                dict.get(&format!("w21.dyn.{i}")).map(|v| v.to_number()),
+                Some(i as f64)
+            );
+        }
+        // Remove back below DICT_LINEAR to drop the out-of-line index.
+        for i in 0..12 {
+            assert!(dict.remove(&format!("w21.dyn.{i}")).is_some());
+        }
+        assert!(dict.get("w21.dyn.wide").is_some_and(|v| v.is_object()));
     }
 
     #[test]
