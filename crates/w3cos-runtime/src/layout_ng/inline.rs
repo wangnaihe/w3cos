@@ -1678,20 +1678,49 @@ impl RunBits {
     }
 }
 
+/// `W3COS_ASCII_PUNCT_BREAK` (`0` off, `1` on, `verify`): the ASCII fast
+/// path of [`item_internal_opportunity`] also accepts `,` and `.`, which
+/// never open a break opportunity inside printable ASCII text.
+fn ascii_punct_break_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_ASCII_PUNCT_BREAK").as_deref() {
+        Ok("1" | "true") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+thread_local! {
+    static ASCII_PUNCT_BREAK_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// `internal_opportunity` without the scan where its answer is known: a
 /// text of ASCII letters and digits, or only spaces, has none unless
 /// break-all or line-break: anywhere (its first branch).
 // (Inlined into both item builders, as into the one before TEXT_OBJECTS.)
 #[inline(always)]
 fn item_internal_opportunity(content: &str, style: &Style, runs: u8) -> bool {
+    let ascii_punct = ascii_punct_break_mode();
     if runs != 0
         && style.word_break() != WordBreak::BreakAll
         && style.line_break() != LineBreak::Anywhere
         && content
             .trim_matches(' ')
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric())
+            .all(|b| b.is_ascii_alphanumeric() || (ascii_punct != 0 && matches!(b, b',' | b'.')))
     {
+        if ascii_punct == 2 {
+            w3cos_dom::verify_hit!("W3COS_ASCII_PUNCT_BREAK");
+            if internal_opportunity(content, style) {
+                ASCII_PUNCT_BREAK_MISMATCHES.with(|n| n.set(n.get() + 1));
+                eprintln!(
+                    "[ascii-punct-break-verify] mismatch {content:?} (mismatches {})",
+                    ASCII_PUNCT_BREAK_MISMATCHES.with(std::cell::Cell::get)
+                );
+                return true;
+            }
+            return false;
+        }
         if runs == 2 && internal_opportunity(content, style) {
             super::text_runs::mismatch("internal-break", format_args!("{content:?}"));
             return true;
