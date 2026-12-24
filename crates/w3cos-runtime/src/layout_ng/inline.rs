@@ -1803,8 +1803,8 @@ fn virtual_word_leaf(
 ) -> bool {
     let style = flat[children[offset]].style;
     crate::paint_artifact::is_virtual_words(style)
-        && opens[offset].is_empty()
-        && closes[offset].is_empty()
+        && opens.get(offset).is_none_or(Vec::is_empty)
+        && closes.get(offset).is_none_or(Vec::is_empty)
         && zero_edges(style)
 }
 
@@ -1835,14 +1835,7 @@ fn push_virtual_group(
     run_key: &mut (Option<usize>, Option<crate::layout::TextMeasureKey>),
     run_bits: &mut Option<(usize, u64, RunBits)>,
 ) -> Option<()> {
-    let Prelude {
-        ref children,
-        ref opens,
-        ref closes,
-        ref aligned,
-        ref parents,
-        ..
-    } = *prelude;
+    let Prelude { ref children, .. } = *prelude;
     let first = flat[children[start]].style;
     let start_edges = |boxes: &[usize]| -> f32 {
         boxes
@@ -1872,8 +1865,8 @@ fn push_virtual_group(
                 flat,
                 &children[start..end],
                 &texts,
-                &opens[start..end],
-                &closes[start..end],
+                prelude.opens.get(start..end).unwrap_or(&[]),
+                prelude.closes.get(start..end).unwrap_or(&[]),
             )
         })
         .flatten();
@@ -1927,7 +1920,7 @@ fn push_virtual_group(
             None => texts[offset],
         };
         let k = start + offset;
-        let parent = parents[k].map_or(container, |b| flat[b].style);
+        let parent = prelude.parent_at(k).map_or(container, |b| flat[b].style);
         let bits = if runs == 0 {
             RunBits::of(style, parent)
         } else {
@@ -1985,8 +1978,8 @@ fn push_virtual_group(
             }
         });
         let measure = bare.as_ref().unwrap_or(style);
-        let box_start = start_edges(&opens[k]);
-        let box_end = end_edges(&closes[k]);
+        let box_start = start_edges(prelude.opens_at(k));
+        let box_end = end_edges(prelude.closes_at(k));
         let text_raw = if content == FORCED_BREAK {
             0.0
         } else if let Some(advance) =
@@ -2040,14 +2033,14 @@ fn push_virtual_group(
             edges,
             box_start,
             box_end,
-            aligned: aligned[k],
+            aligned: prelude.aligned_at(k),
             // Preserved leading spaces (pre-wrap) end in an opportunity
             // inside the item too; collapsible ones vanish at a line start.
             internal_break: item_internal_opportunity(content, style, runs)
                 || (hang_preserved
                     && content.starts_with(' ')
                     && !content.trim_start_matches(' ').is_empty()),
-            bidi: levels[k],
+            bidi: levels.get(k).copied().unwrap_or_default(),
             shift,
             atomic: None,
             ascent: baseline,
@@ -2383,11 +2376,28 @@ impl Prelude {
             .collect();
         // Each leaf's open tags before it (outer first) and close tags after
         // it (inner first).
-        let mut opens: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
-        let mut closes: Vec<Vec<usize>> = vec![Vec::new(); children.len()];
-        let mut aligned: Vec<Option<(usize, bool)>> = vec![None; children.len()];
+        let has_boxes = children.len() != entries.len();
+        let mut opens: Vec<Vec<usize>> = if has_boxes {
+            vec![Vec::new(); children.len()]
+        } else {
+            Vec::new()
+        };
+        let mut closes: Vec<Vec<usize>> = if has_boxes {
+            vec![Vec::new(); children.len()]
+        } else {
+            Vec::new()
+        };
+        let mut aligned: Vec<Option<(usize, bool)>> = if has_boxes {
+            vec![None; children.len()]
+        } else {
+            Vec::new()
+        };
         // Each leaf's innermost inline box (its vertical-align parent).
-        let mut parents: Vec<Option<usize>> = vec![None; children.len()];
+        let mut parents: Vec<Option<usize>> = if has_boxes {
+            vec![None; children.len()]
+        } else {
+            Vec::new()
+        };
         let mut leaf = 0;
         let mut pending = Vec::new();
         let mut stack: Vec<usize> = Vec::new();
@@ -2398,12 +2408,22 @@ impl Prelude {
                     stack.push(b);
                 }
                 InlineEntry::Leaf(c) => {
-                    opens[leaf] = std::mem::take(&mut pending);
-                    parents[leaf] = stack.last().copied();
-                    aligned[leaf] = stack
+                    let aligned_here = stack
                         .iter()
                         .chain(std::iter::once(&c))
                         .find_map(|&n| line_relative_align(flat[n].style).map(|top| (n, top)));
+                    if has_boxes {
+                        opens[leaf] = std::mem::take(&mut pending);
+                        parents[leaf] = stack.last().copied();
+                        aligned[leaf] = aligned_here;
+                    } else if aligned_here.is_some() {
+                        // No inline boxes: keep `aligned` only once a leaf
+                        // is top/bottom aligned (earlier leaves are `None`).
+                        if aligned.is_empty() {
+                            aligned.resize(children.len(), None);
+                        }
+                        aligned[leaf] = aligned_here;
+                    }
                     leaf += 1;
                 }
                 InlineEntry::Close(b) => {
@@ -2432,6 +2452,23 @@ impl Prelude {
             aligned,
             parents,
         })
+    }
+
+    // An IFC without inline boxes (`children.len() == entry_count`) keeps
+    // `opens`, `closes` and `parents` empty, and `aligned` empty when no
+    // leaf is top/bottom aligned, instead of one default entry per leaf.
+    // The readers below give the per-leaf defaults for a missing entry.
+    fn opens_at(&self, k: usize) -> &[usize] {
+        self.opens.get(k).map_or(&[], Vec::as_slice)
+    }
+    fn closes_at(&self, k: usize) -> &[usize] {
+        self.closes.get(k).map_or(&[], Vec::as_slice)
+    }
+    fn parent_at(&self, k: usize) -> Option<usize> {
+        self.parents.get(k).copied().flatten()
+    }
+    fn aligned_at(&self, k: usize) -> Option<(usize, bool)> {
+        self.aligned.get(k).copied().flatten()
     }
 
     /// The same structure with every flat index moved by `delta`.
@@ -4486,9 +4523,9 @@ fn layout_lines_uncached(
         ref opens,
         ref closes,
         ref aligned,
-        ref parents,
         fragments,
         any_tab,
+        ..
     } = *prelude;
     let has_boxes = children.len() != entry_count;
     let start_edges = |boxes: &[usize]| -> f32 {
@@ -4716,7 +4753,9 @@ fn layout_lines_uncached(
     let levels = if container.direction() == TextDirection::Rtl && !fragments {
         leaf_bidi_levels(flat, &children, container).ok()?
     } else {
-        vec![LeafLevel::default(); children.len()]
+        // Level 0 throughout: no per-leaf storage (a missing entry reads
+        // as the default level).
+        Vec::new()
     };
     let reorder = needs_reorder(&levels);
     if reorder && has_boxes {
@@ -4802,10 +4841,10 @@ fn layout_lines_uncached(
                     LastBaseline::NoLines => height,
                     LastBaseline::Unknown => return super::bail("atomic-baseline"),
                 };
-                let box_start = start_edges(&opens[k]);
-                let box_end = end_edges(&closes[k]);
+                let box_start = start_edges(prelude.opens_at(k));
+                let box_end = end_edges(prelude.closes_at(k));
                 let raw = margin[3] + result.fragment.width + margin[1] + box_start + box_end;
-                let parent = parents[k].map_or(container, |b| flat[b].style);
+                let parent = prelude.parent_at(k).map_or(container, |b| flat[b].style);
                 let shift = vertical_align_shift(style, ascent, height - ascent, parent)
                     .why("vertical-align")?;
                 items.push(InlineItem {
@@ -4823,10 +4862,10 @@ fn layout_lines_uncached(
                     edges: InlineEdges::default(),
                     box_start,
                     box_end,
-                    aligned: aligned[k],
+                    aligned: prelude.aligned_at(k),
                     internal_break: false,
                     atomic: Some(Box::new((result.fragment, margin[3], margin[0]))),
-                    bidi: levels[k],
+                    bidi: levels.get(k).copied().unwrap_or_default(),
                     shift,
                     ascent,
                     descent: height - ascent,
@@ -4843,11 +4882,12 @@ fn layout_lines_uncached(
             // A box boundary ends the shaping run; so does a bidi level change
             // (NGInlineItem segments), and reversed items are shaped alone.
             while end < children.len()
-                && opens[end].is_empty()
-                && closes[end - 1].is_empty()
+                && prelude.opens_at(end).is_empty()
+                && prelude.closes_at(end - 1).is_empty()
                 && same_run(&flat[children[start]], &flat[children[end]])
-                && levels[end].level == levels[start].level
-                && levels[start].level % 2 == 0
+                && levels.get(end).copied().unwrap_or_default().level
+                    == levels.get(start).copied().unwrap_or_default().level
+                && levels.get(start).copied().unwrap_or_default().level % 2 == 0
                 && !fragments
             {
                 end += 1;
@@ -4856,8 +4896,8 @@ fn layout_lines_uncached(
                 && virtual_word_group(
                     flat,
                     &children[start..end],
-                    &opens[start..end],
-                    &closes[start..end],
+                    prelude.opens.get(start..end).unwrap_or(&[]),
+                    prelude.closes.get(start..end).unwrap_or(&[]),
                 )
             {
                 push_virtual_group(
@@ -4876,14 +4916,22 @@ fn layout_lines_uncached(
                 start = end;
                 continue;
             }
-            let texts: Vec<&str> = children[start..end]
-                .iter()
-                .map(|&c| match flat[c].kind {
-                    ComponentKind::Text { content } => content.as_str(),
-                    _ => "",
-                })
-                .collect();
-            let advances = if runs != 0 && texts.len() == 1 {
+            let text_of = |&c: &usize| match flat[c].kind {
+                ComponentKind::Text { content } => content.as_str(),
+                _ => "",
+            };
+            let one_text;
+            let many_texts;
+            let texts: &[&str] = if end == start + 1 {
+                one_text = [text_of(&children[start])];
+                &one_text
+            } else {
+                many_texts = children[start..end].iter().map(text_of).collect::<Vec<_>>();
+                &many_texts
+            };
+            let one_advance;
+            let many_advances;
+            let advances: &[f32] = if runs != 0 && texts.len() == 1 {
                 let child = children[start];
                 if run_key.0 != Some(child.wrapping_sub(1))
                     || !super::text_runs::continues(flat, child)
@@ -4891,16 +4939,22 @@ fn layout_lines_uncached(
                     run_key.1 = None;
                 }
                 run_key.0 = Some(child);
-                vec![max_content_width_run(texts[0], first, &mut run_key.1, runs)]
+                one_advance = [max_content_width_run(texts[0], first, &mut run_key.1, runs)];
+                &one_advance
+            } else if texts.len() == 1 {
+                run_key = (None, None);
+                one_advance = [max_content_width(texts[0], first)];
+                &one_advance
             } else {
                 run_key = (None, None);
-                run_advances(&texts, first)
+                many_advances = run_advances(texts, first);
+                &many_advances
             };
             for (offset, &child) in children[start..end].iter().enumerate() {
                 let style = flat[child].style;
                 let content = texts[offset];
                 let k = start + offset;
-                let parent = parents[k].map_or(container, |b| flat[b].style);
+                let parent = prelude.parent_at(k).map_or(container, |b| flat[b].style);
                 let bits = if runs == 0 {
                     RunBits::of(style, parent)
                 } else {
@@ -4957,8 +5011,8 @@ fn layout_lines_uncached(
                     }
                 });
                 let measure = bare.as_ref().unwrap_or(style);
-                let box_start = start_edges(&opens[k]);
-                let box_end = end_edges(&closes[k]);
+                let box_start = start_edges(prelude.opens_at(k));
+                let box_end = end_edges(prelude.closes_at(k));
                 let text_raw = if content == FORCED_BREAK {
                     0.0
                 } else if let Some(advance) =
@@ -5016,14 +5070,14 @@ fn layout_lines_uncached(
                     edges,
                     box_start,
                     box_end,
-                    aligned: aligned[k],
+                    aligned: prelude.aligned_at(k),
                     // Preserved leading spaces (pre-wrap) end in an opportunity
                     // inside the item too; collapsible ones vanish at a line start.
                     internal_break: item_internal_opportunity(content, style, runs)
                         || (hang_preserved
                             && content.starts_with(' ')
                             && !content.trim_start_matches(' ').is_empty()),
-                    bidi: levels[k],
+                    bidi: levels.get(k).copied().unwrap_or_default(),
                     shift,
                     atomic: None,
                     ascent: baseline,
@@ -5778,7 +5832,7 @@ fn layout_lines_uncached(
     if has_boxes {
         let mut starts: std::collections::HashMap<usize, (usize, usize, f32, f32)> =
             std::collections::HashMap::new();
-        for (k, boxes) in opens.iter().enumerate() {
+        for (k, boxes) in opens.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
             // A leaf that never contributed a piece (a collapsed space,
             // CSS 2.1 16.6.1) does not place the inline boxes that would
             // open on it; those boxes have no fragment.
@@ -5792,7 +5846,7 @@ fn layout_lines_uncached(
                 starts.insert(b, (k, line, start, baseline));
             }
         }
-        for (k, boxes) in closes.iter().enumerate() {
+        for (k, boxes) in closes.iter().enumerate().filter(|(_, b)| !b.is_empty()) {
             if placed_last[k].is_none() {
                 continue;
             }
