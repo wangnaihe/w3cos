@@ -329,6 +329,16 @@ fn should_restore_host_tree_scroll_anchor(
     !programmatic_scroll_applied && !direct_scroll_active
 }
 
+/// Ordinary overflow scrolling updates the paint offset and keeps layout.
+/// Virtual-list window changes and scroll-marker/target-group restyles still
+/// rebuild layout, matching the document scroll lifecycle.
+fn programmatic_scroll_needs_layout(
+    document_layout_dirty: bool,
+    virtual_window_changed: bool,
+) -> bool {
+    document_layout_dirty || virtual_window_changed
+}
+
 impl ViewportLayout {
     fn from_window(window: &Window, scale: f32, inset_top: f32, _ime_open: bool) -> Self {
         let size = window_backing_size(window);
@@ -5698,6 +5708,7 @@ impl App {
             })
             .collect();
         let mut changed = false;
+        let mut virtual_window_changed = false;
         for (host_id, requested_x, requested_y) in requests {
             let Some(index) = host_indices.get(&host_id).copied() else {
                 continue;
@@ -5731,14 +5742,36 @@ impl App {
             host_runtime::dispatch_scroll(host_id, next_y);
             if let Some(ordinal) = self.virtual_scroll_indices.get(&index).copied() {
                 self.materialize_virtual_list(ordinal, viewport.height, next_y);
+                virtual_window_changed = true;
                 self.needs_tree_rebuild = true;
             }
             changed = true;
+            if (next_y - current_y).abs() > 0.001 {
+                self.queue_scroll_damage(index, next_y - current_y);
+            } else if (next_x - current_x).abs() > 0.001 {
+                self.repaint_mode = RepaintMode::Full;
+            }
         }
         if changed {
             self.rebuild_if_dirty();
-            self.needs_layout = true;
-            self.repaint_mode = RepaintMode::Full;
+            let document_layout_dirty =
+                self.dom_mode && dom::with_document(|document| document.is_dirty());
+            if programmatic_scroll_needs_layout(document_layout_dirty, virtual_window_changed) {
+                if document_layout_dirty {
+                    // scroll-marker-group / scroll-target-group can restyle
+                    // :target-current from the new offset. Rebuild so paint
+                    // sees those styles, then lay out again.
+                    self.root = crate::dom::to_component_tree();
+                    self.flat_actions.clear();
+                    self.needs_tree_rebuild = true;
+                    crate::dom::with_document_mut(|document| {
+                        let _ = document.take_dirty();
+                        let _ = document.take_precise_dirty();
+                    });
+                }
+                self.needs_layout = true;
+                self.repaint_mode = RepaintMode::Full;
+            }
             self.request_repaint();
         }
         changed
@@ -9336,6 +9369,9 @@ impl ApplicationHandler for App {
                         self.rendering_microtask_checkpoint();
                     }
                 }
+                // Script scrollTop during rAF must land on this frame's paint
+                // offset. Ordinary overflow keeps the existing layout.
+                self.apply_programmatic_scroll_requests();
                 // Advance the virtualizer interest window before presenting.
                 // Doing this after paint permits one blank frame when a fling
                 // crosses the retained overscan boundary.
@@ -10977,6 +11013,13 @@ mod scroll_physics_tests {
         ]);
 
         assert_eq!(estimate_touch_velocity(&samples, now), None);
+    }
+
+    #[test]
+    fn ordinary_programmatic_scroll_reuses_layout() {
+        assert!(!programmatic_scroll_needs_layout(false, false));
+        assert!(programmatic_scroll_needs_layout(true, false));
+        assert!(programmatic_scroll_needs_layout(false, true));
     }
 
     #[test]
