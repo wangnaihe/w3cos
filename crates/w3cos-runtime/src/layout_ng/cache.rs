@@ -957,10 +957,12 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
         spacing_ok(e.top) && spacing_ok(e.right) && spacing_ok(e.bottom) && spacing_ok(e.left)
     };
     let markers_ok = style.custom_properties().as_ref().is_none_or(|props| {
-        props.keys().all(|key| {
-            !key.starts_with("--w3cos-internal")
-                || SIZE_FREE_MARKERS.contains(&key)
-                || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+        super::marker_scan::size_free_markers(props, vwords, false, || {
+            props.keys().all(|key| {
+                !key.starts_with("--w3cos-internal")
+                    || SIZE_FREE_MARKERS.contains(&key)
+                    || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+            })
         })
     });
     let rest = !markers_ok
@@ -1002,11 +1004,13 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     // The table markers carry no percentage block size either.
     let table_markers_ok = table_free
         && style.custom_properties().as_ref().is_none_or(|props| {
-            props.keys().all(|key| {
-                !key.starts_with("--w3cos-internal")
-                    || SIZE_FREE_MARKERS.contains(&key)
-                    || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
-                    || super::table::TABLE_MARKERS.contains(&key)
+            super::marker_scan::size_free_markers(props, vwords, true, || {
+                props.keys().all(|key| {
+                    !key.starts_with("--w3cos-internal")
+                        || SIZE_FREE_MARKERS.contains(&key)
+                        || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+                        || super::table::TABLE_MARKERS.contains(&key)
+                })
             })
         });
     let rest_block = (!markers_ok && !table_markers_ok)
