@@ -19665,17 +19665,23 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                 }
         )
     };
-    let children = std::mem::take(&mut component.children);
-    let mut coalesced: Vec<w3cos_std::Component> = Vec::with_capacity(children.len());
-    for mut fragment in children {
+    // Compact in place: the children buffer is reused instead of moving every
+    // surviving fragment into a freshly allocated Vec. `kept` counts the
+    // fragments already written to `children[..kept]`; every read index is
+    // >= `kept`, so a kept fragment is never overwritten before it is read.
+    let parent_style = &component.style;
+    let children = &mut component.children;
+    let mut kept = 0usize;
+    for read in 0..children.len() {
+        let fragment = &mut children[read];
         if fragment.style.display == w3cos_std::style::Display::None {
             continue;
         }
-        if empty_inline_box_has_no_area(&fragment, &component.style) {
+        if empty_inline_box_has_no_area(fragment, parent_style) {
             continue;
         }
-        if let Some(text) = plain_anonymous_inline_table_text(&fragment) {
-            fragment = text;
+        if let Some(text) = plain_anonymous_inline_table_text(fragment) {
+            *fragment = text;
         }
         loop {
             // The style comparison clones both styles, so it runs only once
@@ -19727,25 +19733,32 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                     );
                 }
             }
-            fragment = child;
+            *fragment = child;
         }
-        let merged = coalesced.last_mut().is_some_and(|previous| {
-            if [&previous.style, &fragment.style].iter().any(|style|
-                style.custom_properties().as_ref().is_some_and(|p|
-                    p.contains_key("--w3cos-internal-generated-quote"))) {
-                return false;
-            }
-            let is_inline_text = |display| {
-                matches!(
-                    display,
-                    w3cos_std::style::Display::Inline
-                        | w3cos_std::style::Display::InlineBlock
-                        | w3cos_std::style::Display::InlineFlex
-                        | w3cos_std::style::Display::InlineTable
-                )
-            };
-            let transparent_text_styles_match =
-                principal_box_can_merge_generated_inline_text(&previous.style)
+        let merged = kept > 0
+            && (read > kept - 1)
+            && 'merge: {
+                let (done, rest) = children.split_at_mut(read);
+                let previous = &mut done[kept - 1];
+                let fragment = &mut rest[0];
+                if [&previous.style, &fragment.style].iter().any(|style| {
+                    style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|p| p.contains_key("--w3cos-internal-generated-quote"))
+                }) {
+                    break 'merge false;
+                }
+                let is_inline_text = |display| {
+                    matches!(
+                        display,
+                        w3cos_std::style::Display::Inline
+                            | w3cos_std::style::Display::InlineBlock
+                            | w3cos_std::style::Display::InlineFlex
+                            | w3cos_std::style::Display::InlineTable
+                    )
+                };
+                let transparent_text_styles_match = principal_box_can_merge_generated_inline_text(&previous.style)
                     && principal_box_can_merge_generated_inline_text(&fragment.style)
                     && previous.style.position == w3cos_std::style::Position::Static
                     && fragment.style.position == w3cos_std::style::Position::Static
@@ -19760,77 +19773,106 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                             == fragment.style.custom_properties().as_ref().and_then(|p| p.get(*key))
                     })
                     && equivalent_text_paint_style(&previous.style, &fragment.style);
-            if !is_inline_text(previous.style.display)
-                || !is_inline_text(fragment.style.display)
-                || (!equivalent_text_style(&previous.style, &fragment.style)
-                    && !transparent_text_styles_match)
-                || !passive_host(&previous.on_click)
-                || !passive_host(&fragment.on_click)
-                || !(principal_box_can_merge_generated_inline_text(&previous.style)
-                    || painted_inline_text_box_can_merge(&previous.style))
-            {
-                return false;
-            }
-            let previous_run = previous.text_source_run().map(str::to_string);
-            let fragment_run = fragment.text_source_run().map(str::to_string);
-            let ComponentKind::Text {
-                content: previous_content,
-            } = &mut previous.kind
-            else {
-                return false;
+                if !is_inline_text(previous.style.display)
+                    || !is_inline_text(fragment.style.display)
+                    || (!equivalent_text_style(&previous.style, &fragment.style)
+                        && !transparent_text_styles_match)
+                    || !passive_host(&previous.on_click)
+                    || !passive_host(&fragment.on_click)
+                    || !(principal_box_can_merge_generated_inline_text(&previous.style)
+                        || painted_inline_text_box_can_merge(&previous.style))
+                {
+                    break 'merge false;
+                }
+                let previous_run = previous.text_source_run().map(str::to_string);
+                let fragment_run = fragment.text_source_run().map(str::to_string);
+                let ComponentKind::Text {
+                    content: previous_content,
+                } = &mut previous.kind
+                else {
+                    break 'merge false;
+                };
+                let ComponentKind::Text { content } = &mut fragment.kind else {
+                    break 'merge false;
+                };
+                let previous_len = previous_content.len();
+                let mut owner_ranges =
+                    w3cos_std::inline_text::cssom_owner_ranges(previous_content, &previous.style);
+                owner_ranges.extend(
+                    w3cos_std::inline_text::cssom_owner_ranges(content, &fragment.style)
+                        .into_iter()
+                        .map(|(owner, start, end)| {
+                            (owner, previous_len + start, previous_len + end)
+                        }),
+                );
+                let mut ends = Vec::new();
+                let mut previous_source = None;
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
+                    &mut ends,
+                    0,
+                    previous_content,
+                    &previous.style,
+                    previous_run.as_deref(),
+                    &mut previous_source,
+                );
+                // A bidi segment boundary is a used glyph origin even when both
+                // segments came from the same authored text node. Source identity
+                // must not erase that boundary while sharing visual text storage.
+                let bidi_level = |style: &w3cos_std::Style| {
+                    style
+                        .custom_properties()
+                        .as_ref()
+                        .and_then(|properties| {
+                            properties.get("--w3cos-internal-bidi-resolved-level")
+                        })
+                        .and_then(|value| value.parse::<u8>().ok())
+                };
+                if bidi_level(&previous.style).map(|level| level % 2)
+                    != bidi_level(&fragment.style).map(|level| level % 2)
+                {
+                    previous_source = None;
+                }
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
+                    &mut ends,
+                    previous_content.len(),
+                    content,
+                    &fragment.style,
+                    fragment_run.as_deref(),
+                    &mut previous_source,
+                );
+                previous_content.push_str(content);
+                w3cos_std::inline_text::set_fragment_ends(
+                    &mut previous.style,
+                    previous_content,
+                    &ends,
+                );
+                if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style)
+                    .is_some()
+                    || previous_run != fragment_run
+                {
+                    previous.source_run = None;
+                }
+                w3cos_std::inline_text::set_cssom_owner_ranges(
+                    &mut previous.style,
+                    previous_content,
+                    &owner_ranges,
+                );
+                // hanging-punctuation: last concerns the paragraph's final
+                // character, which now comes from this fragment.
+                previous
+                    .style
+                    .set_hanging_punctuation_last(fragment.style.hanging_punctuation_last());
+                previous.on_click = w3cos_std::EventAction::None;
+                true
             };
-            let ComponentKind::Text { content } = &mut fragment.kind else {
-                return false;
-            };
-            let previous_len = previous_content.len();
-            let mut owner_ranges = w3cos_std::inline_text::cssom_owner_ranges(
-                previous_content,
-                &previous.style,
-            );
-            owner_ranges.extend(
-                w3cos_std::inline_text::cssom_owner_ranges(content, &fragment.style)
-                    .into_iter()
-                    .map(|(owner, start, end)| {
-                        (owner, previous_len + start, previous_len + end)
-                    }),
-            );
-            let mut ends = Vec::new();
-            let mut previous_source = None;
-            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, 0, previous_content, &previous.style, previous_run.as_deref(), &mut previous_source);
-            // A bidi segment boundary is a used glyph origin even when both
-            // segments came from the same authored text node. Source identity
-            // must not erase that boundary while sharing visual text storage.
-            let bidi_level = |style: &w3cos_std::Style| style.custom_properties().as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-bidi-resolved-level"))
-                .and_then(|value| value.parse::<u8>().ok());
-            if bidi_level(&previous.style).map(|level| level % 2)
-                != bidi_level(&fragment.style).map(|level| level % 2) {
-                previous_source = None;
-            }
-            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, previous_content.len(), content, &fragment.style, fragment_run.as_deref(), &mut previous_source);
-            previous_content.push_str(content);
-            w3cos_std::inline_text::set_fragment_ends(&mut previous.style, previous_content, &ends);
-            if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style).is_some()
-                || previous_run != fragment_run
-            {
-                previous.source_run = None;
-            }
-            w3cos_std::inline_text::set_cssom_owner_ranges(
-                &mut previous.style,
-                previous_content,
-                &owner_ranges,
-            );
-            // hanging-punctuation: last concerns the paragraph's final
-            // character, which now comes from this fragment.
-            previous.style.set_hanging_punctuation_last(fragment.style.hanging_punctuation_last());
-            previous.on_click = w3cos_std::EventAction::None;
-            true
-        });
         if !merged {
-            coalesced.push(fragment);
+            if read != kept {
+                children.swap(read, kept);
+            }
+            kept += 1;
         }
     }
-    component.children = coalesced;
+    children.truncate(kept);
 }
 
 fn relative_border_width_px(value: &str, style: &w3cos_std::style::Style) -> Option<f32> {
