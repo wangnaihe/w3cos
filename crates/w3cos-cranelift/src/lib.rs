@@ -287,6 +287,13 @@ helper!(h_load_binding, |f, dst, slot, _c, _d| {
         Slot::Capture(AotCapture::Number(cell)) => {
             cell.get().map_or(Value::Undefined, Value::Number)
         }
+        Slot::Capture(AotCapture::ConstCell(cell)) => {
+            let binding = cell.borrow();
+            if !binding.1 {
+                return Err(intrinsics::reference_error("binding is not initialized"));
+            }
+            binding.0.clone()
+        }
         Slot::Missing(binding) => {
             return Err(intrinsics::reference_error(&format!(
                 "binding {binding} is not defined"
@@ -313,6 +320,9 @@ helper!(h_store_binding, |f, slot, src, _c, _d| {
             setter.call_slice(Value::Undefined, std::slice::from_ref(&value));
         }
         Slot::Capture(AotCapture::Number(cell)) => cell.set(Some(value.to_number())),
+        Slot::Capture(AotCapture::ConstCell(_)) => {
+            return Err(intrinsics::type_error("captured binding is immutable"));
+        }
         Slot::Missing(binding) => {
             return Err(intrinsics::reference_error(&format!(
                 "binding {binding} is not defined"

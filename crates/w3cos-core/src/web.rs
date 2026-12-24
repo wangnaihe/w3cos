@@ -294,7 +294,9 @@ fn make_blob(bytes: Vec<u8>, type_name: String, prototype: Value) -> Value {
     let state_for_text = state.clone();
     value.set_property(
         "text",
-        Value::function(move |_, _| Value::string(&String::from_utf8_lossy(&state_for_text.bytes))),
+        Value::function(move |_, _| {
+            Value::from(String::from_utf8_lossy(&state_for_text.bytes).into_owned())
+        }),
     );
     let state_for_buffer = state.clone();
     value.set_property(
@@ -1567,7 +1569,7 @@ fn clone_value(value: &Value, clones: &mut HashMap<usize, Value>) -> Value {
     match value {
         _ if value.as_array().is_some() => {
             let items = value.as_array().expect("array");
-            let children = items.borrow().clone();
+            let children = items.borrow().to_vec();
             let cloned = Value::array(
                 (0..children.len())
                     .map(|_| crate::value::array_hole())
@@ -2571,16 +2573,8 @@ pub fn url_search_params_new(args: Vec<Value>) -> Value {
                 if let Some(entry) = pair.as_array() {
                     let entry = entry.borrow();
                     (
-                        entry
-                            .first()
-                            .cloned()
-                            .unwrap_or(Value::Undefined)
-                            .to_js_string(),
-                        entry
-                            .get(1)
-                            .cloned()
-                            .unwrap_or(Value::Undefined)
-                            .to_js_string(),
+                        entry.first().unwrap_or(Value::Undefined).to_js_string(),
+                        entry.get(1).unwrap_or(Value::Undefined).to_js_string(),
                     )
                 } else {
                     (pair.to_js_string(), String::new())

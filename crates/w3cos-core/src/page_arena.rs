@@ -30,12 +30,75 @@
 
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::rc::Rc;
 
 const CHUNK: usize = 4096;
+const STRING_CHUNK_INIT: usize = 16 * 1024;
+const STRING_CHUNK_MAX: usize = 64 * 1024;
+const STRING_HASH_INIT: usize = 512;
+
+/// Compact 8-byte intern-table slot stored inside [`PageArena::slots`].
+///
+/// Normal bump-chunk strings pack `(chunk_idx: u16, offset: u24, len: u24)`
+/// into one `u64` (half the size of `(ptr, len)`). Strings longer than 16 MiB
+/// or past 65,534 chunks spill to `PageArena::large_slots` with
+/// `chunk_idx == u16::MAX`.
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+struct StringSlot(u64);
+
+const _: () = assert!(std::mem::size_of::<StringSlot>() == 8);
+
+impl StringSlot {
+    const EMPTY: Self = Self(0);
+    const LARGE_CHUNK_TAG: u64 = u16::MAX as u64;
+    const FIELD_MASK: u64 = 0x00FF_FFFF;
+
+    #[inline]
+    fn inline(chunk_idx: usize, offset: usize, len: usize) -> Self {
+        debug_assert!(chunk_idx < u16::MAX as usize);
+        debug_assert!(offset <= Self::FIELD_MASK as usize);
+        debug_assert!(len <= Self::FIELD_MASK as usize);
+        Self(((chunk_idx as u64) << 48) | ((offset as u64) << 24) | (len as u64))
+    }
+
+    #[inline]
+    fn large(large_idx: usize) -> Self {
+        debug_assert!(large_idx <= u32::MAX as usize);
+        Self((Self::LARGE_CHUNK_TAG << 48) | (large_idx as u64))
+    }
+
+    #[inline]
+    fn resolve(self, chunks: &[Vec<u8>], large_slots: &[(*const u8, u32)]) -> (*const u8, u32) {
+        if self.0 == 0 {
+            return ("".as_ptr(), 0);
+        }
+        let chunk_tag = self.0 >> 48;
+        if chunk_tag == Self::LARGE_CHUNK_TAG {
+            return large_slots[(self.0 & 0xFFFF_FFFF) as usize];
+        }
+        let offset = ((self.0 >> 24) & Self::FIELD_MASK) as usize;
+        let len = (self.0 & Self::FIELD_MASK) as u32;
+        // Safety: `offset..offset+len` was written into `chunks[chunk_tag]`.
+        let ptr = unsafe { chunks[chunk_tag as usize].as_ptr().add(offset) };
+        (ptr, len)
+    }
+
+    #[inline]
+    fn len(self, large_slots: &[(*const u8, u32)]) -> usize {
+        if self.0 == 0 {
+            return 0;
+        }
+        if (self.0 >> 48) == Self::LARGE_CHUNK_TAG {
+            large_slots[(self.0 & 0xFFFF_FFFF) as usize].1 as usize
+        } else {
+            (self.0 & Self::FIELD_MASK) as usize
+        }
+    }
+}
 
 /// Interned page-local string. `Clone` is a handle copy, not `Rc::clone`.
 #[derive(Clone, Copy)]
@@ -71,7 +134,7 @@ impl PageString {
 const INDEX_BITS: u32 = 24;
 const INDEX_MASK: u32 = (1 << INDEX_BITS) - 1;
 /// A saturated strong count pins the slot until [`reset`].
-const PINNED: u32 = u32::MAX;
+const PINNED: u32 = 0x3FFF;
 
 #[inline]
 fn encode_handle(idx: usize, generation: u32) -> u32 {
@@ -93,23 +156,117 @@ fn decode_handle(handle: u32) -> Option<(usize, u32)> {
 /// Fields are `Cell`s: the count fast path ([`retain`] / [`release`])
 /// updates them through the published [`FAST`] pointer without borrowing
 /// the arena, so they must tolerate shared access.
+const META_INIT_BIT: u32 = 1 << 31;
+const META_BORROW_SHIFT: u32 = 26;
+const META_BORROW_MASK: u32 = 0x1F << META_BORROW_SHIFT;
+const META_BORROW_MUT: u32 = 0x1F;
+const META_STRONG_SHIFT: u32 = 12;
+const META_STRONG_MASK: u32 = PINNED << META_STRONG_SHIFT;
+const META_GEN_MASK: u32 = 0x0FFF;
+
+/// Packed 4-byte slot metadata: bit 31 = init, bits 26..30 = 5-bit RefCell-like
+/// borrow state (0 = unborrowed, 1..=30 = shared, 31 = mut), bits 12..25 = 14-bit
+/// strong refcount (PINNED = 0x3FFF saturates until reset), bits 0..11 = 12-bit generation.
 #[derive(Default)]
 struct SlotMeta {
-    /// Strong references: `Value` handles plus resolved `JsObjectRef` /
-    /// `JsArrayRef` / `JsFunction` handles. Weak references do not count.
-    strong: Cell<u32>,
-    /// Bumped when the strong count reaches zero. Weak references store the
-    /// full value; handles store its low byte.
-    generation: Cell<u32>,
-    /// The payload is initialized (live, or dead but not yet dropped).
-    init: Cell<bool>,
+    packed: Cell<u32>,
 }
 
+const _: () = assert!(std::mem::size_of::<SlotMeta>() == 4);
+
 impl SlotMeta {
+    #[inline(always)]
+    fn strong(&self) -> u32 {
+        (self.packed.get() >> META_STRONG_SHIFT) & PINNED
+    }
+
+    #[inline(always)]
+    fn set_strong(&self, strong: u32) {
+        debug_assert!(strong <= PINNED);
+        let cur = self.packed.get();
+        self.packed
+            .set((cur & !META_STRONG_MASK) | ((strong & PINNED) << META_STRONG_SHIFT));
+    }
+
     /// Live (counted) and its generation byte matches the handle's.
     #[inline(always)]
     fn is_live(&self, generation_byte: u32) -> bool {
-        self.strong.get() > 0 && (self.generation.get() & 0xFF) == generation_byte
+        let cur = self.packed.get();
+        (cur & META_STRONG_MASK) != 0 && (cur & 0xFF) == generation_byte
+    }
+
+    #[inline(always)]
+    fn generation(&self) -> u32 {
+        self.packed.get() & META_GEN_MASK
+    }
+
+    #[inline(always)]
+    fn is_init(&self) -> bool {
+        self.packed.get() & META_INIT_BIT != 0
+    }
+
+    #[inline(always)]
+    fn set_init(&self, init: bool) {
+        let cur = self.packed.get();
+        self.packed.set(if init {
+            cur | META_INIT_BIT
+        } else {
+            cur & !META_INIT_BIT
+        });
+    }
+
+    #[inline(always)]
+    fn bump_generation(&self) {
+        let cur = self.packed.get();
+        let next_gen = cur.wrapping_add(1) & META_GEN_MASK;
+        self.packed
+            .set((cur & !(META_GEN_MASK | META_BORROW_MASK)) | next_gen);
+    }
+
+    #[inline(always)]
+    fn borrow_state(&self) -> u32 {
+        (self.packed.get() >> META_BORROW_SHIFT) & META_BORROW_MUT
+    }
+
+    #[inline(always)]
+    fn set_borrow_state(&self, state: u32) {
+        let cur = self.packed.get();
+        self.packed
+            .set((cur & !META_BORROW_MASK) | ((state & META_BORROW_MUT) << META_BORROW_SHIFT));
+    }
+
+    #[inline(always)]
+    fn try_borrow_shared(&self) -> bool {
+        let b = self.borrow_state();
+        if b < META_BORROW_MUT - 1 {
+            self.set_borrow_state(b + 1);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn release_borrow_shared(&self) {
+        let b = self.borrow_state();
+        debug_assert!(b > 0 && b < META_BORROW_MUT);
+        self.set_borrow_state(b - 1);
+    }
+
+    #[inline(always)]
+    fn try_borrow_mut(&self) -> bool {
+        if self.borrow_state() == 0 {
+            self.set_borrow_state(META_BORROW_MUT);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(always)]
+    fn release_borrow_mut(&self) {
+        debug_assert_eq!(self.borrow_state(), META_BORROW_MUT);
+        self.set_borrow_state(0);
     }
 }
 
@@ -174,7 +331,15 @@ thread_local! {
 /// - `FunctionData` = 64 → 64 slots / 4K chunk (compact PropertyMap, `Cell` accessors)
 struct SizeClassSlab<T> {
     kind: SlotKind,
-    chunks: Vec<Box<[UnsafeCell<MaybeUninit<T>>]>>,
+    /// Fixed-size 4 KiB payload chunks; an entry becomes `None` when all of
+    /// its slots have been dropped and finished, returning the chunk to the
+    /// allocator instead of retaining peak-spike slab memory forever.
+    chunks: Vec<Option<Box<[UnsafeCell<MaybeUninit<T>>]>>>,
+    /// Count of initialized (or mid-drop) slots per chunk.
+    chunk_live: Vec<u16>,
+    /// Indices of freed chunks available for reuse once `free` drains.
+    free_chunks: Vec<u32>,
+    live_chunks: usize,
     meta: Vec<SlotMeta>,
     free: Vec<u32>,
     live: usize,
@@ -194,6 +359,9 @@ impl<T> SizeClassSlab<T> {
         let slab = Self {
             kind,
             chunks: Vec::new(),
+            chunk_live: Vec::new(),
+            free_chunks: Vec::new(),
+            live_chunks: 0,
             meta: Vec::new(),
             free: Vec::new(),
             live: 0,
@@ -234,36 +402,75 @@ impl<T> SizeClassSlab<T> {
     #[inline]
     fn slot_ptr(&self, idx: usize) -> *mut T {
         let slots = Self::slots_per_chunk();
-        self.chunks[idx / slots][idx % slots].get().cast::<T>()
+        self.chunks[idx / slots].as_ref().expect("live slab chunk")[idx % slots]
+            .get()
+            .cast::<T>()
     }
 
     /// Store `value` with one strong count. `Err` when the handle space is
     /// exhausted; the caller then falls back to a host `Rc`.
     #[inline]
     fn alloc(&mut self, value: T) -> Result<u32, T> {
-        let idx = match self.free.pop() {
-            Some(idx) => idx as usize,
-            None => {
-                let idx = self.meta.len();
-                if idx >= INDEX_MASK as usize {
-                    return Err(value);
+        let slots = Self::slots_per_chunk();
+        let idx = loop {
+            if let Some(idx) = self.free.pop() {
+                let idx = idx as usize;
+                if self.chunks[idx / slots].is_some() {
+                    break idx;
                 }
-                if idx / Self::slots_per_chunk() == self.chunks.len() {
-                    self.chunks.push(Self::new_chunk());
-                }
-                self.meta.push(SlotMeta::default());
-                self.publish();
-                idx
+                // Stale free-list entry from a reclaimed chunk; skip it.
+                continue;
             }
+            if let Some(ci) = self.free_chunks.pop() {
+                let ci = ci as usize;
+                debug_assert!(self.chunks[ci].is_none());
+                self.chunks[ci] = Some(Self::new_chunk());
+                self.live_chunks += 1;
+                let base = ci * slots;
+                let end = (base + slots).min(self.meta.len());
+                // `self.free` is empty, so no stale entries for `ci` remain.
+                if end > base + 1 {
+                    let count = end - (base + 1);
+                    if self.free.capacity() < count {
+                        self.free.reserve_exact(count - self.free.len());
+                    }
+                    for slot_idx in (base + 1)..end {
+                        self.free.push(slot_idx as u32);
+                    }
+                }
+                break base;
+            }
+            let idx = self.meta.len();
+            if idx >= INDEX_MASK as usize {
+                return Err(value);
+            }
+            let ci = idx / slots;
+            if ci == self.chunks.len() {
+                self.chunks.push(Some(Self::new_chunk()));
+                self.chunk_live.push(0);
+                self.live_chunks += 1;
+            } else if self.chunks[ci].is_none() {
+                self.chunks[ci] = Some(Self::new_chunk());
+                self.live_chunks += 1;
+            }
+            if self.meta.len() == self.meta.capacity() {
+                let cap = self.meta.capacity();
+                let extra = (cap >> 2).max(slots * 4);
+                self.meta.reserve_exact(extra);
+            }
+            self.meta.push(SlotMeta::default());
+            self.publish();
+            break idx;
         };
         // Safety: `idx` is a free slot (never written, or dropped by
         // `begin_drop` and returned by `finish_drop`).
         unsafe { self.slot_ptr(idx).write(value) };
         let meta = &self.meta[idx];
-        meta.strong.set(1);
-        meta.init.set(true);
+        meta.set_strong(1);
+        meta.set_init(true);
         self.live += 1;
-        Ok(encode_handle(idx, meta.generation.get()))
+        self.chunk_live[idx / slots] += 1;
+        Ok(encode_handle(idx, meta.generation()))
     }
 
     /// Slot index of a live handle whose generation byte matches.
@@ -282,12 +489,12 @@ impl<T> SizeClassSlab<T> {
 
     fn generation(&self, handle: u32) -> Option<u32> {
         self.live_index(handle)
-            .map(|idx| self.meta[idx].generation.get())
+            .map(|idx| self.meta[idx].generation())
     }
 
     fn upgrade(&self, handle: u32, generation: u32) -> Option<*const T> {
         let idx = self.live_index(handle)?;
-        (self.meta[idx].generation.get() == generation).then(|| self.slot_ptr(idx) as *const T)
+        (self.meta[idx].generation() == generation).then(|| self.slot_ptr(idx) as *const T)
     }
 
     #[inline]
@@ -296,9 +503,9 @@ impl<T> SizeClassSlab<T> {
             return false;
         };
         let meta = &self.meta[idx];
-        let strong = meta.strong.get();
+        let strong = meta.strong();
         if strong != PINNED {
-            meta.strong.set(strong + 1);
+            meta.set_strong(strong + 1);
         }
         true
     }
@@ -310,15 +517,15 @@ impl<T> SizeClassSlab<T> {
     fn release(&mut self, handle: u32) -> Option<usize> {
         let idx = self.live_index(handle)?;
         let meta = &self.meta[idx];
-        let strong = meta.strong.get();
+        let strong = meta.strong();
         if strong == PINNED {
             return None;
         }
-        meta.strong.set(strong - 1);
+        meta.set_strong(strong - 1);
         if strong > 1 {
             return None;
         }
-        meta.generation.set(meta.generation.get().wrapping_add(1));
+        meta.bump_generation();
         self.live -= 1;
         Some(idx)
     }
@@ -327,18 +534,42 @@ impl<T> SizeClassSlab<T> {
     /// slot is not reusable until [`Self::finish_drop`].
     fn begin_drop(&mut self, idx: usize) -> Option<*mut T> {
         let meta = self.meta.get(idx)?;
-        if meta.strong.get() != 0 || !meta.init.get() {
+        if meta.strong() != 0 || !meta.is_init() {
             return None;
         }
-        meta.init.set(false);
+        meta.set_init(false);
         Some(self.slot_ptr(idx))
     }
 
     fn finish_drop(&mut self, idx: usize) {
         if let Some(meta) = self.meta.get(idx)
-            && meta.strong.get() == 0
-            && !meta.init.get()
+            && meta.strong() == 0
+            && !meta.is_init()
         {
+            let slots = Self::slots_per_chunk();
+            let ci = idx / slots;
+            if let Some(count) = self.chunk_live.get_mut(ci) {
+                *count = count.saturating_sub(1);
+                if *count == 0 && self.chunks[ci].is_some() {
+                    self.chunks[ci] = None;
+                    self.live_chunks = self.live_chunks.saturating_sub(1);
+                    self.free_chunks.push(ci as u32);
+                    // Periodically strip stale free-list entries belonging to
+                    // reclaimed chunks so `free` cannot retain unbounded memory.
+                    let live_cap = self.live_chunks.saturating_mul(slots);
+                    if self.free.len() > 1024 && self.free.len() > live_cap.saturating_mul(2) {
+                        self.free
+                            .retain(|&slot_idx| self.chunks[slot_idx as usize / slots].is_some());
+                        self.free.shrink_to_fit();
+                    }
+                    return;
+                }
+            }
+            if self.free.len() == self.free.capacity() {
+                let cap = self.free.capacity();
+                let extra = (cap >> 2).max(64);
+                self.free.reserve_exact(extra);
+            }
             self.free.push(idx as u32);
         }
     }
@@ -349,8 +580,7 @@ impl<T> SizeClassSlab<T> {
     }
 
     fn reserved_bytes(&self) -> usize {
-        self.chunks
-            .len()
+        self.live_chunks
             .saturating_mul(Self::slots_per_chunk())
             .saturating_mul(std::mem::size_of::<T>())
     }
@@ -361,16 +591,19 @@ impl<T> SizeClassSlab<T> {
     fn clear(&mut self) {
         self.unpublish();
         for idx in 0..self.meta.len() {
-            if !self.meta[idx].init.get() {
+            if !self.meta[idx].is_init() {
                 continue;
             }
-            self.meta[idx].init.set(false);
+            self.meta[idx].set_init(false);
             // Safety: `init` slots hold a value written by `alloc` and not
             // yet dropped.
             unsafe { std::ptr::drop_in_place(self.slot_ptr(idx)) };
         }
         self.meta.clear();
         self.free.clear();
+        self.free_chunks.clear();
+        self.chunk_live.clear();
+        self.live_chunks = 0;
         self.live = 0;
         self.chunks.clear();
         self.chunks.shrink_to_fit();
@@ -394,14 +627,14 @@ pub(crate) enum SlotKind {
 
 /// Slabs detached by [`reset`]; dropping it drops the old page's payloads.
 struct RetiredSlabs {
-    _objects: SizeClassSlab<RefCell<crate::JsObject>>,
-    _arrays: SizeClassSlab<RefCell<crate::value::ArrayStorage>>,
+    _objects: SizeClassSlab<UnsafeCell<crate::JsObject>>,
+    _arrays: SizeClassSlab<UnsafeCell<crate::value::ArrayStorage>>,
     _functions: SizeClassSlab<crate::value::FunctionData>,
 }
 
 enum DropPtr {
-    Object(*mut RefCell<crate::JsObject>),
-    Array(*mut RefCell<crate::value::ArrayStorage>),
+    Object(*mut UnsafeCell<crate::JsObject>),
+    Array(*mut UnsafeCell<crate::value::ArrayStorage>),
     Function(*mut crate::value::FunctionData),
 }
 
@@ -421,16 +654,17 @@ impl DropPtr {
 struct PageArena {
     epoch: u32,
     chunks: Vec<Vec<u8>>,
-    current: Vec<u8>,
+    /// Spill table for rare strings >= 16 MiB or past 65,534 chunks.
+    large_slots: Vec<(*const u8, u32)>,
     /// 1-based intern slots; index 0 is unused so handle `0` is never valid.
-    slots: Vec<PageString>,
+    slots: Vec<StringSlot>,
     /// Open-addressed intern lookup. `0` is empty; otherwise a 1-based handle.
     hash_slots: Vec<u32>,
     hash_mask: usize,
     hash_len: usize,
     allocated: usize,
-    objects: SizeClassSlab<RefCell<crate::JsObject>>,
-    arrays: SizeClassSlab<RefCell<crate::value::ArrayStorage>>,
+    objects: SizeClassSlab<UnsafeCell<crate::JsObject>>,
+    arrays: SizeClassSlab<UnsafeCell<crate::value::ArrayStorage>>,
     functions: SizeClassSlab<crate::value::FunctionData>,
 }
 
@@ -439,20 +673,10 @@ impl PageArena {
         Self {
             epoch: 1,
             chunks: Vec::new(),
-            current: Vec::with_capacity(1 << 20),
-            slots: {
-                let mut slots = Vec::with_capacity(32768);
-                slots.push(PageString {
-                    handle: 0,
-                    epoch: 0,
-                    ptr: std::ptr::null(),
-                    len: 0,
-                    _thread: PhantomData,
-                });
-                slots
-            },
-            hash_slots: vec![0; 32768],
-            hash_mask: 32767,
+            large_slots: Vec::new(),
+            slots: vec![StringSlot::EMPTY],
+            hash_slots: Vec::new(),
+            hash_mask: 0,
             hash_len: 0,
             allocated: 0,
             objects: SizeClassSlab::new(SlotKind::Object),
@@ -461,26 +685,38 @@ impl PageArena {
         }
     }
 
+    #[inline]
+    fn slot_str(&self, slot: StringSlot) -> &str {
+        let (ptr, len) = slot.resolve(&self.chunks, &self.large_slots);
+        // Safety: `slot` points into `self`'s active bump chunks.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize)) }
+    }
+
     fn intern(&mut self, s: &str) -> PageString {
         let hash = hash_str(s);
         if let Some(existing) = self.hash_find(hash, s) {
             return existing;
         }
-        if self.hash_slots.is_empty() || (self.hash_len + 1) * 10 >= self.hash_slots.len() * 7 {
+        if self.hash_slots.is_empty() || (self.hash_len + 1) * 10 >= self.hash_slots.len() * 8 {
             self.hash_grow();
         }
-        let ptr = self.alloc_bytes(s.as_bytes());
+        let (slot, ptr) = self.alloc_bytes(s.as_bytes());
         let handle = self.slots.len() as u32;
-        let interned = PageString {
+        let len = s.len() as u32;
+        if self.slots.len() == self.slots.capacity() {
+            let cap = self.slots.capacity();
+            let extra = if cap < 64 { 64 } else { cap >> 1 };
+            self.slots.reserve_exact(extra);
+        }
+        self.slots.push(slot);
+        self.hash_insert(hash, handle);
+        PageString {
             handle,
             epoch: self.epoch,
             ptr,
-            len: s.len() as u32,
+            len,
             _thread: PhantomData,
-        };
-        self.slots.push(interned);
-        self.hash_insert(hash, handle);
-        interned
+        }
     }
 
     fn hash_find(&self, hash: u64, s: &str) -> Option<PageString> {
@@ -494,8 +730,20 @@ impl PageArena {
                 return None;
             }
             let slot = self.slots[handle as usize];
-            if slot.len as usize == s.len() && slot.as_str() == s {
-                return Some(slot);
+            let (ptr, len) = slot.resolve(&self.chunks, &self.large_slots);
+            // Safety: `slot` belongs to `self`'s active bump chunks.
+            if len as usize == s.len()
+                && unsafe {
+                    std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize))
+                } == s
+            {
+                return Some(PageString {
+                    handle,
+                    epoch: self.epoch,
+                    ptr,
+                    len,
+                    _thread: PhantomData,
+                });
             }
             index = (index + 1) & self.hash_mask;
         }
@@ -515,7 +763,11 @@ impl PageArena {
     }
 
     fn hash_grow(&mut self) {
-        let next = (self.hash_slots.len().max(1024)) * 2;
+        let next = if self.hash_slots.is_empty() {
+            STRING_HASH_INIT
+        } else {
+            self.hash_slots.len() * 2
+        };
         let old = std::mem::replace(&mut self.hash_slots, vec![0; next]);
         self.hash_mask = next - 1;
         self.hash_len = 0;
@@ -527,34 +779,49 @@ impl PageArena {
                 continue;
             }
             let slot = self.slots[handle as usize];
-            let hash = hash_str(slot.as_str());
+            let hash = hash_str(self.slot_str(slot));
             self.hash_insert(hash, handle);
         }
     }
 
-    fn alloc_bytes(&mut self, bytes: &[u8]) -> *const u8 {
+    fn alloc_bytes(&mut self, bytes: &[u8]) -> (StringSlot, *const u8) {
         if bytes.is_empty() {
-            return "".as_ptr();
+            return (StringSlot::EMPTY, "".as_ptr());
         }
-        let remaining = self.current.capacity().saturating_sub(self.current.len());
-        if remaining < bytes.len() {
-            let cap = self
-                .current
-                .capacity()
-                .max(CHUNK)
-                .saturating_mul(2)
-                .max(bytes.len());
-            let old = std::mem::replace(&mut self.current, Vec::with_capacity(cap));
-            if !old.is_empty() {
-                self.chunks.push(old);
-            }
+        let need_new = self
+            .chunks
+            .last()
+            .is_none_or(|cur| cur.capacity().saturating_sub(cur.len()) < bytes.len());
+        if need_new {
+            let cap = match self.chunks.last() {
+                None => STRING_CHUNK_INIT.max(bytes.len()),
+                Some(cur) => cur
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(STRING_CHUNK_MAX)
+                    .max(bytes.len()),
+            };
+            self.chunks.push(Vec::with_capacity(cap));
         }
-        let start = self.current.len();
-        self.current.extend_from_slice(bytes);
+        let chunk_idx = self.chunks.len() - 1;
+        let cur = self.chunks.last_mut().expect("chunk just ensured");
+        let start = cur.len();
+        cur.extend_from_slice(bytes);
         self.allocated = self.allocated.saturating_add(bytes.len());
-        // Safety: `current` is never reallocated after bytes are handed out;
-        // a too-small chunk is retired into `chunks` instead of growing.
-        unsafe { self.current.as_ptr().add(start) }
+        // Safety: chunks are never reallocated after bytes are handed out;
+        // a too-small chunk is left intact and a new chunk is appended.
+        let ptr = unsafe { cur.as_ptr().add(start) };
+        let slot = if chunk_idx < u16::MAX as usize
+            && start <= StringSlot::FIELD_MASK as usize
+            && bytes.len() <= StringSlot::FIELD_MASK as usize
+        {
+            StringSlot::inline(chunk_idx, start, bytes.len())
+        } else {
+            let large_idx = self.large_slots.len();
+            self.large_slots.push((ptr, bytes.len() as u32));
+            StringSlot::large(large_idx)
+        };
+        (slot, ptr)
     }
 
     fn reset(&mut self) -> RetiredSlabs {
@@ -564,16 +831,11 @@ impl PageArena {
         }
         self.chunks.clear();
         self.chunks.shrink_to_fit();
-        self.current = Vec::new();
-        self.slots.clear();
-        self.slots.push(PageString {
-            handle: 0,
-            epoch: 0,
-            ptr: std::ptr::null(),
-            len: 0,
-            _thread: PhantomData,
-        });
-        self.hash_slots.fill(0);
+        self.large_slots.clear();
+        self.large_slots.shrink_to_fit();
+        self.slots = vec![StringSlot::EMPTY];
+        self.hash_slots = Vec::new();
+        self.hash_mask = 0;
         self.hash_len = 0;
         self.allocated = 0;
         RetiredSlabs {
@@ -588,8 +850,8 @@ impl PageArena {
 
     fn alloc_object(&mut self, object: crate::JsObject) -> Result<u32, crate::JsObject> {
         self.objects
-            .alloc(RefCell::new(object))
-            .map_err(RefCell::into_inner)
+            .alloc(UnsafeCell::new(object))
+            .map_err(UnsafeCell::into_inner)
     }
 
     /// Resolve a live handle and take one strong count for the returned ref.
@@ -622,8 +884,8 @@ impl PageArena {
         array: crate::value::ArrayStorage,
     ) -> Result<u32, crate::value::ArrayStorage> {
         self.arrays
-            .alloc(RefCell::new(array))
-            .map_err(RefCell::into_inner)
+            .alloc(UnsafeCell::new(array))
+            .map_err(UnsafeCell::into_inner)
     }
 
     fn get_array(&mut self, handle: u32) -> Option<crate::value::JsArrayRef> {
@@ -725,7 +987,7 @@ impl PageArena {
 
     #[cfg(test)]
     fn strong_count(&self, kind: SlotKind, handle: u32) -> Option<u32> {
-        let meta = |slab_meta: &[SlotMeta], idx: usize| slab_meta[idx].strong.get();
+        let meta = |slab_meta: &[SlotMeta], idx: usize| slab_meta[idx].strong();
         match kind {
             SlotKind::Object => self
                 .objects
@@ -814,10 +1076,14 @@ pub(crate) fn get(handle: u32) -> Option<PageString> {
     ARENA.with(|arena| {
         let arena = arena.borrow();
         let slot = arena.slots.get(handle as usize).copied()?;
-        if slot.handle != handle || slot.epoch != arena.epoch {
-            return None;
-        }
-        Some(slot)
+        let (ptr, len) = slot.resolve(&arena.chunks, &arena.large_slots);
+        Some(PageString {
+            handle,
+            epoch: arena.epoch,
+            ptr,
+            len,
+            _thread: PhantomData,
+        })
     })
 }
 
@@ -912,9 +1178,10 @@ pub fn string_stats() -> PageStringStats {
             ..PageStringStats::default()
         };
         for slot in arena.slots.iter().skip(1) {
-            if slot.len as usize >= LARGE_STRING_BYTES {
+            let len = slot.len(&arena.large_slots);
+            if len >= LARGE_STRING_BYTES {
                 stats.large_strings += 1;
-                stats.large_bytes += slot.len as usize;
+                stats.large_bytes += len;
             }
         }
         stats.reserved_bytes = arena
@@ -922,8 +1189,8 @@ pub fn string_stats() -> PageStringStats {
             .iter()
             .map(Vec::capacity)
             .sum::<usize>()
-            .saturating_add(arena.current.capacity())
-            .saturating_add(arena.slots.capacity() * std::mem::size_of::<PageString>())
+            .saturating_add(arena.slots.capacity() * std::mem::size_of::<StringSlot>())
+            .saturating_add(arena.large_slots.capacity() * std::mem::size_of::<(*const u8, u32)>())
             .saturating_add(arena.hash_slots.capacity() * std::mem::size_of::<u32>());
         stats
     })
@@ -949,9 +1216,9 @@ pub(crate) fn retain(kind: SlotKind, handle: u32) {
     RC_OPS.with(|ops| ops[0].set(ops[0].get() + 1));
     let fast = FAST.try_with(|fast| match fast[kind as usize].live(handle) {
         Some(meta) => {
-            let strong = meta.strong.get();
+            let strong = meta.strong();
             if strong != PINNED {
-                meta.strong.set(strong + 1);
+                meta.set_strong(strong + 1);
             }
             true
         }
@@ -985,9 +1252,9 @@ pub(crate) fn release(kind: SlotKind, handle: u32) {
     // slow path under the arena borrow.
     let fast = FAST.try_with(|fast| match fast[kind as usize].live(handle) {
         Some(meta) => {
-            let strong = meta.strong.get();
+            let strong = meta.strong();
             if strong > 1 && strong != PINNED {
-                meta.strong.set(strong - 1);
+                meta.set_strong(strong - 1);
                 true
             } else {
                 false
@@ -1135,11 +1402,45 @@ pub(crate) fn get_object(handle: u32) -> Option<crate::value::JsObjectRef> {
 /// pointer, and must not reset the page meanwhile. Slab chunks never move,
 /// so the pointer stays valid while the slot is live.
 #[inline]
-pub(crate) fn object_ptr(handle: u32) -> Option<*const RefCell<crate::JsObject>> {
+pub(crate) fn object_ptr(handle: u32) -> Option<*const UnsafeCell<crate::JsObject>> {
     if handle == 0 {
         return None;
     }
     ARENA.with(|arena| arena.borrow().objects.get(handle))
+}
+
+#[inline(always)]
+pub(crate) fn try_borrow_slot(kind: SlotKind, handle: u32) -> bool {
+    FAST.with(|fast| match fast[kind as usize].live(handle) {
+        Some(meta) => meta.try_borrow_shared(),
+        None => false,
+    })
+}
+
+#[inline(always)]
+pub(crate) fn release_borrow_slot(kind: SlotKind, handle: u32) {
+    let _ = FAST.try_with(|fast| {
+        if let Some(meta) = fast[kind as usize].live(handle) {
+            meta.release_borrow_shared();
+        }
+    });
+}
+
+#[inline(always)]
+pub(crate) fn try_borrow_mut_slot(kind: SlotKind, handle: u32) -> bool {
+    FAST.with(|fast| match fast[kind as usize].live(handle) {
+        Some(meta) => meta.try_borrow_mut(),
+        None => false,
+    })
+}
+
+#[inline(always)]
+pub(crate) fn release_borrow_mut_slot(kind: SlotKind, handle: u32) {
+    let _ = FAST.try_with(|fast| {
+        if let Some(meta) = fast[kind as usize].live(handle) {
+            meta.release_borrow_mut();
+        }
+    });
 }
 
 /// Upgrade an interned weak object. Fails after the slot died (count zero,
@@ -1246,27 +1547,28 @@ pub(crate) fn scan_live_slots() -> Vec<LiveSlot> {
     fn scan<T>(
         slab: &SizeClassSlab<T>,
         out: &mut Vec<LiveSlot>,
-        wrap: impl Fn(*const T) -> Payload,
+        wrap: impl Fn(u32, *const T) -> Payload,
     ) {
         for (index, meta) in slab.meta.iter().enumerate() {
-            if meta.strong.get() == 0 || !meta.init.get() {
+            if meta.strong() == 0 || !meta.is_init() {
                 continue;
             }
+            let handle = encode_handle(index, meta.generation());
             out.push(LiveSlot {
                 kind: slab.kind,
                 index,
-                generation: meta.generation.get(),
-                strong: meta.strong.get(),
-                payload: wrap(slab.slot_ptr(index) as *const T),
+                generation: meta.generation(),
+                strong: meta.strong(),
+                payload: wrap(handle, slab.slot_ptr(index) as *const T),
             });
         }
     }
     ARENA.with(|arena| {
         let arena = arena.borrow();
         let mut out = Vec::new();
-        scan(&arena.objects, &mut out, Payload::Object);
-        scan(&arena.arrays, &mut out, Payload::Array);
-        scan(&arena.functions, &mut out, Payload::Function);
+        scan(&arena.objects, &mut out, Payload::ArenaObject);
+        scan(&arena.arrays, &mut out, Payload::ArenaArray);
+        scan(&arena.functions, &mut out, |_, ptr| Payload::Function(ptr));
         out
     })
 }
@@ -1349,7 +1651,7 @@ mod tests {
         assert_eq!(resolved.interned_handle(), Some(handle));
         assert!(resolved.host_strong_count().is_none());
         assert_eq!(live_objects(), 1);
-        assert!(slab_bytes() >= std::mem::size_of::<RefCell<crate::JsObject>>());
+        assert!(slab_bytes() >= std::mem::size_of::<UnsafeCell<crate::JsObject>>());
         drop(resolved);
         drop(cloned);
         assert_eq!(live_objects(), 1);
@@ -1418,8 +1720,8 @@ mod tests {
         reset();
         assert_empty_page();
 
-        let object_size = std::mem::size_of::<RefCell<crate::JsObject>>();
-        let array_size = std::mem::size_of::<RefCell<crate::value::ArrayStorage>>();
+        let object_size = std::mem::size_of::<UnsafeCell<crate::JsObject>>();
+        let array_size = std::mem::size_of::<UnsafeCell<crate::value::ArrayStorage>>();
         let function_size = std::mem::size_of::<crate::value::FunctionData>();
         assert!(object_size > 0 && array_size > 0 && function_size > 0);
 
@@ -1446,8 +1748,8 @@ mod tests {
         assert!(slab_bytes() > 0);
         assert_eq!(
             slab_bytes(),
-            SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk() * object_size
-                + SizeClassSlab::<RefCell<crate::value::ArrayStorage>>::slots_per_chunk()
+            SizeClassSlab::<UnsafeCell<crate::JsObject>>::slots_per_chunk() * object_size
+                + SizeClassSlab::<UnsafeCell<crate::value::ArrayStorage>>::slots_per_chunk()
                     * array_size
                 + SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk() * function_size
         );
@@ -1460,10 +1762,14 @@ mod tests {
     fn same_size_payloads_share_one_slab_chunk() {
         reset();
         let fn_slots = SizeClassSlab::<crate::value::FunctionData>::slots_per_chunk();
-        let obj_slots = SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk();
+        let obj_slots = SizeClassSlab::<UnsafeCell<crate::JsObject>>::slots_per_chunk();
         assert_eq!(
-            obj_slots, 64,
-            "the rare record (with proxy + call slot) and the 16B heap ticket densify the RefCell<JsObject> slab (was 51 at 80B, 42 at 96B, 13 at 304B, 8 at 480B)"
+            obj_slots, 128,
+            "32B JsObject with SlotMeta-inlined borrow bits packs 128 slots per 4K chunk (was 102 at 40B)"
+        );
+        assert_eq!(
+            fn_slots, 128,
+            "32B FunctionData packs 128 slots per 4K chunk (was 85 at 48B)"
         );
         let n = fn_slots.min(obj_slots).min(16);
         assert!(n >= 8);
@@ -1483,7 +1789,7 @@ mod tests {
         assert_eq!(live_objects(), n);
 
         let fn_chunk = fn_slots * std::mem::size_of::<crate::value::FunctionData>();
-        let obj_chunk = obj_slots * std::mem::size_of::<RefCell<crate::JsObject>>();
+        let obj_chunk = obj_slots * std::mem::size_of::<UnsafeCell<crate::JsObject>>();
         // n functions + n prototypes fit in one chunk each (not n Box mallocs).
         assert_eq!(slab_bytes(), fn_chunk + obj_chunk);
 
@@ -1491,6 +1797,34 @@ mod tests {
         assert_eq!(slab_bytes(), 0);
         assert_eq!(live_functions(), 0);
         assert_eq!(live_objects(), 0);
+    }
+
+    #[test]
+    fn empty_slab_chunks_are_reclaimed_and_reused() {
+        reset();
+        let slots = SizeClassSlab::<UnsafeCell<crate::JsObject>>::slots_per_chunk();
+        let chunk_bytes = slots * std::mem::size_of::<UnsafeCell<crate::JsObject>>();
+        // Allocate 3 full chunks of objects, then drop all of them.
+        let mut objs = Vec::with_capacity(slots * 3);
+        for _ in 0..(slots * 3) {
+            objs.push(crate::Value::object(std::collections::HashMap::new()));
+        }
+        assert_eq!(live_objects(), slots * 3);
+        assert_eq!(slab_bytes(), chunk_bytes * 3);
+        objs.clear();
+        assert_eq!(live_objects(), 0);
+        assert_eq!(slab_bytes(), 0, "all empty chunks should be reclaimed");
+
+        // Re-allocating reuses the reclaimed chunk indices without growing slab_bytes unnecessarily.
+        let mut reused = Vec::with_capacity(slots);
+        for _ in 0..slots {
+            reused.push(crate::Value::object(std::collections::HashMap::new()));
+        }
+        assert_eq!(live_objects(), slots);
+        assert_eq!(slab_bytes(), chunk_bytes);
+        drop(reused);
+        assert_eq!(slab_bytes(), 0);
+        reset();
     }
 
     fn object_value(props: &[(&str, crate::Value)]) -> crate::Value {
@@ -1561,8 +1895,8 @@ mod tests {
         );
         assert_eq!(second.get_property("tag"), crate::Value::Number(2.0));
         assert_eq!(slab_bytes(), {
-            let size = std::mem::size_of::<RefCell<crate::JsObject>>();
-            SizeClassSlab::<RefCell<crate::JsObject>>::slots_per_chunk() * size
+            let size = std::mem::size_of::<UnsafeCell<crate::JsObject>>();
+            SizeClassSlab::<UnsafeCell<crate::JsObject>>::slots_per_chunk() * size
         });
         reset();
     }
@@ -1838,4 +2172,48 @@ pub fn reset_rc_op_counts() {
         ops[0].set(0);
         ops[1].set(0);
     });
+
+    #[test]
+    fn slot_meta_bit_packing_and_lazy_string_arena() {
+        assert_eq!(std::mem::size_of::<SlotMeta>(), 8);
+        assert_eq!(std::mem::size_of::<StringSlot>(), 8);
+
+        let meta = SlotMeta::default();
+        assert_eq!(meta.generation(), 0);
+        assert!(!meta.is_init());
+        meta.set_init(true);
+        assert!(meta.is_init());
+        assert_eq!(meta.generation(), 0);
+        meta.bump_generation();
+        assert!(meta.is_init());
+        assert_eq!(meta.generation(), 1);
+        meta.set_init(false);
+        assert!(!meta.is_init());
+        assert_eq!(meta.generation(), 1);
+
+        // Fresh/reset arena stays lazy (no eager 1 MiB chunk or 32K hash table).
+        reset();
+        let empty = string_stats();
+        assert_eq!(empty.strings, 0);
+        assert!(
+            empty.reserved_bytes <= 64,
+            "reset arena should not preallocate MiB tables, got {}",
+            empty.reserved_bytes
+        );
+
+        // Interning >512 KiB of distinct strings keeps chunks capped at STRING_CHUNK_MAX.
+        for i in 0..8000 {
+            let s = format!("chunk_cap_test_string_{i:06}_padding_0123456789abcdef");
+            let p = intern(&s);
+            assert_eq!(p.as_str(), s);
+        }
+        ARENA.with(|arena| {
+            let arena = arena.borrow();
+            for chunk in &arena.chunks {
+                assert!(chunk.capacity() <= STRING_CHUNK_MAX);
+            }
+            assert!(arena.current.capacity() <= STRING_CHUNK_MAX);
+        });
+        reset();
+    }
 }

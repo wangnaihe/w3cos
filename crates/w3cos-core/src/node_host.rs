@@ -218,10 +218,17 @@ pub(crate) fn hex_encode(bytes: &[u8]) -> String {
 /// trailing odd digit.
 pub(crate) fn hex_decode(text: &str) -> Vec<u8> {
     let digit = |byte: u8| (byte as char).to_digit(16);
-    text.as_bytes()
-        .chunks_exact(2)
-        .map_while(|pair| Some((digit(pair[0])? << 4 | digit(pair[1])?) as u8))
-        .collect()
+    let mut out = Vec::with_capacity(text.len() / 2);
+    for pair in text.as_bytes().chunks_exact(2) {
+        let (Some(hi), Some(lo)) = (digit(pair[0]), digit(pair[1])) else {
+            break;
+        };
+        out.push(((hi << 4) | lo) as u8);
+    }
+    if out.len() < out.capacity() {
+        out.shrink_to_fit();
+    }
+    out
 }
 
 fn millis(time: io::Result<SystemTime>) -> f64 {
@@ -584,17 +591,28 @@ fn build_host() -> Value {
         }
     });
     define(&host, "hexEncode", |args| {
-        let bytes = crate::binary::bytes_of(&arg(&args, 0)).unwrap_or_default();
-        let start = (arg(&args, 1).to_number().max(0.0) as usize).min(bytes.len());
-        let end = if arg(&args, 2).is_undefined() {
-            bytes.len()
-        } else {
-            (arg(&args, 2).to_number().max(0.0) as usize).min(bytes.len())
-        };
-        Value::from(hex_encode(&bytes[start..end.max(start)]))
+        let source = arg(&args, 0);
+        let start_arg = arg(&args, 1);
+        let end_arg = arg(&args, 2);
+        let encoded = crate::binary::with_bytes_of(&source, |bytes| {
+            let start = (start_arg.to_number().max(0.0) as usize).min(bytes.len());
+            let end = if end_arg.is_undefined() {
+                bytes.len()
+            } else {
+                (end_arg.to_number().max(0.0) as usize).min(bytes.len())
+            };
+            hex_encode(&bytes[start..end.max(start)])
+        })
+        .unwrap_or_default();
+        Value::from(encoded)
     });
     define(&host, "hexDecode", |args| {
-        crate::binary::array_buffer_value(hex_decode(&arg(&args, 0).to_js_string()))
+        let text_arg = arg(&args, 0);
+        let bytes = match &text_arg {
+            Value::String(s) => hex_decode(s.as_str()),
+            other => hex_decode(&other.to_js_string()),
+        };
+        crate::binary::array_buffer_value(bytes)
     });
     define(&host, "writeFile", |args| {
         let path = path_arg(&args, 0);

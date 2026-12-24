@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::value::AotCaptureRef;
 use crate::{AotCapture, AotCaptureMap, Value, catch_js, intrinsics};
 
 /// `$result?` for generated frames, without a panic location per site.
@@ -338,24 +339,38 @@ pub fn bind_captures<G, S, B>(
     S: Slots<Value> + ?Sized,
     B: Slots<BindingCell> + ?Sized,
 {
-    for (binding, capture) in captures.iter() {
+    for (binding, capture) in captures.iter_refs() {
         let key = if ids.is_empty() {
-            *binding
+            binding
         } else {
-            match ids.iter().position(|id| id == binding) {
+            match ids.iter().position(|&id| id == binding) {
                 Some(index) => index as u32,
                 None => continue,
             }
         };
         match capture {
-            AotCapture::Accessors(getter, setter) => {
+            AotCaptureRef::Accessors(getter, setter) => {
                 getters.put(key, getter.clone());
                 setters.put(key, setter.clone());
             }
-            AotCapture::Cell(cell) => bindings.put(key, Rc::clone(cell)),
-            AotCapture::Number(cell) => {
-                let number = Rc::clone(cell);
-                let number_set = Rc::clone(cell);
+            AotCaptureRef::Cell(_) => {
+                bindings.put(key, capture.clone_cell().expect("cell capture"));
+            }
+            AotCaptureRef::ConstCell(_) => {
+                // Read through the cell (TDZ-checked by `cell_value`); the
+                // non-callable setter marks the capture immutable for
+                // `store` / `store_catch`, exactly like the accessor form
+                // `(getter, undefined)` this replaces.
+                bindings.put(key, capture.clone_const_cell().expect("const cell capture"));
+                setters.put(key, Value::Undefined);
+            }
+            AotCaptureRef::ConstValue(value) => {
+                bindings.put(key, Rc::new(RefCell::new((value, true))));
+                setters.put(key, Value::Undefined);
+            }
+            AotCaptureRef::Number(_) => {
+                let number = capture.clone_number().expect("number capture");
+                let number_set = Rc::clone(&number);
                 getters.put(
                     key,
                     Value::function(move |_, _| match number.get() {
@@ -443,6 +458,7 @@ pub fn nest_captures<G, S, B>(
     S: Slots<Value> + ?Sized,
     B: Slots<BindingCell> + ?Sized,
 {
+    nested.reserve_exact(entries.len());
     for &(capture_id, key, flags) in entries {
         nest_capture_with(
             nested,
@@ -478,6 +494,29 @@ pub fn nest_capture_weak<G, S, B>(
     );
 }
 
+/// Capture an immutable local (or an inherited immutable const-cell capture)
+/// by reference to its binding cell. A weak back-edge still snapshots an
+/// object target through a WeakRef getter, matching the getter form.
+#[inline(never)]
+fn nest_const_cell(nested: &mut AotCaptureMap, capture_id: u32, cell: BindingCell, weaken: bool) {
+    if weaken {
+        let target = {
+            let binding = cell.borrow();
+            if binding.1 {
+                binding.0.clone()
+            } else {
+                Value::Undefined
+            }
+        };
+        if target.is_object() || target.is_array() || target.is_function() {
+            let getter = crate::weak::weak_capture_getter(target);
+            nested.insert(capture_id, AotCapture::Accessors(getter, Value::Undefined));
+            return;
+        }
+    }
+    nested.insert(capture_id, AotCapture::ConstCell(cell));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn nest_capture_with<G, S, B>(
     nested: &mut AotCaptureMap,
@@ -497,6 +536,16 @@ fn nest_capture_with<G, S, B>(
         let setter = setters.slot(key).cloned().unwrap_or(Value::Undefined);
         insert_capture_pair(nested, capture_id, (getter, setter), weaken, true);
     } else if let Some(cell) = bindings.slot(key).cloned() {
+        // Immutable captured binding stored by `bind_captures` as a const
+        // cell: keep it a const cell in deeper closures too.
+        if !mutable
+            && setters
+                .slot(key)
+                .is_some_and(|setter| !setter.is_callable())
+        {
+            nest_const_cell(nested, capture_id, cell, weaken);
+            return;
+        }
         if mutable {
             if weaken {
                 let target = cell.borrow().0.clone();
@@ -508,21 +557,7 @@ fn nest_capture_with<G, S, B>(
             }
             nested.insert(capture_id, AotCapture::Cell(cell));
         } else {
-            let getter = Value::function(move |_, _| {
-                let binding = cell.borrow();
-                if binding.1 {
-                    binding.0.clone()
-                } else {
-                    crate::throw_value(tdz_error())
-                }
-            });
-            insert_capture_pair(
-                nested,
-                capture_id,
-                (getter, Value::Undefined),
-                weaken,
-                false,
-            );
+            nest_const_cell(nested, capture_id, cell, weaken);
         }
     } else {
         crate::throw_value(intrinsics::reference_error(
@@ -673,5 +708,58 @@ mod tests {
         }
         assert_eq!(run(Ok(Value::Number(1.0))).unwrap(), 2.0);
         assert_eq!(run(Err(Value::Number(7.0))).unwrap_err().to_number(), 7.0);
+    }
+
+    #[test]
+    fn const_cell_inlines_initialized_immediates_and_preserves_tdz_and_neg_zero() {
+        let mut map = AotCaptureMap::new();
+        let obj = Value::object(Default::default());
+        let obj_cell = Rc::new(RefCell::new((obj.clone(), true)));
+        let weak_obj_cell = Rc::downgrade(&obj_cell);
+        let int_cell = Rc::new(RefCell::new((Value::Number(-42.0), true)));
+        let weak_int_cell = Rc::downgrade(&int_cell);
+        let neg_zero_cell = Rc::new(RefCell::new((Value::Number(-0.0), true)));
+        let tdz_cell = Rc::new(RefCell::new((Value::Undefined, false)));
+
+        map.insert(1, AotCapture::ConstCell(obj_cell));
+        map.insert(2, AotCapture::ConstCell(int_cell));
+        map.insert(3, AotCapture::ConstCell(neg_zero_cell));
+        map.insert(4, AotCapture::ConstCell(Rc::clone(&tdz_cell)));
+
+        // Initialized tagged immediate and i32 cells are packed inline (Rc dropped immediately).
+        assert!(weak_obj_cell.upgrade().is_none());
+        assert!(weak_int_cell.upgrade().is_none());
+        assert!(matches!(
+            map.get_ref(&1),
+            Some(AotCaptureRef::ConstValue(_))
+        ));
+        assert!(
+            matches!(map.get_ref(&2), Some(AotCaptureRef::ConstValue(v)) if v.to_number() == -42.0)
+        );
+        // -0.0 and uninitialized TDZ cells stay as Rc<RefCell<...>>.
+        assert!(matches!(map.get_ref(&3), Some(AotCaptureRef::ConstCell(_))));
+        assert!(matches!(map.get_ref(&4), Some(AotCaptureRef::ConstCell(_))));
+        // Late TDZ initialization is observed through the retained cell.
+        *tdz_cell.borrow_mut() = (Value::Number(99.0), true);
+        let mut getters: Vec<Option<Value>> = vec![None; 5];
+        let mut setters: Vec<Option<Value>> = vec![None; 5];
+        let mut bindings: Vec<Option<BindingCell>> = vec![None; 5];
+        bind_captures(&map, &[], &mut getters, &mut setters, &mut bindings);
+        assert_eq!(bindings[2].as_ref().unwrap().borrow().0.to_number(), -42.0);
+        assert!(
+            bindings[3]
+                .as_ref()
+                .unwrap()
+                .borrow()
+                .0
+                .to_number()
+                .is_sign_negative()
+        );
+        assert_eq!(bindings[4].as_ref().unwrap().borrow().0.to_number(), 99.0);
+        // Cloned capture map keeps inline const values intact.
+        let cloned = map.clone();
+        assert!(
+            matches!(cloned.get_ref(&2), Some(AotCaptureRef::ConstValue(v)) if v.to_number() == -42.0)
+        );
     }
 }

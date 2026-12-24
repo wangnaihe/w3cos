@@ -266,7 +266,7 @@ impl std::hash::Hasher for AddressHasher {
 type ViewIndexBuild = std::hash::BuildHasherDefault<AddressHasher>;
 
 fn storage_address(storage: &crate::value::JsArrayRef) -> usize {
-    std::ptr::from_ref::<RefCell<crate::value::ArrayStorage>>(storage) as usize
+    storage.identity()
 }
 
 /// Index in `views` of the live view whose storage is `candidate`.
@@ -678,15 +678,22 @@ fn warn_resizable_view_fallback() {
 }
 
 pub fn bytes_of(value: &Value) -> Option<Vec<u8>> {
+    with_bytes_of(value, <[u8]>::to_vec)
+}
+
+/// Borrow the byte slice of an ArrayBuffer, TypedArray, or DataView without
+/// cloning its backing storage.
+pub fn with_bytes_of<R>(value: &Value, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     if let Some(bytes) = buffer_state(value) {
-        return Some(bytes.borrow().clone());
+        return Some(f(&bytes.borrow()));
     }
     let (bytes, offset, length, kind, _) = view_for(value)?;
+    let borrowed = bytes.borrow();
     let end = offset + length * kind.bytes();
-    if end > bytes.borrow().len() {
-        return Some(Vec::new());
+    if end > borrowed.len() {
+        return Some(f(&[]));
     }
-    Some(bytes.borrow()[offset..end].to_vec())
+    Some(f(&borrowed[offset..end]))
 }
 
 /// Returns true when `value` is a TypedArray or DataView.

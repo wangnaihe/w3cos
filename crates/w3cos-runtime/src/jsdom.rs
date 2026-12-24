@@ -1832,7 +1832,7 @@ fn fast_create_element(object: &Value, tag: &str) -> Value {
 
 fn fast_create_text(object: &Value, text: &str) -> Value {
     if !is_document_value(object) {
-        return object.call_method("createTextNode", vec![Value::string(text)]);
+        return object.call_method("createTextNode", vec![Value::from(text)]);
     }
     dom_handle(dom::create_text_node(text))
 }
@@ -2235,10 +2235,10 @@ fn fast_rewrite_indexed_text(
         let Some(value) = stored.get(index) else {
             return Value::Undefined;
         };
-        let Some(id) = node_id_of(value) else {
+        let Some(id) = node_id_of(&value) else {
             return Value::Undefined;
         };
-        if !matches!(silent_lookup(value, "textContent"), SilentLookup::Missing) {
+        if !matches!(silent_lookup(&value, "textContent"), SilentLookup::Missing) {
             return Value::Undefined;
         }
         ids[index] = id;
@@ -2345,10 +2345,10 @@ fn fast_fill_sequential_text(
         let Some(value) = stored.get(index as usize) else {
             return Value::Undefined;
         };
-        let Some(id) = node_id_of(value) else {
+        let Some(id) = node_id_of(&value) else {
             return Value::Undefined;
         };
-        if !matches!(silent_lookup(value, "textContent"), SilentLookup::Missing) {
+        if !matches!(silent_lookup(&value, "textContent"), SilentLookup::Missing) {
             return Value::Undefined;
         }
         ids.push(id);
@@ -3010,8 +3010,8 @@ fn descendant_text_content(node: u32) -> String {
 
 fn node_text_content(node: u32) -> Value {
     match dom::node_type(node) {
-        1 | 11 => Value::string(&descendant_text_content(node)),
-        3 | 4 | 7 | 8 => Value::string(&dom::get_text_content(node).unwrap_or_default()),
+        1 | 11 => Value::from(descendant_text_content(node)),
+        3 | 4 | 7 | 8 => Value::from(dom::get_text_content(node).unwrap_or_default()),
         _ => Value::Null,
     }
 }
@@ -4249,7 +4249,7 @@ fn native_nodes_are_equal(left: u32, right: u32) -> bool {
 fn document_children_for_equality(document: &Value) -> Vec<Value> {
     let children = document.get_property("__w3cos_document_children");
     if let Some(children) = children.as_array() {
-        return children.borrow().clone();
+        return children.borrow().to_vec();
     }
     if document.strict_eq(&document_value()) {
         return global_document_children();
@@ -5304,7 +5304,7 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
     // not only XML's five predefined entities. Keeping this decoder shared by
     // both parsers prevents XHTML references such as `&times;` and `&divide;`
     // from disappearing at `GeneralRef` boundaries before layout and bidi.
-    let decoded = html_escape::decode_html_entities(input);
+    let decoded = crate::html_entities::decode_html_entities(input);
     decode_unhandled_numeric_character_references(&decoded)
 }
 
@@ -6944,7 +6944,7 @@ fn virtual_document_children(document: &Value) -> Vec<Value> {
     document
         .get_property("__w3cos_document_children")
         .as_array()
-        .map(|children| children.borrow().clone())
+        .map(|children| children.borrow().to_vec())
         .unwrap_or_default()
 }
 

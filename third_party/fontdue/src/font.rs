@@ -6,6 +6,7 @@ use crate::table::TableKern;
 use crate::unicode;
 use crate::FontResult;
 use crate::HashMap;
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::*;
 use core::hash::{Hash, Hasher};
@@ -184,6 +185,73 @@ impl Default for FontSettings {
     }
 }
 
+/// Glyph slots indexed by glyph id, allocated one 256-slot page at a time.
+///
+/// A flat `Vec<OnceLock<Glyph>>` reserves a slot for every glyph of the face,
+/// which for a CJK font is tens of thousands of slots although text uses a
+/// small fraction of them. Pages are created on first use of any glyph in
+/// their 256-id range and never move or disappear afterwards, so a reference
+/// returned by a slot stays valid for the life of the font. Reads of an
+/// already created page take no lock.
+struct SparseGlyphs {
+    pages: Box<[OnceLock<Box<[OnceLock<Glyph>]>>]>,
+    len: u16,
+}
+
+const GLYPH_PAGE: usize = 256;
+
+impl SparseGlyphs {
+    fn new(len: u16) -> Self {
+        let page_count = (len as usize).div_ceil(GLYPH_PAGE);
+        let pages = (0..page_count).map(|_| OnceLock::new()).collect();
+        Self { pages, len }
+    }
+
+    /// The slot of glyph `index`. Panics when `index >= len`, like indexing
+    /// a flat table of `len` slots.
+    #[inline]
+    fn slot(&self, index: u16) -> &OnceLock<Glyph> {
+        let index = index as usize;
+        assert!(index < self.len as usize, "glyph index out of bounds");
+        let page = self.pages[index / GLYPH_PAGE].get_or_init(|| {
+            let start = index / GLYPH_PAGE * GLYPH_PAGE;
+            let count = GLYPH_PAGE.min(self.len as usize - start);
+            (0..count).map(|_| OnceLock::new()).collect()
+        });
+        &page[index % GLYPH_PAGE]
+    }
+}
+
+impl Clone for SparseGlyphs {
+    fn clone(&self) -> Self {
+        let pages = self
+            .pages
+            .iter()
+            .map(|page| {
+                let next = OnceLock::new();
+                if let Some(page) = page.get() {
+                    let copy: Box<[OnceLock<Glyph>]> = page
+                        .iter()
+                        .map(|slot| {
+                            let slot_copy = OnceLock::new();
+                            if let Some(glyph) = slot.get() {
+                                let _ = slot_copy.set(glyph.clone());
+                            }
+                            slot_copy
+                        })
+                        .collect();
+                    let _ = next.set(copy);
+                }
+                next
+            })
+            .collect();
+        Self {
+            pages,
+            len: self.len,
+        }
+    }
+}
+
 /// Represents a font. Outline geometry is compiled on first use of each glyph
 /// from the owned font bytes, using the same builder as an eager load.
 pub struct Font {
@@ -192,7 +260,7 @@ pub struct Font {
     /// Original face bytes, shared with the caller when built through
     /// [`Font::from_shared`]. Glyph outlines are rebuilt from these on demand.
     bytes: FontBytes,
-    glyphs: Vec<OnceLock<Glyph>>,
+    glyphs: SparseGlyphs,
     char_to_glyph: HashMap<char, NonZeroU16>,
     horizontal_line_metrics: Option<LineMetrics>,
     horizontal_kern: Option<HashMap<u32, i16>>,
@@ -203,17 +271,7 @@ pub struct Font {
 
 impl Clone for Font {
     fn clone(&self) -> Self {
-        let glyphs = self
-            .glyphs
-            .iter()
-            .map(|slot| {
-                let next = OnceLock::new();
-                if let Some(glyph) = slot.get() {
-                    let _ = next.set(glyph.clone());
-                }
-                next
-            })
-            .collect();
+        let glyphs = self.glyphs.clone();
         Self {
             name: self.name.clone(),
             units_per_em: self.units_per_em,
@@ -345,10 +403,7 @@ impl Font {
         let _ = settings.load_substitutions;
 
         let units_per_em = face.units_per_em() as f32;
-        let mut glyphs = Vec::with_capacity(glyph_count as usize);
-        for _ in 0..glyph_count {
-            glyphs.push(OnceLock::new());
-        }
+        let glyphs = SparseGlyphs::new(glyph_count);
         // New line metrics.
         let horizontal_line_metrics = Some(LineMetrics::new(
             face.ascender(),
@@ -386,7 +441,7 @@ impl Font {
 
     /// Compile one glyph with the same outline builder an eager load used.
     fn glyph(&self, index: u16) -> &Glyph {
-        self.glyphs[index as usize].get_or_init(|| {
+        self.glyphs.slot(index).get_or_init(|| {
             let face = Face::parse((*self.bytes).as_ref(), self.settings.collection_index)
                 .expect("font bytes already parsed");
             build_glyph(&face, index, self.settings.scale, self.units_per_em)
@@ -701,6 +756,6 @@ impl Font {
 
     /// Gets the total glyphs in the font.
     pub fn glyph_count(&self) -> u16 {
-        self.glyphs.len() as u16
+        self.glyphs.len
     }
 }

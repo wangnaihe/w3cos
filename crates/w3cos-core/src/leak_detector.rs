@@ -28,7 +28,7 @@
 //! `json`, or a file path; `.json` paths get JSON) to print a report at every
 //! [`crate::page_arena::reset`] and from [`report_from_env`].
 
-use std::cell::RefCell;
+use std::cell::{RefCell, UnsafeCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
@@ -49,8 +49,10 @@ pub(crate) enum LeakTarget {
 /// Payload pointer of a live arena slot.
 #[derive(Clone, Copy)]
 pub(crate) enum Payload {
-    Object(*const RefCell<crate::JsObject>),
-    Array(*const RefCell<ArrayStorage>),
+    ArenaObject(u32, *const UnsafeCell<crate::JsObject>),
+    HostObject(*const RefCell<crate::JsObject>),
+    ArenaArray(u32, *const UnsafeCell<ArrayStorage>),
+    HostArray(*const RefCell<ArrayStorage>),
     Function(*const FunctionData),
 }
 
@@ -259,10 +261,10 @@ impl Graph {
         let NodeKey::Host(_) = key else { return None };
         let (kind, label, payload) = match target {
             LeakTarget::HostObject(ptr, _) => {
-                ("host object", String::new(), Some(Payload::Object(ptr)))
+                ("host object", String::new(), Some(Payload::HostObject(ptr)))
             }
             LeakTarget::HostArray(ptr, _) => {
-                ("host array", String::new(), Some(Payload::Array(ptr)))
+                ("host array", String::new(), Some(Payload::HostArray(ptr)))
             }
             LeakTarget::HostFunction(ptr, _) => {
                 ("host function", String::new(), Some(Payload::Function(ptr)))
@@ -291,7 +293,19 @@ impl Graph {
 /// scan (nothing is dropped while it runs) and only read.
 unsafe fn describe(payload: Payload, out: &mut Vec<(String, LeakTarget)>) -> (String, bool) {
     match payload {
-        Payload::Object(ptr) => {
+        Payload::ArenaObject(handle, ptr) => {
+            if page_arena::try_borrow_slot(SlotKind::Object, handle) {
+                let object = unsafe { &*(*ptr).get() };
+                let opaque = object.leak_edges(out);
+                let (keys, total) = object.leak_keys(6);
+                let more = if total > keys.len() { ", …" } else { "" };
+                page_arena::release_borrow_slot(SlotKind::Object, handle);
+                (format!("{{{}{more}}}", keys.join(", ")), opaque)
+            } else {
+                ("{<borrowed>}".to_string(), true)
+            }
+        }
+        Payload::HostObject(ptr) => {
             let cell = unsafe { &*ptr };
             match cell.try_borrow() {
                 Ok(object) => {
@@ -303,7 +317,18 @@ unsafe fn describe(payload: Payload, out: &mut Vec<(String, LeakTarget)>) -> (St
                 Err(_) => ("{<borrowed>}".to_string(), true),
             }
         }
-        Payload::Array(ptr) => {
+        Payload::ArenaArray(handle, ptr) => {
+            if page_arena::try_borrow_slot(SlotKind::Array, handle) {
+                let array = unsafe { &*(*ptr).get() };
+                array.leak_edges(out);
+                let label = format!("[len {}]", array.len());
+                page_arena::release_borrow_slot(SlotKind::Array, handle);
+                (label, false)
+            } else {
+                ("[<borrowed>]".to_string(), true)
+            }
+        }
+        Payload::HostArray(ptr) => {
             let cell = unsafe { &*ptr };
             match cell.try_borrow() {
                 Ok(array) => {
@@ -381,8 +406,8 @@ fn build_graph() -> Graph {
             };
             for new in pending {
                 let next = match target {
-                    LeakTarget::HostObject(ptr, _) => (new, Some(Payload::Object(ptr)), None),
-                    LeakTarget::HostArray(ptr, _) => (new, Some(Payload::Array(ptr)), None),
+                    LeakTarget::HostObject(ptr, _) => (new, Some(Payload::HostObject(ptr)), None),
+                    LeakTarget::HostArray(ptr, _) => (new, Some(Payload::HostArray(ptr)), None),
                     LeakTarget::HostFunction(ptr, _) => (new, Some(Payload::Function(ptr)), None),
                     LeakTarget::HostCell(ptr, _) => (new, None, Some(ptr)),
                     LeakTarget::Arena(..) => continue,

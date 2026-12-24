@@ -104,7 +104,6 @@ base64 = { version = "0.22", optional = true }
 ring = "0.17"
 # WebGL GLSL validation uses the same naga as wgpu (web-graphics-advanced).
 naga = { version = "28", features = ["glsl-in", "wgsl-out"], optional = true }
-psl = { workspace = true }
 w3cos-ai-bridge = { workspace = true, optional = true }
 taffy = { workspace = true }
 parley = { workspace = true }
@@ -126,7 +125,6 @@ resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 quick-xml = { workspace = true }
-html-escape = { workspace = true }
 libc = "0.2"
 getrandom = "0.3"
 tempfile = { workspace = true }
@@ -193,7 +191,6 @@ libsqlite3-sys = { version = "0.35", features = ["bundled"] }
 # Desktop-only system bridges. OHOS reports target_os="linux", so exclude it explicitly.
 [target.'cfg(all(any(target_os = "macos", target_os = "linux", target_os = "windows"), not(target_env = "ohos")))'.dependencies]
 ureq = { workspace = true }
-notify-rust = "4"
 arboard = { version = "3.6.1", default-features = false }
 notify = { workspace = true }
 sysinfo = { workspace = true }
@@ -235,12 +232,23 @@ gilrs = { version = "0.11", optional = true }
 zbus = { version = "5", optional = true, default-features = false, features = ["blocking-api"] }
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["linux-native-basic-udev"] }
 
+# macOS (Notification Center) and Windows (toasts) keep notify-rust. Linux desktop
+# sends org.freedesktop.Notifications.Notify directly (notification_linux.rs)
+# instead of linking notify-rust and its zbus stack.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+notify-rust = "4"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.61", optional = true, features = ["Devices_Geolocation", "Foundation"] }
 nokhwa = { version = "0.10.11", default-features = false, optional = true, features = ["input-msmf", "decoding"] }
 hidapi = { version = "2.6.7", optional = true, default-features = false, features = ["windows-native"] }
 
 [dev-dependencies]
+# Pinned so the differential tests compare against the exact html-escape 0.2.15 table
+# encoded in html_entities_table.bin (Cargo.lock is not committed, so CI resolves newest versions).
+html-escape = "=0.2.15"
+# Pinned to the exact rule set encoded in public_suffix_table.bin.
+psl = "=2.1.281"
 w3cos-core = { workspace = true }
 base64 = "0.22"
 

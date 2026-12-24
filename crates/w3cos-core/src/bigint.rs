@@ -56,7 +56,7 @@ pub fn get(value: &Value) -> Option<BigInt> {
     // the object's own properties only. `get` runs on every `===`, SameValueZero
     // and primitive conversion of an object; `get_direct` would walk the whole
     // prototype chain (and check accessors) on each of those misses.
-    let encoded = object.borrow().properties.get(VALUE).cloned()?;
+    let encoded = object.borrow().properties.get(VALUE)?;
     if encoded.is_undefined() {
         None
     } else {

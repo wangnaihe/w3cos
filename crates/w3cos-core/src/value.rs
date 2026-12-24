@@ -4,7 +4,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::ops::{Deref, Index, IndexMut};
 use std::rc::{Rc, Weak};
 use std::slice::SliceIndex;
 use std::sync::OnceLock;
@@ -169,6 +168,8 @@ impl Immediate {
     /// DOM node id. Not a page-arena handle: the epoch slot stores the
     /// realm generation so a reset cannot alias a recycled `NodeId`.
     const TAG_DOM: u64 = 9;
+    /// Internal tombstone sentinel for compact Map/Set storage (never exposed as a JS Value).
+    const TAG_TOMBSTONE: u64 = 10;
     const TAG_MASK: u64 = 0xF;
     const HANDLE_SHIFT: u64 = 4;
     /// Bits 36..50 of a tagged handle word: page-arena epoch (15 bits).
@@ -179,6 +180,7 @@ impl Immediate {
 
     pub const UNDEFINED: Self = Self(Self::QNAN | Self::TAG_UNDEF);
     pub const NULL: Self = Self(Self::QNAN | Self::TAG_NULL);
+    pub(crate) const TOMBSTONE: Self = Self(Self::QNAN | Self::TAG_TOMBSTONE);
 
     #[inline]
     pub const fn from_bool(b: bool) -> Self {
@@ -268,6 +270,11 @@ impl Immediate {
     }
 
     #[inline]
+    pub(crate) const fn is_tombstone(self) -> bool {
+        self.0 == Self::TOMBSTONE.0
+    }
+
+    #[inline]
     pub const fn is_bool(self) -> bool {
         self.is_tagged() && (self.tag() == Self::TAG_FALSE || self.tag() == Self::TAG_TRUE)
     }
@@ -275,6 +282,16 @@ impl Immediate {
     #[inline]
     pub const fn is_number(self) -> bool {
         !self.is_tagged() || self.tag() == Self::TAG_NAN
+    }
+
+    /// Clone this immediate into an owned `Value`, retaining any page-arena
+    /// handle reference.
+    #[inline]
+    pub(crate) fn clone_value(self) -> Value {
+        if let Some((kind, handle)) = self.arena_slot() {
+            crate::page_arena::retain(kind, handle);
+        }
+        Value::Imm(self)
     }
 
     #[inline]
@@ -468,6 +485,18 @@ impl Value {
         }
     }
 
+    /// Extract the `Immediate` transferring ownership of any page-arena handle
+    /// reference without refcount churn. Returns `Err(self)` for non-immediate
+    /// variants.
+    #[inline]
+    pub(crate) fn try_into_immediate(self) -> Result<Immediate, Self> {
+        let this = std::mem::ManuallyDrop::new(self);
+        match &*this {
+            Value::Imm(imm) => Ok(*imm),
+            _ => Err(std::mem::ManuallyDrop::into_inner(this)),
+        }
+    }
+
     #[inline]
     pub fn as_immediate(&self) -> Option<Immediate> {
         match self {
@@ -631,97 +660,299 @@ impl Value {
 
 /// Elements decoded on first generic access (typed-array views, whose bytes
 /// are the source of truth): 1 byte of Uint8Array otherwise cost a 16-byte
-/// `Value` slot as well.
+/// Value slot as well.
 struct LazyElements {
     len: usize,
     decode: Box<dyn FnOnce() -> Vec<Value>>,
 }
 
-/// Shared backing storage for [`Value::Array`].
+const ARRAY_BUF_WIDE_BIT: u32 = 1 << 31;
+const ARRAY_BUF_CAP_MASK: u32 = !ARRAY_BUF_WIDE_BIT;
+const ARRAY_PTR_LAZY_BIT: usize = 1;
+
+/// 8-byte header prepended to an array's element slab.
 ///
-/// Construction remains centralized through [`Value::array`] so heap
-/// accounting cannot be bypassed.
+/// When bit 31 of cap is clear (the default), the cap slots that follow hold
+/// 8-byte NaN-boxed Immediate values (8 + 8*cap B total), cutting element
+/// storage in half. Writing any non-immediate Value widens the slab on demand
+/// to 16-byte Value slots (bit 31 set, 8 + 16*cap B total).
+#[repr(C, align(8))]
+struct ArrayBufHeader {
+    len: u32,
+    cap: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ArrayBufHeader>() == 8);
+const _: () = assert!(std::mem::align_of::<ArrayBufHeader>() == 8);
+const _: () = assert!(std::mem::align_of::<LazyElements>() >= 8);
+
+#[inline]
+unsafe fn array_buf_layout(cap: u32, wide: bool) -> std::alloc::Layout {
+    let slot_size = if wide {
+        std::mem::size_of::<Value>()
+    } else {
+        std::mem::size_of::<Immediate>()
+    };
+    let bytes = std::mem::size_of::<ArrayBufHeader>()
+        .checked_add(
+            (cap as usize)
+                .checked_mul(slot_size)
+                .expect("array cap overflow"),
+        )
+        .expect("array layout overflow");
+    std::alloc::Layout::from_size_align(bytes, 8).expect("array layout")
+}
+
+#[inline]
+unsafe fn alloc_array_buf(cap: u32, wide: bool) -> *mut ArrayBufHeader {
+    debug_assert!(cap > 0 && cap <= ARRAY_BUF_CAP_MASK);
+    let layout = unsafe { array_buf_layout(cap, wide) };
+    let ptr = unsafe { std::alloc::alloc(layout) } as *mut ArrayBufHeader;
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    unsafe {
+        std::ptr::write(
+            ptr,
+            ArrayBufHeader {
+                len: 0,
+                cap: cap | if wide { ARRAY_BUF_WIDE_BIT } else { 0 },
+            },
+        );
+    }
+    ptr
+}
+
+#[inline]
+unsafe fn dealloc_array_buf(hdr: *mut ArrayBufHeader) {
+    let cap_raw = unsafe { (*hdr).cap };
+    let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+    let cap = cap_raw & ARRAY_BUF_CAP_MASK;
+    let layout = unsafe { array_buf_layout(cap, wide) };
+    unsafe { std::alloc::dealloc(hdr as *mut u8, layout) };
+}
+
+#[inline]
+unsafe fn buf_imm_ptr(hdr: *mut ArrayBufHeader) -> *mut Immediate {
+    unsafe { (hdr as *mut u8).add(std::mem::size_of::<ArrayBufHeader>()) as *mut Immediate }
+}
+
+#[inline]
+unsafe fn buf_val_ptr(hdr: *mut ArrayBufHeader) -> *mut Value {
+    unsafe { (hdr as *mut u8).add(std::mem::size_of::<ArrayBufHeader>()) as *mut Value }
+}
+
+#[inline]
+fn release_immediate(imm: Immediate) {
+    if let Some((kind, handle)) = imm.arena_slot() {
+        crate::page_arena::release(kind, handle);
+    }
+}
+
+#[inline]
+fn clone_immediate(imm: Immediate) -> Value {
+    if let Some((kind, handle)) = imm.arena_slot() {
+        crate::page_arena::retain(kind, handle);
+    }
+    Value::Imm(imm)
+}
+
+#[inline]
+fn value_into_immediate(value: Value) -> Result<Immediate, Value> {
+    let value = std::mem::ManuallyDrop::new(value);
+    match &*value {
+        Value::Imm(imm) => Ok(*imm),
+        _ => Err(std::mem::ManuallyDrop::into_inner(value)),
+    }
+}
+
+unsafe fn drop_array_buf(hdr: *mut ArrayBufHeader) {
+    let len = unsafe { (*hdr).len as usize };
+    let wide = unsafe { ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 };
+    if wide {
+        let base = unsafe { buf_val_ptr(hdr) };
+        for i in 0..len {
+            unsafe { std::ptr::drop_in_place(base.add(i)) };
+        }
+    } else {
+        let base = unsafe { buf_imm_ptr(hdr) };
+        for i in 0..len {
+            release_immediate(unsafe { *base.add(i) });
+        }
+    }
+    unsafe { dealloc_array_buf(hdr) };
+}
+
+unsafe fn widen_array_buf(hdr: *mut ArrayBufHeader, new_cap: u32) -> *mut ArrayBufHeader {
+    let len = unsafe { (*hdr).len as usize };
+    debug_assert!(unsafe { ((*hdr).cap & ARRAY_BUF_WIDE_BIT) == 0 });
+    debug_assert!((new_cap as usize) >= len);
+    let new_hdr = unsafe { alloc_array_buf(new_cap, true) };
+    let src = unsafe { buf_imm_ptr(hdr) };
+    let dst = unsafe { buf_val_ptr(new_hdr) };
+    for i in 0..len {
+        let imm = unsafe { *src.add(i) };
+        // Ownership of the slot refcount transfers directly into Value::Imm.
+        unsafe { std::ptr::write(dst.add(i), Value::Imm(imm)) };
+    }
+    unsafe {
+        (*new_hdr).len = len as u32;
+        dealloc_array_buf(hdr);
+    }
+    new_hdr
+}
+
+fn build_array_buf(values: Vec<Value>) -> *mut u8 {
+    let len = values.len();
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    let cap = u32::try_from(len).expect("array length exceeds u32::MAX");
+    let all_imm = values.iter().all(|v| matches!(v, Value::Imm(_)));
+    if all_imm {
+        let hdr = unsafe { alloc_array_buf(cap, false) };
+        let dst = unsafe { buf_imm_ptr(hdr) };
+        for (i, v) in values.into_iter().enumerate() {
+            let imm = match value_into_immediate(v) {
+                Ok(imm) => imm,
+                Err(_) => unreachable!(),
+            };
+            unsafe { std::ptr::write(dst.add(i), imm) };
+        }
+        unsafe { (*hdr).len = cap };
+        hdr as *mut u8
+    } else {
+        let hdr = unsafe { alloc_array_buf(cap, true) };
+        let dst = unsafe { buf_val_ptr(hdr) };
+        for (i, v) in values.into_iter().enumerate() {
+            unsafe { std::ptr::write(dst.add(i), v) };
+        }
+        unsafe { (*hdr).len = cap };
+        hdr as *mut u8
+    }
+}
+
+/// Shared backing storage for Value::Array and page-arena arrays.
+///
+/// Packs the element slab (or tagged Box<LazyElements>) into one pointer word
+/// alongside the 8-byte HeapAllocation ticket (16B total, down from 40B).
 pub struct ArrayStorage {
-    // `values` is empty while `lazy` is set; the first `Deref`/mutable access
-    // decodes it (no reference to the empty vector can outlive that point,
-    // every borrower goes through `vec`/`vec_mut`).
-    values: UnsafeCell<Vec<Value>>,
-    lazy: UnsafeCell<Option<Box<LazyElements>>>,
+    /// Null when empty (0 heap bytes); bit 0 == 1 holds a tagged
+    /// Box<LazyElements>; bit 0 == 0 holds a ThinArrayBuf (*mut ArrayBufHeader).
+    buf: UnsafeCell<*mut u8>,
     allocation: HeapAllocation,
+}
+
+const _: () = assert!(std::mem::size_of::<ArrayStorage>() == 16);
+
+impl Drop for ArrayStorage {
+    fn drop(&mut self) {
+        let raw = *self.buf.get_mut();
+        if raw.is_null() {
+            return;
+        }
+        if (raw as usize) & ARRAY_PTR_LAZY_BIT != 0 {
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+            drop(unsafe { Box::from_raw(lazy_ptr) });
+        } else {
+            unsafe { drop_array_buf(raw as *mut ArrayBufHeader) };
+        }
+    }
 }
 
 impl ArrayStorage {
     pub fn new(values: Vec<Value>) -> Self {
+        let raw = build_array_buf(values);
+        let bytes = Self::buf_bytes(raw);
         let allocation = HeapAllocation::new(
             HeapKind::Array,
-            std::mem::size_of::<Self>().saturating_add(
-                values
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<Value>()),
-            ),
+            std::mem::size_of::<Self>().saturating_add(bytes),
         );
         Self {
-            values: UnsafeCell::new(values),
-            lazy: UnsafeCell::new(None),
+            buf: UnsafeCell::new(raw),
             allocation,
         }
     }
 
-    /// A storage of `len` elements produced by `decode` on first generic
-    /// access. `len()`/`is_empty()` do not trigger it.
+    /// A storage of len elements produced by decode on first generic
+    /// access. len()/is_empty() do not trigger it.
     pub fn new_lazy(len: usize, decode: impl FnOnce() -> Vec<Value> + 'static) -> Self {
         let allocation = HeapAllocation::new(HeapKind::Array, std::mem::size_of::<Self>());
+        let boxed = Box::into_raw(Box::new(LazyElements {
+            len,
+            decode: Box::new(decode),
+        }));
+        let tagged = ((boxed as usize) | ARRAY_PTR_LAZY_BIT) as *mut u8;
         Self {
-            values: UnsafeCell::new(Vec::new()),
-            lazy: UnsafeCell::new(Some(Box::new(LazyElements {
-                len,
-                decode: Box::new(decode),
-            }))),
+            buf: UnsafeCell::new(tagged),
             allocation,
         }
+    }
+
+    #[inline]
+    fn buf_bytes(raw: *mut u8) -> usize {
+        if raw.is_null() || ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            return 0;
+        }
+        let cap_raw = unsafe { (*(raw as *const ArrayBufHeader)).cap };
+        let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+        let cap = (cap_raw & ARRAY_BUF_CAP_MASK) as usize;
+        let slot_size = if wide {
+            std::mem::size_of::<Value>()
+        } else {
+            std::mem::size_of::<Immediate>()
+        };
+        std::mem::size_of::<ArrayBufHeader>().saturating_add(cap.saturating_mul(slot_size))
     }
 
     /// True while the elements have not been decoded yet.
+    #[inline]
     pub fn is_lazy(&self) -> bool {
-        // SAFETY: single-threaded interior state, no reference escapes.
-        unsafe { (*self.lazy.get()).is_some() }
+        let raw = unsafe { *self.buf.get() };
+        ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0
     }
 
-    fn materialize(&self) {
-        // SAFETY: while `lazy` is set `values` is empty and never borrowed
-        // (all access goes through `vec`/`vec_mut`, which call this first).
+    #[inline]
+    fn materialize(&self) -> *mut ArrayBufHeader {
+        let raw = unsafe { *self.buf.get() };
+        if ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            self.materialize_slow()
+        } else {
+            raw as *mut ArrayBufHeader
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn materialize_slow(&self) -> *mut ArrayBufHeader {
         unsafe {
-            if let Some(lazy) = (*self.lazy.get()).take() {
-                let decoded = (lazy.decode)();
-                *self.values.get() = decoded;
-                self.refresh_heap_accounting();
-            }
+            let raw = *self.buf.get();
+            debug_assert!(((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0);
+            *self.buf.get() = std::ptr::null_mut();
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+            let lazy = Box::from_raw(lazy_ptr);
+            let decoded = (lazy.decode)();
+            let new_raw = build_array_buf(decoded);
+            *self.buf.get() = new_raw;
+            self.refresh_heap_accounting();
+            new_raw as *mut ArrayBufHeader
         }
     }
 
     #[inline]
-    fn vec(&self) -> &Vec<Value> {
-        self.materialize();
-        // SAFETY: see `materialize`.
-        unsafe { &*self.values.get() }
-    }
-
-    #[inline]
-    fn vec_mut(&mut self) -> &mut Vec<Value> {
-        self.materialize();
-        self.values.get_mut()
-    }
-
     pub fn len(&self) -> usize {
-        // SAFETY: see `materialize`.
-        unsafe {
-            match &*self.lazy.get() {
-                Some(lazy) => lazy.len,
-                None => (*self.values.get()).len(),
-            }
+        let raw = unsafe { *self.buf.get() };
+        if raw.is_null() {
+            0
+        } else if ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *const LazyElements;
+            unsafe { (*lazy_ptr).len }
+        } else {
+            unsafe { (*(raw as *const ArrayBufHeader)).len as usize }
         }
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -732,121 +963,432 @@ impl ArrayStorage {
     }
 
     pub(crate) fn refresh_heap_accounting(&self) {
-        // SAFETY: reads the capacity only.
-        let capacity = unsafe { (*self.values.get()).capacity() };
-        self.allocation.set_bytes(
-            std::mem::size_of::<Self>()
-                .saturating_add(capacity.saturating_mul(std::mem::size_of::<Value>())),
-        );
+        let raw = unsafe { *self.buf.get() };
+        self.allocation
+            .set_bytes(std::mem::size_of::<Self>().saturating_add(Self::buf_bytes(raw)));
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<Value> {
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return None;
+        }
+        unsafe {
+            if index >= (*hdr).len as usize {
+                return None;
+            }
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                Some((*buf_val_ptr(hdr).add(index)).clone())
+            } else {
+                Some(clone_immediate(*buf_imm_ptr(hdr).add(index)))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<Value> {
+        self.get(0)
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<Value> {
+        let len = self.len();
+        if len == 0 { None } else { self.get(len - 1) }
+    }
+
+    #[inline]
+    pub fn iter(&self) -> ArrayStorageIter<'_> {
+        let hdr = self.materialize();
+        let len = if hdr.is_null() {
+            0
+        } else {
+            unsafe { (*hdr).len as usize }
+        };
+        ArrayStorageIter {
+            storage: self,
+            front: 0,
+            back: len,
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<Value> {
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return Vec::new();
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            let mut out = Vec::with_capacity(len);
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(hdr);
+                for i in 0..len {
+                    out.push((*base.add(i)).clone());
+                }
+            } else {
+                let base = buf_imm_ptr(hdr);
+                for i in 0..len {
+                    out.push(clone_immediate(*base.add(i)));
+                }
+            }
+            out
+        }
+    }
+
+    fn ensure_cap(&mut self, min_cap: usize, force_wide: bool) -> *mut ArrayBufHeader {
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            let cap = u32::try_from(min_cap.max(1)).expect("array cap overflow");
+            let new_hdr = unsafe { alloc_array_buf(cap, force_wide) };
+            *self.buf.get_mut() = new_hdr as *mut u8;
+            self.refresh_heap_accounting();
+            return new_hdr;
+        }
+        unsafe {
+            let cap_raw = (*hdr).cap;
+            let wide = (cap_raw & ARRAY_BUF_WIDE_BIT) != 0;
+            let cap = (cap_raw & ARRAY_BUF_CAP_MASK) as usize;
+            let len = (*hdr).len as usize;
+            if cap >= min_cap && (wide || !force_wide) {
+                return hdr;
+            }
+            let next_cap = if cap < min_cap {
+                let grown = if cap < 4 {
+                    cap + 1
+                } else {
+                    cap.saturating_add((cap >> 1).max(1))
+                };
+                grown.max(min_cap)
+            } else {
+                cap
+            };
+            let next_cap_u32 = u32::try_from(next_cap).expect("array cap overflow");
+            let new_hdr = if !wide && force_wide {
+                widen_array_buf(hdr, next_cap_u32)
+            } else if wide {
+                let nh = alloc_array_buf(next_cap_u32, true);
+                std::ptr::copy_nonoverlapping(buf_val_ptr(hdr), buf_val_ptr(nh), len);
+                (*nh).len = len as u32;
+                dealloc_array_buf(hdr);
+                nh
+            } else {
+                let nh = alloc_array_buf(next_cap_u32, false);
+                std::ptr::copy_nonoverlapping(buf_imm_ptr(hdr), buf_imm_ptr(nh), len);
+                (*nh).len = len as u32;
+                dealloc_array_buf(hdr);
+                nh
+            };
+            *self.buf.get_mut() = new_hdr as *mut u8;
+            self.refresh_heap_accounting();
+            new_hdr
+        }
     }
 
     pub fn replace_values(&mut self, values: Vec<Value>) {
-        *self.lazy.get_mut() = None;
-        *self.values.get_mut() = values;
+        let old = std::mem::replace(self.buf.get_mut(), std::ptr::null_mut());
+        if !old.is_null() {
+            if (old as usize) & ARRAY_PTR_LAZY_BIT != 0 {
+                let lazy_ptr = ((old as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+                drop(unsafe { Box::from_raw(lazy_ptr) });
+            } else {
+                unsafe { drop_array_buf(old as *mut ArrayBufHeader) };
+            }
+        }
+        *self.buf.get_mut() = build_array_buf(values);
         self.refresh_heap_accounting();
     }
 
-    /// Overwrite one existing slot; out-of-range indexes are ignored. The
-    /// capacity is unchanged, so heap accounting needs no refresh. A lazy
+    /// Overwrite one existing slot; out-of-range indexes are ignored. A lazy
     /// storage ignores it: its bytes are authoritative and decode later.
     pub(crate) fn set_value(&mut self, index: usize, value: Value) {
-        if self.lazy.get_mut().is_some() {
+        if self.is_lazy() {
             return;
         }
-        if let Some(slot) = self.values.get_mut().get_mut(index) {
-            *slot = value;
+        let raw = *self.buf.get_mut();
+        if raw.is_null() {
+            return;
+        }
+        let hdr = raw as *mut ArrayBufHeader;
+        unsafe {
+            if index >= (*hdr).len as usize {
+                return;
+            }
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                *buf_val_ptr(hdr).add(index) = value;
+            } else {
+                match value_into_immediate(value) {
+                    Ok(imm) => {
+                        let slot = buf_imm_ptr(hdr).add(index);
+                        let old = *slot;
+                        *slot = imm;
+                        release_immediate(old);
+                    }
+                    Err(wide_val) => {
+                        let cap = (*hdr).cap & ARRAY_BUF_CAP_MASK;
+                        let new_hdr = widen_array_buf(hdr, cap);
+                        *self.buf.get_mut() = new_hdr as *mut u8;
+                        self.refresh_heap_accounting();
+                        *buf_val_ptr(new_hdr).add(index) = wide_val;
+                    }
+                }
+            }
         }
     }
 
     pub(crate) fn push(&mut self, value: Value) {
-        self.vec_mut().push(value);
-        self.refresh_heap_accounting();
+        let len = self.len();
+        let is_wide_val = !matches!(value, Value::Imm(_));
+        let hdr = self.ensure_cap(len + 1, is_wide_val);
+        unsafe {
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                std::ptr::write(buf_val_ptr(hdr).add(len), value);
+            } else {
+                let imm = match value_into_immediate(value) {
+                    Ok(imm) => imm,
+                    Err(_) => unreachable!(),
+                };
+                std::ptr::write(buf_imm_ptr(hdr).add(len), imm);
+            }
+            (*hdr).len = (len + 1) as u32;
+        }
     }
 
-    /// Grow once toward `min_capacity` instead of doubling through every
+    /// Grow once toward min_capacity instead of doubling through every
     /// power of two. Create loops push thousands of handles.
     pub(crate) fn push_reserved(&mut self, value: Value, min_capacity: usize) {
-        let values = self.vec_mut();
-        if values.len() >= 16 && values.capacity() < min_capacity {
-            values.reserve(min_capacity - values.capacity());
+        let len = self.len();
+        let is_wide_val = !matches!(value, Value::Imm(_));
+        let target = if len >= 16 {
+            min_capacity.max(len + 1)
+        } else {
+            len + 1
+        };
+        let hdr = self.ensure_cap(target, is_wide_val);
+        unsafe {
+            let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
+            if wide {
+                std::ptr::write(buf_val_ptr(hdr).add(len), value);
+            } else {
+                let imm = match value_into_immediate(value) {
+                    Ok(imm) => imm,
+                    Err(_) => unreachable!(),
+                };
+                std::ptr::write(buf_imm_ptr(hdr).add(len), imm);
+            }
+            (*hdr).len = (len + 1) as u32;
         }
-        self.push(value);
     }
 
     pub(crate) fn pop(&mut self) -> Option<Value> {
-        self.vec_mut().pop()
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return None;
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            if len == 0 {
+                return None;
+            }
+            let new_len = len - 1;
+            (*hdr).len = new_len as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                Some(std::ptr::read(buf_val_ptr(hdr).add(new_len)))
+            } else {
+                Some(Value::Imm(*buf_imm_ptr(hdr).add(new_len)))
+            }
+        }
     }
 
     pub(crate) fn truncate(&mut self, new_len: usize) {
-        self.vec_mut().truncate(new_len);
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return;
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            if new_len >= len {
+                return;
+            }
+            (*hdr).len = new_len as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(hdr);
+                for i in new_len..len {
+                    std::ptr::drop_in_place(base.add(i));
+                }
+            } else {
+                let base = buf_imm_ptr(hdr);
+                for i in new_len..len {
+                    release_immediate(*base.add(i));
+                }
+            }
+        }
         self.refresh_heap_accounting();
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> Value {
-        self.vec_mut().remove(index)
+        let hdr = self.materialize();
+        assert!(!hdr.is_null(), "remove index out of bounds");
+        unsafe {
+            let len = (*hdr).len as usize;
+            assert!(index < len, "remove index out of bounds");
+            let tail = len - index - 1;
+            (*hdr).len = (len - 1) as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let ptr = buf_val_ptr(hdr).add(index);
+                let out = std::ptr::read(ptr);
+                if tail > 0 {
+                    std::ptr::copy(ptr.add(1), ptr, tail);
+                }
+                out
+            } else {
+                let ptr = buf_imm_ptr(hdr).add(index);
+                let out = Value::Imm(*ptr);
+                if tail > 0 {
+                    std::ptr::copy(ptr.add(1), ptr, tail);
+                }
+                out
+            }
+        }
     }
 
     pub(crate) fn split_off(&mut self, at: usize) -> Vec<Value> {
-        self.vec_mut().split_off(at)
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            assert_eq!(at, 0, "split_off index out of bounds");
+            return Vec::new();
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            assert!(at <= len, "split_off index out of bounds");
+            let count = len - at;
+            let mut out = Vec::with_capacity(count);
+            (*hdr).len = at as u32;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                let base = buf_val_ptr(hdr);
+                for i in at..len {
+                    out.push(std::ptr::read(base.add(i)));
+                }
+            } else {
+                let base = buf_imm_ptr(hdr);
+                for i in at..len {
+                    out.push(Value::Imm(*base.add(i)));
+                }
+            }
+            out
+        }
     }
 
-    pub(crate) fn resize_with(&mut self, new_len: usize, f: impl FnMut() -> Value) {
-        self.vec_mut().resize_with(new_len, f);
-        self.refresh_heap_accounting();
-    }
-
-    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut Value> {
-        self.vec_mut().get_mut(index)
+    pub(crate) fn resize_with(&mut self, new_len: usize, mut f: impl FnMut() -> Value) {
+        let len = self.len();
+        if new_len <= len {
+            self.truncate(new_len);
+            return;
+        }
+        let extra = new_len - len;
+        let _ = self.ensure_cap(new_len, false);
+        for _ in 0..extra {
+            self.push(f());
+        }
     }
 
     pub(crate) fn clear(&mut self) {
-        *self.lazy.get_mut() = None;
-        self.values.get_mut().clear();
+        let raw = *self.buf.get_mut();
+        if raw.is_null() {
+            return;
+        }
+        if (raw as usize) & ARRAY_PTR_LAZY_BIT != 0 {
+            *self.buf.get_mut() = std::ptr::null_mut();
+            let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
+            drop(unsafe { Box::from_raw(lazy_ptr) });
+            self.refresh_heap_accounting();
+            return;
+        }
+        self.truncate(0);
     }
 
     pub(crate) fn reverse(&mut self) {
-        self.vec_mut().reverse();
+        let hdr = self.materialize();
+        if hdr.is_null() {
+            return;
+        }
+        unsafe {
+            let len = (*hdr).len as usize;
+            if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                std::slice::from_raw_parts_mut(buf_val_ptr(hdr), len).reverse();
+            } else {
+                std::slice::from_raw_parts_mut(buf_imm_ptr(hdr), len).reverse();
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_narrow(&self) -> bool {
+        let raw = unsafe { *self.buf.get() };
+        if raw.is_null() || ((raw as usize) & ARRAY_PTR_LAZY_BIT) != 0 {
+            return true;
+        }
+        unsafe { ((*(raw as *const ArrayBufHeader)).cap & ARRAY_BUF_WIDE_BIT) == 0 }
     }
 }
 
-impl Deref for ArrayStorage {
-    type Target = Vec<Value>;
+pub struct ArrayStorageIter<'a> {
+    storage: &'a ArrayStorage,
+    front: usize,
+    back: usize,
+}
 
-    fn deref(&self) -> &Self::Target {
-        self.vec()
+impl Iterator for ArrayStorageIter<'_> {
+    type Item = Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Value> {
+        if self.front >= self.back {
+            return None;
+        }
+        let idx = self.front;
+        self.front += 1;
+        self.storage.get(idx)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back.saturating_sub(self.front);
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ArrayStorageIter<'_> {}
+
+impl DoubleEndedIterator for ArrayStorageIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Value> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        self.storage.get(self.back)
     }
 }
 
 impl Extend<Value> for ArrayStorage {
     fn extend<T: IntoIterator<Item = Value>>(&mut self, iter: T) {
-        self.vec_mut().extend(iter);
-        self.refresh_heap_accounting();
-    }
-}
-
-impl<I> Index<I> for ArrayStorage
-where
-    I: SliceIndex<[Value]>,
-{
-    type Output = I::Output;
-
-    fn index(&self, index: I) -> &Self::Output {
-        &self.vec()[index]
-    }
-}
-
-impl<I> IndexMut<I> for ArrayStorage
-where
-    I: SliceIndex<[Value]>,
-{
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
-        &mut self.vec_mut()[index]
+        let iter = iter.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            let target = self.len().saturating_add(lower);
+            let _ = self.ensure_cap(target, false);
+        }
+        for v in iter {
+            self.push(v);
+        }
     }
 }
 
 impl fmt::Debug for ArrayStorage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.vec().fmt(formatter)
+        formatter.debug_list().entries(self.iter()).finish()
     }
 }
 
@@ -866,10 +1408,81 @@ enum JsObjectRepr {
     Interned {
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<crate::JsObject>,
+        ptr: *const UnsafeCell<crate::JsObject>,
         _thread: PhantomData<Rc<()>>,
     },
     Host(Rc<RefCell<crate::JsObject>>),
+}
+
+/// Shared borrow guard for a JsObjectRef.
+pub enum JsObjectGuard<'a> {
+    Interned {
+        handle: u32,
+        object: &'a crate::JsObject,
+    },
+    Host(std::cell::Ref<'a, crate::JsObject>),
+}
+
+impl std::ops::Deref for JsObjectGuard<'_> {
+    type Target = crate::JsObject;
+    #[inline]
+    fn deref(&self) -> &crate::JsObject {
+        match self {
+            JsObjectGuard::Interned { object, .. } => object,
+            JsObjectGuard::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsObjectGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsObjectGuard::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_slot(crate::page_arena::SlotKind::Object, *handle);
+        }
+    }
+}
+
+/// Mutable borrow guard for a JsObjectRef.
+pub enum JsObjectGuardMut<'a> {
+    Interned {
+        handle: u32,
+        object: &'a mut crate::JsObject,
+    },
+    Host(std::cell::RefMut<'a, crate::JsObject>),
+}
+
+impl std::ops::Deref for JsObjectGuardMut<'_> {
+    type Target = crate::JsObject;
+    #[inline]
+    fn deref(&self) -> &crate::JsObject {
+        match self {
+            JsObjectGuardMut::Interned { object, .. } => object,
+            JsObjectGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl std::ops::DerefMut for JsObjectGuardMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut crate::JsObject {
+        match self {
+            JsObjectGuardMut::Interned { object, .. } => object,
+            JsObjectGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsObjectGuardMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsObjectGuardMut::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_mut_slot(
+                crate::page_arena::SlotKind::Object,
+                *handle,
+            );
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -898,10 +1511,78 @@ enum JsArrayRepr {
     Interned {
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<ArrayStorage>,
+        ptr: *const UnsafeCell<ArrayStorage>,
         _thread: PhantomData<Rc<()>>,
     },
     Host(Rc<RefCell<ArrayStorage>>),
+}
+
+/// Shared borrow guard for a JsArrayRef.
+pub enum JsArrayGuard<'a> {
+    Interned {
+        handle: u32,
+        array: &'a ArrayStorage,
+    },
+    Host(std::cell::Ref<'a, ArrayStorage>),
+}
+
+impl std::ops::Deref for JsArrayGuard<'_> {
+    type Target = ArrayStorage;
+    #[inline]
+    fn deref(&self) -> &ArrayStorage {
+        match self {
+            JsArrayGuard::Interned { array, .. } => array,
+            JsArrayGuard::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsArrayGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsArrayGuard::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_slot(crate::page_arena::SlotKind::Array, *handle);
+        }
+    }
+}
+
+/// Mutable borrow guard for a JsArrayRef.
+pub enum JsArrayGuardMut<'a> {
+    Interned {
+        handle: u32,
+        array: &'a mut ArrayStorage,
+    },
+    Host(std::cell::RefMut<'a, ArrayStorage>),
+}
+
+impl std::ops::Deref for JsArrayGuardMut<'_> {
+    type Target = ArrayStorage;
+    #[inline]
+    fn deref(&self) -> &ArrayStorage {
+        match self {
+            JsArrayGuardMut::Interned { array, .. } => array,
+            JsArrayGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl std::ops::DerefMut for JsArrayGuardMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ArrayStorage {
+        match self {
+            JsArrayGuardMut::Interned { array, .. } => array,
+            JsArrayGuardMut::Host(r) => r,
+        }
+    }
+}
+
+impl Drop for JsArrayGuardMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let JsArrayGuardMut::Interned { handle, .. } = self {
+            crate::page_arena::release_borrow_mut_slot(crate::page_arena::SlotKind::Array, *handle);
+        }
+    }
 }
 
 pub(crate) enum WeakJsArray {
@@ -911,6 +1592,168 @@ pub(crate) enum WeakJsArray {
         generation: u32,
     },
     Host(Weak<RefCell<ArrayStorage>>),
+}
+
+/// 8-byte compact reference to a JS object for `JsObject::prototype`.
+///
+/// Packs either a host `Rc<RefCell<JsObject>>` (aligned heap pointer, bit 0 == 0)
+/// or an interned page-arena `(handle, epoch)` (bit 0 == 1) into one `NonZeroU64`,
+/// so `Option<CompactObjectRef>` is 8 bytes instead of 24-byte `Option<JsObjectRef>`.
+#[repr(transparent)]
+pub(crate) struct CompactObjectRef(std::num::NonZeroU64);
+
+const _: () = assert!(std::mem::size_of::<Option<CompactObjectRef>>() == 8);
+
+impl CompactObjectRef {
+    #[inline]
+    pub(crate) fn from_ref(object: JsObjectRef) -> Self {
+        let object = std::mem::ManuallyDrop::new(object);
+        match object.repr {
+            JsObjectRepr::Interned { handle, epoch, .. } => {
+                debug_assert!(epoch < (1u32 << 31), "page epoch overflow");
+                let bits = ((handle as u64) << 32) | (((epoch as u64) << 1) | 1);
+                // Safety: bit 0 is set, so `bits` is non-zero.
+                Self(unsafe { std::num::NonZeroU64::new_unchecked(bits) })
+            }
+            JsObjectRepr::Host(ref rc) => {
+                // Move ownership of the `Rc` out of the `ManuallyDrop` wrapper.
+                let rc = unsafe { std::ptr::read(rc) };
+                let ptr = Rc::into_raw(rc) as usize as u64;
+                debug_assert!(ptr != 0 && (ptr & 1) == 0);
+                // Safety: `Rc::into_raw` is non-null.
+                Self(unsafe { std::num::NonZeroU64::new_unchecked(ptr) })
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_borrowed<R>(&self, f: impl FnOnce(&crate::JsObject) -> R) -> Option<R> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let cell = unsafe { &*(bits as usize as *const RefCell<crate::JsObject>) };
+            Some(f(&cell.borrow()))
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            let ptr = crate::page_arena::object_ptr(handle)?;
+            assert!(
+                crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle),
+                "JsObject already mutably borrowed"
+            );
+            let guard = JsObjectGuard::Interned {
+                handle,
+                object: unsafe { &*(*ptr).get() },
+            };
+            Some(f(&guard))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_try_borrowed<R>(
+        &self,
+        f: impl FnOnce(&crate::JsObject) -> Option<R>,
+    ) -> Option<R> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let cell = unsafe { &*(bits as usize as *const RefCell<crate::JsObject>) };
+            let guard = cell.try_borrow().ok()?;
+            f(&guard)
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            let ptr = crate::page_arena::object_ptr(handle)?;
+            if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle) {
+                return None;
+            }
+            let guard = JsObjectGuard::Interned {
+                handle,
+                object: unsafe { &*(*ptr).get() },
+            };
+            f(&guard)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_value(&self) -> Option<Value> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            // Safety: `self` holds one strong `Rc` count.
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                Some(Value::Object(Rc::from_raw(ptr)))
+            }
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            crate::page_arena::object_ptr(handle)?;
+            crate::page_arena::retain(crate::page_arena::SlotKind::Object, handle);
+            Some(Value::Imm(Immediate::from_object_handle(handle)))
+        }
+    }
+
+    #[cfg(feature = "leak-detector")]
+    pub(crate) fn to_ref(&self) -> Option<JsObjectRef> {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            unsafe {
+                Rc::increment_strong_count(ptr);
+                Some(JsObjectRef::from_host(Rc::from_raw(ptr)))
+            }
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch != crate::page_arena::current_epoch() {
+                return None;
+            }
+            let handle = (bits >> 32) as u32;
+            crate::page_arena::get_object(handle)
+        }
+    }
+}
+
+impl Clone for CompactObjectRef {
+    #[inline]
+    fn clone(&self) -> Self {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            unsafe { Rc::increment_strong_count(ptr) };
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch == crate::page_arena::current_epoch() {
+                let handle = (bits >> 32) as u32;
+                crate::page_arena::retain(crate::page_arena::SlotKind::Object, handle);
+            }
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for CompactObjectRef {
+    #[inline]
+    fn drop(&mut self) {
+        let bits = self.0.get();
+        if bits & 1 == 0 {
+            let ptr = bits as usize as *const RefCell<crate::JsObject>;
+            drop(unsafe { Rc::from_raw(ptr) });
+        } else {
+            let epoch = ((bits >> 1) & 0x7FFF_FFFF) as u32;
+            if epoch == crate::page_arena::current_epoch() {
+                let handle = (bits >> 32) as u32;
+                crate::page_arena::release(crate::page_arena::SlotKind::Object, handle);
+            }
+        }
+    }
 }
 
 impl Drop for JsObjectRef {
@@ -956,7 +1799,7 @@ impl JsObjectRef {
     pub(crate) fn from_interned(
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<crate::JsObject>,
+        ptr: *const UnsafeCell<crate::JsObject>,
     ) -> Self {
         Self {
             repr: JsObjectRepr::Interned {
@@ -983,20 +1826,99 @@ impl JsObjectRef {
         }
     }
 
-    /// Resolve payload without holding the page-arena `RefCell`.
-    fn cell(&self) -> &RefCell<crate::JsObject> {
+    #[inline]
+    pub fn borrow(&self) -> JsObjectGuard<'_> {
         match self.repr {
-            JsObjectRepr::Interned { epoch, ptr, .. } => {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
                 if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
                     panic!("page object handle used after reset_bridge");
                 }
-                // Safety: `ptr` names a `RefCell<JsObject>` in the current
-                // page object slab. `reset` bumps the epoch before dropping
-                // those slots. Callers must not hold the reference across a
-                // page reset.
-                unsafe { &*ptr }
+                assert!(
+                    crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle),
+                    "JsObject already mutably borrowed"
+                );
+                JsObjectGuard::Interned {
+                    handle,
+                    object: unsafe { &*(*ptr).get() },
+                }
             }
-            JsObjectRepr::Host(ref rc) => rc,
+            JsObjectRepr::Host(ref rc) => JsObjectGuard::Host(rc.borrow()),
+        }
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> JsObjectGuardMut<'_> {
+        match self.repr {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    panic!("page object handle used after reset_bridge");
+                }
+                assert!(
+                    crate::page_arena::try_borrow_mut_slot(
+                        crate::page_arena::SlotKind::Object,
+                        handle
+                    ),
+                    "JsObject already borrowed"
+                );
+                JsObjectGuardMut::Interned {
+                    handle,
+                    object: unsafe { &mut *(*ptr).get() },
+                }
+            }
+            JsObjectRepr::Host(ref rc) => JsObjectGuardMut::Host(rc.borrow_mut()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<JsObjectGuard<'_>, ()> {
+        match self.repr {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle)
+                {
+                    return Err(());
+                }
+                Ok(JsObjectGuard::Interned {
+                    handle,
+                    object: unsafe { &*(*ptr).get() },
+                })
+            }
+            JsObjectRepr::Host(ref rc) => rc.try_borrow().map(JsObjectGuard::Host).map_err(|_| ()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<JsObjectGuardMut<'_>, ()> {
+        match self.repr {
+            JsObjectRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_mut_slot(
+                    crate::page_arena::SlotKind::Object,
+                    handle,
+                ) {
+                    return Err(());
+                }
+                Ok(JsObjectGuardMut::Interned {
+                    handle,
+                    object: unsafe { &mut *(*ptr).get() },
+                })
+            }
+            JsObjectRepr::Host(ref rc) => rc
+                .try_borrow_mut()
+                .map(JsObjectGuardMut::Host)
+                .map_err(|_| ()),
         }
     }
 
@@ -1032,7 +1954,7 @@ impl JsObjectRef {
                 },
             ) => a == b && ea == eb,
             (JsObjectRepr::Host(a), JsObjectRepr::Host(b)) => Rc::ptr_eq(a, b),
-            _ => std::ptr::eq(self.cell(), other.cell()),
+            _ => false,
         }
     }
 
@@ -1041,13 +1963,13 @@ impl JsObjectRef {
     /// Interned objects use the slot's index + generation (not its address),
     /// so a freed-and-reused slot never repeats an identity seen earlier.
     pub fn identity(&self) -> usize {
-        if let JsObjectRepr::Interned { handle, .. } = self.repr
-            && let Some(word) =
-                crate::page_arena::identity_word(crate::page_arena::SlotKind::Object, handle)
-        {
-            return word;
+        match &self.repr {
+            JsObjectRepr::Interned { handle, ptr, .. } => {
+                crate::page_arena::identity_word(crate::page_arena::SlotKind::Object, *handle)
+                    .unwrap_or(*ptr as usize)
+            }
+            JsObjectRepr::Host(rc) => Rc::as_ptr(rc) as usize,
         }
-        self.cell() as *const RefCell<crate::JsObject> as usize
     }
 
     #[cfg(test)]
@@ -1114,14 +2036,6 @@ impl WeakJsObject {
     }
 }
 
-impl Deref for JsObjectRef {
-    type Target = RefCell<crate::JsObject>;
-
-    fn deref(&self) -> &Self::Target {
-        self.cell()
-    }
-}
-
 impl Drop for JsArrayRef {
     #[inline]
     fn drop(&mut self) {
@@ -1165,7 +2079,7 @@ impl JsArrayRef {
     pub(crate) fn from_interned(
         handle: u32,
         epoch: u32,
-        ptr: *const RefCell<ArrayStorage>,
+        ptr: *const UnsafeCell<ArrayStorage>,
     ) -> Self {
         Self {
             repr: JsArrayRepr::Interned {
@@ -1183,20 +2097,98 @@ impl JsArrayRef {
         }
     }
 
-    /// Resolve payload without holding the page-arena `RefCell`.
-    fn cell(&self) -> &RefCell<ArrayStorage> {
+    #[inline]
+    pub fn borrow(&self) -> JsArrayGuard<'_> {
         match self.repr {
-            JsArrayRepr::Interned { epoch, ptr, .. } => {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
                 if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
                     panic!("page array handle used after reset_bridge");
                 }
-                // Safety: `ptr` names a `RefCell<ArrayStorage>` in the
-                // current page array slab. `reset` bumps the epoch before
-                // dropping those slots. Callers must not hold the reference
-                // across a page reset.
-                unsafe { &*ptr }
+                assert!(
+                    crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Array, handle),
+                    "ArrayStorage already mutably borrowed"
+                );
+                JsArrayGuard::Interned {
+                    handle,
+                    array: unsafe { &*(*ptr).get() },
+                }
             }
-            JsArrayRepr::Host(ref rc) => rc,
+            JsArrayRepr::Host(ref rc) => JsArrayGuard::Host(rc.borrow()),
+        }
+    }
+
+    #[inline]
+    pub fn borrow_mut(&self) -> JsArrayGuardMut<'_> {
+        match self.repr {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    panic!("page array handle used after reset_bridge");
+                }
+                assert!(
+                    crate::page_arena::try_borrow_mut_slot(
+                        crate::page_arena::SlotKind::Array,
+                        handle
+                    ),
+                    "ArrayStorage already borrowed"
+                );
+                JsArrayGuardMut::Interned {
+                    handle,
+                    array: unsafe { &mut *(*ptr).get() },
+                }
+            }
+            JsArrayRepr::Host(ref rc) => JsArrayGuardMut::Host(rc.borrow_mut()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow(&self) -> Result<JsArrayGuard<'_>, ()> {
+        match self.repr {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Array, handle) {
+                    return Err(());
+                }
+                Ok(JsArrayGuard::Interned {
+                    handle,
+                    array: unsafe { &*(*ptr).get() },
+                })
+            }
+            JsArrayRepr::Host(ref rc) => rc.try_borrow().map(JsArrayGuard::Host).map_err(|_| ()),
+        }
+    }
+
+    #[inline]
+    pub fn try_borrow_mut(&self) -> Result<JsArrayGuardMut<'_>, ()> {
+        match self.repr {
+            JsArrayRepr::Interned {
+                handle, epoch, ptr, ..
+            } => {
+                if epoch != crate::page_arena::current_epoch() || ptr.is_null() {
+                    return Err(());
+                }
+                if !crate::page_arena::try_borrow_mut_slot(
+                    crate::page_arena::SlotKind::Array,
+                    handle,
+                ) {
+                    return Err(());
+                }
+                Ok(JsArrayGuardMut::Interned {
+                    handle,
+                    array: unsafe { &mut *(*ptr).get() },
+                })
+            }
+            JsArrayRepr::Host(ref rc) => rc
+                .try_borrow_mut()
+                .map(JsArrayGuardMut::Host)
+                .map_err(|_| ()),
         }
     }
 
@@ -1232,20 +2224,20 @@ impl JsArrayRef {
                 },
             ) => a == b && ea == eb,
             (JsArrayRepr::Host(a), JsArrayRepr::Host(b)) => Rc::ptr_eq(a, b),
-            _ => std::ptr::eq(self.cell(), other.cell()),
+            _ => false,
         }
     }
 
     /// Stable identity address for this array value.
     /// Interned arrays use index + generation; see [`JsObjectRef::identity`].
     pub fn identity(&self) -> usize {
-        if let JsArrayRepr::Interned { handle, .. } = self.repr
-            && let Some(word) =
-                crate::page_arena::identity_word(crate::page_arena::SlotKind::Array, handle)
-        {
-            return word;
+        match &self.repr {
+            JsArrayRepr::Interned { handle, ptr, .. } => {
+                crate::page_arena::identity_word(crate::page_arena::SlotKind::Array, *handle)
+                    .unwrap_or(*ptr as usize)
+            }
+            JsArrayRepr::Host(rc) => Rc::as_ptr(rc) as usize,
         }
-        self.cell() as *const RefCell<ArrayStorage> as usize
     }
 
     #[cfg(test)]
@@ -1295,14 +2287,6 @@ impl WeakJsArray {
 
     pub(crate) fn upgrade_value(&self) -> Option<Value> {
         self.upgrade().map(|array| array.as_value())
-    }
-}
-
-impl Deref for JsArrayRef {
-    type Target = RefCell<ArrayStorage>;
-
-    fn deref(&self) -> &Self::Target {
-        self.cell()
     }
 }
 
@@ -1392,14 +2376,7 @@ pub(crate) fn array_slot_value(value: Value) -> Value {
 fn function_heap_bytes(props: &PropertyMap, captures: Option<&AotCaptureMap>) -> usize {
     let mut bytes = std::mem::size_of::<FunctionData>().saturating_add(props.heap_bytes());
     if let Some(captures) = captures {
-        // Box<AotCaptureMap> payload (the Box word itself sits in FunctionData).
-        bytes = bytes
-            .saturating_add(std::mem::size_of::<AotCaptureMap>())
-            .saturating_add(
-                captures
-                    .capacity()
-                    .saturating_mul(std::mem::size_of::<(u32, AotCapture)>()),
-            );
+        bytes = bytes.saturating_add(captures.heap_bytes());
     }
     bytes
 }
@@ -1439,7 +2416,7 @@ impl Iterator for LiveArrayIterator {
     type Item = Value;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let value = self.values.borrow().get(self.index).cloned()?;
+        let value = self.values.borrow().get(self.index)?;
         self.index += 1;
         Some(array_slot_value(value))
     }
@@ -1509,18 +2486,603 @@ pub enum AotCapture {
     Cell(Rc<RefCell<(Value, bool)>>),
     /// Shared numeric local. `None` is JavaScript `undefined`.
     Number(Rc<Cell<Option<f64>>>),
+    /// Immutable (`const` / imported) local captured by reference to its
+    /// binding cell instead of through a getter closure. Reads are
+    /// TDZ-checked like the local itself; writes fail with the same
+    /// `TypeError` an accessor capture with an `undefined` setter raises.
+    /// Created by `aot_frame::nest_capture*`; storing the cell avoids one
+    /// getter function object (plus its closure box) per nested capture.
+    ConstCell(Rc<RefCell<(Value, bool)>>),
+}
+
+/// Borrowed view of a capture entry stored inside [`AotCaptureMap`].
+pub enum AotCaptureRef {
+    /// Getter / setter pair, cloned out of the stored capture (an inline
+    /// getter-only capture has no pair allocation to borrow from).
+    Accessors(Value, Value),
+    Cell(*const RefCell<(Value, bool)>),
+    Number(*const Cell<Option<f64>>),
+    /// Immutable binding cell (see [`AotCapture::ConstCell`]).
+    ConstCell(*const RefCell<(Value, bool)>),
+    /// Initialized immutable binding value packed inline in `PackedCapture`
+    /// with zero heap allocation.
+    ConstValue(Value),
+}
+
+impl AotCaptureRef {
+    #[inline]
+    pub fn clone_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
+        let Self::Cell(ptr) = *self else {
+            return None;
+        };
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    /// Clone the immutable binding cell of a [`Self::ConstCell`] capture.
+    #[inline]
+    pub fn clone_const_cell(&self) -> Option<Rc<RefCell<(Value, bool)>>> {
+        let Self::ConstCell(ptr) = *self else {
+            return None;
+        };
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+
+    #[inline]
+    pub fn clone_number(&self) -> Option<Rc<Cell<Option<f64>>>> {
+        let Self::Number(ptr) = *self else {
+            return None;
+        };
+        unsafe {
+            Rc::increment_strong_count(ptr);
+            Some(Rc::from_raw(ptr))
+        }
+    }
+}
+
+const PACKED_TAG_MASK: usize = 0b111;
+const PACKED_TAG_CELL: usize = 0b000;
+const PACKED_TAG_NUMBER: usize = 0b001;
+const PACKED_TAG_ACCESSORS: usize = 0b010;
+const PACKED_TAG_CONST_CELL: usize = 0b011;
+/// Compact 16-byte `Box<(Immediate, Immediate)>` for accessor pairs whose
+/// getter and setter are both NaN-boxed immediates (e.g. page-arena functions),
+/// replacing a 48-byte `Rc<(Value, Value)>`.
+const PACKED_TAG_IMM_PAIR: usize = 0b110;
+/// Inline getter-only accessor capture: the setter is `undefined` and the
+/// getter is a NaN-boxed immediate (heap handles included). Every such word
+/// has its top 16 bits in `0x7ff8..=0x7fff` (quiet-NaN prefix), while every
+/// tagged `Rc` pointer is a canonical user-space address below 2^48 whose top
+/// bits are zero, so the word itself identifies this form and no tag bits are
+/// needed. The word owns one reference to a heap handle exactly like a
+/// `Value::Imm` does.
+const INLINE_ACCESSOR_TOP_MIN: u64 = 0x7ff8;
+const INLINE_ACCESSOR_TOP_MAX: u64 = 0x7fff;
+/// Inline initialized `ConstCell` value: top 16 bits in `0xfff8..=0xffff`
+/// (bit 63 set on a quiet-NaN tagged `Immediate`, or `INLINE_CONST_TAG_I32`
+/// carrying a 32-bit signed integer). Disjoint from canonical pointers
+/// (`top16 == 0`) and inline getter-only accessors (`0x7ff8..=0x7fff`).
+const INLINE_CONST_SIGN_BIT: u64 = 1u64 << 63;
+const INLINE_CONST_TOP_MIN: u64 = 0xfff8;
+const INLINE_CONST_TAG_I32: u64 = 10;
+
+/// 8-byte tagged `Rc` representation of [`AotCapture`].
+///
+/// `AotCapture::Accessors(Value, Value)` is 40 bytes inline, which used to
+/// bloat every `(u32, AotCapture)` slot to 48 bytes even though almost all
+/// captures are 8-byte `Cell` or `Number` `Rc`s. Tagging the three aligned
+/// `Rc` pointers packs every capture into 8 bytes (and shares accessor pairs
+/// across nested closures via `Rc::clone`).
+#[repr(transparent)]
+struct PackedCapture(std::num::NonZeroUsize);
+
+const _: () = assert!(std::mem::size_of::<PackedCapture>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::align_of::<RefCell<(Value, bool)>>() >= 8);
+const _: () = assert!(std::mem::align_of::<Cell<Option<f64>>>() >= 8);
+const _: () = assert!(std::mem::align_of::<(Value, Value)>() >= 8);
+const _: () = assert!(std::mem::align_of::<(Immediate, Immediate)>() >= 8);
+
+#[inline]
+fn is_inline_const_word(word: usize) -> bool {
+    (word as u64) >> 48 >= INLINE_CONST_TOP_MIN
+}
+
+#[inline]
+fn is_inline_accessor_word(word: usize) -> bool {
+    let top = (word as u64) >> 48;
+    (INLINE_ACCESSOR_TOP_MIN..=INLINE_ACCESSOR_TOP_MAX).contains(&top)
+}
+
+#[inline]
+fn try_pack_inline_const_cell(rc: &Rc<RefCell<(Value, bool)>>) -> Option<std::num::NonZeroUsize> {
+    let binding = rc.borrow();
+    if !binding.1 {
+        return None;
+    }
+    let val = &binding.0;
+    if let Some(imm) = val.as_immediate() {
+        let bits = imm.bits();
+        let top = bits >> 48;
+        if (INLINE_ACCESSOR_TOP_MIN..=INLINE_ACCESSOR_TOP_MAX).contains(&top) {
+            let _owned = owned_immediate(imm);
+            std::mem::forget(_owned);
+            return std::num::NonZeroUsize::new((bits | INLINE_CONST_SIGN_BIT) as usize);
+        }
+        let n = f64::from_bits(bits);
+        let i = n as i32;
+        if (i as f64) == n && (n != 0.0 || n.is_sign_positive()) {
+            let word = INLINE_CONST_SIGN_BIT
+                | Immediate::QNAN
+                | INLINE_CONST_TAG_I32
+                | ((i as u32 as u64) << 4);
+            return std::num::NonZeroUsize::new(word as usize);
+        }
+    }
+    None
+}
+
+#[inline]
+fn unpack_inline_const_cloned(word: usize) -> Value {
+    let bits = word as u64;
+    if (bits & 0xF) == INLINE_CONST_TAG_I32 {
+        let i = ((bits >> 4) as u32) as i32;
+        return Value::Number(i as f64);
+    }
+    owned_immediate(Immediate::from_bits(bits & !INLINE_CONST_SIGN_BIT))
+}
+
+#[inline]
+fn unpack_inline_const_owned(word: usize) -> Value {
+    let bits = word as u64;
+    if (bits & 0xF) == INLINE_CONST_TAG_I32 {
+        let i = ((bits >> 4) as u32) as i32;
+        return Value::Number(i as f64);
+    }
+    Value::Imm(Immediate::from_bits(bits & !INLINE_CONST_SIGN_BIT))
+}
+
+/// One owned `Value::Imm` for `imm`, taking a heap-handle reference for it.
+#[inline]
+fn owned_immediate(imm: Immediate) -> Value {
+    if let Some((kind, handle)) = imm.arena_slot() {
+        crate::page_arena::retain(kind, handle);
+    }
+    Value::Imm(imm)
+}
+
+impl PackedCapture {
+    #[inline]
+    fn from_capture(capture: AotCapture) -> Self {
+        let (ptr, tag) = match capture {
+            AotCapture::Cell(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_CELL),
+            AotCapture::Number(rc) => (Rc::into_raw(rc) as usize, PACKED_TAG_NUMBER),
+            AotCapture::ConstCell(rc) => {
+                if let Some(word) = try_pack_inline_const_cell(&rc) {
+                    return Self(word);
+                }
+                (Rc::into_raw(rc) as usize, PACKED_TAG_CONST_CELL)
+            }
+            AotCapture::Accessors(get, set) => {
+                match get.try_into_immediate() {
+                    Ok(g) => match set.try_into_immediate() {
+                        Ok(s) => {
+                            // Getter-only pair with an immediate getter: store
+                            // the getter word itself (0 heap bytes).
+                            if s.is_undefined() && (g.bits() >> 48) >= INLINE_ACCESSOR_TOP_MIN {
+                                return Self(
+                                    std::num::NonZeroUsize::new(g.bits() as usize)
+                                        .expect("tagged immediate is non-zero"),
+                                );
+                            }
+                            // Both getter and setter are immediates: pack into a
+                            // 16-byte Box instead of a 48-byte Rc<(Value, Value)>.
+                            (
+                                Box::into_raw(Box::new((g, s))) as usize,
+                                PACKED_TAG_IMM_PAIR,
+                            )
+                        }
+                        Err(set) => (
+                            Rc::into_raw(Rc::new((Value::Imm(g), set))) as usize,
+                            PACKED_TAG_ACCESSORS,
+                        ),
+                    },
+                    Err(get) => (
+                        Rc::into_raw(Rc::new((get, set))) as usize,
+                        PACKED_TAG_ACCESSORS,
+                    ),
+                }
+            }
+        };
+        debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
+        Self(unsafe { std::num::NonZeroUsize::new_unchecked(ptr | tag) })
+    }
+
+    #[inline]
+    fn tag(&self) -> usize {
+        self.0.get() & PACKED_TAG_MASK
+    }
+
+    #[inline]
+    fn ptr_addr(&self) -> usize {
+        self.0.get() & !PACKED_TAG_MASK
+    }
+
+    #[inline]
+    fn as_ref(&self) -> AotCaptureRef {
+        let word = self.0.get();
+        if is_inline_const_word(word) {
+            return AotCaptureRef::ConstValue(unpack_inline_const_cloned(word));
+        }
+        if is_inline_accessor_word(word) {
+            return AotCaptureRef::Accessors(
+                owned_immediate(Immediate::from_bits(word as u64)),
+                Value::Undefined,
+            );
+        }
+        let addr = self.ptr_addr();
+        match self.tag() {
+            PACKED_TAG_CELL => AotCaptureRef::Cell(addr as *const RefCell<(Value, bool)>),
+            PACKED_TAG_NUMBER => AotCaptureRef::Number(addr as *const Cell<Option<f64>>),
+            PACKED_TAG_CONST_CELL => {
+                AotCaptureRef::ConstCell(addr as *const RefCell<(Value, bool)>)
+            }
+            PACKED_TAG_ACCESSORS => {
+                let pair = unsafe { &*(addr as *const (Value, Value)) };
+                AotCaptureRef::Accessors(pair.0.clone(), pair.1.clone())
+            }
+            PACKED_TAG_IMM_PAIR => {
+                let pair = unsafe { &*(addr as *const (Immediate, Immediate)) };
+                AotCaptureRef::Accessors(pair.0.clone_value(), pair.1.clone_value())
+            }
+            _ => unreachable!("invalid PackedCapture tag"),
+        }
+    }
+
+    #[inline]
+    fn into_capture(self) -> AotCapture {
+        let this = std::mem::ManuallyDrop::new(self);
+        let word = this.0.get();
+        if is_inline_const_word(word) {
+            let val = unpack_inline_const_owned(word);
+            return AotCapture::ConstCell(Rc::new(RefCell::new((val, true))));
+        }
+        if is_inline_accessor_word(word) {
+            // Move the stored reference into the returned getter.
+            return AotCapture::Accessors(
+                Value::Imm(Immediate::from_bits(word as u64)),
+                Value::Undefined,
+            );
+        }
+        let addr = this.ptr_addr();
+        match this.tag() {
+            PACKED_TAG_CELL => {
+                AotCapture::Cell(unsafe { Rc::from_raw(addr as *const RefCell<(Value, bool)>) })
+            }
+            PACKED_TAG_NUMBER => {
+                AotCapture::Number(unsafe { Rc::from_raw(addr as *const Cell<Option<f64>>) })
+            }
+            PACKED_TAG_CONST_CELL => AotCapture::ConstCell(unsafe {
+                Rc::from_raw(addr as *const RefCell<(Value, bool)>)
+            }),
+            PACKED_TAG_ACCESSORS => {
+                let rc = unsafe { Rc::from_raw(addr as *const (Value, Value)) };
+                match Rc::try_unwrap(rc) {
+                    Ok((get, set)) => AotCapture::Accessors(get, set),
+                    Err(rc) => AotCapture::Accessors(rc.0.clone(), rc.1.clone()),
+                }
+            }
+            PACKED_TAG_IMM_PAIR => {
+                let (g, s) = *unsafe { Box::from_raw(addr as *mut (Immediate, Immediate)) };
+                AotCapture::Accessors(Value::Imm(g), Value::Imm(s))
+            }
+            _ => unreachable!("invalid PackedCapture tag"),
+        }
+    }
+
+    #[inline]
+    fn to_capture(&self) -> AotCapture {
+        self.clone().into_capture()
+    }
+}
+
+impl Clone for PackedCapture {
+    #[inline]
+    fn clone(&self) -> Self {
+        let word = self.0.get();
+        if is_inline_const_word(word) {
+            let bits = word as u64;
+            if (bits & 0xF) != INLINE_CONST_TAG_I32 {
+                let _owned = owned_immediate(Immediate::from_bits(bits & !INLINE_CONST_SIGN_BIT));
+                std::mem::forget(_owned);
+            }
+            return Self(self.0);
+        }
+        if is_inline_accessor_word(word) {
+            let _owned = owned_immediate(Immediate::from_bits(word as u64));
+            std::mem::forget(_owned);
+            return Self(self.0);
+        }
+        let addr = self.ptr_addr();
+        unsafe {
+            match self.tag() {
+                PACKED_TAG_CELL => {
+                    Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
+                }
+                PACKED_TAG_NUMBER => Rc::increment_strong_count(addr as *const Cell<Option<f64>>),
+                PACKED_TAG_CONST_CELL => {
+                    Rc::increment_strong_count(addr as *const RefCell<(Value, bool)>)
+                }
+                PACKED_TAG_ACCESSORS => Rc::increment_strong_count(addr as *const (Value, Value)),
+                PACKED_TAG_IMM_PAIR => {
+                    let pair = &*(addr as *const (Immediate, Immediate));
+                    std::mem::forget(pair.0.clone_value());
+                    std::mem::forget(pair.1.clone_value());
+                    let ptr = Box::into_raw(Box::new(*pair)) as usize;
+                    debug_assert!(ptr != 0 && (ptr & PACKED_TAG_MASK) == 0);
+                    return Self(std::num::NonZeroUsize::new_unchecked(
+                        ptr | PACKED_TAG_IMM_PAIR,
+                    ));
+                }
+                _ => unreachable!("invalid PackedCapture tag"),
+            }
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for PackedCapture {
+    #[inline]
+    fn drop(&mut self) {
+        let word = self.0.get();
+        if is_inline_const_word(word) {
+            let bits = word as u64;
+            if (bits & 0xF) != INLINE_CONST_TAG_I32 {
+                drop(Value::Imm(Immediate::from_bits(
+                    bits & !INLINE_CONST_SIGN_BIT,
+                )));
+            }
+            return;
+        }
+        if is_inline_accessor_word(word) {
+            // Dropping the `Value::Imm` releases the heap-handle reference.
+            drop(Value::Imm(Immediate::from_bits(word as u64)));
+            return;
+        }
+        let addr = self.ptr_addr();
+        unsafe {
+            match self.tag() {
+                PACKED_TAG_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
+                PACKED_TAG_NUMBER => drop(Rc::from_raw(addr as *const Cell<Option<f64>>)),
+                PACKED_TAG_CONST_CELL => drop(Rc::from_raw(addr as *const RefCell<(Value, bool)>)),
+                PACKED_TAG_ACCESSORS => drop(Rc::from_raw(addr as *const (Value, Value))),
+                PACKED_TAG_IMM_PAIR => {
+                    let (g, s) = *Box::from_raw(addr as *mut (Immediate, Immediate));
+                    drop(Value::Imm(g));
+                    drop(Value::Imm(s));
+                }
+                _ => unreachable!("invalid PackedCapture tag"),
+            }
+        }
+    }
 }
 
 /// Capture environment for an AOT-emitted nested function factory.
 ///
-/// Keys are W3IR binding ids. A closure captures only a handful of
-/// bindings, so this is a small vector searched linearly instead of a
-/// `HashMap`: no `RandomState`, no power-of-two bucket table and no rehash as
-/// it fills. The first few inserts grow the buffer one slot at a time so a
-/// closure that captures one binding holds exactly one entry.
-#[derive(Clone, Default)]
+/// Keys are W3IR binding ids. Stored as a single thin allocation holding
+/// `CaptureHeader` (8B), `cap` `PackedCapture` values (8B each), and `cap`
+/// `u32` keys (4B each) — 12 bytes per slot instead of 48.
+#[repr(C)]
+struct CaptureHeader {
+    len: u32,
+    cap: u32,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<CaptureHeader>() % std::mem::align_of::<PackedCapture>() == 0);
+
+/// Owning thin pointer to a [`CaptureHeader`] followed by `cap` trailing
+/// `PackedCapture` slots and `cap` trailing `u32` keys in one allocation.
+#[repr(transparent)]
+struct ThinCaptureBuf(std::ptr::NonNull<CaptureHeader>);
+
+impl ThinCaptureBuf {
+    fn layout(cap: usize) -> std::alloc::Layout {
+        let values = std::alloc::Layout::array::<PackedCapture>(cap).expect("capture value layout");
+        let keys = std::alloc::Layout::array::<u32>(cap).expect("capture key layout");
+        let (layout, _) = std::alloc::Layout::new::<CaptureHeader>()
+            .extend(values)
+            .expect("capture header+values layout");
+        let (layout, _) = layout.extend(keys).expect("capture keys layout");
+        layout.pad_to_align()
+    }
+
+    fn with_capacity(cap: usize) -> Self {
+        assert!(cap > 0 && cap <= u32::MAX as usize, "capture capacity");
+        let layout = Self::layout(cap);
+        let raw = unsafe { std::alloc::alloc(layout) }.cast::<CaptureHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(layout);
+        };
+        unsafe {
+            ptr.as_ptr().write(CaptureHeader {
+                len: 0,
+                cap: cap as u32,
+            });
+        }
+        Self(ptr)
+    }
+
+    #[inline]
+    fn header(&self) -> &CaptureHeader {
+        unsafe { self.0.as_ref() }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.header().len as usize
+    }
+
+    #[inline]
+    fn cap(&self) -> usize {
+        self.header().cap as usize
+    }
+
+    #[inline]
+    fn values_ptr(&self) -> *mut PackedCapture {
+        unsafe { self.0.as_ptr().add(1).cast::<PackedCapture>() }
+    }
+
+    #[inline]
+    fn keys_ptr_for(base: *mut CaptureHeader, cap: usize) -> *mut u32 {
+        unsafe { base.add(1).cast::<PackedCapture>().add(cap).cast::<u32>() }
+    }
+
+    #[inline]
+    fn keys_ptr(&self) -> *mut u32 {
+        Self::keys_ptr_for(self.0.as_ptr(), self.cap())
+    }
+
+    #[inline]
+    fn keys_slice(&self) -> &[u32] {
+        unsafe { std::slice::from_raw_parts(self.keys_ptr(), self.len()) }
+    }
+
+    #[inline]
+    fn values_slice(&self) -> &[PackedCapture] {
+        unsafe { std::slice::from_raw_parts(self.values_ptr(), self.len()) }
+    }
+
+    #[inline]
+    fn values_mut_slice(&mut self) -> &mut [PackedCapture] {
+        unsafe { std::slice::from_raw_parts_mut(self.values_ptr(), self.len()) }
+    }
+
+    fn realloc_to(&mut self, new_cap: usize) {
+        let old_cap = self.cap();
+        if new_cap == old_cap {
+            return;
+        }
+        let len = self.len();
+        assert!(
+            new_cap > 0 && new_cap >= len && new_cap <= u32::MAX as usize,
+            "capture realloc capacity"
+        );
+        let new_layout = Self::layout(new_cap);
+        if new_cap < old_cap {
+            // Move keys down into the smaller layout before shrinking.
+            unsafe {
+                let src = Self::keys_ptr_for(self.0.as_ptr(), old_cap);
+                let dst = Self::keys_ptr_for(self.0.as_ptr(), new_cap);
+                std::ptr::copy(src, dst, len);
+            }
+        }
+        let raw = unsafe {
+            std::alloc::realloc(
+                self.0.as_ptr().cast(),
+                Self::layout(old_cap),
+                new_layout.size(),
+            )
+        }
+        .cast::<CaptureHeader>();
+        let Some(ptr) = std::ptr::NonNull::new(raw) else {
+            std::alloc::handle_alloc_error(new_layout);
+        };
+        self.0 = ptr;
+        if new_cap > old_cap {
+            // Move keys up to their new offset after growing.
+            unsafe {
+                let src = Self::keys_ptr_for(self.0.as_ptr(), old_cap);
+                let dst = Self::keys_ptr_for(self.0.as_ptr(), new_cap);
+                std::ptr::copy(src, dst, len);
+            }
+        }
+        unsafe {
+            self.0.as_mut().cap = new_cap as u32;
+        }
+    }
+
+    fn push(&mut self, key: u32, value: PackedCapture) {
+        let len = self.len();
+        let cap = self.cap();
+        if len == cap {
+            let new_cap = if cap < AotCaptureMap::EXACT_GROWTH {
+                cap + 1
+            } else {
+                cap.saturating_add(cap >> 1).max(len + 1)
+            };
+            self.realloc_to(new_cap);
+        }
+        unsafe {
+            self.values_ptr().add(len).write(value);
+            self.keys_ptr().add(len).write(key);
+            self.0.as_mut().len = (len + 1) as u32;
+        }
+    }
+
+    fn swap_remove(&mut self, index: usize) -> PackedCapture {
+        let len = self.len();
+        assert!(index < len, "capture swap_remove out of bounds");
+        let last = len - 1;
+        unsafe {
+            let values = self.values_ptr();
+            let keys = self.keys_ptr();
+            let removed = values.add(index).read();
+            if index != last {
+                values.add(index).write(values.add(last).read());
+                keys.add(index).write(keys.add(last).read());
+            }
+            self.0.as_mut().len = last as u32;
+            removed
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        Self::layout(self.cap()).size()
+    }
+}
+
+impl Drop for ThinCaptureBuf {
+    fn drop(&mut self) {
+        let cap = self.cap();
+        unsafe {
+            std::ptr::drop_in_place(self.values_mut_slice() as *mut [PackedCapture]);
+            std::alloc::dealloc(self.0.as_ptr().cast(), Self::layout(cap));
+        }
+    }
+}
+
+impl Clone for ThinCaptureBuf {
+    fn clone(&self) -> Self {
+        let len = self.len();
+        let mut out = Self::with_capacity(len.max(1));
+        for (&key, val) in self.keys_slice().iter().zip(self.values_slice().iter()) {
+            out.push(key, val.clone());
+        }
+        out
+    }
+}
+
+#[derive(Default)]
 pub struct AotCaptureMap {
-    entries: Vec<(u32, AotCapture)>,
+    buf: Option<ThinCaptureBuf>,
+}
+
+const _: () = assert!(std::mem::size_of::<AotCaptureMap>() == std::mem::size_of::<usize>());
+
+impl Clone for AotCaptureMap {
+    fn clone(&self) -> Self {
+        match &self.buf {
+            Some(buf) if buf.len() > 0 => Self {
+                buf: Some(buf.clone()),
+            },
+            _ => Self::new(),
+        }
+    }
 }
 
 impl AotCaptureMap {
@@ -1528,58 +3090,86 @@ impl AotCaptureMap {
     const EXACT_GROWTH: usize = 4;
 
     pub fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-        }
+        Self { buf: None }
     }
 
     pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(capacity),
+        if capacity == 0 {
+            Self::new()
+        } else {
+            Self {
+                buf: Some(ThinCaptureBuf::with_capacity(capacity)),
+            }
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.buf.as_ref().map_or(0, ThinCaptureBuf::len)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     pub fn capacity(&self) -> usize {
-        self.entries.capacity()
+        self.buf.as_ref().map_or(0, ThinCaptureBuf::cap)
+    }
+
+    pub fn reserve_exact(&mut self, additional: usize) {
+        if additional == 0 {
+            return;
+        }
+        let needed = self.len().saturating_add(additional);
+        match &mut self.buf {
+            Some(buf) if needed > buf.cap() => buf.realloc_to(needed),
+            Some(_) => {}
+            None => self.buf = Some(ThinCaptureBuf::with_capacity(needed)),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        self.buf.as_ref().map_or(0, ThinCaptureBuf::heap_bytes)
     }
 
     fn position(&self, key: u32) -> Option<usize> {
-        self.entries.iter().position(|(id, _)| *id == key)
+        self.buf
+            .as_ref()?
+            .keys_slice()
+            .iter()
+            .position(|&id| id == key)
     }
 
     /// Same contract as `HashMap::insert`: returns the replaced capture.
     pub fn insert(&mut self, key: u32, capture: AotCapture) -> Option<AotCapture> {
+        let packed = PackedCapture::from_capture(capture);
         if let Some(index) = self.position(key) {
-            return Some(std::mem::replace(&mut self.entries[index].1, capture));
+            let prev = std::mem::replace(
+                &mut self.buf.as_mut().unwrap().values_mut_slice()[index],
+                packed,
+            );
+            return Some(prev.into_capture());
         }
-        let len = self.entries.len();
-        if len == self.entries.capacity() && len < Self::EXACT_GROWTH {
-            self.entries.reserve_exact(1);
-        }
-        self.entries.push((key, capture));
+        let buf = self
+            .buf
+            .get_or_insert_with(|| ThinCaptureBuf::with_capacity(1));
+        buf.push(key, packed);
         None
     }
 
-    pub fn get(&self, key: &u32) -> Option<&AotCapture> {
-        self.entries
-            .iter()
-            .find(|(id, _)| id == key)
-            .map(|(_, capture)| capture)
+    pub fn get_ref(&self, key: &u32) -> Option<AotCaptureRef> {
+        let index = self.position(*key)?;
+        Some(self.buf.as_ref()?.values_slice()[index].as_ref())
     }
 
-    pub fn get_mut(&mut self, key: &u32) -> Option<&mut AotCapture> {
-        self.entries
-            .iter_mut()
-            .find(|(id, _)| id == key)
-            .map(|(_, capture)| capture)
+    /// Same lookup as the HashMap get this replaced, returning an owned
+    /// clone of the stored capture (w3cos-cranelift reads captures this way).
+    pub fn get(&self, key: &u32) -> Option<AotCapture> {
+        self.get_cloned(key)
+    }
+
+    pub fn get_cloned(&self, key: &u32) -> Option<AotCapture> {
+        let index = self.position(*key)?;
+        Some(self.buf.as_ref()?.values_slice()[index].to_capture())
     }
 
     pub fn contains_key(&self, key: &u32) -> bool {
@@ -1588,34 +3178,35 @@ impl AotCaptureMap {
 
     pub fn remove(&mut self, key: &u32) -> Option<AotCapture> {
         let index = self.position(*key)?;
-        Some(self.entries.swap_remove(index).1)
+        Some(self.buf.as_mut()?.swap_remove(index).into_capture())
     }
 
-    /// Iterates in insertion order. Callers must not rely on any order,
-    /// as with the `HashMap` this replaced.
-    pub fn iter(&self) -> impl Iterator<Item = (&u32, &AotCapture)> {
-        self.entries.iter().map(|(id, capture)| (id, capture))
+    pub fn iter_refs(&self) -> impl Iterator<Item = (u32, AotCaptureRef)> {
+        let (keys, values) = match &self.buf {
+            Some(buf) => (buf.keys_slice(), buf.values_slice()),
+            None => (&[][..], &[][..]),
+        };
+        keys.iter()
+            .copied()
+            .zip(values.iter().map(PackedCapture::as_ref))
     }
 
     pub fn keys(&self) -> impl Iterator<Item = &u32> {
-        self.entries.iter().map(|(id, _)| id)
-    }
-
-    pub fn values(&self) -> impl Iterator<Item = &AotCapture> {
-        self.entries.iter().map(|(_, capture)| capture)
+        self.buf
+            .as_ref()
+            .map_or(&[][..], ThinCaptureBuf::keys_slice)
+            .iter()
     }
 
     pub fn shrink_to_fit(&mut self) {
-        self.entries.shrink_to_fit();
-    }
-}
-
-impl std::ops::Index<&u32> for AotCaptureMap {
-    type Output = AotCapture;
-
-    fn index(&self, key: &u32) -> &AotCapture {
-        self.get(key)
-            .expect("AotCaptureMap: no capture for binding id")
+        let len = self.len();
+        if len == 0 {
+            self.buf = None;
+        } else if let Some(buf) = self.buf.as_mut()
+            && buf.cap() > len
+        {
+            buf.realloc_to(len);
+        }
     }
 }
 
@@ -1641,18 +3232,6 @@ impl Extend<(u32, AotCapture)> for AotCaptureMap {
         for (key, capture) in iter {
             self.insert(key, capture);
         }
-    }
-}
-
-impl<'a> IntoIterator for &'a AotCaptureMap {
-    type Item = (&'a u32, &'a AotCapture);
-    type IntoIter = std::iter::Map<
-        std::slice::Iter<'a, (u32, AotCapture)>,
-        fn(&'a (u32, AotCapture)) -> (&'a u32, &'a AotCapture),
-    >;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.entries.iter().map(|(id, capture)| (id, capture))
     }
 }
 
@@ -1766,8 +3345,96 @@ pub type AotFactory = fn(Value, &[Value], &AotCaptureMap) -> Value;
 /// `name` / `length` of AOT functions, keyed by factory. Generated code
 /// registers each factory once (behind a `Once`), so creating a closure stays
 /// allocation-free and the metadata is only consulted when read.
-static AOT_FUNCTION_META: std::sync::Mutex<Option<HashMap<usize, (&'static str, u32, bool)>>> =
-    std::sync::Mutex::new(None);
+/// One registered factory, packed into 24 bytes (down from 32) and stored in
+/// a plain `Vec` that is sorted lazily, so there is no bucket table, control
+/// bytes, or power-of-two capacity slack after a lookup.
+struct AotFunctionMetaEntry {
+    factory: usize,
+    name_ptr: *const u8,
+    name_len: u32,
+    /// Low 31 bits: `length`; high bit (`1 << 31`): `constructor`.
+    length_and_ctor: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<AotFunctionMetaEntry>() == 24);
+
+// Safety: `name_ptr` always points to a `&'static str` slice.
+unsafe impl Send for AotFunctionMetaEntry {}
+
+impl AotFunctionMetaEntry {
+    const CTOR_BIT: u32 = 1 << 31;
+
+    fn new(factory: AotFactory, name: &'static str, length: u32, constructor: bool) -> Self {
+        let len = u32::try_from(name.len()).expect("AOT function name exceeds u32::MAX");
+        let length_and_ctor =
+            (length & !Self::CTOR_BIT) | if constructor { Self::CTOR_BIT } else { 0 };
+        Self {
+            factory: factory as usize,
+            name_ptr: name.as_ptr(),
+            name_len: len,
+            length_and_ctor,
+        }
+    }
+
+    fn unpack(&self) -> (&'static str, u32, bool) {
+        // Safety: constructed from `&'static str` in `Self::new`.
+        let name = unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(
+                self.name_ptr,
+                self.name_len as usize,
+            ))
+        };
+        let length = self.length_and_ctor & !Self::CTOR_BIT;
+        let constructor = (self.length_and_ctor & Self::CTOR_BIT) != 0;
+        (name, length, constructor)
+    }
+}
+
+#[derive(Default)]
+struct AotFunctionMetaTable {
+    entries: Vec<AotFunctionMetaEntry>,
+    sorted: bool,
+}
+
+impl AotFunctionMetaTable {
+    fn register(
+        &mut self,
+        factory: AotFactory,
+        name: &'static str,
+        length: u32,
+        constructor: bool,
+    ) {
+        self.entries.push(AotFunctionMetaEntry::new(
+            factory,
+            name,
+            length,
+            constructor,
+        ));
+        self.sorted = false;
+    }
+
+    fn get(&mut self, factory: AotFactory) -> Option<(&'static str, u32, bool)> {
+        if !self.sorted {
+            self.entries.sort_unstable_by_key(|entry| entry.factory);
+            // Generated code registers each factory behind a `Once`, so a
+            // factory repeats only with identical metadata; keep one entry.
+            self.entries.dedup_by_key(|entry| entry.factory);
+            self.entries.shrink_to_fit();
+            self.sorted = true;
+        }
+        let key = factory as usize;
+        self.entries
+            .binary_search_by_key(&key, |entry| entry.factory)
+            .ok()
+            .map(|index| self.entries[index].unpack())
+    }
+}
+
+static AOT_FUNCTION_META: std::sync::Mutex<AotFunctionMetaTable> =
+    std::sync::Mutex::new(AotFunctionMetaTable {
+        entries: Vec::new(),
+        sorted: true,
+    });
 
 pub fn register_aot_function_meta(
     factory: AotFactory,
@@ -1778,16 +3445,11 @@ pub fn register_aot_function_meta(
     AOT_FUNCTION_META
         .lock()
         .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(factory as usize, (name, length, constructor));
+        .register(factory, name, length, constructor);
 }
 
 fn aot_function_meta(factory: AotFactory) -> Option<(&'static str, u32, bool)> {
-    AOT_FUNCTION_META
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|map| map.get(&(factory as usize)).copied())
+    AOT_FUNCTION_META.lock().unwrap().get(factory)
 }
 
 /// Object-safe call surface for host closures.
@@ -1817,13 +3479,21 @@ enum FunctionBody {
     Dyn(Box<dyn HostFn>),
     Aot {
         factory: AotFactory,
-        captures: Box<AotCaptureMap>,
+        /// Single-word thin capture buffer: `None` when empty (0 heap bytes),
+        /// or one exact-sized header + slots allocation when non-empty.
+        captures: AotCaptureMap,
     },
     /// `hits = hits + k` with no other reads. The call ignores `this` and
     /// arguments, which that shape does not observe.
     Bump {
         cell: Rc<Cell<Option<f64>>>,
         addend: f64,
+    },
+    /// `target.bind(this_arg)` with zero bound arguments and NaN-boxed
+    /// immediates, stored inline in the 16-byte payload with zero heap alloc.
+    Bound {
+        target: Immediate,
+        this_arg: Immediate,
     },
 }
 
@@ -1843,20 +3513,209 @@ fn bump_number(cell: &Cell<Option<f64>>, addend: f64) -> Value {
 /// call-slots.
 /// `HeapAllocation::aux` bit of a function whose own `prototype` slot still
 /// holds the placeholder (see [`FunctionData::get_property`]).
-const FUNCTION_AUX_PROTOTYPE_PENDING: u8 = 1;
+const FUNCTION_AUX_PROTOTYPE_PENDING: u8 = 1 << 0;
+/// `HeapAllocation::aux` bit of a function that has an entry in [`FUNCTION_ACCESSORS`].
+const FUNCTION_AUX_HAS_ACCESSORS: u8 = 1 << 1;
+/// `HeapAllocation::aux` bits 2..=3: 2-bit discriminant of [`FunctionBodyPayload`].
+const FUNCTION_AUX_BODY_SHIFT: u8 = 2;
+const FUNCTION_AUX_BODY_MASK: u8 = 0b11 << FUNCTION_AUX_BODY_SHIFT;
+const FUNCTION_BODY_DYN: u8 = 0;
+const FUNCTION_BODY_AOT: u8 = 1;
+const FUNCTION_BODY_BUMP: u8 = 2;
+const FUNCTION_BODY_BOUND: u8 = 3;
+/// `HeapAllocation::aux` bits 4..=7: 4-bit `RefCell`-equivalent borrow count
+/// for `FunctionData::props` (0 = unborrowed, 1..=14 = shared, 15 = mutable).
+const FUNCTION_AUX_BORROW_SHIFT: u8 = 4;
+const FUNCTION_AUX_BORROW_MASK: u8 = 0x0F << FUNCTION_AUX_BORROW_SHIFT;
+const FUNCTION_BORROW_MUT: u8 = 0x0F;
+
+#[repr(C)]
+union FunctionBodyPayload {
+    dyn_fn: std::mem::ManuallyDrop<Box<dyn HostFn>>,
+    aot: std::mem::ManuallyDrop<(AotFactory, AotCaptureMap)>,
+    bump: std::mem::ManuallyDrop<(Rc<Cell<Option<f64>>>, f64)>,
+    bound: std::mem::ManuallyDrop<(Immediate, Immediate)>,
+}
+
+const _: () = assert!(std::mem::size_of::<FunctionBodyPayload>() == 16);
+
+enum FunctionBodyRef<'a> {
+    Dyn(&'a dyn HostFn),
+    Aot {
+        factory: AotFactory,
+        captures: &'a AotCaptureMap,
+    },
+    Bump {
+        cell: &'a Rc<Cell<Option<f64>>>,
+        addend: f64,
+    },
+    Bound {
+        target: Immediate,
+        this_arg: Immediate,
+    },
+}
+
+struct FunctionPropsRef<'a> {
+    data: &'a FunctionData,
+}
+
+impl std::ops::Deref for FunctionPropsRef<'_> {
+    type Target = PropertyMap;
+    #[inline]
+    fn deref(&self) -> &PropertyMap {
+        unsafe { &*self.data.props.get() }
+    }
+}
+
+impl Drop for FunctionPropsRef<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let aux = self.data.allocation.aux();
+        let count = (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT;
+        debug_assert!(count > 0 && count < FUNCTION_BORROW_MUT);
+        self.data.allocation.set_aux(
+            (aux & !FUNCTION_AUX_BORROW_MASK) | ((count - 1) << FUNCTION_AUX_BORROW_SHIFT),
+        );
+    }
+}
+
+struct FunctionPropsRefMut<'a> {
+    data: &'a FunctionData,
+}
+
+impl std::ops::Deref for FunctionPropsRefMut<'_> {
+    type Target = PropertyMap;
+    #[inline]
+    fn deref(&self) -> &PropertyMap {
+        unsafe { &*self.data.props.get() }
+    }
+}
+
+impl std::ops::DerefMut for FunctionPropsRefMut<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut PropertyMap {
+        unsafe { &mut *self.data.props.get() }
+    }
+}
+
+impl Drop for FunctionPropsRefMut<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        let aux = self.data.allocation.aux();
+        debug_assert_eq!(
+            (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT,
+            FUNCTION_BORROW_MUT
+        );
+        self.data
+            .allocation
+            .set_aux(aux & !FUNCTION_AUX_BORROW_MASK);
+    }
+}
+
+thread_local! {
+    /// Out-of-line accessor table for `Object.defineProperty(fn, key, { get, set })`,
+    /// keyed by the stable address of the [`FunctionData`] inside its `Rc` or
+    /// `PageArena` slab slot.
+    static FUNCTION_ACCESSORS: RefCell<
+        crate::fast_hash::FastMap<usize, HashMap<String, (Value, Value)>>,
+    > = RefCell::new(crate::fast_hash::FastMap::default());
+}
 
 pub struct FunctionData {
-    body: FunctionBody,
-    /// Own string-keyed data properties. Ordinary functions keep ≤4 inline
-    /// (prototype, and often length/name) without a HashMap spill.
-    props: RefCell<PropertyMap>,
-    /// `Object.defineProperty(fn, key, { get, set })` accessors (rare: boxed
-    /// so ordinary functions pay one pointer).
-    /// A `Cell` (taken and put back around each access) rather than a
-    /// `RefCell`: no JS runs while the map is out, and it keeps the slot one
-    /// word instead of two.
-    accessors: std::cell::Cell<Option<Box<HashMap<String, (Value, Value)>>>>,
+    body: FunctionBodyPayload,
+    /// Own string-keyed data properties. Borrow state lives in `allocation.aux`.
+    props: std::cell::UnsafeCell<PropertyMap>,
     allocation: HeapAllocation,
+}
+
+const _: () = assert!(std::mem::size_of::<FunctionData>() == 32);
+const _: () = assert!(std::mem::size_of::<RefCell<ArrayStorage>>() <= 48);
+
+impl FunctionData {
+    #[inline]
+    fn body_tag(&self) -> u8 {
+        (self.allocation.aux() & FUNCTION_AUX_BODY_MASK) >> FUNCTION_AUX_BODY_SHIFT
+    }
+
+    #[inline]
+    fn body_ref(&self) -> FunctionBodyRef<'_> {
+        unsafe {
+            match self.body_tag() {
+                FUNCTION_BODY_DYN => FunctionBodyRef::Dyn(&**self.body.dyn_fn),
+                FUNCTION_BODY_AOT => FunctionBodyRef::Aot {
+                    factory: self.body.aot.0,
+                    captures: &self.body.aot.1,
+                },
+                FUNCTION_BODY_BUMP => FunctionBodyRef::Bump {
+                    cell: &self.body.bump.0,
+                    addend: self.body.bump.1,
+                },
+                FUNCTION_BODY_BOUND => FunctionBodyRef::Bound {
+                    target: self.body.bound.0,
+                    this_arg: self.body.bound.1,
+                },
+                _ => unreachable!("invalid FunctionBody tag"),
+            }
+        }
+    }
+
+    #[inline]
+    fn try_borrow_props(&self) -> Option<FunctionPropsRef<'_>> {
+        let aux = self.allocation.aux();
+        let count = (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT;
+        if count >= FUNCTION_BORROW_MUT - 1 {
+            return None;
+        }
+        self.allocation.set_aux(
+            (aux & !FUNCTION_AUX_BORROW_MASK) | ((count + 1) << FUNCTION_AUX_BORROW_SHIFT),
+        );
+        Some(FunctionPropsRef { data: self })
+    }
+
+    #[inline]
+    fn borrow_props(&self) -> FunctionPropsRef<'_> {
+        self.try_borrow_props()
+            .expect("FunctionData::props already mutably borrowed")
+    }
+
+    #[inline]
+    fn borrow_props_mut(&self) -> FunctionPropsRefMut<'_> {
+        let aux = self.allocation.aux();
+        let count = (aux & FUNCTION_AUX_BORROW_MASK) >> FUNCTION_AUX_BORROW_SHIFT;
+        assert_eq!(count, 0, "FunctionData::props already borrowed");
+        self.allocation.set_aux(
+            (aux & !FUNCTION_AUX_BORROW_MASK) | (FUNCTION_BORROW_MUT << FUNCTION_AUX_BORROW_SHIFT),
+        );
+        FunctionPropsRefMut { data: self }
+    }
+}
+
+impl Drop for FunctionData {
+    fn drop(&mut self) {
+        if self.allocation.aux() & FUNCTION_AUX_HAS_ACCESSORS != 0 {
+            let addr = self as *const Self as usize;
+            let removed = FUNCTION_ACCESSORS
+                .try_with(|map| map.borrow_mut().remove(&addr))
+                .ok()
+                .flatten();
+            // Drop values after releasing the thread-local borrow so nested drops
+            // can safely re-enter `FUNCTION_ACCESSORS`.
+            drop(removed);
+        }
+        unsafe {
+            match self.body_tag() {
+                FUNCTION_BODY_DYN => std::mem::ManuallyDrop::drop(&mut self.body.dyn_fn),
+                FUNCTION_BODY_AOT => std::mem::ManuallyDrop::drop(&mut self.body.aot),
+                FUNCTION_BODY_BUMP => std::mem::ManuallyDrop::drop(&mut self.body.bump),
+                FUNCTION_BODY_BOUND => {
+                    let (target, this_arg) = *self.body.bound;
+                    drop(Value::Imm(target));
+                    drop(Value::Imm(this_arg));
+                }
+                _ => unreachable!("invalid FunctionBody tag"),
+            }
+        }
+    }
 }
 
 /// A callable JS function: interned page-local handle, or host `Rc`.
@@ -1907,11 +3766,9 @@ impl FunctionData {
     /// No `Box<dyn Fn>`: the factory is a thin fn pointer and captures live in
     /// one owned map borrowed on each call.
     #[inline(never)]
-    pub fn from_aot(factory: AotFactory, captures: AotCaptureMap) -> Self {
-        Self::finish(FunctionBody::Aot {
-            factory,
-            captures: Box::new(captures),
-        })
+    pub fn from_aot(factory: AotFactory, mut captures: AotCaptureMap) -> Self {
+        captures.shrink_to_fit();
+        Self::finish(FunctionBody::Aot { factory, captures })
     }
 
     pub fn from_bump(cell: Rc<Cell<Option<f64>>>, addend: f64) -> Self {
@@ -1921,30 +3778,61 @@ impl FunctionData {
     #[inline(never)]
     fn finish(body: FunctionBody) -> Self {
         let captures_ref = match &body {
-            FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
+            FunctionBody::Dyn(_) | FunctionBody::Bump { .. } | FunctionBody::Bound { .. } => None,
+            FunctionBody::Aot { captures, .. } => Some(captures),
         };
-        let mut props = PropertyMap::new();
+        let props = PropertyMap::new();
         // Ordinary JavaScript function objects own a prototype object. The
         // compiler uses these Values for function declarations/constructors;
         // Libraries install methods on constructor prototypes before
         // constructing instances.
         //
-        // The key is inserted now (own-key order and `hasOwnProperty` are
-        // unchanged) but the object itself is created on first read: most
-        // functions (methods, callbacks, arrows compiled as ordinary
-        // functions) never touch it, and an eager object per function was
-        // one of the largest object-allocation sites of a Code-OSS boot.
-        props.insert(JsString::intern("prototype"), Value::Undefined);
+        // Neither the object nor its key is stored yet: most functions
+        // (methods, callbacks, arrows compiled as ordinary functions) never
+        // touch either, and an eager object per function, then an eager
+        // one-slot property buffer per function, were among the largest
+        // allocation sites of a Code-OSS boot. While
+        // `FUNCTION_AUX_PROTOTYPE_PENDING` is set the function owns a virtual
+        // `prototype` that is logically its first own key:
+        // - `props` holds no `prototype` key only while it holds no key at
+        //   all; [`Self::reserve_prototype_slot`] stores the placeholder
+        //   before the first other key, so own-key order is the eager order;
+        // - the first read creates the object ([`Self::materialize_prototype`]);
+        // - a write or delete of `prototype` clears the flag.
         let allocation = HeapAllocation::new(
             HeapKind::Function,
             function_heap_bytes(&props, captures_ref),
         );
-        allocation.set_aux(FUNCTION_AUX_PROTOTYPE_PENDING);
+        let (body_tag, payload) = match body {
+            FunctionBody::Dyn(inner) => (
+                FUNCTION_BODY_DYN,
+                FunctionBodyPayload {
+                    dyn_fn: std::mem::ManuallyDrop::new(inner),
+                },
+            ),
+            FunctionBody::Aot { factory, captures } => (
+                FUNCTION_BODY_AOT,
+                FunctionBodyPayload {
+                    aot: std::mem::ManuallyDrop::new((factory, captures)),
+                },
+            ),
+            FunctionBody::Bump { cell, addend } => (
+                FUNCTION_BODY_BUMP,
+                FunctionBodyPayload {
+                    bump: std::mem::ManuallyDrop::new((cell, addend)),
+                },
+            ),
+            FunctionBody::Bound { target, this_arg } => (
+                FUNCTION_BODY_BOUND,
+                FunctionBodyPayload {
+                    bound: std::mem::ManuallyDrop::new((target, this_arg)),
+                },
+            ),
+        };
+        allocation.set_aux(FUNCTION_AUX_PROTOTYPE_PENDING | (body_tag << FUNCTION_AUX_BODY_SHIFT));
         Self {
-            body,
-            props: RefCell::new(props),
-            accessors: std::cell::Cell::new(None),
+            body: payload,
+            props: std::cell::UnsafeCell::new(props),
             allocation,
         }
     }
@@ -1969,65 +3857,122 @@ impl FunctionData {
     #[cold]
     #[inline(never)]
     fn materialize_prototype(&self) {
+        if !self.prototype_pending() {
+            return;
+        }
         self.clear_prototype_pending();
         let prototype = Value::function_prototype();
-        let mut props = self.props.borrow_mut();
-        if props.contains_key("prototype") {
-            props.insert(JsString::intern("prototype"), prototype);
+        let mut props = self.borrow_props_mut();
+        // Replaces the placeholder in place when one was reserved; otherwise
+        // the map is empty and `prototype` becomes its first key.
+        props.insert(JsString::intern("prototype"), prototype);
+        self.allocation
+            .set_bytes(function_heap_bytes(&props, self.captures_for_heap()));
+    }
+
+    /// A pending `prototype` that is not stored yet (the map holds no key).
+    #[inline]
+    fn prototype_is_virtual(&self, props: &PropertyMap) -> bool {
+        self.prototype_pending() && !props.contains_key("prototype")
+    }
+
+    /// Store the pending `prototype` placeholder before the first other key
+    /// so the own-key order stays `prototype`-first.
+    #[inline]
+    fn reserve_prototype_slot(&self, props: &mut PropertyMap) {
+        if self.prototype_is_virtual(props) {
+            props.insert(JsString::intern("prototype"), Value::Undefined);
         }
+    }
+
+    #[inline]
+    fn has_accessors(&self) -> bool {
+        self.allocation.aux() & FUNCTION_AUX_HAS_ACCESSORS != 0
     }
 
     /// The `(getter, setter)` pair of an accessor property (each may be
     /// `Undefined`).
     pub fn accessor(&self, key: &str) -> Option<(Value, Value)> {
-        let accessors = self.accessors.take();
-        let pair = accessors
-            .as_ref()
-            .and_then(|accessors| accessors.get(key).cloned());
-        self.accessors.set(accessors);
-        pair
+        if !self.has_accessors() {
+            return None;
+        }
+        let addr = self as *const Self as usize;
+        FUNCTION_ACCESSORS.with(|table| {
+            table
+                .borrow()
+                .get(&addr)
+                .and_then(|accessors| accessors.get(key).cloned())
+        })
     }
 
     /// Install (or update one side of) an accessor property, replacing a
     /// data property of the same name.
     pub fn define_accessor(&self, key: &str, getter: Option<Value>, setter: Option<Value>) {
         self.delete_property(key);
-        let mut accessors = self.accessors.take().unwrap_or_default();
-        let entry = accessors
-            .entry(key.to_string())
-            .or_insert((Value::Undefined, Value::Undefined));
-        let old_getter = getter.map(|getter| std::mem::replace(&mut entry.0, getter));
-        let old_setter = setter.map(|setter| std::mem::replace(&mut entry.1, setter));
-        self.accessors.set(Some(accessors));
-        // Replaced values drop after the map is back in place.
-        drop((old_getter, old_setter));
+        let addr = self as *const Self as usize;
+        let replaced = FUNCTION_ACCESSORS.with(|table| {
+            let mut table = table.borrow_mut();
+            let accessors = table.entry(addr).or_default();
+            let entry = accessors
+                .entry(key.to_string())
+                .or_insert((Value::Undefined, Value::Undefined));
+            let old_getter = getter.map(|getter| std::mem::replace(&mut entry.0, getter));
+            let old_setter = setter.map(|setter| std::mem::replace(&mut entry.1, setter));
+            (old_getter, old_setter)
+        });
+        self.allocation
+            .set_aux(self.allocation.aux() | FUNCTION_AUX_HAS_ACCESSORS);
+        // Replaced values drop after releasing the thread-local borrow.
+        drop(replaced);
     }
 
     /// Drop an accessor property (a data definition replaces it).
     pub fn remove_accessor(&self, key: &str) -> bool {
-        let mut accessors = self.accessors.take();
-        let removed = accessors
-            .as_mut()
-            .and_then(|accessors| accessors.remove(key));
-        self.accessors.set(accessors);
-        removed.is_some()
+        if !self.has_accessors() {
+            return false;
+        }
+        let addr = self as *const Self as usize;
+        let (removed, now_empty) = FUNCTION_ACCESSORS.with(|table| {
+            let mut table = table.borrow_mut();
+            let removed = table
+                .get_mut(&addr)
+                .and_then(|accessors| accessors.remove(key));
+            let now_empty = table.get(&addr).is_some_and(HashMap::is_empty);
+            if now_empty {
+                table.remove(&addr);
+            }
+            (removed, now_empty)
+        });
+        if now_empty {
+            self.allocation
+                .set_aux(self.allocation.aux() & !FUNCTION_AUX_HAS_ACCESSORS);
+        }
+        let had = removed.is_some();
+        drop(removed);
+        had
     }
 
     pub fn call(&self, this: Value, args: Vec<Value>) -> Value {
-        match &self.body {
-            FunctionBody::Dyn(inner) => inner.invoke(this, args),
-            FunctionBody::Aot { factory, captures } => factory(this, &args, captures),
-            FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
+        match self.body_ref() {
+            FunctionBodyRef::Dyn(inner) => inner.invoke(this, args),
+            FunctionBodyRef::Aot { factory, captures } => factory(this, &args, captures),
+            FunctionBodyRef::Bump { cell, addend } => bump_number(cell, addend),
+            FunctionBodyRef::Bound { target, this_arg } => {
+                target.clone_value().call(this_arg.clone_value(), args)
+            }
         }
     }
 
     /// Invoke without allocating an argument vector. Host closures still
     /// collect a `Vec`; AOT factories receive the slice directly.
     pub fn call_slice(&self, this: Value, args: &[Value]) -> Value {
-        match &self.body {
-            FunctionBody::Dyn(inner) => inner.invoke(this, args.to_vec()),
-            FunctionBody::Aot { factory, captures } => factory(this, args, captures),
-            FunctionBody::Bump { cell, addend } => bump_number(cell, *addend),
+        match self.body_ref() {
+            FunctionBodyRef::Dyn(inner) => inner.invoke(this, args.to_vec()),
+            FunctionBodyRef::Aot { factory, captures } => factory(this, args, captures),
+            FunctionBodyRef::Bump { cell, addend } => bump_number(cell, addend),
+            FunctionBodyRef::Bound { target, this_arg } => target
+                .clone_value()
+                .call_slice(this_arg.clone_value(), args),
         }
     }
 
@@ -2035,12 +3980,12 @@ impl FunctionData {
         if key == "prototype" && self.prototype_pending() {
             self.materialize_prototype();
         }
-        if let Some(value) = self.props.borrow().get(key).cloned() {
+        if let Some(value) = self.borrow_props().get(key) {
             return value;
         }
         if matches!(key, "name" | "length")
-            && let FunctionBody::Aot { factory, .. } = &self.body
-            && let Some((name, length, _)) = aot_function_meta(*factory)
+            && let FunctionBodyRef::Aot { factory, .. } = self.body_ref()
+            && let Some((name, length, _)) = aot_function_meta(factory)
         {
             return if key == "name" {
                 Value::string(name)
@@ -2053,59 +3998,68 @@ impl FunctionData {
 
     /// Ordinary (constructor-capable) AOT function without a `prototype` yet.
     fn wants_lazy_prototype(&self) -> bool {
-        !self.props.borrow().contains_key("prototype")
-            && matches!(&self.body, FunctionBody::Aot { factory, .. }
-                if aot_function_meta(*factory).is_some_and(|(_, _, constructor)| constructor))
+        !self.prototype_pending()
+            && !self.borrow_props().contains_key("prototype")
+            && matches!(self.body_ref(), FunctionBodyRef::Aot { factory, .. }
+                if aot_function_meta(factory).is_some_and(|(_, _, constructor)| constructor))
     }
 
     pub fn has_own_property(&self, key: &str) -> bool {
-        self.props.borrow().contains_key(key)
+        (key == "prototype" && self.prototype_pending())
+            || self.borrow_props().contains_key(key)
             || self.accessor(key).is_some()
             || (matches!(key, "name" | "length")
-                && matches!(&self.body, FunctionBody::Aot { factory, .. } if aot_function_meta(*factory).is_some()))
+                && matches!(self.body_ref(), FunctionBodyRef::Aot { factory, .. } if aot_function_meta(factory).is_some()))
     }
 
     /// Ordinary `function` (not arrow / method / host): `super(...)` from a
     /// derived class runs its body on the instance.
     pub(crate) fn is_ordinary_constructor(&self) -> bool {
-        match &self.body {
-            FunctionBody::Aot { factory, .. } => {
-                aot_function_meta(*factory).is_some_and(|(_, _, constructor)| constructor)
+        match self.body_ref() {
+            FunctionBodyRef::Aot { factory, .. } => {
+                aot_function_meta(factory).is_some_and(|(_, _, constructor)| constructor)
             }
             _ => self
-                .props
-                .borrow()
+                .borrow_props()
                 .get(crate::class::FUNCTION_CONSTRUCTOR_MARKER)
-                .is_some_and(Value::to_bool),
+                .is_some_and(|v| v.to_bool()),
         }
     }
 
     pub fn keys(&self) -> Vec<String> {
         // `name` / `length` are non-enumerable on functions.
-        self.props
-            .borrow()
+        let props = self.borrow_props();
+        // A virtual `prototype` is the only own key (see `finish`).
+        if self.prototype_is_virtual(&props) {
+            return vec!["prototype".to_string()];
+        }
+        props
             .keys()
-            .filter(|key| {
+            .filter(|&key| {
                 !matches!(
-                    key.as_str(),
+                    key,
                     "name" | "length" | crate::class::FUNCTION_CONSTRUCTOR_MARKER
                 )
             })
-            .map(|key| key.as_str().to_string())
+            .map(str::to_string)
             .collect()
     }
 
     /// True when props have not spilled to HashMap (empty or ≤INLINE_CAP inline).
     #[cfg(test)]
     pub(crate) fn props_is_compact(&self) -> bool {
-        self.props.borrow().is_compact()
+        self.borrow_props().is_compact()
     }
 
     pub fn set_property(&self, key: &str, value: Value) {
+        let mut props = self.borrow_props_mut();
         if key == "prototype" {
+            // Replaces a reserved placeholder in place, or becomes the first
+            // key of the still-empty map: the eager position either way.
             self.clear_prototype_pending();
+        } else {
+            self.reserve_prototype_slot(&mut props);
         }
-        let mut props = self.props.borrow_mut();
         props.insert(JsString::intern(key), value);
         self.allocation
             .set_bytes(function_heap_bytes(&props, self.captures_for_heap()));
@@ -2115,7 +4069,7 @@ impl FunctionData {
         if key == "prototype" {
             self.clear_prototype_pending();
         }
-        let mut props = self.props.borrow_mut();
+        let mut props = self.borrow_props_mut();
         props.remove(key);
         self.allocation
             .set_bytes(function_heap_bytes(&props, self.captures_for_heap()));
@@ -2123,9 +4077,11 @@ impl FunctionData {
 
     #[inline]
     fn captures_for_heap(&self) -> Option<&AotCaptureMap> {
-        match &self.body {
-            FunctionBody::Dyn(_) | FunctionBody::Bump { .. } => None,
-            FunctionBody::Aot { captures, .. } => Some(captures.as_ref()),
+        match self.body_ref() {
+            FunctionBodyRef::Dyn(_)
+            | FunctionBodyRef::Bump { .. }
+            | FunctionBodyRef::Bound { .. } => None,
+            FunctionBodyRef::Aot { captures, .. } => Some(captures),
         }
     }
 
@@ -2180,8 +4136,8 @@ impl Clone for JsFunction {
 
 impl JsFunction {
     pub fn aot_factory_address(&self) -> Option<usize> {
-        match &self.data().body {
-            FunctionBody::Aot { factory, .. } => Some(*factory as usize),
+        match self.data().body_ref() {
+            FunctionBodyRef::Aot { factory, .. } => Some(factory as usize),
             _ => None,
         }
     }
@@ -2592,7 +4548,7 @@ impl Value {
                     .borrow()
                     .iter()
                     .map(|value| {
-                        if is_array_hole(value) || value.is_nullish() {
+                        if is_array_hole(&value) || value.is_nullish() {
                             String::new()
                         } else {
                             value.to_js_string()
@@ -2704,7 +4660,7 @@ impl Value {
                 Value::Bool(
                     arr.borrow()
                         .get(idx)
-                        .is_some_and(|value| !is_array_hole(value)),
+                        .is_some_and(|value| !is_array_hole(&value)),
                 )
             } else {
                 Value::Bool(false)
@@ -2777,7 +4733,6 @@ impl Value {
             return if let Ok(idx) = key.parse::<usize>() {
                 arr.borrow()
                     .get(idx)
-                    .cloned()
                     .map(array_slot_value)
                     .unwrap_or(Value::Undefined)
             } else if key == "length" {
@@ -2978,7 +4933,7 @@ impl Value {
                 if idx >= a.len() {
                     a.resize_with(idx + 1, array_hole);
                 }
-                a[idx] = value;
+                a.set_value(idx, value);
             } else if key == "length" && crate::binary::typed_array_property(self, key).is_none() {
                 set_array_length(&mut arr.borrow_mut(), &value);
             }
@@ -3022,9 +4977,7 @@ impl Value {
             _ if self.as_array().is_some() => {
                 let array = self.as_array().expect("array");
                 if let Ok(index) = key.parse::<usize>() {
-                    if let Some(slot) = array.borrow_mut().get_mut(index) {
-                        *slot = array_hole();
-                    }
+                    array.borrow_mut().set_value(index, array_hole());
                 }
                 true
             }
@@ -3044,21 +4997,57 @@ impl Value {
 // ── Inline caches (see `crate::ic`) ───────────────────────────────────
 
 impl Value {
-    /// Borrow a plain object's cell without taking a count. `None` for
-    /// every other value (DOM immediates, arrays, functions, primitives).
     #[inline(always)]
-    fn ic_object_cell<R>(
+    fn ic_with_object_borrowed<R>(
         &self,
-        f: impl FnOnce(&RefCell<crate::JsObject>) -> Option<R>,
+        f: impl FnOnce(&crate::JsObject) -> Option<R>,
     ) -> Option<R> {
         match self {
-            Value::Object(object) => f(object),
+            Value::Object(object) => {
+                let guard = object.try_borrow().ok()?;
+                f(&guard)
+            }
             Value::Imm(imm) => {
-                let ptr = crate::page_arena::object_ptr(imm.object_handle()?)?;
-                // Safety: `self` owns a strong count for this handle, so the
-                // slot stays live (and its chunk in place) while `f` runs; `f`
-                // never resets the page.
-                f(unsafe { &*ptr })
+                let handle = imm.object_handle()?;
+                let ptr = crate::page_arena::object_ptr(handle)?;
+                if !crate::page_arena::try_borrow_slot(crate::page_arena::SlotKind::Object, handle)
+                {
+                    return None;
+                }
+                let guard = JsObjectGuard::Interned {
+                    handle,
+                    object: unsafe { &*(*ptr).get() },
+                };
+                f(&guard)
+            }
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    fn ic_with_object_borrowed_mut<R>(
+        &self,
+        f: impl FnOnce(&mut crate::JsObject) -> Option<R>,
+    ) -> Option<R> {
+        match self {
+            Value::Object(object) => {
+                let mut guard = object.try_borrow_mut().ok()?;
+                f(&mut guard)
+            }
+            Value::Imm(imm) => {
+                let handle = imm.object_handle()?;
+                let ptr = crate::page_arena::object_ptr(handle)?;
+                if !crate::page_arena::try_borrow_mut_slot(
+                    crate::page_arena::SlotKind::Object,
+                    handle,
+                ) {
+                    return None;
+                }
+                let mut guard = JsObjectGuardMut::Interned {
+                    handle,
+                    object: unsafe { &mut *(*ptr).get() },
+                };
+                f(&mut guard)
             }
             _ => None,
         }
@@ -3067,23 +5056,19 @@ impl Value {
     #[inline(always)]
     fn ic_get_hit(&self, ic: &crate::ic::PropIc) -> Option<Value> {
         let (shape, proto_shape, slot) = ic.load()?;
-        self.ic_object_cell(|cell| {
-            let object = cell.try_borrow().ok()?;
+        self.ic_with_object_borrowed(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
             let value = if proto_shape == 0 {
-                object.properties.slot_if_shape(shape, slot)?.clone()
+                object.properties.slot_if_shape(shape, slot)?
             } else {
                 if object.properties.shape_id()? != shape {
                     return None;
                 }
                 let proto = object.prototype.as_ref()?;
-                if !proto.is_live() {
-                    return None;
-                }
-                let proto = proto.try_borrow().ok()?;
-                proto.properties.slot_if_shape(proto_shape, slot)?.clone()
+                proto
+                    .with_try_borrowed(|proto| proto.properties.slot_if_shape(proto_shape, slot))?
             };
             // `undefined` may need the accessor fallback of the generic path.
             (!value.is_undefined()).then_some(value)
@@ -3091,8 +5076,7 @@ impl Value {
     }
 
     fn ic_fill_get(&self, key: &str, ic: &crate::ic::PropIc) {
-        let _ = self.ic_object_cell(|cell| {
-            let object = cell.try_borrow().ok()?;
+        let _ = self.ic_with_object_borrowed(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
@@ -3105,11 +5089,8 @@ impl Value {
                 return None;
             }
             let proto = object.prototype.as_ref()?;
-            if !proto.is_live() {
-                return None;
-            }
-            let proto = proto.try_borrow().ok()?;
-            let (proto_shape, slot) = proto.properties.shaped_slot(key)?;
+            let (proto_shape, slot) =
+                proto.with_try_borrowed(|proto| proto.properties.shaped_slot(key))?;
             ic.store(shape, proto_shape, slot);
             Some(())
         });
@@ -3156,13 +5137,25 @@ impl Value {
             return Err(value);
         };
         let mut value = Some(value);
-        let old = self.ic_object_cell(|cell| {
-            let mut object = cell.try_borrow_mut().ok()?;
+        let old = self.ic_with_object_borrowed_mut(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
-            let target = object.properties.slot_mut_if_shape(shape, slot)?;
-            Some(std::mem::replace(target, value.take().expect("value")))
+            match object
+                .properties
+                .replace_slot_if_shape(shape, slot, value.take().expect("value"))
+            {
+                Ok((old, widened)) => {
+                    if widened {
+                        object.refresh_heap_accounting();
+                    }
+                    Some(old)
+                }
+                Err(returned) => {
+                    value = Some(returned);
+                    None
+                }
+            }
         });
         match old {
             // Drop the previous value after the object borrow is released.
@@ -3175,8 +5168,7 @@ impl Value {
     }
 
     fn ic_fill_set(&self, key: &str, ic: &crate::ic::PropIc) {
-        let _ = self.ic_object_cell(|cell| {
-            let object = cell.try_borrow().ok()?;
+        let _ = self.ic_with_object_borrowed(|object| {
             if object.proxy_handler().is_some() {
                 return None;
             }
@@ -3275,12 +5267,16 @@ impl Value {
         Self::arena_object(crate::JsObject::from_map(props))
     }
 
+    pub(crate) fn object_from_property_map(properties: crate::property_map::PropertyMap) -> Self {
+        Self::arena_object(crate::JsObject::from_property_map(properties))
+    }
+
     /// An object literal / `new Object()`: like [`Self::object`], with
     /// `Object.prototype` as its prototype (`{} instanceof Object`,
     /// `({}).hasOwnProperty`, `({}).constructor === Object`).
     pub fn object_literal(props: HashMap<String, Value>) -> Self {
         let mut object = crate::JsObject::from_map(props);
-        object.prototype = crate::builtins::object_prototype_ref();
+        object.prototype = crate::builtins::object_prototype_ref().map(CompactObjectRef::from_ref);
         Self::arena_object(object)
     }
 
@@ -3289,7 +5285,7 @@ impl Value {
     /// invalidate inline caches.
     pub fn object_with_prototype(prototype: &Value, props: HashMap<String, Value>) -> Self {
         let mut object = crate::JsObject::from_map(props);
-        object.prototype = prototype.as_object();
+        object.prototype = prototype.as_object().map(CompactObjectRef::from_ref);
         Self::arena_object(object)
     }
 
@@ -3297,14 +5293,15 @@ impl Value {
     /// once the page's `Object` exists (see `object_prototype_ref_if_built`).
     pub(crate) fn function_prototype() -> Self {
         let mut object = crate::JsObject::from_map(HashMap::new());
-        object.prototype = crate::builtins::object_prototype_ref_if_built();
+        object.prototype =
+            crate::builtins::object_prototype_ref_if_built().map(CompactObjectRef::from_ref);
         Self::arena_object(object)
     }
 
     /// Non-escaping object literal; see [`Self::local_object`].
     pub fn local_object_literal(props: HashMap<String, Value>) -> Self {
         let mut object = crate::JsObject::from_map(props);
-        object.prototype = crate::builtins::object_prototype_ref();
+        object.prototype = crate::builtins::object_prototype_ref().map(CompactObjectRef::from_ref);
         Value::Object(Rc::new(RefCell::new(object)))
     }
 
@@ -3605,7 +5602,7 @@ impl Value {
                             values
                                 .borrow()
                                 .get(index)
-                                .is_some_and(|value| !is_array_hole(value))
+                                .is_some_and(|value| !is_array_hole(&value))
                         })
                 }
                 _ if self.as_function().is_some() => self
@@ -3638,12 +5635,7 @@ impl Value {
             (this, "apply") if this.is_function_like_for("apply") => {
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
                 let applied_args = match args.get(1).and_then(Value::as_array) {
-                    Some(values) => values
-                        .borrow()
-                        .iter()
-                        .cloned()
-                        .map(array_slot_value)
-                        .collect(),
+                    Some(values) => values.borrow().iter().map(array_slot_value).collect(),
                     None => Vec::new(),
                 };
                 return self.call(this_arg, applied_args);
@@ -3651,9 +5643,23 @@ impl Value {
             (this, "bind") if this.is_function_like_for("bind") => {
                 let target = self.clone();
                 let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
-                let bound_args: Vec<Value> = args.into_iter().skip(1).collect();
+                if args.len() <= 1 {
+                    if let (Some(_), Some(_)) = (target.as_immediate(), this_arg.as_immediate()) {
+                        let target_imm = target.try_into_immediate().ok().expect("immediate");
+                        let this_imm = this_arg.try_into_immediate().ok().expect("immediate");
+                        return Value::arena_function(FunctionData::finish(FunctionBody::Bound {
+                            target: target_imm,
+                            this_arg: this_imm,
+                        }));
+                    }
+                    return Value::function(move |_, call_args| {
+                        target.call(this_arg.clone(), call_args)
+                    });
+                }
+                let bound_args: Box<[Value]> = args.into_iter().skip(1).collect();
                 return Value::function(move |_, call_args| {
-                    let mut combined = bound_args.clone();
+                    let mut combined = Vec::with_capacity(bound_args.len() + call_args.len());
+                    combined.extend(bound_args.iter().cloned());
                     combined.extend(call_args);
                     target.call(this_arg.clone(), combined)
                 });
@@ -4125,7 +6131,7 @@ impl Value {
                 let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
                 // Snapshot so a callback may mutate the array without a
                 // RefCell re-borrow panic.
-                let snapshot: Vec<Value> = values.borrow().iter().cloned().collect();
+                let snapshot: Vec<Value> = values.borrow().to_vec();
                 let filtered = snapshot
                     .into_iter()
                     .enumerate()
@@ -4167,9 +6173,7 @@ impl Value {
                 }
                 let mut target = values.borrow_mut();
                 for (index, value) in source.into_iter().enumerate() {
-                    if let Some(slot) = target.get_mut(offset + index) {
-                        *slot = value;
-                    }
+                    target.set_value(offset + index, value);
                 }
                 return Value::Undefined;
             }
@@ -4177,7 +6181,7 @@ impl Value {
                 let values = self.as_array().expect("array");
                 let callback = args.first().cloned().unwrap_or(Value::Undefined);
                 let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
-                let snapshot: Vec<Value> = values.borrow().iter().cloned().collect();
+                let snapshot: Vec<Value> = values.borrow().to_vec();
                 for (index, value) in snapshot.into_iter().enumerate() {
                     if is_array_hole(&value) {
                         continue;
@@ -4281,7 +6285,7 @@ impl Value {
                 let iterable_snapshot = object.borrow().get_direct("__w3cosIterableSnapshot");
                 if iterable_snapshot.is_function() {
                     if let Some(values) = iterable_snapshot.call(self.clone(), vec![]).as_array() {
-                        return ValueIterator::new(values.borrow().clone().into_iter());
+                        return ValueIterator::new(values.borrow().to_vec().into_iter());
                     }
                 }
                 // Monaco's command registry stores commands in its own
@@ -4316,7 +6320,7 @@ impl Value {
                     object.borrow().get_direct("__w3cosMapValues")
                 };
                 match values.as_array() {
-                    Some(values) => ValueIterator::new(values.borrow().clone().into_iter()),
+                    Some(values) => ValueIterator::new(values.borrow().to_vec().into_iter()),
                     None => ValueIterator::new(Vec::new().into_iter()),
                 }
             }
@@ -4637,7 +6641,7 @@ fn array_call_method(
     // elements, so a callback that mutates the array cannot hit a RefCell
     // re-borrow panic.
     let this_arg = || arg(1);
-    let snapshot = || values.borrow().iter().cloned().collect::<Vec<Value>>();
+    let snapshot = || values.borrow().to_vec();
     Some(match key {
         "filter" | "push" | "forEach" | "set" => return None, // handled by dedicated arms
         "pop" => values
@@ -4654,15 +6658,23 @@ fn array_call_method(
         }
         "unshift" => {
             let mut values = values.borrow_mut();
-            values.vec_mut().splice(0..0, args.iter().cloned());
-            values.refresh_heap_accounting();
+            let mut next = Vec::with_capacity(args.len() + values.len());
+            next.extend(args.iter().cloned());
+            next.extend(values.iter());
+            values.replace_values(next);
             Value::Number(values.len() as f64)
         }
         "slice" => {
             let values = values.borrow();
             let start = array_index(args.first(), values.len(), 0);
             let end = array_index(args.get(1), values.len(), values.len());
-            Value::array(values[start.min(end)..end].to_vec())
+            let mut out = Vec::with_capacity(end.saturating_sub(start));
+            for i in start.min(end)..end {
+                if let Some(v) = values.get(i) {
+                    out.push(v);
+                }
+            }
+            Value::array(out)
         }
         "splice" => {
             let mut values = values.borrow_mut();
@@ -4756,7 +6768,6 @@ fn array_call_method(
             let hit = values
                 .borrow()
                 .iter()
-                .cloned()
                 .map(array_slot_value)
                 .any(|value| value.strict_eq(&needle));
             Value::Bool(hit)
@@ -4766,7 +6777,7 @@ fn array_call_method(
             let index = values
                 .borrow()
                 .iter()
-                .position(|value| !is_array_hole(value) && value.strict_eq(&needle))
+                .position(|value| !is_array_hole(&value) && value.strict_eq(&needle))
                 .map(|index| index as f64)
                 .unwrap_or(-1.0);
             Value::Number(index)
@@ -4776,7 +6787,7 @@ fn array_call_method(
             let index = values
                 .borrow()
                 .iter()
-                .rposition(|value| !is_array_hole(value) && value.strict_eq(&needle))
+                .rposition(|value| !is_array_hole(&value) && value.strict_eq(&needle))
                 .map(|index| index as f64)
                 .unwrap_or(-1.0);
             Value::Number(index)
@@ -4792,7 +6803,7 @@ fn array_call_method(
                     .borrow()
                     .iter()
                     .map(|value| {
-                        if is_array_hole(value) || value.is_nullish() {
+                        if is_array_hole(&value) || value.is_nullish() {
                             String::new()
                         } else {
                             value.to_js_string()
@@ -4803,10 +6814,10 @@ fn array_call_method(
             )
         }
         "concat" => {
-            let mut out = values.borrow().clone();
+            let mut out = values.borrow().to_vec();
             for item in &args {
                 if let Some(inner) = item.as_array() {
-                    out.extend(inner.borrow().iter().cloned());
+                    out.extend(inner.borrow().iter());
                 } else {
                     out.push(item.clone());
                 }
@@ -4823,22 +6834,17 @@ fn array_call_method(
                     .enumerate()
                     .find(|(_, value)| !is_array_hole(value))
                 {
-                    Some((index, first)) => (first.clone(), index + 1),
+                    Some((index, first)) => (first, index + 1),
                     None => return Some(Value::Undefined),
                 },
             };
             for (index, value) in values.iter().enumerate().skip(start) {
-                if is_array_hole(value) {
+                if is_array_hole(&value) {
                     continue;
                 }
                 acc = f.call(
                     Value::Undefined,
-                    vec![
-                        acc,
-                        value.clone(),
-                        Value::Number(index as f64),
-                        this.clone(),
-                    ],
+                    vec![acc, value, Value::Number(index as f64), this.clone()],
                 );
             }
             acc
@@ -4854,29 +6860,27 @@ fn array_call_method(
                     .rev()
                     .find(|(_, value)| !is_array_hole(value))
                 {
-                    Some((index, last)) => (last.clone(), index),
+                    Some((index, last)) => (last, index),
                     None => return Some(Value::Undefined),
                 },
             };
             for index in (0..start).rev() {
-                if is_array_hole(&values[index]) {
+                let Some(val) = values.get(index) else {
+                    continue;
+                };
+                if is_array_hole(&val) {
                     continue;
                 }
                 acc = f.call(
                     Value::Undefined,
-                    vec![
-                        acc,
-                        values[index].clone(),
-                        Value::Number(index as f64),
-                        this.clone(),
-                    ],
+                    vec![acc, val, Value::Number(index as f64), this.clone()],
                 );
             }
             acc
         }
         "sort" => {
             let comparator = args.first().cloned();
-            let mut sorted = values.borrow().clone();
+            let mut sorted = values.borrow().to_vec();
             sorted.sort_by(|left, right| match &comparator {
                 _ if is_array_hole(left) && is_array_hole(right) => std::cmp::Ordering::Equal,
                 _ if is_array_hole(left) => std::cmp::Ordering::Greater,
@@ -4904,10 +6908,9 @@ fn array_call_method(
             let end = array_index(args.get(2), length, length).max(start);
             let fill_value = arg(0);
             let mut values = values.borrow_mut();
-            for slot in &mut values[start..end] {
-                *slot = fill_value.clone();
+            for idx in start..end {
+                values.set_value(idx, fill_value.clone());
             }
-            values.refresh_heap_accounting();
             this.clone()
         }
         "flat" => {
@@ -4915,9 +6918,9 @@ fn array_call_method(
                 .first()
                 .map(|v| v.to_number().max(0.0) as usize)
                 .unwrap_or(1);
-            fn flatten(into: &mut Vec<Value>, items: &[Value], depth: usize) {
-                for item in items {
-                    if is_array_hole(item) {
+            fn flatten(into: &mut Vec<Value>, items: &ArrayStorage, depth: usize) {
+                for item in items.iter() {
+                    if is_array_hole(&item) {
                         continue;
                     }
                     if depth > 0 {
@@ -4926,7 +6929,7 @@ fn array_call_method(
                             continue;
                         }
                     }
-                    into.push(item.clone());
+                    into.push(item);
                 }
             }
             let mut out = Vec::new();
@@ -4943,7 +6946,7 @@ fn array_call_method(
                 }
                 let mapped = f.call(receiver.clone(), callback_args(value, index));
                 if let Some(inner) = mapped.as_array() {
-                    out.extend(inner.borrow().iter().cloned());
+                    out.extend(inner.borrow().iter());
                 } else {
                     out.push(mapped);
                 }
@@ -4955,7 +6958,6 @@ fn array_call_method(
             let index = array_index(args.first(), values.len(), values.len());
             values
                 .get(index)
-                .cloned()
                 .map(array_slot_value)
                 .unwrap_or(Value::Undefined)
         }
@@ -4965,6 +6967,9 @@ fn array_call_method(
 
 impl From<&str> for Value {
     fn from(value: &str) -> Self {
+        if value.len() >= LONG_STRING_HEAP_BYTES {
+            return Value::from_js_string(JsString::heap(value));
+        }
         Value::from_js_string(JsString::intern(value))
     }
 }
@@ -5164,7 +7169,7 @@ fn concat_js_values(left: &Value, right: &Value) -> Value {
 /// buffers, JSON text) at least this long are heap (`Rc`) strings rather
 /// than page-interned ones: interned strings are never freed before a page
 /// reset. See [`concat_js_values`] and `From<String> for Value`.
-pub(crate) const LONG_STRING_HEAP_BYTES: usize = 1024;
+pub(crate) const LONG_STRING_HEAP_BYTES: usize = 128;
 
 impl Value {
     /// ECMAScript `+` (addition or string concatenation).
@@ -5457,7 +7462,7 @@ impl fmt::Debug for Value {
             ValueUnpack::Bool(b) => write!(f, "{b}"),
             ValueUnpack::Number(n) => write!(f, "{n}"),
             ValueUnpack::String(s) => write!(f, "{s:?}"),
-            ValueUnpack::Array(arr) => write!(f, "{:?}", arr.borrow()),
+            ValueUnpack::Array(arr) => write!(f, "{:?}", &*arr.borrow()),
             ValueUnpack::Object(_) => write!(f, "{{...}}"),
             ValueUnpack::Function(_) => write!(f, "[Function]"),
         }
@@ -5647,6 +7652,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wave2_empty_aot_captures_are_not_boxed() {
+        fn factory(_this: Value, _args: &[Value], captures: &AotCaptureMap) -> Value {
+            Value::Number(captures.len() as f64)
+        }
+        assert_eq!(std::mem::size_of::<FunctionBodyPayload>(), 16);
+        assert_eq!(std::mem::size_of::<FunctionData>(), 32);
+        assert_eq!(std::mem::size_of::<AotCaptureMap>(), 8);
+        assert_eq!(std::mem::size_of::<PackedCapture>(), 8);
+        let empty = FunctionData::from_aot(factory, AotCaptureMap::new());
+        match empty.body_ref() {
+            FunctionBodyRef::Aot { captures, .. } => {
+                assert!(captures.is_empty());
+                assert_eq!(captures.capacity(), 0);
+            }
+            _ => panic!("AOT body"),
+        }
+        assert_eq!(empty.call(Value::Undefined, Vec::new()), Value::Number(0.0));
+        assert_eq!(empty.call_slice(Value::Undefined, &[]), Value::Number(0.0));
+        let mut map = AotCaptureMap::with_capacity(8);
+        map.insert(
+            3,
+            AotCapture::Number(Rc::new(std::cell::Cell::new(Some(1.0)))),
+        );
+        let full = FunctionData::from_aot(factory, map);
+        match full.body_ref() {
+            FunctionBodyRef::Aot { captures, .. } => {
+                assert_eq!(captures.len(), 1);
+                assert_eq!(captures.capacity(), 1, "from_aot trims slack");
+            }
+            _ => panic!("AOT body"),
+        }
+        assert_eq!(full.call(Value::Undefined, Vec::new()), Value::Number(1.0));
+    }
+
     fn function_accessors_round_trip_and_release_replaced_values() {
         let getter_payload = Rc::new(RefCell::new(ArrayStorage::new(Vec::new())));
         let function = FunctionData::new(|_, _| Value::Undefined);
@@ -6394,6 +8433,52 @@ mod tests {
             started.elapsed() < std::time::Duration::from_secs(20),
             "{:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn inline_bound_function_uses_zero_heap_alloc_and_preserves_semantics() {
+        let target = Value::function(|this, args| {
+            let base = this.get_property("base").to_number();
+            let sum: f64 = args.iter().map(Value::to_number).sum();
+            Value::Number(base + sum)
+        });
+        let this_obj = Value::object(HashMap::new());
+        this_obj.set_property("base", Value::Number(10.0));
+
+        // Zero-bound-arg bind on arena immediates uses inline FunctionBody::Bound.
+        let bound = target.call_method("bind", vec![this_obj.clone()]);
+        assert_eq!(
+            bound.call(
+                Value::Undefined,
+                vec![Value::Number(2.0), Value::Number(3.0)]
+            ),
+            Value::Number(15.0)
+        );
+        assert_eq!(
+            bound.call_slice(Value::Undefined, &[Value::Number(4.0), Value::Number(5.0)]),
+            Value::Number(19.0)
+        );
+
+        // Bound arguments still prepend in order.
+        let bound_with_args = target.call_method(
+            "bind",
+            vec![this_obj.clone(), Value::Number(100.0), Value::Number(20.0)],
+        );
+        assert_eq!(
+            bound_with_args.call(Value::Undefined, vec![Value::Number(5.0)]),
+            Value::Number(135.0)
+        );
+
+        // Non-immediate `this` (heap string) falls back cleanly.
+        let heap_this = Value::String(JsString::heap("hello"));
+        let target2 = Value::function(|this, args| {
+            Value::from(format!("{}:{}", this.to_js_string(), args.len()).as_str())
+        });
+        let bound_heap = target2.call_method("bind", vec![heap_this]);
+        assert_eq!(
+            bound_heap.call(Value::Undefined, vec![Value::Number(1.0)]),
+            Value::from("hello:1")
         );
     }
 
@@ -7161,6 +9246,50 @@ mod tests {
     }
 
     #[test]
+    fn packed_capture_immediate_accessor_pair_round_trips() {
+        let cell = Rc::new(Cell::new(10.0_f64));
+        let cell_get = Rc::clone(&cell);
+        let cell_set = Rc::clone(&cell);
+        let getter = Value::function(move |_, _| Value::Number(cell_get.get()));
+        let setter = Value::function(move |_, args| {
+            if let Some(v) = args.first() {
+                cell_set.set(v.to_number());
+            }
+            Value::Undefined
+        });
+        assert!(getter.as_immediate().is_some());
+        assert!(setter.as_immediate().is_some());
+
+        let mut map = AotCaptureMap::new();
+        map.insert(7, AotCapture::Accessors(getter, setter));
+        let cloned = map.clone();
+        drop(map);
+
+        match cloned.get_ref(&7).expect("capture") {
+            AotCaptureRef::Accessors(g, s) => {
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 10.0);
+                s.call(Value::Undefined, vec![Value::Number(42.0)]);
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 42.0);
+            }
+            _ => panic!("expected Accessors"),
+        }
+        // Fallback path when one side is a non-immediate host Value.
+        let host_getter = Value::Function(Rc::new(FunctionData::new(|_, _| Value::Number(99.0))));
+        let imm_setter = Value::function(|_, _| Value::Undefined);
+        let mut fallback = AotCaptureMap::new();
+        fallback.insert(3, AotCapture::Accessors(host_getter, imm_setter));
+        let fallback_clone = fallback.clone();
+        drop(fallback);
+        match fallback_clone.get_ref(&3).expect("fallback") {
+            AotCaptureRef::Accessors(g, s) => {
+                assert_eq!(g.call(Value::Undefined, Vec::new()).to_number(), 99.0);
+                assert!(s.is_callable());
+            }
+            _ => panic!("expected Accessors"),
+        }
+    }
+
+    #[test]
     fn string_clone_shares_rc_bytes() {
         let a = Value::string("interned-clone-test");
         let b = a.clone();
@@ -7622,10 +9751,112 @@ mod tests {
     }
 
     #[test]
+    fn untouched_functions_store_no_prototype_slot_with_eager_semantics() {
+        crate::page_arena::reset();
+        // An untouched function allocates no property buffer at all, yet
+        // still reports its own `prototype`.
+        let func = Value::function(|_, _| Value::Undefined);
+        let js = func.as_function().expect("function");
+        assert!(js.data().borrow_props().is_empty());
+        assert_eq!(js.data().borrow_props().heap_bytes(), 0);
+        assert!(js.has_own_property("prototype"));
+        assert_eq!(js.keys(), vec!["prototype".to_string()]);
+        let host = FunctionData::new(|_, _| Value::Undefined);
+        assert!(host.borrow_props().is_empty());
+        assert!(host.has_own_property("prototype"));
+        assert!(!host.has_own_property("missing"));
+        assert_eq!(host.keys(), vec!["prototype".to_string()]);
+
+        // Own-key order (`JsFunction::keys`, the function own-key surface)
+        // keeps `prototype` first, before keys added later, both before and
+        // after the first read.
+        let ordered = Value::function(|_, _| Value::Undefined);
+        ordered.set_property("a", Value::Number(1.0));
+        ordered.set_property("b", Value::Number(2.0));
+        let ordered_js = ordered.as_function().expect("function");
+        assert_eq!(
+            ordered_js.keys(),
+            vec!["prototype".to_string(), "a".to_string(), "b".to_string()]
+        );
+        assert!(ordered.get_property("prototype").is_object());
+        assert_eq!(
+            ordered_js.keys(),
+            vec!["prototype".to_string(), "a".to_string(), "b".to_string()]
+        );
+
+        // hasOwnProperty('prototype') through the JS-visible path.
+        let has_own = |value: &Value, key: &str| {
+            crate::builtins::object_value()
+                .get_property("prototype")
+                .get_property("hasOwnProperty")
+                .call(value.clone(), vec![Value::string(key)])
+                .to_bool()
+        };
+        let probe = Value::function(|_, _| Value::Undefined);
+        assert!(has_own(&probe, "prototype"));
+
+        // `delete fn.prototype` on an untouched function removes it for good,
+        // and the virtual key does not come back when other keys are added.
+        let deleted = Value::function(|_, _| Value::Undefined);
+        let deleted_js = deleted.as_function().expect("function");
+        deleted_js.delete_property("prototype");
+        assert!(!deleted_js.has_own_property("prototype"));
+        assert!(!has_own(&deleted, "prototype"));
+        assert!(deleted_js.keys().is_empty());
+        deleted.set_property("later", Value::Number(1.0));
+        assert_eq!(deleted_js.keys(), vec!["later".to_string()]);
+        assert!(!deleted_js.has_own_property("prototype"));
+        // Deleting after another key was added removes the reserved slot.
+        let deleted_late = Value::function(|_, _| Value::Undefined);
+        let deleted_late_js = deleted_late.as_function().expect("function");
+        deleted_late.set_property("x", Value::Number(1.0));
+        deleted_late_js.delete_property("prototype");
+        assert_eq!(deleted_late_js.keys(), vec!["x".to_string()]);
+        assert!(!deleted_late_js.has_own_property("prototype"));
+
+        // Object.defineProperty(fn, 'prototype', { value }) keeps the
+        // `prototype`-first position and wins over the lazy object.
+        let defined = Value::function(|_, _| Value::Undefined);
+        defined.set_property("y", Value::Number(1.0));
+        let custom = Value::object(HashMap::new());
+        crate::class::define_property_from_js(
+            &defined,
+            "prototype",
+            &Value::object(HashMap::from([("value".into(), custom.clone())])),
+        );
+        assert!(defined.get_property("prototype").strict_eq(&custom));
+        let defined_js = defined.as_function().expect("function");
+        assert_eq!(
+            defined_js.keys(),
+            vec!["prototype".to_string(), "y".to_string()]
+        );
+        let defined_first = Value::function(|_, _| Value::Undefined);
+        crate::class::define_property_from_js(
+            &defined_first,
+            "prototype",
+            &Value::object(HashMap::from([("value".into(), custom.clone())])),
+        );
+        assert!(defined_first.get_property("prototype").strict_eq(&custom));
+        assert_eq!(
+            defined_first.as_function().expect("function").keys(),
+            vec!["prototype".to_string()]
+        );
+
+        // A read materializes exactly one key and reuses it afterwards.
+        let read = Value::function(|_, _| Value::Undefined);
+        let read_js = read.as_function().expect("function");
+        let prototype = read.get_property("prototype");
+        assert!(prototype.is_object());
+        assert_eq!(read_js.data().borrow_props().len(), 1);
+        assert!(prototype.strict_eq(&read.get_property("prototype")));
+        crate::page_arena::reset();
+    }
+
+    #[test]
     fn aot_capture_map_keeps_hash_map_semantics_with_exact_small_buffers() {
         let number = |n: f64| AotCapture::Accessors(Value::Number(n), Value::Undefined);
-        let read = |map: &AotCaptureMap, id: u32| match map.get(&id) {
-            Some(AotCapture::Accessors(getter, _)) => Some(getter.to_number()),
+        let read = |map: &AotCaptureMap, id: u32| match map.get_ref(&id) {
+            Some(AotCaptureRef::Accessors(getter, _)) => Some(getter.to_number()),
             _ => None,
         };
         let mut map = AotCaptureMap::new();
@@ -7643,7 +9874,10 @@ mod tests {
         let mut ids = map.keys().copied().collect::<Vec<_>>();
         ids.sort_unstable();
         assert_eq!(ids, vec![3, 9]);
-        assert!(matches!(map[&3], AotCapture::Accessors(..)));
+        assert!(matches!(
+            map.get_ref(&3),
+            Some(AotCaptureRef::Accessors(..))
+        ));
         for id in 10..40 {
             map.insert(id, number(f64::from(id)));
         }
@@ -7659,7 +9893,8 @@ mod tests {
         crate::page_arena::reset();
         fn factory(this: Value, args: &[Value], captures: &AotCaptureMap) -> Value {
             assert!(this.is_undefined());
-            let AotCapture::Accessors(getter, _) = captures.get(&7).expect("capture 7") else {
+            let AotCaptureRef::Accessors(getter, _) = captures.get_ref(&7).expect("capture 7")
+            else {
                 panic!("accessor capture");
             };
             let capture = getter.call(Value::Undefined, Vec::new());
@@ -7833,6 +10068,121 @@ mod tests {
     }
 
     #[test]
+    fn compact_array_storage_stays_narrow_and_tracks_arena_refcounts() {
+        crate::page_arena::reset();
+        assert_eq!(std::mem::size_of::<ArrayStorage>(), 16);
+
+        // Empty array allocates no heap buffer and stays narrow.
+        let empty = Value::array(Vec::new());
+        assert!(empty.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(empty.as_array().expect("arr").borrow().len(), 0);
+
+        // Interned object + primitives stay in 8-byte Immediate slots.
+        let obj = Value::object(HashMap::from([("x".into(), Value::Number(42.0))]));
+        let obj_handle = obj.object_handle().expect("arena obj");
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(1)
+        );
+
+        let arr = Value::array(vec![
+            Value::Number(1.0),
+            Value::Bool(true),
+            Value::string("hello"),
+            obj.clone(),
+        ]);
+        assert!(arr.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+
+        // Reading via get() retains and drops properly.
+        {
+            let got = arr
+                .as_array()
+                .expect("arr")
+                .borrow()
+                .get(3)
+                .expect("slot 3");
+            assert_eq!(got.get_property("x").to_number(), 42.0);
+            assert_eq!(
+                crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+                Some(3)
+            );
+        }
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+
+        // Pushing another Immediate keeps narrow mode.
+        arr.as_array().expect("arr").borrow_mut().push(obj.clone());
+        assert!(arr.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(3)
+        );
+
+        // Popping transfers ownership without leaking a refcount.
+        let popped = arr
+            .as_array()
+            .expect("arr")
+            .borrow_mut()
+            .pop()
+            .expect("pop");
+        assert_eq!(popped.get_property("x").to_number(), 42.0);
+        drop(popped);
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+
+        // Widening on non-Immediate Value preserves all existing elements and refcounts.
+        let long = Value::from_js_string(JsString::heap("x".repeat(4096)));
+        arr.as_array().expect("arr").borrow_mut().push(long.clone());
+        assert!(!arr.as_array().expect("arr").borrow().is_narrow());
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(2)
+        );
+        assert_eq!(arr.get_property("0").to_number(), 1.0);
+        assert_eq!(arr.get_property("3").get_property("x").to_number(), 42.0);
+        assert_eq!(arr.get_property("4").to_js_string().len(), 4096);
+
+        // Dropping the array releases the arena object refcount back to 1.
+        drop(arr);
+        assert_eq!(
+            crate::page_arena::strong_count_of(crate::page_arena::SlotKind::Object, obj_handle),
+            Some(1)
+        );
+        drop(obj);
+        assert_eq!(crate::page_arena::live_objects(), 0);
+        crate::page_arena::reset();
+    }
+
+    #[test]
+    fn compact_array_storage_lazy_elements_lifecycle() {
+        crate::page_arena::reset();
+        let lazy = ArrayStorage::new_lazy(3, || {
+            vec![
+                Value::Number(10.0),
+                Value::Number(20.0),
+                Value::Number(30.0),
+            ]
+        });
+        assert!(lazy.is_lazy());
+        assert_eq!(lazy.len(), 3);
+        assert!(lazy.is_lazy());
+        assert_eq!(lazy.get(1).unwrap().to_number(), 20.0);
+        assert!(!lazy.is_lazy());
+        assert!(lazy.is_narrow());
+        assert_eq!(lazy.len(), 3);
+        drop(lazy);
+        crate::page_arena::reset();
+    }
+
+    #[test]
     fn leftover_interned_immediate_is_dead_after_reset_and_does_not_alias() {
         crate::page_arena::reset();
         let old_obj = Value::object(HashMap::from([("k".into(), Value::Number(1.0))]));
@@ -7929,8 +10279,29 @@ pub(crate) mod leak_edges {
 
     impl ArrayStorage {
         pub(crate) fn leak_edges(&self, out: &mut Vec<(String, LeakTarget)>) {
-            for (index, value) in self.vec().iter().enumerate() {
-                push_value(out, format!("[{index}]"), value);
+            if self.is_lazy() {
+                return;
+            }
+            let raw = unsafe { *self.buf.get() };
+            if raw.is_null() {
+                return;
+            }
+            let hdr = raw as *mut ArrayBufHeader;
+            unsafe {
+                let len = (*hdr).len as usize;
+                if ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0 {
+                    let base = buf_val_ptr(hdr);
+                    for index in 0..len {
+                        push_value(out, format!("[{index}]"), &*base.add(index));
+                    }
+                } else {
+                    let base = buf_imm_ptr(hdr);
+                    for index in 0..len {
+                        if let Some((kind, handle)) = (*base.add(index)).arena_slot() {
+                            out.push((format!("[{index}]"), LeakTarget::Arena(kind, handle)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -7939,33 +10310,49 @@ pub(crate) mod leak_edges {
         /// Pushes the visible strong edges; returns `true` when the function
         /// is a native closure whose captures cannot be enumerated.
         pub(crate) fn leak_edges(&self, out: &mut Vec<(String, LeakTarget)>) -> bool {
-            if let Ok(props) = self.props.try_borrow() {
+            if let Some(props) = self.try_borrow_props() {
                 for key in props.keys() {
-                    if let Some(value) = props.get(key.as_str()) {
-                        push_value(out, format!(".{}", key.as_str()), value);
+                    if let Some(value) = props.get(key) {
+                        push_value(out, format!(".{key}"), &value);
                     }
                 }
             }
-            match &self.body {
-                FunctionBody::Dyn(_) => true,
-                FunctionBody::Bump { .. } => false,
-                FunctionBody::Aot { captures, .. } => {
+            match self.body_ref() {
+                FunctionBodyRef::Dyn(_) => true,
+                FunctionBodyRef::Bump { .. } => false,
+                FunctionBodyRef::Bound { target, this_arg } => {
+                    let target = std::mem::ManuallyDrop::new(Value::Imm(target));
+                    let this_arg = std::mem::ManuallyDrop::new(Value::Imm(this_arg));
+                    push_value(out, "bound.target".to_string(), &target);
+                    push_value(out, "bound.this".to_string(), &this_arg);
+                    false
+                }
+                FunctionBodyRef::Aot { captures, .. } => {
                     let mut ids = captures.keys().copied().collect::<Vec<_>>();
                     ids.sort_unstable();
                     for id in ids {
-                        match &captures[&id] {
-                            AotCapture::Cell(cell) => out.push((
-                                format!("capture#{id}"),
-                                LeakTarget::HostCell(
-                                    Rc::as_ptr(cell),
-                                    Rc::strong_count(cell) as u32,
-                                ),
-                            )),
-                            AotCapture::Accessors(getter, setter) => {
-                                push_value(out, format!("capture#{id}.get"), getter);
-                                push_value(out, format!("capture#{id}.set"), setter);
+                        match captures.get_ref(&id).expect("capture id") {
+                            AotCaptureRef::Cell(cell_ptr) | AotCaptureRef::ConstCell(cell_ptr) => {
+                                let cell = captures
+                                    .get_ref(&id)
+                                    .and_then(|c| c.clone_cell().or_else(|| c.clone_const_cell()))
+                                    .expect("cell");
+                                out.push((
+                                    format!("capture#{id}"),
+                                    LeakTarget::HostCell(
+                                        cell_ptr,
+                                        (Rc::strong_count(&cell) - 1) as u32,
+                                    ),
+                                ));
                             }
-                            AotCapture::Number(_) => {}
+                            AotCaptureRef::ConstValue(value) => {
+                                push_value(out, format!("capture#{id}"), &value);
+                            }
+                            AotCaptureRef::Accessors(getter, setter) => {
+                                push_value(out, format!("capture#{id}.get"), &getter);
+                                push_value(out, format!("capture#{id}.set"), &setter);
+                            }
+                            AotCaptureRef::Number(_) => {}
                         }
                     }
                     false
@@ -7975,16 +10362,15 @@ pub(crate) mod leak_edges {
 
         pub(crate) fn leak_label(&self) -> String {
             let name = self
-                .props
-                .try_borrow()
-                .ok()
+                .try_borrow_props()
                 .and_then(|props| props.get("name").and_then(|name| name.as_js_string()))
                 .map(|name| name.as_str().to_string())
                 .unwrap_or_default();
-            let kind = match &self.body {
-                FunctionBody::Dyn(_) => "native closure",
-                FunctionBody::Aot { .. } => "AOT function",
-                FunctionBody::Bump { .. } => "AOT counter function",
+            let kind = match self.body_ref() {
+                FunctionBodyRef::Dyn(_) => "native closure",
+                FunctionBodyRef::Aot { .. } => "AOT function",
+                FunctionBodyRef::Bump { .. } => "AOT counter function",
+                FunctionBodyRef::Bound { .. } => "bound function",
             };
             if name.is_empty() {
                 kind.to_string()
