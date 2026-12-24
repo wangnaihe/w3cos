@@ -210,17 +210,16 @@ class RuntimeBenchTests(unittest.TestCase):
             ),
         )
 
-    def test_runner_baseline_matches_green_aot_port_and_rejects_drift(self):
-        # ubuntu-latest legacy lane on this sync's Rust tree 86a6dfc1.
-        # Run 46800415243 job 143185116534, W3COS_LAYOUT_NG=0. Text height
-        # 377.60004; the 243.20001 tuple pinned by #502 did not recur.
+    def test_runner_baseline_matches_green_main_and_rejects_drift(self):
+        # ubuntu-latest main 3b46fd78, run 42737048870 job 129568708507.
+        # Same four values as the W3COS_LAYOUT_NG=0 lane on that run.
         self.assertEqual(
             gate.RUNNER_LEGACY_BASELINE_CHECKSUMS,
             (
                 (("style_layout", "layout_checksum"), 18321946508132),
                 (("startup", "child", "layout_checksum"), 31632136300),
                 (("startup", "child", "checksum"), 153009029),
-                (("paint_scroll", "checksum"), 1818919221),
+                (("paint_scroll", "checksum"), 1818266327),
             ),
         )
         self.assertNotEqual(
@@ -234,7 +233,7 @@ class RuntimeBenchTests(unittest.TestCase):
             "wall_us": 10,
             "child": {"layout_checksum": 31632136300, "checksum": 153009029},
         }
-        report["paint_scroll"]["checksum"] = 1818919221
+        report["paint_scroll"]["checksum"] = 1818266327
         report["paint_scroll"]["checksum_frames"] = 3
         gate.validate_report(report)
         gate.expect_runner_legacy_baseline(report)
@@ -252,7 +251,7 @@ class RuntimeBenchTests(unittest.TestCase):
             (("style_layout", "layout_checksum"), 18321946508133),
             (("startup", "child", "layout_checksum"), 31632136301),
             (("startup", "child", "checksum"), 153009030),
-            (("paint_scroll", "checksum"), 1818919222),
+            (("paint_scroll", "checksum"), 1818266328),
         ):
             drifted = json.loads(json.dumps(report))
             cursor = drifted
@@ -278,16 +277,16 @@ class RuntimeBenchTests(unittest.TestCase):
             drifted["style_layout"]["layout_checksum"] = 1
             drifted["startup"] = {
                 "wall_us": 10,
-                "child": {"layout_checksum": 31632136300, "checksum": 153009029},
+                "child": {"layout_checksum": 31625672812, "checksum": 147785895},
             }
-            drifted["paint_scroll"]["checksum"] = 1818919221
+            drifted["paint_scroll"]["checksum"] = 1797980318
             drifted["paint_scroll"]["checksum_frames"] = 3
             path.write_text(json.dumps(drifted))
             missing = subprocess.run(
                 [sys.executable, str(SCRIPT), "--expect-runner-legacy-baseline", str(path)],
                 capture_output=True, text=True)
             self.assertEqual(missing.returncode, 1, missing.stderr)
-            self.assertIn("ubuntu-latest aot-port baseline", missing.stderr)
+            self.assertIn("ubuntu-latest main baseline", missing.stderr)
             self.assertNotIn("Traceback", missing.stderr)
 
 

@@ -55,18 +55,17 @@ LEGACY_LAYOUT_NG_OFF_CHECKSUMS = (
 )
 
 # Same four fields, measured on GitHub ubuntu-latest rather than the box.
-# Run 46790531567 job 143151530671 (2026-12-02) saw legacy incremental text
-# height 243.20001 on tree d7fb89d9, and #502 pinned that tuple. The next
-# two ubuntu-latest runs of layout-identical trees measured height 377.60004
-# and the previous tuple exactly: run 46799793922 job 143183001156 (aot-port
-# 7859c041) and run 46800415243 job 143185116534 (aot-port 86a6dfc1, this
-# sync's Rust tree). The box LEGACY_LAYOUT_NG_OFF_CHECKSUMS tuple stays
-# unchanged. These runner numbers are not a substitute for that box tuple.
+# After merging main 18a91004, the sync tree lays out like main: CI run
+# 51527140109 job 159244496149 recorded the same legacy tuple as main
+# 18a91004 run 51524227249 (legacy text height 344.00003), while aot-port
+# 779d1ce6 run 51375669791 recorded a different tuple. Use main's tuple
+# from #446. The box LEGACY_LAYOUT_NG_OFF_CHECKSUMS tuple stays unchanged.
+# These runner numbers are not a substitute for that box tuple.
 RUNNER_LEGACY_BASELINE_CHECKSUMS = (
     (("style_layout", "layout_checksum"), 18321946508132),
     (("startup", "child", "layout_checksum"), 31632136300),
     (("startup", "child", "checksum"), 153009029),
-    (("paint_scroll", "checksum"), 1818919221),
+    (("paint_scroll", "checksum"), 1818266327),
 )
 
 
@@ -99,7 +98,7 @@ def expect_legacy_checksums(report):
 def expect_runner_legacy_baseline(report):
     """ubuntu-latest must still produce the legacy tuple green main recorded."""
     expect_checksum_tuple(
-        report, RUNNER_LEGACY_BASELINE_CHECKSUMS, "ubuntu-latest aot-port baseline"
+        report, RUNNER_LEGACY_BASELINE_CHECKSUMS, "ubuntu-latest main baseline"
     )
 
 
