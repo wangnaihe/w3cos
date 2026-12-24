@@ -1557,14 +1557,80 @@ pub fn single_line_vertical_metrics(
 ) -> (f32, f32) {
     let mut top = f32::MAX;
     let mut bottom = f32::MIN;
-    for character in text.chars() {
-        let Some((char_top, char_bottom)) = glyph_vertical_extent(character, font_size, font)
-        else {
-            continue;
-        };
-        top = top.min(char_top);
-        bottom = bottom.max(char_bottom);
-    }
+    // The font and size are fixed for the whole string, so borrow the ASCII
+    // vertical cache once and resolve its font key once per string.
+    ASCII_VERTICAL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let mut checked = false;
+        // Resolves the cache key on the first ASCII glyph only, so strings
+        // without ASCII glyphs never touch the font key.
+        macro_rules! ensure_key {
+            () => {
+                if !checked {
+                    checked = true;
+                    let key = GlyphMetricKey::new(font, font_size);
+                    if slot.0 != Some(key) {
+                        slot.0 = Some(key);
+                        slot.1 = [(0, 0.0, 0.0); 128];
+                    }
+                }
+            };
+        }
+        let bytes = text.as_bytes();
+        if bytes.iter().all(u8::is_ascii) {
+            // ASCII has no non-rendering format characters and no
+            // `font_glyph_character` remapping, so bytes index the cache directly.
+            for &byte in bytes {
+                ensure_key!();
+                let entry = slot.1[byte as usize];
+                let extent = match entry.0 {
+                    1 => continue,
+                    2 => (entry.1, entry.2),
+                    _ => {
+                        let Some(extent) =
+                            uncached_glyph_vertical_extent(byte as char, font_size, font)
+                        else {
+                            slot.1[byte as usize] = (1, 0.0, 0.0);
+                            continue;
+                        };
+                        slot.1[byte as usize] = (2, extent.0, extent.1);
+                        extent
+                    }
+                };
+                top = top.min(extent.0);
+                bottom = bottom.max(extent.1);
+            }
+        } else {
+            for character in text.chars() {
+                if is_non_rendering_format_character(character) {
+                    continue;
+                }
+                let ch = font_glyph_character(character);
+                let extent = if (ch as u32) < 128 {
+                    ensure_key!();
+                    let entry = slot.1[ch as usize];
+                    match entry.0 {
+                        1 => continue,
+                        2 => Some((entry.1, entry.2)),
+                        _ => {
+                            let extent = uncached_glyph_vertical_extent(ch, font_size, font);
+                            slot.1[ch as usize] = match extent {
+                                None => (1, 0.0, 0.0),
+                                Some((top, bottom)) => (2, top, bottom),
+                            };
+                            extent
+                        }
+                    }
+                } else {
+                    uncached_glyph_vertical_extent(ch, font_size, font)
+                };
+                if let Some((char_top, char_bottom)) = extent {
+                    top = top.min(char_top);
+                    bottom = bottom.max(char_bottom);
+                }
+            }
+        }
+    });
     if top == f32::MAX {
         (-font_size, font_size * 0.2)
     } else {
@@ -1572,13 +1638,16 @@ pub fn single_line_vertical_metrics(
     }
 }
 
+type AsciiVerticalCache = (Option<GlyphMetricKey>, [(u8, f32, f32); 128]);
+
 thread_local! {
     /// Per-ASCII vertical extents for one font metric key. `tag` 0 is empty,
     /// 1 is a zero-ink glyph that does not contribute, 2 is a real extent.
-    static ASCII_VERTICAL: RefCell<(Option<GlyphMetricKey>, [(u8, f32, f32); 128])> =
+    static ASCII_VERTICAL: RefCell<AsciiVerticalCache> =
         const { RefCell::new((None, [(0, 0.0, 0.0); 128])) };
 }
 
+#[cfg(test)]
 fn glyph_vertical_extent(
     character: char,
     font_size: f32,
@@ -1590,39 +1659,28 @@ fn glyph_vertical_extent(
     let ch = font_glyph_character(character);
     if (ch as u32) < 128 {
         let key = GlyphMetricKey::new(font, font_size);
-        let cached = ASCII_VERTICAL.with(|slot| {
-            let slot = slot.borrow();
-            (slot.0 == Some(key)).then(|| slot.1[ch as usize])
-        });
-        if let Some(entry) = cached {
-            return match entry.0 {
+        return ASCII_VERTICAL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.0 != Some(key) {
+                slot.0 = Some(key);
+                slot.1 = [(0, 0.0, 0.0); 128];
+            }
+            let entry = slot.1[ch as usize];
+            match entry.0 {
                 1 => None,
                 2 => Some((entry.1, entry.2)),
                 _ => {
                     let extent = uncached_glyph_vertical_extent(ch, font_size, font);
-                    store_ascii_vertical(key, ch, extent);
+                    slot.1[ch as usize] = match extent {
+                        None => (1, 0.0, 0.0),
+                        Some((top, bottom)) => (2, top, bottom),
+                    };
                     extent
                 }
-            };
-        }
-        let extent = uncached_glyph_vertical_extent(ch, font_size, font);
-        store_ascii_vertical(key, ch, extent);
-        return extent;
+            }
+        });
     }
     uncached_glyph_vertical_extent(ch, font_size, font)
-}
-
-fn store_ascii_vertical(key: GlyphMetricKey, ch: char, extent: Option<(f32, f32)>) {
-    ASCII_VERTICAL.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.0 != Some(key) {
-            *slot = (Some(key), [(0, 0.0, 0.0); 128]);
-        }
-        slot.1[ch as usize] = match extent {
-            None => (1, 0.0, 0.0),
-            Some((top, bottom)) => (2, top, bottom),
-        };
-    });
 }
 
 fn uncached_glyph_vertical_extent(
