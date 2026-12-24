@@ -251,7 +251,7 @@ fn prune(directory: &Path, max_entries: usize, max_bytes: u64) -> std::io::Resul
             ))
         })
         .collect::<Vec<_>>();
-    files.sort_by(|left, right| {
+    w3cos_std::cold_sort::sort_by(&mut files, |left, right| {
         left.3
             .cmp(&right.3)
             .then_with(|| left.0.as_os_str().cmp(right.0.as_os_str()))

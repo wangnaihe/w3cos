@@ -3354,7 +3354,7 @@ fn grow_for_spanning_items(
     gap: i64,
 ) {
     let mut order: Vec<&(usize, usize, i64)> = spanning.iter().collect();
-    order.sort_by_key(|(_, span, _)| *span);
+    w3cos_std::cold_sort::sort_by_key(&mut order, |(_, span, _)| *span);
     for &(start, span, size) in order {
         let end = (start + span).min(tracks.len());
         if start >= end || tracks[start..end].iter().any(|track| track.flex > 0.0) {

@@ -152,7 +152,9 @@ pub(crate) fn resolve(
         if !end.is_finite() || end <= origin {
             continue;
         }
-        protected.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+        w3cos_std::cold_sort::sort_by(&mut protected, |a, b| {
+            a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end))
+        });
         let mut ranges: Vec<ColumnFlowBand> = Vec::new();
         for range in protected {
             if let Some(last) = ranges
@@ -428,7 +430,9 @@ fn pack_nested(
             }
         }
     }
-    ranges.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+    w3cos_std::cold_sort::sort_by(&mut ranges, |a, b| {
+        a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end))
+    });
     let mut merged: Vec<ColumnFlowBand> = Vec::new();
     for range in ranges {
         if let Some(last) = merged
@@ -646,7 +650,7 @@ fn forced_column_break_offsets(
         })
         .filter(|offset| offset.is_finite())
         .collect();
-    offsets.sort_by(|a, b| a.total_cmp(b));
+    offsets.sort_by(f32::total_cmp);
     offsets.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     offsets
 }

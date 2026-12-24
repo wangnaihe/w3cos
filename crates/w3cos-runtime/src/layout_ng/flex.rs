@@ -1138,7 +1138,7 @@ fn column_wrap_items(
     let mut children: Vec<usize> = rendered_children(flat, index)
         .filter(|&child| !oof::is_out_of_flow(flat[child].style))
         .collect();
-    children.sort_by_key(|&child| flat[child].style.order());
+    w3cos_std::cold_sort::sort_by_key(&mut children, |&child| flat[child].style.order());
     let mut items = Vec::with_capacity(children.len());
     for child in children {
         let child_style = flat[child].style;

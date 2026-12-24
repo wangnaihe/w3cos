@@ -704,7 +704,7 @@ pub(super) fn layout(
             span,
         });
     }
-    entries.sort_by_key(|entry| (entry.order, entry.source));
+    w3cos_std::cold_sort::sort_by_key(&mut entries, |entry| (entry.order, entry.source));
     if template.auto_fit == Some(true) {
         collapse_empty_repeats(&template, &mut specs, &mut entries)?;
     }
@@ -973,7 +973,7 @@ impl Openings {
                     (start..start + span).contains(&lane)
                 })
                 .collect();
-            order.sort_by_key(|&item| (self.items[item].2, item));
+            w3cos_std::cold_sort::sort_by_key(&mut order, |&item| (self.items[item].2, item));
             for pair in order.windows(2) {
                 let opening = (self.items[pair[1]].2 - self.items[pair[0]].3).max(0);
                 space[pair[0]] = space[pair[0]].min(opening);
@@ -1296,7 +1296,7 @@ fn stack_columns(
         };
         placed.push((source, cross + dx, from_units(y) + dy, fragment, oof));
     }
-    placed.sort_by_key(|item| item.0);
+    w3cos_std::cold_sort::sort_by_key(&mut placed, |item| item.0);
     let geometry = Geometry {
         sizes: sizes.clone(),
         pos: column_x.clone(),
@@ -1570,7 +1570,7 @@ fn stack_rows(
         };
         placed.push((source, from_units(x) + dx, cross + dy, fragment, oof));
     }
-    placed.sort_by_key(|item| item.0);
+    w3cos_std::cold_sort::sort_by_key(&mut placed, |item| item.0);
     let geometry = Geometry {
         sizes: sizes.clone(),
         pos: row_y.clone(),

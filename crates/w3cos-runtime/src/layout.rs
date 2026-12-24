@@ -21241,7 +21241,7 @@ fn project_table_column_background_rects(
                 (index, cells)
             })
             .collect::<Vec<_>>();
-        rows.sort_by(|(left, _), (right, _)| {
+        w3cos_std::cold_sort::sort_by(&mut rows, |(left, _), (right, _)| {
             layout_rects[left]
                 .y
                 .total_cmp(&layout_rects[right].y)
