@@ -1,6 +1,6 @@
 //! Hanging preserved-space tails in flex-backed inline formatting contexts.
 use crate::layout::{LayoutRect, count_nodes, inline_used_line_height};
-use std::collections::HashMap;
+use w3cos_std::fxhash::FxHashMap as HashMap;
 use w3cos_std::style::{
     AlignSelf, Dimension, Display, Edges, Float, Position, TextAlign, TextDirection, UnicodeBidi,
     WhiteSpace,
