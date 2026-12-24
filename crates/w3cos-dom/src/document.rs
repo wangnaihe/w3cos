@@ -503,12 +503,14 @@ pub(crate) fn set_class_invalidation_mode_for_test(mode: Option<u8>) {
     CLASS_INVALIDATION_OVERRIDE.with(|cell| cell.set(mode));
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     static CLASS_INVALIDATION_MISMATCHES: Cell<usize> = const { Cell::new(0) };
     static CLASS_INVALIDATION_KEPT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// (mismatches, nodes the narrow walk kept) since the thread started.
+#[cfg(debug_assertions)]
 pub fn class_invalidation_verify_counts() -> (usize, usize) {
     (
         CLASS_INVALIDATION_MISMATCHES.with(Cell::get),
@@ -2998,8 +3000,16 @@ impl Document {
             return;
         }
         if mode == 2 {
-            crate::verify_hit!("W3COS_CLASS_INVALIDATION");
-            self.verify_class_restyle(id, class);
+            // Verify restyles the whole subtree like the default (off)
+            // path; release builds, which drop the Debug comparison, do
+            // the same.
+            #[cfg(debug_assertions)]
+            {
+                crate::verify_hit!("W3COS_CLASS_INVALIDATION");
+                self.verify_class_restyle(id, class);
+            }
+            #[cfg(not(debug_assertions))]
+            self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
         } else {
             self.narrow_class_restyle(id);
         }
@@ -3082,6 +3092,7 @@ impl Document {
 
     /// Verify mode: run the narrow walk, then invalidate the whole subtree as
     /// the default does and compare every node the walk kept.
+    #[cfg(debug_assertions)]
     fn verify_class_restyle(&mut self, id: NodeId, class: &str) {
         let mut subtree = Vec::new();
         self.collect_subtree(id, &mut subtree);
@@ -17264,6 +17275,7 @@ fn subtree_needs_bidi(component: &w3cos_std::Component) -> bool {
     false
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     static BIDI_FAST_STATS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -17274,12 +17286,16 @@ fn reorder_bidi_for_lowering(component: &mut w3cos_std::Component) {
         reorder_explicit_bidi_inline_rows(component);
         return;
     }
+    // The verify comparison formats whole component trees (Debug), so
+    // release builds skip it and keep the fast pass.
+    #[cfg(debug_assertions)]
     let full = (mode == 2).then(|| {
         let mut full = component.clone();
         reorder_explicit_bidi_inline_rows(&mut full);
         full
     });
     reorder_bidi_rows(component, false);
+    #[cfg(debug_assertions)]
     if let Some(full) = full {
         let same = format!("{full:?}") == format!("{component:?}");
         BIDI_FAST_STATS.with(|stats| {

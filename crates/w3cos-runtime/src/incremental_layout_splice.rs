@@ -141,9 +141,17 @@ pub(super) fn retain_lowering_enabled() -> bool {
 
 /// `W3COS_RETAIN_LOWERING_VERIFY=1`: after each child-list splice, compare
 /// the retained component tree and the boxes with a fresh full rebuild.
+#[cfg(debug_assertions)]
 fn retain_lowering_verify() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("W3COS_RETAIN_LOWERING_VERIFY").is_some())
+}
+
+/// Release builds drop the verify comparisons, which format component
+/// trees (Debug).
+#[cfg(not(debug_assertions))]
+fn retain_lowering_verify() -> bool {
+    false
 }
 
 #[cfg(test)]
