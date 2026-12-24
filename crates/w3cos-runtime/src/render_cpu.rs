@@ -2273,18 +2273,6 @@ fn draw_text_line(
     let px_w = pixmap.width() as i32;
     let px_h = pixmap.height() as i32;
 
-    let in_clip = |px: i32, py: i32| -> bool {
-        if let Some(mask) = clip_mask {
-            if px < 0 || py < 0 || px >= mask.width() as i32 || py >= mask.height() as i32 {
-                return false;
-            }
-            let idx = (py * mask.width() as i32 + px) as usize;
-            mask.data().get(idx).copied().unwrap_or(0) > 0
-        } else {
-            true
-        }
-    };
-
     if !style.text_shadows().is_empty() {
         paint_text_shadows(pixmap, x, y, text, font_size, font, style, clip_mask);
     }
@@ -2330,7 +2318,7 @@ fn draw_text_line(
                 color,
                 px_w,
                 px_h,
-                &in_clip,
+                clip_mask,
             );
             // The bundled face is Regular. A small overstrike stands in for
             // the missing bold/semibold outlines.
@@ -2344,7 +2332,7 @@ fn draw_text_line(
                     color,
                     px_w,
                     px_h,
-                    &in_clip,
+                    clip_mask,
                 );
             }
 
@@ -2362,31 +2350,93 @@ fn paint_glyph_bitmap(
     color: Color,
     px_w: i32,
     px_h: i32,
-    in_clip: &dyn Fn(i32, i32) -> bool,
+    clip_mask: Option<&Mask>,
 ) {
-    let pixels = pixmap.pixels_mut();
-    for row in 0..metrics.height {
-        for col in 0..metrics.width {
-            let px = gx + col as i32;
-            let py = gy + row as i32;
-            if px < 0 || py < 0 || px >= px_w || py >= px_h {
-                continue;
+    let glyph_w = metrics.width;
+    let glyph_h = metrics.height;
+    // Columns col and rows row whose pixel (gx + col, gy + row) lies inside
+    // the pixmap: 0 <= gx + col < px_w and 0 <= gy + row < px_h. Computed once
+    // per glyph (in i64 so no intermediate can overflow) instead of testing
+    // every glyph pixel.
+    let (gx64, gy64) = (i64::from(gx), i64::from(gy));
+    let col_begin = (-gx64).clamp(0, glyph_w as i64) as usize;
+    let col_end = (i64::from(px_w) - gx64).clamp(0, glyph_w as i64) as usize;
+    let row_begin = (-gy64).clamp(0, glyph_h as i64) as usize;
+    let row_end = (i64::from(px_h) - gy64).clamp(0, glyph_h as i64) as usize;
+    if col_begin >= col_end || row_begin >= row_end {
+        return;
+    }
+    let lut = coverage_lut();
+    let px_w = px_w as usize;
+    let data = pixmap.data_mut();
+    let color_a = u16::from(color.a);
+    let (cr, cg, cb) = (u16::from(color.r), u16::from(color.g), u16::from(color.b));
+    for row in row_begin..row_end {
+        let py = (gy64 + row as i64) as usize;
+        let src = &bitmap[row * glyph_w + col_begin..row * glyph_w + col_end];
+        let dst_start = (py * px_w + (gx64 + col_begin as i64) as usize) * 4;
+        let dst = &mut data[dst_start..dst_start + src.len() * 4];
+        match clip_mask {
+            None => {
+                for (coverage, out) in src.iter().zip(dst.as_chunks_mut::<4>().0) {
+                    blend_glyph_pixel(out, *coverage, lut, color_a, cr, cg, cb);
+                }
             }
-            if !in_clip(px, py) {
-                continue;
+            Some(mask) => {
+                let mask_w = mask.width() as i32;
+                let mask_h = mask.height() as i32;
+                let mask_data = mask.data();
+                let py_i = py as i32;
+                let px0 = (gx64 + col_begin as i64) as i32;
+                for (i, (coverage, out)) in src.iter().zip(dst.as_chunks_mut::<4>().0).enumerate() {
+                    // Same test as the former per-pixel in_clip closure.
+                    let px = px0 + i as i32;
+                    if px < 0 || py_i < 0 || px >= mask_w || py_i >= mask_h {
+                        continue;
+                    }
+                    let idx = (py_i * mask_w + px) as usize;
+                    if mask_data.get(idx).copied().unwrap_or(0) == 0 {
+                        continue;
+                    }
+                    blend_glyph_pixel(out, *coverage, lut, color_a, cr, cg, cb);
+                }
             }
-            let alpha = bitmap[row * metrics.width + col];
-            if alpha == 0 {
-                continue;
-            }
-            let alpha = coverage_lut()[alpha as usize];
-            let idx = (py * px_w + px) as usize;
-            let a = (alpha as u16 * color.a as u16 / 255) as u8;
-            let dst = pixels[idx];
-            let blended = blend_pixel(dst, color.r, color.g, color.b, a);
-            pixels[idx] = blended;
         }
     }
+}
+
+/// Blends one glyph pixel with coverage `coverage` and text color
+/// (cr, cg, cb, color_a) into the RGBA destination bytes `out`, exactly as the
+/// former per-pixel body of paint_glyph_bitmap did.
+#[inline(always)]
+fn blend_glyph_pixel(
+    out: &mut [u8; 4],
+    coverage: u8,
+    lut: &[u8; 256],
+    color_a: u16,
+    cr: u16,
+    cg: u16,
+    cb: u16,
+) {
+    if coverage == 0 {
+        return;
+    }
+    let alpha = lut[coverage as usize];
+    let a = (alpha as u16 * color_a / 255) as u8;
+    let sa16 = a as u16;
+    let inv = 255 - sa16;
+    let dr = u16::from(out[0]);
+    let dg = u16::from(out[1]);
+    let db = u16::from(out[2]);
+    let da = u16::from(out[3]);
+    // Same arithmetic as blend_pixel. The results are written as raw RGBA
+    // bytes: each output channel is <= the output alpha (the destination is
+    // premultiplied, so dr, dg, db <= da), which is exactly the condition
+    // PremultipliedColorU8::from_rgba checks before it can succeed.
+    out[3] = (sa16 + da * inv / 255).min(255) as u8;
+    out[0] = (cr * sa16 / 255 + dr * inv / 255).min(255) as u8;
+    out[1] = (cg * sa16 / 255 + dg * inv / 255).min(255) as u8;
+    out[2] = (cb * sa16 / 255 + db * inv / 255).min(255) as u8;
 }
 
 fn coverage_lut() -> &'static [u8; 256] {
@@ -3890,5 +3940,194 @@ mod background_snap_tests {
             );
         }
         crate::image_loader::clear_cache();
+    }
+}
+
+#[cfg(test)]
+mod glyph_paint_span_tests {
+    use super::*;
+
+    /// Reference: the previous implementation, which tested pixmap bounds and
+    /// a per-pixel clip closure for every glyph pixel and blended through
+    /// blend_pixel / PremultipliedColorU8::from_rgba.
+    #[allow(clippy::too_many_arguments)]
+    fn reference_paint_glyph_bitmap(
+        pixmap: &mut Pixmap,
+        gx: i32,
+        gy: i32,
+        metrics: &fontdue::Metrics,
+        bitmap: &[u8],
+        color: Color,
+        px_w: i32,
+        px_h: i32,
+        clip_mask: Option<&Mask>,
+    ) {
+        let in_clip = |px: i32, py: i32| -> bool {
+            if let Some(mask) = clip_mask {
+                if px < 0 || py < 0 || px >= mask.width() as i32 || py >= mask.height() as i32 {
+                    return false;
+                }
+                let idx = (py * mask.width() as i32 + px) as usize;
+                mask.data().get(idx).copied().unwrap_or(0) > 0
+            } else {
+                true
+            }
+        };
+        let pixels = pixmap.pixels_mut();
+        for row in 0..metrics.height {
+            for col in 0..metrics.width {
+                let px = gx + col as i32;
+                let py = gy + row as i32;
+                if px < 0 || py < 0 || px >= px_w || py >= px_h {
+                    continue;
+                }
+                if !in_clip(px, py) {
+                    continue;
+                }
+                let alpha = bitmap[row * metrics.width + col];
+                if alpha == 0 {
+                    continue;
+                }
+                let alpha = coverage_lut()[alpha as usize];
+                let idx = (py * px_w + px) as usize;
+                let a = (alpha as u16 * color.a as u16 / 255) as u8;
+                let dst = pixels[idx];
+                let blended = blend_pixel(dst, color.r, color.g, color.b, a);
+                pixels[idx] = blended;
+            }
+        }
+    }
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+        fn below(&mut self, n: u32) -> u32 {
+            self.next() % n
+        }
+    }
+
+    fn premul_pixmap(rng: &mut Rng, w: u32, h: u32, kind: u32) -> Pixmap {
+        let mut pm = Pixmap::new(w, h).unwrap();
+        for px in pm.pixels_mut() {
+            let (r, g, b, a) = match kind {
+                0 => (0, 0, 0, 0),
+                1 => (200, 100, 50, 255),
+                2 => {
+                    let a = rng.below(256) as u8;
+                    (
+                        rng.below(u32::from(a) + 1) as u8,
+                        rng.below(u32::from(a) + 1) as u8,
+                        rng.below(u32::from(a) + 1) as u8,
+                        a,
+                    )
+                }
+                _ => {
+                    let a = 128 + rng.below(128) as u8;
+                    (a, rng.below(u32::from(a) + 1) as u8, a, a)
+                }
+            };
+            *px = tiny_skia::PremultipliedColorU8::from_rgba(r, g, b, a).unwrap();
+        }
+        pm
+    }
+
+    #[test]
+    fn paint_glyph_bitmap_spans_match_per_pixel_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (w, h) = (23u32, 17u32);
+        for case in 0..3000 {
+            let gw = rng.below(14) as usize;
+            let gh = rng.below(12) as usize;
+            let metrics = fontdue::Metrics {
+                xmin: 0,
+                ymin: 0,
+                width: gw,
+                height: gh,
+                advance_width: 0.0,
+                advance_height: 0.0,
+                bounds: fontdue::OutlineBounds {
+                    xmin: 0.0,
+                    ymin: 0.0,
+                    width: 0.0,
+                    height: 0.0,
+                },
+            };
+            let bitmap: Vec<u8> = (0..gw * gh)
+                .map(|_| match rng.below(6) {
+                    0 => 0,
+                    1 => 255,
+                    2 => 1,
+                    3 => 254,
+                    _ => rng.below(256) as u8,
+                })
+                .collect();
+            let gx = rng.below(w + 16) as i32 - 8;
+            let gy = rng.below(h + 16) as i32 - 8;
+            let color = Color {
+                r: rng.below(256) as u8,
+                g: rng.below(256) as u8,
+                b: rng.below(256) as u8,
+                a: match rng.below(4) {
+                    0 => 255,
+                    1 => 0,
+                    _ => rng.below(256) as u8,
+                },
+            };
+            let mask = match case % 4 {
+                0 => None,
+                1 => Some(make_clip_mask_for_test(w, h, &mut rng, false)),
+                2 => Some(make_clip_mask_for_test(w, h, &mut rng, true)),
+                _ => Some(make_clip_mask_for_test(w - 3, h + 2, &mut rng, true)),
+            };
+            let kind = rng.below(4);
+            let mut a = premul_pixmap(&mut rng, w, h, kind);
+            let mut b = a.clone();
+            reference_paint_glyph_bitmap(
+                &mut a,
+                gx,
+                gy,
+                &metrics,
+                &bitmap,
+                color,
+                w as i32,
+                h as i32,
+                mask.as_ref(),
+            );
+            paint_glyph_bitmap(
+                &mut b,
+                gx,
+                gy,
+                &metrics,
+                &bitmap,
+                color,
+                w as i32,
+                h as i32,
+                mask.as_ref(),
+            );
+            assert_eq!(a.data(), b.data(), "case {case} gx {gx} gy {gy} {gw}x{gh}");
+        }
+    }
+
+    fn make_clip_mask_for_test(w: u32, h: u32, rng: &mut Rng, noisy: bool) -> Mask {
+        let mut mask = Mask::new(w, h).unwrap();
+        for (i, v) in mask.data_mut().iter_mut().enumerate() {
+            *v = if noisy {
+                match rng.below(3) {
+                    0 => 0,
+                    1 => 255,
+                    _ => rng.below(256) as u8,
+                }
+            } else if (i / w as usize).is_multiple_of(3) {
+                0
+            } else {
+                255
+            };
+        }
+        mask
     }
 }
