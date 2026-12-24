@@ -46,6 +46,13 @@ struct Pass {
     /// `DependsOnPercentageBlockSize`), so `percentage_block` and
     /// `fixed_block_indefinite` cannot change the result.
     block_free: Vec<bool>,
+    /// `W3COS_TABLE_BLOCK_FREE=verify`: `block_free` without the table
+    /// relaxation (empty otherwise).
+    strict_block_free: Vec<bool>,
+    /// `W3COS_VWORDS_SIZE_FREE=verify`: subtree bits without the
+    /// virtual-words relaxation (`STRICT_BLOCK_FREE` | `STRICT_INLINE_FREE`;
+    /// empty otherwise).
+    strict_vwords: Vec<u8>,
     /// Nothing in the subtree resolves a percentage against the inline
     /// size, so min/max-content sizes do not depend on `available_inline`
     /// (Blink's `MinMaxSizes` cache ignores the available inline size).
@@ -77,6 +84,21 @@ struct Pass {
 struct Retained {
     layouts: std::collections::HashMap<u64, (usize, Vec<LayoutEntry>)>,
     min_max: std::collections::HashMap<u64, Vec<MinMaxEntry>>,
+    /// Flat length of the pass that last replaced the kept results.
+    tree_len: usize,
+}
+
+/// A small pass (a splice's subtree) adds its results to the kept ones when
+/// it is small against the tree they came from, not against how many there
+/// are (`W3COS_RETAIN_MERGE_BY_TREE=0` restores the count test).
+fn retain_merge_by_tree() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("W3COS_RETAIN_MERGE_BY_TREE").ok().as_deref(),
+            Some("1")
+        )
+    })
 }
 
 thread_local! {
@@ -131,6 +153,14 @@ impl Drop for PassGuard {
                     && !pass.fp.is_empty()
                 {
                     retain(pass);
+                }
+                if top_level && super::inline::lines_retain_enabled() {
+                    super::inline::note_lines_pass_end();
+                    PASS_SUBTREE.with(|slot| {
+                        let mut slot = slot.borrow_mut();
+                        slot.0 = 0;
+                        slot.1 = 0;
+                    });
                 }
                 if let Some(pass) = pass.as_ref()
                     && stats_enabled()
@@ -287,6 +317,16 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
     } else {
         Vec::new()
     };
+    let strict_block_free = if table_block_free_mode() == 2 {
+        strict_block_free(flat)
+    } else {
+        Vec::new()
+    };
+    let strict_vwords = if vwords_size_free_mode() == 2 {
+        strict_vwords(flat)
+    } else {
+        Vec::new()
+    };
     let (layouts, min_max) = entry_tables(flat.len());
     PASSES.with(|passes| {
         passes.borrow_mut().push(Pass {
@@ -294,6 +334,8 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
             flat_len: flat.len(),
             cacheable,
             block_free,
+            strict_block_free,
+            strict_vwords,
             inline_free,
             layouts,
             min_max,
@@ -307,13 +349,79 @@ pub(super) fn begin_pass(flat: &[FlatNodeInfo]) -> PassGuard {
     PassGuard(true)
 }
 
+/// Subtree `block_free` without the `W3COS_TABLE_BLOCK_FREE` relaxation.
+fn strict_block_free(flat: &[FlatNodeInfo]) -> Vec<bool> {
+    let mut free = vec![true; flat.len()];
+    for index in (0..flat.len()).rev() {
+        let mut ok = !percent_dependence(&flat[index], false, vwords_size_free_mode() != 0).0;
+        let end = flat[index].subtree_end.max(index + 1).min(flat.len());
+        let mut child = index + 1;
+        while child < end {
+            ok &= free[child];
+            child = flat[child].subtree_end.max(child + 1);
+        }
+        free[index] = ok;
+    }
+    free
+}
+
+const STRICT_BLOCK_FREE: u8 = 1;
+const STRICT_INLINE_FREE: u8 = 2;
+
+/// Subtree `block_free` / `inline_free` bits without the
+/// `W3COS_VWORDS_SIZE_FREE` relaxation.
+fn strict_vwords(flat: &[FlatNodeInfo]) -> Vec<u8> {
+    let tables = table_block_free_mode() != 0;
+    let mut free = vec![0u8; flat.len()];
+    for index in (0..flat.len()).rev() {
+        let (block, inline, _) = percent_dependence(&flat[index], tables, false);
+        let mut bits = (!block as u8) * STRICT_BLOCK_FREE | (!inline as u8) * STRICT_INLINE_FREE;
+        let end = flat[index].subtree_end.max(index + 1).min(flat.len());
+        let mut child = index + 1;
+        while child < end {
+            bits &= free[child];
+            child = flat[child].subtree_end.max(child + 1);
+        }
+        free[index] = bits;
+    }
+    free
+}
+
+/// `W3COS_VWORDS_SIZE_FREE=verify`: the subtree of `index` is block- or
+/// inline-free in this pass only because virtual-word leaves count as
+/// size-free, so a cache hit there is laid out again and compared.
+fn vwords_relaxed(flat: &[FlatNodeInfo], index: usize) -> bool {
+    vwords_size_free_mode() == 2
+        && with_pass(flat, index, |pass| {
+            let Some(&strict) = pass.strict_vwords.get(index) else {
+                return false;
+            };
+            (pass.block_free[index] && strict & STRICT_BLOCK_FREE == 0)
+                || (pass.inline_free[index] && strict & STRICT_INLINE_FREE == 0)
+        })
+        .unwrap_or(false)
+}
+
+/// `W3COS_VWORDS_SIZE_FREE=verify`: compare a kept result with a fresh one.
+fn vwords_check<T: std::fmt::Debug>(index: usize, what: &str, kept: &T, fresh: &T) {
+    VWORDS_SIZE_FREE_CHECKS.with(|n| n.set(n.get() + 1));
+    if format!("{fresh:?}") != format!("{kept:?}") {
+        VWORDS_SIZE_FREE_MISMATCHES.with(|n| n.set(n.get() + 1));
+        eprintln!("[vwords-size-free-verify] mismatch at box #{index} ({what})");
+    }
+}
+
 /// One box's own cache-dependence flags (`FLAGS_VALID` plus grid,
 /// block-percent and inline-percent bits), kept in `slot` once read.
 fn own_flags(flat: &[FlatNodeInfo], index: usize, slot: &mut u8) -> u8 {
     if *slot & FLAGS_VALID != 0 {
         return *slot & OWN_FLAG_BITS;
     }
-    let (block_dep, inline_dep, grid) = percent_dependence(&flat[index]);
+    let (block_dep, inline_dep, grid) = percent_dependence(
+        &flat[index],
+        table_block_free_mode() != 0,
+        vwords_size_free_mode() != 0,
+    );
     let flags = FLAGS_VALID | grid as u8 | (block_dep as u8) << 1 | (inline_dep as u8) << 2;
     *slot = (*slot & !OWN_FLAG_BITS) | flags;
     flags
@@ -510,11 +618,57 @@ pub(super) fn layout(
             .map(|entry| entry.result.clone())
     });
     match hit {
-        Some(Some(result)) => Some(result),
+        Some(Some(result)) => {
+            // `W3COS_TABLE_BLOCK_FREE=verify`: a hit that only the table
+            // relaxation allowed is laid out again and compared.
+            let relaxed = table_block_free_mode() == 2
+                && with_pass(flat, index, |pass| {
+                    pass.block_free[index] && pass.strict_block_free.get(index) == Some(&false)
+                })
+                .unwrap_or(false);
+            if !relaxed {
+                if vwords_relaxed(flat, index) {
+                    w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+                    let fresh = compute()?;
+                    vwords_check(index, "layout", &result, &fresh);
+                    return Some(fresh);
+                }
+                return Some(result);
+            }
+            TABLE_BLOCK_FREE_CHECKS.with(|n| n.set(n.get() + 1));
+            w3cos_dom::verify_hit!("W3COS_TABLE_BLOCK_FREE");
+            let fresh = compute()?;
+            if format!("{fresh:?}") != format!("{result:?}") {
+                TABLE_BLOCK_FREE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                eprintln!("[table-block-free-verify] mismatch at box #{index} sized {sized:?}");
+            }
+            Some(fresh)
+        }
         Some(None) => {
-            let result = match retained_layout(flat, index, &key, force_bfc_root, sized) {
-                Some(result) => result,
-                None => compute()?,
+            let reused = stretch_reuse(flat, index, space, &key, force_bfc_root, sized);
+            let result = match (reused, stretch_reuse_mode()) {
+                (Some(reused), 2) => {
+                    w3cos_dom::verify_hit!("W3COS_STRETCH_REUSE");
+                    let fresh = compute()?;
+                    if format!("{fresh:?}") != format!("{reused:?}") {
+                        STRETCH_REUSE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                        eprintln!(
+                            "[stretch-reuse-verify] mismatch at box #{index} sized {sized:?}"
+                        );
+                    }
+                    fresh
+                }
+                (Some(reused), _) => reused,
+                (None, _) => match retained_layout(flat, index, &key, force_bfc_root, sized) {
+                    Some(result) if vwords_relaxed(flat, index) => {
+                        w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+                        let fresh = compute()?;
+                        vwords_check(index, "retained layout", &result, &fresh);
+                        fresh
+                    }
+                    Some(result) => result,
+                    None => compute()?,
+                },
             };
             with_pass(flat, index, |pass| {
                 if pass.layouts[index].is_empty() && pass.min_max[index].is_empty() {
@@ -531,6 +685,95 @@ pub(super) fn layout(
         }
         None => compute(),
     }
+}
+
+/// `W3COS_STRETCH_REUSE=1|verify` (off by default): a block or flex box
+/// laid out again at a definite content block size equal to the one its
+/// auto-height layout in this pass produced (the flex stretch pass of an
+/// item whose own content set the line's cross size) keeps that result
+/// instead of laying the subtree out again. Blink's
+/// `CalculateSizeBasedLayoutCacheStatus` reuses a cached result when the
+/// border-box block size is unchanged and nothing below depends on the
+/// percentage block size. Here also only when no margin collapses through
+/// the box (a definite height stops collapse-through at the bottom edge).
+/// `verify` lays the box out anyway and compares the results.
+pub(super) fn stretch_reuse_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = STRETCH_REUSE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_STRETCH_REUSE").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static STRETCH_REUSE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(super) static STRETCH_REUSE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static STRETCH_REUSE_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// See [`stretch_reuse_mode`]. `space` is the space as passed, `key` its
+/// normalized cache key.
+fn stretch_reuse(
+    flat: &[FlatNodeInfo],
+    index: usize,
+    space: &ConstraintSpace,
+    key: &ConstraintSpace,
+    force_bfc_root: bool,
+    sized: Sized,
+) -> Option<LayoutResult> {
+    use w3cos_std::style::Display;
+    if stretch_reuse_mode() == 0 {
+        return None;
+    }
+    let (width, Some(height)) = sized? else {
+        return None;
+    };
+    let style = flat[index].style;
+    if !matches!(
+        style.display,
+        Display::Block | Display::FlowRoot | Display::ListItem | Display::Flex
+    ) || super::block::marker(style, "--w3cos-internal-aspect-ratio").is_some()
+    {
+        return None;
+    }
+    let cached = with_pass(flat, index, |pass| {
+        if !pass.block_free[index] {
+            return None;
+        }
+        pass.layouts[index]
+            .iter()
+            .find(|entry| {
+                entry.force_bfc_root == force_bfc_root
+                    && entry.sized == Some((width, None))
+                    && entry.space == *key
+            })
+            .map(|entry| entry.result.clone())
+    })??;
+    let free = |strut: &super::MarginStrut| strut.positive == 0.0 && strut.negative == 0.0;
+    if cached.self_collapsing || !free(&cached.start_strut) || !free(&cached.end_strut) {
+        return None;
+    }
+    let metrics = super::block::resolve_inline(style, space);
+    let edges = metrics.padding[0] + metrics.padding[2] + metrics.border[0] + metrics.border[2];
+    let border_box = height + edges;
+    if !border_box.is_finite() || (cached.fragment.height - border_box).abs() > 1e-3 {
+        return None;
+    }
+    STRETCH_REUSE_HITS.with(|n| n.set(n.get() + 1));
+    let mut result = cached;
+    result.fragment.height = border_box;
+    Some(result)
 }
 
 pub(super) fn min_max(
@@ -555,9 +798,21 @@ pub(super) fn min_max(
             .map(|entry| entry.result)
     });
     match hit {
+        Some(Some(result)) if vwords_relaxed(flat, index) => {
+            w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+            let fresh = compute()?;
+            vwords_check(index, "min/max", &result, &fresh);
+            Some(fresh)
+        }
         Some(Some(result)) => Some(result),
         Some(None) => {
             let result = match retained_min_max(flat, index, &key, block) {
+                Some(result) if vwords_relaxed(flat, index) => {
+                    w3cos_dom::verify_hit!("W3COS_VWORDS_SIZE_FREE");
+                    let fresh = compute()?;
+                    vwords_check(index, "retained min/max", &result, &fresh);
+                    fresh
+                }
                 Some(result) => result,
                 None => compute()?,
             };
@@ -598,6 +853,74 @@ fn auto_inline_margin(flat: &[FlatNodeInfo], index: usize) -> bool {
     matches!(margin.left, Spacing::Auto) || matches!(margin.right, Spacing::Auto)
 }
 
+/// See `percent_dependence` (`=verify` compares a hit that relied on it
+/// with a fresh layout).
+pub(super) fn table_block_free_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TABLE_BLOCK_FREE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_TABLE_BLOCK_FREE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TABLE_BLOCK_FREE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(super) static TABLE_BLOCK_FREE_CHECKS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static TABLE_BLOCK_FREE_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// `W3COS_VWORDS_SIZE_FREE` (on by default, `=0` off, `=verify`): a text leaf marked
+/// [`w3cos_dom::document::VIRTUAL_WORDS`] (`W3COS_TEXT_OBJECTS`) counts as
+/// size-free, like the word boxes lowering makes without text objects
+/// (whose markers are all in `SIZE_FREE_MARKERS`). The marker only says
+/// that inline layout makes the word and space items itself; a text leaf
+/// resolves no percentage against its containing block. Without this every
+/// box holding text loses `block_free` / `inline_free`, so its min/max
+/// entry keeps `available_inline` and misses after any width change.
+/// `verify` lays out again and compares every cache hit (per pass and
+/// retained, layout and min/max) at a box only the relaxation freed.
+pub(super) fn vwords_size_free_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = VWORDS_SIZE_FREE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_VWORDS_SIZE_FREE").as_deref() {
+            Ok("0") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static VWORDS_SIZE_FREE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(super) static VWORDS_SIZE_FREE_CHECKS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static VWORDS_SIZE_FREE_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Internal markers that carry no size or percentage information.
 const SIZE_FREE_MARKERS: &[&str] = &[
     "--w3cos-internal-font-size-origin",
@@ -614,7 +937,7 @@ const SIZE_FREE_MARKERS: &[&str] = &[
 /// percentage basis, is an author grid) for one box. Conservative: anything
 /// not known to be free counts as dependent. The grid and lanes markers are
 /// not size-free, so with only size-free markers a grid is `display: grid`.
-fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool, bool) {
+fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool, bool, bool) {
     use w3cos_std::style::{Dimension, Display, Position, Spacing, WritingMode};
     let style = info.style;
     let pct = |d: Dimension| matches!(d, Dimension::Percent(_) | Dimension::Calc { .. });
@@ -633,47 +956,85 @@ fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool, bool) {
     let edges_ok = |e: &w3cos_std::style::Edges| {
         spacing_ok(e.top) && spacing_ok(e.right) && spacing_ok(e.bottom) && spacing_ok(e.left)
     };
-    let markers_ok = style.custom_properties.as_ref().is_none_or(|props| {
-        props
-            .keys()
-            .all(|key| !key.starts_with("--w3cos-internal") || SIZE_FREE_MARKERS.contains(&key))
+    let markers_ok = style.custom_properties().as_ref().is_none_or(|props| {
+        props.keys().all(|key| {
+            !key.starts_with("--w3cos-internal")
+                || SIZE_FREE_MARKERS.contains(&key)
+                || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+        })
     });
-    let common = !markers_ok
-        || style.logical_overrides.is_some()
-        || style.writing_mode != WritingMode::HorizontalTb
+    let rest = !markers_ok
+        || style.logical_overrides().is_some()
+        || style.writing_mode() != WritingMode::HorizontalTb
         || matches!(
             style.position,
             Position::Absolute | Position::Fixed | Position::Sticky
         )
-        || super::block::is_replaced(info.kind)
-        || !matches!(
-            style.display,
-            Display::Block
-                | Display::FlowRoot
-                | Display::Flex
-                | Display::Inline
-                | Display::InlineBlock
-                | Display::InlineFlex
-                | Display::ListItem
-                | Display::None
-        );
-    let block = common
+        || super::block::is_replaced(info.kind);
+    let other_display = !matches!(
+        style.display,
+        Display::Block
+            | Display::FlowRoot
+            | Display::Flex
+            | Display::Inline
+            | Display::InlineBlock
+            | Display::InlineFlex
+            | Display::ListItem
+            | Display::None
+    );
+    let common = rest || other_display;
+    // `W3COS_TABLE_BLOCK_FREE`: a table part reads the percentage block
+    // size only through its own height, min-height and max-height (cells
+    // lay their contents out with none), like a block.
+    let table_part = matches!(
+        style.display,
+        Display::Table
+            | Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableCell
+            | Display::TableCaption
+            | Display::TableColumn
+            | Display::TableColumnGroup
+    );
+    let table_free = table_part && tables;
+    // The table markers carry no percentage block size either.
+    let table_markers_ok = table_free
+        && style.custom_properties().as_ref().is_none_or(|props| {
+            props.keys().all(|key| {
+                !key.starts_with("--w3cos-internal")
+                    || SIZE_FREE_MARKERS.contains(&key)
+                    || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+                    || super::table::TABLE_MARKERS.contains(&key)
+            })
+        });
+    let rest_block = (!markers_ok && !table_markers_ok)
+        || style.logical_overrides().is_some()
+        || style.writing_mode() != WritingMode::HorizontalTb
+        || matches!(
+            style.position,
+            Position::Absolute | Position::Fixed | Position::Sticky
+        )
+        || super::block::is_replaced(info.kind);
+    let block_common = rest_block || (other_display && !table_free);
+    let block = block_common
         || pct(style.height)
-        || pct(style.min_height)
-        || pct(style.max_height)
-        || pct(style.flex_basis)
-        || pct(style.top)
-        || pct(style.bottom);
+        || pct(style.min_height())
+        || pct(style.max_height())
+        || pct(style.flex_basis())
+        || pct(style.top())
+        || pct(style.bottom());
     let inline = common
         || pct(style.width)
-        || pct(style.min_width)
-        || pct(style.max_width)
-        || pct(style.flex_basis)
-        || pct(style.left)
-        || pct(style.right)
-        || pct(style.text_indent)
-        || style.column_count.is_some()
-        || !matches!(style.column_width, Dimension::Auto)
+        || pct(style.min_width())
+        || pct(style.max_width())
+        || pct(style.flex_basis())
+        || pct(style.left())
+        || pct(style.right())
+        || pct(style.text_indent())
+        || style.column_count().is_some()
+        || !matches!(style.column_width(), Dimension::Auto)
         || !edges_ok(&style.padding)
         || !edges_ok(&style.margin);
     let grid = if markers_ok {
@@ -682,6 +1043,46 @@ fn percent_dependence(info: &FlatNodeInfo) -> (bool, bool, bool) {
         super::block::is_author_grid(style)
     };
     (block, inline, grid)
+}
+
+thread_local! {
+    /// Subtree keys of the current pass's tree (without the parent's own
+    /// input that the fingerprint mixes in), kept while the IFC line
+    /// retention is on.
+    static PASS_SUBTREE: std::cell::RefCell<(usize, usize, Vec<u64>)> =
+        const { std::cell::RefCell::new((0, 0, Vec::new())) };
+}
+
+fn keep_pass_subtree(flat: &[FlatNodeInfo], subtree: &[u64], known_sub: &[bool]) {
+    if !super::inline::lines_retain_enabled() || subtree.len() != flat.len() {
+        return;
+    }
+    PASS_SUBTREE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.0 = flat.as_ptr() as usize;
+        slot.1 = flat.len();
+        slot.2.clear();
+        slot.2.extend(
+            subtree
+                .iter()
+                .zip(known_sub)
+                .map(|(&h, &ok)| if ok { h.max(1) } else { 0 }),
+        );
+    });
+}
+
+/// The subtree key of `index` (its own inputs and those below it, not its
+/// parent's), if it is retainable. Unlike the fingerprint it does not
+/// change when an ancestor is restyled (a container's width, say) while
+/// nothing in the subtree changes.
+pub(super) fn retained_subtree_key(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
+    PASS_SUBTREE.with(|slot| {
+        let slot = slot.borrow();
+        if slot.0 != flat.as_ptr() as usize || slot.1 != flat.len() {
+            return None;
+        }
+        slot.2.get(index).copied().filter(|&k| k != 0)
+    })
 }
 
 /// The fingerprint of `index`'s subtree inputs in this top-level pass, if
@@ -811,11 +1212,25 @@ fn retain(pass: &mut Pass) {
         // box has any more is only unused.
         let kept = retained.layouts.len() + retained.min_max.len();
         let fresh = layouts.len() + min_max.len();
-        if pass.flat_len * 4 < kept && kept + fresh <= RETAINED_MERGE_MAX {
+        // Small against the tree the kept results came from: a pass keeps
+        // results for only the few boxes it laid out (an entry per box
+        // above the reused ones), so a 467-box splice next to 1,631 kept
+        // entries of a 75,556-box document is still small.
+        let small = if retain_merge_by_tree() {
+            pass.flat_len * 4 < retained.tree_len
+        } else {
+            pass.flat_len * 4 < kept
+        };
+        if small && kept + fresh <= RETAINED_MERGE_MAX {
             retained.layouts.extend(layouts);
             retained.min_max.extend(min_max);
         } else {
-            *retained = Retained { layouts, min_max };
+            let tree_len = pass.flat_len;
+            *retained = Retained {
+                layouts,
+                min_max,
+                tree_len,
+            };
         }
     });
     super::inline::retire_items();
@@ -824,6 +1239,30 @@ fn retain(pass: &mut Pass) {
 /// Past this many retained entries a small pass replaces them instead of
 /// adding to them (bounds what unused entries can hold on to).
 const RETAINED_MERGE_MAX: usize = 1 << 18;
+
+/// Test helper: drop the kept layout results only, so the next layout lays
+/// its boxes out again while kept IFC line layouts stay.
+#[cfg(test)]
+pub(super) fn forget_retained_layouts_for_test() {
+    RETAINED.with(|retained| retained.borrow_mut().layouts.clear());
+}
+
+/// Drop cross-flush retained layout results (e.g. on document reset),
+/// freeing the old document's results before the next document builds. A
+/// new document's fingerprints carry its serial, so the previous
+/// document's entries can never match again.
+pub(super) fn clear_retained_results() {
+    RETAINED.with(|retained| *retained.borrow_mut() = Retained::default());
+}
+
+/// Test helper: how many fingerprints the retained layout results hold.
+#[cfg(test)]
+pub(super) fn retained_results_len_for_test() -> usize {
+    RETAINED.with(|retained| {
+        let retained = retained.borrow();
+        retained.layouts.len() + retained.min_max.len()
+    })
+}
 
 /// Drop every retained result.
 #[allow(dead_code)]
@@ -978,6 +1417,7 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
             // Web fonts that finish loading change text metrics.
             crate::font_face::FontRegistry::global().revision(),
         );
+        super::inline::note_lines_document(document.serial());
         let revision = |id: u32| document.style_revision(w3cos_dom::NodeId::from_u32(id));
         // A box with neither a DOM node nor a split-inline owner (and not a
         // text leaf, whose style is its parent's) has a style no revision
@@ -1004,6 +1444,8 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
                 // Same structure key: the tree is the one the memo saw, with
                 // only the restyled nodes' styles patched in place.
                 let fp = patch_fingerprints(flat, m, &ids, salt, &revision);
+                publish_subtree_keys(flat, &m.subtree, &m.known_sub);
+                keep_pass_subtree(flat, &m.subtree, &m.known_sub);
                 m.epoch = h.epoch;
                 RESTYLED.with(|ids| ids.borrow_mut().clear());
                 let memo = memo.take();
@@ -1077,6 +1519,8 @@ fn fingerprints(flat: &[FlatNodeInfo]) -> Option<Vec<u64>> {
             next.known = known.clone();
         }
         let (subtree, known_sub, fp) = subtree_fingerprints(flat, &own, known);
+        publish_subtree_keys(flat, &subtree, &known_sub);
+        keep_pass_subtree(flat, &subtree, &known_sub);
         if keep {
             RESTYLED.with(|ids| ids.borrow_mut().clear());
             if box_tree_enabled() {
@@ -1119,7 +1563,7 @@ fn own_input(
     let info = &flat[index];
     let mut h = salt;
     let mut ok = true;
-    let properties = info.style.custom_properties.as_ref();
+    let properties = info.style.custom_properties().as_ref();
     let owner = properties
         .and_then(|p| p.get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER))
         .and_then(|v| v.parse::<u32>().ok())
@@ -1180,10 +1624,10 @@ fn own_input(
         // measure reads.)
         h = mix(h, style.font_size.to_bits() as u64);
         h = mix(h, style.line_height.to_bits() as u64);
-        h = mix(h, style.line_height_is_normal as u64);
-        h = mix(h, style.writing_mode as u64);
-        h = mix(h, style.white_space as u64);
-        h = mix(h, style.direction as u64);
+        h = mix(h, style.line_height_is_normal() as u64);
+        h = mix(h, style.writing_mode() as u64);
+        h = mix(h, style.white_space() as u64);
+        h = mix(h, style.direction() as u64);
         h = hash_bytes(h, style.font_family.as_deref().unwrap_or("").as_bytes());
     }
     (h, ok, owner)
@@ -1385,6 +1829,7 @@ pub(super) fn unsupported_tree_retained(
         return None;
     }
     let fp = fingerprints(flat)?;
+    let _sub_keys = WalkSubtreeKeys::install(flat);
     let block_level = |index: usize| {
         flat[index].style.display != Display::Inline
             && !matches!(flat[index].kind, w3cos_std::ComponentKind::Text { .. })
@@ -1394,6 +1839,12 @@ pub(super) fn unsupported_tree_retained(
     let mut index = 0;
     // Block-level boxes this walk checked itself (not skipped as accepted).
     let mut walked = Vec::new();
+    let ifc_skip = if elig_ifc_memo_mode() != 0 {
+        elig_ifc_skip_mode()
+    } else {
+        0
+    };
+    let mut ifc_pending: Vec<(usize, usize, u64)> = Vec::new();
     // `node_reason` reads subtree fingerprints through `walk_fingerprint`.
     let fp_slot = WalkFingerprints::install(flat, fp);
     let fp = &fp_slot;
@@ -1415,12 +1866,62 @@ pub(super) fn unsupported_tree_retained(
         if fp[index] != 0 && block_level(index) {
             walked.push(fp[index]);
         }
+        // `W3COS_ELIG_IFC_SKIP`: an IFC container whose inline
+        // descendants a walk found clean under the same subtree key (and
+        // none of which is out of flow or floated, the only ones that read
+        // boxes outside it) is not walked again.
+        if ifc_skip != 0
+            && end > index + 1
+            && super::inline::is_inline_container(flat, index)
+            && let Some(key) = walk_subtree_key(flat, index)
+        {
+            let key = mix(key, 0x1fc5_0b1d);
+            if IFC_DESC_OK.with(|ok| ok.borrow().contains(&key)) {
+                IFC_SKIP_HITS.with(|n| n.set(n.get() + 1));
+                if ifc_skip == 2 {
+                    w3cos_dom::verify_hit!("W3COS_ELIG_IFC_SKIP");
+                    let now = descendants_reason(flat, index, end.min(flat.len()), &node_reason);
+                    if now.is_some() {
+                        IFC_SKIP_MISMATCHES.with(|n| n.set(n.get() + 1));
+                        eprintln!(
+                            "[elig-ifc-skip-verify] mismatch: box {index} descendant {now:?}"
+                        );
+                    }
+                }
+                index = end;
+                continue;
+            }
+            if !holds_oof_or_float(flat, index, end.min(flat.len())) {
+                ifc_pending.push((index, end.min(flat.len()), key));
+            }
+        }
         index += 1;
+    }
+    if reason.is_none() && !ifc_pending.is_empty() {
+        IFC_DESC_OK.with(|ok| {
+            let mut ok = ok.borrow_mut();
+            if ok.len() > 4 * flat.len() + 4096 {
+                ok.clear();
+            }
+            ok.extend(ifc_pending.iter().map(|&(_, _, key)| key));
+        });
     }
     // A fingerprint names a subtree's inputs, so an accepted one stays
     // accepted: add what this walk checked instead of re-inserting every
     // box. Rebuild when stale entries outgrow the tree.
-    if reason.is_none() && !before.is_empty() && before.len() + walked.len() <= 2 * flat.len() {
+    // `W3COS_ELIG_KEEP`: bound stale entries by the largest tree seen, not
+    // this one, so a small relayout tree does not drop the accepted set of
+    // the document (whose next walk would then check every box again).
+    let bound = if elig_keep_enabled() {
+        let high = ELIG_HIGH_WATER.with(|high| {
+            high.set(high.get().max(flat.len()));
+            high.get()
+        });
+        2 * high
+    } else {
+        2 * flat.len()
+    };
+    if reason.is_none() && !before.is_empty() && before.len() + walked.len() <= bound {
         before.extend(walked);
         SUPPORTED.with(|set| *set.borrow_mut() = before);
     } else if reason.is_none() {
@@ -1442,7 +1943,114 @@ pub(super) fn unsupported_tree_retained(
     }
     let fp = fp_slot.take();
     LAST_FP.with(|slot| *slot.borrow_mut() = Some((flat.as_ptr() as usize, flat.len(), fp)));
+    if elig_keep_verify() {
+        let mut full = None;
+        let mut index = 0;
+        while index < flat.len() {
+            let info = &flat[index];
+            if info.style.display == Display::None {
+                index = info.subtree_end.max(index + 1);
+                continue;
+            }
+            full = node_reason(index);
+            if full.is_some() {
+                break;
+            }
+            index += 1;
+        }
+        if full != reason {
+            eprintln!(
+                "[elig-verify] mismatch: retained {reason:?} full {full:?} ({} boxes)",
+                flat.len()
+            );
+        } else {
+            eprintln!("[elig-verify] ok {} boxes", flat.len());
+        }
+    }
     Some(reason)
+}
+
+/// `W3COS_ELIG_IFC_SKIP=1|verify` (off by default; needs
+/// `W3COS_ELIG_IFC_MEMO`): see `unsupported_tree_retained`. `verify` walks
+/// the skipped descendants anyway and reports one that is not clean.
+pub(super) fn elig_ifc_skip_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = IFC_SKIP_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_ELIG_IFC_SKIP").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static IFC_SKIP_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Subtree keys of IFC containers whose inline descendants were clean.
+    static IFC_DESC_OK: RefCell<std::collections::HashSet<u64, w3cos_std::fxhash::FxBuildHasher>> =
+        RefCell::new(Default::default());
+    pub(super) static IFC_SKIP_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(super) static IFC_SKIP_MISMATCHES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The first reason among the rendered boxes `index + 1..end`.
+fn descendants_reason(
+    flat: &[FlatNodeInfo],
+    index: usize,
+    end: usize,
+    node_reason: &impl Fn(usize) -> Option<&'static str>,
+) -> Option<&'static str> {
+    let mut at = index + 1;
+    while at < end {
+        if flat[at].style.display == w3cos_std::style::Display::None {
+            at = flat[at].subtree_end.max(at + 1);
+            continue;
+        }
+        if let Some(reason) = node_reason(at) {
+            return Some(reason);
+        }
+        at += 1;
+    }
+    None
+}
+
+/// Whether a box in `index + 1..end` is out of flow, floated or a float
+/// group (their checks read boxes outside the subtree).
+fn holds_oof_or_float(flat: &[FlatNodeInfo], index: usize, end: usize) -> bool {
+    use w3cos_std::style::{Float, Position};
+    flat[index + 1..end].iter().any(|info| {
+        matches!(
+            info.style.position,
+            Position::Absolute | Position::Fixed | Position::Sticky
+        ) || info.style.float != Float::None
+            || super::block::is_float_group(info.style)
+    })
+}
+
+thread_local! {
+    /// The largest flat tree an eligibility walk has seen on this thread.
+    static ELIG_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keep accepted eligibility fingerprints across walks of smaller trees.
+/// On by default; `W3COS_ELIG_KEEP=0` restores the per-tree bound, `verify`
+/// also runs the full walk and compares the verdict.
+fn elig_keep_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("W3COS_ELIG_KEEP").map_or(true, |value| value != "0"))
+}
+
+fn elig_keep_verify() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("W3COS_ELIG_KEEP").is_ok_and(|value| value == "verify"))
 }
 
 thread_local! {
@@ -1502,6 +2110,149 @@ fn walk_fingerprint(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
             .flatten()
             .filter(|fp| *fp != 0)
     })
+}
+
+thread_local! {
+    /// Subtree keys `fingerprints` computed last (flat pointer, length,
+    /// keys), picked up by the eligibility walk that follows it.
+    static PENDING_SUB: RefCell<Option<(usize, usize, std::rc::Rc<Vec<u64>>)>> =
+        const { RefCell::new(None) };
+    /// The subtree keys of the flat tree an eligibility walk is checking.
+    static WALK_SUB: RefCell<Option<(usize, usize, std::rc::Rc<Vec<u64>>)>> =
+        const { RefCell::new(None) };
+    /// IFC container verdicts by subtree key (`W3COS_ELIG_IFC_MEMO`).
+    static IFC_REASON: RefCell<
+        std::collections::HashMap<u64, Option<&'static str>, w3cos_std::fxhash::FxBuildHasher>,
+    > = RefCell::new(Default::default());
+    static IFC_MEMO_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static IFC_MEMO_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static IFC_MEMO_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// `W3COS_ELIG_IFC_MEMO=1|verify` (off by default): the eligibility walk
+/// keeps an IFC container's verdict (`inline::container_reason`) by the
+/// hash of the container's own subtree, without its parent. The verdict
+/// reads only the container, its inline descendants and the first box's
+/// quirks marker, so a parent's restyle (a class toggle on the bubble
+/// around paragraphs) does not re-collect the paragraphs' inlines; Blink
+/// recomputes nothing below a box whose style did not change.
+/// `verify` computes the verdict anyway and compares.
+pub(super) fn elig_ifc_memo_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = IFC_MEMO_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_ELIG_IFC_MEMO").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+/// (kept verdicts found, verify-mode verdicts that differed from the kept one).
+pub(super) fn elig_ifc_memo_stats() -> (u64, u64) {
+    (
+        IFC_MEMO_HITS.with(std::cell::Cell::get),
+        IFC_MEMO_MISMATCHES.with(std::cell::Cell::get),
+    )
+}
+
+/// Keep the subtree keys of the tree `fingerprints` just hashed (a zero key:
+/// a subtree some input of which no revision tracks).
+fn publish_subtree_keys(flat: &[FlatNodeInfo], subtree: &[u64], known_sub: &[bool]) {
+    if elig_ifc_memo_mode() == 0 || subtree.len() != flat.len() || known_sub.len() != flat.len() {
+        return;
+    }
+    let keys: Vec<u64> = subtree
+        .iter()
+        .zip(known_sub)
+        .map(|(&h, &ok)| if ok { mix(h, 0x1fc0_4d3e).max(1) } else { 0 })
+        .collect();
+    PENDING_SUB.with(|slot| {
+        *slot.borrow_mut() = Some((flat.as_ptr() as usize, flat.len(), std::rc::Rc::new(keys)))
+    });
+}
+
+/// The pending keys, published to `walk_subtree_key` while the walk lives.
+struct WalkSubtreeKeys;
+
+impl WalkSubtreeKeys {
+    fn install(flat: &[FlatNodeInfo]) -> Self {
+        let pending = PENDING_SUB.with(|slot| slot.borrow_mut().take());
+        let keys =
+            pending.filter(|(ptr, len, _)| *ptr == flat.as_ptr() as usize && *len == flat.len());
+        WALK_SUB.with(|slot| *slot.borrow_mut() = keys);
+        Self
+    }
+}
+
+impl Drop for WalkSubtreeKeys {
+    fn drop(&mut self) {
+        WALK_SUB.with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut() {
+                *slot = None;
+            }
+        });
+    }
+}
+
+fn walk_subtree_key(flat: &[FlatNodeInfo], index: usize) -> Option<u64> {
+    WALK_SUB.with(|slot| {
+        let slot = slot.borrow();
+        let (ptr, len, keys) = slot.as_ref()?;
+        (*ptr == flat.as_ptr() as usize && *len == flat.len())
+            .then(|| keys.get(index).copied())
+            .flatten()
+            .filter(|key| *key != 0)
+    })
+}
+
+/// `reason()` (the IFC container gate of box `index`), kept by the
+/// container's subtree key during an eligibility walk. `quirks`: the first
+/// box's quirks marker, the one input outside the subtree.
+pub(super) fn ifc_container_reason(
+    flat: &[FlatNodeInfo],
+    index: usize,
+    quirks: bool,
+    reason: impl FnOnce() -> Option<&'static str>,
+) -> Option<&'static str> {
+    let mode = elig_ifc_memo_mode();
+    let Some(key) = (mode != 0)
+        .then(|| walk_subtree_key(flat, index))
+        .flatten()
+        .map(|key| mix(key, quirks as u64 + 7))
+    else {
+        return reason();
+    };
+    let kept = IFC_REASON.with(|memo| memo.borrow().get(&key).copied());
+    if let Some(kept) = kept {
+        IFC_MEMO_HITS.with(|n| n.set(n.get() + 1));
+        if mode == 1 {
+            return kept;
+        }
+        w3cos_dom::verify_hit!("W3COS_ELIG_IFC_MEMO");
+        let now = reason();
+        if now != kept {
+            IFC_MEMO_MISMATCHES.with(|n| n.set(n.get() + 1));
+            eprintln!("[elig-ifc-memo-verify] mismatch: kept {kept:?} now {now:?} (box {index})");
+        }
+        return now;
+    }
+    let now = reason();
+    IFC_REASON.with(|memo| {
+        let mut memo = memo.borrow_mut();
+        if memo.len() > 2 * flat.len() + 1024 {
+            memo.clear();
+        }
+        memo.insert(key, now);
+    });
+    now
 }
 
 /// `scan(flat, index)` (whether the subtree holds a rendered float),

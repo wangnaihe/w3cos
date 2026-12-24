@@ -6,7 +6,7 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         let node = &nodes[host];
         if node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|p| p.get("--w3cos-internal-video-controls"))
             != Some("no-source")
@@ -18,27 +18,29 @@ pub(super) fn append(nodes: &mut Vec<PaintNode>, rects: &mut Vec<Option<LayoutRe
         };
         // UA controls form a positioned paint-only subtree. Their box comes
         // from the replaced host, never from an author containing block.
-        let style = Style {
-            display: Display::Block,
-            position: Position::Relative,
-            width: w3cos_std::style::Dimension::Px(rect.width),
-            height: w3cos_std::style::Dimension::Px(rect.height),
-            visibility: node.style.visibility,
-            background: Color::rgb(51, 51, 51),
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.position = Position::Relative;
+            __style.width = w3cos_std::style::Dimension::Px(rect.width);
+            __style.height = w3cos_std::style::Dimension::Px(rect.height);
+            __style.set_visibility(node.style.visibility());
+            __style.background = Color::rgb(51, 51, 51);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
                 (
                     "--w3cos-internal-media-controls-layer".into(),
                     "no-source".into(),
                 ),
                 ("--w3cos-internal-z-index-specified".into(), "1".into()),
-            ])),
-            ..Style::default()
+            ])));
+            __style
         };
         nodes.push(PaintNode {
             kind: ComponentKind::Box,
-            style,
+            style: style.into(),
             parent: Some(host),
             sticky_counter_signal: None,
+            source_run: None,
         });
         rects.push(Some(rect));
     }
@@ -59,35 +61,44 @@ mod tests {
         let nodes = vec![
             PaintNode {
                 kind: ComponentKind::Root,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: Style {
-                    display: Display::InlineBlock,
-                    opacity: 0.5,
-                    overflow: Overflow::Hidden,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-video-controls".into(),
-                        "no-source".into(),
-                    )])),
-                    ..Style::default()
-                },
+                style: {
+                    let mut __style = Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.opacity = 0.5;
+                    __style.set_overflow(Overflow::Hidden);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-video-controls".into(),
+                            "no-source".into(),
+                        )]),
+                    ));
+                    __style
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: ComponentKind::Box,
-                style: Style {
-                    display: Display::InlineBlock,
-                    position: Position::Relative,
-                    z_index: 1,
-                    ..Style::default()
-                },
+                style: {
+                    let mut __style = Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.position = Position::Relative;
+                    __style.set_z_index(1);
+                    __style
+                }
+                .into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let artifact =
@@ -115,7 +126,7 @@ mod tests {
         let mut plain = artifact.nodes[..3].to_vec();
         plain[1].style.opacity = 1.0;
         plain[2].style.position = Position::Static;
-        plain[2].style.z_index = 0;
+        plain[2].style.set_z_index(0);
         let artifact =
             PaintArtifact::build(plain, &[(host_rect, 0), (host_rect, 1), (host_rect, 2)], 2);
         assert!(

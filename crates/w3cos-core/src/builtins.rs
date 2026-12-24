@@ -2170,6 +2170,23 @@ pub fn parseFloat(arguments: Vec<Value>) -> Value {
     Value::Number(prefix.parse::<f64>().unwrap_or(f64::NAN))
 }
 
+thread_local! {
+    static PARSE_FUNCTIONS: (Value, Value) = (
+        named_function("parseInt", 2, |_, args| parseInt(args)),
+        named_function("parseFloat", 1, |_, args| parseFloat(args)),
+    );
+}
+
+/// The realm's `parseInt` function object (also `Number.parseInt`).
+pub fn parse_int_value() -> Value {
+    PARSE_FUNCTIONS.with(|functions| functions.0.clone())
+}
+
+/// The realm's `parseFloat` function object (also `Number.parseFloat`).
+pub fn parse_float_value() -> Value {
+    PARSE_FUNCTIONS.with(|functions| functions.1.clone())
+}
+
 pub struct Error(pub Value);
 
 impl Error {

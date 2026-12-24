@@ -255,7 +255,7 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
 
     // CSS initial value. `Style::default()` remains column-oriented for native
     // component ergonomics, so the HTML user-agent origin owns this correction.
-    style.flex_direction = FlexDirection::Row;
+    style.set_flex_direction(FlexDirection::Row);
     style.display = match local_name {
         "base" | "head" | "link" | "meta" | "noembed" | "noframes" | "param" | "script"
         | "style" | "template" | "title" => Display::None,
@@ -290,20 +290,20 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
         style.font_family = Some("Arial".into());
         style.font_weight = 400;
         style.font_style = FontStyle::Normal;
-        style.line_height_is_normal = true;
-        style.line_height_computed_px = None;
+        style.set_line_height_is_normal(true);
+        style.set_line_height_computed_px(None);
     }
 
     match local_name {
-        "nobr" => style.white_space = w3cos_std::style::WhiteSpace::NoWrap,
-        "bdo" => style.unicode_bidi = UnicodeBidi::BidiOverride,
-        "bdi" => style.unicode_bidi = UnicodeBidi::Isolate,
+        "nobr" => style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap),
+        "bdo" => style.set_unicode_bidi(UnicodeBidi::BidiOverride),
+        "bdi" => style.set_unicode_bidi(UnicodeBidi::Isolate),
         // The initial browser font is the host's standard face, not an
         // explicit generic serif declaration. Retain that distinction through
         // inheritance without replacing authored font-family declarations.
         "html" => {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(HTML_STANDARD_FONT_PROPERTY.into(), "1".into());
         }
@@ -312,57 +312,57 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
             vertical_margin(style, 0.5);
             style.margin.left = Spacing::Auto;
             style.margin.right = Spacing::Auto;
-            style.overflow = w3cos_std::style::Overflow::Hidden;
+            style.set_overflow(w3cos_std::style::Overflow::Hidden);
             style.color = Color::rgb(128, 128, 128);
-            style.border_width = 1.0;
-            style.border_styles = [Some(BorderLineStyle::Inset); 4];
-            style.border_current_color = Some([true; 4]);
+            style.set_border_width(1.0);
+            style.set_border_styles([Some(BorderLineStyle::Inset); 4]);
+            style.set_border_current_color(Some([true; 4]));
         }
         "iframe" => {
             // HTML frames are inline replaced elements. Component lowering
             // makes the host atomic, keeping its nested document isolated.
             // The UA border surrounds, rather than replaces,300x150 content.
-            style.border_width = 2.0;
-            style.border_styles = [Some(BorderLineStyle::Inset); 4];
-            style.border_current_color = Some([true; 4]);
+            style.set_border_width(2.0);
+            style.set_border_styles([Some(BorderLineStyle::Inset); 4]);
+            style.set_border_current_color(Some([true; 4]));
         }
         "table" => {
-            style.border_spacing_x = 2.0;
-            style.border_spacing_y = 2.0;
-            style.box_sizing = w3cos_std::style::BoxSizing::BorderBox;
-            style.border_color = style.color;
-            style.border_current_color = Some([true; 4]);
+            style.set_border_spacing_x(2.0);
+            style.set_border_spacing_y(2.0);
+            style.set_box_sizing(w3cos_std::style::BoxSizing::BorderBox);
+            style.set_border_color(style.color);
+            style.set_border_current_color(Some([true; 4]));
         }
-        "caption" => style.text_align = w3cos_std::style::TextAlign::Center,
+        "caption" => style.set_text_align(w3cos_std::style::TextAlign::Center),
         "td" | "th" => {
             style.padding = Edges::all(1.0);
-            style.align_self = AlignSelf::Center;
+            style.set_align_self(AlignSelf::Center);
             if local_name == "th" {
                 style.font_weight = 700;
-                style.text_align = w3cos_std::style::TextAlign::Center;
+                style.set_text_align(w3cos_std::style::TextAlign::Center);
             }
         }
         "button" => {
-            style.box_sizing = BoxSizing::BorderBox;
+            style.set_box_sizing(BoxSizing::BorderBox);
             style.background = Color::rgb(239, 239, 239);
             style.color = Color::BLACK;
             style.font_size = 13.333_333;
             style.padding = Edges::xy(6.0, 1.0);
-            style.border_width = 2.0;
-            style.border_color = Color::rgb(118, 118, 118);
-            style.border_current_color = Some([false; 4]);
-            style.border_radius = 2.0;
+            style.set_border_width(2.0);
+            style.set_border_color(Color::rgb(118, 118, 118));
+            style.set_border_current_color(Some([false; 4]));
+            style.set_border_radius(2.0);
         }
         "input" | "textarea" => {
             if local_name == "textarea" {
                 style.font_family = Some("monospace".into());
-                style.overflow = Overflow::Auto;
+                style.set_overflow(Overflow::Auto);
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(TEXTAREA_PROPERTY.into(), "1".into());
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(crate::css_style::RESIZE_PROPERTY.into(), "both".into());
             }
@@ -374,21 +374,21 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
             } else {
                 Edges::xy(2.0, 1.0)
             };
-            style.border_width = if local_name == "input" { 2.0 } else { 1.0 };
-            style.border_color = Color::rgb(118, 118, 118);
-            style.border_current_color = Some([false; 4]);
-            style.border_radius = 0.0;
+            style.set_border_width(if local_name == "input" { 2.0 } else { 1.0 });
+            style.set_border_color(Color::rgb(118, 118, 118));
+            style.set_border_current_color(Some([false; 4]));
+            style.set_border_radius(0.0);
         }
         "select" => {
-            style.box_sizing = BoxSizing::BorderBox;
+            style.set_box_sizing(BoxSizing::BorderBox);
             style.background = Color::WHITE;
             style.color = Color::BLACK;
             style.font_size = 13.333_333;
             style.padding = Edges::xy(2.0, 1.0);
-            style.border_width = 1.0;
-            style.border_color = Color::rgb(118, 118, 118);
-            style.border_current_color = Some([false; 4]);
-            style.border_radius = 2.0;
+            style.set_border_width(1.0);
+            style.set_border_color(Color::rgb(118, 118, 118));
+            style.set_border_current_color(Some([false; 4]));
+            style.set_border_radius(2.0);
         }
         "h1" => {
             style.font_size *= 2.0;
@@ -425,7 +425,7 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
             style.padding.left = Spacing::Em(2.5);
         }
         "pre" => {
-            style.white_space = w3cos_std::style::WhiteSpace::Pre;
+            style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
             style.font_family = Some("monospace".to_string());
             vertical_margin(style, 1.0);
         }
@@ -436,8 +436,8 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
             style.margin.left = Spacing::Px(40.0);
             style.margin.right = Spacing::Px(40.0);
         }
-        "ins" | "u" => style.text_decoration = w3cos_std::style::TextDecoration::Underline,
-        "del" => style.text_decoration = w3cos_std::style::TextDecoration::LineThrough,
+        "ins" | "u" => style.set_text_decoration(w3cos_std::style::TextDecoration::Underline),
+        "del" => style.set_text_decoration(w3cos_std::style::TextDecoration::LineThrough),
         _ => {}
     }
 }
@@ -445,7 +445,7 @@ pub fn apply_html_default_style(style: &mut Style, local_name: &str) {
 /// Return the user-agent style for a standalone HTML element.
 pub fn html_default_style(local_name: &str) -> Style {
     let mut style = Style::default();
-    style.line_height_is_normal = true;
+    style.set_line_height_is_normal(true);
     style.color = Color::BLACK;
     apply_html_default_style(&mut style, local_name);
     style
@@ -490,7 +490,7 @@ mod tests {
         document.body().append_child(&mut document, parent);
         let style = document.computed_style_for(nobr.id);
         assert_eq!(style.display, Display::Inline);
-        assert_eq!(style.white_space, w3cos_std::style::WhiteSpace::NoWrap);
+        assert_eq!(style.white_space(), w3cos_std::style::WhiteSpace::NoWrap);
         assert_eq!(style.font_size, 10.0);
         assert_eq!(style.line_height, 1.0);
         nobr.style_mut(&mut document)
@@ -499,11 +499,14 @@ mod tests {
             .set_property("display", "block");
         let overridden = document.computed_style_for(nobr.id);
         assert_eq!(overridden.display, Display::Block);
-        assert_eq!(overridden.white_space, w3cos_std::style::WhiteSpace::Normal);
+        assert_eq!(
+            overridden.white_space(),
+            w3cos_std::style::WhiteSpace::Normal
+        );
         nobr.style_mut(&mut document)
             .set_property("white-space", "inherit");
         assert_eq!(
-            document.computed_style_for(nobr.id).white_space,
+            document.computed_style_for(nobr.id).white_space(),
             w3cos_std::style::WhiteSpace::PreWrap
         );
     }
@@ -514,16 +517,16 @@ mod tests {
         let hr = document.create_element("hr");
         document.body().append_child(&mut document, hr);
         let style = document.computed_style_for(hr.id);
-        assert_eq!(style.border_width, 1.0);
-        assert_eq!(style.border_styles, [Some(BorderLineStyle::Inset); 4]);
+        assert_eq!(style.border_width(), 1.0);
+        assert_eq!(style.border_styles(), [Some(BorderLineStyle::Inset); 4]);
         assert_eq!(style.color, Color::rgb(128, 128, 128));
         assert_eq!(style.margin.top, Spacing::Em(0.5));
         assert_eq!(style.margin.bottom, Spacing::Em(0.5));
-        assert_eq!(style.overflow, w3cos_std::style::Overflow::Hidden);
+        assert_eq!(style.overflow(), w3cos_std::style::Overflow::Hidden);
         hr.style_mut(&mut document).set_property("border", "0");
         hr.style_mut(&mut document).set_property("margin", "0");
         let authored = document.computed_style_for(hr.id);
-        assert_eq!(authored.border_width, 0.0);
+        assert_eq!(authored.border_width(), 0.0);
         assert_eq!(authored.margin, Edges::ZERO);
         document
             .body()
@@ -579,7 +582,7 @@ mod tests {
                 Display::Inline,
                 "{tag} must not create a block box"
             );
-            assert_eq!(style.text_decoration, decoration, "{tag} UA decoration");
+            assert_eq!(style.text_decoration(), decoration, "{tag} UA decoration");
         }
     }
 
@@ -591,7 +594,7 @@ mod tests {
             "HTML's initial standard font must not become an explicit serif declaration"
         );
         assert_eq!(
-            root.custom_properties
+            root.custom_properties()
                 .as_ref()
                 .unwrap()
                 .get(HTML_STANDARD_FONT_PROPERTY),
@@ -627,25 +630,28 @@ mod tests {
         let button = html_default_style("button");
 
         assert_eq!(input.background, Color::WHITE);
-        assert_eq!(input.box_sizing, BoxSizing::ContentBox);
+        assert_eq!(input.box_sizing(), BoxSizing::ContentBox);
         assert_eq!(input.display, Display::InlineBlock);
         assert_eq!(input.padding, Edges::xy(2.0, 1.0));
-        assert_eq!(input.border_color, Color::rgb(118, 118, 118));
-        assert_eq!(input.border_radius, 0.0);
+        assert_eq!(input.border_color(), Color::rgb(118, 118, 118));
+        assert_eq!(input.border_radius(), 0.0);
         assert_eq!(button.background, Color::rgb(239, 239, 239));
-        assert_eq!(button.box_sizing, BoxSizing::BorderBox);
+        assert_eq!(button.box_sizing(), BoxSizing::BorderBox);
         assert_eq!(button.padding, Edges::xy(6.0, 1.0));
         assert_eq!(
-            html_default_style("textarea").box_sizing,
+            html_default_style("textarea").box_sizing(),
             BoxSizing::ContentBox
         );
         assert_eq!(
-            html_default_style("select").box_sizing,
+            html_default_style("select").box_sizing(),
             BoxSizing::BorderBox
         );
 
         assert_eq!(html_default_style("div").display, Display::Block);
-        assert_eq!(html_default_style("div").flex_direction, FlexDirection::Row);
+        assert_eq!(
+            html_default_style("div").flex_direction(),
+            FlexDirection::Row
+        );
         assert_eq!(html_default_style("html").font_family.as_deref(), None);
         assert_eq!(html_default_style("body").margin, Edges::all(8.0));
         assert_eq!(html_default_style("p").margin.top, Spacing::Em(1.0));
@@ -654,11 +660,14 @@ mod tests {
         assert_eq!(html_default_style("li").display, Display::ListItem);
         assert_eq!(html_default_style("bdo").display, Display::Inline);
         assert_eq!(
-            html_default_style("bdo").unicode_bidi,
+            html_default_style("bdo").unicode_bidi(),
             UnicodeBidi::BidiOverride
         );
         assert_eq!(html_default_style("bdi").display, Display::Inline);
-        assert_eq!(html_default_style("bdi").unicode_bidi, UnicodeBidi::Isolate);
+        assert_eq!(
+            html_default_style("bdi").unicode_bidi(),
+            UnicodeBidi::Isolate
+        );
         assert_eq!(html_default_style("br").display, Display::Inline);
         assert_eq!(html_default_style("img").display, Display::InlineBlock);
         assert_eq!(html_default_style("svg").display, Display::InlineBlock);
@@ -677,7 +686,7 @@ mod tests {
         assert_eq!(html_default_style("tr").display, Display::TableRow);
         assert_eq!(html_default_style("td").display, Display::TableCell);
         assert_eq!(html_default_style("td").padding, Edges::all(1.0));
-        assert_eq!(html_default_style("td").align_self, AlignSelf::Center);
+        assert_eq!(html_default_style("td").align_self(), AlignSelf::Center);
         assert_eq!(html_default_style("th").padding, Edges::all(1.0));
         assert_eq!(html_default_style("th").font_weight, 700);
         assert_eq!(html_default_style("td").font_weight, 400);
@@ -696,11 +705,12 @@ mod tests {
             "Chromium141 iframe computed display"
         );
         assert_eq!(
-            style.border_width, 2.0,
+            style.border_width(),
+            2.0,
             "default frame border surrounds300x150 content"
         );
-        assert_eq!(style.border_styles, [Some(BorderLineStyle::Inset); 4]);
-        assert_eq!(style.border_current_color, Some([true; 4]));
+        assert_eq!(style.border_styles(), [Some(BorderLineStyle::Inset); 4]);
+        assert_eq!(style.border_current_color(), Some([true; 4]));
         let mut document = crate::document::Document::new();
         let frame = document.create_element("iframe");
         frame.style_mut(&mut document).set_property("border", "0");
@@ -714,7 +724,7 @@ mod tests {
             Display::Block,
             "author display overrides UA"
         );
-        assert_eq!(authored.border_width, 0.0, "author border overrides UA");
+        assert_eq!(authored.border_width(), 0.0, "author border overrides UA");
     }
 
     #[test]
@@ -730,8 +740,8 @@ mod tests {
     #[test]
     fn table_uses_the_html_default_border_spacing() {
         let table = html_default_style("table");
-        assert_eq!(table.border_spacing_x, 2.0);
-        assert_eq!(table.border_spacing_y, 2.0);
+        assert_eq!(table.border_spacing_x(), 2.0);
+        assert_eq!(table.border_spacing_y(), 2.0);
     }
 
     #[test]
@@ -777,7 +787,7 @@ mod tests {
             table.append_child(&mut document, caption);
             document.body().append_child(&mut document, table);
             assert_eq!(
-                document.computed_style_for(caption.id).text_align,
+                document.computed_style_for(caption.id).text_align(),
                 expected,
                 "parent={parent_align:?}, child={child_align:?}"
             );
@@ -813,7 +823,7 @@ mod tests {
             table.append_child(&mut document, th);
             document.body().append_child(&mut document, table);
             assert_eq!(
-                document.computed_style_for(th.id).text_align,
+                document.computed_style_for(th.id).text_align(),
                 expected,
                 "parent={parent_align:?}, child={child_align:?}"
             );
@@ -840,7 +850,7 @@ mod tests {
         fn check(component: &w3cos_std::Component, seen: &mut usize) {
             if component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -850,7 +860,7 @@ mod tests {
                 assert_eq!(
                     component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|properties| properties.get(HTML_STANDARD_FONT_PROPERTY)),
                     Some("1"),
@@ -870,7 +880,7 @@ mod tests {
     #[test]
     fn pre_preserves_whitespace_at_user_agent_origin() {
         let pre = html_default_style("pre");
-        assert_eq!(pre.white_space, w3cos_std::style::WhiteSpace::Pre);
+        assert_eq!(pre.white_space(), w3cos_std::style::WhiteSpace::Pre);
         assert_eq!(pre.font_family.as_deref(), Some("monospace"));
         assert_eq!(pre.margin.top, Spacing::Em(1.0));
         assert_eq!(pre.margin.bottom, Spacing::Em(1.0));
@@ -882,7 +892,7 @@ mod tests {
         let pre = document.create_element("pre");
         document.body().append_child(&mut document, pre);
         let style = document.computed_style_for(pre.id);
-        assert_eq!(style.white_space, w3cos_std::style::WhiteSpace::Pre);
+        assert_eq!(style.white_space(), w3cos_std::style::WhiteSpace::Pre);
         assert_eq!(style.font_family.as_deref(), Some("monospace"));
         pre.style_mut(&mut document)
             .set_property("white-space", "inherit");
@@ -890,7 +900,7 @@ mod tests {
             .set_property("font-family", "inherit");
         let inherited = document.computed_style_for(pre.id);
         let parent = document.computed_style_for(document.body().id);
-        assert_eq!(inherited.white_space, parent.white_space);
+        assert_eq!(inherited.white_space(), parent.white_space());
         assert_eq!(inherited.font_family, parent.font_family);
     }
 
@@ -912,7 +922,7 @@ mod tests {
         assert_eq!(inherited.font_family.as_deref(), Some("Ahem"));
         assert_eq!(inherited.font_size, 20.0);
         // `white-space` is not part of the shorthand, so `pre` keeps it.
-        assert_eq!(inherited.white_space, w3cos_std::style::WhiteSpace::Pre);
+        assert_eq!(inherited.white_space(), w3cos_std::style::WhiteSpace::Pre);
     }
 
     #[test]

@@ -326,11 +326,11 @@ fn display_chunk_key(kind: &ComponentKind, style: &Style, width: f32, height: f3
     if !matches!(
         kind,
         ComponentKind::Text { .. } | ComponentKind::Button { .. }
-    ) || style.filter.is_some()
+    ) || style.filter().is_some()
         || style.has_box_shadow()
-        || style.backdrop_blur.is_some()
-        || !style.text_shadows.is_empty()
-        || style.transform != w3cos_std::style::Transform2D::IDENTITY
+        || style.backdrop_blur().is_some()
+        || !style.text_shadows().is_empty()
+        || style.transform() != w3cos_std::style::Transform2D::IDENTITY
     {
         return None;
     }
@@ -581,17 +581,17 @@ fn render_node(
     let (rect, opacity) = if bake_compositor_props {
         (
             LayoutRect {
-                x: rect.x + style.transform.translate_x,
-                y: rect.y + style.transform.translate_y,
-                width: rect.width * style.transform.scale_x,
-                height: rect.height * style.transform.scale_y,
+                x: rect.x + style.transform().translate_x,
+                y: rect.y + style.transform().translate_y,
+                width: rect.width * style.transform().scale_x,
+                height: rect.height * style.transform().scale_y,
             },
             style.opacity,
         )
     } else {
         (rect, 1.0)
     };
-    let css_filter = style.filter.as_deref().and_then(filter::parse_css_filter);
+    let css_filter = style.filter().as_deref().and_then(filter::parse_css_filter);
 
     let needs_compositor_layer = bake_compositor_props && promotes_compositor_layer(style);
     if needs_compositor_layer {
@@ -615,7 +615,7 @@ fn render_node(
         if let (Some(ref chain), Some(ctx)) = (css_filter.as_ref(), gpu_filter.as_deref_mut()) {
             if chain.has_blur() {
                 if let Some(shadow) = chain.drop_shadow() {
-                    draw_box_shadow(scene, rect, shadow, style.border_radius, dpi);
+                    draw_box_shadow(scene, rect, shadow, style.border_radius(), dpi);
                 }
                 draw_outer_shadows(scene, rect, style, dpi);
                 draw_backdrop_blur(scene, ctx, rect, style, dpi);
@@ -647,7 +647,7 @@ fn render_node(
     if !in_layer {
         if let Some(ref chain) = css_filter {
             if let Some(shadow) = chain.drop_shadow() {
-                draw_box_shadow(scene, rect, shadow, style.border_radius, dpi);
+                draw_box_shadow(scene, rect, shadow, style.border_radius(), dpi);
             }
         }
         draw_outer_shadows(scene, rect, style, dpi);
@@ -661,7 +661,7 @@ fn render_node(
     let bg = node_color(style.background, opacity, color_chain);
     for background_rect in crate::paint_artifact::box_background_paint_rects(style, rect) {
         if bg.a > 0 {
-            draw_rect(scene, background_rect, bg, style.border_radius, dpi);
+            draw_rect(scene, background_rect, bg, style.border_radius(), dpi);
         }
         for layer in crate::background_image::background_paint_layers_with_overrides(
             style,
@@ -721,16 +721,16 @@ fn render_node(
 
     if (0..4).any(|side| crate::border_paint::is_three_dimensional(style, side)) {
         let widths = [
-            style.border_top_width.unwrap_or(style.border_width),
-            style.border_right_width.unwrap_or(style.border_width),
-            style.border_bottom_width.unwrap_or(style.border_width),
-            style.border_left_width.unwrap_or(style.border_width),
+            style.border_top_width().unwrap_or(style.border_width()),
+            style.border_right_width().unwrap_or(style.border_width()),
+            style.border_bottom_width().unwrap_or(style.border_width()),
+            style.border_left_width().unwrap_or(style.border_width()),
         ];
         let colors = [
-            style.border_top_color.unwrap_or(style.border_color),
-            style.border_right_color.unwrap_or(style.border_color),
-            style.border_bottom_color.unwrap_or(style.border_color),
-            style.border_left_color.unwrap_or(style.border_color),
+            style.border_top_color().unwrap_or(style.border_color()),
+            style.border_right_color().unwrap_or(style.border_color()),
+            style.border_bottom_color().unwrap_or(style.border_color()),
+            style.border_left_color().unwrap_or(style.border_color()),
         ];
         let bounds = Rect::new(
             rect.x as f64,
@@ -774,14 +774,14 @@ fn render_node(
             }
         }
         scene.pop_layer();
-    } else if style.border_width > 0.0 && style.border_color.a > 0 {
-        let border = node_color(style.border_color, opacity, color_chain);
+    } else if style.border_width() > 0.0 && style.border_color().a > 0 {
+        let border = node_color(style.border_color(), opacity, color_chain);
         draw_border(
             scene,
             rect,
             border,
-            style.border_width,
-            style.border_radius,
+            style.border_width(),
+            style.border_radius(),
             dpi,
         );
     }
@@ -827,9 +827,9 @@ fn render_node(
                 } else {
                     bg
                 };
-                draw_rect(scene, rect, placeholder_bg, style.border_radius, dpi);
-                let border_color = if style.border_width > 0.0 && style.border_color.a > 0 {
-                    style.border_color
+                draw_rect(scene, rect, placeholder_bg, style.border_radius(), dpi);
+                let border_color = if style.border_width() > 0.0 && style.border_color().a > 0 {
+                    style.border_color()
                 } else {
                     AppColor::rgb(100, 100, 120)
                 };
@@ -837,8 +837,8 @@ fn render_node(
                     scene,
                     rect,
                     border_color,
-                    style.border_width.max(1.0),
-                    style.border_radius,
+                    style.border_width().max(1.0),
+                    style.border_radius(),
                     dpi,
                 );
                 let label = format!("[Image: {}]", src);
@@ -871,7 +871,7 @@ fn render_node(
             } else {
                 (display_value, text_color)
             };
-            let border = style.border_width;
+            let border = style.border_width();
             let padding = style.padding_lengths();
             let content = LayoutRect {
                 x: rect.x + border + padding.left,
@@ -1058,7 +1058,7 @@ fn draw_outer_shadows(scene: &mut Scene, rect: LayoutRect, style: &Style, dpi: A
         .filter(|shadow| !shadow.inset)
         .collect::<Vec<_>>();
     for shadow in shadows.into_iter().rev() {
-        draw_box_shadow(scene, rect, shadow, style.border_radius, dpi);
+        draw_box_shadow(scene, rect, shadow, style.border_radius(), dpi);
     }
 }
 
@@ -1068,7 +1068,7 @@ fn draw_inset_shadows(scene: &mut Scene, rect: LayoutRect, style: &Style, dpi: A
         .filter(|shadow| shadow.inset)
         .collect::<Vec<_>>();
     for shadow in shadows.into_iter().rev() {
-        draw_box_shadow(scene, rect, shadow, style.border_radius, dpi);
+        draw_box_shadow(scene, rect, shadow, style.border_radius(), dpi);
     }
 }
 
@@ -1169,7 +1169,7 @@ fn draw_backdrop_blur(
     style: &Style,
     dpi: Affine,
 ) {
-    let Some(sigma) = style.backdrop_blur.filter(|sigma| *sigma > 0.15) else {
+    let Some(sigma) = style.backdrop_blur().filter(|sigma| *sigma > 0.15) else {
         return;
     };
     let sigma = sigma.min(crate::blur::MAX_SIGMA);
@@ -1195,7 +1195,7 @@ fn draw_backdrop_blur(
     else {
         return;
     };
-    let clip = rounded_clip(rect, style.border_radius);
+    let clip = rounded_clip(rect, style.border_radius());
     scene.push_clip_layer(Fill::NonZero, dpi, &clip);
     // The crop is already in device pixels, matching the dpi baked into `scene`.
     let transform = Affine::translate((device_x as f64, device_y as f64));
@@ -1214,7 +1214,7 @@ fn draw_ime_preedit_underline(
     dpi: Affine,
 ) {
     let Some(suffix) = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get("--w3cos-ime-preedit"))
         .filter(|suffix| !suffix.is_empty())
@@ -1419,7 +1419,7 @@ fn draw_text(
         return;
     }
 
-    for shadow in style.text_shadows.iter().rev() {
+    for shadow in style.text_shadows().iter().rev() {
         let mut shadow_color = shadow.color;
         if shadow.blur_radius > 0.5 {
             let taps = [
@@ -1587,7 +1587,7 @@ fn draw_text_run(
 }
 
 fn text_content_box(rect: LayoutRect, style: &Style) -> LayoutRect {
-    let border = style.border_width;
+    let border = style.border_width();
     let (left, right) = crate::paint_artifact::paint_inline_border_widths(style);
     let pad = style.padding_lengths();
     LayoutRect {
@@ -1602,11 +1602,11 @@ fn text_paint_box(rect: LayoutRect, style: &Style) -> LayoutRect {
     text_content_box(rect, style)
 }
 
-fn single_line_h_align(style: &Style, _box_w: f32, _ink_w: f32) -> TextAlign {
+fn single_line_h_align(style: &Style, box_w: f32, ink_w: f32) -> TextAlign {
     if style.display == w3cos_std::style::Display::Inline {
         return TextAlign::Left;
     }
-    let text_align = match (style.text_align, style.direction) {
+    let text_align = match (style.text_align(), style.direction()) {
         (TextAlign::Start, w3cos_std::style::TextDirection::Ltr)
         | (TextAlign::End, w3cos_std::style::TextDirection::Rtl) => TextAlign::Left,
         (TextAlign::Start, w3cos_std::style::TextDirection::Rtl)
@@ -1614,7 +1614,15 @@ fn single_line_h_align(style: &Style, _box_w: f32, _ink_w: f32) -> TextAlign {
         (align, _) => align,
     };
     match text_align {
-        TextAlign::Center | TextAlign::Right => style.text_align,
+        TextAlign::Center | TextAlign::Right => style.text_align(),
+        TextAlign::Left
+            if matches!(
+                style.white_space(),
+                w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
+            ) && box_w > ink_w + 1.5 =>
+        {
+            TextAlign::Center
+        }
         TextAlign::Left | TextAlign::Justify | TextAlign::Start | TextAlign::End => TextAlign::Left,
     }
 }
@@ -1634,7 +1642,7 @@ fn draw_text_in_rect(
     let content = text_paint_box(rect, style);
     let continuation_content = crate::text_layout::inline_text_continuation_box(content, style);
     let indent = style.resolved_text_indent(content.width, content.width, content.height);
-    let first_line_content = match style.direction {
+    let first_line_content = match style.direction() {
         w3cos_std::style::TextDirection::Ltr => LayoutRect {
             x: content.x + indent,
             width: (content.width - indent).max(1.0),
@@ -1672,7 +1680,7 @@ fn draw_text_in_rect(
         continuation_content.width,
         first_line_content.width,
         style.font_size,
-        style.white_space,
+        style.white_space(),
         registry.cascade_cache_key(style, text) ^ 0x4750_5554_4558_5401,
         |character| registry.style_char_advance(style, character, style.font_size, font),
         |line| registry.measure_style_ink_bounds(style, line, style.font_size, font),
@@ -1972,9 +1980,10 @@ mod tests {
     fn display_chunk_key_tracks_registered_font_lifecycle() {
         const OWNER: u64 = 0x4750_5546_4f4e_54;
         const FAMILY: &str = "W3COS GPU Font Test";
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         let text = ComponentKind::Text {
             content: "cache identity".to_string(),
@@ -2006,9 +2015,10 @@ mod tests {
     fn display_chunk_key_tracks_only_subsets_used_by_the_text() {
         const OWNER: u64 = 0x4750_5553_5542_5345;
         const FAMILY: &str = "W3COS GPU Subset Test";
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         let mixed = ComponentKind::Text {
             content: "W3W".to_string(),

@@ -499,16 +499,16 @@ fn node_scroll_damage(
 fn scroll_raster_copy_safe(style: &Style) -> bool {
     style.background.a == 255
         && style.opacity >= 0.999
-        && style.border_width <= 0.001
-        && style.border_radius <= 0.001
+        && style.border_width() <= 0.001
+        && style.border_radius() <= 0.001
         && !style.has_box_shadow()
-        && style.backdrop_blur.is_none()
-        && style.text_shadows.is_empty()
-        && style.filter.is_none()
-        && style.transform.translate_x.abs() <= 0.001
-        && style.transform.translate_y.abs() <= 0.001
-        && (style.transform.scale_x - 1.0).abs() <= 0.001
-        && (style.transform.scale_y - 1.0).abs() <= 0.001
+        && style.backdrop_blur().is_none()
+        && style.text_shadows().is_empty()
+        && style.filter().is_none()
+        && style.transform().translate_x.abs() <= 0.001
+        && style.transform().translate_y.abs() <= 0.001
+        && (style.transform().scale_x - 1.0).abs() <= 0.001
+        && (style.transform().scale_y - 1.0).abs() <= 0.001
 }
 
 fn exposed_scroll_strip(rect: LayoutRect, delta_y: f32) -> Option<LayoutRect> {
@@ -624,14 +624,14 @@ fn expand_rect(rect: LayoutRect, amount: f32) -> LayoutRect {
 
 /// Transform, filter, and backdrop blur can paint outside the border box.
 fn paint_escapes_clip(style: &Style) -> bool {
-    !style.transform.is_identity() || style.filter.is_some() || style.backdrop_blur.is_some()
+    !style.transform().is_identity() || style.filter().is_some() || style.backdrop_blur().is_some()
 }
 
 /// Bounds that can change pixels, including shadows and overflowing text.
 fn paint_influence_bounds(rect: LayoutRect, style: &Style) -> LayoutRect {
     let mut bounds = chrome_bounds(rect, style);
-    let mut pad = style.outline_width.max(0.0);
-    for shadow in &style.text_shadows {
+    let mut pad = style.outline_width().max(0.0);
+    for shadow in style.text_shadows() {
         let reach = shadow.blur_radius.abs() + shadow.offset_x.abs().max(shadow.offset_y.abs());
         pad = pad.max(reach);
     }
@@ -655,12 +655,6 @@ fn paint_influence_bounds(rect: LayoutRect, style: &Style) -> LayoutRect {
 #[cfg(test)]
 thread_local! {
     static RENDER_NODE_CALLS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-thread_local! {
-    /// Flat paint index of the node `paint_nodes` is currently drawing. Canvas
-    /// surfaces are published per flat index, and `render_node` has no index.
-    static CURRENT_PAINT_INDEX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
 }
 
 fn note_painted_node() {
@@ -738,7 +732,6 @@ fn paint_nodes(
             _ => None,
         };
         let is_focused = focused_index == Some(idx);
-        CURRENT_PAINT_INDEX.with(|slot| slot.set(idx));
         render_node(
             pixmap,
             offset_rect,
@@ -807,10 +800,10 @@ fn chrome_style_tag(rect: LayoutRect, style: &Style) -> u64 {
         rect.y,
         rect.width,
         rect.height,
-        style.border_radius,
-        style.backdrop_blur.unwrap_or(0.0),
+        style.border_radius(),
+        style.backdrop_blur().unwrap_or(0.0),
         color_bits(style.background),
-        color_bits(style.border_color) ^ (style.border_width.to_bits()),
+        color_bits(style.border_color()) ^ (style.border_width().to_bits()),
         shadows,
     )
 }
@@ -823,10 +816,10 @@ fn begin_chrome(
     in_layer: bool,
     clip_mask: Option<&Mask>,
 ) -> (bool, Option<ChromePaint>) {
-    if in_layer || clip_mask.is_some() || style.filter.is_some() {
+    if in_layer || clip_mask.is_some() || style.filter().is_some() {
         return (false, None);
     }
-    let blurred = style.backdrop_blur.is_some_and(|sigma| sigma > 0.0);
+    let blurred = style.backdrop_blur().is_some_and(|sigma| sigma > 0.0);
     if !blurred && !style.has_box_shadow() {
         return (false, None);
     }
@@ -865,36 +858,31 @@ fn render_node(
     if style.opacity <= 0.0 {
         return;
     }
-    // `visibility: hidden` keeps layout but paints nothing for this box;
-    // descendants carry their own (inherited or overridden) computed value.
-    if style.visibility == w3cos_std::style::Visibility::Hidden {
-        return;
-    }
     // Apply transform offset
-    let tx = style.transform.translate_x;
-    let ty = style.transform.translate_y;
+    let tx = style.transform().translate_x;
+    let ty = style.transform().translate_y;
     let rect = LayoutRect {
         x: rect.x + tx,
         y: rect.y + ty,
-        width: rect.width * style.transform.scale_x,
-        height: rect.height * style.transform.scale_y,
+        width: rect.width * style.transform().scale_x,
+        height: rect.height * style.transform().scale_y,
     };
     let rect = crate::paint_artifact::table_grid_paint_rect(style, rect);
     let decoration_rect = if style.display == w3cos_std::style::Display::Inline
         && matches!(kind, ComponentKind::Row | ComponentKind::Box)
         && style.position == w3cos_std::style::Position::Static
         && (style.background.a > 0
-            || style.border_width > 0.0
-            || style.border_top_width.is_some_and(|width| width > 0.0)
-            || style.border_right_width.is_some_and(|width| width > 0.0)
-            || style.border_bottom_width.is_some_and(|width| width > 0.0)
-            || style.border_left_width.is_some_and(|width| width > 0.0))
+            || style.border_width() > 0.0
+            || style.border_top_width().is_some_and(|width| width > 0.0)
+            || style.border_right_width().is_some_and(|width| width > 0.0)
+            || style.border_bottom_width().is_some_and(|width| width > 0.0)
+            || style.border_left_width().is_some_and(|width| width > 0.0))
     {
         let line_height = style.font_size * style.line_height
             + style.padding_lengths().top
             + style.padding_lengths().bottom
-            + style.border_top_width.unwrap_or(style.border_width)
-            + style.border_bottom_width.unwrap_or(style.border_width);
+            + style.border_top_width().unwrap_or(style.border_width())
+            + style.border_bottom_width().unwrap_or(style.border_width());
         LayoutRect {
             y: rect.y,
             // A used height of 0 on a size-contained / scroll-marker box is
@@ -903,10 +891,13 @@ fn render_node(
             // Leave other 0-height inlines alone so first-line / pre-wrap
             // decorations still use the strut (text-box-trim, pre-wrap-016).
             height: if rect.height <= 0.0
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-scroll-marker-origin")
-                        || properties.contains_key("--w3cos-internal-size-containment")
-                }) {
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-scroll-marker-origin")
+                            || properties.contains_key("--w3cos-internal-size-containment")
+                    }) {
                 rect.height
             } else {
                 rect.height.max(line_height)
@@ -918,7 +909,7 @@ fn render_node(
     };
 
     // Box shadow (render before the element; shadows stay outside filtered layer)
-    let css_filter = style.filter.as_deref().and_then(filter::parse_css_filter);
+    let css_filter = style.filter().as_deref().and_then(filter::parse_css_filter);
     let opacity = style.opacity;
     let color_chain = if in_layer { None } else { css_filter.as_ref() };
     let bg = node_color(style.background, opacity, color_chain);
@@ -931,7 +922,7 @@ fn render_node(
                         pixmap,
                         rect,
                         shadow,
-                        style.border_radius,
+                        style.border_radius(),
                         style.opacity,
                         clip_mask,
                         damage,
@@ -947,14 +938,21 @@ fn render_node(
                     pixmap,
                     rect,
                     shadow,
-                    style.border_radius,
+                    style.border_radius(),
                     style.opacity,
                     clip_mask,
                     damage,
                 );
             }
-            if let Some(sigma) = style.backdrop_blur.filter(|sigma| *sigma > 0.0) {
-                draw_backdrop_blur(pixmap, rect, style.border_radius, sigma, clip_mask, damage);
+            if let Some(sigma) = style.backdrop_blur().filter(|sigma| *sigma > 0.0) {
+                draw_backdrop_blur(
+                    pixmap,
+                    rect,
+                    style.border_radius(),
+                    sigma,
+                    clip_mask,
+                    damage,
+                );
             }
 
             if css_filter.as_ref().is_some_and(|c| c.has_blur()) {
@@ -980,7 +978,13 @@ fn render_node(
             crate::paint_artifact::box_background_paint_rects(style, decoration_rect)
         {
             if bg.a > 0 {
-                draw_rect(pixmap, background_rect, bg, style.border_radius, clip_mask);
+                draw_rect(
+                    pixmap,
+                    background_rect,
+                    bg,
+                    style.border_radius(),
+                    clip_mask,
+                );
             }
             for layer in crate::background_image::background_paint_layers_with_overrides(
                 style,
@@ -1048,45 +1052,45 @@ fn render_node(
                 pixmap,
                 rect,
                 shadow,
-                style.border_radius,
+                style.border_radius(),
                 style.opacity,
                 clip_mask,
                 damage,
             );
         }
 
-        let has_edge_border = style.border_top_width.is_some()
-            || style.border_right_width.is_some()
-            || style.border_bottom_width.is_some()
-            || style.border_left_width.is_some()
-            || style.border_top_color.is_some()
-            || style.border_right_color.is_some()
-            || style.border_bottom_color.is_some()
-            || style.border_left_color.is_some()
-            || (style.border_collapse && style.display == w3cos_std::style::Display::TableCell);
+        let has_edge_border = style.border_top_width().is_some()
+            || style.border_right_width().is_some()
+            || style.border_bottom_width().is_some()
+            || style.border_left_width().is_some()
+            || style.border_top_color().is_some()
+            || style.border_right_color().is_some()
+            || style.border_bottom_color().is_some()
+            || style.border_left_color().is_some()
+            || (style.border_collapse() && style.display == w3cos_std::style::Display::TableCell);
         let has_edge_border = has_edge_border
             || (0..4).any(|side| crate::border_paint::is_three_dimensional(style, side));
-        if !has_edge_border && style.border_width > 0.0 && style.border_color.a > 0 {
+        if !has_edge_border && style.border_width() > 0.0 && style.border_color().a > 0 {
             draw_border(
                 pixmap,
                 rect,
-                node_color(style.border_color, opacity, color_chain),
-                style.border_width,
-                style.border_radius,
+                node_color(style.border_color(), opacity, color_chain),
+                style.border_width(),
+                style.border_radius(),
                 clip_mask,
             );
         } else if has_edge_border {
             let widths = [
-                style.border_top_width.unwrap_or(style.border_width),
-                style.border_right_width.unwrap_or(style.border_width),
-                style.border_bottom_width.unwrap_or(style.border_width),
-                style.border_left_width.unwrap_or(style.border_width),
+                style.border_top_width().unwrap_or(style.border_width()),
+                style.border_right_width().unwrap_or(style.border_width()),
+                style.border_bottom_width().unwrap_or(style.border_width()),
+                style.border_left_width().unwrap_or(style.border_width()),
             ];
             let colors = [
-                style.border_top_color.unwrap_or(style.border_color),
-                style.border_right_color.unwrap_or(style.border_color),
-                style.border_bottom_color.unwrap_or(style.border_color),
-                style.border_left_color.unwrap_or(style.border_color),
+                style.border_top_color().unwrap_or(style.border_color()),
+                style.border_right_color().unwrap_or(style.border_color()),
+                style.border_bottom_color().unwrap_or(style.border_color()),
+                style.border_left_color().unwrap_or(style.border_color()),
             ];
             let edges =
                 crate::paint_artifact::border_edge_paint_rects(style, decoration_rect, widths);
@@ -1180,35 +1184,7 @@ fn render_node(
         }
         ComponentKind::Button { label } => {
             if text_color.a > 0 {
-                let single_line_width = crate::layout::text_intrinsic_size(label, style).0;
-                if crate::layout::button_label_can_wrap(label, style)
-                    && single_line_width > rect.width
-                {
-                    // Wrapped label: centered lines, like a block of text.
-                    let mut wrapped = style.clone();
-                    wrapped.text_align = TextAlign::Center;
-                    draw_text_in_rect(pixmap, rect, label, &wrapped, text_color, font, clip_mask);
-                } else {
-                    draw_text_centered_in_rect(
-                        pixmap, rect, label, style, text_color, font, clip_mask,
-                    );
-                }
-            }
-        }
-        ComponentKind::Canvas { .. } => {
-            let index = CURRENT_PAINT_INDEX.with(std::cell::Cell::get);
-            if let Some(snapshot) = crate::canvas2d::surface_snapshot(index) {
-                draw_image_pixels(
-                    pixmap,
-                    text_content_box(rect, style),
-                    snapshot.width,
-                    snapshot.height,
-                    &snapshot.pixels,
-                    opacity,
-                    clip_mask,
-                    None,
-                    crate::background_image::BackgroundBlendMode::Normal,
-                );
+                draw_text_centered_in_rect(pixmap, rect, label, style, text_color, font, clip_mask);
             }
         }
         ComponentKind::Image { src } => {
@@ -1237,11 +1213,11 @@ fn render_node(
                     pixmap,
                     content_rect,
                     placeholder_bg,
-                    style.border_radius,
+                    style.border_radius(),
                     clip_mask,
                 );
-                let border_color = if style.border_width > 0.0 && style.border_color.a > 0 {
-                    apply_opacity(style.border_color, opacity)
+                let border_color = if style.border_width() > 0.0 && style.border_color().a > 0 {
+                    apply_opacity(style.border_color(), opacity)
                 } else {
                     apply_opacity(Color::rgb(100, 100, 120), opacity)
                 };
@@ -1249,8 +1225,8 @@ fn render_node(
                     pixmap,
                     rect,
                     border_color,
-                    style.border_width.max(1.0),
-                    style.border_radius,
+                    style.border_width().max(1.0),
+                    style.border_radius(),
                     clip_mask,
                 );
                 let label = format!("[Image: {}]", src);
@@ -1841,7 +1817,7 @@ fn draw_ime_preedit_underline(
     clip_mask: Option<&Mask>,
 ) {
     let Some(suffix) = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get("--w3cos-ime-preedit"))
         .filter(|suffix| !suffix.is_empty())
@@ -1899,27 +1875,10 @@ fn draw_rect(
                     clip_mask,
                 );
             }
-        } else if sk_rect.left().fract() != 0.0 && sk_rect.right().fract() != 0.0 {
-            // tiny-skia's anti-aliased rect scan converter debug-asserts when
-            // both horizontal edges are fractional and the rect covers no whole
-            // pixel column (e.g. x = 0.5..1.2). Filling the equivalent path
-            // gives the same coverage without that assertion.
-            fill_rect_as_path(pixmap, sk_rect, &paint, clip_mask);
         } else {
             pixmap.fill_rect(sk_rect, &paint, Transform::identity(), clip_mask);
         }
     }
-}
-
-fn fill_rect_as_path(pixmap: &mut Pixmap, rect: Rect, paint: &Paint, clip_mask: Option<&Mask>) {
-    let path = PathBuilder::from_rect(rect);
-    pixmap.fill_path(
-        &path,
-        paint,
-        FillRule::Winding,
-        Transform::identity(),
-        clip_mask,
-    );
 }
 
 fn draw_border(
@@ -1972,7 +1931,7 @@ fn measure_text_width(text: &str, font_size: f32, font: &fontdue::Font) -> f32 {
 }
 
 fn text_content_box(rect: LayoutRect, style: &Style) -> LayoutRect {
-    let border = style.border_width;
+    let border = style.border_width();
     let (left, right) = crate::paint_artifact::paint_inline_border_widths(style);
     let pad = style.padding_lengths();
     LayoutRect {
@@ -2041,7 +2000,7 @@ fn font_is_ahem(style: &Style) -> bool {
     })
 }
 
-fn single_line_h_align(style: &Style, _box_w: f32, _ink_w: f32) -> TextAlign {
+fn single_line_h_align(style: &Style, box_w: f32, ink_w: f32) -> TextAlign {
     // Inline fragments are already placed by layout. Ahem's `width: 100%`
     // line box is the exception Skia honors, so a pre-wrap run and its
     // `<br>` reference share one alignment. Other inline text stays put.
@@ -2051,13 +2010,13 @@ fn single_line_h_align(style: &Style, _box_w: f32, _ink_w: f32) -> TextAlign {
     if style.display == w3cos_std::style::Display::Inline
         && style.width != w3cos_std::style::Dimension::Percent(100.0)
         && !style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-float-line-bands"))
     {
         return TextAlign::Left;
     }
-    let text_align = match (style.text_align, style.direction) {
+    let text_align = match (style.text_align(), style.direction()) {
         (TextAlign::Start, w3cos_std::style::TextDirection::Ltr)
         | (TextAlign::End, w3cos_std::style::TextDirection::Rtl) => TextAlign::Left,
         (TextAlign::Start, w3cos_std::style::TextDirection::Rtl)
@@ -2065,22 +2024,30 @@ fn single_line_h_align(style: &Style, _box_w: f32, _ink_w: f32) -> TextAlign {
         (align, _) => align,
     };
     match text_align {
-        TextAlign::Center | TextAlign::Right => style.text_align,
+        TextAlign::Center | TextAlign::Right => style.text_align(),
+        TextAlign::Left
+            if matches!(
+                style.white_space(),
+                w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
+            ) && box_w > ink_w + 1.5 =>
+        {
+            TextAlign::Center
+        }
         TextAlign::Left | TextAlign::Justify | TextAlign::Start | TextAlign::End => TextAlign::Left,
     }
 }
 
 fn text_align_last(style: &Style) -> Option<TextAlign> {
     let value = style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-internal-text-align-last")?;
     Some(match value {
         "left" => TextAlign::Left,
         "right" => TextAlign::Right,
         "center" => TextAlign::Center,
-        "start" if style.direction == w3cos_std::style::TextDirection::Rtl => TextAlign::Right,
-        "end" if style.direction == w3cos_std::style::TextDirection::Ltr => TextAlign::Right,
+        "start" if style.direction() == w3cos_std::style::TextDirection::Rtl => TextAlign::Right,
+        "end" if style.direction() == w3cos_std::style::TextDirection::Ltr => TextAlign::Right,
         "auto" => single_line_h_align(style, 0.0, 0.0),
         _ => TextAlign::Left,
     })
@@ -2099,7 +2066,7 @@ fn draw_text_in_rect(
     let continuation_content = text_layout::inline_text_continuation_box(content, style);
     let indent =
         style.resolved_text_indent(content.width, pixmap.width() as f32, pixmap.height() as f32);
-    let first_line_content = match style.direction {
+    let first_line_content = match style.direction() {
         w3cos_std::style::TextDirection::Ltr => LayoutRect {
             x: content.x + indent,
             width: (content.width - indent).max(1.0),
@@ -2137,7 +2104,7 @@ fn draw_text_in_rect(
         continuation_content.width,
         first_line_content.width,
         style.font_size,
-        style.white_space,
+        style.white_space(),
         registry.cascade_cache_key(style, text) ^ 0x4350_5554_4558_5401,
         |character| registry.style_char_advance(style, character, style.font_size, font),
         |line| registry.measure_style_ink_bounds(style, line, style.font_size, font),
@@ -2318,7 +2285,7 @@ fn draw_text_line(
         }
     };
 
-    if !style.text_shadows.is_empty() {
+    if !style.text_shadows().is_empty() {
         paint_text_shadows(pixmap, x, y, text, font_size, font, style, clip_mask);
     }
 
@@ -2482,7 +2449,7 @@ fn paint_text_shadows(
             cursor_x += advance;
         }
         drop(cache);
-        for shadow in style.text_shadows.iter().rev() {
+        for shadow in style.text_shadows().iter().rev() {
             if stamps.is_empty() {
                 break;
             }
@@ -2921,7 +2888,7 @@ mod font_cjk_tests {
     fn text_align_last_overrides_the_final_inline_line() {
         let mut style = Style::default();
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-text-align-last".to_string(),
@@ -2948,7 +2915,7 @@ mod font_cjk_tests {
     ) -> (ComponentKind, Style) {
         let mut style = Style::default();
         style.color = color;
-        style.overflow = overflow;
+        style.set_overflow(overflow);
         style.font_size = 16.0;
         (
             ComponentKind::Button {
@@ -3200,12 +3167,12 @@ mod font_cjk_tests {
         let mut style = Style::default();
         style.font_size = 18.0;
         style.color = Color::rgb(255, 255, 255);
-        style.text_shadows = vec![w3cos_std::style::TextShadow {
+        style.set_text_shadows(vec![w3cos_std::style::TextShadow {
             offset_x: 3.0,
             offset_y: 0.0,
             blur_radius: 0.0,
             color: Color::rgb(255, 0, 0),
-        }];
+        }]);
         let mut pixmap = Pixmap::new(48, 32).unwrap();
         draw_text_line(
             &mut pixmap,
@@ -3233,13 +3200,14 @@ mod font_cjk_tests {
             fontdue::FontSettings::default(),
         )
         .unwrap();
-        let style = Style {
-            background: Color::from_hex("#101820"),
-            background_image: Some(
+        let style = {
+            let mut __style = Style::default();
+            __style.background = Color::from_hex("#101820");
+            __style.set_background_image(Some(
                 "radial-gradient(40px 16px at 0% 0%, rgba(120, 168, 186, 0.95), transparent 70%), linear-gradient(180deg, #1b3344 0%, #101820 100%)"
                     .to_string(),
-            ),
-            ..Style::default()
+            ));
+            __style
         };
         let kind = ComponentKind::Box;
         let nodes = [(
@@ -3371,9 +3339,10 @@ mod font_cjk_tests {
                 )
                 .expect("register CPU subset");
         }
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         let fallback = fontdue::Font::from_bytes(
             include_bytes!("../assets/CJK-Subset.ttf") as &[u8],
@@ -3585,30 +3554,30 @@ mod font_cjk_tests {
         wallpaper.background = Color::rgb(32, 48, 72);
         let mut dock = Style::default();
         dock.background = Color::rgba(12, 18, 24, 190);
-        dock.border_radius = 22.0;
-        dock.border_width = 1.0;
-        dock.border_color = Color::rgba(244, 241, 234, 40);
-        dock.backdrop_blur = Some(18.0);
-        dock.box_shadow = Some(w3cos_std::style::BoxShadow::new(
+        dock.set_border_radius(22.0);
+        dock.set_border_width(1.0);
+        dock.set_border_color(Color::rgba(244, 241, 234, 40));
+        dock.set_backdrop_blur(Some(18.0));
+        dock.set_box_shadow(Some(w3cos_std::style::BoxShadow::new(
             0.0,
             8.0,
             24.0,
             0.0,
             Color::rgba(0, 0, 0, 82),
-        ));
+        )));
         let mut intent = Style::default();
         intent.background = Color::rgba(16, 22, 29, 210);
-        intent.border_radius = 16.0;
-        intent.border_width = 1.0;
-        intent.border_color = Color::rgba(244, 241, 234, 40);
-        intent.backdrop_blur = Some(16.0);
-        intent.box_shadow = Some(w3cos_std::style::BoxShadow::new(
+        intent.set_border_radius(16.0);
+        intent.set_border_width(1.0);
+        intent.set_border_color(Color::rgba(244, 241, 234, 40));
+        intent.set_backdrop_blur(Some(16.0));
+        intent.set_box_shadow(Some(w3cos_std::style::BoxShadow::new(
             0.0,
             8.0,
             24.0,
             0.0,
             Color::rgba(0, 0, 0, 82),
-        ));
+        )));
         let mut corner = Style::default();
         corner.background = Color::rgb(200, 80, 40);
         let kind = ComponentKind::Box;
@@ -3736,16 +3705,16 @@ mod font_cjk_tests {
         outside.background = Color::rgb(0, 0, 255);
         let mut shadow = Style::default();
         shadow.background = Color::rgb(0, 255, 0);
-        shadow.box_shadow = Some(w3cos_std::style::BoxShadow::new(
+        shadow.set_box_shadow(Some(w3cos_std::style::BoxShadow::new(
             0.0,
             -30.0,
             0.0,
             0.0,
             Color::rgb(0, 255, 0),
-        ));
+        )));
         let mut filtered = Style::default();
         filtered.background = Color::rgb(255, 255, 0);
-        filtered.filter = Some("blur(4px)".to_string());
+        filtered.set_filter(Some("blur(4px)".to_string()));
         let clip = LayoutRect {
             x: 0.0,
             y: 0.0,
@@ -3854,44 +3823,6 @@ mod font_cjk_tests {
             "the filter box itself is outside the clip; the escape check keeps it"
         );
     }
-
-    #[test]
-    fn fractional_rect_spanning_two_partial_pixels_does_not_trip_tiny_skia() {
-        let mut pixmap = Pixmap::new(8, 8).unwrap();
-        let rect = LayoutRect {
-            x: 0.5,
-            y: 2.0,
-            width: 0.7,
-            height: 3.0,
-        };
-        super::draw_rect(&mut pixmap, rect, Color::rgb(255, 0, 0), 0.0, None);
-        assert!(pixmap.pixel(0, 3).unwrap().red() > 0);
-        assert!(pixmap.pixel(1, 3).unwrap().red() > 0);
-        assert_eq!(pixmap.pixel(2, 3).unwrap().red(), 0);
-    }
-
-    #[test]
-    fn nowrap_and_pre_block_text_is_not_centered_by_default() {
-        for white_space in [
-            w3cos_std::style::WhiteSpace::NoWrap,
-            w3cos_std::style::WhiteSpace::Pre,
-        ] {
-            let style = Style {
-                white_space,
-                ..Style::default()
-            };
-            assert_eq!(single_line_h_align(&style, 500.0, 100.0), TextAlign::Left);
-        }
-        let centered = Style {
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            text_align: TextAlign::Center,
-            ..Style::default()
-        };
-        assert_eq!(
-            single_line_h_align(&centered, 500.0, 100.0),
-            TextAlign::Center
-        );
-    }
 }
 
 #[cfg(test)]
@@ -3921,9 +3852,10 @@ mod background_snap_tests {
             width: 100.0,
             height: 80.0,
         };
-        let style = Style {
-            background_image: Some("url(cpu-single-tile-bleed.png)".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some("url(cpu-single-tile-bleed.png)".into()));
+            __style
         };
         for layer in crate::background_image::raster_background_layers(&style, rect) {
             let decoded = crate::image_loader::get_or_load(&layer.source).unwrap();

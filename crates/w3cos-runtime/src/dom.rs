@@ -82,6 +82,8 @@ pub fn reset_document() {
     SCROLL_REQUESTS.with(|requests| requests.borrow_mut().clear());
     clear_document_dirty();
     crate::incremental_layout::invalidate();
+    crate::layout_ng::clear_retained_lines();
+    crate::layout_ng::clear_retained_results();
     crate::definite_layout::invalidate();
     crate::jsdom::invalidate_scroll_size_cache();
 }
@@ -398,7 +400,58 @@ pub(crate) fn set_attribute_ns_parts(
     }
 }
 
+thread_local! {
+    /// Elements whose inline style changed through CSSOM since their `style`
+    /// attribute was last written (Blink keeps the attribute lazily in sync:
+    /// `SetInlineStyleChanged` marks it invalid, `SynchronizeStyleAttribute`
+    /// reserializes it on the next read).
+    static STALE_STYLE_ATTRIBUTE: RefCell<std::collections::HashSet<u32, w3cos_std::fxhash::FxBuildHasher>> =
+        RefCell::new(Default::default());
+}
+
+/// A CSSOM write (`el.style.x = ...`, `setProperty`, `removeProperty`,
+/// `cssText`) changed the inline block: the `style` attribute is
+/// reserialized when next read.
+pub(crate) fn note_inline_style_mutated(node: u32) {
+    STALE_STYLE_ATTRIBUTE.with(|stale| stale.borrow_mut().insert(node));
+}
+
+/// Empty the element's inline declaration block (the typed style) and
+/// invalidate it like any inline style edit.
+/// `had_cached`: the bridge cache held declarations for it (every inline
+/// write through the bridge lands there as well).
+pub(crate) fn reset_inline_style(node: u32, had_cached: bool) {
+    STALE_STYLE_ATTRIBUTE.with(|stale| stale.borrow_mut().remove(&node));
+    with_document_mut(|doc| {
+        let id = NodeId::from_u32(node);
+        if !had_cached && doc.get_style(id).inline_declarations.is_empty() {
+            return;
+        }
+        // An inherited name, so the inherited-property epoch moves too.
+        *doc.get_style_mut_for_property(id, "color") =
+            w3cos_dom::css_style::CSSStyleDeclaration::new();
+        doc.mark_inline_style_dirty(id);
+    });
+    mark_dom_dirty();
+}
+
+/// Write the CSSOM-serialized inline block back to a stale `style`
+/// attribute before it is read.
+fn synchronize_style_attribute(node: u32, name: &str) {
+    if !name.eq_ignore_ascii_case("style")
+        || !STALE_STYLE_ATTRIBUTE.with(|stale| stale.borrow_mut().remove(&node))
+    {
+        return;
+    }
+    let text = crate::jsdom::inline_style_attribute_text(node);
+    with_document_mut(|doc| {
+        let el = w3cos_dom::Element::new(NodeId::from_u32(node));
+        el.set_attribute(doc, "style", &text);
+    });
+}
+
 pub fn get_attribute(node: u32, name: &str) -> Option<String> {
+    synchronize_style_attribute(node, name);
     with_document(|doc| {
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
         el.get_attribute(doc, name).map(|s| s.to_string())
@@ -918,6 +971,9 @@ pub fn remove_attribute(node: u32, name: &str) {
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
         el.remove_attribute(doc, name);
     });
+    if name.eq_ignore_ascii_case("style") && node_type(node) == 1 {
+        crate::jsdom::clear_inline_style(node);
+    }
     mark_dom_dirty();
     if old_value.is_some() {
         crate::observers_web::notify_attribute(node, name, old_value.as_deref());
@@ -948,6 +1004,9 @@ pub fn remove_attribute_ns(node: u32, namespace: Option<&str>, local_name: &str)
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
         el.remove_attribute_ns(doc, namespace, local_name)
     });
+    if removed && namespace.is_none() && local_name == "style" && node_type(node) == 1 {
+        crate::jsdom::clear_inline_style(node);
+    }
     if removed {
         mark_dom_dirty();
         crate::observers_web::notify_attribute_ns(node, local_name, namespace, previous.as_deref());
@@ -955,6 +1014,7 @@ pub fn remove_attribute_ns(node: u32, namespace: Option<&str>, local_name: &str)
 }
 
 pub fn has_attribute(node: u32, name: &str) -> bool {
+    synchronize_style_attribute(node, name);
     with_document(|doc| {
         let el = w3cos_dom::Element::new(NodeId::from_u32(node));
         el.get_attribute(doc, name).is_some()
@@ -1028,6 +1088,13 @@ pub fn bounding_rect(node: u32) -> w3cos_dom::DOMRect {
     })
 }
 
+/// [`to_component_tree`] with one box per word (no TEXT_OBJECTS virtual
+/// word leaves), for the legacy cold `layout::compute`, which lays a
+/// virtual word leaf out as one text box.
+pub fn to_word_box_tree() -> w3cos_std::Component {
+    w3cos_dom::document::without_virtual_words(to_component_tree)
+}
+
 /// Install the font metrics `Document::to_component_tree` reads. A no-op when
 /// the font revision did not change.
 fn install_lowering_providers() {
@@ -1044,12 +1111,48 @@ fn install_lowering_providers() {
             normal_line_height,
             crate::font_face::FontRegistry::global().revision(),
         );
+        doc.intern_shared_inline_styles();
     });
 }
 
-fn resolve_text_leading(component: &mut w3cos_std::Component) {
+/// Some character of `content` is outside the primary face (the leading
+/// `resolve_text_leading` then computes for the text).
+fn needs_text_leading(style: &w3cos_std::style::Style, content: &str) -> bool {
+    let registry = crate::font_face::FontRegistry::global();
+    registry.resolve_style(style).is_some_and(|primary| {
+        content
+            .chars()
+            .any(|ch| !ch.is_whitespace() && !primary.supports_character(ch))
+    })
+}
+
+fn resolve_text_leading(component: &mut w3cos_std::Component, virtual_words: bool) {
+    if virtual_words
+        && component.children.iter().any(|child| {
+            crate::paint_artifact::is_virtual_words(&child.style)
+                && child.style.line_height_is_normal()
+                && matches!(&child.kind, w3cos_std::ComponentKind::Text { content }
+                    if needs_text_leading(&child.style, content))
+        })
+    {
+        // TEXT_OBJECTS: the leading is per word box; give this leaf its
+        // word boxes back.
+        let children = std::mem::take(&mut component.children);
+        for child in children {
+            if crate::paint_artifact::is_virtual_words(&child.style)
+                && matches!(&child.kind, w3cos_std::ComponentKind::Text { content }
+                    if child.style.line_height_is_normal() && needs_text_leading(&child.style, content))
+            {
+                component
+                    .children
+                    .extend(w3cos_dom::document::materialize_virtual_words(&child));
+            } else {
+                component.children.push(child);
+            }
+        }
+    }
     if let w3cos_std::ComponentKind::Text { content } = &component.kind
-        && component.style.line_height_is_normal
+        && component.style.line_height_is_normal()
     {
         let registry = crate::font_face::FontRegistry::global();
         if let Some(primary) = registry.resolve_style(&component.style)
@@ -1062,23 +1165,26 @@ fn resolve_text_leading(component: &mut w3cos_std::Component) {
         }
     }
     for child in &mut component.children {
-        resolve_text_leading(child);
+        resolve_text_leading(child, virtual_words);
     }
 }
 
 /// Host-side passes applied to every lowered tree or subtree.
-fn finish_lowered_subtree(tree: &mut w3cos_std::Component) {
+fn finish_lowered_subtree(tree: &mut w3cos_std::Component, virtual_words: bool) {
     #[cfg(feature = "dynamic-js")]
     crate::jsdom::graft_shadow_component_subtrees(tree);
     crate::jsdom::graft_frame_component_subtrees(tree);
-    resolve_text_leading(tree);
+    resolve_text_leading(tree, virtual_words);
+    share_equivalent_component_styles(tree);
 }
 
 /// Build Component tree from the current DOM state (for rendering).
 pub fn to_component_tree() -> w3cos_std::Component {
     install_lowering_providers();
+    // Sets the lowering's virtual word switch before the first lowering.
+    let virtual_words = crate::layout_ng::text_objects();
     let mut tree = with_document(|doc| doc.to_component_tree());
-    finish_lowered_subtree(&mut tree);
+    finish_lowered_subtree(&mut tree, virtual_words);
     tree
 }
 
@@ -1095,9 +1201,71 @@ pub(crate) fn patch_component_tree(
     baseline: &w3cos_dom::document::ComponentBaseline,
 ) -> w3cos_dom::document::ComponentPatch {
     install_lowering_providers();
+    let virtual_words = crate::layout_ng::text_objects();
     with_document(|doc| {
-        doc.patch_component_tree_with(tree, baseline, &mut |fresh| finish_lowered_subtree(fresh))
+        doc.patch_component_tree_with(tree, baseline, &mut |fresh| {
+            finish_lowered_subtree(fresh, virtual_words)
+        })
     })
+}
+
+fn style_fingerprint(style: &w3cos_std::style::Style) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    hash ^= style.display as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= style.font_size.to_bits() as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash ^= u64::from(style.background.r)
+        | (u64::from(style.background.g) << 8)
+        | (u64::from(style.background.b) << 16)
+        | (u64::from(style.background.a) << 24);
+    hash
+}
+
+fn intern_component_style(
+    style: &mut w3cos_std::ComponentStyle,
+    pool: &mut std::collections::HashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
+) {
+    let key = style_fingerprint(style);
+    let ptr = std::sync::Arc::as_ptr(style.as_shared()) as usize;
+    if let Some(hits) = pool.get(&key) {
+        if hits
+            .iter()
+            .any(|candidate| std::sync::Arc::as_ptr(candidate) as usize == ptr)
+        {
+            return;
+        }
+        // Equal computed styles are common on repeated rows, but a bucket of
+        // genuinely unique styles must not turn interning into a quadratic walk.
+        if hits.len() <= 64
+            && let Some(shared) = hits
+                .iter()
+                .find(|candidate| candidate.as_ref() == style.as_style())
+        {
+            *style = w3cos_std::ComponentStyle::shared(std::sync::Arc::clone(shared));
+            return;
+        }
+        if hits.len() > 64 {
+            return;
+        }
+    }
+    pool.entry(key)
+        .or_default()
+        .push(std::sync::Arc::clone(style.as_shared()));
+}
+
+fn share_equivalent_component_styles(node: &mut w3cos_std::Component) {
+    fn walk(
+        node: &mut w3cos_std::Component,
+        pool: &mut std::collections::HashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
+    ) {
+        intern_component_style(&mut node.style, pool);
+        for child in &mut node.children {
+            walk(child, pool);
+        }
+    }
+    let mut pool = std::collections::HashMap::new();
+    walk(node, &mut pool);
 }
 
 #[cfg(test)]
@@ -1172,11 +1340,91 @@ mod tests {
     }
 
     #[test]
+    fn repeated_rows_share_component_styles_after_runtime_lowering() {
+        reset_document();
+        w3cos_dom::stylesheet::clear_rules();
+        w3cos_dom::stylesheet::register_rule(
+            "#list",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        w3cos_dom::stylesheet::register_rule(
+            "#list div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", "#eef3ff"),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+        let list = create_element("div");
+        set_attribute(list, "id", "list");
+        append_child(body_id(), list);
+        for i in 0..32 {
+            let row = create_element("div");
+            set_text_content(row, &format!("Row {i}"));
+            append_child(list, row);
+        }
+        let tree = to_component_tree();
+        let unique = crate::mem_dump::unique_component_styles(&tree);
+        w3cos_dom::stylesheet::clear_rules();
+        assert!(
+            unique <= 16,
+            "repeated rows should share computed styles, unique={unique}"
+        );
+    }
+
+    #[test]
     fn event_listener_with_action() {
         reset_document();
         let btn = create_element("button");
         append_child(body_id(), btn);
         add_event_listener(btn, "click", EventAction::Increment(0));
+    }
+
+    #[test]
+    fn repeated_text_leaves_share_interned_component_styles() {
+        reset_document();
+        w3cos_dom::stylesheet::clear_rules();
+        w3cos_dom::stylesheet::register_rule(".row", &[("font", "16px sans-serif")]);
+        let list = create_element("div");
+        append_child(body_id(), list);
+        for index in 0..12 {
+            let row = create_element("div");
+            set_attribute(row, "class", "row");
+            let text = create_text_node(&format!("item {index}"));
+            append_child(row, text);
+            append_child(list, row);
+        }
+        let tree = to_component_tree();
+        fn collect_text<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::Component>,
+        ) {
+            if matches!(node.kind, w3cos_std::ComponentKind::Text { .. }) {
+                out.push(node);
+            }
+            for child in &node.children {
+                collect_text(child, out);
+            }
+        }
+        let mut leaves = Vec::new();
+        collect_text(&tree, &mut leaves);
+        assert!(leaves.len() >= 12);
+        let first = leaves[0].style.as_shared();
+        for leaf in &leaves[1..12] {
+            assert!(
+                std::sync::Arc::ptr_eq(first, leaf.style.as_shared()),
+                "repeated text leaves should intern to one ComponentStyle"
+            );
+            assert!(leaf.text_source_run().is_some());
+            assert_ne!(leaf.text_source_run(), leaves[0].text_source_run());
+        }
+        w3cos_dom::stylesheet::clear_rules();
     }
 
     #[test]

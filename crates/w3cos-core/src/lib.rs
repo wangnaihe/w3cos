@@ -45,8 +45,8 @@ pub use builtins::{
     boolean_value, console, dispatch_resize_observers, dispatch_resize_observers_bounded, document,
     error_class, error_instance, function_prototype_method, json_value, math_value,
     named_constructor_function, named_function, named_generator_function, number_value,
-    object_value, parseFloat, parseInt, process_value, reflect_value, register_function_prototype,
-    reset_constructors, string_value, symbol_value,
+    object_value, parse_float_value, parse_int_value, parseFloat, parseInt, process_value,
+    reflect_value, register_function_prototype, reset_constructors, string_value, symbol_value,
 };
 pub use ic::{IcStats, PropIc};
 pub use js_string::JsString;

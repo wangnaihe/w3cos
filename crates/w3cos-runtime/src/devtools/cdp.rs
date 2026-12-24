@@ -321,7 +321,7 @@ impl CdpHandler {
                 .unwrap_or_default();
             let p = resolve_edges(&style.padding);
             let m = resolve_edges(&style.margin);
-            let bw = style.border_width;
+            let bw = style.border_width();
 
             let content = quad(
                 rect.x + p.left + bw,
@@ -461,7 +461,7 @@ impl CdpHandler {
                 hc.padding_color = parse_rgba_obj(c);
             }
             if let Some(c) = cfg.get("borderColor") {
-                hc.border_color = parse_rgba_obj(c);
+                hc.set_border_color(parse_rgba_obj(c));
             }
             if let Some(c) = cfg.get("marginColor") {
                 hc.margin_color = parse_rgba_obj(c);
@@ -633,14 +633,14 @@ fn style_to_computed_properties(style: &Style) -> Vec<Value> {
     add("position", format!("{:?}", style.position).to_lowercase());
     add(
         "flex-direction",
-        format!("{:?}", style.flex_direction).to_lowercase(),
+        format!("{:?}", style.flex_direction()).to_lowercase(),
     );
-    add("justify-content", format_justify(&style.justify_content));
-    add("align-items", format_align(&style.align_items));
-    add("flex-wrap", format_flex_wrap(&style.flex_wrap));
-    add("flex-grow", style.flex_grow.to_string());
-    add("flex-shrink", style.flex_shrink.to_string());
-    add("gap", format!("{}px", style.gap));
+    add("justify-content", format_justify(&style.justify_content()));
+    add("align-items", format_align(&style.align_items()));
+    add("flex-wrap", format_flex_wrap(&style.flex_wrap()));
+    add("flex-grow", style.flex_grow().to_string());
+    add("flex-shrink", style.flex_shrink().to_string());
+    add("gap", format!("{}px", style.gap()));
     let pad = style.padding_lengths();
     let mar = style.margin_lengths();
     add(
@@ -681,20 +681,20 @@ fn style_to_computed_properties(style: &Style) -> Vec<Value> {
     );
     add("font-size", format!("{}px", style.font_size));
     add("font-weight", style.font_weight.to_string());
-    add("border-radius", format!("{}px", style.border_radius));
-    add("border-width", format!("{}px", style.border_width));
+    add("border-radius", format!("{}px", style.border_radius()));
+    add("border-width", format!("{}px", style.border_width()));
     add(
         "border-color",
         format!(
             "rgba({}, {}, {}, {})",
-            style.border_color.r,
-            style.border_color.g,
-            style.border_color.b,
-            style.border_color.a as f32 / 255.0
+            style.border_color().r,
+            style.border_color().g,
+            style.border_color().b,
+            style.border_color().a as f32 / 255.0
         ),
     );
     add("opacity", style.opacity.to_string());
-    add("overflow", format!("{:?}", style.overflow).to_lowercase());
+    add("overflow", format!("{:?}", style.overflow()).to_lowercase());
     add(
         "overflow-x",
         format!("{:?}", style.resolved_overflow_x()).to_lowercase(),
@@ -703,7 +703,7 @@ fn style_to_computed_properties(style: &Style) -> Vec<Value> {
         "overflow-y",
         format!("{:?}", style.resolved_overflow_y()).to_lowercase(),
     );
-    add("z-index", style.z_index.to_string());
+    add("z-index", style.z_index().to_string());
 
     props
 }
@@ -732,23 +732,23 @@ fn style_to_css_properties(style: &Style) -> Vec<Value> {
         add("position", pos);
     }
 
-    let dir = format!("{:?}", style.flex_direction).to_lowercase();
+    let dir = format!("{:?}", style.flex_direction()).to_lowercase();
     if dir != "column" {
         add("flex-direction", dir);
     }
 
-    let jc = format_justify(&style.justify_content);
+    let jc = format_justify(&style.justify_content());
     if jc != "flex-start" {
         add("justify-content", jc);
     }
 
-    let ai = format_align(&style.align_items);
+    let ai = format_align(&style.align_items());
     if ai != "stretch" {
         add("align-items", ai);
     }
 
-    if style.gap > 0.0 {
-        add("gap", format!("{}px", style.gap));
+    if style.gap() > 0.0 {
+        add("gap", format!("{}px", style.gap()));
     }
     if style.padding != w3cos_std::style::Edges::ZERO {
         let pad = style.padding_lengths();
@@ -806,11 +806,11 @@ fn style_to_css_properties(style: &Style) -> Vec<Value> {
     if style.font_weight != 400 {
         add("font-weight", style.font_weight.to_string());
     }
-    if style.border_radius > 0.0 {
-        add("border-radius", format!("{}px", style.border_radius));
+    if style.border_radius() > 0.0 {
+        add("border-radius", format!("{}px", style.border_radius()));
     }
-    if style.border_width > 0.0 {
-        add("border-width", format!("{}px", style.border_width));
+    if style.border_width() > 0.0 {
+        add("border-width", format!("{}px", style.border_width()));
     }
     if style.opacity != 1.0 {
         add("opacity", style.opacity.to_string());

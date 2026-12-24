@@ -258,6 +258,7 @@ fn release_owner_slot(slot: u16) {
 /// Byte counts above this are clamped (48-bit storage).
 const MAX_TRACKED_BYTES: usize = u32::MAX as usize;
 const WATCHED_FLAG: u8 = 0x80;
+const ARRAY_CACHE_DIRTY_AUX: u8 = 0x01;
 const KIND_MASK: u8 = 0x7F;
 
 thread_local! {
@@ -310,6 +311,27 @@ impl HeapAllocation {
     #[inline]
     pub(crate) fn bytes(&self) -> usize {
         self.bytes.get() as usize
+    }
+
+    /// Client cache flag for array storages (typed-array view cache dirty).
+    ///
+    /// Stored in bit 0 of the spare [`Self::aux`] byte: bit 7 of `kind_flags`
+    /// marks an out-of-line weak identity ([`WATCH_IDS`]), and arrays can be
+    /// weak keys too. Only `ArrayStorage` allocations use this flag; object
+    /// and function allocations keep their own flags in `aux`.
+    #[inline]
+    pub(crate) fn cache_dirty(&self) -> bool {
+        self.aux.get() & ARRAY_CACHE_DIRTY_AUX != 0
+    }
+
+    #[inline]
+    pub(crate) fn set_cache_dirty(&self, dirty: bool) {
+        let cur = self.aux.get();
+        self.aux.set(if dirty {
+            cur | ARRAY_CACHE_DIRTY_AUX
+        } else {
+            cur & !ARRAY_CACHE_DIRTY_AUX
+        });
     }
 
     /// Spare byte for the payload's own flags (starts at 0).

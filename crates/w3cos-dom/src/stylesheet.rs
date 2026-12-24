@@ -23,11 +23,13 @@ use std::rc::Rc;
 
 use crate::{Document, NodeId, NodeType};
 
+mod has_invalidation;
 mod rule_set;
 mod selector_bytecode;
 mod selector_filter;
 mod selector_parse_cache;
 
+pub(crate) use has_invalidation::{HasDependency, has_index};
 use rule_set::RuleSet;
 pub(crate) use rule_set::{FollowingPosition, FollowingScan};
 pub(crate) use selector_filter::AncestorBloom;
@@ -506,7 +508,9 @@ thread_local! {
     /// thousands of duplicate `Box<str>` allocations.
     static CSS_STR_POOL: RefCell<HashSet<Rc<str>>> = RefCell::new(HashSet::new());
     static STYLE_GENERATION: Cell<u64> = const { Cell::new(1) };
-    /// Bit 0: any rule. Bit 1: sibling. Bit 2: relational. Bit 3: structural. Bit 4: sibling-scoped :has(). Bit 5: `style` attribute selector.
+    /// Bit 0: any rule. Bit 1: sibling. Bit 2: relational. Bit 3: structural.
+    /// Bit 4: sibling-scoped :has(). Bit 5: `style` attribute selector.
+    /// Bit 6: transitions. Bit 7: counters or quotes.
     /// Hot DOM mutations read this cell instead of borrowing `RULES`.
     ///
     /// The dependency-flag readers (sibling, relational, structural,
@@ -514,7 +518,7 @@ thread_local! {
     /// invalidation, do not run a deferred compiled registration (see
     /// [`defer_compiled_rules`]); `has_rules`, `has_position_dependent_rules`
     /// and `generation` do, since they also gate style and layout reads.
-    static RULE_FLAGS: Cell<u8> = const { Cell::new(0) };
+    static RULE_FLAGS: Cell<u16> = const { Cell::new(0) };
     /// Compiled stylesheet registration this thread has not run yet; see
     /// [`defer_compiled_rules`].
     static DEFERRED_RULES: Cell<Option<fn()>> = const { Cell::new(None) };
@@ -566,8 +570,8 @@ pub fn defer_compiled_rules(register: fn()) {
     DEFERRED_RULES.with(|deferred| deferred.set(Some(register)));
 }
 
-fn pack_rule_flags(rules: &RuleSet) -> u8 {
-    let mut flags = 0u8;
+fn pack_rule_flags(rules: &RuleSet) -> u16 {
+    let mut flags = 0u16;
     if !rules.rules.is_empty() {
         flags |= 1;
     }
@@ -586,6 +590,15 @@ fn pack_rule_flags(rules: &RuleSet) -> u8 {
     if rules.has_style_attribute_dependencies() {
         flags |= 32;
     }
+    if rules.has_match_volatile_rules() {
+        flags |= 256;
+    }
+    if rules.has_transition_rules() {
+        flags |= 64;
+    }
+    if rules.has_counter_rules() {
+        flags |= 128;
+    }
     flags
 }
 
@@ -603,7 +616,7 @@ fn bump_generation() {
 thread_local! {
     /// `(generation, rule count, rule flags)` after each pure rule append since
     /// the last other stylesheet change. See [`appended_rules_since`].
-    static APPEND_HISTORY: RefCell<Vec<(u64, usize, u8)>> = const { RefCell::new(Vec::new()) };
+    static APPEND_HISTORY: RefCell<Vec<(u64, usize, u16)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Appends remembered for [`appended_rules_since`]; older ones read as unknown.
@@ -611,7 +624,7 @@ const APPEND_HISTORY_MAX: usize = 256;
 
 /// Rules were only appended: bump the generation but remember where the
 /// previous generation's rule list ended.
-fn bump_generation_appended(before: (u64, usize, u8)) {
+fn bump_generation_appended(before: (u64, usize, u16)) {
     STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
     let after = (
         generation(),
@@ -708,6 +721,72 @@ pub fn generation() -> u64 {
     // reading it is a styled read: run any deferred registration first.
     run_deferred_rules();
     STYLE_GENERATION.with(Cell::get)
+}
+
+/// Blink's descendant invalidation sets for class changes
+/// (`RuleFeatureSet::CollectFeaturesFromSelector`): the classes that appear
+/// in a compound left of a descendant/child combinator. Toggling any other
+/// class can only change the element's own matched rules. `None` when the
+/// sheet has a selector this summary cannot bound (`:not()`/`:has()` or an
+/// attribute selector off the subject, sibling or relational combinators,
+/// match-volatile rules); callers then invalidate the whole subtree.
+/// Pseudo-element rules count their subject classes too, since the generated
+/// box is a child of the element. Classes are ASCII-lowercased (quirks mode
+/// matches them case-insensitively).
+fn descendant_class_features() -> Option<std::rc::Rc<std::collections::HashSet<String>>> {
+    thread_local! {
+        static FEATURES: RefCell<Option<(u64, Option<std::rc::Rc<std::collections::HashSet<String>>>)>> =
+            const { RefCell::new(None) };
+    }
+    let generation = generation();
+    if let Some(hit) = FEATURES.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(cached, _)| *cached == generation)
+            .map(|(_, features)| features.clone())
+    }) {
+        return hit;
+    }
+    let features = RULES.with(|rules| {
+        let rules = rules.borrow();
+        if rules.has_sibling_dependencies()
+            || rules.has_relational_dependencies()
+            || rules.has_match_volatile_rules()
+        {
+            return None;
+        }
+        let mut classes = std::collections::HashSet::new();
+        for rule in &rules.rules {
+            let subject = rule.chain.len().saturating_sub(1);
+            for (index, compound) in rule.chain.iter().enumerate() {
+                let off_subject = index < subject;
+                if off_subject || rule.pseudo_element.is_some() {
+                    if !compound.attributes.is_empty()
+                        || compound.pseudo_classes.iter().any(|pseudo| {
+                            matches!(pseudo, PseudoClass::Not(_) | PseudoClass::Has(_))
+                        })
+                    {
+                        return None;
+                    }
+                    classes.extend(
+                        compound
+                            .classes
+                            .iter()
+                            .map(|class| class.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+        Some(std::rc::Rc::new(classes))
+    });
+    FEATURES.with(|slot| *slot.borrow_mut() = Some((generation, features.clone())));
+    features
+}
+
+/// `true` when changing `class` on an element can change the matched rules
+/// of its descendants (or the sheet is too complex to tell).
+pub(crate) fn class_change_reaches_descendants(class: &str) -> bool {
+    descendant_class_features().is_none_or(|classes| classes.contains(&class.to_ascii_lowercase()))
 }
 
 pub(crate) fn has_sibling_dependencies() -> bool {
@@ -1126,6 +1205,7 @@ pub fn clear_rules() {
         *rules = RuleSet::default();
         removed
     });
+    let removed = crate::animation::clear_keyframes_owner(None) || removed;
     CSS_STR_POOL.with(|pool| {
         let mut pool = pool.borrow_mut();
         pool.clear();
@@ -1188,7 +1268,91 @@ pub(crate) fn node_matches_motion_rule(document: &Document, node: NodeId) -> boo
     })
 }
 
+/// Matched-rule lists stay valid across inline-style-only edits unless a
+/// rule depends on container size or the `style` attribute.
+pub(crate) fn matched_rules_survive_inline_style_edits() -> bool {
+    RULE_FLAGS.with(|cell| cell.get() & 256 == 0)
+}
+
 /// Whether any rules are registered — fast path for the DOM walk.
+/// Some registered rule declares `transition*`. Without one (and without an
+/// inline transition) a class or style edit cannot start a CSS transition,
+/// so callers skip the before/after style snapshots.
+pub fn has_transition_rules() -> bool {
+    RULE_FLAGS.with(|cell| cell.get() & 64 != 0)
+}
+
+/// Some rule declares `counter-*`, `quotes`, or a `content` that reads a
+/// counter or quote: inserting or removing a box can renumber later boxes.
+pub fn has_counter_rules() -> bool {
+    RULE_FLAGS.with(|cell| cell.get() & 128 != 0)
+}
+
+pub(crate) fn declaration_uses_counters(property: &str, value: &str) -> bool {
+    rule_set::declaration_uses_counters(property, value)
+}
+
+/// `!important` declarations of the matched rules in cascade order.
+pub(crate) fn important_declarations_for_rules(matched: &[u32]) -> Vec<(String, String)> {
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        let mut out = Vec::new();
+        for &index in matched {
+            let Some(rule) = rules.rules.get(index as usize) else {
+                continue;
+            };
+            for (property, value) in rule.declarations.iter() {
+                let (value, important) = declaration_value_and_importance(value);
+                if important && property.as_ref() != CONTAINER_QUERY_MARKER {
+                    out.push((property.to_string(), value.to_string()));
+                }
+            }
+        }
+        out
+    })
+}
+
+/// Whether any of the matched principal rules declares a transition.
+pub(crate) fn rules_declare_transition(matched: &[u32]) -> bool {
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        matched.iter().any(|&index| {
+            rules.rules.get(index as usize).is_some_and(|rule| {
+                rule.declarations
+                    .iter()
+                    .any(|(property, _)| property.starts_with("transition"))
+            })
+        })
+    })
+}
+
+/// Whether any pseudo-element rule declares a transition (memoized per
+/// stylesheet generation).
+pub(crate) fn pseudo_rules_declare_transition() -> bool {
+    thread_local! {
+        static MEMO: Cell<(u64, bool)> = const { Cell::new((0, false)) };
+    }
+    let generation = generation();
+    let (memo_generation, memo) = MEMO.with(Cell::get);
+    if memo_generation == generation {
+        return memo;
+    }
+    let value = RULES.with(|rules| {
+        rules.borrow().rules.iter().any(|rule| {
+            rule.pseudo_element.is_some()
+                && rule
+                    .declarations
+                    .iter()
+                    .any(|(property, _)| property.starts_with("transition"))
+        })
+    });
+    MEMO.with(|cell| cell.set((generation, value)));
+    value
+}
+
 pub fn has_rules() -> bool {
     // Also gates style and layout reads, so it runs any deferred
     // registration; only the dependency flags below stay lazy.
@@ -1202,6 +1366,78 @@ pub fn has_rules() -> bool {
 pub fn has_position_dependent_rules() -> bool {
     run_deferred_rules();
     RULE_FLAGS.with(|cell| cell.get() & (2 | 4 | 8) != 0)
+}
+
+/// Indices of the principal-box rules matching `node`, in (specificity,
+/// order) order. Blink's ElementRuleCollector produces the same list of
+/// matched rules; the MatchedPropertiesCache is keyed by it, so a cache hit
+/// never materializes declaration strings.
+pub(crate) fn matching_rule_indices_for_node(document: &Document, node: NodeId) -> Vec<u32> {
+    let ancestor_bloom = LazyAncestorBloom::new(|| AncestorBloom::for_node(document, node), false);
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        let document_scope = rules.document_scope_for_node(document, node);
+        let mut matched: Vec<u32> = Vec::new();
+        rules.for_each_candidate_bucket(document, node, |bucket| {
+            for &index in bucket {
+                let rule = &rules.rules[index];
+                if rule.pseudo_element.is_none()
+                    && rule_matches_document_scope(rule, document_scope)
+                    && ancestor_bloom.might_contain(rule.ancestor_filter)
+                    && matches_chain_node(
+                        document,
+                        node,
+                        &rule.chain,
+                        &rule.combinators,
+                        rule.chain.len() - 1,
+                        None,
+                        None,
+                    )
+                    && rule
+                        .declarations
+                        .iter()
+                        .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
+                        .all(|(_, query)| container_query_matches(&rules, document, node, query))
+                {
+                    matched.push(index as u32);
+                }
+            }
+        });
+        matched.sort_unstable_by_key(|&index| {
+            let rule = &rules.rules[index as usize];
+            (rule.specificity, rule.order, index)
+        });
+        matched.dedup();
+        matched
+    })
+}
+
+/// Cascade-ordered declarations of rules from [`matching_rule_indices_for_node`].
+pub(crate) fn cascade_declarations_for_rules(matched: &[u32]) -> Vec<CascadeDeclaration> {
+    if matched.is_empty() {
+        return Vec::new();
+    }
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
+        for &index in matched {
+            let rule = &rules.rules[index as usize];
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
+                    let (value, is_important) = declaration_value_and_importance(value);
+                    let declaration = CascadeDeclaration {
+                        origin: rule.origin,
+                        property: prop.to_string(),
+                        value: value.to_string(),
+                        specificity: rule.specificity,
+                        important: is_important,
+                    };
+                    buckets[cascade_rank(rule.origin, is_important)].push(declaration);
+                }
+            }
+        }
+        buckets.into_iter().flatten().collect()
+    })
 }
 
 /// Declarations of every rule matching the given element, ordered for
@@ -4697,20 +4933,26 @@ mod tests {
         register_rule("#item.big::before", &[("left", "40px")]);
 
         assert_eq!(
-            document.computed_style_for(item.id).left,
+            document.computed_style_for(item.id).left(),
             w3cos_std::style::Dimension::Px(10.0)
         );
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::before").left,
+            document
+                .computed_pseudo_style_for(item.id, "::before")
+                .left(),
             w3cos_std::style::Dimension::Px(20.0)
         );
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::after").left,
+            document
+                .computed_pseudo_style_for(item.id, "::after")
+                .left(),
             w3cos_std::style::Dimension::Px(30.0)
         );
         item.set_attribute(&mut document, "class", "big");
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::before").left,
+            document
+                .computed_pseudo_style_for(item.id, "::before")
+                .left(),
             w3cos_std::style::Dimension::Px(40.0)
         );
     }

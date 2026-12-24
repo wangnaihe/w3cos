@@ -58,7 +58,7 @@ fn place(
 fn marker(component: &Component, name: &str) -> bool {
     component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.contains_key(name))
 }
@@ -83,7 +83,7 @@ impl Line {
         }
         if !matches!(style.position, Position::Static | Position::Relative)
             || style.float != Float::None
-            || style.direction != TextDirection::Ltr
+            || style.direction() != TextDirection::Ltr
         {
             return None;
         }
@@ -102,17 +102,17 @@ impl Line {
         };
         let relative_x = relative_x
             + if style.position == Position::Relative {
-                if style.left != Dimension::Auto {
-                    absolute(style.left)?
+                if style.left() != Dimension::Auto {
+                    absolute(style.left())?
                 } else {
-                    -absolute(style.right)?
+                    -absolute(style.right())?
                 }
             } else {
                 0.0
             };
         let relative_y = relative_y
             + if style.position == Position::Relative {
-                match (style.top, style.bottom) {
+                match (style.top(), style.bottom()) {
                     (Dimension::Px(value), _) => value,
                     (Dimension::Auto, Dimension::Px(value)) => -value,
                     (Dimension::Auto, Dimension::Auto) => 0.0,
@@ -158,12 +158,12 @@ impl Line {
             && padding.bottom == 0.0
             && margin.left == 0.0
             && margin.right == 0.0
-            && style.border_width == 0.0
+            && style.border_width() == 0.0
             && [
-                style.border_top_width,
-                style.border_bottom_width,
-                style.border_left_width,
-                style.border_right_width,
+                style.border_top_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
+                style.border_right_width(),
             ]
             .into_iter()
             .flatten()
@@ -193,17 +193,17 @@ impl Line {
         let atomic_text = text
             && style.display == Display::InlineBlock
             && style.height == Dimension::Auto
-            && style.overflow == Overflow::Visible
-            && style.overflow_x.unwrap_or(style.overflow) == Overflow::Visible
-            && style.overflow_y.unwrap_or(style.overflow) == Overflow::Visible
+            && style.overflow() == Overflow::Visible
+            && style.overflow_x().unwrap_or(style.overflow()) == Overflow::Visible
+            && style.overflow_y().unwrap_or(style.overflow()) == Overflow::Visible
             && margin.top == 0.0
             && margin.bottom == 0.0;
         let container = !component.children.is_empty()
             && matches!(component.kind, ComponentKind::Row | ComponentKind::Box)
             && style.display == Display::Inline;
         let decorated_text = text && style.display == Display::Inline;
-        let border_top = style.border_top_width.unwrap_or(style.border_width);
-        let border_bottom = style.border_bottom_width.unwrap_or(style.border_width);
+        let border_top = style.border_top_width().unwrap_or(style.border_width());
+        let border_bottom = style.border_bottom_width().unwrap_or(style.border_width());
         let vertical_edges = padding.top + padding.bottom + border_top + border_bottom;
         if !text && !atomic_box && !container {
             return None;
@@ -214,12 +214,12 @@ impl Line {
                 || (!text && !container && (padding.left != 0.0 || padding.right != 0.0))
                 || !decorated_text
                     && !container
-                    && (style.border_width != 0.0
+                    && (style.border_width() != 0.0
                         || [
-                            style.border_top_width,
-                            style.border_bottom_width,
-                            style.border_left_width,
-                            style.border_right_width,
+                            style.border_top_width(),
+                            style.border_bottom_width(),
+                            style.border_left_width(),
+                            style.border_right_width(),
                         ]
                         .into_iter()
                         .flatten()
@@ -244,7 +244,7 @@ impl Line {
         };
         let mut text_baseline = inline_font_baseline_from_line_top(style, height);
         #[cfg(feature = "skia")]
-        if style.line_height_is_normal
+        if style.line_height_is_normal()
             && text
             && !atomic_box
             && let ComponentKind::Text { content } = &component.kind
@@ -269,12 +269,12 @@ impl Line {
                 // wrapping measurement in those same units, not raw f32 px:
                 // 19.2 versus 19.1875 otherwise rejects an actual single line.
                 || !(content.chars().all(|ch| matches!(ch, ' ' | '\t'))
-                    && matches!(style.white_space, w3cos_std::style::WhiteSpace::Normal
+                    && matches!(style.white_space(), w3cos_std::style::WhiteSpace::Normal
                         | w3cos_std::style::WhiteSpace::NoWrap
                         | w3cos_std::style::WhiteSpace::PreLine))
                     && inline_used_line_height(crate::layout::wrapped_text_height(content,
-                    rect.width - style.border_left_width.unwrap_or(style.border_width)
-                        - style.border_right_width.unwrap_or(style.border_width), style))
+                    rect.width - style.border_left_width().unwrap_or(style.border_width())
+                        - style.border_right_width().unwrap_or(style.border_width()), style))
                     > height.max(font_height)
                         .max(crate::layout::inline_style_line_height(style)) + 0.01
             {
@@ -378,8 +378,8 @@ impl Line {
                 + padding.right
                 + margin.left
                 + margin.right
-                + style.border_left_width.unwrap_or(style.border_width)
-                + style.border_right_width.unwrap_or(style.border_width);
+                + style.border_left_width().unwrap_or(style.border_width())
+                + style.border_right_width().unwrap_or(style.border_width());
             let mut child_index = index + 1;
             for child in &component.children {
                 self.collect(
@@ -498,8 +498,8 @@ fn resolve(
     let available = layouts[*positions.get(&index)?].0.width
         - padding.left
         - padding.right
-        - style.border_left_width.unwrap_or(style.border_width)
-        - style.border_right_width.unwrap_or(style.border_width);
+        - style.border_left_width().unwrap_or(style.border_width())
+        - style.border_right_width().unwrap_or(style.border_width());
     (!line.items.is_empty() && line.width <= available + 0.01).then_some(line)
 }
 
@@ -520,7 +520,7 @@ fn line_content_top(component: &Component, rect: LayoutRect) -> f32 {
     };
     rect.y - half_leading
         + style.padding_lengths().top
-        + style.border_top_width.unwrap_or(style.border_width)
+        + style.border_top_width().unwrap_or(style.border_width())
 }
 
 /// Preserve the line breaker's horizontal membership, but resolve each soft
@@ -533,7 +533,7 @@ fn soft_lines(
     positions: &crate::layout::LayoutPositions,
 ) -> Option<Vec<Line>> {
     let style = &component.style;
-    if style.direction != TextDirection::Ltr
+    if style.direction() != TextDirection::Ltr
         || !matches!(
             style.display,
             Display::Block | Display::InlineBlock | Display::TableCell
@@ -582,7 +582,7 @@ fn soft_lines(
         if !positions.contains_key(&child_index)
             && matches!(&child.kind, ComponentKind::Text { content }
                 if content.is_empty() || content.chars().all(|c| matches!(c, ' ' | '\t'))
-                    && matches!(child.style.white_space, w3cos_std::style::WhiteSpace::Normal
+                    && matches!(child.style.white_space(), w3cos_std::style::WhiteSpace::Normal
                         | w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::PreLine))
             // Vertical edges/margins on non-replaced inlines do not alter
             // line fitting. A discarded zero-width decoration still contributes
@@ -590,8 +590,8 @@ fn soft_lines(
             && child.style.padding_lengths().left == 0.0
             && child.style.padding_lengths().right == 0.0
             && margin.left == 0.0 && margin.right == 0.0
-            && child.style.border_left_width.unwrap_or(child.style.border_width) == 0.0
-            && child.style.border_right_width.unwrap_or(child.style.border_width) == 0.0
+            && child.style.border_left_width().unwrap_or(child.style.border_width()) == 0.0
+            && child.style.border_right_width().unwrap_or(child.style.border_width()) == 0.0
         {
             if let ComponentKind::Text { content } = &child.kind
                 && !content.is_empty()
@@ -628,10 +628,10 @@ fn soft_lines(
         let available = parent.width
             - padding.left
             - padding.right
-            - style.border_left_width.unwrap_or(style.border_width)
-            - style.border_right_width.unwrap_or(style.border_width);
+            - style.border_left_width().unwrap_or(style.border_width())
+            - style.border_right_width().unwrap_or(style.border_width());
         let hanging_separator = matches!(&child.kind, ComponentKind::Text { content }
-            if content == " " && matches!(child.style.white_space,
+            if content == " " && matches!(child.style.white_space(),
                 w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine))
             && (lines.last()?.width - available).abs() <= 0.01;
         let fitted_width = lines.last()?.width;
@@ -650,8 +650,8 @@ fn soft_lines(
     let available = parent.width
         - padding.left
         - padding.right
-        - style.border_left_width.unwrap_or(style.border_width)
-        - style.border_right_width.unwrap_or(style.border_width);
+        - style.border_left_width().unwrap_or(style.border_width())
+        - style.border_right_width().unwrap_or(style.border_width());
     (lines.len() > 1 && lines.iter().all(|line| line.width <= available + 0.01)).then_some(lines)
 }
 
@@ -721,18 +721,18 @@ fn forced_lines(
             // rectangle as one tall box and dropping the final descent.
             if style.position != Position::Static
                 || style.float != Float::None
-                || style.direction != TextDirection::Ltr
+                || style.direction() != TextDirection::Ltr
                 || inline_leaf_alignment_keyword(component) != "baseline"
                 || inline_leaf_baseline_offset(component) != 0.0
                 || style.padding != w3cos_std::style::Edges::ZERO
                 || style.margin_lengths().left != 0.0
                 || style.margin_lengths().right != 0.0
-                || style.border_width != 0.0
+                || style.border_width() != 0.0
                 || [
-                    style.border_top_width,
-                    style.border_bottom_width,
-                    style.border_left_width,
-                    style.border_right_width,
+                    style.border_top_width(),
+                    style.border_bottom_width(),
+                    style.border_left_width(),
+                    style.border_right_width(),
                 ]
                 .into_iter()
                 .flatten()
@@ -780,8 +780,8 @@ fn forced_lines(
     let available = layouts[*positions.get(&index)?].0.width
         - padding.left
         - padding.right
-        - style.border_left_width.unwrap_or(style.border_width)
-        - style.border_right_width.unwrap_or(style.border_width);
+        - style.border_left_width().unwrap_or(style.border_width())
+        - style.border_right_width().unwrap_or(style.border_width());
     (!lines.is_empty() && lines.iter().all(|line| line.width <= available + 0.01)).then_some(lines)
 }
 
@@ -824,12 +824,12 @@ fn preserved_text(
         || inline_leaf_baseline_offset(child) != 0.0
         || !child.children.is_empty()
         || style.padding != w3cos_std::style::Edges::ZERO
-        || style.border_width != 0.0
+        || style.border_width() != 0.0
         || [
-            style.border_top_width,
-            style.border_bottom_width,
-            style.border_left_width,
-            style.border_right_width,
+            style.border_top_width(),
+            style.border_bottom_width(),
+            style.border_left_width(),
+            style.border_right_width(),
         ]
         .into_iter()
         .flatten()
@@ -837,7 +837,7 @@ fn preserved_text(
         || !(content.contains('\u{2028}')
             || content.contains(['\n', '\r'])
                 && matches!(
-                    style.white_space,
+                    style.white_space(),
                     w3cos_std::style::WhiteSpace::Pre
                         | w3cos_std::style::WhiteSpace::PreWrap
                         | w3cos_std::style::WhiteSpace::PreLine
@@ -858,7 +858,7 @@ fn preserved_text(
     }
     let (advance, mut baseline) = baseline_text_metrics(&component.style, style);
     #[cfg(feature = "skia")]
-    if style.line_height_is_normal
+    if style.line_height_is_normal()
         && let Some(metrics) = crate::render_skia::resolved_text_font_geometry(
             content.split(['\n', '\r', '\u{2028}']).next().unwrap_or(""),
             style,
@@ -905,20 +905,20 @@ pub(crate) fn projected_height(
             _ => None,
         };
         let padding = style.padding_lengths();
-        let edges = if style.box_sizing == w3cos_std::style::BoxSizing::ContentBox {
+        let edges = if style.box_sizing() == w3cos_std::style::BoxSizing::ContentBox {
             padding.top
                 + padding.bottom
-                + style.border_top_width.unwrap_or(style.border_width)
-                + style.border_bottom_width.unwrap_or(style.border_width)
+                + style.border_top_width().unwrap_or(style.border_width())
+                + style.border_bottom_width().unwrap_or(style.border_width())
         } else {
             0.0
         };
         UsedHeightConstraints {
-            minimum: absolute(style.min_height).map(|h| h + edges),
-            maximum: absolute(style.max_height).map(|h| h + edges),
+            minimum: absolute(style.min_height()).map(|h| h + edges),
+            maximum: absolute(style.max_height()).map(|h| h + edges),
             fixed: (matches!(style.position, Position::Absolute | Position::Fixed)
-                && style.top != Dimension::Auto
-                && style.bottom != Dimension::Auto)
+                && style.top() != Dimension::Auto
+                && style.bottom() != Dimension::Auto)
                 .then_some(previous),
             padding: None,
         }
@@ -989,14 +989,14 @@ pub(crate) fn project_with_constraints(
             let rect = layouts[position].0;
             let padding = style.padding_lengths();
             let left =
-                rect.x + padding.left + style.border_left_width.unwrap_or(style.border_width);
+                rect.x + padding.left + style.border_left_width().unwrap_or(style.border_width());
             let available = rect.width
                 - padding.left
                 - padding.right
-                - style.border_left_width.unwrap_or(style.border_width)
-                - style.border_right_width.unwrap_or(style.border_width);
+                - style.border_left_width().unwrap_or(style.border_width())
+                - style.border_right_width().unwrap_or(style.border_width());
             let free = (available - line.width).max(0.0);
-            let offset = match style.text_align {
+            let offset = match style.text_align() {
                 w3cos_std::style::TextAlign::Center => free * 0.5,
                 w3cos_std::style::TextAlign::Right | w3cos_std::style::TextAlign::End => free,
                 _ => 0.0,
@@ -1020,11 +1020,11 @@ pub(crate) fn project_with_constraints(
         if component.style.height == Dimension::Auto {
             let style = &component.style;
             let natural = style.padding_lengths().top
-                + style.border_top_width.unwrap_or(style.border_width)
+                + style.border_top_width().unwrap_or(style.border_width())
                 + top
                 - initial_top
                 + style.padding_lengths().bottom
-                + style.border_bottom_width.unwrap_or(style.border_width);
+                + style.border_bottom_width().unwrap_or(style.border_width());
             layouts[position].0.height =
                 projected_height(style, layouts[position].0.height, natural, used);
         }
@@ -1040,10 +1040,10 @@ pub(crate) fn project_with_constraints(
         if component.style.height == Dimension::Auto {
             let style = &component.style;
             let natural = style.padding_lengths().top
-                + style.border_top_width.unwrap_or(style.border_width)
+                + style.border_top_width().unwrap_or(style.border_width())
                 + height
                 + style.padding_lengths().bottom
-                + style.border_bottom_width.unwrap_or(style.border_width);
+                + style.border_bottom_width().unwrap_or(style.border_width());
             layouts[position].0.height =
                 projected_height(style, layouts[position].0.height, natural, used);
         }
@@ -1060,10 +1060,10 @@ pub(crate) fn project_with_constraints(
     // Taffy's floating-point center can leave half a CSS LayoutUnit.
     // Preserve its line/float placement, but consume the alignment offset
     // at the inline layout boundary; do not quantize individual glyphs.
-    let shift_x = if style.text_align == w3cos_std::style::TextAlign::Center {
+    let shift_x = if style.text_align() == w3cos_std::style::TextAlign::Center {
         let left = layouts[position].0.x
             + padding.left
-            + style.border_left_width.unwrap_or(style.border_width);
+            + style.border_left_width().unwrap_or(style.border_width());
         let offset = line.first_x - left;
         if offset.is_finite() {
             (offset * 64.0).trunc() / 64.0 - offset
@@ -1087,10 +1087,10 @@ pub(crate) fn project_with_constraints(
             || matches!(style.position, Position::Absolute | Position::Fixed))
     {
         let natural = padding.top
-            + style.border_top_width.unwrap_or(style.border_width)
+            + style.border_top_width().unwrap_or(style.border_width())
             + height
             + padding.bottom
-            + style.border_bottom_width.unwrap_or(style.border_width);
+            + style.border_bottom_width().unwrap_or(style.border_width());
         layouts[position].0.height =
             projected_height(style, layouts[position].0.height, natural, used);
     }
@@ -1150,41 +1150,39 @@ mod tests {
 
     #[test]
     fn out_of_flow_children_keep_empty_atomic_bottom_baseline() {
-        let parent = Style {
-            display: Display::Block,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            ..Style::default()
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
         let tree = Component::row(
             parent.clone(),
             vec![
                 Component::boxed(
-                    Style {
-                        display: Display::InlineBlock,
-                        width: Dimension::Px(0.0),
-                        height: Dimension::Px(100.0),
-                        ..parent.clone()
+                    {
+                        let mut __style = parent.clone();
+                        __style.display = Display::InlineBlock;
+                        __style.width = Dimension::Px(0.0);
+                        __style.height = Dimension::Px(100.0);
+                        __style
                     },
-                    vec![Component::image(
-                        "marker.png",
-                        Style {
-                            position: Position::Absolute,
-                            width: Dimension::Px(100.0),
-                            height: Dimension::Px(100.0),
-                            ..parent.clone()
-                        },
-                    )],
+                    vec![Component::image("marker.png", {
+                        let mut __style = parent.clone();
+                        __style.position = Position::Absolute;
+                        __style.width = Dimension::Px(100.0);
+                        __style.height = Dimension::Px(100.0);
+                        __style
+                    })],
                 ),
-                Component::text(
-                    "X",
-                    Style {
-                        display: Display::Inline,
-                        ..parent
-                    },
-                ),
+                Component::text("X", {
+                    let mut __style = parent;
+                    __style.display = Display::Inline;
+                    __style
+                }),
             ],
         );
         let mut layouts = vec![
@@ -1238,27 +1236,29 @@ mod tests {
 
     #[test]
     fn horizontal_inline_padding_keeps_middle_on_the_parent_strut() {
-        let parent = Style {
-            display: Display::Block,
-            font_size: 24.0,
-            line_height: 1.375,
-            line_height_is_normal: true,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_size = 24.0;
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let child = Style {
-            display: Display::Inline,
-            font_size: 16.08,
-            line_height: 22.0 / 16.08,
-            align_self: w3cos_std::style::AlignSelf::Center,
-            padding: w3cos_std::style::Edges {
+        let child = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 16.08;
+            __style.line_height = 22.0 / 16.08;
+            __style.set_align_self(w3cos_std::style::AlignSelf::Center);
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(3.216),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..parent.clone()
+            };
+            __style
         };
         let root = Component::row(parent, vec![Component::text("(nothing)", child)]);
         let mut layouts = vec![
@@ -1310,27 +1310,30 @@ mod tests {
 
     #[test]
     fn out_of_flow_marker_does_not_disable_inline_strut_projection() {
-        let parent = Style {
-            display: Display::Block,
-            font_family: Some("Ahem".into()),
-            font_size: 24.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            ..Style::default()
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 24.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
-        let child = Style {
-            display: Display::Inline,
-            font_size: 16.0,
-            align_self: w3cos_std::style::AlignSelf::Center,
-            ..parent.clone()
+        let child = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 16.0;
+            __style.set_align_self(w3cos_std::style::AlignSelf::Center);
+            __style
         };
         let root = Component::row(
             parent.clone(),
             vec![
                 Component::row(
-                    Style {
-                        position: Position::Absolute,
-                        ..parent
+                    {
+                        let mut __style = parent;
+                        __style.position = Position::Absolute;
+                        __style
                     },
                     vec![],
                 ),
@@ -1382,33 +1385,36 @@ mod tests {
 
     #[test]
     fn collapsed_empty_text_after_break_does_not_reject_replaced_line_metrics() {
-        let parent = Style {
-            display: Display::Block,
-            font_size: 16.0,
-            line_height: 1.375,
-            line_height_is_normal: true,
-            width: Dimension::Px(288.0),
-            height: Dimension::Px(288.0),
-            border_width: 3.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_size = 16.0;
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style.width = Dimension::Px(288.0);
+            __style.height = Dimension::Px(288.0);
+            __style.set_border_width(3.0);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         for image_height in [50.0, 100.0] {
-            let text = Style {
-                display: Display::Inline,
-                border_width: 0.0,
-                width: Dimension::Auto,
-                height: Dimension::Auto,
-                ..parent.clone()
+            let text = {
+                let mut __style = parent.clone();
+                __style.display = Display::Inline;
+                __style.set_border_width(0.0);
+                __style.width = Dimension::Auto;
+                __style.height = Dimension::Auto;
+                __style
             };
-            let image = Style {
-                display: Display::InlineBlock,
-                width: Dimension::Px(200.0),
-                height: Dimension::Px(image_height),
-                ..text.clone()
+            let image = {
+                let mut __style = text.clone();
+                __style.display = Display::InlineBlock;
+                __style.width = Dimension::Px(200.0);
+                __style.height = Dimension::Px(image_height);
+                __style
             };
             let root = Component::boxed(
                 parent.clone(),
@@ -1472,37 +1478,38 @@ mod tests {
                 },
             )
             .unwrap();
-        let parent = Style {
-            display: Display::Block,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            line_height_is_normal: true,
-            ..Style::default()
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.set_line_height_is_normal(true);
+            __style
         };
-        let ahem = Style {
-            display: Display::Inline,
-            font_family: Some(format!("{PRIMARY_FAMILY}, \"Courier New\"")),
-            font_size: 64.0,
-            line_height: 1.1328125,
-            ..parent.clone()
+        let ahem = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style.font_family = Some(format!("{PRIMARY_FAMILY}, \"Courier New\""));
+            __style.font_size = 64.0;
+            __style.line_height = 1.1328125;
+            __style
         };
-        let courier = Style {
-            font_family: Some("Courier New".into()),
-            line_height: 1.125,
-            ..ahem.clone()
+        let courier = {
+            let mut __style = ahem.clone();
+            __style.font_family = Some("Courier New".into());
+            __style.line_height = 1.125;
+            __style
         };
         let root = Component::row(
             parent.clone(),
             vec![
                 Component::text("Ţęşţ", ahem),
-                Component::text(
-                    " — ",
-                    Style {
-                        display: Display::Inline,
-                        ..parent
-                    },
-                ),
+                Component::text(" — ", {
+                    let mut __style = parent;
+                    __style.display = Display::Inline;
+                    __style
+                }),
                 Component::text("Ţęşţ", courier),
             ],
         );
@@ -1533,11 +1540,12 @@ mod tests {
     #[test]
     fn normal_line_height_keeps_the_embedding_font_estimate() {
         for (size, ratio) in [(16.0, 1.2), (13.333333, 1.125)] {
-            let style = Style {
-                font_size: size,
-                line_height: ratio,
-                line_height_is_normal: true,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = size;
+                __style.line_height = ratio;
+                __style.set_line_height_is_normal(true);
+                __style
             };
             assert_eq!(
                 crate::layout::inline_style_line_height(&style),
@@ -1561,12 +1569,13 @@ mod tests {
             (22.0, 26.0 / 22.0, Some(26.0), 26.0),
             (22.0, 26.0 / 22.0, None, 26.0),
         ] {
-            let style = Style {
-                font_size: size,
-                line_height: ratio,
-                line_height_is_normal: false,
-                line_height_computed_px: length,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = size;
+                __style.line_height = ratio;
+                __style.set_line_height_is_normal(false);
+                __style.set_line_height_computed_px(length);
+                __style
             };
             assert_eq!(
                 crate::layout::inline_style_line_height(&style),
@@ -1584,20 +1593,19 @@ mod tests {
     fn centered_inline_line_truncates_half_layout_unit_in_alignment_offset() {
         for parent_x in [0.0, 381.296875] {
             let root = Component::boxed(
-                Style {
-                    display: Display::Block,
-                    line_height: 2.0,
-                    text_align: w3cos_std::style::TextAlign::Center,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.line_height = 2.0;
+                    __style.set_text_align(w3cos_std::style::TextAlign::Center);
+                    __style
                 },
-                vec![Component::text(
-                    "text",
-                    Style {
-                        display: Display::Inline,
-                        line_height: 2.0,
-                        ..Style::default()
-                    },
-                )],
+                vec![Component::text("text", {
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style.line_height = 2.0;
+                    __style
+                })],
             );
             let width = 23.984375;
             let mut layouts = vec![
@@ -1642,55 +1650,58 @@ mod tests {
     fn inline_line_projection_preserves_used_constrained_height() {
         for (constraint, used_height) in [
             (
-                Style {
-                    min_height: Dimension::Px(600.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_min_height(Dimension::Px(600.0));
+                    __style
                 },
                 600.0,
             ),
             (
-                Style {
-                    min_height: Dimension::Percent(50.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_min_height(Dimension::Percent(50.0));
+                    __style
                 },
                 300.0,
             ),
             (
-                Style {
-                    max_height: Dimension::Px(10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_max_height(Dimension::Px(10.0));
+                    __style
                 },
                 10.0,
             ),
             (
-                Style {
-                    position: Position::Absolute,
-                    top: Dimension::Px(0.0),
-                    bottom: Dimension::Px(0.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.position = Position::Absolute;
+                    __style.set_top(Dimension::Px(0.0));
+                    __style.set_bottom(Dimension::Px(0.0));
+                    __style
                 },
                 600.0,
             ),
         ] {
-            let style = Style {
-                display: Display::Block,
-                font_size: 16.0,
-                line_height: 1.375,
-                line_height_is_normal: false,
-                ..constraint
+            let style = {
+                let mut __style = constraint;
+                __style.display = Display::Block;
+                __style.font_size = 16.0;
+                __style.line_height = 1.375;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             let root = Component::row(
                 style.clone(),
-                vec![Component::text(
-                    "text",
-                    Style {
-                        display: Display::Inline,
-                        position: Position::Static,
-                        min_height: Dimension::Auto,
-                        max_height: Dimension::Auto,
-                        ..style
-                    },
-                )],
+                vec![Component::text("text", {
+                    let mut __style = style;
+                    __style.display = Display::Inline;
+                    __style.position = Position::Static;
+                    __style.set_min_height(Dimension::Auto);
+                    __style.set_max_height(Dimension::Auto);
+                    __style
+                })],
             );
             let mut layouts = vec![
                 (
@@ -1714,8 +1725,8 @@ mod tests {
             ];
             let positions = crate::layout::LayoutPositions::from_iter([(0, 0), (1, 1)]);
             let used = UsedHeightConstraints {
-                minimum: (root.style.min_height != Dimension::Auto).then_some(used_height),
-                maximum: (root.style.max_height != Dimension::Auto).then_some(used_height),
+                minimum: (root.style.min_height() != Dimension::Auto).then_some(used_height),
+                maximum: (root.style.max_height() != Dimension::Auto).then_some(used_height),
                 fixed: (root.style.position == Position::Absolute).then_some(used_height),
                 padding: None,
             };
@@ -1736,38 +1747,40 @@ mod tests {
     #[test]
     fn anonymous_ifc_keeps_percentage_minimum_and_absolute_stretch() {
         for absolute in [false, true] {
-            let mut style = Style {
-                display: Display::Flex,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             };
             if absolute {
                 style.position = Position::Absolute;
-                style.top = Dimension::Px(0.0);
-                style.bottom = Dimension::Px(0.0);
-                style.left = Dimension::Px(0.0);
-                style.right = Dimension::Px(0.0);
+                style.set_top(Dimension::Px(0.0));
+                style.set_bottom(Dimension::Px(0.0));
+                style.set_left(Dimension::Px(0.0));
+                style.set_right(Dimension::Px(0.0));
             } else {
-                style.min_height = Dimension::Percent(100.0);
+                style.set_min_height(Dimension::Percent(100.0));
             }
             let root = Component::row(
-                Style {
-                    display: Display::Block,
-                    height: Dimension::Percent(100.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.height = Dimension::Percent(100.0);
+                    __style
                 },
                 vec![Component::row(
                     style,
-                    vec![Component::text(
-                        "viewport",
-                        Style {
-                            display: Display::Inline,
-                            ..Style::default()
-                        },
-                    )],
+                    vec![Component::text("viewport", {
+                        let mut __style = Style::default();
+                        __style.display = Display::Inline;
+                        __style
+                    })],
                 )],
             );
             let layouts = crate::layout::compute(&root, 800.0, 600.0).unwrap();
@@ -1841,37 +1854,40 @@ mod tests {
     fn empty_atomic_top_bottom_boxes_preserve_text_strut_with_inline_padding() {
         for keyword in ["top", "bottom"] {
             for decorated in [false, true] {
-                let parent = Style {
-                    display: Display::Block,
-                    font_family: Some("serif".into()),
-                    font_size: 10.0,
-                    line_height: 1.0,
-                    line_height_is_normal: false,
-                    ..Style::default()
+                let parent = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.font_family = Some("serif".into());
+                    __style.font_size = 10.0;
+                    __style.line_height = 1.0;
+                    __style.set_line_height_is_normal(false);
+                    __style
                 };
-                let text = Component::text(
-                    "Next ",
-                    Style {
-                        display: Display::Inline,
-                        ..parent.clone()
-                    },
-                );
+                let text = Component::text("Next ", {
+                    let mut __style = parent.clone();
+                    __style.display = Display::Inline;
+                    __style
+                });
                 let atomic = Component::row(
-                    Style {
-                        display: Display::InlineBlock,
-                        width: Dimension::Px(30.0),
-                        height: Dimension::Px(30.0),
-                        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                            "--w3cos-internal-vertical-align-keyword".into(),
-                            keyword.into(),
-                        )])),
-                        ..parent.clone()
+                    {
+                        let mut __style = parent.clone();
+                        __style.display = Display::InlineBlock;
+                        __style.width = Dimension::Px(30.0);
+                        __style.height = Dimension::Px(30.0);
+                        __style.set_custom_properties(Some(
+                            w3cos_std::style::CustomProperties::from_iter([(
+                                "--w3cos-internal-vertical-align-keyword".into(),
+                                keyword.into(),
+                            )]),
+                        ));
+                        __style
                     },
                     vec![],
                 );
-                let mut inline = Style {
-                    display: Display::Inline,
-                    ..parent.clone()
+                let mut inline = {
+                    let mut __style = parent.clone();
+                    __style.display = Display::Inline;
+                    __style
                 };
                 if decorated {
                     if keyword == "top" {
@@ -1953,22 +1969,26 @@ mod tests {
     #[cfg(all(feature = "skia", target_os = "macos"))]
     fn fractional_line_height_uses_same_layout_units_for_wrap_detection() {
         for display in [Display::Block, Display::Flex] {
-            let style = Style {
-                display,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height: 1.2,
-                line_height_is_normal: false,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.2;
+                __style.set_line_height_is_normal(false);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             };
-            let child = Style {
-                display: Display::Inline,
-                custom_properties: None,
-                ..style.clone()
+            let child = {
+                let mut __style = style.clone();
+                __style.display = Display::Inline;
+                __style.set_custom_properties(None);
+                __style
             };
             let root = Component::row(
                 style.clone(),
@@ -2017,23 +2037,25 @@ mod tests {
     #[test]
     #[cfg(all(feature = "skia", target_os = "macos"))]
     fn top_inline_font_box_does_not_apply_explicit_half_leading_twice() {
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 12.0,
-            line_height: 20.0 / 12.0,
-            line_height_is_normal: false,
-            align_self: w3cos_std::style::AlignSelf::FlexStart,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 12.0;
+            __style.line_height = 20.0 / 12.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_align_self(w3cos_std::style::AlignSelf::FlexStart);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-vertical-align-keyword".into(),
                 "top".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let child = Style {
-            align_self: w3cos_std::style::AlignSelf::Auto,
-            custom_properties: None,
-            ..style.clone()
+        let child = {
+            let mut __style = style.clone();
+            __style.set_align_self(w3cos_std::style::AlignSelf::Auto);
+            __style.set_custom_properties(None);
+            __style
         };
         let root = Component::row(style, vec![Component::text("XX", child)]);
         let rect = LayoutRect {
@@ -2057,23 +2079,25 @@ mod tests {
     #[cfg(all(feature = "skia", target_os = "macos"))]
     fn inline_block_single_line_exports_font_baseline_not_leaf_bottom() {
         for atomic_leaf in [false, true] {
-            let small = Style {
-                display: Display::Inline,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height: 1.125,
-                line_height_is_normal: true,
-                ..Style::default()
+            let small = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.125;
+                __style.set_line_height_is_normal(true);
+                __style
             };
-            let large = Style {
-                display: if atomic_leaf {
+            let large = {
+                let mut __style = small.clone();
+                __style.display = if atomic_leaf {
                     Display::InlineBlock
                 } else {
                     Display::Inline
-                },
-                font_size: 32.0,
-                line_height: 1.15625,
-                ..small.clone()
+                };
+                __style.font_size = 32.0;
+                __style.line_height = 1.15625;
+                __style
             };
             let children = vec![
                 Component::text("XXXXX", small.clone()),
@@ -2081,25 +2105,31 @@ mod tests {
             ];
             let root = if atomic_leaf {
                 Component::row(
-                    Style {
-                        display: Display::Block,
-                        ..small
+                    {
+                        let mut __style = small;
+                        __style.display = Display::Block;
+                        __style
                     },
                     children,
                 )
             } else {
                 Component::row(
-                    Style {
-                        display: Display::InlineBlock,
-                        ..small.clone()
+                    {
+                        let mut __style = small.clone();
+                        __style.display = Display::InlineBlock;
+                        __style
                     },
                     vec![Component::row(
-                        Style {
-                            display: Display::InlineFlex,
-                            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter(
-                                [("--w3cos-internal-unbroken-inline-word".into(), "1".into())],
-                            )),
-                            ..small
+                        {
+                            let mut __style = small;
+                            __style.display = Display::InlineFlex;
+                            __style.set_custom_properties(Some(
+                                w3cos_std::style::CustomProperties::from_iter([(
+                                    "--w3cos-internal-unbroken-inline-word".into(),
+                                    "1".into(),
+                                )]),
+                            ));
+                            __style
                         },
                         children,
                     )],
@@ -2137,28 +2167,31 @@ mod tests {
     #[test]
     #[cfg(all(feature = "skia", target_os = "macos"))]
     fn top_aligned_inline_keeps_internal_mixed_font_baseline() {
-        let style = Style {
-            display: Display::Inline,
-            align_self: w3cos_std::style::AlignSelf::FlexStart,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            line_height_is_normal: true,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_align_self(w3cos_std::style::AlignSelf::FlexStart);
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.set_line_height_is_normal(true);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-vertical-align-keyword".into(),
                 "top".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let small = Style {
-            align_self: w3cos_std::style::AlignSelf::Auto,
-            custom_properties: None,
-            ..style.clone()
+        let small = {
+            let mut __style = style.clone();
+            __style.set_align_self(w3cos_std::style::AlignSelf::Auto);
+            __style.set_custom_properties(None);
+            __style
         };
-        let large = Style {
-            font_size: 80.0,
-            line_height: 1.15,
-            ..small.clone()
+        let large = {
+            let mut __style = small.clone();
+            __style.font_size = 80.0;
+            __style.line_height = 1.15;
+            __style
         };
         let root = Component::row(
             style,
@@ -2191,18 +2224,20 @@ mod tests {
 
     #[test]
     fn soft_wrapped_text_cannot_be_projected_as_a_single_strut() {
-        let parent = Style {
-            display: Display::Block,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            white_space: w3cos_std::style::WhiteSpace::PreWrap,
-            ..Style::default()
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_white_space(w3cos_std::style::WhiteSpace::PreWrap);
+            __style
         };
-        let child = Style {
-            display: Display::Inline,
-            ..parent.clone()
+        let child = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style
         };
         let root = Component::row(parent, vec![Component::text("XX  XX", child)]);
         let mut layouts = vec![
@@ -2240,32 +2275,36 @@ mod tests {
 
     #[test]
     fn nested_text_lengths_use_outer_strut_and_individual_baseline_offsets() {
-        let parent = Style {
-            display: Display::Block,
-            font_family: Some("serif".into()),
-            font_size: 60.0,
-            line_height: 0.4,
-            line_height_is_normal: false,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 60.0;
+            __style.line_height = 0.4;
+            __style.set_line_height_is_normal(false);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let small = Style {
-            display: Display::Inline,
-            font_size: 24.0,
-            custom_properties: None,
-            ..parent.clone()
+        let small = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 24.0;
+            __style.set_custom_properties(None);
+            __style
         };
         let leaves = [24.0_f32, 12.0, 0.0]
             .into_iter()
             .map(|offset| {
                 let mut style = small.clone();
-                style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-vertical-align-length".into(),
-                    format!("{offset} 0"),
-                )]));
+                style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
+                    (
+                        "--w3cos-internal-vertical-align-length".into(),
+                        format!("{offset} 0"),
+                    ),
+                ])));
                 Component::text("x", style)
             })
             .collect();
@@ -2318,26 +2357,28 @@ mod tests {
 
     #[test]
     fn flat_text_length_uses_outer_strut_without_vertical_margin_inflation() {
-        let parent = Style {
-            display: Display::Block,
-            font_family: Some("serif".into()),
-            font_size: 60.0,
-            line_height: 0.4,
-            line_height_is_normal: false,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let parent = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 60.0;
+            __style.line_height = 0.4;
+            __style.set_line_height_is_normal(false);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
-        let child = Style {
-            display: Display::Inline,
-            font_size: 24.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let child = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 24.0;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-vertical-align-length".into(),
                 "24 0".into(),
-            )])),
-            ..parent.clone()
+            )])));
+            __style
         };
         let rect = |y, height| LayoutRect {
             x: 0.0,
@@ -2372,17 +2413,19 @@ mod tests {
 
     #[test]
     fn nested_inline_alignment_uses_parent_font_strut() {
-        let small = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            line_height_is_normal: false,
-            ..Style::default()
+        let small = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.set_line_height_is_normal(false);
+            __style
         };
-        let large = Style {
-            font_size: 32.0,
-            ..small.clone()
+        let large = {
+            let mut __style = small.clone();
+            __style.font_size = 32.0;
+            __style
         };
         for keyword in [
             "baseline",
@@ -2393,37 +2436,44 @@ mod tests {
             "middle",
         ] {
             for offset in [-20.0_f32, 0.0, 20.0] {
-                let leaf = Style {
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-vertical-align-keyword".into(),
-                        keyword.into(),
-                    )])),
-                    ..small.clone()
+                let leaf = {
+                    let mut __style = small.clone();
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-vertical-align-keyword".into(),
+                            keyword.into(),
+                        )]),
+                    ));
+                    __style
                 };
-                let nested = Style {
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-vertical-align-length".into(),
-                        format!("{offset} 0"),
-                    )])),
-                    ..large.clone()
+                let nested = {
+                    let mut __style = large.clone();
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-vertical-align-length".into(),
+                            format!("{offset} 0"),
+                        )]),
+                    ));
+                    __style
                 };
                 let root = Component::row(
-                    Style {
-                        display: Display::Flex,
-                        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                            "--w3cos-internal-inline-formatting-context".into(),
-                            "1".into(),
-                        )])),
-                        ..small.clone()
+                    {
+                        let mut __style = small.clone();
+                        __style.display = Display::Flex;
+                        __style.set_custom_properties(Some(
+                            w3cos_std::style::CustomProperties::from_iter([(
+                                "--w3cos-internal-inline-formatting-context".into(),
+                                "1".into(),
+                            )]),
+                        ));
+                        __style
                     },
                     vec![
-                        Component::image(
-                            "strut.png",
-                            Style {
-                                display: Display::InlineBlock,
-                                ..small.clone()
-                            },
-                        ),
+                        Component::image("strut.png", {
+                            let mut __style = small.clone();
+                            __style.display = Display::InlineBlock;
+                            __style
+                        }),
                         Component::row(
                             nested,
                             vec![

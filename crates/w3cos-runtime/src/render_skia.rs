@@ -60,6 +60,12 @@ thread_local! {
     /// face; this does not copy the underlying system font into application memory.
     static FONT_FALLBACK_CACHE: RefCell<HashMap<(u32, char, u16), Option<Typeface>>> =
         RefCell::new(HashMap::new());
+    /// The primary family's own face at a weight and slant, resolved once
+    /// like Blink's FontCache does for a FontDescription, so a bold run of
+    /// characters the family covers does not need a per-character system
+    /// fallback match (`W3COS_WEIGHTED_FACE`).
+    static WEIGHTED_FACE_CACHE: RefCell<HashMap<(String, u16, u8), Option<Typeface>>> =
+        RefCell::new(HashMap::new());
     static GENERIC_SLANTED_TYPEFACES: RefCell<HashMap<(u32, u8), Option<Typeface>>> =
         RefCell::new(HashMap::new());
     static INTRINSIC_PRIMARY_TYPEFACE: Typeface = {
@@ -88,6 +94,7 @@ thread_local! {
             .or_else(|| manager.match_family_style("Times New Roman", FontStyle::normal()))
     };
     static HTML_STANDARD_TYPEFACE: Option<Typeface> = host_typeface();
+    static HOST_TYPEFACE: Option<Typeface> = host_typeface();
     #[cfg(target_os = "macos")]
     static LANGUAGE_GENERIC_TYPEFACES: RefCell<HashMap<&'static str, Option<Typeface>>> =
         RefCell::new(HashMap::new());
@@ -276,7 +283,7 @@ fn generic_serif_typeface(style: &Style) -> Option<Typeface> {
 fn generic_serif_base_typeface(style: &Style) -> Option<Typeface> {
     let Some(families) = style.font_family.as_deref() else {
         return style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties
@@ -339,11 +346,14 @@ fn generic_serif_base_typeface(style: &Style) -> Option<Typeface> {
             })
         };
     if unresolved
-        && style.custom_properties.as_ref().is_some_and(|properties| {
-            properties
-                .get(w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY)
-                .is_some_and(|value| value == "1")
-        })
+        && style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties
+                    .get(w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY)
+                    .is_some_and(|value| value == "1")
+            })
     {
         return language_generic_typeface(style, "standard")
             .or_else(|| HTML_STANDARD_TYPEFACE.with(Clone::clone));
@@ -370,7 +380,7 @@ fn language_generic_typeface(style: &Style, generic: &str) -> Option<Typeface> {
             _ => return None,
         };
         let language = style
-            .custom_properties
+            .custom_properties()
             .as_ref()?
             .get(w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY)?;
         let family = browser_font_defaults::family(language, generic)?;
@@ -544,7 +554,7 @@ pub(crate) fn resolved_text_font_geometry(
     style: &Style,
 ) -> Option<ResolvedFontGeometry> {
     let primary = resolved_font_geometry(style)?;
-    if !style.line_height_is_normal || text.is_empty() {
+    if !style.line_height_is_normal() || text.is_empty() {
         return Some(primary);
     }
     Some(with_text_typeface(text, style, |face| {
@@ -639,6 +649,511 @@ pub struct RetainedSkiaCache {
     tree: RetainedLayerTree,
     pictures: Vec<Picture>,
     glyph_clip_decisions: Vec<Vec<GlyphClipDecision>>,
+    /// Per picture, the layer-space rect its recording was culled to
+    /// (`None`: every client recorded).
+    cull_rects: Vec<Option<Rect>>,
+    /// Layers whose recording the last frame kept, and the layer count.
+    last_reused: (usize, usize),
+    /// Per picture, the device offset from its recording to the layer's
+    /// current position (non-zero once a moved layer kept its recording).
+    offsets: Vec<(f32, f32)>,
+    /// [`composite_key`] of the last frame this cache composited onto its
+    /// surface in full or under damage; `None` once anything else painted
+    /// there. Damage only applies on top of that frame.
+    last_composite: Option<u64>,
+    /// Text clients' cached drawings (`W3COS_NODE_PAINT_REUSE`).
+    node_pictures: NodePictures,
+    /// Per picture, its paint-order subsequences (`W3COS_PAINT_SUBSEQUENCES`).
+    subsequences: Vec<Option<LayerSubsequences>>,
+}
+
+/// A layer recorded as three paint-order subsequences around the clients a
+/// paint invalidation touched (`W3COS_PAINT_SUBSEQUENCES`): the clean
+/// clients before them, the invalidated span, and the clean clients after
+/// it. When the next re-record of the layer invalidates the same span, the
+/// clean subsequences keep their recordings (the after one under the offset
+/// its clients all moved by) and only the span records again, as Blink's
+/// PaintController reuses a clean client's cached subsequence.
+struct LayerSubsequences {
+    bounds: [u32; 4],
+    cull: Option<[u32; 4]>,
+    glyph_clip: Option<[u32; 4]>,
+    scale: u32,
+    /// (client, rect bits) of the nodes before and after the span, where
+    /// they sit now.
+    before: Vec<(usize, [u32; 4])>,
+    after: Vec<(usize, [u32; 4])>,
+    before_picture: Picture,
+    before_decisions: Vec<GlyphClipDecision>,
+    after_picture: Picture,
+    after_decisions: Vec<GlyphClipDecision>,
+    /// Device offset from the after recording to where its clients sit now.
+    after_offset: (f32, f32),
+}
+
+/// A layer with fewer nodes re-records whole.
+const PAINT_SUBSEQ_MIN_NODES: usize = 64;
+
+thread_local! {
+    /// (layers re-recorded keeping both clean subsequences, layers split
+    /// afresh, verify mismatches).
+    pub(crate) static PAINT_SUBSEQ_STATS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_SUBSEQ_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_PAINT_SUBSEQUENCES` (on by default, `=0` off): a layer re-recorded for a
+/// contiguous span of invalidated clients keeps the recordings of the clean
+/// clients before and after it ([`LayerSubsequences`]). `=verify` also
+/// records the layer whole and compares the pixels over its visible rect.
+pub(crate) fn paint_subsequences_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_SUBSEQ_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_SUBSEQUENCES").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+fn sk_rect_bits(rect: Rect) -> [u32; 4] {
+    [
+        rect.left.to_bits(),
+        rect.top.to_bits(),
+        rect.right.to_bits(),
+        rect.bottom.to_bits(),
+    ]
+}
+
+fn layout_rect_bits(rect: &LayoutRect) -> [u32; 4] {
+    [
+        rect.x.to_bits(),
+        rect.y.to_bits(),
+        rect.width.to_bits(),
+        rect.height.to_bits(),
+    ]
+}
+
+type LayerNode<'a> = (usize, LayoutRect, &'a ComponentKind, &'a Style);
+
+/// Records `layer_nodes` as [`LayerSubsequences`], keeping `prev`'s clean
+/// recordings when they still hold; `None` when the layer should record
+/// whole (no single small invalidated span). Returns the layer picture, its
+/// glyph clip decisions, the subsequences and whether both clean ones were
+/// kept.
+#[allow(clippy::too_many_arguments)]
+fn record_layer_subsequences(
+    prev: Option<LayerSubsequences>,
+    layer_nodes: &[LayerNode<'_>],
+    dirty: &[bool],
+    bounds: Rect,
+    cull: Option<Rect>,
+    glyph_clip: Option<Rect>,
+    scale_factor: f32,
+    typeface: &Typeface,
+    frame: &ReplayFrame<'_>,
+    artifact: &PaintArtifact,
+) -> Option<(Picture, Vec<GlyphClipDecision>, LayerSubsequences, bool)> {
+    if layer_nodes.len() < PAINT_SUBSEQ_MIN_NODES {
+        return None;
+    }
+    let is_dirty = |client: usize| dirty.get(client).copied().unwrap_or(true);
+    let first = layer_nodes.iter().position(|node| is_dirty(node.0))?;
+    let last = layer_nodes.iter().rposition(|node| is_dirty(node.0))?;
+    if (last + 1 - first) * 4 > layer_nodes.len() {
+        return None;
+    }
+    let (before, span, after) = (
+        &layer_nodes[..first],
+        &layer_nodes[first..=last],
+        &layer_nodes[last + 1..],
+    );
+    let record = |nodes: &[LayerNode<'_>]| -> Option<(Picture, Vec<GlyphClipDecision>)> {
+        let mut recorder = PictureRecorder::new();
+        let canvas = recorder.begin_recording(bounds, false);
+        let scope = GlyphClipRecordingScope::new(glyph_clip);
+        paint_display_list(
+            canvas,
+            typeface,
+            ReplayFrame {
+                nodes,
+                metrics_font: frame.metrics_font,
+                scroll_info: &[],
+                text_input_values: frame.text_input_values,
+                focused_index: frame.focused_index,
+                background: w3cos_std::color::Color::TRANSPARENT,
+                artifact: Some(artifact),
+                retained: None,
+                compositor_overrides: None,
+                scale_factor,
+            },
+            false,
+        );
+        let decisions = scope.finish();
+        recorder
+            .finish_recording_as_picture(None)
+            .map(|picture| (picture, decisions))
+    };
+    let keys = |nodes: &[LayerNode<'_>]| -> Vec<(usize, [u32; 4])> {
+        nodes
+            .iter()
+            .map(|node| (node.0, layout_rect_bits(&node.1)))
+            .collect()
+    };
+    let (bounds_key, cull_key, clip_key) = (
+        sk_rect_bits(bounds),
+        cull.map(sk_rect_bits),
+        glyph_clip.map(sk_rect_bits),
+    );
+    // The clean recordings hold when the layer records over the same rects,
+    // the clients before the span are the same at the same rects, and the
+    // clients after it are the same, all moved by one offset.
+    let kept = prev.and_then(|prev| {
+        // A layer that grew (its streaming client added a line) still
+        // records every clean client unculled: they all sit within the old
+        // bounds, inside the new ones.
+        let old = prev.bounds.map(f32::from_bits);
+        let grown = bounds.left <= old[0]
+            && bounds.top <= old[1]
+            && bounds.right >= old[2]
+            && bounds.bottom >= old[3];
+        if !grown
+            || prev.cull != cull_key
+            || prev.glyph_clip != clip_key
+            || prev.scale != scale_factor.to_bits()
+            || prev.before.len() != before.len()
+            || prev.after.len() != after.len()
+        {
+            return None;
+        }
+        let before_same = prev
+            .before
+            .iter()
+            .zip(before)
+            .all(|(old, node)| old.0 == node.0 && old.1 == layout_rect_bits(&node.1));
+        if !before_same {
+            return None;
+        }
+        let mut delta: Option<(u32, u32)> = None;
+        for (old, node) in prev.after.iter().zip(after) {
+            if old.0 != node.0
+                || old.1[2] != node.1.width.to_bits()
+                || old.1[3] != node.1.height.to_bits()
+            {
+                return None;
+            }
+            let moved = (
+                (node.1.x - f32::from_bits(old.1[0])).to_bits(),
+                (node.1.y - f32::from_bits(old.1[1])).to_bits(),
+            );
+            match delta {
+                None => delta = Some(moved),
+                Some(seen) if seen == moved => {}
+                Some(_) => return None,
+            }
+            // Exactly where the offset puts it.
+            if (f32::from_bits(old.1[0]) + f32::from_bits(moved.0)).to_bits() != node.1.x.to_bits()
+                || (f32::from_bits(old.1[1]) + f32::from_bits(moved.1)).to_bits()
+                    != node.1.y.to_bits()
+            {
+                return None;
+            }
+        }
+        let (dx, dy) = delta.map_or((0.0, 0.0), |(x, y)| (f32::from_bits(x), f32::from_bits(y)));
+        let offset = (
+            prev.after_offset.0 + dx * scale_factor,
+            prev.after_offset.1 + dy * scale_factor,
+        );
+        Some((prev, offset))
+    });
+    let reused = kept.is_some();
+    let (before_picture, before_decisions, after_picture, after_decisions, after_offset) =
+        match kept {
+            Some((prev, offset)) => (
+                prev.before_picture,
+                prev.before_decisions,
+                prev.after_picture,
+                prev.after_decisions,
+                offset,
+            ),
+            None => {
+                let (bp, bd) = record(before)?;
+                let (ap, ad) = record(after)?;
+                (bp, bd, ap, ad, (0.0, 0.0))
+            }
+        };
+    let (span_picture, span_decisions) = record(span)?;
+    let mut parent = PictureRecorder::new();
+    let canvas = parent.begin_recording(bounds, false);
+    canvas.draw_picture(&before_picture, None, None);
+    canvas.draw_picture(&span_picture, None, None);
+    canvas.save();
+    canvas.translate(after_offset);
+    canvas.draw_picture(&after_picture, None, None);
+    canvas.restore();
+    let picture = parent.finish_recording_as_picture(None)?;
+    let mut decisions =
+        Vec::with_capacity(before_decisions.len() + span_decisions.len() + after_decisions.len());
+    decisions.extend(before_decisions.iter().map(|d| GlyphClipDecision {
+        ink: d.ink,
+        visible: d.visible,
+    }));
+    decisions.extend(span_decisions);
+    decisions.extend(after_decisions.iter().map(|d| GlyphClipDecision {
+        ink: d.ink.with_offset(after_offset),
+        visible: d.visible,
+    }));
+    Some((
+        picture,
+        decisions,
+        LayerSubsequences {
+            bounds: bounds_key,
+            cull: cull_key,
+            glyph_clip: clip_key,
+            scale: scale_factor.to_bits(),
+            before: keys(before),
+            after: keys(after),
+            before_picture,
+            before_decisions,
+            after_picture,
+            after_decisions,
+            after_offset,
+        },
+        reused,
+    ))
+}
+
+fn shift_rect(rect: Option<Rect>, by: (f32, f32)) -> Option<Rect> {
+    rect.map(|rect| rect.with_offset(by))
+}
+
+/// Blink's `CullRect` expansion (`kPixelDistanceToRecord`): a culled layer
+/// records what lies within this distance of the visible rect, so small
+/// scrolls keep the recording.
+const CULL_RECORD_DISTANCE: f32 = 4000.0;
+
+/// Whether a recording culled to `recorded` still holds everything visible
+/// through `visible` (both in layer space).
+fn cull_covers(recorded: Option<Rect>, visible: Option<Rect>) -> bool {
+    match (recorded, visible) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(recorded), Some(visible)) => {
+            visible.is_empty()
+                || (recorded.left <= visible.left
+                    && recorded.top <= visible.top
+                    && recorded.right >= visible.right
+                    && recorded.bottom >= visible.bottom)
+        }
+    }
+}
+
+impl RetainedSkiaCache {
+    pub(crate) fn last_reused(&self) -> (usize, usize) {
+        self.last_reused
+    }
+}
+
+thread_local! {
+    /// Paint clients invalidated since the recordings in the retained cache
+    /// were made (`retained_layers::paint_dirty_clients`), set by the caller
+    /// for the next `replay_frame` only.
+    static PENDING_PAINT_INVALIDATION: RefCell<Option<Vec<bool>>> = const { RefCell::new(None) };
+    /// Retained caches on this thread track which layers may keep their
+    /// recording across a content change (set by the kept headless
+    /// rasterizer).
+    static TRACK_PARTIAL_LAYERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// With the pending invalidation: per client, the offset (CSS px) it
+    /// only moved by (`retained_layers::PaintDiff::moved`).
+    static PENDING_PAINT_MOVED: RefCell<Option<Vec<Option<(f32, f32)>>>> = const { RefCell::new(None) };
+    /// With the pending invalidation: per changed client, a document rect
+    /// covering its old and new paint (`retained_layers::paint_damage`).
+    static PENDING_PAINT_DAMAGE: RefCell<Option<Vec<crate::retained_layers::ClientDamage>>> = const { RefCell::new(None) };
+    /// Skip only (no `W3COS_PAINT_DAMAGE`): the off-surface check measures
+    /// the pending invalidation's damage lazily (`headless::offscreen_damage`).
+    static PENDING_LAZY_DAMAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// (frames composited under damage, of those the ones that differed from
+    /// a full composite in verify mode).
+    static PAINT_DAMAGE_STATS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_DAMAGE_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `W3COS_PAINT_DAMAGE=1`: composite only the damaged part of a frame onto
+/// the previous frame's pixels (cc's partial raster). On by default (`=0` turns it off).
+pub(crate) fn paint_damage_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(enabled) = PAINT_DAMAGE_OVERRIDE.with(std::cell::Cell::get) {
+        return enabled;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        paint_damage_verify()
+            || std::env::var("W3COS_PAINT_DAMAGE")
+                .map_or(true, |value| value != "0" && value != "false")
+    })
+}
+
+/// `W3COS_PAINT_OFFSCREEN_SKIP=1` (also without `W3COS_PAINT_DAMAGE`; the
+/// damage is then computed only for this check): when every
+/// damage rect of a frame lies outside the surface, the kept headless
+/// rasterizer skips re-recording, compositing and reading back that frame,
+/// since its pixels equal the previous frame's (Blink paints and rasters
+/// only within the cull rect / visible tiles). The layer recordings are
+/// marked stale, so the next on-surface change re-records them.
+/// `=verify` renders such frames in full and compares every pixel with the
+/// previous frame. On by default (`=0` turns it off).
+pub(crate) fn paint_offscreen_skip_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_OFFSCREEN_SKIP_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_OFFSCREEN_SKIP").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_OFFSCREEN_SKIP_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// Set by the kept headless rasterizer around its `replay_frame`: the
+    /// canvas keeps the previous frame's pixels and the read-back buffer.
+    static OFFSCREEN_SKIP_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `replay_frame` found only off-surface damage: 1 skipped, 2 verify.
+    static OFFSCREEN_FRAME: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// The device rects `replay_frame` placed for this frame's damage list
+    /// (its address and length), for the composite to reuse.
+    static PLACED_DAMAGE: RefCell<Option<(usize, usize, Option<Vec<skia_safe::IRect>>)>> =
+        const { RefCell::new(None) };
+    /// (frames skipped, frames verified, verified frames that differed).
+    static PAINT_OFFSCREEN_SKIP_STATS: std::cell::Cell<(u32, u32, u32)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// `W3COS_PAINT_DAMAGE_EARLY_OUT=1` (with `W3COS_PAINT_DAMAGE`, without the
+/// blit): the damage is measured in `replay_frame` where the layers place
+/// it, and the walk stops once a lower bound on its on-surface area
+/// (`TileCoverage`) passes the share where the composite goes full anyway,
+/// so a mostly damaged frame does not pay for all of its damage.
+/// `=verify` also measures the whole damage of every stopped frame and
+/// checks it is past that share. On by default (`=0` turns it off).
+pub(crate) fn paint_damage_early_out_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_DAMAGE_EARLY_OUT_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_PAINT_DAMAGE_EARLY_OUT")
+            .ok()
+            .as_deref()
+        {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        }
+    })
+}
+
+/// The early-out applies: the blit plans moves, so its damage may stay
+/// useful however much of the frame it covers.
+pub(crate) fn paint_damage_early_out_active() -> bool {
+    paint_damage_early_out_mode() != 0
+        && paint_damage_enabled()
+        && crate::retained_layers::paint_damage_blit_mode() == 0
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_DAMAGE_EARLY_OUT_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (frames the early-out stopped, of those the ones whose whole damage
+    /// was not past the share in verify mode).
+    static PAINT_DAMAGE_EARLY_OUT_STATS: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[allow(dead_code)]
+pub(crate) fn paint_damage_early_out_stats() -> (u32, u32) {
+    PAINT_DAMAGE_EARLY_OUT_STATS.with(std::cell::Cell::get)
+}
+
+#[allow(dead_code)]
+pub(crate) fn paint_offscreen_skip_stats() -> (u32, u32, u32) {
+    PAINT_OFFSCREEN_SKIP_STATS.with(std::cell::Cell::get)
+}
+
+/// `W3COS_PAINT_DAMAGE_VERIFY=1`: also composite every damaged frame in
+/// full off-screen and compare every pixel.
+fn paint_damage_verify() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var("W3COS_PAINT_DAMAGE_VERIFY").is_ok_and(|value| value == "1"))
+}
+
+pub(crate) fn note_unbounded_damage() {
+    if paint_damage_verify() {
+        eprintln!("[paint-damage-verify] full: a change has no bounded damage");
+    }
+}
+
+pub(crate) fn set_pending_lazy_damage(lazy: bool) {
+    PENDING_LAZY_DAMAGE.with(|slot| slot.set(lazy));
+}
+
+pub(crate) fn set_pending_paint_damage(damage: Option<Vec<crate::retained_layers::ClientDamage>>) {
+    PENDING_PAINT_DAMAGE.with(|slot| *slot.borrow_mut() = damage);
+}
+
+/// (frames composited under damage, of those differing from a full
+/// composite in verify mode) since the thread started.
+#[allow(dead_code)]
+pub(crate) fn paint_damage_stats() -> (u32, u32) {
+    PAINT_DAMAGE_STATS.with(std::cell::Cell::get)
+}
+
+pub(crate) fn set_pending_paint_moved(moved: Option<Vec<Option<(f32, f32)>>>) {
+    PENDING_PAINT_MOVED.with(|slot| *slot.borrow_mut() = moved);
+}
+
+pub(crate) fn has_pending_paint_invalidation() -> bool {
+    PENDING_PAINT_INVALIDATION.with(|slot| slot.borrow().is_some())
+}
+
+pub(crate) fn set_track_partial_layers(track: bool) {
+    TRACK_PARTIAL_LAYERS.with(|cell| cell.set(track));
+}
+
+/// Hand the next `replay_frame` the clients whose paint changed since the
+/// cache's recordings; `None` re-records every layer whose content changed.
+pub(crate) fn set_pending_paint_invalidation(dirty: Option<Vec<bool>>) {
+    PENDING_PAINT_MOVED.with(|slot| slot.borrow_mut().take());
+    PENDING_PAINT_DAMAGE.with(|slot| slot.borrow_mut().take());
+    PENDING_LAZY_DAMAGE.with(|slot| slot.set(false));
+    PENDING_PAINT_INVALIDATION.with(|slot| *slot.borrow_mut() = dirty);
 }
 
 #[derive(Clone)]
@@ -691,6 +1206,536 @@ impl Drop for GlyphClipRecordingScope {
     }
 }
 
+/// `W3COS_NODE_PAINT_REUSE=1` (default off): a re-recorded layer replays a
+/// text client's cached drawing when the paint diff found the client neither
+/// changed nor moved since it was recorded, as Blink's `PaintController`
+/// reuses a `DisplayItemClient`'s cached display items when the client is
+/// not invalidated. The drawing is a sub-picture recorded under the layer
+/// canvas's matrix and device clip, so every query the paint code makes
+/// (matrix, local / device clip bounds, glyph clip culling) sees the same
+/// state; reuse also requires those, every non-local paint input (line box,
+/// decorations, shaped glyphs, inline background membership, the face and
+/// the font registry revision) and the layer's glyph clip to be unchanged.
+/// `=verify` records anyway and compares the serialized pictures.
+pub(crate) fn node_paint_reuse_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = NODE_PAINT_REUSE_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_NODE_PAINT_REUSE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static NODE_PAINT_REUSE_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+const IDENTITY_M44_BITS: [u32; 16] = {
+    let mut bits = [0u32; 16];
+    let one = 1.0f32.to_bits();
+    bits[0] = one;
+    bits[5] = one;
+    bits[10] = one;
+    bits[15] = one;
+    bits
+};
+
+/// Client, column fragment, layer.
+type NodePictureId = (usize, u32, usize);
+
+/// What a client's drawing reads besides its own (diffed) paint inputs.
+struct NodePaintProbe<'a, 'b> {
+    matrix: [u32; 16],
+    device_clip: skia_safe::IRect,
+    glyph_clip: Option<[u32; 4]>,
+    face_id: skia_safe::typeface::TypefaceId,
+    revision: u64,
+    rect: LayoutRect,
+    clips: &'a [LayoutRect],
+    scroll_clip: Option<LayoutRect>,
+    kind: &'a ComponentKind,
+    line_context: Option<crate::paint_artifact::InlineLineContext>,
+    decoration_line_box: Option<LayoutRect>,
+    leading: bool,
+    has_content: bool,
+    extra: &'a [(LayoutRect, String)],
+    fragment: Option<&'a std::rc::Rc<crate::inline_shaping::Fragment>>,
+    decorations: &'a [crate::paint_artifact::AppliedTextDecoration<'b>],
+    terminal: Option<LayoutRect>,
+    multisample: bool,
+    focused: bool,
+    grouped: bool,
+    bake: bool,
+}
+
+impl NodePaintProbe<'_, '_> {
+    fn to_owned(&self) -> NodePaintInputs {
+        NodePaintInputs {
+            matrix: self.matrix,
+            device_clip: self.device_clip,
+            glyph_clip: self.glyph_clip,
+            face_id: self.face_id,
+            revision: self.revision,
+            rect: self.rect,
+            clips: self.clips.to_vec(),
+            scroll_clip: self.scroll_clip,
+            kind: self.kind.clone(),
+            line_context: self.line_context,
+            decoration_line_box: self.decoration_line_box,
+            leading: self.leading,
+            has_content: self.has_content,
+            extra: self.extra.to_vec(),
+            fragment: self.fragment.cloned(),
+            decorations: self
+                .decorations
+                .iter()
+                .map(|decoration| {
+                    (
+                        decoration.style.as_ref().clone(),
+                        decoration.baseline_shift.to_bits(),
+                    )
+                })
+                .collect(),
+            terminal: self.terminal,
+            multisample: self.multisample,
+            focused: self.focused,
+            grouped: self.grouped,
+            bake: self.bake,
+        }
+    }
+}
+
+struct NodePaintInputs {
+    matrix: [u32; 16],
+    device_clip: skia_safe::IRect,
+    glyph_clip: Option<[u32; 4]>,
+    face_id: skia_safe::typeface::TypefaceId,
+    revision: u64,
+    rect: LayoutRect,
+    clips: Vec<LayoutRect>,
+    scroll_clip: Option<LayoutRect>,
+    kind: ComponentKind,
+    line_context: Option<crate::paint_artifact::InlineLineContext>,
+    decoration_line_box: Option<LayoutRect>,
+    leading: bool,
+    has_content: bool,
+    extra: Vec<(LayoutRect, String)>,
+    fragment: Option<std::rc::Rc<crate::inline_shaping::Fragment>>,
+    decorations: Vec<(Style, u32)>,
+    terminal: Option<LayoutRect>,
+    multisample: bool,
+    focused: bool,
+    grouped: bool,
+    bake: bool,
+}
+
+fn rect_bits(rect: LayoutRect) -> [u32; 4] {
+    [
+        rect.x.to_bits(),
+        rect.y.to_bits(),
+        rect.width.to_bits(),
+        rect.height.to_bits(),
+    ]
+}
+
+impl NodePaintInputs {
+    fn same(&self, other: &NodePaintProbe<'_, '_>) -> bool {
+        self.matrix == other.matrix
+            && self.glyph_clip == other.glyph_clip
+            && self.face_id == other.face_id
+            && self.revision == other.revision
+            && rect_bits(self.rect) == rect_bits(other.rect)
+            && self.scroll_clip.map(rect_bits) == other.scroll_clip.map(rect_bits)
+            && self.clips.len() == other.clips.len()
+            && self
+                .clips
+                .iter()
+                .zip(other.clips)
+                .all(|(a, b)| rect_bits(*a) == rect_bits(*b))
+            && self.leading == other.leading
+            && self.has_content == other.has_content
+            && self.multisample == other.multisample
+            && self.focused == other.focused
+            && self.grouped == other.grouped
+            && self.bake == other.bake
+            && self.kind == *other.kind
+            && self.line_context == other.line_context
+            && self.decoration_line_box.map(rect_bits) == other.decoration_line_box.map(rect_bits)
+            && self.terminal.map(rect_bits) == other.terminal.map(rect_bits)
+            && self.extra.len() == other.extra.len()
+            && self
+                .extra
+                .iter()
+                .zip(other.extra)
+                .all(|(a, b)| rect_bits(a.0) == rect_bits(b.0) && a.1 == b.1)
+            && match (&self.fragment, other.fragment) {
+                (None, None) => true,
+                (Some(a), Some(b)) => {
+                    std::rc::Rc::ptr_eq(a, b) || crate::inline_shaping::same_fragment(a, b)
+                }
+                _ => false,
+            }
+            && self.decorations.len() == other.decorations.len()
+            && self
+                .decorations
+                .iter()
+                .zip(other.decorations)
+                .all(|(a, b)| a.1 == b.baseline_shift.to_bits() && a.0 == *b.style)
+    }
+}
+
+struct NodePicture {
+    inputs: NodePaintInputs,
+    picture: Picture,
+    decisions: Vec<GlyphClipDecision>,
+    /// Device rects the drawing tested against the clip.
+    clip_reads: Vec<Rect>,
+    /// The canvas size, when the drawing read it.
+    size_read: Option<(i32, i32)>,
+}
+
+impl NodePicture {
+    /// The drawing's clip tests and canvas size read come out the same on
+    /// `canvas`: the old and new (pixel-rect) clips agree on every tested
+    /// rect.
+    fn reads_match(&self, canvas: &Canvas, clip: skia_safe::IRect) -> bool {
+        let part = |rect: Rect, clip: skia_safe::IRect| {
+            let mut rect = rect;
+            rect.intersect(Rect::from(clip)).then(|| {
+                [
+                    rect.left.to_bits(),
+                    rect.top.to_bits(),
+                    rect.right.to_bits(),
+                    rect.bottom.to_bits(),
+                ]
+            })
+        };
+        let old = self.inputs.device_clip;
+        (old == clip
+            || self
+                .clip_reads
+                .iter()
+                .all(|&rect| part(rect, old) == part(rect, clip)))
+            && self.size_read.is_none_or(|size| {
+                let info = canvas.image_info();
+                size == (info.width(), info.height())
+            })
+    }
+}
+
+/// While a client's drawing records into its sub-picture: the layer
+/// canvas state the paint code may read, and what it read.
+struct NodePaintReads {
+    recording: *const Canvas,
+    size: (i32, i32),
+    clip_reads: Vec<Rect>,
+    size_read: bool,
+    /// A read the cached drawing cannot be validated against.
+    opaque: bool,
+}
+
+thread_local! {
+    static NODE_PAINT_READS: RefCell<Option<NodePaintReads>> = const { RefCell::new(None) };
+}
+
+/// The paint code tests `device_rect` (`None`: the whole clip) against
+/// `canvas`'s clip.
+pub(crate) fn note_clip_read(canvas: &Canvas, device_rect: Option<Rect>) {
+    NODE_PAINT_READS.with(|reads| {
+        if let Some(reads) = reads.borrow_mut().as_mut()
+            && std::ptr::eq(reads.recording, canvas)
+        {
+            match device_rect {
+                // Exact only while the clip stays one pixel rect.
+                Some(rect) if canvas.is_clip_rect() => reads.clip_reads.push(rect),
+                _ => reads.opaque = true,
+            }
+        }
+    });
+}
+
+/// `canvas`'s size as the layer canvas a client's sub-picture stands in
+/// for reports it.
+fn paint_canvas_size(canvas: &Canvas) -> (i32, i32) {
+    let real = NODE_PAINT_READS.with(|reads| {
+        let mut reads = reads.borrow_mut();
+        let reads = reads
+            .as_mut()
+            .filter(|reads| std::ptr::eq(reads.recording, canvas))?;
+        reads.size_read = true;
+        Some(reads.size)
+    });
+    real.unwrap_or_else(|| {
+        let info = canvas.image_info();
+        (info.width(), info.height())
+    })
+}
+
+/// Per retained cache: each recorded text client's last drawing.
+#[derive(Default)]
+pub(crate) struct NodePictures {
+    entries: w3cos_std::fxhash::FxHashMap<NodePictureId, NodePicture>,
+    /// Clients painted once while clean: the next clean paint records
+    /// their drawing. A client that changes or moves every frame (the
+    /// boxes below a growing message) never pays for a sub-picture.
+    seen: std::collections::HashSet<NodePictureId, w3cos_std::fxhash::FxBuildHasher>,
+}
+
+impl NodePictures {
+    /// Drop the drawings of clients the paint diff changed or moved; with
+    /// no diff (structure change, first frame) drop all.
+    fn retain_clean(&mut self, dirty: Option<&[bool]>, moved: Option<&[Option<(f32, f32)>]>) {
+        let Some(dirty) = dirty else {
+            self.clear();
+            return;
+        };
+        let clean = |client: usize| {
+            !dirty.get(client).copied().unwrap_or(true)
+                && moved
+                    .and_then(|moved| moved.get(client).copied().flatten())
+                    .is_none()
+        };
+        self.entries.retain(|&(client, _, _), _| clean(client));
+        self.seen.retain(|&(client, _, _)| clean(client));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.seen.clear();
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.seen.is_empty()
+    }
+}
+
+struct NodePaintScope {
+    layer: usize,
+    pictures: NodePictures,
+}
+
+thread_local! {
+    /// Set while a retained cache re-records one layer.
+    static NODE_PAINT_SCOPE: RefCell<Option<NodePaintScope>> = const { RefCell::new(None) };
+    /// (reused, recorded, verify mismatches).
+    static NODE_PAINT_STATS: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) };
+}
+
+/// `W3COS_NODE_PAINT_REUSE_STATS=1`: print the running counts per frame.
+fn node_paint_stats_trace() -> bool {
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TRACE.get_or_init(|| std::env::var_os("W3COS_NODE_PAINT_REUSE_STATS").is_some())
+}
+
+#[cfg(test)]
+pub(crate) fn node_paint_stats() -> (u64, u64, u64) {
+    NODE_PAINT_STATS.with(Cell::get)
+}
+
+fn node_paint_scope_layer() -> Option<usize> {
+    NODE_PAINT_SCOPE.with(|scope| scope.borrow().as_ref().map(|scope| scope.layer))
+}
+
+fn glyph_clip_recording_clip() -> Option<[u32; 4]> {
+    GLYPH_CLIP_RECORDING.with(|recording| {
+        recording.borrow().as_ref().and_then(|recording| {
+            recording.clip.map(|clip| {
+                [
+                    clip.left.to_bits(),
+                    clip.top.to_bits(),
+                    clip.right.to_bits(),
+                    clip.bottom.to_bits(),
+                ]
+            })
+        })
+    })
+}
+
+fn glyph_clip_decisions_len() -> usize {
+    GLYPH_CLIP_RECORDING.with(|recording| {
+        recording
+            .borrow()
+            .as_ref()
+            .map_or(0, |recording| recording.decisions.len())
+    })
+}
+
+/// A picture's serialized form without its header (`SkPictInfo`: magic,
+/// version, cull rect). The cull rect is the clip the drawing was recorded
+/// under, which may differ when the drawing's clip reads agree; playback
+/// does not use it.
+fn picture_ops_bytes(picture: &Picture) -> Vec<u8> {
+    let data = picture.serialize();
+    let bytes = data.as_bytes();
+    const HEADER: usize = 8 + 4 + 16;
+    if bytes.len() >= HEADER && &bytes[..8] == b"skiapict" {
+        bytes[HEADER..].to_vec()
+    } else {
+        bytes.to_vec()
+    }
+}
+
+/// Paint one text client through its cached drawing (see
+/// [`node_paint_reuse_mode`]).
+fn paint_node_reusing<'a, 'b: 'a>(
+    canvas: &Canvas,
+    id: NodePictureId,
+    inputs: impl FnOnce(&Canvas) -> Option<NodePaintProbe<'a, 'b>>,
+    paint: impl Fn(&Canvas),
+) {
+    let mode = node_paint_reuse_mode();
+    let paint_direct = |paint: &dyn Fn(&Canvas)| {
+        let save = canvas.save();
+        paint(canvas);
+        canvas.restore_to_count(save);
+    };
+    // A client seen for the first time while clean paints directly; only
+    // its next clean paint records (no inputs read before then).
+    if mode == 1
+        && NODE_PAINT_SCOPE.with(|scope| {
+            scope.borrow_mut().as_mut().is_some_and(|scope| {
+                !scope.pictures.entries.contains_key(&id) && scope.pictures.seen.insert(id)
+            })
+        })
+    {
+        paint_direct(&paint);
+        return;
+    }
+    let Some(inputs) = inputs(canvas) else {
+        paint_direct(&paint);
+        return;
+    };
+    let cached = NODE_PAINT_SCOPE.with(|scope| {
+        scope.borrow().as_ref().and_then(|scope| {
+            scope
+                .pictures
+                .entries
+                .get(&id)
+                .filter(|entry| {
+                    entry.inputs.same(&inputs) && entry.reads_match(canvas, inputs.device_clip)
+                })
+                .map(|entry| (entry.picture.clone(), entry.decisions.clone()))
+        })
+    });
+    // The sub-picture sets the absolute matrix; play its ops into the
+    // layer recording (no nested picture to raster).
+    // Under the identity matrix (the common case in a layer recording) the
+    // sub-picture records no matrix and plays back as is.
+    let identity = inputs.matrix == IDENTITY_M44_BITS;
+    let replay = |picture: &Picture| {
+        if identity {
+            picture.playback(canvas);
+        } else {
+            canvas.save();
+            canvas.reset_matrix();
+            picture.playback(canvas);
+            canvas.restore();
+        }
+    };
+    if mode == 1
+        && let Some((picture, decisions)) = &cached
+    {
+        replay(picture);
+        GLYPH_CLIP_RECORDING.with(|recording| {
+            if let Some(recording) = recording.borrow_mut().as_mut() {
+                recording.decisions.extend(decisions.iter().cloned());
+            }
+        });
+        NODE_PAINT_STATS.with(|stats| {
+            let (reused, recorded, mismatched) = stats.get();
+            stats.set((reused + 1, recorded, mismatched));
+        });
+        return;
+    }
+    let device = inputs.device_clip;
+    let owned_inputs = inputs.to_owned();
+    let mut recorder = PictureRecorder::new();
+    let recording = recorder.begin_recording(Rect::from(device), false);
+    if !identity {
+        recording.set_matrix(&canvas.local_to_device());
+    }
+    let first_decision = glyph_clip_decisions_len();
+    let size = canvas.image_info();
+    NODE_PAINT_READS.with(|reads| {
+        *reads.borrow_mut() = Some(NodePaintReads {
+            recording: std::ptr::from_ref(recording),
+            size: (size.width(), size.height()),
+            clip_reads: Vec::new(),
+            size_read: false,
+            opaque: false,
+        });
+    });
+    paint(recording);
+    let reads = NODE_PAINT_READS
+        .with(|reads| reads.borrow_mut().take())
+        .expect("node paint reads");
+    let decisions = GLYPH_CLIP_RECORDING.with(|recording| {
+        recording
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |recording| {
+                recording.decisions[first_decision.min(recording.decisions.len())..].to_vec()
+            })
+    });
+    let Some(picture) = recorder.finish_recording_as_picture(None) else {
+        return;
+    };
+    let mut mismatch = false;
+    if let Some((cached, cached_decisions)) = &cached {
+        w3cos_dom::verify_hit!("W3COS_NODE_PAINT_REUSE");
+        mismatch = picture_ops_bytes(cached) != picture_ops_bytes(&picture)
+            || cached_decisions.len() != decisions.len()
+            || cached_decisions
+                .iter()
+                .zip(&decisions)
+                .any(|(a, b)| a.visible != b.visible || a.ink != b.ink);
+        if mismatch {
+            eprintln!("[node-paint-reuse-verify] mismatch: client {}", id.0);
+        }
+    }
+    replay(&picture);
+    NODE_PAINT_STATS.with(|stats| {
+        let (reused, recorded, mismatched) = stats.get();
+        let next = (
+            reused + u64::from(cached.is_some()),
+            recorded + 1,
+            mismatched + u64::from(mismatch),
+        );
+        stats.set(next);
+        if mode == 2 && next.1 % 4096 == 0 {
+            eprintln!(
+                "[node-paint-reuse] verify: {} recorded, {} reusable, {} mismatched",
+                next.1, next.0, next.2
+            );
+        }
+    });
+    NODE_PAINT_SCOPE.with(|scope| {
+        if let Some(scope) = scope.borrow_mut().as_mut() {
+            if reads.opaque {
+                scope.pictures.entries.remove(&id);
+                return;
+            }
+            scope.pictures.entries.insert(
+                id,
+                NodePicture {
+                    inputs: owned_inputs,
+                    picture,
+                    decisions,
+                    clip_reads: reads.clip_reads,
+                    size_read: reads.size_read.then_some(reads.size),
+                },
+            );
+        }
+    });
+}
+
 fn glyph_ink_visible(ink: Rect, clip: Option<Rect>) -> bool {
     clip.is_none_or(|clip| {
         !clip.is_empty()
@@ -699,6 +1744,399 @@ fn glyph_ink_visible(ink: Rect, clip: Option<Rect>) -> bool {
             && ink.top < clip.bottom
             && ink.bottom > clip.top
     })
+}
+
+fn union_cull_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    LayoutRect {
+        x,
+        y,
+        width: (a.x + a.width).max(b.x + b.width) - x,
+        height: (a.y + a.height).max(b.y + b.height) - y,
+    }
+}
+
+/// Per frame: each client's cull extent, the paint extent of its nearest
+/// non-inline ancestor-or-self together with every inline descendant that
+/// maps to it (their rects and display item visual rects), so a block's
+/// inline content is kept or culled together, including text that
+/// overflows the block. Inline painting reads across a block's fragments
+/// (shaping, bidi runs, inline backgrounds), and Blink culls display items
+/// by visual rect the same way.
+struct CullIndex<'a> {
+    artifact: &'a PaintArtifact,
+    /// Per node its cull key, per key its extent (built on first use).
+    extents: Option<CullExtents>,
+    /// `W3COS_PAINT_CULL_FRAME_EXTENTS`: per key the extent of this frame's
+    /// boxes only (see `frame_extents`), when built.
+    frame: Option<w3cos_std::fxhash::FxHashMap<u32, LayoutRect>>,
+}
+
+/// `CullIndex` output: per node its cull key, per key its extent.
+#[derive(Default)]
+struct CullExtents {
+    key_of: Vec<u32>,
+    key_extent: Vec<Option<LayoutRect>>,
+}
+
+/// Last frame's `CullExtents` and the serial of the artifact they were
+/// built from (`W3COS_CULL_INCREMENTAL`).
+struct CullMemo {
+    serial: u64,
+    extents: CullExtents,
+}
+
+thread_local! {
+    static CULL_MEMO: RefCell<Option<CullMemo>> = const { RefCell::new(None) };
+    static CULL_INCREMENTAL_MISMATCHES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// `W3COS_CULL_INCREMENTAL` (on by default; `=0` turns it off): update
+/// last frame's cull extents for the nodes the artifact did not copy as
+/// aligned runs, instead of rebuilding them for the whole document every
+/// frame (Blink keeps cached subsequences' visual rects the same way).
+/// `=verify` also builds in full and compares. Last-message stream frame
+/// -5.7% (15/16 rounds) and -3.3% (12/16) wall, on-screen frame -0.1% and
+/// -2.0% (9/16 each).
+fn cull_incremental_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = CULL_INCREMENTAL_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_CULL_INCREMENTAL").as_deref() {
+            Ok("0") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static CULL_INCREMENTAL_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_PAINT_CULL_FRAME_EXTENTS` (on by default, `=0` turns it off): the record cull
+/// builds its per-key extents from the boxes this frame replays and the
+/// display items (`CullIndex::frame_extents`) rather than every box of the
+/// document; with `W3COS_PAINT_SKIP_CULLED_NODES` the far boxes the band
+/// dropped are not visited each frame. `=verify` also builds the full
+/// extents and compares every lookup.
+fn cull_frame_extents_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = CULL_FRAME_EXTENTS_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_CULL_FRAME_EXTENTS").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static CULL_FRAME_EXTENTS_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static CULL_FRAME_EXTENTS_MISMATCHES: Cell<usize> = const { Cell::new(0) };
+}
+
+impl Drop for CullIndex<'_> {
+    fn drop(&mut self) {
+        if cull_incremental_mode() != 0 {
+            let memo = self.extents.take().map(|extents| CullMemo {
+                serial: self.artifact.serial(),
+                extents,
+            });
+            CULL_MEMO.with(|slot| *slot.borrow_mut() = memo);
+        }
+    }
+}
+
+impl<'a> CullIndex<'a> {
+    fn new(artifact: &'a PaintArtifact) -> Self {
+        Self {
+            artifact,
+            extents: None,
+            frame: None,
+        }
+    }
+
+    /// The nearest non-inline ancestor-or-self of `index` (as `key_for`,
+    /// walking parents instead of reading earlier keys).
+    #[inline]
+    fn key_walk(nodes: &[crate::paint_artifact::PaintNode], index: usize) -> u32 {
+        let mut key = index;
+        while Self::is_inline(nodes, key) {
+            match nodes[key].parent {
+                Some(parent) if parent < nodes.len() => key = parent,
+                _ => break,
+            }
+        }
+        key as u32
+    }
+
+    /// `W3COS_PAINT_CULL_FRAME_EXTENTS`: the per-key extents from the boxes
+    /// this frame replays (`frame_nodes`) and every display item, instead of
+    /// every box of the document. A box the paint cull band dropped is not
+    /// replayed and has no display items: it lies past the band and so past
+    /// the record cull distance, and Blink does not visit it either.
+    fn frame_extents(&mut self, frame_nodes: &[(usize, LayoutRect, &ComponentKind, &Style)]) {
+        let artifact = self.artifact;
+        let nodes = &artifact.nodes;
+        let mut map = w3cos_std::fxhash::FxHashMap::<u32, LayoutRect>::default();
+        map.reserve(frame_nodes.len());
+        let mut add = |index: usize, rect: LayoutRect| {
+            if index < nodes.len() {
+                map.entry(Self::key_walk(nodes, index))
+                    .and_modify(|extent| *extent = union_cull_rect(*extent, rect))
+                    .or_insert(rect);
+            }
+        };
+        for &(index, _, _, _) in frame_nodes {
+            if let Some(Some(rect)) = artifact.rect_by_index.get(index) {
+                add(index, *rect);
+            }
+        }
+        for item in &artifact.display_items {
+            add(item.client_index, item.visual_rect);
+        }
+        self.frame = Some(map);
+    }
+
+    #[inline]
+    fn is_inline(nodes: &[crate::paint_artifact::PaintNode], index: usize) -> bool {
+        let node = &nodes[index];
+        matches!(
+            node.style.display,
+            Display::Inline | Display::InlineBlock | Display::InlineFlex | Display::Contents
+        ) || matches!(node.kind, ComponentKind::Text { .. })
+    }
+
+    /// The nearest non-inline ancestor-or-self of `index`, given the keys
+    /// of every node before it.
+    #[inline]
+    fn key_for(nodes: &[crate::paint_artifact::PaintNode], key_of: &[u32], index: usize) -> u32 {
+        let mut key = index;
+        while Self::is_inline(nodes, key) {
+            match nodes[key].parent {
+                Some(parent) if parent < index => {
+                    key = key_of[parent] as usize;
+                    break;
+                }
+                Some(parent) if parent < nodes.len() => key = parent,
+                _ => break,
+            }
+        }
+        key as u32
+    }
+
+    fn build(artifact: &PaintArtifact) -> CullExtents {
+        let nodes = &artifact.nodes;
+        // Cull key per node: the nearest non-inline ancestor-or-self.
+        let mut key_of: Vec<u32> = vec![0; nodes.len()];
+        for index in 0..nodes.len() {
+            key_of[index] = Self::key_for(nodes, &key_of, index);
+        }
+        let mut key_extent: Vec<Option<LayoutRect>> = vec![None; nodes.len()];
+        let mut add = |index: usize, rect: LayoutRect| {
+            if let Some(&key) = key_of.get(index) {
+                let slot = &mut key_extent[key as usize];
+                *slot = Some(slot.map_or(rect, |extent| union_cull_rect(extent, rect)));
+            }
+        };
+        for (index, rect) in artifact.rect_by_index.iter().enumerate() {
+            if let Some(rect) = rect {
+                add(index, *rect);
+            }
+        }
+        for item in &artifact.display_items {
+            add(item.client_index, item.visual_rect);
+        }
+        CullExtents { key_of, key_extent }
+    }
+
+    /// `build` from last frame's output: nodes in the aligned runs the
+    /// artifact copied keep their rects, items, inputs and ancestors, so
+    /// their keys stand; only keys with a contributor outside the runs (in
+    /// either frame) are rebuilt.
+    fn build_incremental(
+        artifact: &PaintArtifact,
+        memo: CullMemo,
+    ) -> Result<CullExtents, CullMemo> {
+        let nodes = &artifact.nodes;
+        let len = nodes.len();
+        let runs = match artifact.append_runs_since(memo.serial) {
+            Some(runs) if memo.extents.key_of.len() == len => runs,
+            _ => return Err(memo),
+        };
+        let CullExtents {
+            mut key_of,
+            mut key_extent,
+        } = memo.extents;
+        let mut dirty = vec![false; len];
+        let mut gap_start = 0usize;
+        let mut gaps: Vec<(usize, usize)> = Vec::with_capacity(runs.len() + 1);
+        for run in runs {
+            let (start, end) = (run[0] as usize, (run[1] as usize).min(len));
+            if start < gap_start || start > len {
+                return Ok(Self::build(artifact));
+            }
+            if start > gap_start {
+                gaps.push((gap_start, start));
+            }
+            gap_start = end;
+        }
+        if gap_start < len {
+            gaps.push((gap_start, len));
+        }
+        let mut any_dirty = false;
+        for &(start, end) in &gaps {
+            for index in start..end {
+                let old = key_of[index];
+                let key = Self::key_for(nodes, &key_of, index);
+                key_of[index] = key;
+                dirty[old as usize] = true;
+                dirty[key as usize] = true;
+                any_dirty = true;
+            }
+        }
+        if any_dirty {
+            for (key, extent) in key_extent.iter_mut().enumerate() {
+                if dirty[key] {
+                    *extent = None;
+                }
+            }
+            let mut add = |index: usize, rect: LayoutRect| {
+                if let Some(&key) = key_of.get(index)
+                    && dirty[key as usize]
+                {
+                    let slot = &mut key_extent[key as usize];
+                    *slot = Some(slot.map_or(rect, |extent| union_cull_rect(extent, rect)));
+                }
+            };
+            for (index, rect) in artifact.rect_by_index.iter().enumerate() {
+                if let Some(rect) = rect {
+                    add(index, *rect);
+                }
+            }
+            for item in &artifact.display_items {
+                add(item.client_index, item.visual_rect);
+            }
+        }
+        Ok(CullExtents { key_of, key_extent })
+    }
+
+    fn build_for_frame(artifact: &PaintArtifact) -> CullExtents {
+        let mode = cull_incremental_mode();
+        if mode == 0 {
+            return Self::build(artifact);
+        }
+        let memo = CULL_MEMO.with(|memo| memo.borrow_mut().take());
+        let extents = match memo {
+            Some(memo) => {
+                Self::build_incremental(artifact, memo).unwrap_or_else(|_| Self::build(artifact))
+            }
+            None => Self::build(artifact),
+        };
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_CULL_INCREMENTAL");
+            let full = Self::build(artifact);
+            let lookup = |e: &CullExtents, i: usize| e.key_extent[e.key_of[i] as usize];
+            let bad = (0..artifact.nodes.len())
+                .filter(|&i| lookup(&extents, i) != lookup(&full, i))
+                .count();
+            if bad > 0 {
+                eprintln!("[cull-incremental-verify] mismatch: {bad} nodes' extents differ");
+                CULL_INCREMENTAL_MISMATCHES.with(|count| count.set(count.get() + bad));
+                return full;
+            }
+        }
+        extents
+    }
+
+    fn extent(&mut self, index: usize) -> Option<LayoutRect> {
+        let artifact = self.artifact;
+        if let Some(frame) = &self.frame {
+            let fast = (index < artifact.nodes.len())
+                .then(|| frame.get(&Self::key_walk(&artifact.nodes, index)).copied())
+                .flatten();
+            if cull_frame_extents_mode() == 2 {
+                w3cos_dom::verify_hit!("W3COS_PAINT_CULL_FRAME_EXTENTS");
+                let extents = self
+                    .extents
+                    .get_or_insert_with(|| Self::build_for_frame(artifact));
+                let full = extents
+                    .key_of
+                    .get(index)
+                    .and_then(|&key| extents.key_extent[key as usize]);
+                if full != fast {
+                    eprintln!(
+                        "[cull-frame-extents-verify] mismatch: node {index} frame {fast:?} full {full:?}"
+                    );
+                    CULL_FRAME_EXTENTS_MISMATCHES.with(|count| count.set(count.get() + 1));
+                }
+            }
+            return fast;
+        }
+        let extents = self
+            .extents
+            .get_or_insert_with(|| Self::build_for_frame(artifact));
+        let key = *extents.key_of.get(index)?;
+        extents.key_extent[key as usize]
+    }
+
+    /// Drop the layer's nodes outside the visible rect expanded by
+    /// `CULL_RECORD_DISTANCE`, and return that layer-space rect (`None`
+    /// when the layer cannot be culled and records every node).
+    fn cull_layer<'n>(
+        &mut self,
+        nodes: &mut Vec<(usize, LayoutRect, &'n ComponentKind, &'n Style)>,
+        visible: Option<Rect>,
+        scale: f32,
+    ) -> Option<Rect> {
+        let visible = visible?;
+        let distance = CULL_RECORD_DISTANCE * scale;
+        let cull = if visible.is_empty() {
+            // Nothing of the layer is visible: record nothing until it is.
+            Rect::default()
+        } else {
+            Rect::new(
+                visible.left - distance,
+                visible.top - distance,
+                visible.right + distance,
+                visible.bottom + distance,
+            )
+        };
+        nodes.retain(|&(index, rect, _, _)| {
+            let extent = self
+                .extent(index)
+                .map_or(rect, |extent| union_cull_rect(extent, rect));
+            let extent = Rect::new(
+                extent.x * scale,
+                extent.y * scale,
+                (extent.x + extent.width) * scale,
+                (extent.y + extent.height) * scale,
+            );
+            // Keep anything that is not a plain finite box. Edges count, so a
+            // zero-width box still intersects.
+            !extent.is_finite()
+                || (!cull.is_empty()
+                    && extent.left <= cull.right
+                    && extent.right >= cull.left
+                    && extent.top <= cull.bottom
+                    && extent.bottom >= cull.top)
+        });
+        Some(cull)
+    }
 }
 
 fn glyph_clip_decisions_match(decisions: &[GlyphClipDecision], clip: Option<Rect>) -> bool {
@@ -710,6 +2148,8 @@ fn glyph_clip_decisions_match(decisions: &[GlyphClipDecision], clip: Option<Rect
 impl RetainedSkiaCache {
     pub fn invalidate_recordings(&mut self) {
         self.tree.invalidate_recordings();
+        self.node_pictures.clear();
+        self.subsequences.clear();
     }
 
     #[cfg(test)]
@@ -744,7 +2184,9 @@ impl SkiaRasterizer {
     }
 
     pub fn new_host() -> Option<Self> {
-        let typeface = host_typeface()?;
+        // One host face per thread: a face's unique id keys the shape
+        // cache, so a fresh instance per headless frame reshaped every run.
+        let typeface = HOST_TYPEFACE.with(Clone::clone)?;
         Some(Self {
             surface: None,
             size: (0, 0),
@@ -756,6 +2198,18 @@ impl SkiaRasterizer {
 
     pub fn invalidate_recordings(&mut self) {
         self.retained.invalidate_recordings();
+    }
+
+    /// Layers the last frame kept from the previous recordings, and the
+    /// layer count.
+    /// The pixels of the last frame read back, if `width`×`height`.
+    pub(crate) fn last_rgba(&self, width: u32, height: u32) -> Option<&[u8]> {
+        (self.size == (width, height) && self.rgba.len() == width as usize * height as usize * 4)
+            .then_some(self.rgba.as_slice())
+    }
+
+    pub(crate) fn last_reused_layers(&self) -> (usize, usize) {
+        self.retained.last_reused()
     }
 
     #[cfg(test)]
@@ -785,6 +2239,11 @@ impl SkiaRasterizer {
     ) -> Option<&[u8]> {
         self.ensure_surface(width, height)?;
         let surface = self.surface.as_mut()?;
+        let expected = width as usize * height as usize * 4;
+        // The surface and `rgba` hold the previous frame only after a read
+        // of this size.
+        OFFSCREEN_SKIP_ALLOWED.with(|allowed| allowed.set(self.rgba.len() == expected));
+        OFFSCREEN_FRAME.with(|slot| slot.set(0));
         replay_frame(
             surface.canvas(),
             &self.typeface,
@@ -801,7 +2260,62 @@ impl SkiaRasterizer {
                 scale_factor,
             },
         );
-        let expected = width as usize * height as usize * 4;
+        OFFSCREEN_SKIP_ALLOWED.with(|allowed| allowed.set(false));
+        let offscreen = OFFSCREEN_FRAME.with(|slot| slot.replace(0));
+        if raster_rgba_surface_mode() == 2 {
+            w3cos_dom::verify_hit!("W3COS_RASTER_RGBA_SURFACE");
+            let info = ImageInfo::new(
+                (width as i32, height as i32),
+                ColorType::RGBA8888,
+                AlphaType::Premul,
+                None,
+            );
+            let fresh = |rgba: bool| -> Option<Vec<u8>> {
+                let mut fresh = frame_surface(width, height, rgba)?;
+                replay_frame(
+                    fresh.canvas(),
+                    &self.typeface,
+                    ReplayFrame {
+                        nodes,
+                        metrics_font,
+                        scroll_info,
+                        text_input_values,
+                        focused_index,
+                        background,
+                        artifact,
+                        retained: None,
+                        compositor_overrides,
+                        scale_factor,
+                    },
+                );
+                let mut pixels = vec![0u8; expected];
+                fresh
+                    .read_pixels(&info, &mut pixels, width as usize * 4, (0, 0))
+                    .then_some(pixels)
+            };
+            let differing = match (fresh(false), fresh(true)) {
+                (Some(a), Some(b)) => a
+                    .chunks_exact(4)
+                    .zip(b.chunks_exact(4))
+                    .filter(|(a, b)| a != b)
+                    .count(),
+                _ => usize::MAX,
+            };
+            RASTER_RGBA_SURFACE_STATS.with(|stats| {
+                let (frames, differed) = stats.get();
+                stats.set((frames + 1, differed + u32::from(differing > 0)));
+            });
+            if differing > 0 {
+                eprintln!(
+                    "[raster-rgba-surface-verify] mismatch: {differing} pixels of {width}x{height}"
+                );
+            }
+        }
+        let surface = self.surface.as_mut()?;
+        if offscreen == 1 {
+            return Some(self.rgba.as_slice());
+        }
+        let previous = (offscreen == 2).then(|| self.rgba.clone());
         self.rgba.resize(expected, 0);
         let info = ImageInfo::new(
             (width as i32, height as i32),
@@ -809,20 +2323,216 @@ impl SkiaRasterizer {
             AlphaType::Premul,
             None,
         );
-        surface
-            .read_pixels(&info, &mut self.rgba, width as usize * 4, (0, 0))
-            .then_some(self.rgba.as_slice())
+        let read = surface.read_pixels(&info, &mut self.rgba, width as usize * 4, (0, 0));
+        if let Some(previous) = previous {
+            w3cos_dom::verify_hit!("W3COS_PAINT_OFFSCREEN_SKIP");
+            let differing = previous
+                .chunks_exact(4)
+                .zip(self.rgba.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            PAINT_OFFSCREEN_SKIP_STATS.with(|stats| {
+                let mut value = stats.get();
+                value.1 += 1;
+                value.2 += u32::from(differing > 0);
+                stats.set(value);
+            });
+            eprintln!(
+                "[paint-offscreen-skip-verify] off-surface damage: {}",
+                if differing == 0 {
+                    "same".to_string()
+                } else {
+                    format!("DIFF {differing} pixels")
+                }
+            );
+        }
+        read.then_some(self.rgba.as_slice())
     }
 
     fn ensure_surface(&mut self, width: u32, height: u32) -> Option<()> {
         if width == 0 || height == 0 {
             return None;
         }
-        if self.size != (width, height) {
-            self.surface = Surface::new_raster_n32_premul((width as i32, height as i32));
+        let rgba = raster_rgba_surface_mode() == 1;
+        let kind = if rgba {
+            ColorType::RGBA8888
+        } else {
+            ColorType::n32()
+        };
+        let retyped = self
+            .surface
+            .as_ref()
+            .is_some_and(|surface| surface.image_info().color_type() != kind);
+        if self.size != (width, height) || retyped {
+            self.surface = frame_surface(width, height, rgba);
             self.size = (width, height);
+            if retyped {
+                // The read-back no longer matches the surface.
+                self.rgba.clear();
+            }
         }
         self.surface.as_ref().map(|_| ())
+    }
+}
+
+struct InlineBackgrounds {
+    groups: HashMap<usize, Vec<usize>>,
+    grouped: std::collections::HashSet<usize>,
+}
+
+impl InlineBackgrounds {
+    fn new(artifact: Option<&PaintArtifact>) -> Self {
+        let groups = artifact.map(inline_background_groups).unwrap_or_default();
+        let grouped = groups.values().flatten().copied().collect();
+        Self { groups, grouped }
+    }
+}
+
+/// Paint inputs that read the whole artifact, not one recording's nodes.
+/// `replay_frame` records each compositor layer separately; these are the
+/// same for every layer of the frame, so they are computed once per frame.
+struct ArtifactFrameShared {
+    multisampled_effects: std::rc::Rc<std::collections::HashSet<usize>>,
+    backgrounds: std::rc::Rc<InlineBackgrounds>,
+    shaping_index: std::rc::Rc<crate::inline_shaping::ShapingIndex>,
+    /// `W3COS_PAINT_LINE_ROW_MEMO`: per node, 0 unknown, 1 not an
+    /// anonymous line row, 2 a line row (filled as replay asks).
+    line_rows: RefCell<Vec<u8>>,
+}
+
+const ANONYMOUS_BLOCK_LINE: &str = "--w3cos-internal-anonymous-block-line";
+
+fn style_is_line_row(style: &Style) -> bool {
+    style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key(ANONYMOUS_BLOCK_LINE))
+}
+
+/// `W3COS_PAINT_LINE_ROW_MEMO=1|verify` (off by default): replay's
+/// ancestor walks (inline text leading, nested inline decoration line
+/// boxes) ask whether a node is an anonymous line row once per node and
+/// frame, from a table on the frame's shared memo, instead of one custom
+/// property lookup per ancestor per text box (as Blink reads the line box
+/// from the fragment tree). `verify` also looks the property up and
+/// compares.
+pub(crate) fn paint_line_row_memo_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_LINE_ROW_MEMO_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_LINE_ROW_MEMO").ok().as_deref() {
+            Some("1") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_LINE_ROW_MEMO_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (answers taken from the memo, verify mismatches).
+    pub(crate) static PAINT_LINE_ROW_MEMO_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Whether `artifact.nodes[index]` is an anonymous line row.
+fn node_is_line_row(
+    shared: Option<&ArtifactFrameShared>,
+    artifact: &PaintArtifact,
+    index: usize,
+    node: &crate::paint_artifact::PaintNode,
+) -> bool {
+    let mode = paint_line_row_memo_mode();
+    let Some(shared) = shared.filter(|_| mode != 0) else {
+        return style_is_line_row(&node.style);
+    };
+    let mut rows = shared.line_rows.borrow_mut();
+    if rows.len() != artifact.nodes.len() {
+        rows.clear();
+        rows.resize(artifact.nodes.len(), 0);
+    }
+    let Some(slot) = rows.get_mut(index) else {
+        return style_is_line_row(&node.style);
+    };
+    let answer = match *slot {
+        0 => {
+            let row = style_is_line_row(&node.style);
+            *slot = 1 + u8::from(row);
+            return row;
+        }
+        cached => cached == 2,
+    };
+    PAINT_LINE_ROW_MEMO_STATS.with(|stats| {
+        let (hits, mismatches) = stats.get();
+        stats.set((hits + 1, mismatches));
+    });
+    w3cos_dom::verify_hit!("W3COS_PAINT_LINE_ROW_MEMO");
+    if mode == 2 && answer != style_is_line_row(&node.style) {
+        eprintln!("[paint-line-row-memo-verify] mismatch at node {index}");
+        PAINT_LINE_ROW_MEMO_STATS.with(|stats| {
+            let (hits, mismatches) = stats.get();
+            stats.set((hits, mismatches + 1));
+        });
+    }
+    answer
+}
+
+/// The frame scope of [`ArtifactFrameShared`]: active only while
+/// `replay_frame` records the layers of one artifact.
+struct ArtifactFrameMemo {
+    previous: Option<(usize, Option<std::rc::Rc<ArtifactFrameShared>>)>,
+}
+
+thread_local! {
+    static ARTIFACT_FRAME_MEMO: RefCell<Option<(usize, Option<std::rc::Rc<ArtifactFrameShared>>)>> =
+        const { RefCell::new(None) };
+}
+
+impl ArtifactFrameMemo {
+    fn enter(artifact: &PaintArtifact) -> Self {
+        let key = artifact as *const PaintArtifact as usize;
+        let previous = ARTIFACT_FRAME_MEMO.with(|memo| memo.borrow_mut().replace((key, None)));
+        Self { previous }
+    }
+
+    fn get(artifact: &PaintArtifact) -> Option<std::rc::Rc<ArtifactFrameShared>> {
+        let key = artifact as *const PaintArtifact as usize;
+        let cached = ARTIFACT_FRAME_MEMO.with(|memo| match &*memo.borrow() {
+            Some((active, shared)) if *active == key => Some(shared.clone()),
+            _ => None,
+        })?;
+        if let Some(shared) = cached {
+            return Some(shared);
+        }
+        let shared = std::rc::Rc::new(ArtifactFrameShared {
+            multisampled_effects: std::rc::Rc::new(artifact_resize_multisampled_effects(artifact)),
+            backgrounds: std::rc::Rc::new(InlineBackgrounds::new(Some(artifact))),
+            shaping_index: std::rc::Rc::new(crate::inline_shaping::index(artifact)),
+            line_rows: RefCell::new(Vec::new()),
+        });
+        ARTIFACT_FRAME_MEMO.with(|memo| {
+            if let Some((active, slot)) = &mut *memo.borrow_mut()
+                && *active == key
+            {
+                *slot = Some(shared.clone());
+            }
+        });
+        Some(shared)
+    }
+}
+
+impl Drop for ArtifactFrameMemo {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ARTIFACT_FRAME_MEMO.with(|memo| *memo.borrow_mut() = previous);
     }
 }
 
@@ -842,26 +2552,88 @@ fn paint_display_list(
     );
 }
 
+fn visible_resize(rect: LayoutRect, style: &Style) -> bool {
+    style.display != Display::None
+        && rect.width > 1.0
+        && rect.height > 1.0
+        && has_css_resize_indicator(style)
+}
+
+/// `W3COS_PAINT_RESIZE_PRESENCE` (on by default, `=0` off): the frame's
+/// resize sample effects are empty without a scan of every box when the
+/// build's feature superset (`W3COS_PAINT_FEATURE_SKIP`) has no box with a
+/// `resize` value, as Blink keeps resizers in the scrollable areas it
+/// tracks rather than finding them per frame. `=verify` also scans and
+/// compares.
+pub(crate) fn paint_resize_presence_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_RESIZE_PRESENCE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_RESIZE_PRESENCE").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_RESIZE_PRESENCE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (scans skipped, verify mismatches).
+    pub(crate) static PAINT_RESIZE_PRESENCE_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+fn artifact_resize_multisampled_effects(
+    artifact: &PaintArtifact,
+) -> std::collections::HashSet<usize> {
+    let mode = paint_resize_presence_mode();
+    if mode != 0 && artifact.resize_absent() {
+        let (skipped, mismatches) = PAINT_RESIZE_PRESENCE_STATS.with(std::cell::Cell::get);
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_PAINT_RESIZE_PRESENCE");
+            let scanned = scan_resize_multisampled_effects(artifact);
+            if !scanned.is_empty() {
+                eprintln!(
+                    "[paint-resize-presence-verify] mismatch: {} resize effects",
+                    scanned.len()
+                );
+                PAINT_RESIZE_PRESENCE_STATS.with(|stats| stats.set((skipped, mismatches + 1)));
+                return scanned;
+            }
+        }
+        PAINT_RESIZE_PRESENCE_STATS.with(|stats| stats.set((skipped + 1, mismatches)));
+        return Default::default();
+    }
+    scan_resize_multisampled_effects(artifact)
+}
+
+fn scan_resize_multisampled_effects(artifact: &PaintArtifact) -> std::collections::HashSet<usize> {
+    // Picture recordings can split one raster effect into several chunks
+    // (e.g. at a scroll clip). Its sample context must still see sibling
+    // draws from that effect, not just this recording's client indices.
+    artifact
+        .nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let rect = artifact.rect_by_index.get(index).copied().flatten()?;
+            visible_resize(rect, &node.style).then(|| artifact.node_properties[index].effect)
+        })
+        .collect()
+}
+
 fn resize_multisampled_effects(frame: &ReplayFrame<'_>) -> std::collections::HashSet<usize> {
-    let visible_resize = |rect: LayoutRect, style: &Style| {
-        style.display != Display::None
-            && rect.width > 1.0
-            && rect.height > 1.0
-            && has_css_resize_indicator(style)
-    };
     if let Some(artifact) = frame.artifact {
-        // Picture recordings can split one raster effect into several chunks
-        // (e.g. at a scroll clip). Its sample context must still see sibling
-        // draws from that effect, not just this recording's client indices.
-        artifact
-            .nodes
-            .iter()
-            .enumerate()
-            .filter_map(|(index, node)| {
-                let rect = artifact.rect_by_index.get(index).copied().flatten()?;
-                visible_resize(rect, &node.style).then(|| artifact.node_properties[index].effect)
-            })
-            .collect()
+        artifact_resize_multisampled_effects(artifact)
     } else if frame
         .nodes
         .iter()
@@ -881,20 +2653,36 @@ fn paint_display_list_with_suppressed_effects(
     suppressed: &[usize],
     paint_background: bool,
 ) {
-    let multisampled_effects = resize_multisampled_effects(&frame);
+    let shared = frame.artifact.and_then(ArtifactFrameMemo::get);
+    let multisampled_effects = match &shared {
+        Some(shared) => shared.multisampled_effects.clone(),
+        None => std::rc::Rc::new(resize_multisampled_effects(&frame)),
+    };
     let shaped_fragments = frame
         .artifact
         .map(|artifact| {
-            crate::inline_shaping::build(artifact, frame.nodes.iter().map(|node| node.0), typeface)
+            let clients = frame.nodes.iter().map(|node| node.0);
+            match &shared {
+                Some(shared) => crate::inline_shaping::build_with_index(
+                    artifact,
+                    clients,
+                    typeface,
+                    &shared.shaping_index,
+                ),
+                None => crate::inline_shaping::build(artifact, clients, typeface),
+            }
         })
         .unwrap_or_default();
-    let background_groups = frame
-        .artifact
-        .map(inline_background_groups)
-        .unwrap_or_default();
-    let grouped_backgrounds: std::collections::HashSet<usize> =
-        background_groups.values().flatten().copied().collect();
+    let backgrounds = match &shared {
+        Some(shared) => shared.backgrounds.clone(),
+        None => std::rc::Rc::new(InlineBackgrounds::new(frame.artifact)),
+    };
+    let background_groups = &backgrounds.groups;
+    let grouped_backgrounds = &backgrounds.grouped;
     let blur_bounds = small_blur_input_bounds(&frame, bake_compositor_props);
+    // Text clients may replay their cached drawing only in a layer
+    // recording (not inside a small-blur input).
+    let node_layer = suppressed.is_empty().then(node_paint_scope_layer).flatten();
     // Layer recordings must not bake a background clear; composite applies
     // the canvas background, then opacity / transform / scroll.
     if bake_compositor_props && paint_background {
@@ -919,12 +2707,25 @@ fn paint_display_list_with_suppressed_effects(
             })
             .collect::<Vec<_>>()
     });
-    for &(idx, rect, kind, style) in block_nodes.as_deref().unwrap_or(frame.nodes) {
+    let block_pieces = block_replay
+        .as_ref()
+        .filter(|_| crate::layout_ng::text_objects())
+        .filter(|nodes| nodes.iter().any(|node| node.piece.is_some()))
+        .map(|nodes| nodes.iter().map(|node| node.piece).collect::<Vec<_>>());
+    for (node_position, &(idx, rect, kind, style)) in block_nodes
+        .as_deref()
+        .unwrap_or(frame.nodes)
+        .iter()
+        .enumerate()
+    {
+        let piece = block_pieces
+            .as_ref()
+            .and_then(|pieces| pieces[node_position]);
         // Automatic multicol principals use the balanced physical height;
         // their descendants retain source flow coordinates for fragmentation.
         let rect = if matches!(style.height, w3cos_std::style::Dimension::Auto)
-            && (style.column_count.is_some()
-                || !matches!(style.column_width, w3cos_std::style::Dimension::Auto))
+            && (style.column_count().is_some()
+                || !matches!(style.column_width(), w3cos_std::style::Dimension::Auto))
         {
             frame
                 .artifact
@@ -1050,36 +2851,10 @@ fn paint_display_list_with_suppressed_effects(
             .and_then(|artifact| artifact.column_fragments.get(idx))
             .filter(|fragments| !fragments.is_empty());
         for fragment_index in 0..fragments.map_or(1, Vec::len) {
-            let save = canvas.save();
-            if bake_compositor_props && let Some(artifact) = frame.artifact {
-                let (sx, sy) = artifact.viewport_scroll_for(idx);
-                canvas.translate((-sx * frame.scale_factor, -sy * frame.scale_factor));
-            }
-            if let Some(fragment) = fragments.and_then(|fragments| fragments.get(fragment_index)) {
-                let scale = frame.scale_factor;
-                if let Some(bounds) = canvas.local_clip_bounds() {
-                    canvas.clip_rect(
-                        Rect::new(
-                            bounds.left(),
-                            fragment.clip_top * scale,
-                            bounds.right(),
-                            fragment.clip_bottom * scale,
-                        ),
-                        None,
-                        Some(false),
-                    );
-                }
-                canvas.translate((fragment.translate_x * scale, fragment.translate_y * scale));
-            }
-            for clip in clip_path(frame.artifact, idx, !bake_compositor_props) {
-                canvas.clip_rect(to_rect(clip), None, Some(false));
-            }
-            if let Some(clip) = clip {
-                canvas.clip_rect(to_rect(clip), None, Some(false));
-            }
+            let clips = clip_path(frame.artifact, idx, !bake_compositor_props);
             let local_filter = frame.artifact.is_none().then(|| {
                 style
-                    .filter
+                    .filter()
                     .as_deref()
                     .and_then(parse_css_filter)
                     .and_then(|chain| skia_filter_chain(&chain))
@@ -1089,92 +2864,13 @@ fn paint_display_list_with_suppressed_effects(
                         paint
                     })
             });
-            if let Some(Some(paint)) = local_filter.as_ref() {
-                canvas.save_layer(&SaveLayerRec::default().paint(paint));
-            }
-            // With a PaintArtifact, opacity belongs to the Effect tree and must be
-            // applied once to the whole subtree. Avoid multiplying it into this
-            // display item a second time.
-            if let Some(group) = background_groups.get(&idx) {
-                let artifact = frame.artifact.expect("groups require retained nodes");
-                let origin = artifact.rect_by_index[idx].expect("group has layout");
-                let first_line_font_box = style
-                    .custom_properties
-                    .as_ref()
-                    .and_then(|p| p.get("--w3cos-internal-inline-background-group"))
-                    .filter(|source| *source == "first-line")
-                    .and_then(|_| artifact.nodes[idx].parent)
-                    .and_then(|parent| {
-                        group.iter().find(|&&member| {
-                            let font = &artifact.nodes[member].style;
-                            let owner = &artifact.nodes[parent].style;
-                            font.font_size == owner.font_size
-                                && font.font_family == owner.font_family
-                                && font.font_weight == owner.font_weight
-                                && font.font_style == owner.font_style
-                        })
-                    })
-                    .and_then(|&member| {
-                        artifact.rect_by_index[member].map(|font_box| {
-                            let font = &artifact.nodes[member].style;
-                            (
-                                font_box.y + rect.y - origin.y,
-                                resolved_font_geometry(font)
-                                    .map_or(font.font_size, ResolvedFontGeometry::height),
-                            )
-                        })
-                    });
-                for &member in group {
-                    let node = &artifact.nodes[member];
-                    let ComponentKind::Text { content } = &node.kind else {
-                        continue;
-                    };
-                    let Some(mut member_rect) = artifact.rect_by_index[member] else {
-                        continue;
-                    };
-                    member_rect.x += rect.x - origin.x;
-                    member_rect.y += rect.y - origin.y;
-                    let mut background_style = node.style.clone();
-                    background_style.opacity = 1.0;
-                    if plain_inline_background(&background_style)
-                        && background_style
-                            .background_image
-                            .as_deref()
-                            .is_none_or(|image| image.trim().eq_ignore_ascii_case("none"))
-                        && let Some((y, height)) = first_line_font_box
-                    {
-                        // A first-line pseudo owns one principal font box. A
-                        // larger descendant's ink does not enlarge that source.
-                        background_style
-                            .custom_properties
-                            .get_or_insert_with(Default::default)
-                            .insert(
-                                "--w3cos-internal-inline-background-font-box".into(),
-                                format!("{y} {height}"),
-                            );
-                    }
-                    let context = artifact.inline_line_context(member).map(|mut context| {
-                        context.line_box.x += rect.x - origin.x;
-                        context.line_box.y += rect.y - origin.y;
-                        context
-                    });
-                    draw_text_in_rect_with_line_painter(
-                        canvas,
-                        member_rect,
-                        content,
-                        &background_style,
-                        typeface,
-                        frame.metrics_font,
-                        context,
-                        true,
-                        &mut |_, _, _, _, advance, _, _| advance,
-                    );
-                }
-            }
             let passive_split_inline = style.display == Display::Flex
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-split-inline-fragment")
-                });
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-split-inline-fragment")
+                    });
             let normalized_style = (frame.artifact.is_some()
                 && (style.opacity < 0.999
                     || grouped_backgrounds.contains(&idx)
@@ -1204,7 +2900,7 @@ fn paint_display_list_with_suppressed_effects(
                 kind,
                 normalized_style.as_ref().unwrap_or(style),
             );
-            let normal_plain_white_background = style.line_height_is_normal
+            let normal_plain_white_background = style.line_height_is_normal()
                 && style.background.r == 255
                 && style.background.g == 255
                 && style.background.b == 255
@@ -1212,11 +2908,11 @@ fn paint_display_list_with_suppressed_effects(
                 && style.padding_lengths().right == 0.0
                 && style.padding_lengths().bottom == 0.0
                 && style.padding_lengths().left == 0.0
-                && style.border_width == 0.0
-                && style.border_top_width.unwrap_or(0.0) == 0.0
-                && style.border_right_width.unwrap_or(0.0) == 0.0
-                && style.border_bottom_width.unwrap_or(0.0) == 0.0
-                && style.border_left_width.unwrap_or(0.0) == 0.0;
+                && style.border_width() == 0.0
+                && style.border_top_width().unwrap_or(0.0) == 0.0
+                && style.border_right_width().unwrap_or(0.0) == 0.0
+                && style.border_bottom_width().unwrap_or(0.0) == 0.0
+                && style.border_left_width().unwrap_or(0.0) == 0.0;
             let extra_inline_background_rects = if style.display == Display::Inline
                 && style.background.a > 0
                 && matches!(kind, ComponentKind::Row | ComponentKind::Box)
@@ -1239,27 +2935,27 @@ fn paint_display_list_with_suppressed_effects(
                                     }
                                     let ancestor = artifact.nodes.get(candidate)?;
                                     if ancestor.style.background.a > 0
-                                        || ancestor.style.background_image.is_some()
+                                        || ancestor.style.background_image().is_some()
                                         || ancestor.style.padding_lengths().top > 0.0
                                         || ancestor.style.padding_lengths().right > 0.0
                                         || ancestor.style.padding_lengths().bottom > 0.0
                                         || ancestor.style.padding_lengths().left > 0.0
-                                        || ancestor.style.border_width > 0.0
+                                        || ancestor.style.border_width() > 0.0
                                         || ancestor
                                             .style
-                                            .border_top_width
+                                            .border_top_width()
                                             .is_some_and(|width| width > 0.0)
                                         || ancestor
                                             .style
-                                            .border_right_width
+                                            .border_right_width()
                                             .is_some_and(|width| width > 0.0)
                                         || ancestor
                                             .style
-                                            .border_bottom_width
+                                            .border_bottom_width()
                                             .is_some_and(|width| width > 0.0)
                                         || ancestor
                                             .style
-                                            .border_left_width
+                                            .border_left_width()
                                             .is_some_and(|width| width > 0.0)
                                     {
                                         under_decorated = true;
@@ -1320,13 +3016,7 @@ fn paint_display_list_with_suppressed_effects(
                 let mut ancestor = Some(parent);
                 while let Some(index) = ancestor {
                     let node = artifact.nodes.get(index)?;
-                    let is_line = node
-                        .style
-                        .custom_properties
-                        .as_ref()
-                        .is_some_and(|properties| {
-                            properties.contains_key("--w3cos-internal-anonymous-block-line")
-                        });
+                    let is_line = node_is_line_row(shared.as_deref(), artifact, index, node);
                     if is_line {
                         return artifact.rect_by_index.get(index).copied().flatten();
                     }
@@ -1344,19 +3034,22 @@ fn paint_display_list_with_suppressed_effects(
                     let node = artifact.nodes.get(index)?;
                     if matches!(node.style.display, Display::Inline | Display::Contents) {
                         let padding = node.style.padding_lengths();
-                        let has_edge = node.style.border_width > 0.0
-                            || node.style.border_top_width.is_some_and(|width| width > 0.0)
+                        let has_edge = node.style.border_width() > 0.0
                             || node
                                 .style
-                                .border_right_width
+                                .border_top_width()
                                 .is_some_and(|width| width > 0.0)
                             || node
                                 .style
-                                .border_bottom_width
+                                .border_right_width()
                                 .is_some_and(|width| width > 0.0)
                             || node
                                 .style
-                                .border_left_width
+                                .border_bottom_width()
+                                .is_some_and(|width| width > 0.0)
+                            || node
+                                .style
+                                .border_left_width()
                                 .is_some_and(|width| width > 0.0)
                             || [padding.top, padding.right, padding.bottom, padding.left]
                                 .into_iter()
@@ -1366,14 +3059,7 @@ fn paint_display_list_with_suppressed_effects(
                         }
                         saw_inline = true;
                     }
-                    if node
-                        .style
-                        .custom_properties
-                        .as_ref()
-                        .is_some_and(|properties| {
-                            properties.contains_key("--w3cos-internal-anonymous-block-line")
-                        })
-                    {
+                    if node_is_line_row(shared.as_deref(), artifact, index, node) {
                         let text_rect = artifact.rect_by_index.get(idx).copied().flatten()?;
                         let line_rect = artifact.rect_by_index.get(index).copied().flatten()?;
                         let strut_height = crate::layout::inline_style_line_height(&node.style);
@@ -1393,29 +3079,12 @@ fn paint_display_list_with_suppressed_effects(
             let applied_decorations = frame
                 .artifact
                 .map_or_else(Vec::new, |artifact| artifact.ancestor_text_decorations(idx));
-            render_node_with_applied_decorations(
-                canvas,
-                idx,
-                render_rect,
-                kind,
-                normalized_style.as_ref().unwrap_or(style),
-                typeface,
-                frame.metrics_font,
-                frame.text_input_values.get(&idx).map(String::as_str),
-                frame.focused_index == Some(idx),
-                bake_compositor_props,
-                line_context,
-                inline_decoration_line_box,
-                inline_text_leading.unwrap_or(false),
-                frame.artifact.is_some_and(|artifact| {
-                    style.display == Display::Inline
-                        && matches!(kind, ComponentKind::Row | ComponentKind::Box)
-                        && inline_has_content(artifact, idx)
-                }),
-                &extra_inline_background_rects,
-                // Replay can combine several source words under the first client
-                // ID. That ID's original glyph slice no longer describes the new
-                // Text; reshape it instead of silently painting only the first word.
+            // Replay can combine several source words under the first client
+            // ID. That ID's original glyph slice no longer describes the new
+            // Text; reshape it instead of silently painting only the first word.
+            let shaped_fragment = if let Some(number) = piece {
+                shaped_fragments.pieces.get(&(idx, number))
+            } else {
                 shaped_fragments.get(&idx).filter(|_| {
                     frame.artifact.is_some_and(|artifact| {
                         artifact
@@ -1429,22 +3098,215 @@ fn paint_display_list_with_suppressed_effects(
                                 _ => false,
                             })
                     })
-                }),
-                &applied_decorations,
-                frame.artifact.and_then(|artifact| {
-                    terminal_inline_padding_fragment(artifact, idx, render_rect)
-                }),
-                multisampled_effects.contains(
-                    &frame
-                        .artifact
-                        .and_then(|artifact| artifact.node_properties.get(idx))
-                        .map_or(0, |properties| properties.effect),
-                ),
+                })
+            };
+            let terminal_inline_padding = frame
+                .artifact
+                .and_then(|artifact| terminal_inline_padding_fragment(artifact, idx, render_rect));
+            let multisample = multisampled_effects.contains(
+                &frame
+                    .artifact
+                    .and_then(|artifact| artifact.node_properties.get(idx))
+                    .map_or(0, |properties| properties.effect),
             );
-            if matches!(local_filter, Some(Some(_))) {
-                canvas.restore();
+            let inline_has_content = frame.artifact.is_some_and(|artifact| {
+                style.display == Display::Inline
+                    && matches!(kind, ComponentKind::Row | ComponentKind::Box)
+                    && inline_has_content(artifact, idx)
+            });
+            let text_input_value = frame.text_input_values.get(&idx).map(String::as_str);
+            let focused = frame.focused_index == Some(idx);
+            // Everything this client draws between its save and restore.
+            let body = |canvas: &Canvas| {
+                if bake_compositor_props && let Some(artifact) = frame.artifact {
+                    let (sx, sy) = artifact.viewport_scroll_for(idx);
+                    canvas.translate((-sx * frame.scale_factor, -sy * frame.scale_factor));
+                }
+                if let Some(fragment) =
+                    fragments.and_then(|fragments| fragments.get(fragment_index))
+                {
+                    let scale = frame.scale_factor;
+                    if let Some(bounds) = canvas.local_clip_bounds() {
+                        canvas.clip_rect(
+                            Rect::new(
+                                bounds.left(),
+                                fragment.clip_top * scale,
+                                bounds.right(),
+                                fragment.clip_bottom * scale,
+                            ),
+                            None,
+                            Some(false),
+                        );
+                    }
+                    canvas.translate((fragment.translate_x * scale, fragment.translate_y * scale));
+                }
+                for clip in &clips {
+                    canvas.clip_rect(to_rect(*clip), None, Some(false));
+                }
+                if let Some(clip) = clip {
+                    canvas.clip_rect(to_rect(clip), None, Some(false));
+                }
+                if let Some(Some(paint)) = local_filter.as_ref() {
+                    canvas.save_layer(&SaveLayerRec::default().paint(paint));
+                }
+                // With a PaintArtifact, opacity belongs to the Effect tree and must be
+                // applied once to the whole subtree. Avoid multiplying it into this
+                // display item a second time.
+                if let Some(group) = background_groups.get(&idx) {
+                    let artifact = frame.artifact.expect("groups require retained nodes");
+                    let origin = artifact.rect_by_index[idx].expect("group has layout");
+                    let first_line_font_box = style
+                        .custom_properties()
+                        .as_ref()
+                        .and_then(|p| p.get("--w3cos-internal-inline-background-group"))
+                        .filter(|source| *source == "first-line")
+                        .and_then(|_| artifact.nodes[idx].parent)
+                        .and_then(|parent| {
+                            group.iter().find(|&&member| {
+                                let font = &artifact.nodes[member].style;
+                                let owner = &artifact.nodes[parent].style;
+                                font.font_size == owner.font_size
+                                    && font.font_family == owner.font_family
+                                    && font.font_weight == owner.font_weight
+                                    && font.font_style == owner.font_style
+                            })
+                        })
+                        .and_then(|&member| {
+                            artifact.rect_by_index[member].map(|font_box| {
+                                let font = &artifact.nodes[member].style;
+                                (
+                                    font_box.y + rect.y - origin.y,
+                                    resolved_font_geometry(font)
+                                        .map_or(font.font_size, ResolvedFontGeometry::height),
+                                )
+                            })
+                        });
+                    for &member in group {
+                        let node = &artifact.nodes[member];
+                        let ComponentKind::Text { content } = &node.kind else {
+                            continue;
+                        };
+                        let Some(mut member_rect) = artifact.rect_by_index[member] else {
+                            continue;
+                        };
+                        member_rect.x += rect.x - origin.x;
+                        member_rect.y += rect.y - origin.y;
+                        let mut background_style = node.style.clone();
+                        background_style.opacity = 1.0;
+                        if plain_inline_background(&background_style)
+                            && background_style
+                                .background_image()
+                                .as_deref()
+                                .is_none_or(|image| image.trim().eq_ignore_ascii_case("none"))
+                            && let Some((y, height)) = first_line_font_box
+                        {
+                            // A first-line pseudo owns one principal font box. A
+                            // larger descendant's ink does not enlarge that source.
+                            background_style
+                                .custom_properties_mut()
+                                .get_or_insert_with(Default::default)
+                                .insert(
+                                    "--w3cos-internal-inline-background-font-box".into(),
+                                    format!("{y} {height}"),
+                                );
+                        }
+                        let context = artifact.inline_line_context(member).map(|mut context| {
+                            context.line_box.x += rect.x - origin.x;
+                            context.line_box.y += rect.y - origin.y;
+                            context
+                        });
+                        draw_text_in_rect_with_line_painter(
+                            canvas,
+                            member_rect,
+                            content,
+                            &background_style,
+                            typeface,
+                            frame.metrics_font,
+                            context,
+                            true,
+                            &mut |_, _, _, _, advance, _, _| advance,
+                        );
+                    }
+                }
+                render_node_with_applied_decorations(
+                    canvas,
+                    idx,
+                    render_rect,
+                    kind,
+                    normalized_style.as_ref().unwrap_or(style),
+                    typeface,
+                    frame.metrics_font,
+                    text_input_value,
+                    focused,
+                    bake_compositor_props,
+                    line_context,
+                    inline_decoration_line_box,
+                    inline_text_leading.unwrap_or(false),
+                    inline_has_content,
+                    &extra_inline_background_rects,
+                    shaped_fragment.map(|fragment| &**fragment),
+                    &applied_decorations,
+                    terminal_inline_padding,
+                    multisample,
+                );
+                if matches!(local_filter, Some(Some(_))) {
+                    canvas.restore();
+                }
+            };
+            match node_layer {
+                Some(layer)
+                    if matches!(kind, ComponentKind::Text { .. })
+                        && piece.is_none()
+                        && text_input_value.is_none()
+                        && fragments.is_none()
+                        && !bake_compositor_props
+                        && matches!(local_filter, None | Some(None))
+                        && !background_groups.contains_key(&idx) =>
+                {
+                    paint_node_reusing(
+                        canvas,
+                        (idx, fragment_index as u32, layer),
+                        |canvas| {
+                            Some(NodePaintProbe {
+                                matrix: {
+                                    let mut matrix = [0.0f32; 16];
+                                    canvas.local_to_device().get_col_major(&mut matrix);
+                                    matrix.map(f32::to_bits)
+                                },
+                                device_clip: canvas
+                                    .is_clip_rect()
+                                    .then(|| canvas.device_clip_bounds())
+                                    .flatten()?,
+                                glyph_clip: glyph_clip_recording_clip(),
+                                face_id: typeface.unique_id(),
+                                revision: crate::font_face::FontRegistry::global().revision(),
+                                rect: render_rect,
+                                clips: &clips,
+                                scroll_clip: clip,
+                                kind,
+                                line_context,
+                                decoration_line_box: inline_decoration_line_box,
+                                leading: inline_text_leading.unwrap_or(false),
+                                has_content: inline_has_content,
+                                extra: &extra_inline_background_rects,
+                                fragment: shaped_fragment,
+                                decorations: &applied_decorations,
+                                terminal: terminal_inline_padding,
+                                multisample,
+                                focused,
+                                grouped: grouped_backgrounds.contains(&idx),
+                                bake: bake_compositor_props,
+                            })
+                        },
+                        body,
+                    );
+                }
+                _ => {
+                    let save = canvas.save();
+                    body(canvas);
+                    canvas.restore_to_count(save);
+                }
             }
-            canvas.restore_to_count(save);
         }
     }
     for _ in 0..active_filters.len() {
@@ -1453,7 +3315,17 @@ fn paint_display_list_with_suppressed_effects(
 }
 
 pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: ReplayFrame<'_>) {
-    let retained = frame.retained.take();
+    let mut retained = frame.retained.take();
+    let damage = PENDING_PAINT_DAMAGE.with(|slot| slot.borrow_mut().take());
+    let lazy = PENDING_LAZY_DAMAGE.with(|slot| slot.replace(false));
+    let mut lazy_damage = None;
+    PLACED_DAMAGE.with(|slot| slot.borrow_mut().take());
+    if frame.artifact.is_none()
+        && let Some(cache) = retained.as_mut()
+    {
+        cache.last_composite = None;
+        cache.node_pictures.clear();
+    }
     let overrides = frame.compositor_overrides;
     let scale_factor = if frame.scale_factor > 0.0 {
         frame.scale_factor
@@ -1469,7 +3341,36 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
         }
         let default_overrides = CompositorOverrides::default();
         let overrides = overrides.unwrap_or(&default_overrides);
-        let action = cache.tree.sync(artifact, &scrolls, overrides);
+        cache
+            .tree
+            .set_track_partial(TRACK_PARTIAL_LAYERS.with(std::cell::Cell::get));
+        let known_changed = crate::retained_layers::layer_sync_fast_enabled()
+            && PENDING_PAINT_INVALIDATION.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .is_some_and(|dirty| dirty.iter().any(|client| *client))
+            });
+        let action = cache
+            .tree
+            .sync_known_changed(artifact, &scrolls, overrides, known_changed);
+        let invalidation = PENDING_PAINT_INVALIDATION.with(|slot| slot.borrow_mut().take());
+        let moved = PENDING_PAINT_MOVED.with(|slot| slot.borrow_mut().take());
+        let node_reuse = node_paint_reuse_mode() != 0;
+        if node_reuse {
+            cache
+                .node_pictures
+                .retain_clean(invalidation.as_deref(), moved.as_deref());
+        } else if !cache.node_pictures.is_empty() {
+            cache.node_pictures.clear();
+        }
+        let moved_client = |client: usize| {
+            moved
+                .as_ref()
+                .and_then(|moved| moved.get(client).copied().flatten())
+        };
+        if cache.offsets.len() != cache.pictures.len() {
+            cache.offsets = vec![(0.0, 0.0); cache.pictures.len()];
+        }
         let glyph_clips = cache
             .tree
             .layers
@@ -1485,17 +3386,221 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
                 )
             })
             .collect::<Vec<_>>();
+        let key = (paint_damage_enabled() || paint_offscreen_skip_mode() != 0).then(|| {
+            composite_key(
+                canvas,
+                frame.scroll_info,
+                overrides,
+                frame.background,
+                scale_factor,
+            )
+        });
+        if paint_damage_verify() && damage.is_some() && cache.last_composite != key {
+            eprintln!("[paint-damage-verify] full: the surface does not hold the last frame");
+        }
+        let same_surface = key.is_some() && cache.last_composite == key;
+        cache.last_composite = key;
+        let skip_mode = if OFFSCREEN_SKIP_ALLOWED.with(std::cell::Cell::get) {
+            paint_offscreen_skip_mode()
+        } else {
+            0
+        };
+        if skip_mode != 0
+            && same_surface
+            && lazy
+            && let (Some(dirty), Some(moved)) = (invalidation.as_deref(), moved.as_deref())
+        {
+            let size = canvas.base_layer_size();
+            let mut probe = DamageSurfaceProbe::default();
+            let layers = &cache.tree.layers;
+            let on_surface = |list: &[crate::retained_layers::ClientDamage]| {
+                probe.may_reach(
+                    list,
+                    layers,
+                    artifact,
+                    frame.scroll_info,
+                    overrides,
+                    scale_factor,
+                    (size.width as f32, size.height as f32),
+                )
+            };
+            lazy_damage = if paint_damage_enabled() {
+                None
+            } else {
+                crate::headless::lazy_damage(artifact, (dirty, moved), false, on_surface)
+            };
+        }
+        if lazy
+            && same_surface
+            && paint_damage_enabled()
+            && let (Some(dirty), Some(moved)) = (invalidation.as_deref(), moved.as_deref())
+        {
+            let size = canvas.base_layer_size();
+            let (width, height) = (size.width, size.height);
+            let mut probe = DamageSurfaceProbe::default();
+            let mut coverage = TileCoverage::new(width as i64, height as i64);
+            let layers = &cache.tree.layers;
+            let mut stopped = false;
+            let stop = |list: &[crate::retained_layers::ClientDamage]| {
+                probe.place(
+                    list,
+                    layers,
+                    artifact,
+                    frame.scroll_info,
+                    overrides,
+                    scale_factor,
+                    &mut |left, top, right, bottom| {
+                        coverage.add(left, top, right, bottom);
+                        coverage.most_of()
+                    },
+                ) == Some(true)
+                    && {
+                        stopped = true;
+                        true
+                    }
+            };
+            lazy_damage = crate::headless::lazy_damage(artifact, (dirty, moved), true, stop);
+            if stopped {
+                let mut stats = PAINT_DAMAGE_EARLY_OUT_STATS.with(std::cell::Cell::get);
+                stats.0 += 1;
+                if paint_damage_early_out_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_PAINT_DAMAGE_EARLY_OUT");
+                    // The whole damage, measured without the cache.
+                    let whole =
+                        crate::headless::lazy_damage(artifact, (dirty, moved), false, |_| false);
+                    let surface = skia_safe::IRect::from_wh(width, height);
+                    let area = whole
+                        .as_deref()
+                        .and_then(|whole| {
+                            damage_device_rects(
+                                whole,
+                                layers,
+                                artifact,
+                                frame.scroll_info,
+                                overrides,
+                                scale_factor,
+                                (width as f32, height as f32),
+                            )
+                        })
+                        .map(|rects| {
+                            let mut region = skia_safe::Region::new();
+                            for rect in &rects {
+                                if let Some(rect) = skia_safe::IRect::intersect(rect, &surface) {
+                                    region.op_rect(rect, skia_safe::region::RegionOp::Union);
+                                }
+                            }
+                            skia_safe::region::Iterator::new(&region)
+                                .map(|rect| rect.width() as i64 * rect.height() as i64)
+                                .sum::<i64>()
+                        });
+                    let past = area.is_none_or(|area| area * 10 > width as i64 * height as i64 * 7);
+                    if past {
+                        eprintln!(
+                            "[damage-early-out-verify] stop same: whole damage {area:?} px of {width}x{height}"
+                        );
+                    } else {
+                        stats.1 += 1;
+                        eprintln!(
+                            "[damage-early-out-verify] stop DIFF: whole damage {area:?} px of {width}x{height} is under the share"
+                        );
+                    }
+                }
+                PAINT_DAMAGE_EARLY_OUT_STATS.with(|cell| cell.set(stats));
+                crate::perf::record_paint_path("damage-early-out");
+            } else if lazy_damage.is_none() {
+                note_unbounded_damage();
+            }
+        }
+        let mut damage = damage
+            .as_deref()
+            .or(lazy_damage.as_deref())
+            .filter(|_| same_surface);
+        if skip_mode != 0
+            && let Some(list) = damage
+        {
+            let size = canvas.base_layer_size();
+            let surface = skia_safe::IRect::from_wh(size.width, size.height);
+            let rects = damage_device_rects(
+                list,
+                &cache.tree.layers,
+                artifact,
+                frame.scroll_info,
+                overrides,
+                scale_factor,
+                (size.width as f32, size.height as f32),
+            );
+            let offscreen = rects.as_ref().is_some_and(|rects| {
+                rects
+                    .iter()
+                    .all(|rect| skia_safe::IRect::intersect(rect, &surface).is_none())
+            });
+            if !offscreen {
+                // The composite below places the same damage on the same
+                // layers.
+                PLACED_DAMAGE.with(|slot| {
+                    *slot.borrow_mut() = Some((list.as_ptr() as usize, list.len(), rects))
+                });
+            } else {
+                OFFSCREEN_FRAME.with(|slot| slot.set(skip_mode));
+                if skip_mode == 1 {
+                    crate::retained_layers::take_damage_moves(list.len());
+                    cache.tree.invalidate_recordings();
+                    PAINT_OFFSCREEN_SKIP_STATS.with(|stats| {
+                        let mut value = stats.get();
+                        value.0 += 1;
+                        stats.set(value);
+                    });
+                    crate::perf::record_paint_path("offscreen-skip");
+                    return;
+                }
+                // Verify: a full composite must reproduce the previous frame.
+                damage = None;
+            }
+        }
+        // Without `W3COS_PAINT_DAMAGE` the damage only served the skip check.
+        if !paint_damage_enabled() {
+            damage = None;
+        }
         let reusable = matches!(action, LayerPaintAction::Replay)
             && cache.tree.recordings_valid()
             && cache.pictures.len() == cache.tree.layers.len()
             && cache.glyph_clip_decisions.len() == cache.tree.layers.len();
+        // Culling only applies to recordings a kept headless rasterizer
+        // reuses across content changes; it re-records when the visible
+        // rect leaves the culled area.
+        let cull_layers = TRACK_PARTIAL_LAYERS.with(std::cell::Cell::get);
+        // Visible rects and glyph clips in recording space: a kept moved
+        // recording sits at an offset from its layer.
+        let covered_at = |layer_index: usize, offset: (f32, f32)| {
+            cache.cull_rects.get(layer_index).is_some_and(|recorded| {
+                cull_covers(
+                    *recorded,
+                    shift_rect(glyph_clips[layer_index], (-offset.0, -offset.1)),
+                )
+            })
+        };
+        let decisions_match_at = |layer_index: usize, offset: (f32, f32)| {
+            glyph_clip_decisions_match(
+                &cache.glyph_clip_decisions[layer_index],
+                shift_rect(glyph_clips[layer_index], (-offset.0, -offset.1)),
+            )
+        };
+        let offset_of = |layer_index: usize| {
+            cache
+                .offsets
+                .get(layer_index)
+                .copied()
+                .unwrap_or((0.0, 0.0))
+        };
+        let covered = |layer_index: usize| covered_at(layer_index, offset_of(layer_index));
         let can_replay = reusable
-            && cache
-                .glyph_clip_decisions
-                .iter()
-                .zip(&glyph_clips)
-                .all(|(decisions, clip)| glyph_clip_decisions_match(decisions, *clip));
+            && (0..cache.tree.layers.len()).all(covered)
+            && invalidation
+                .as_ref()
+                .is_none_or(|dirty| !dirty.iter().any(|client| *client))
+            && (0..cache.tree.layers.len()).all(|i| decisions_match_at(i, offset_of(i)));
         if can_replay {
+            cache.last_reused = (cache.tree.layers.len(), cache.tree.layers.len());
             cache.tree.note_replay();
             crate::perf::record_paint_path("retained-layer-replay");
             composite_skia_layers(
@@ -1507,37 +3612,219 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
                 overrides,
                 frame.background,
                 scale_factor,
+                &cache.offsets,
+                damage,
             );
             return;
         }
+        let _memo = ArtifactFrameMemo::enter(artifact);
         let mut pictures = Vec::with_capacity(cache.tree.layers.len());
         let mut glyph_clip_decisions = Vec::with_capacity(cache.tree.layers.len());
-        for (layer_index, layer) in cache.tree.layers.iter().enumerate() {
-            if reusable
-                && glyph_clip_decisions_match(
-                    &cache.glyph_clip_decisions[layer_index],
-                    glyph_clips[layer_index],
-                )
+        // A content change re-records only the layers holding an
+        // invalidated client (or whose bounds moved); the others keep their
+        // recording, as cc re-rasters only invalidated layers.
+        let partial: Option<Vec<bool>> = match (&invalidation, cache.tree.partial_layers()) {
+            (Some(dirty), Some(same_bounds))
+                if matches!(action, LayerPaintAction::Rebuild)
+                    && cache.pictures.len() == cache.tree.layers.len()
+                    && cache.glyph_clip_decisions.len() == cache.tree.layers.len() =>
             {
-                pictures.push(cache.pictures[layer_index].clone());
-                glyph_clip_decisions.push(cache.glyph_clip_decisions[layer_index].clone());
+                Some(
+                    cache
+                        .tree
+                        .layers
+                        .iter()
+                        .zip(same_bounds)
+                        .map(|(layer, &same)| {
+                            same && !layer.client_indices.iter().any(|&client| {
+                                dirty.get(client).copied().unwrap_or(true)
+                                    || moved_client(client).is_some()
+                            })
+                        })
+                        .collect(),
+                )
+            }
+            _ => None,
+        };
+        // A layer whose clients all only moved by the offset the layer and
+        // its clips moved by keeps its recording under that offset.
+        let moved_by: Vec<Option<(f32, f32)>> =
+            match (&invalidation, cache.tree.translated_layers()) {
+                (Some(dirty), Some(translated)) if partial.is_some() => cache
+                    .tree
+                    .layers
+                    .iter()
+                    .zip(translated)
+                    .map(|(layer, delta)| {
+                        let delta = (*delta)?;
+                        layer
+                            .client_indices
+                            .iter()
+                            .all(|&client| {
+                                !dirty.get(client).copied().unwrap_or(true)
+                                    && moved_client(client).is_some_and(|m| {
+                                        m.0.to_bits() == delta.0.to_bits()
+                                            && m.1.to_bits() == delta.1.to_bits()
+                                    })
+                            })
+                            .then_some((delta.0 * scale_factor, delta.1 * scale_factor))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+        let new_offsets: Vec<(f32, f32)> = (0..cache.tree.layers.len())
+            .map(|layer_index| {
+                let offset = offset_of(layer_index);
+                match moved_by.get(layer_index).copied().flatten() {
+                    Some(delta) => (offset.0 + delta.0, offset.1 + delta.1),
+                    None => offset,
+                }
+            })
+            .collect();
+        let keep: Vec<bool> = (0..cache.tree.layers.len())
+            .map(|layer_index| {
+                (reusable
+                    || partial.as_ref().is_some_and(|clean| clean[layer_index])
+                    || moved_by.get(layer_index).copied().flatten().is_some())
+                    && covered_at(layer_index, new_offsets[layer_index])
+                    && decisions_match_at(layer_index, new_offsets[layer_index])
+            })
+            .collect();
+        cache.last_reused = (
+            keep.iter().filter(|kept| **kept).count(),
+            cache.tree.layers.len(),
+        );
+        // Bucket the frame's nodes by layer in one pass (frame order kept),
+        // instead of scanning every layer's client list per node.
+        // Indexed by client: most clients sit in one re-recorded layer, and a
+        // hash per frame node was a measurable share of the frame.
+        const NO_LAYER: u32 = u32::MAX;
+        const MANY_LAYERS: u32 = u32::MAX - 1;
+        let mut layer_of = vec![NO_LAYER; artifact.nodes.len()];
+        let mut layers_of: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (layer_index, layer) in cache.tree.layers.iter().enumerate() {
+            if keep[layer_index] {
                 continue;
             }
-            let layer_nodes: Vec<_> = frame
-                .nodes
-                .iter()
-                .copied()
-                .filter(|(idx, _, _, _)| layer.client_indices.contains(idx))
-                .collect();
-            let mut recorder = PictureRecorder::new();
+            for &client in &layer.client_indices {
+                if client >= layer_of.len() {
+                    layer_of.resize(client + 1, NO_LAYER);
+                }
+                match layer_of[client] {
+                    NO_LAYER => layer_of[client] = layer_index as u32,
+                    MANY_LAYERS => {
+                        let layers = layers_of.entry(client).or_default();
+                        if layers.last() != Some(&layer_index) {
+                            layers.push(layer_index);
+                        }
+                    }
+                    first if first as usize != layer_index => {
+                        layer_of[client] = MANY_LAYERS;
+                        layers_of.insert(client, vec![first as usize, layer_index]);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut nodes_by_layer: Vec<Vec<(usize, LayoutRect, &ComponentKind, &Style)>> =
+            vec![Vec::new(); cache.tree.layers.len()];
+        for node in frame.nodes.iter().copied() {
+            match layer_of.get(node.0).copied().unwrap_or(NO_LAYER) {
+                NO_LAYER => {}
+                MANY_LAYERS => {
+                    for &layer_index in &layers_of[&node.0] {
+                        nodes_by_layer[layer_index].push(node);
+                    }
+                }
+                layer_index => nodes_by_layer[layer_index as usize].push(node),
+            }
+        }
+        let mut cull_rects = Vec::with_capacity(cache.tree.layers.len());
+        let mut culling = cull_layers.then(|| {
+            let mut index = CullIndex::new(artifact);
+            if cull_frame_extents_mode() != 0 {
+                index.frame_extents(frame.nodes);
+            }
+            index
+        });
+        let mut offsets = Vec::with_capacity(cache.tree.layers.len());
+        let subseq_mode = paint_subsequences_mode();
+        let mut prev_subseqs = std::mem::take(&mut cache.subsequences);
+        let mut subseqs: Vec<Option<LayerSubsequences>> = if subseq_mode != 0 {
+            (0..cache.tree.layers.len()).map(|_| None).collect()
+        } else {
+            Vec::new()
+        };
+        for (layer_index, layer) in cache.tree.layers.iter().enumerate() {
+            offsets.push(if keep[layer_index] {
+                new_offsets[layer_index]
+            } else {
+                (0.0, 0.0)
+            });
+            if keep[layer_index] {
+                pictures.push(cache.pictures[layer_index].clone());
+                glyph_clip_decisions.push(cache.glyph_clip_decisions[layer_index].clone());
+                cull_rects.push(cache.cull_rects[layer_index]);
+                if subseq_mode != 0 {
+                    subseqs[layer_index] = prev_subseqs.get_mut(layer_index).and_then(Option::take);
+                }
+                continue;
+            }
+            let mut layer_nodes = std::mem::take(&mut nodes_by_layer[layer_index]);
+            let cull = culling.as_mut().and_then(|index| {
+                index.cull_layer(&mut layer_nodes, glyph_clips[layer_index], scale_factor)
+            });
+            cull_rects.push(cull);
             let bounds = Rect::new(
                 layer.bounds.x * scale_factor - 64.0,
                 layer.bounds.y * scale_factor - 64.0,
                 (layer.bounds.x + layer.bounds.width) * scale_factor + 64.0,
                 (layer.bounds.y + layer.bounds.height) * scale_factor + 64.0,
             );
+            let mut split: Option<(Picture, Vec<GlyphClipDecision>)> = None;
+            if subseq_mode != 0
+                && !node_reuse
+                && partial.is_some()
+                && let Some(dirty) = invalidation.as_deref()
+            {
+                let prev = prev_subseqs.get_mut(layer_index).and_then(Option::take);
+                if let Some((picture, decisions, recorded, reused)) = record_layer_subsequences(
+                    prev,
+                    &layer_nodes,
+                    dirty,
+                    bounds,
+                    cull,
+                    glyph_clips[layer_index],
+                    scale_factor,
+                    typeface,
+                    &frame,
+                    artifact,
+                ) {
+                    PAINT_SUBSEQ_STATS.with(|stats| {
+                        let (r, n, m) = stats.get();
+                        stats.set(if reused { (r + 1, n, m) } else { (r, n + 1, m) });
+                    });
+                    subseqs[layer_index] = Some(recorded);
+                    if subseq_mode == 1 {
+                        pictures.push(picture);
+                        glyph_clip_decisions.push(decisions);
+                        continue;
+                    }
+                    split = Some((picture, decisions));
+                }
+            }
+            let mut recorder = PictureRecorder::new();
             let recording = recorder.begin_recording(bounds, false);
             let glyph_clip = GlyphClipRecordingScope::new(glyph_clips[layer_index]);
+            if node_reuse {
+                let pictures = std::mem::take(&mut cache.node_pictures);
+                NODE_PAINT_SCOPE.with(|scope| {
+                    *scope.borrow_mut() = Some(NodePaintScope {
+                        layer: layer_index,
+                        pictures,
+                    });
+                });
+            }
             paint_display_list(
                 recording,
                 typeface,
@@ -1555,16 +3842,54 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
                 },
                 false,
             );
+            if node_reuse {
+                if let Some(scope) = NODE_PAINT_SCOPE.with(|scope| scope.borrow_mut().take()) {
+                    cache.node_pictures = scope.pictures;
+                }
+            }
             let decisions = glyph_clip.finish();
             if let Some(picture) = recorder.finish_recording_as_picture(None) {
+                if let Some((split_picture, _)) = split.take() {
+                    w3cos_dom::verify_hit!("W3COS_PAINT_SUBSEQUENCES");
+                    let region = {
+                        let mut region = cull.unwrap_or(bounds);
+                        let visible = glyph_clips[layer_index].unwrap_or(bounds);
+                        region.intersect(visible).then_some(region)
+                    };
+                    let same = region.is_none_or(|region| {
+                        pictures_match(&split_picture, (0.0, 0.0), &picture, region)
+                    });
+                    if !same {
+                        eprintln!("[paint-subsequences-verify] mismatch: layer {layer_index}");
+                        PAINT_SUBSEQ_STATS.with(|stats| {
+                            let (r, n, m) = stats.get();
+                            stats.set((r, n, m + 1));
+                        });
+                        subseqs[layer_index] = None;
+                    }
+                }
                 pictures.push(picture);
                 glyph_clip_decisions.push(decisions);
             }
         }
+        if node_reuse && node_paint_stats_trace() {
+            let (reused, recorded, mismatched) = NODE_PAINT_STATS.with(Cell::get);
+            eprintln!(
+                "[node-paint-reuse] frame: {reused} reused, {recorded} recorded, {mismatched} mismatched, {} cached",
+                cache.node_pictures.entries.len()
+            );
+        }
+        cache.subsequences = subseqs;
         cache.pictures = pictures;
         cache.glyph_clip_decisions = glyph_clip_decisions;
+        cache.cull_rects = cull_rects;
+        cache.offsets = offsets;
         cache.tree.note_rebuild();
-        crate::perf::record_paint_path("full-scene-rebuild");
+        crate::perf::record_paint_path(if partial.is_some() {
+            "partial-layer-rebuild"
+        } else {
+            "full-scene-rebuild"
+        });
         composite_skia_layers(
             canvas,
             &cache.pictures,
@@ -1574,10 +3899,47 @@ pub(crate) fn replay_frame(canvas: &Canvas, typeface: &Typeface, mut frame: Repl
             overrides,
             frame.background,
             scale_factor,
+            &cache.offsets,
+            damage,
         );
         return;
     }
     paint_display_list(canvas, typeface, frame, true);
+}
+
+/// Whether `a` drawn at `offset` and `b` paint the same pixels over `area`
+/// (device px, capped to 2048x2048).
+fn pictures_match(kept: &Picture, offset: (f32, f32), fresh: &Picture, area: Rect) -> bool {
+    let area = skia_safe::IRect::from_ltrb(
+        area.left.floor() as i32,
+        area.top.floor() as i32,
+        area.right.ceil() as i32,
+        area.bottom.ceil() as i32,
+    );
+    let width = area.width().clamp(1, 2048);
+    let height = area.height().clamp(1, 2048);
+    let raster = |draw: &dyn Fn(&Canvas)| {
+        let mut surface = skia_safe::surfaces::raster_n32_premul((width, height))?;
+        let canvas = surface.canvas();
+        canvas.clear(skia_safe::Color::TRANSPARENT);
+        canvas.translate((-area.left as f32, -area.top as f32));
+        draw(canvas);
+        let info = ImageInfo::new_n32_premul((width, height), None);
+        let mut pixels = vec![0u8; width as usize * height as usize * 4];
+        surface
+            .read_pixels(&info, &mut pixels, width as usize * 4, (0, 0))
+            .then_some(pixels)
+    };
+    let kept_pixels = raster(&|canvas| {
+        canvas.save();
+        canvas.translate(offset);
+        canvas.draw_picture(kept, None, None);
+        canvas.restore();
+    });
+    let fresh_pixels = raster(&|canvas| {
+        canvas.draw_picture(fresh, None, None);
+    });
+    kept_pixels.is_some() && kept_pixels == fresh_pixels
 }
 
 fn layer_scrollport_clips(
@@ -1711,11 +4073,1384 @@ fn composite_skia_layers(
     overrides: &CompositorOverrides,
     background: w3cos_std::color::Color,
     scale_factor: f32,
+    offsets: &[(f32, f32)],
+    damage: Option<&[crate::retained_layers::ClientDamage]>,
+) {
+    let full = |canvas: &Canvas| {
+        composite_skia_layers_in(
+            canvas,
+            pictures,
+            layers,
+            artifact,
+            scroll_info,
+            overrides,
+            background,
+            scale_factor,
+            offsets,
+        )
+    };
+    let Some(damage) = damage else {
+        full(canvas);
+        return;
+    };
+    let size = canvas.base_layer_size();
+    let placed = PLACED_DAMAGE
+        .with(|slot| slot.borrow_mut().take())
+        .filter(|(at, len, _)| *at == damage.as_ptr() as usize && *len == damage.len())
+        .map(|(_, _, rects)| rects);
+    let rects = match placed {
+        Some(rects) => rects,
+        None => damage_device_rects(
+            damage,
+            layers,
+            artifact,
+            scroll_info,
+            overrides,
+            scale_factor,
+            (size.width as f32, size.height as f32),
+        ),
+    };
+    let Some(rects) = rects else {
+        if paint_damage_verify() {
+            eprintln!(
+                "[paint-damage-verify] full: damage not placeable ({})",
+                UNPLACEABLE.with(std::cell::Cell::get)
+            );
+        }
+        full(canvas);
+        return;
+    };
+    let surface = skia_safe::IRect::from_wh(size.width, size.height);
+    if paint_damage_trace() {
+        static FRAME: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let frame = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut region = skia_safe::Region::new();
+        for rect in &rects {
+            if let Some(rect) = skia_safe::IRect::intersect(rect, &surface) {
+                region.op_rect(rect, skia_safe::region::RegionOp::Union);
+            }
+        }
+        eprintln!(
+            "[paint-damage-trace] frame {frame}: {} entries, union {} px of {}",
+            damage.len(),
+            region_area(&region),
+            surface.width() as i64 * surface.height() as i64
+        );
+        for (position, &(first, end, rect)) in damage.iter().enumerate().take(60) {
+            eprintln!(
+                "[paint-damage-trace]   entry {position}: clients {first}..{end} {} css rect {:.0},{:.0} {:.0}x{:.0}",
+                trace_kind(artifact, first),
+                rect.x,
+                rect.y,
+                rect.width,
+                rect.height
+            );
+        }
+    }
+    if crate::retained_layers::paint_damage_blit_mode() != 0
+        && let Some(moves) = crate::retained_layers::take_damage_moves(damage.len())
+        && !moves.is_empty()
+    {
+        match plan_damage_blit(
+            damage,
+            &moves,
+            layers,
+            artifact,
+            scroll_info,
+            overrides,
+            scale_factor,
+            surface,
+        ) {
+            Ok(plan) => {
+                apply_damage_blit(canvas, &plan, surface, &full);
+                return;
+            }
+            Err(reason) => {
+                PAINT_DAMAGE_BLIT_STATS.with(|stats| {
+                    let mut value = stats.get();
+                    value.1 += 1;
+                    stats.set(value);
+                });
+                if paint_damage_verify() || crate::retained_layers::paint_damage_blit_mode() == 2 {
+                    eprintln!("[paint-damage-blit] fallback: {reason}");
+                }
+            }
+        }
+    }
+    let mut region = skia_safe::Region::new();
+    for rect in &rects {
+        if let Some(rect) = skia_safe::IRect::intersect(rect, &surface) {
+            region.op_rect(rect, skia_safe::region::RegionOp::Union);
+        }
+    }
+    let area = skia_safe::region::Iterator::new(&region)
+        .map(|rect| rect.width() as i64 * rect.height() as i64)
+        .sum::<i64>();
+    let clip = *region.bounds();
+    // Mostly damaged: a clipped composite saves nothing.
+    if area * 10 > surface.width() as i64 * surface.height() as i64 * 7 {
+        if paint_damage_verify() {
+            eprintln!(
+                "[paint-damage-verify] full: damage {area} px in {}x{} is most of the frame",
+                clip.width(),
+                clip.height()
+            );
+        }
+        full(canvas);
+        return;
+    }
+    if !region.is_empty() {
+        let save = canvas.save();
+        canvas.clip_region(&region, skia_safe::ClipOp::Intersect);
+        full(canvas);
+        canvas.restore_to_count(save);
+    }
+    PAINT_DAMAGE_STATS.with(|stats| {
+        let (frames, mismatched) = stats.get();
+        stats.set((frames + 1, mismatched));
+    });
+    if paint_damage_verify() {
+        let differing = verify_damage_composite(canvas, &full);
+        PAINT_DAMAGE_STATS.with(|stats| {
+            let (frames, mismatched) = stats.get();
+            stats.set((frames, mismatched + u32::from(differing > 0)));
+        });
+        eprintln!(
+            "[paint-damage-verify] clip {} rects {} px in {}x{} at ({}, {}) of {}x{}: {}",
+            rects.len(),
+            skia_safe::region::Iterator::new(&region)
+                .map(|rect| rect.width() as i64 * rect.height() as i64)
+                .sum::<i64>(),
+            clip.width(),
+            clip.height(),
+            clip.left,
+            clip.top,
+            surface.width(),
+            surface.height(),
+            if differing == 0 {
+                "same".to_string()
+            } else {
+                format!("DIFF {differing} pixels")
+            }
+        );
+    }
+}
+
+thread_local! {
+    /// (frames blitted, blits given up, verify frames that differed).
+    static PAINT_DAMAGE_BLIT_STATS: std::cell::Cell<(u32, u32, u32)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn paint_damage_blit_stats() -> (u32, u32, u32) {
+    PAINT_DAMAGE_BLIT_STATS.with(std::cell::Cell::get)
+}
+
+/// A damage-blit composite: pixel copies from the previous frame, then a
+/// clipped composite of `redraw`.
+struct DamageBlit {
+    /// (source rect in the previous frame, device offset); sources are
+    /// read before any copy is written.
+    copies: Vec<(skia_safe::IRect, (i32, i32))>,
+    redraw: skia_safe::Region,
+}
+
+/// Per client, the device translation of the layer that draws it:
+/// `Some(Err(()))` in a CSS-transformed (or non-translating) layer, `None`
+/// when no layer draws it.
+fn client_device_translations(
+    layers: &[crate::retained_layers::CompositorLayer],
+    artifact: &PaintArtifact,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    overrides: &CompositorOverrides,
+    scale_factor: f32,
+) -> Vec<Option<Result<(f32, f32), ()>>> {
+    let mut out = vec![None; artifact.nodes.len()];
+    for layer in layers {
+        let translation = if !layer_css_transform(layer, artifact, overrides).is_identity() {
+            Err(())
+        } else {
+            let matrix =
+                compositor_layer_matrix(layer, artifact, scroll_info, overrides, scale_factor);
+            if matrix.is_translate() {
+                let (sx, sy) = layer
+                    .client_indices
+                    .first()
+                    .map_or((0.0, 0.0), |&index| artifact.viewport_scroll_for(index));
+                Ok((
+                    matrix.translate_x() - sx * scale_factor,
+                    matrix.translate_y() - sy * scale_factor,
+                ))
+            } else {
+                Err(())
+            }
+        };
+        for &client in &layer.client_indices {
+            if let Some(slot) = out.get_mut(client) {
+                // A client drawn by two layers under different
+                // translations cannot be placed.
+                *slot = match *slot {
+                    None => Some(translation),
+                    Some(Ok(previous)) if translation == Ok(previous) => Some(Ok(previous)),
+                    _ => Some(Err(())),
+                };
+            }
+        }
+    }
+    out
+}
+
+/// Per (property tree state, viewport scroll) of the layers, the device
+/// translation a client in that state draws under: where a client the cull
+/// rect dropped from every layer would be drawn (Blink maps a chunk through
+/// its property tree state, not through the layer that happens to hold it).
+/// `Err(())` for a CSS-transformed or non-translating layer, or two layers
+/// of one state under different translations.
+type StateTranslations = Vec<(
+    crate::paint_artifact::PaintProperties,
+    (u32, u32),
+    Result<(f32, f32), ()>,
+)>;
+
+fn state_device_translations(
+    layers: &[crate::retained_layers::CompositorLayer],
+    artifact: &PaintArtifact,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    overrides: &CompositorOverrides,
+    scale_factor: f32,
+) -> StateTranslations {
+    let mut out: StateTranslations = Vec::new();
+    for layer in layers {
+        let Some(&first) = layer.client_indices.first() else {
+            continue;
+        };
+        let scroll = artifact.viewport_scroll_for(first);
+        let translation = if !layer_css_transform(layer, artifact, overrides).is_identity() {
+            Err(())
+        } else {
+            let matrix =
+                compositor_layer_matrix(layer, artifact, scroll_info, overrides, scale_factor);
+            if matrix.is_translate() {
+                Ok((
+                    matrix.translate_x() - scroll.0 * scale_factor,
+                    matrix.translate_y() - scroll.1 * scale_factor,
+                ))
+            } else {
+                Err(())
+            }
+        };
+        let key = (scroll.0.to_bits(), scroll.1.to_bits());
+        match out
+            .iter_mut()
+            .find(|(properties, bits, _)| *properties == layer.properties && *bits == key)
+        {
+            Some((_, _, slot)) => {
+                if *slot != translation {
+                    *slot = Err(());
+                }
+            }
+            None => out.push((layer.properties, key, translation)),
+        }
+    }
+    out
+}
+
+/// The translation `client` draws under by its property tree state (see
+/// [`state_device_translations`]); `None` when no layer has that state.
+fn state_translation(
+    states: &StateTranslations,
+    artifact: &PaintArtifact,
+    client: usize,
+) -> Option<Result<(f32, f32), ()>> {
+    let properties = artifact.node_properties.get(client)?;
+    let scroll = artifact.viewport_scroll_for(client);
+    let key = (scroll.0.to_bits(), scroll.1.to_bits());
+    states
+        .iter()
+        .find(|(state, bits, _)| state == properties && *bits == key)
+        .map(|&(_, _, translation)| translation)
+}
+
+/// `rect` (document CSS px) in device pixels under `translation`, rounded
+/// out and padded a pixel for anti-aliasing (as `damage_device_rects`).
+/// `W3COS_PAINT_DAMAGE_TRACE=1`: per damaged frame, print each damage
+/// entry (clients, kind, device area) and, for a blit plan, what makes up
+/// its redraw (diagnostics only).
+pub(crate) fn paint_damage_trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("W3COS_PAINT_DAMAGE_TRACE").is_ok_and(|v| v == "1"))
+}
+
+fn region_area(region: &skia_safe::Region) -> i64 {
+    skia_safe::region::Iterator::new(region)
+        .map(|rect| rect.width() as i64 * rect.height() as i64)
+        .sum()
+}
+
+fn trace_kind(artifact: &PaintArtifact, index: usize) -> String {
+    use w3cos_std::component::ComponentKind;
+    match artifact.nodes.get(index).map(|node| &node.kind) {
+        None => "-".to_string(),
+        Some(ComponentKind::Text { content }) => format!("Text({})", content.len()),
+        Some(kind) => {
+            let name = format!("{kind:?}");
+            name.chars().take(24).collect()
+        }
+    }
+}
+
+fn device_rect(rect: LayoutRect, translation: (f32, f32), scale: f32) -> Option<skia_safe::IRect> {
+    let left = rect.x * scale + translation.0;
+    let top = rect.y * scale + translation.1;
+    let right = (rect.x + rect.width) * scale + translation.0;
+    let bottom = (rect.y + rect.height) * scale + translation.1;
+    if !(left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite()) {
+        return None;
+    }
+    Some(skia_safe::IRect::from_ltrb(
+        (left.floor() - 1.0) as i32,
+        (top.floor() - 1.0) as i32,
+        (right.ceil() + 1.0) as i32,
+        (bottom.ceil() + 1.0) as i32,
+    ))
+}
+
+fn irect_contains(outer: &skia_safe::IRect, inner: &skia_safe::IRect) -> bool {
+    inner.is_empty()
+        || (outer.left <= inner.left
+            && outer.top <= inner.top
+            && outer.right >= inner.right
+            && outer.bottom >= inner.bottom)
+}
+
+/// Plan copying each moved span's pixels by its device offset. Every pixel
+/// of a copy's destination outside `redraw` then equals the new frame's:
+/// only the span's clients (shifted unchanged) and its ancestors paint
+/// there, and the ancestors paint one solid colour across all sources and
+/// destinations (no image, radius, shadow, filter, opacity, transform or
+/// scrollbar, the copies inside their padding boxes). Anything else that
+/// paints over a source or a destination, the uncovered parts of sources,
+/// the parts of destinations whose source is off the surface, and every
+/// changed client's damage are composited again.
+#[allow(clippy::too_many_arguments)]
+fn plan_damage_blit(
+    damage: &[crate::retained_layers::ClientDamage],
+    moves: &[crate::retained_layers::MovedSpan],
+    layers: &[crate::retained_layers::CompositorLayer],
+    artifact: &PaintArtifact,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    overrides: &CompositorOverrides,
+    scale: f32,
+    surface: skia_safe::IRect,
+) -> Result<DamageBlit, &'static str> {
+    use skia_safe::region::RegionOp;
+    use w3cos_std::style::Overflow;
+    if artifact
+        .canvas_background_style
+        .as_ref()
+        .is_some_and(|style| {
+            style
+                .background_image()
+                .as_deref()
+                .is_some_and(|image| image.trim() != "none")
+        })
+    {
+        return Err("canvas background image");
+    }
+    let n = artifact.nodes.len();
+    let translations = client_device_translations(layers, artifact, scroll_info, overrides, scale);
+    let states = state_device_translations(layers, artifact, scroll_info, overrides, scale);
+    // A client no layer draws (the cull rect dropped it) placed by its state.
+    let placed = |client: usize| {
+        translations
+            .get(client)
+            .copied()
+            .flatten()
+            .or_else(|| state_translation(&states, artifact, client))
+    };
+    let mut in_span = vec![false; n];
+    let mut is_move_entry = vec![false; damage.len()];
+    let mut copies = Vec::with_capacity(moves.len());
+    let mut uncovered = skia_safe::Region::new();
+    let mut sources = skia_safe::Region::new();
+    let mut destinations = skia_safe::Region::new();
+    let mut by_offset: Vec<((i32, i32), skia_safe::Region)> = Vec::new();
+    for &(position, (dx, dy), old) in moves {
+        let &(first, end, _) = damage.get(position).ok_or("move entry out of range")?;
+        *is_move_entry
+            .get_mut(position)
+            .ok_or("move entry out of range")? = true;
+        let mut translation = None;
+        for client in first..end.min(n) {
+            in_span[client] = true;
+            match translations[client] {
+                None => {}
+                Some(Err(())) => return Err("moved client in a transformed layer"),
+                Some(Ok(t)) => match translation {
+                    None => translation = Some(t),
+                    Some(previous) if previous == t => {}
+                    Some(_) => return Err("moved span under two translations"),
+                },
+            }
+        }
+        let Some(translation) = translation else {
+            continue;
+        };
+        let (ddx, ddy) = (dx * scale, dy * scale);
+        if (ddx - ddx.round()).abs() > 1e-3 || (ddy - ddy.round()).abs() > 1e-3 {
+            return Err("fractional device offset");
+        }
+        let delta = (ddx.round() as i32, ddy.round() as i32);
+        let full_source = device_rect(old, translation, scale).ok_or("non-finite rect")?;
+        let full_destination = full_source.with_offset(delta);
+        let Some(source) = skia_safe::IRect::intersect(&full_source, &surface) else {
+            // Nothing of it was on the surface: composite where it lands.
+            if let Some(rect) = skia_safe::IRect::intersect(&full_destination, &surface) {
+                uncovered.op_rect(rect, RegionOp::Union);
+            }
+            continue;
+        };
+        let Some(destination) = skia_safe::IRect::intersect(&source.with_offset(delta), &surface)
+        else {
+            continue;
+        };
+        let source = destination.with_offset((-delta.0, -delta.1));
+        // Destination pixels whose source was off the surface.
+        if let Some(rect) = skia_safe::IRect::intersect(&full_destination, &surface) {
+            let mut missing = skia_safe::Region::from_rect(rect);
+            missing.op_rect(destination, RegionOp::Difference);
+            uncovered.op_region(&missing, RegionOp::Union);
+        }
+        sources.op_rect(source, RegionOp::Union);
+        // Copies by one offset may overlap (a pixel gets the same source
+        // either way); copies by different offsets may not.
+        if by_offset
+            .iter()
+            .any(|(offset, region)| *offset != delta && region.intersects_rect(destination))
+        {
+            return Err("overlapping destinations of different offsets");
+        }
+        match by_offset.iter_mut().find(|(offset, _)| *offset == delta) {
+            Some((_, region)) => {
+                region.op_rect(destination, RegionOp::Union);
+            }
+            None => by_offset.push((delta, skia_safe::Region::from_rect(destination))),
+        }
+        destinations.op_rect(destination, RegionOp::Union);
+        copies.push((source, delta));
+    }
+    if copies.is_empty() {
+        return Err("no copy on the surface");
+    }
+    // Every source is read into a buffer before any copy is written, so a
+    // source may overlap another copy's destination.
+    let mut touched = sources.clone();
+    touched.op_region(&destinations, RegionOp::Union);
+    let bounds = *touched.bounds();
+    // Ancestors of the moved clients outside the spans.
+    let mut ancestor = vec![false; n];
+    for client in 0..n {
+        if !in_span[client] {
+            continue;
+        }
+        let mut parent = artifact.nodes[client].parent;
+        while let Some(index) = parent {
+            if index >= n || in_span[index] || ancestor[index] {
+                break;
+            }
+            ancestor[index] = true;
+            parent = artifact.nodes[index].parent;
+        }
+    }
+    for index in (0..n).filter(|&index| ancestor[index]) {
+        let style = artifact.nodes[index].style.as_style();
+        if style.opacity < 1.0
+            || style
+                .filter()
+                .as_deref()
+                .is_some_and(|filter| filter.trim() != "none")
+            || !style.transform().is_identity()
+            || style.backdrop_blur().is_some()
+            || style.box_shadow().is_some()
+            || !style.box_shadows().is_empty()
+            || style
+                .background_image()
+                .as_deref()
+                .is_some_and(|image| image.trim() != "none")
+            || style.border_radius() != 0.0
+            || [
+                style.border_top_left_radius(),
+                style.border_top_right_radius(),
+                style.border_bottom_right_radius(),
+                style.border_bottom_left_radius(),
+            ]
+            .iter()
+            .any(|radius| radius.is_some_and(|radius| radius != 0.0))
+        {
+            return Err("ancestor paint is not one solid colour");
+        }
+        let scrolls = [
+            style.overflow(),
+            style.overflow_x().unwrap_or(style.overflow()),
+            style.overflow_y().unwrap_or(style.overflow()),
+        ]
+        .iter()
+        .any(|overflow| matches!(overflow, Overflow::Scroll | Overflow::Auto));
+        if scrolls {
+            return Err("ancestor scroll container (scrollbars)");
+        }
+        let paints = style.background.a > 0
+            || style.border_width() > 0.0
+            || [
+                style.border_top_width(),
+                style.border_right_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
+            ]
+            .iter()
+            .any(|width| width.is_some_and(|width| width > 0.0))
+            || style.clip().is_some()
+            || !matches!(style.overflow(), Overflow::Visible);
+        if !paints {
+            continue;
+        }
+        let Some(rect) = artifact.rect_by_index.get(index).copied().flatten() else {
+            return Err("painting ancestor without a box");
+        };
+        let Some(Ok(translation)) = placed(index) else {
+            return Err("painting ancestor not placeable");
+        };
+        let left = style.border_left_width().unwrap_or(style.border_width());
+        let top = style.border_top_width().unwrap_or(style.border_width());
+        let right = style.border_right_width().unwrap_or(style.border_width());
+        let bottom = style.border_bottom_width().unwrap_or(style.border_width());
+        let padding_box = LayoutRect {
+            x: rect.x + left,
+            y: rect.y + top,
+            width: (rect.width - left - right).max(0.0),
+            height: (rect.height - top - bottom).max(0.0),
+        };
+        let padded = device_rect(padding_box, translation, scale).ok_or("non-finite rect")?;
+        // Strictly inside: drop the anti-aliasing pad on each side.
+        let inner = skia_safe::IRect::from_ltrb(
+            padded.left + 2,
+            padded.top + 2,
+            padded.right - 2,
+            padded.bottom - 2,
+        );
+        if !irect_contains(&inner, &bounds) {
+            return Err("copies leave an ancestor's padding box");
+        }
+    }
+    let trace = paint_damage_trace();
+    if trace {
+        eprintln!(
+            "[paint-damage-trace]   blit: {} copies {:?}; uncovered {} px",
+            copies.len(),
+            copies
+                .iter()
+                .map(|(source, delta)| (
+                    source.left,
+                    source.top,
+                    source.width(),
+                    source.height(),
+                    *delta
+                ))
+                .collect::<Vec<_>>(),
+            region_area(&uncovered)
+        );
+    }
+    let mut redraw = uncovered;
+    // Uncovered parts of the sources.
+    let mut exposed = sources.clone();
+    exposed.op_region(&destinations, RegionOp::Difference);
+    redraw.op_region(&exposed, RegionOp::Union);
+    if trace {
+        eprintln!(
+            "[paint-damage-trace]   exposed {} px, redraw so far {} px",
+            region_area(&exposed),
+            region_area(&redraw)
+        );
+    }
+    // Whatever else paints over a source or destination, where it lands.
+    let mut add_overlaps = |rect: skia_safe::IRect, redraw: &mut skia_safe::Region| {
+        if !touched.intersects_rect(rect) {
+            return;
+        }
+        for (source, delta) in &copies {
+            let destination = source.with_offset(*delta);
+            if let Some(hit) = skia_safe::IRect::intersect(&rect, &destination) {
+                redraw.op_rect(hit, RegionOp::Union);
+            }
+            if let Some(hit) = skia_safe::IRect::intersect(&rect, source) {
+                redraw.op_rect(hit.with_offset(*delta), RegionOp::Union);
+            }
+        }
+    };
+    let mut changed = vec![false; n];
+    for (position, &(first, end, rect)) in damage.iter().enumerate() {
+        if is_move_entry[position] {
+            continue;
+        }
+        let Some(Ok(translation)) = placed(first) else {
+            return Err("changed client not placeable");
+        };
+        if (first..end.min(n)).any(|client| placed(client) != Some(Ok(translation))) {
+            return Err("changed span under two translations");
+        }
+        for client in first..end.min(n) {
+            changed[client] = true;
+        }
+        let device = device_rect(rect, translation, scale).ok_or("non-finite rect")?;
+        if let Some(device) = skia_safe::IRect::intersect(&device, &surface) {
+            let before = if trace { region_area(&redraw) } else { 0 };
+            redraw.op_rect(device, RegionOp::Union);
+            let own = if trace { region_area(&redraw) } else { 0 };
+            add_overlaps(device, &mut redraw);
+            if trace {
+                eprintln!(
+                    "[paint-damage-trace]   changed entry {position} clients {first}..{end} {}: rect {}x{} adds {} px, its overlaps with copies add {} px",
+                    trace_kind(artifact, first),
+                    device.width(),
+                    device.height(),
+                    own - before,
+                    region_area(&redraw) - own
+                );
+            }
+        }
+    }
+    let mut others: Vec<(i64, usize, skia_safe::IRect)> = Vec::new();
+    for client in 0..n {
+        if in_span[client] || ancestor[client] || changed[client] {
+            continue;
+        }
+        let translation = match translations[client] {
+            None => continue,
+            Some(Err(())) => {
+                // Not placeable: it must not be near the copies at all.
+                return Err("unplaceable client");
+            }
+            Some(Ok(translation)) => translation,
+        };
+        let Ok(ink) = crate::retained_layers::client_ink_bounds(artifact, client) else {
+            return Err("client ink unbounded");
+        };
+        let Some(ink) = ink else {
+            continue;
+        };
+        if let Some(device) = device_rect(ink, translation, scale) {
+            let before = if trace { region_area(&redraw) } else { 0 };
+            add_overlaps(device, &mut redraw);
+            if trace {
+                let added = region_area(&redraw) - before;
+                if added > 0 {
+                    others.push((added, client, device));
+                }
+            }
+        }
+    }
+    if trace {
+        others.sort_by(|a, b| b.0.cmp(&a.0));
+        eprintln!(
+            "[paint-damage-trace]   other clients' ink over the copies: {} clients add {} px; top {:?}",
+            others.len(),
+            others.iter().map(|o| o.0).sum::<i64>(),
+            others
+                .iter()
+                .take(6)
+                .map(|(added, client, device)| (
+                    *added,
+                    *client,
+                    trace_kind(artifact, *client),
+                    device.left,
+                    device.top,
+                    device.width(),
+                    device.height()
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    redraw.op_rect(surface, RegionOp::Intersect);
+    if trace {
+        eprintln!(
+            "[paint-damage-trace]   redraw total {} px",
+            region_area(&redraw)
+        );
+    }
+    let area = skia_safe::region::Iterator::new(&redraw)
+        .map(|rect| rect.width() as i64 * rect.height() as i64)
+        .sum::<i64>();
+    // Mostly redrawn: the copies save nothing.
+    if area * 10 > surface.width() as i64 * surface.height() as i64 * 7 {
+        return Err("most of the frame is redrawn");
+    }
+    Ok(DamageBlit { copies, redraw })
+}
+
+/// Copy, then composite `plan.redraw`; count (and in verify mode compare).
+fn apply_damage_blit(
+    canvas: &Canvas,
+    plan: &DamageBlit,
+    surface: skia_safe::IRect,
+    full: &dyn Fn(&Canvas),
+) {
+    if !blit_in_place(canvas, plan, surface) && !blit_buffered(canvas, plan, full) {
+        return;
+    }
+    let mut redraw = plan.redraw.clone();
+    redraw.op_rect(surface, skia_safe::region::RegionOp::Intersect);
+    if !redraw.is_empty() {
+        let save = canvas.save();
+        canvas.clip_region(&redraw, skia_safe::ClipOp::Intersect);
+        full(canvas);
+        canvas.restore_to_count(save);
+    }
+    blit_count(canvas, plan, surface, full);
+}
+
+/// The copies of a plan whose moves are all one vertical offset, done in
+/// the surface's own pixels: the union of the sources, row by row away from
+/// the direction of the move (as `memmove`), so every source row is read
+/// before a copy writes over it. `false`: not such a plan, or no direct
+/// pixel access; nothing was written.
+fn blit_in_place(canvas: &Canvas, plan: &DamageBlit, surface: skia_safe::IRect) -> bool {
+    let Some(&(_, delta)) = plan.copies.first() else {
+        return true;
+    };
+    if delta.0 != 0 || plan.copies.iter().any(|&(_, other)| other != delta) {
+        return false;
+    }
+    let Some(pixmap) = canvas.peek_pixels() else {
+        return false;
+    };
+    let bpp = pixmap.info().bytes_per_pixel();
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let row_bytes = pixmap.row_bytes();
+    let base = pixmap.writable_addr() as *mut u8;
+    if base.is_null() || bpp == 0 || (width, height) != (surface.width(), surface.height()) {
+        return false;
+    }
+    let mut sources = skia_safe::Region::new();
+    for (source, _) in &plan.copies {
+        sources.op_rect(*source, skia_safe::region::RegionOp::Union);
+    }
+    // Rows of each source rect; the plan keeps sources and destinations on
+    // the surface.
+    let mut rows: Vec<(i32, i32, i32)> = Vec::new();
+    for rect in skia_safe::region::Iterator::new(&sources) {
+        let (top, bottom) = (rect.top.max(0), rect.bottom.min(height));
+        let (left, right) = (rect.left.max(0), rect.right.min(width));
+        if left >= right {
+            continue;
+        }
+        for y in top..bottom {
+            let to = y + delta.1;
+            if (0..height).contains(&to) {
+                rows.push((y, left, right));
+            }
+        }
+    }
+    // Moving down: the lowest rows first; moving up: the highest first.
+    if delta.1 > 0 {
+        rows.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    } else {
+        rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+    for (y, left, right) in rows {
+        let to = y + delta.1;
+        let start = left as usize * bpp;
+        let len = (right - left) as usize * bpp;
+        // SAFETY: both rows lie inside the pixmap the canvas owns for this
+        // call (rows and columns clamped to its size above); `copy` allows
+        // the overlap of a row with itself.
+        unsafe {
+            std::ptr::copy(
+                base.add(y as usize * row_bytes + start),
+                base.add(to as usize * row_bytes + start),
+                len,
+            );
+        }
+    }
+    true
+}
+
+/// The copies of a plan through buffers read before any is written.
+/// `false`: the previous frame could not be read, so it composited in full.
+fn blit_buffered(canvas: &Canvas, plan: &DamageBlit, full: &dyn Fn(&Canvas)) -> bool {
+    let mut buffers = Vec::with_capacity(plan.copies.len());
+    for (source, _) in &plan.copies {
+        let info = ImageInfo::new(
+            (source.width(), source.height()),
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            None,
+        );
+        let row = source.width() as usize * 4;
+        let mut pixels = vec![0u8; row * source.height() as usize];
+        if !canvas.read_pixels(&info, &mut pixels, row, (source.left, source.top)) {
+            // Cannot read the previous frame: composite in full.
+            full(canvas);
+            return false;
+        }
+        buffers.push((info, row, pixels));
+    }
+    for ((source, delta), (info, row, pixels)) in plan.copies.iter().zip(&buffers) {
+        let _ = canvas.write_pixels(
+            info,
+            pixels,
+            *row,
+            (source.left + delta.0, source.top + delta.1),
+        );
+    }
+    true
+}
+
+/// Count a blit (and in verify mode compare it against a full composite).
+fn blit_count(
+    canvas: &Canvas,
+    plan: &DamageBlit,
+    surface: skia_safe::IRect,
+    full: &dyn Fn(&Canvas),
+) {
+    PAINT_DAMAGE_BLIT_STATS.with(|stats| {
+        let mut value = stats.get();
+        value.0 += 1;
+        stats.set(value);
+    });
+    if crate::retained_layers::paint_damage_blit_mode() == 2 || paint_damage_verify() {
+        w3cos_dom::verify_hit!("W3COS_PAINT_DAMAGE_BLIT");
+        let differing = verify_damage_composite(canvas, full);
+        if differing > 0 {
+            PAINT_DAMAGE_BLIT_STATS.with(|stats| {
+                let mut value = stats.get();
+                value.2 += 1;
+                stats.set(value);
+            });
+        }
+        let mut redraw = plan.redraw.clone();
+        redraw.op_rect(surface, skia_safe::region::RegionOp::Intersect);
+        let area = skia_safe::region::Iterator::new(&redraw)
+            .map(|rect| rect.width() as i64 * rect.height() as i64)
+            .sum::<i64>();
+        eprintln!(
+            "[paint-damage-blit-verify] {} copies, redraw {area} px of {}x{}: {}",
+            plan.copies.len(),
+            surface.width(),
+            surface.height(),
+            if differing == 0 {
+                "same".to_string()
+            } else {
+                format!("DIFF {differing} pixels")
+            }
+        );
+    }
+}
+
+/// Composite in full off-screen and count the pixels that differ from
+/// `canvas`.
+fn verify_damage_composite(canvas: &Canvas, full: &dyn Fn(&Canvas)) -> usize {
+    let size = canvas.base_layer_size();
+    let info = ImageInfo::new(
+        (size.width, size.height),
+        ColorType::RGBA8888,
+        AlphaType::Premul,
+        None,
+    );
+    let Some(mut fresh) = Surface::new_raster(&info, None, None) else {
+        return usize::MAX;
+    };
+    full(fresh.canvas());
+    let row = size.width as usize * 4;
+    let mut a = vec![0u8; row * size.height as usize];
+    let mut b = vec![0u8; row * size.height as usize];
+    if !canvas.read_pixels(&info, &mut a, row, (0, 0))
+        || !fresh.read_pixels(&info, &mut b, row, (0, 0))
+    {
+        return usize::MAX;
+    }
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count()
+}
+
+/// Places damage entries like `damage_device_rects` (whose answer on the
+/// whole damage still decides), for early answers while the damage is
+/// still being measured: the off-surface skip's "may this reach the
+/// surface?" and the early-out's coverage.
+#[derive(Default)]
+struct DamageSurfaceProbe {
+    /// Per client, the layer drawing it (`u32::MAX`: none); built once.
+    layer_of: Option<Vec<u32>>,
+    /// Per layer, its device translation (`None`: not a plain translation).
+    translation: Vec<Option<Option<(f32, f32)>>>,
+}
+
+impl DamageSurfaceProbe {
+    /// Calls `visit` with each entry's device rect (left, top, right,
+    /// bottom; unpadded) per layer drawing one of its clients, until it
+    /// returns `true`. `None`: an entry cannot be placed this simply.
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &mut self,
+        damage: &[crate::retained_layers::ClientDamage],
+        layers: &[crate::retained_layers::CompositorLayer],
+        artifact: &PaintArtifact,
+        scroll_info: &[Option<(f32, f32, LayoutRect)>],
+        overrides: &CompositorOverrides,
+        scale_factor: f32,
+        visit: &mut dyn FnMut(f32, f32, f32, f32) -> bool,
+    ) -> Option<bool> {
+        let layer_of = self.layer_of.get_or_insert_with(|| {
+            let mut map = vec![u32::MAX; artifact.nodes.len()];
+            for (position, layer) in layers.iter().enumerate() {
+                for &client in &layer.client_indices {
+                    if let Some(slot) = map.get_mut(client) {
+                        *slot = position as u32;
+                    }
+                }
+            }
+            map
+        });
+        if self.translation.len() != layers.len() {
+            self.translation = vec![None; layers.len()];
+        }
+        for &(start, end, rect) in damage {
+            let mut placed = false;
+            for client in start..end {
+                let &layer = layer_of.get(client)?;
+                if layer == u32::MAX {
+                    continue;
+                }
+                let layer_index = layer as usize;
+                let translation = *self.translation[layer_index].get_or_insert_with(|| {
+                    let layer = &layers[layer_index];
+                    if !layer_css_transform(layer, artifact, overrides).is_identity() {
+                        return None;
+                    }
+                    let matrix = compositor_layer_matrix(
+                        layer,
+                        artifact,
+                        scroll_info,
+                        overrides,
+                        scale_factor,
+                    );
+                    if !matrix.is_translate() {
+                        return None;
+                    }
+                    let (sx, sy) = layer
+                        .client_indices
+                        .first()
+                        .map_or((0.0, 0.0), |&index| artifact.viewport_scroll_for(index));
+                    Some((
+                        matrix.translate_x() - sx * scale_factor,
+                        matrix.translate_y() - sy * scale_factor,
+                    ))
+                });
+                let (tx, ty) = translation?;
+                placed = true;
+                let (x, y) = (rect.x * scale_factor, rect.y * scale_factor);
+                let left = x + tx;
+                let top = y + ty;
+                let right = (x + rect.width * scale_factor) + tx;
+                let bottom = (y + rect.height * scale_factor) + ty;
+                if !(left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite())
+                {
+                    return None;
+                }
+                if visit(left, top, right, bottom) {
+                    return Some(true);
+                }
+            }
+            if !placed {
+                return None;
+            }
+        }
+        Some(false)
+    }
+
+    /// A conservative "does this damage reach the surface?": `true` also
+    /// whenever an entry cannot be placed simply.
+    #[allow(clippy::too_many_arguments)]
+    fn may_reach(
+        &mut self,
+        damage: &[crate::retained_layers::ClientDamage],
+        layers: &[crate::retained_layers::CompositorLayer],
+        artifact: &PaintArtifact,
+        scroll_info: &[Option<(f32, f32, LayoutRect)>],
+        overrides: &CompositorOverrides,
+        scale_factor: f32,
+        surface: (f32, f32),
+    ) -> bool {
+        self.place(
+            damage,
+            layers,
+            artifact,
+            scroll_info,
+            overrides,
+            scale_factor,
+            &mut |left, top, right, bottom| {
+                // Padded a pixel like `damage_device_rects`.
+                !(right <= -1.0
+                    || bottom <= -1.0
+                    || left >= surface.0 + 1.0
+                    || top >= surface.1 + 1.0)
+            },
+        )
+        .is_none_or(|reached| reached)
+    }
+}
+
+/// A lower bound on the area a union of rects covers: the surface split
+/// into a grid, counting only the cells some single rect covers whole.
+struct TileCoverage {
+    width: i64,
+    height: i64,
+    covered: Vec<bool>,
+    area: i64,
+}
+
+impl TileCoverage {
+    const COLUMNS: i64 = 32;
+    const ROWS: i64 = 18;
+
+    fn new(width: i64, height: i64) -> Self {
+        Self {
+            width,
+            height,
+            covered: vec![false; (Self::COLUMNS * Self::ROWS) as usize],
+            area: 0,
+        }
+    }
+
+    fn column_edge(&self, column: i64) -> i64 {
+        column * self.width / Self::COLUMNS
+    }
+
+    fn row_edge(&self, row: i64) -> i64 {
+        row * self.height / Self::ROWS
+    }
+
+    /// Adds a device rect (unpadded); returns the covered area so far.
+    fn add(&mut self, left: f32, top: f32, right: f32, bottom: f32) -> i64 {
+        if self.width <= 0 || self.height <= 0 {
+            return self.area;
+        }
+        let (left, top) = (left.ceil() as i64, top.ceil() as i64);
+        let (right, bottom) = (right.floor() as i64, bottom.floor() as i64);
+        let first_column = (left.max(0) * Self::COLUMNS / self.width).max(0);
+        let first_row = (top.max(0) * Self::ROWS / self.height).max(0);
+        for row in first_row..Self::ROWS {
+            let (row_top, row_bottom) = (self.row_edge(row), self.row_edge(row + 1));
+            if row_bottom > bottom {
+                break;
+            }
+            if row_top < top {
+                continue;
+            }
+            for column in first_column..Self::COLUMNS {
+                let (column_left, column_right) =
+                    (self.column_edge(column), self.column_edge(column + 1));
+                if column_right > right {
+                    break;
+                }
+                if column_left < left {
+                    continue;
+                }
+                let cell = &mut self.covered[(row * Self::COLUMNS + column) as usize];
+                if !*cell {
+                    *cell = true;
+                    self.area += (column_right - column_left) * (row_bottom - row_top);
+                }
+            }
+        }
+        self.area
+    }
+
+    /// Past the share of the frame where a clipped composite saves nothing
+    /// (the check in `composite_skia_layers`).
+    fn most_of(&self) -> bool {
+        self.area * 10 > self.width * self.height * 7
+    }
+}
+
+thread_local! {
+    /// Damage entries of clients no layer draws (the cull rect dropped them)
+    /// that `damage_device_rects` placed by their property tree state.
+    pub(crate) static DAMAGE_CULLED_PLACED: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+// Why `damage_device_rects` last gave up (`W3COS_PAINT_DAMAGE_VERIFY` prints it).
+thread_local! {
+    static UNPLACEABLE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("") };
+}
+
+fn note_unplaceable(reason: &'static str) {
+    UNPLACEABLE.with(|cell| cell.set(reason));
+}
+
+/// Device rects holding every damaged client's old and new paint, as placed
+/// by the layer that draws it now (entries are in client order). A span
+/// entry is placed once; every client of it that a layer draws must be
+/// drawn under the same translation.
+/// `None`: an entry has no client in any layer, a span's clients are drawn
+/// under different translations, or a damaged client is in a
+/// CSS-transformed layer (its matrix follows the layer bounds, which change
+/// with content).
+fn damage_device_rects(
+    damage: &[crate::retained_layers::ClientDamage],
+    layers: &[crate::retained_layers::CompositorLayer],
+    artifact: &PaintArtifact,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    overrides: &CompositorOverrides,
+    scale_factor: f32,
+    surface: (f32, f32),
+) -> Option<Vec<skia_safe::IRect>> {
+    // Per client: the first entry covering it. Single-client entries of one
+    // client are adjacent; a span covers its clients alone.
+    let mut first = vec![u32::MAX; artifact.nodes.len()];
+    for (position, &(start, end, _)) in damage.iter().enumerate().rev() {
+        let Some(slots) = first.get_mut(start..end) else {
+            note_unplaceable("r0");
+            return None;
+        };
+        for slot in slots {
+            *slot = position as u32;
+        }
+    }
+    let mut placed: Vec<Option<(u32, u32)>> = vec![None; damage.len()];
+    let mut out = Vec::new();
+    if paint_damage_trace() {
+        eprintln!(
+            "[paint-damage-trace]   place: {} clients, {} layers, {} layer clients, {} entries covering {} clients",
+            artifact.nodes.len(),
+            layers.len(),
+            layers
+                .iter()
+                .map(|layer| layer.client_indices.len())
+                .sum::<usize>(),
+            damage.len(),
+            damage
+                .iter()
+                .map(|&(start, end, _)| end - start)
+                .sum::<usize>()
+        );
+    }
+    for layer in layers {
+        let mut translation = None;
+        for &client in &layer.client_indices {
+            let Some(&start) = first.get(client) else {
+                continue;
+            };
+            if start == u32::MAX {
+                continue;
+            }
+            let (tx, ty) = match translation {
+                Some(translation) => translation,
+                None => {
+                    if !layer_css_transform(layer, artifact, overrides).is_identity() {
+                        {
+                            note_unplaceable("r1");
+                            return None;
+                        }
+                    }
+                    let matrix = compositor_layer_matrix(
+                        layer,
+                        artifact,
+                        scroll_info,
+                        overrides,
+                        scale_factor,
+                    );
+                    // Without a CSS transform the layer matrix is a translation.
+                    if !matrix.is_translate() {
+                        {
+                            note_unplaceable("r2");
+                            return None;
+                        }
+                    }
+                    let (sx, sy) = layer
+                        .client_indices
+                        .first()
+                        .map_or((0.0, 0.0), |&index| artifact.viewport_scroll_for(index));
+                    let value = (
+                        matrix.translate_x() - sx * scale_factor,
+                        matrix.translate_y() - sy * scale_factor,
+                    );
+                    translation = Some(value);
+                    value
+                }
+            };
+            let bits = (tx.to_bits(), ty.to_bits());
+            let mut position = start as usize;
+            while position < damage.len()
+                && (damage[position].0..damage[position].1).contains(&client)
+            {
+                let rect = damage[position].2;
+                let span = damage[position].1 - damage[position].0 > 1;
+                let previous = placed[position].replace(bits);
+                position += 1;
+                if span {
+                    match previous {
+                        Some(previous) if previous == bits => continue,
+                        Some(_) => return None,
+                        None => {}
+                    }
+                }
+                let (x, y) = (rect.x * scale_factor, rect.y * scale_factor);
+                let left = x + tx;
+                let top = y + ty;
+                let right = (x + rect.width * scale_factor) + tx;
+                let bottom = (y + rect.height * scale_factor) + ty;
+                if !(left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite())
+                {
+                    {
+                        note_unplaceable("r3");
+                        return None;
+                    }
+                }
+                // Padded a pixel for anti-aliasing; a rect off the surface
+                // damages nothing.
+                if right <= -1.0
+                    || bottom <= -1.0
+                    || left >= surface.0 + 1.0
+                    || top >= surface.1 + 1.0
+                {
+                    continue;
+                }
+                // Rounded out and padded, inside the padded surface.
+                out.push(skia_safe::IRect::from_ltrb(
+                    (left.floor() - 1.0).max(-1.0) as i32,
+                    (top.floor() - 1.0).max(-1.0) as i32,
+                    (right.ceil() + 1.0).min(surface.0 + 1.0) as i32,
+                    (bottom.ceil() + 1.0).min(surface.1 + 1.0) as i32,
+                ));
+                if span {
+                    // A span is one entry: later clients only check it.
+                    break;
+                }
+            }
+        }
+    }
+    // Entries no layer placed: clients the cull rect dropped from this
+    // frame's layers (their old ink, painted last frame, still needs a
+    // repaint), placed by their property tree state.
+    let states = placed
+        .iter()
+        .any(Option::is_none)
+        .then(|| state_device_translations(layers, artifact, scroll_info, overrides, scale_factor));
+    for (position, &(start, end, rect)) in damage.iter().enumerate() {
+        if placed[position].is_some() {
+            continue;
+        }
+        let Some(states) = states.as_ref() else {
+            break;
+        };
+        let translation = state_translation(states, artifact, start);
+        // Every client of a span shares the first one's state.
+        let same_state = artifact
+            .node_properties
+            .get(start..end)
+            .is_some_and(|states| {
+                let attached = artifact.viewport_attached(start);
+                states.iter().all(|state| *state == states[0])
+                    && (start + 1..end).all(|client| artifact.viewport_attached(client) == attached)
+            });
+        if !same_state {
+            note_unplaceable("r5");
+            return None;
+        }
+        let Some(Ok((tx, ty))) = translation else {
+            note_unplaceable("r4");
+            return None;
+        };
+        DAMAGE_CULLED_PLACED.with(|count| count.set(count.get() + 1));
+        let (x, y) = (rect.x * scale_factor, rect.y * scale_factor);
+        let left = x + tx;
+        let top = y + ty;
+        let right = (x + rect.width * scale_factor) + tx;
+        let bottom = (y + rect.height * scale_factor) + ty;
+        if !(left.is_finite() && top.is_finite() && right.is_finite() && bottom.is_finite()) {
+            note_unplaceable("r3");
+            return None;
+        }
+        if right <= -1.0 || bottom <= -1.0 || left >= surface.0 + 1.0 || top >= surface.1 + 1.0 {
+            continue;
+        }
+        out.push(skia_safe::IRect::from_ltrb(
+            (left.floor() - 1.0).max(-1.0) as i32,
+            (top.floor() - 1.0).max(-1.0) as i32,
+            (right.ceil() + 1.0).min(surface.0 + 1.0) as i32,
+            (bottom.ceil() + 1.0).min(surface.1 + 1.0) as i32,
+        ));
+    }
+    Some(out)
+}
+
+/// What a composite's pixels depend on besides the layers' recordings and
+/// the clients `paint_damage` follows: surface size, scroll offsets,
+/// compositor overrides, background and scale.
+fn composite_key(
+    canvas: &Canvas,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    overrides: &CompositorOverrides,
+    background: w3cos_std::color::Color,
+    scale_factor: f32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    let size = canvas.base_layer_size();
+    (size.width, size.height, scale_factor.to_bits()).hash(&mut hasher);
+    format!("{background:?}").hash(&mut hasher);
+    scroll_info.len().hash(&mut hasher);
+    // Scroll offsets, not scrollports: a scrollport is its scroller's box,
+    // which `paint_damage` covers when it moves or resizes.
+    for (index, info) in scroll_info.iter().enumerate() {
+        if let Some((x, y, _)) = info {
+            (index, x.to_bits(), y.to_bits()).hash(&mut hasher);
+        }
+    }
+    let mut opacity = overrides
+        .opacity
+        .iter()
+        .map(|(k, v)| (*k, v.to_bits()))
+        .collect::<Vec<_>>();
+    opacity.sort_unstable();
+    opacity.hash(&mut hasher);
+    let mut transform = overrides
+        .transform
+        .iter()
+        .map(|(k, v)| (*k, format!("{v:?}")))
+        .collect::<Vec<_>>();
+    transform.sort_unstable();
+    transform.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn composite_skia_layers_in(
+    canvas: &Canvas,
+    pictures: &[Picture],
+    layers: &[crate::retained_layers::CompositorLayer],
+    artifact: &PaintArtifact,
+    scroll_info: &[Option<(f32, f32, LayoutRect)>],
+    overrides: &CompositorOverrides,
+    background: w3cos_std::color::Color,
+    scale_factor: f32,
+    offsets: &[(f32, f32)],
 ) {
     canvas.clear(to_skia_color(background, 1.0));
     paint_canvas_background_image(canvas, Some(artifact), scale_factor);
-    for (layer, picture) in layers.iter().zip(pictures) {
-        let matrix = compositor_layer_matrix(layer, artifact, scroll_info, overrides, scale_factor);
+    for (layer_index, (layer, picture)) in layers.iter().zip(pictures).enumerate() {
+        let mut matrix =
+            compositor_layer_matrix(layer, artifact, scroll_info, overrides, scale_factor);
+        // A moved layer that kept its recording draws it at its offset.
+        if let Some(&offset) = offsets.get(layer_index)
+            && offset != (0.0, 0.0)
+        {
+            matrix = Matrix::concat(&matrix, &Matrix::translate(offset));
+        }
         let opacity = compositor_layer_opacity(layer, artifact, overrides);
         let save = canvas.save();
         if let Some(&index) = layer.client_indices.first() {
@@ -1748,7 +5483,7 @@ fn paint_canvas_background_image(
 ) {
     let Some(style) = artifact
         .and_then(|artifact| artifact.canvas_background_style.as_ref())
-        .filter(|style| style.background_image.is_some())
+        .filter(|style| style.background_image().is_some())
     else {
         return;
     };
@@ -1924,7 +5659,71 @@ impl SkiaMetalPresenter {
     }
 }
 
+/// `W3COS_PAINT_INLINE_BG_PRESENCE=1|verify` (off by default): the frame's
+/// inline background groups are empty without a scan of every box when the
+/// build's feature superset (`W3COS_PAINT_FEATURE_SKIP`) has no box in an
+/// inline background group. `verify` also scans and compares.
+pub(crate) fn paint_inline_bg_presence_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_INLINE_BG_PRESENCE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_PAINT_INLINE_BG_PRESENCE")
+            .ok()
+            .as_deref()
+        {
+            Some("1") => 1,
+            Some("verify") => 2,
+            _ => 0,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_INLINE_BG_PRESENCE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (scans skipped, verify mismatches).
+    pub(crate) static PAINT_INLINE_BG_PRESENCE_STATS: std::cell::Cell<(u64, u64)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
 fn inline_background_groups(
+    artifact: &crate::paint_artifact::PaintArtifact,
+) -> HashMap<usize, Vec<usize>> {
+    let mode = paint_inline_bg_presence_mode();
+    if mode != 0 && artifact.inline_background_groups_absent() {
+        let (skipped, mismatches) = PAINT_INLINE_BG_PRESENCE_STATS.with(std::cell::Cell::get);
+        if mode == 2 {
+            w3cos_dom::verify_hit!(
+                "W3COS_PAINT_INLINE_BG_PRESENCE",
+                crate::paint_artifact::overridden!(
+                    PAINT_INLINE_BG_PRESENCE_OVERRIDE,
+                    crate::paint_artifact::PAINT_FEATURE_SKIP_OVERRIDE
+                ),
+            );
+            let scanned = scan_inline_background_groups(artifact);
+            if !scanned.is_empty() {
+                eprintln!(
+                    "[paint-inline-bg-presence-verify] mismatch: {} groups",
+                    scanned.len()
+                );
+                PAINT_INLINE_BG_PRESENCE_STATS.with(|stats| stats.set((skipped, mismatches + 1)));
+                return scanned;
+            }
+        }
+        PAINT_INLINE_BG_PRESENCE_STATS.with(|stats| stats.set((skipped + 1, mismatches)));
+        return HashMap::new();
+    }
+    scan_inline_background_groups(artifact)
+}
+
+fn scan_inline_background_groups(
     artifact: &crate::paint_artifact::PaintArtifact,
 ) -> HashMap<usize, Vec<usize>> {
     let mut sources: HashMap<(usize, &str), Vec<usize>> = HashMap::new();
@@ -1934,7 +5733,7 @@ fn inline_background_groups(
         };
         let Some(source) = node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-inline-background-group"))
         else {
@@ -1960,11 +5759,11 @@ fn plain_inline_background(style: &Style) -> bool {
         && style.padding_lengths().top == 0.0
         && style.padding_lengths().bottom == 0.0
         // Horizontal padding changes the inline's width, not its em height.
-        && style.border_width == 0.0
-        && style.border_top_width.unwrap_or(0.0) == 0.0
-        && style.border_right_width.unwrap_or(0.0) == 0.0
-        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-        && style.border_left_width.unwrap_or(0.0) == 0.0
+        && style.border_width() == 0.0
+        && style.border_top_width().unwrap_or(0.0) == 0.0
+        && style.border_right_width().unwrap_or(0.0) == 0.0
+        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+        && style.border_left_width().unwrap_or(0.0) == 0.0
 }
 
 /// A preserved terminal break closes the text fragment, but an inline's
@@ -1979,7 +5778,7 @@ fn terminal_inline_padding_fragment(
     let node = artifact.nodes.get(index)?;
     if node.style.display != Display::Inline
         || !plain_inline_background(&node.style)
-        || node.style.direction != TextDirection::Ltr
+        || node.style.direction() != TextDirection::Ltr
         || node.style.padding_lengths().right <= 0.0
         || !matches!(node.kind, ComponentKind::Row | ComponentKind::Box)
     {
@@ -2002,9 +5801,9 @@ fn terminal_inline_padding_fragment(
     let ComponentKind::Text { content } = &last.kind else {
         return None;
     };
-    let prepared = text_layout::prepare_text_for_white_space(content, last.style.white_space);
+    let prepared = text_layout::prepare_text_for_white_space(content, last.style.white_space());
     if !matches!(
-        last.style.white_space,
+        last.style.white_space(),
         WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
     ) || !content.ends_with(['\n', '\r', '\u{2028}'])
         || prepared
@@ -2020,7 +5819,7 @@ fn terminal_inline_padding_fragment(
             let ComponentKind::Text { content } = &child.kind else {
                 return true;
             };
-            text_layout::prepare_text_for_white_space(content, child.style.white_space)
+            text_layout::prepare_text_for_white_space(content, child.style.white_space())
                 .contains(['\n', '\u{2028}'])
         })
     {
@@ -2037,8 +5836,8 @@ fn terminal_inline_padding_fragment(
                     + parent.style.padding_lengths().left
                     + parent
                         .style
-                        .border_left_width
-                        .unwrap_or(parent.style.border_width)
+                        .border_left_width()
+                        .unwrap_or(parent.style.border_width())
                     + rect.x
                     - original.x,
                 y: rect.y + crate::layout::inline_style_line_height(&node.style),
@@ -2060,17 +5859,17 @@ fn inline_background_union_rect(
 ) -> LayoutRect {
     let vertical_edges = style.padding_lengths().top
         + style.padding_lengths().bottom
-        + style.border_top_width.unwrap_or(style.border_width)
-        + style.border_bottom_width.unwrap_or(style.border_width);
+        + style.border_top_width().unwrap_or(style.border_width())
+        + style.border_bottom_width().unwrap_or(style.border_width());
     if artifact.is_none()
         || style.display != Display::Inline
         || !matches!(kind, ComponentKind::Row | ComponentKind::Box)
         || (style.background.a == 0
-            && style.border_width == 0.0
-            && style.border_top_width.unwrap_or(0.0) == 0.0
-            && style.border_right_width.unwrap_or(0.0) == 0.0
-            && style.border_bottom_width.unwrap_or(0.0) == 0.0
-            && style.border_left_width.unwrap_or(0.0) == 0.0
+            && style.border_width() == 0.0
+            && style.border_top_width().unwrap_or(0.0) == 0.0
+            && style.border_right_width().unwrap_or(0.0) == 0.0
+            && style.border_bottom_width().unwrap_or(0.0) == 0.0
+            && style.border_left_width().unwrap_or(0.0) == 0.0
             && style.padding_lengths().top == 0.0
             && style.padding_lengths().right == 0.0
             && style.padding_lengths().bottom == 0.0
@@ -2089,11 +5888,11 @@ fn inline_background_union_rect(
         // Multiline principal rectangles still use continuation unioning.
         || (vertical_edges > 0.0
             && (rect.height - crate::layout::inline_font_height(style) - vertical_edges).abs() <= 0.01)
-        || (style.line_height_is_normal
-            && (style.border_top_width.unwrap_or(style.border_width) > 0.0
-                || style.border_left_width.unwrap_or(style.border_width) > 0.0
-                || style.border_right_width.unwrap_or(style.border_width) > 0.0
-                || style.border_bottom_width.unwrap_or(style.border_width) > 0.0
+        || (style.line_height_is_normal()
+            && (style.border_top_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_left_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_right_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_bottom_width().unwrap_or(style.border_width()) > 0.0
                 || style.padding_lengths().top > 0.0
                 || style.padding_lengths().bottom > 0.0))
     {
@@ -2101,10 +5900,10 @@ fn inline_background_union_rect(
     }
     let artifact = artifact.expect("checked above");
     let mut union = rect;
-    let has_inline_border = style.border_top_width.unwrap_or(style.border_width) > 0.0
-        || style.border_right_width.unwrap_or(style.border_width) > 0.0
-        || style.border_bottom_width.unwrap_or(style.border_width) > 0.0
-        || style.border_left_width.unwrap_or(style.border_width) > 0.0;
+    let has_inline_border = style.border_top_width().unwrap_or(style.border_width()) > 0.0
+        || style.border_right_width().unwrap_or(style.border_width()) > 0.0
+        || style.border_bottom_width().unwrap_or(style.border_width()) > 0.0
+        || style.border_left_width().unwrap_or(style.border_width()) > 0.0;
     let decorated_descendant = artifact
         .nodes
         .iter()
@@ -2121,24 +5920,27 @@ fn inline_background_union_rect(
             }
             (is_descendant
                 && (node.style.background.a > 0
-                    || node.style.background_image.is_some()
+                    || node.style.background_image().is_some()
                     || node.style.padding_lengths().top > 0.0
                     || node.style.padding_lengths().right > 0.0
                     || node.style.padding_lengths().bottom > 0.0
                     || node.style.padding_lengths().left > 0.0
-                    || node.style.border_width > 0.0
-                    || node.style.border_top_width.is_some_and(|width| width > 0.0)
+                    || node.style.border_width() > 0.0
                     || node
                         .style
-                        .border_right_width
+                        .border_top_width()
                         .is_some_and(|width| width > 0.0)
                     || node
                         .style
-                        .border_bottom_width
+                        .border_right_width()
                         .is_some_and(|width| width > 0.0)
                     || node
                         .style
-                        .border_left_width
+                        .border_bottom_width()
+                        .is_some_and(|width| width > 0.0)
+                    || node
+                        .style
+                        .border_left_width()
                         .is_some_and(|width| width > 0.0)))
             .then(|| artifact.rect_by_index.get(descendant).copied().flatten())
             .flatten()
@@ -2151,7 +5953,7 @@ fn inline_background_union_rect(
     while let Some(parent_index) = line_parent {
         let parent = artifact.nodes.get(parent_index);
         let is_line_row = parent
-            .and_then(|node| node.style.custom_properties.as_ref())
+            .and_then(|node| node.style.custom_properties().as_ref())
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-anonymous-block-line")
             });
@@ -2230,7 +6032,7 @@ fn inline_background_fragment_width(
     typeface: &Typeface,
     style: &Style,
 ) -> f32 {
-    if style.white_space == w3cos_std::style::WhiteSpace::Pre
+    if style.white_space() == w3cos_std::style::WhiteSpace::Pre
         && content.contains('\t')
         && !content.contains(['\r', '\n', '\u{2028}'])
     {
@@ -2252,11 +6054,14 @@ fn inline_text_is_in_first_strut(text: LayoutRect, line: LayoutRect, strut_heigh
 fn top_aligned_inline(style: &Style) -> bool {
     // Layout already positions this principal em/edge box at the line top.
     // Its decoration must not snap to a parent block or absorb the strut.
-    style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-vertical-align-keyword")
-            .is_some_and(|value| value == "top")
-    })
+    style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-vertical-align-keyword")
+                .is_some_and(|value| value == "top")
+        })
 }
 
 fn render_node_with_line_context(
@@ -2308,7 +6113,7 @@ fn paint_html_auto_control(
     multisample: bool,
 ) -> bool {
     let part = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get("--w3cos-internal-html-control-appearance"));
     let button = match (part, kind) {
@@ -2371,7 +6176,7 @@ fn render_node_with_applied_decorations(
     multisample: bool,
 ) {
     let transform = if bake_compositor_props {
-        style.transform
+        style.transform()
     } else {
         Transform2D::IDENTITY
     };
@@ -2390,12 +6195,12 @@ fn render_node_with_applied_decorations(
     };
     let inline_decoration_line_box = inline_decoration_line_box.map(|mut line| {
         line.y += if bake_compositor_props {
-            style.transform.translate_y
+            style.transform().translate_y
         } else {
             0.0
         };
         line.height *= if bake_compositor_props {
-            style.transform.scale_y
+            style.transform().scale_y
         } else {
             1.0
         };
@@ -2407,7 +6212,7 @@ fn render_node_with_applied_decorations(
         // Explicit line-height has already positioned the font box around
         // the resolved baseline. A taller ancestor strut must not add leading
         // again at paint time (including when the inline has min-height).
-        && style.line_height_is_normal
+        && style.line_height_is_normal()
         && !top_aligned_inline(style)
     {
         inline_decoration_line_box
@@ -2431,20 +6236,20 @@ fn render_node_with_applied_decorations(
             || style.padding_lengths().right > 0.0
             || style.padding_lengths().bottom > 0.0
             || style.padding_lengths().left > 0.0
-            || style.border_width > 0.0
-            || style.border_top_width.is_some_and(|width| width > 0.0)
-            || style.border_right_width.is_some_and(|width| width > 0.0)
-            || style.border_bottom_width.is_some_and(|width| width > 0.0)
-            || style.border_left_width.is_some_and(|width| width > 0.0))
+            || style.border_width() > 0.0
+            || style.border_top_width().is_some_and(|width| width > 0.0)
+            || style.border_right_width().is_some_and(|width| width > 0.0)
+            || style.border_bottom_width().is_some_and(|width| width > 0.0)
+            || style.border_left_width().is_some_and(|width| width > 0.0))
     {
         let vertical_edges = style.padding_lengths().top
             + style.padding_lengths().bottom
-            + style.border_top_width.unwrap_or(style.border_width)
-            + style.border_bottom_width.unwrap_or(style.border_width);
-        let normal_side_only_border = style.line_height_is_normal
+            + style.border_top_width().unwrap_or(style.border_width())
+            + style.border_bottom_width().unwrap_or(style.border_width());
+        let normal_side_only_border = style.line_height_is_normal()
             && vertical_edges == 0.0
-            && (style.border_left_width.unwrap_or(style.border_width) > 0.0
-                || style.border_right_width.unwrap_or(style.border_width) > 0.0);
+            && (style.border_left_width().unwrap_or(style.border_width()) > 0.0
+                || style.border_right_width().unwrap_or(style.border_width()) > 0.0);
         // The authored inline's computed line-height can be smaller than the
         // actual line box when a nested fragment contributes half-leading.
         // Paint decorations against that line box so borders/backgrounds
@@ -2456,11 +6261,14 @@ fn render_node_with_applied_decorations(
             .map(|context| context.line_box.height + vertical_edges)
             .filter(|height| height.is_finite() && *height > 0.0)
             .unwrap_or(rect.height.max(authored_line_height));
-        let split_inline_edge = style.custom_properties.as_ref().is_some_and(|properties| {
-            properties.contains_key("--w3cos-internal-split-inline-edge")
-        });
+        let split_inline_edge = style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-split-inline-edge")
+            });
         let empty_split_inline_edge = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-split-inline-edge"))
             .is_some_and(|value| value == "empty");
@@ -2483,7 +6291,7 @@ fn render_node_with_applied_decorations(
             // same device-pixel border origin. Empty inlines keep the existing
             // rounding rule; their em box is not a non-empty fragment.
             y: (split_inline_edge
-                || (style.line_height_is_normal
+                || (style.line_height_is_normal()
                     && !top_aligned_inline
                     && vertical_edges > 0.0
                     && inline_has_content))
@@ -2498,10 +6306,13 @@ fn render_node_with_applied_decorations(
             // The measured non-empty fragment already includes its painted
             // height; the font-size fallback would add an extra border row.
             height: if centered.height <= 0.0
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-scroll-marker-origin")
-                        || properties.contains_key("--w3cos-internal-size-containment")
-                }) {
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-scroll-marker-origin")
+                            || properties.contains_key("--w3cos-internal-size-containment")
+                    }) {
                 0.0
             } else if plain_background
                 || top_aligned_inline
@@ -2552,8 +6363,8 @@ fn render_node_with_applied_decorations(
             &paint,
         );
     }
-    if let Some(sigma) = style.backdrop_blur.filter(|sigma| *sigma > 0.15) {
-        draw_skia_backdrop(canvas, rect, style.border_radius, sigma);
+    if let Some(sigma) = style.backdrop_blur().filter(|sigma| *sigma > 0.15) {
+        draw_skia_backdrop(canvas, rect, style.border_radius(), sigma);
     }
 
     let themed_control = paint_html_auto_control(canvas, rect, kind, style, multisample);
@@ -2576,9 +6387,12 @@ fn render_node_with_applied_decorations(
                     .iter()
                     .all(|(fragment, _)| (fragment.y - first.y).abs() < 0.01);
             if !single_plain_line
-                || style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-split-inline-fragment")
-                })
+                || style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-split-inline-fragment")
+                    })
             {
                 background_box.x = first.x;
                 background_box.width =
@@ -2611,12 +6425,12 @@ fn render_node_with_applied_decorations(
                 &color_paint(bg, style.opacity),
             );
         }
-        if style.background_image.is_some() {
+        if style.background_image().is_some() {
             draw_background_image(
                 canvas,
                 background_rect,
                 rect,
-                style.border_radius,
+                style.border_radius(),
                 style,
                 style.opacity,
             );
@@ -2668,7 +6482,7 @@ fn render_node_with_applied_decorations(
     }
 
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.get("--w3cos-internal-media-controls-layer") == Some("no-source"))
     {
@@ -2682,7 +6496,7 @@ fn render_node_with_applied_decorations(
                 origin.x = context.fragment_box(style, true, true).x;
             }
             if let Some(band) = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|p| p.get("--w3cos-internal-float-line-bands"))
                 .and_then(|bands| bands.split(';').next())
@@ -2717,7 +6531,7 @@ fn render_node_with_applied_decorations(
                 rect
             };
             let own_decoration = (shaped_fragment.is_some()
-                && style.text_decoration != w3cos_std::style::TextDecoration::None)
+                && style.text_decoration() != w3cos_std::style::TextDecoration::None)
                 .then(|| crate::paint_artifact::AppliedTextDecoration {
                     style: std::borrow::Cow::Borrowed(style),
                     baseline_shift: 0.0,
@@ -2726,7 +6540,7 @@ fn render_node_with_applied_decorations(
                 .iter()
                 .chain(own_decoration.iter())
                 .filter(|decoration| {
-                    decoration.style.text_decoration
+                    decoration.style.text_decoration()
                         != w3cos_std::style::TextDecoration::LineThrough
                 })
             {
@@ -2760,7 +6574,7 @@ fn render_node_with_applied_decorations(
                 draw_box_border(canvas, rect, style);
                 fragment.paint(canvas, text_content_box(rect, style), style);
             } else if style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key(block_text_paint::VERTICAL_TEXT))
             {
@@ -2801,7 +6615,7 @@ fn render_node_with_applied_decorations(
                 .iter()
                 .chain(own_decoration.iter())
                 .filter(|decoration| {
-                    decoration.style.text_decoration
+                    decoration.style.text_decoration()
                         == w3cos_std::style::TextDecoration::LineThrough
                 })
             {
@@ -2866,7 +6680,7 @@ fn render_node_with_applied_decorations(
             );
             if !secure && !value.is_empty() {
                 if let Some(suffix) = style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|props| props.get("--w3cos-ime-preedit"))
                     .filter(|suffix| !suffix.is_empty())
@@ -2942,7 +6756,7 @@ fn render_node_with_applied_decorations(
 fn has_css_resize_indicator(style: &Style) -> bool {
     use w3cos_std::style::Overflow;
     let enabled = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(w3cos_dom::css_style::RESIZE_PROPERTY))
         .is_some_and(|value| {
@@ -2961,14 +6775,15 @@ fn draw_css_resize_indicator(canvas: &Canvas, rect: LayoutRect, style: &Style) {
     if !has_css_resize_indicator(style) {
         return;
     }
-    let left = (rect.x + style.border_left_width.unwrap_or(style.border_width)).round();
+    let left = (rect.x + style.border_left_width().unwrap_or(style.border_width())).round();
     let right =
-        (rect.x + rect.width - style.border_right_width.unwrap_or(style.border_width)).round();
-    let bottom =
-        (rect.y + rect.height - style.border_bottom_width.unwrap_or(style.border_width)).round();
+        (rect.x + rect.width - style.border_right_width().unwrap_or(style.border_width())).round();
+    let bottom = (rect.y + rect.height
+        - style.border_bottom_width().unwrap_or(style.border_width()))
+    .round();
     let width = (right - left).clamp(0.0, 15.0);
-    let height =
-        (bottom - rect.y - style.border_top_width.unwrap_or(style.border_width)).clamp(0.0, 15.0);
+    let height = (bottom - rect.y - style.border_top_width().unwrap_or(style.border_width()))
+        .clamp(0.0, 15.0);
     if width < 1.0 || height < 1.0 {
         return;
     }
@@ -2981,7 +6796,7 @@ fn draw_css_resize_indicator(canvas: &Canvas, rect: LayoutRect, style: &Style) {
         .clamp(1.0, 2.0);
     let large = (width - spacing).min(height - spacing).clamp(1.0, 7.0);
     let small = (large / 2.0).floor().max(1.0);
-    let on_left = style.direction == TextDirection::Rtl;
+    let on_left = style.direction() == TextDirection::Rtl;
     let x = if on_left {
         left + spacing
     } else {
@@ -3116,21 +6931,21 @@ half4 main(float2 p) {
 
 fn draw_box_outline(canvas: &Canvas, rect: LayoutRect, style: &Style) {
     use w3cos_std::style::{BorderLineStyle, OutlineStyle};
-    let width = style.outline_width;
+    let width = style.outline_width();
     if !width.is_finite()
         || width <= 0.0
-        || style.outline_color.a == 0
+        || style.outline_color().a == 0
         || matches!(
             style.display,
             Display::None | Display::Contents | Display::TableColumn | Display::TableColumnGroup
         )
-        || style.outline_style == OutlineStyle::None
+        || style.outline_style() == OutlineStyle::None
     {
         return;
     }
     let band = |inner: f32, outer: f32, dashed: Option<(f32, f32)>| {
         let center = (inner + outer) * 0.5;
-        let mut paint = color_paint(style.outline_color, style.opacity);
+        let mut paint = color_paint(style.outline_color(), style.opacity);
         paint.set_style(paint::Style::Stroke);
         paint.set_stroke_width(outer - inner);
         if let Some((on, off)) = dashed {
@@ -3150,7 +6965,7 @@ fn draw_box_outline(canvas: &Canvas, rect: LayoutRect, style: &Style) {
             &paint,
         );
     };
-    match style.outline_style {
+    match style.outline_style() {
         OutlineStyle::None => {}
         OutlineStyle::Solid => band(0.0, width, None),
         OutlineStyle::Dashed => band(0.0, width, Some((width * 3.0, width * 3.0))),
@@ -3169,16 +6984,17 @@ fn draw_box_outline(canvas: &Canvas, rect: LayoutRect, style: &Style) {
                 OutlineStyle::Outset => BorderLineStyle::Outset,
                 _ => unreachable!(),
             };
-            let border = Style {
-                border_width: width,
-                border_color: style.outline_color,
-                border_styles: [Some(line_style); 4],
-                border_top_width: Some(width),
-                border_right_width: Some(width),
-                border_bottom_width: Some(width),
-                border_left_width: Some(width),
-                opacity: style.opacity,
-                ..Style::default()
+            let border = {
+                let mut __style = Style::default();
+                __style.set_border_width(width);
+                __style.set_border_color(style.outline_color());
+                __style.set_border_styles([Some(line_style); 4]);
+                __style.set_border_top_width(Some(width));
+                __style.set_border_right_width(Some(width));
+                __style.set_border_bottom_width(Some(width));
+                __style.set_border_left_width(Some(width));
+                __style.opacity = style.opacity;
+                __style
             };
             draw_box_border(
                 canvas,
@@ -3335,33 +7151,33 @@ fn draw_opaque_border_miter(
 }
 
 fn draw_box_border(canvas: &Canvas, rect: LayoutRect, style: &Style) {
-    let has_edge_border = style.border_top_width.is_some()
-        || style.border_right_width.is_some()
-        || style.border_bottom_width.is_some()
-        || style.border_left_width.is_some()
-        || style.border_top_color.is_some()
-        || style.border_right_color.is_some()
-        || style.border_bottom_color.is_some()
-        || style.border_left_color.is_some()
-        || (style.border_collapse
+    let has_edge_border = style.border_top_width().is_some()
+        || style.border_right_width().is_some()
+        || style.border_bottom_width().is_some()
+        || style.border_left_width().is_some()
+        || style.border_top_color().is_some()
+        || style.border_right_color().is_some()
+        || style.border_bottom_color().is_some()
+        || style.border_left_color().is_some()
+        || (style.border_collapse()
             && matches!(
                 style.display,
                 Display::TableColumn | Display::TableColumnGroup | Display::TableCell
             ));
     let has_edge_border = has_edge_border
         || (0..4).any(|side| crate::border_paint::is_three_dimensional(style, side));
-    if !has_edge_border && style.border_width > 0.0 && style.border_color.a > 0 {
-        let mut border = color_paint(style.border_color, style.opacity);
+    if !has_edge_border && style.border_width() > 0.0 && style.border_color().a > 0 {
+        let mut border = color_paint(style.border_color(), style.opacity);
         border.set_style(paint::Style::Stroke);
-        border.set_stroke_width(style.border_width);
-        let inset = style.border_width * 0.5;
+        border.set_stroke_width(style.border_width());
+        let inset = style.border_width() * 0.5;
         draw_rounded_rect(
             canvas,
             LayoutRect {
                 x: rect.x + inset,
                 y: rect.y + inset,
-                width: (rect.width - style.border_width).max(0.0),
-                height: (rect.height - style.border_width).max(0.0),
+                width: (rect.width - style.border_width()).max(0.0),
+                height: (rect.height - style.border_width()).max(0.0),
             },
             style
                 .border_corner_radii()
@@ -3370,16 +7186,16 @@ fn draw_box_border(canvas: &Canvas, rect: LayoutRect, style: &Style) {
         );
     } else if has_edge_border {
         let widths = [
-            style.border_top_width.unwrap_or(style.border_width),
-            style.border_right_width.unwrap_or(style.border_width),
-            style.border_bottom_width.unwrap_or(style.border_width),
-            style.border_left_width.unwrap_or(style.border_width),
+            style.border_top_width().unwrap_or(style.border_width()),
+            style.border_right_width().unwrap_or(style.border_width()),
+            style.border_bottom_width().unwrap_or(style.border_width()),
+            style.border_left_width().unwrap_or(style.border_width()),
         ];
         let colors = [
-            style.border_top_color.unwrap_or(style.border_color),
-            style.border_right_color.unwrap_or(style.border_color),
-            style.border_bottom_color.unwrap_or(style.border_color),
-            style.border_left_color.unwrap_or(style.border_color),
+            style.border_top_color().unwrap_or(style.border_color()),
+            style.border_right_color().unwrap_or(style.border_color()),
+            style.border_bottom_color().unwrap_or(style.border_color()),
+            style.border_left_color().unwrap_or(style.border_color()),
         ];
         let edges = crate::paint_artifact::border_edge_paint_rects(style, rect, widths);
         if (0..4).any(|side| crate::border_paint::is_three_dimensional(style, side)) {
@@ -3406,14 +7222,14 @@ fn draw_box_border(canvas: &Canvas, rect: LayoutRect, style: &Style) {
                 canvas.draw_path(&builder.detach(), &paint);
             }
             canvas.restore();
-        } else if !style.border_collapse
+        } else if !style.border_collapse()
             && colors.iter().all(|color| color.a == 255)
             && style
                 .border_corner_radii()
                 .iter()
                 .all(|radius| *radius == 0.0)
             && style
-                .border_styles
+                .border_styles()
                 .iter()
                 .all(|line| matches!(line, None | Some(w3cos_std::style::BorderLineStyle::Solid)))
         {
@@ -3591,10 +7407,10 @@ fn small_blur_input_bounds(frame: &ReplayFrame<'_>, bake: bool) -> HashMap<usize
             // transformed/fragmented or expanded ink bounds, until those bounds
             // are derived in the same coordinate system as the filter input.
             if frame.scale_factor != 1.0
-                || style.transform != Transform2D::IDENTITY
+                || style.transform() != Transform2D::IDENTITY
                 || style.has_box_shadow()
-                || style.backdrop_blur.is_some()
-                || style.outline_width > 0.0
+                || style.backdrop_blur().is_some()
+                || style.outline_width() > 0.0
                 || path[position + 1..]
                     .iter()
                     .any(|id| artifact.properties.effects[*id].filter.is_some())
@@ -3608,9 +7424,9 @@ fn small_blur_input_bounds(frame: &ReplayFrame<'_>, bake: bool) -> HashMap<usize
             }
             let paints_content = !matches!(kind, ComponentKind::Row | ComponentKind::Column)
                 || style.background.a > 0
-                || style.border_width > 0.0
+                || style.border_width() > 0.0
                 || style
-                    .background_image
+                    .background_image()
                     .as_deref()
                     .is_some_and(|image| !image.trim().eq_ignore_ascii_case("none"));
             if !paints_content || style.opacity <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
@@ -3708,11 +7524,12 @@ fn draw_image(canvas: &Canvas, rect: LayoutRect, src: &str, opacity: f32) {
     if src.is_empty() {
         // An img without a resource paints a one-pixel frame inside its
         // content rectangle; this does not change its CSS box dimensions.
-        let frame = Style {
-            border_width: 1.0,
-            border_color: w3cos_std::Color::rgb(192, 192, 192),
-            opacity,
-            ..Style::default()
+        let frame = {
+            let mut __style = Style::default();
+            __style.set_border_width(1.0);
+            __style.set_border_color(w3cos_std::Color::rgb(192, 192, 192));
+            __style.opacity = opacity;
+            __style
         };
         draw_box_border(canvas, rect, &frame);
         return;
@@ -4048,7 +7865,7 @@ fn draw_text_in_rect_with_line_painter(
     if style.display == Display::Inline
         && rect.width <= 0.0
         && matches!(
-            style.white_space,
+            style.white_space(),
             w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine
         )
         && !text.is_empty()
@@ -4057,8 +7874,8 @@ fn draw_text_in_rect_with_line_painter(
             .all(|character| matches!(character, ' ' | '\t' | '\r' | '\n'))
         && style.padding_lengths().left == 0.0
         && style.padding_lengths().right == 0.0
-        && style.border_left_width.unwrap_or(style.border_width) == 0.0
-        && style.border_right_width.unwrap_or(style.border_width) == 0.0
+        && style.border_left_width().unwrap_or(style.border_width()) == 0.0
+        && style.border_right_width().unwrap_or(style.border_width()) == 0.0
     {
         return;
     }
@@ -4077,14 +7894,22 @@ fn draw_text_in_rect_with_line_painter(
             ..context.fragment_box(style, false, false)
         })
         .unwrap_or_else(|| text_continuation_paint_box(rect, style));
-    let image_info = canvas.image_info();
+    // Only viewport units read the canvas size.
+    let (viewport_width, viewport_height) = if matches!(
+        style.text_indent(),
+        w3cos_std::style::Dimension::Vw(_) | w3cos_std::style::Dimension::Vh(_)
+    ) {
+        paint_canvas_size(canvas)
+    } else {
+        (0, 0)
+    };
     let indent = style.resolved_text_indent(
         line_context.map_or(content.width, |context| context.line_box.width),
-        image_info.width() as f32,
-        image_info.height() as f32,
+        viewport_width as f32,
+        viewport_height as f32,
     );
     let mut first_line_content =
-        match line_context.map_or(style.direction, |context| context.direction) {
+        match line_context.map_or(style.direction(), |context| context.direction) {
             w3cos_std::style::TextDirection::Ltr => LayoutRect {
                 x: first_content.x + indent,
                 width: (first_content.width - indent).max(1.0),
@@ -4101,15 +7926,16 @@ fn draw_text_in_rect_with_line_painter(
     if line_context.is_none() && style.display == Display::Inline {
         // A split inline reserves its trailing padding and border on the
         // final fragment, not while deciding whether the first word fits.
-        let trailing = if style.direction == w3cos_std::style::TextDirection::Rtl {
-            style.padding_lengths().left + style.border_left_width.unwrap_or(style.border_width)
+        let trailing = if style.direction() == w3cos_std::style::TextDirection::Rtl {
+            style.padding_lengths().left + style.border_left_width().unwrap_or(style.border_width())
         } else {
-            style.padding_lengths().right + style.border_right_width.unwrap_or(style.border_width)
+            style.padding_lengths().right
+                + style.border_right_width().unwrap_or(style.border_width())
         };
         first_line_content.width += trailing;
     }
     let float_bands: Vec<LayoutRect> = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-float-line-bands"))
         .map(|value| {
@@ -4163,8 +7989,8 @@ fn draw_text_in_rect_with_line_painter(
         save
     });
     let registry = crate::font_face::FontRegistry::global();
-    let tab_context = (style.white_space == w3cos_std::style::WhiteSpace::Pre
-        && style.direction == w3cos_std::style::TextDirection::Ltr
+    let tab_context = (style.white_space() == w3cos_std::style::WhiteSpace::Pre
+        && style.direction() == w3cos_std::style::TextDirection::Ltr
         && text.contains('\t')
         && !text.contains(['\r', '\n', '\u{2028}']))
     .then(|| {
@@ -4204,6 +8030,13 @@ fn draw_text_in_rect_with_line_painter(
     };
     // A single preserved line cannot soft-wrap. Keep its tabs as shifts until
     // positioning; preparing them as spaces would destroy block-stop context.
+    // ShapingLineBreaker: shape the paragraph once and measure a candidate
+    // line on its own only near the available edge. Only for text whose
+    // lines are prefixes of one font run in one direction, so the paragraph
+    // shaping and the standalone line shaping read the same face and glyphs.
+    let mut estimate = |prepared: &str| -> Option<text_layout::ParagraphWidths> {
+        paragraph_widths(prepared, typeface, style)
+    };
     let layout = if tab_context.is_some() {
         std::rc::Rc::new(text_layout::TextPaintLayout {
             lines: vec![text.to_string()],
@@ -4215,7 +8048,7 @@ fn draw_text_in_rect_with_line_painter(
             continuation_content.width,
             &line_widths,
             style.font_size,
-            style.white_space,
+            style.white_space(),
             crate::line_break::BreakMode::of(style),
             registry.cascade_cache_key(style, text)
                 ^ 0x534b_4941_5445_5801
@@ -4230,13 +8063,14 @@ fn draw_text_in_rect_with_line_painter(
                     Some(style),
                 )
             },
+            wrap_estimate_enabled().then_some(&mut estimate as &mut dyn FnMut(&str) -> _),
         )
     };
     let authored_styles = text_layout::authored_line_styles(text, style, &layout.lines);
     if paint_inline_box
         && style.display == Display::Inline
         && (style.background.a > 0
-            || style.background_image.is_some()
+            || style.background_image().is_some()
             || text_layout::inline_fragment_border_widths(style, true, true)
                 .into_iter()
                 .any(|width| width > 0.0))
@@ -4254,7 +8088,7 @@ fn draw_text_in_rect_with_line_painter(
                 layout.lines.len() as f32 * line_height,
             );
         let paragraph_ends =
-            text_layout::paragraph_terminal_lines(text, style.white_space, &layout.lines);
+            text_layout::paragraph_terminal_lines(text, style.white_space(), &layout.lines);
         for (index, line) in layout.lines.iter().enumerate() {
             let line_content = float_bands.get(index).copied().unwrap_or_else(|| {
                 if index == 0 {
@@ -4274,7 +8108,7 @@ fn draw_text_in_rect_with_line_painter(
             let justify = align == TextAlign::Justify
                 && !paragraph_ends[index]
                 && matches!(
-                    style.white_space,
+                    style.white_space(),
                     w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine
                 );
             let advance = if justify {
@@ -4285,7 +8119,7 @@ fn draw_text_in_rect_with_line_painter(
             let line_align = if paragraph_ends[index] {
                 effective_text_align_last(style).unwrap_or_else(|| {
                     if align == TextAlign::Justify
-                        && style.direction == w3cos_std::style::TextDirection::Rtl
+                        && style.direction() == w3cos_std::style::TextDirection::Rtl
                     {
                         TextAlign::Right
                     } else {
@@ -4299,7 +8133,7 @@ fn draw_text_in_rect_with_line_painter(
             // Inline decoration follows the font em box, not the line-height
             // strut; half-leading belongs to the ancestor's background.
             let group_font_box = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|p| p.get("--w3cos-internal-inline-background-font-box"))
                 .and_then(|value| {
@@ -4335,12 +8169,12 @@ fn draw_text_in_rect_with_line_painter(
             );
             // A merged decorated text leaf and a wrapper around the same
             // text must rasterize their non-empty normal inline edges alike.
-            let fragment = if style.line_height_is_normal
+            let fragment = if style.line_height_is_normal()
                 && !top_aligned_inline(style)
                 && (style.padding_lengths().top > 0.0
                     || style.padding_lengths().bottom > 0.0
-                    || style.border_top_width.unwrap_or(style.border_width) > 0.0
-                    || style.border_bottom_width.unwrap_or(style.border_width) > 0.0)
+                    || style.border_top_width().unwrap_or(style.border_width()) > 0.0
+                    || style.border_bottom_width().unwrap_or(style.border_width()) > 0.0)
             {
                 floor_inline_decoration_origin(fragment)
             } else {
@@ -4354,12 +8188,12 @@ fn draw_text_in_rect_with_line_painter(
                     &color_paint(style.background, style.opacity),
                 );
             }
-            if style.background_image.is_some() {
+            if style.background_image().is_some() {
                 draw_background_image(
                     canvas,
                     fragment,
                     rect,
-                    style.border_radius,
+                    style.border_radius(),
                     style,
                     style.opacity,
                 );
@@ -4371,11 +8205,11 @@ fn draw_text_in_rect_with_line_painter(
             );
             if widths.into_iter().any(|width| width > 0.0) {
                 let mut fragment_style = style.clone();
-                fragment_style.border_width = 0.0;
-                fragment_style.border_top_width = Some(widths[0]);
-                fragment_style.border_right_width = Some(widths[1]);
-                fragment_style.border_bottom_width = Some(widths[2]);
-                fragment_style.border_left_width = Some(widths[3]);
+                fragment_style.set_border_width(0.0);
+                fragment_style.set_border_top_width(Some(widths[0]));
+                fragment_style.set_border_right_width(Some(widths[1]));
+                fragment_style.set_border_bottom_width(Some(widths[2]));
+                fragment_style.set_border_left_width(Some(widths[3]));
                 draw_box_border(canvas, fragment, &fragment_style);
             }
         }
@@ -4390,8 +8224,8 @@ fn draw_text_in_rect_with_line_painter(
             effective_text_align_last(style).unwrap_or_else(|| effective_text_align(style));
         if line_context.is_none()
             && style.display == Display::Inline
-            && style.direction == w3cos_std::style::TextDirection::Rtl
-            && style.text_align == TextAlign::Start
+            && style.direction() == w3cos_std::style::TextDirection::Rtl
+            && style.text_align() == TextAlign::Start
             && advance > first_line_content.width
         {
             align = TextAlign::Right;
@@ -4456,7 +8290,7 @@ fn draw_text_in_rect_with_line_painter(
     let text_height = next_line_top;
     let top = content.y + text_vertical_offset(style, content.height, text_height);
     let paragraph_ends =
-        text_layout::paragraph_terminal_lines(text, style.white_space, &layout.lines);
+        text_layout::paragraph_terminal_lines(text, style.white_space(), &layout.lines);
     for (index, line) in layout.lines.iter().enumerate() {
         let style = authored_styles
             .as_ref()
@@ -4489,7 +8323,7 @@ fn draw_text_in_rect_with_line_painter(
         if align == TextAlign::Justify
             && !paragraph_ends[index]
             && matches!(
-                style.white_space,
+                style.white_space(),
                 w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::PreLine
             )
         {
@@ -4557,7 +8391,7 @@ fn draw_text_in_rect_with_line_painter(
         let line_align = if paragraph_ends[index] {
             effective_text_align_last(style).unwrap_or_else(|| {
                 if align == TextAlign::Justify
-                    && style.direction == w3cos_std::style::TextDirection::Rtl
+                    && style.direction() == w3cos_std::style::TextDirection::Rtl
                 {
                     TextAlign::Right
                 } else {
@@ -4584,9 +8418,13 @@ fn draw_text_in_rect_with_line_painter(
 }
 
 fn text_vertical_offset(style: &Style, content_height: f32, text_height: f32) -> f32 {
-    let is_extended_inline_fragment = style.custom_properties.as_ref().is_some_and(|properties| {
-        properties.contains_key("--w3cos-internal-vertical-align-length")
-    });
+    let is_extended_inline_fragment =
+        style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-vertical-align-length")
+            });
     // An in-flow inline text run's box *is* its em box, not a container to
     // centre within: the line box already placed it, negative half-leading
     // included (CSS 2.1 10.8.1). Centring it here would add back exactly the
@@ -4603,7 +8441,7 @@ fn text_vertical_offset(style: &Style, content_height: f32, text_height: f32) ->
     if is_extended_inline_fragment
         || is_in_flow_inline
         || (matches!(style.display, Display::Block | Display::InlineBlock)
-            && style.justify_content != JustifyContent::Center)
+            && style.justify_content() != JustifyContent::Center)
     {
         0.0
     } else {
@@ -4615,7 +8453,7 @@ fn line_box_half_leading(style: &Style) -> f32 {
     // Shared outside-marker layout has already aligned the text content box
     // to the item's first-line baseline, including its leading allocation.
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"))
         .is_some_and(|kind| matches!(kind, "decimal" | "string"))
@@ -4660,7 +8498,7 @@ fn draw_centered_text(
         Some(style),
     );
     let html_control = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.contains_key("--w3cos-internal-html-control-appearance"));
     let (x, y) = if html_control {
@@ -4702,7 +8540,7 @@ fn effective_text_align(style: &Style) -> TextAlign {
     if style.display == Display::Inline
         && style.width != w3cos_std::style::Dimension::Percent(100.0)
         && !style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-float-line-bands"))
     {
@@ -4711,10 +8549,10 @@ fn effective_text_align(style: &Style) -> TextAlign {
     // DOM text content is lowered into the host Text component instead of an
     // anonymous flex child. Preserve the browser behavior of centering that
     // anonymous child when the host itself is a centered flex container.
-    if matches!(style.justify_content, JustifyContent::Center) {
+    if matches!(style.justify_content(), JustifyContent::Center) {
         TextAlign::Center
     } else {
-        match (style.text_align, style.direction) {
+        match (style.text_align(), style.direction()) {
             (TextAlign::Start, w3cos_std::style::TextDirection::Ltr)
             | (TextAlign::End, w3cos_std::style::TextDirection::Rtl) => TextAlign::Left,
             (TextAlign::Start, w3cos_std::style::TextDirection::Rtl)
@@ -4726,15 +8564,15 @@ fn effective_text_align(style: &Style) -> TextAlign {
 
 fn effective_text_align_last(style: &Style) -> Option<TextAlign> {
     let value = style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-internal-text-align-last")?;
     Some(match value {
         "left" => TextAlign::Left,
         "right" => TextAlign::Right,
         "center" => TextAlign::Center,
-        "start" if style.direction == w3cos_std::style::TextDirection::Rtl => TextAlign::Right,
-        "end" if style.direction == w3cos_std::style::TextDirection::Ltr => TextAlign::Right,
+        "start" if style.direction() == w3cos_std::style::TextDirection::Rtl => TextAlign::Right,
+        "end" if style.direction() == w3cos_std::style::TextDirection::Ltr => TextAlign::Right,
         "auto" => effective_text_align(style),
         _ => TextAlign::Left,
     })
@@ -4786,7 +8624,7 @@ fn alignment_ink_left(
     let trimmed = rendered.trim_start_matches(char::is_whitespace);
     let mut visual_style = style.clone();
     visual_style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-bidi-visual-order".to_string(),
@@ -4813,7 +8651,7 @@ pub(crate) fn draw_text_line(
     typeface: &Typeface,
     style: &Style,
 ) -> f32 {
-    for shadow in style.text_shadows.iter().rev() {
+    for shadow in style.text_shadows().iter().rev() {
         let sigma = crate::blur::box_shadow_sigma(shadow.blur_radius);
         let filter = (sigma > 0.15)
             .then(|| image_filters::blur((sigma, sigma), None, None, None))
@@ -5032,7 +8870,7 @@ enum AhemSegmentKind {
 }
 
 fn ahem_en_quad_advance(spaces: &str, style: &Style) -> f32 {
-    spaces.chars().count() as f32 * (style.font_size * 0.5 + style.letter_spacing)
+    spaces.chars().count() as f32 * (style.font_size * 0.5 + style.letter_spacing())
 }
 
 /// Split `text` where the Ahem face stops covering characters.
@@ -5154,9 +8992,9 @@ fn draw_ahem_cells(
             );
         }
         cursor_x += font_size;
-        cursor_x += style.letter_spacing;
+        cursor_x += style.letter_spacing();
         if is_word_spacing_character(character) {
-            cursor_x += style.word_spacing;
+            cursor_x += style.word_spacing();
         }
     }
     cursor_x - x
@@ -5221,6 +9059,25 @@ pub(crate) fn glyph_slice_intersects_clip(
     x: f32,
     baseline: f32,
 ) -> bool {
+    glyph_ink_intersects_clip(canvas, x, baseline, || {
+        crate::skia_text_run::geometric_ink_bounds_with_sizes(
+            font,
+            glyphs,
+            positions,
+            glyph_font_sizes,
+        )
+    })
+}
+
+/// [`glyph_slice_intersects_clip`] with the run's origin-relative geometric
+/// ink supplied by the caller (computed only when the clip test needs it), so
+/// a retained shaped run can reuse the ink it measured on an earlier frame.
+pub(crate) fn glyph_ink_intersects_clip(
+    canvas: &Canvas,
+    x: f32,
+    baseline: f32,
+    ink: impl FnOnce() -> Option<Rect>,
+) -> bool {
     let Some(clip) = canvas.device_clip_bounds() else {
         return false;
     };
@@ -5228,12 +9085,7 @@ pub(crate) fn glyph_slice_intersects_clip(
     if matrix.has_perspective() {
         return true;
     }
-    let Some(ink) = crate::skia_text_run::geometric_ink_bounds_with_sizes(
-        font,
-        glyphs,
-        positions,
-        glyph_font_sizes,
-    ) else {
+    let Some(ink) = ink() else {
         return true;
     };
     if ink.is_empty() {
@@ -5250,6 +9102,7 @@ pub(crate) fn glyph_slice_intersects_clip(
     if !bounds.is_finite() {
         return true;
     }
+    note_clip_read(canvas, Some(bounds));
     let late_visible = GLYPH_CLIP_RECORDING.with(|recording| {
         let mut recording = recording.borrow_mut();
         let Some(recording) = recording
@@ -5526,10 +9379,10 @@ fn ahem_cell_ink_bounds(
         }
         cursor += font_size;
         if index + 1 < character_count {
-            cursor += style.letter_spacing;
+            cursor += style.letter_spacing();
         }
         if is_word_spacing_character(character) {
-            cursor += style.word_spacing;
+            cursor += style.word_spacing();
         }
     }
     let bounds = match left {
@@ -5583,9 +9436,10 @@ fn font_stack_ink_bounds(
             || crate::skia_text_run::css_font(&run.typeface, font_size),
             |style| crate::skia_text_run::css_font_for_style(&run.typeface, font_size, style),
         );
-        let default_style = Style {
-            font_size,
-            ..Style::default()
+        let default_style = {
+            let mut __style = Style::default();
+            __style.font_size = font_size;
+            __style
         };
         let shaping_style = style.unwrap_or(&default_style);
         let (advance, bounds) = if let Some(shaped) =
@@ -5709,20 +9563,165 @@ mod ahem_segment_tests {
             panic!("en quads must use their own advance: {segments:?}");
         };
         assert_eq!(
-            ahem_en_quad_advance(
-                spaces,
-                &w3cos_std::Style {
-                    font_size: 16.0,
-                    ..w3cos_std::Style::default()
-                }
-            ),
+            ahem_en_quad_advance(spaces, &{
+                let mut __style = w3cos_std::Style::default();
+                __style.font_size = 16.0;
+                __style
+            }),
             24.0
         );
         assert!(matches!(segments[2], AhemSegment::Cell("XX")));
     }
 }
 
-fn measure_skia_text_advance(text: &str, typeface: &Typeface, style: &Style) -> f32 {
+/// Paint line breaking skips measuring lines that the paragraph's single
+/// shaping shows far from the available edge. On by default;
+/// `W3COS_WRAP_ESTIMATE=0` measures every candidate line, and
+/// `W3COS_WRAP_ESTIMATE_VERIFY=1` measures skipped lines anyway and reports
+/// one that would have broken.
+fn wrap_estimate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("W3COS_WRAP_ESTIMATE").is_none_or(|v| v != "0"))
+}
+
+/// `W3COS_PAINT_WORD_WIDTH` (on by default, `=0` off): `measure_skia_text_advance`
+/// sums cached advances of space-separated tokens instead of shaping the
+/// whole unique, growing candidate string (Blink's Font WidthCache stores
+/// measured advances so a later measure does not reshape; this is that idea
+/// at word granularity, not the exact-string typography cache
+/// `W3COS_PAINT_TEXT_ADVANCE` already tried, and not wrap-result reuse keyed
+/// on width). `=verify` also shapes the whole string and compares (and
+/// returns that width).
+pub(crate) fn paint_word_width_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PAINT_WORD_WIDTH_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_PAINT_WORD_WIDTH").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PAINT_WORD_WIDTH_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// `(token hits, token misses, summed candidates, verify mismatches)`.
+    pub(crate) static PAINT_WORD_WIDTH_STATS: std::cell::Cell<(u64, u64, u64, u64)> =
+        const { std::cell::Cell::new((0, 0, 0, 0)) };
+    static PAINT_WORD_WIDTH_CACHE: std::cell::RefCell<PaintWordWidthCache> =
+        const { std::cell::RefCell::new(PaintWordWidthCache::new()) };
+}
+
+const PAINT_WORD_WIDTH_CACHE_CAPACITY: usize = 4096;
+
+struct PaintWordWidthCache {
+    entries: w3cos_std::fxhash::FxHashMap<(u64, u32), w3cos_std::fxhash::FxHashMap<String, f32>>,
+    count: usize,
+}
+
+impl PaintWordWidthCache {
+    const fn new() -> Self {
+        Self {
+            entries: w3cos_std::fxhash::FxHashMap::with_hasher(
+                w3cos_std::fxhash::FxBuildHasher::new(),
+            ),
+            count: 0,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.count = 0;
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_paint_word_width_for_test() {
+    PAINT_WORD_WIDTH_STATS.with(|stats| stats.set((0, 0, 0, 0)));
+    PAINT_WORD_WIDTH_CACHE.with(|cache| cache.borrow_mut().clear());
+}
+
+fn paint_word_width_style_key(typeface: &Typeface, style: &Style) -> (u64, u32) {
+    use std::hash::{Hash, Hasher};
+    let mut typography = w3cos_std::fxhash::FxHasher::default();
+    style.font_family.hash(&mut typography);
+    style.font_weight.hash(&mut typography);
+    (style.font_style as u8).hash(&mut typography);
+    (style.font_variant() as u8).hash(&mut typography);
+    style.font_kerning.hash(&mut typography);
+    style.font_feature_kern.hash(&mut typography);
+    style.font_size.to_bits().hash(&mut typography);
+    style.letter_spacing().to_bits().hash(&mut typography);
+    style.word_spacing().to_bits().hash(&mut typography);
+    (style.text_transform() as u8).hash(&mut typography);
+    (style.direction() as u8).hash(&mut typography);
+    (style.unicode_bidi() as u8).hash(&mut typography);
+    (style.writing_mode() as u8).hash(&mut typography);
+    (style.white_space() as u8).hash(&mut typography);
+    w3cos_std::inline_text::metadata_cache_key(style).hash(&mut typography);
+    for key in [
+        w3cos_dom::css_style::TAB_SIZE_PROPERTY,
+        "--w3cos-internal-text-language",
+        "--w3cos-internal-text-transform-continues-word",
+    ] {
+        style
+            .custom_properties()
+            .as_ref()
+            .and_then(|properties| properties.get(key))
+            .hash(&mut typography);
+    }
+    (typography.finish(), typeface.unique_id())
+}
+
+fn paint_word_width_tokens(text: &str) -> Option<Vec<&str>> {
+    if !text.contains(' ') {
+        return None;
+    }
+    if text
+        .bytes()
+        .any(|byte| matches!(byte, b'\t' | b'\n' | b'\r'))
+    {
+        return None;
+    }
+    if text.chars().any(|ch| {
+        matches!(
+            ch,
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+        )
+    }) {
+        return None;
+    }
+    let mut tokens = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        if rest.starts_with(' ') {
+            let len = rest.bytes().take_while(|&byte| byte == b' ').count();
+            tokens.push(&rest[..len]);
+            rest = &rest[len..];
+        } else if let Some(len) = rest.find(' ') {
+            tokens.push(&rest[..len]);
+            rest = &rest[len..];
+        } else {
+            tokens.push(rest);
+            rest = "";
+        }
+    }
+    (tokens.len() >= 2).then_some(tokens)
+}
+
+/// The official body of [`measure_skia_text_advance`]. Inlined so the
+/// default-off path does not pay an extracted helper.
+#[inline(always)]
+fn measure_skia_text_advance_full(text: &str, typeface: &Typeface, style: &Style) -> f32 {
     if let Some((_, advance)) = positioned_tab_runs(text, typeface, style) {
         return advance;
     }
@@ -5739,6 +9738,76 @@ fn measure_skia_text_advance(text: &str, typeface: &Typeface, style: &Style) -> 
             .sum();
     }
     font_stack_advance_with_boundaries(render_text.as_ref(), typeface, style, &bidi_boundaries)
+}
+
+fn try_paint_word_width_advance(text: &str, typeface: &Typeface, style: &Style) -> Option<f32> {
+    if style.letter_spacing() != 0.0
+        || style_uses_ahem(style)
+        || style.direction() != w3cos_std::style::TextDirection::Ltr
+    {
+        return None;
+    }
+    let tokens = paint_word_width_tokens(text)?;
+    let key = paint_word_width_style_key(typeface, style);
+    let mut sum = 0.0f64;
+    let mut hits = 0u64;
+    let mut misses = 0u64;
+    for token in &tokens {
+        let cached = PAINT_WORD_WIDTH_CACHE.with(|cache| {
+            cache
+                .borrow()
+                .entries
+                .get(&key)
+                .and_then(|inner| inner.get(*token).copied())
+        });
+        if let Some(advance) = cached {
+            hits += 1;
+            sum += f64::from(advance);
+            continue;
+        }
+        let advance = measure_skia_text_advance_full(token, typeface, style);
+        PAINT_WORD_WIDTH_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.count >= PAINT_WORD_WIDTH_CACHE_CAPACITY {
+                cache.clear();
+            }
+            let inner = cache.entries.entry(key).or_default();
+            if inner.insert((*token).to_owned(), advance).is_none() {
+                cache.count += 1;
+            }
+        });
+        misses += 1;
+        sum += f64::from(advance);
+    }
+    PAINT_WORD_WIDTH_STATS.with(|stats| {
+        let (h, m, s, bad) = stats.get();
+        stats.set((h + hits, m + misses, s + 1, bad));
+    });
+    Some(sum as f32)
+}
+
+fn measure_skia_text_advance(text: &str, typeface: &Typeface, style: &Style) -> f32 {
+    let mode = paint_word_width_mode();
+    if mode != 0
+        && let Some(sum) = try_paint_word_width_advance(text, typeface, style)
+    {
+        if mode == 2 {
+            w3cos_dom::verify_hit!("W3COS_PAINT_WORD_WIDTH");
+            let fresh = measure_skia_text_advance_full(text, typeface, style);
+            if (fresh - sum).abs() > 0.001 {
+                eprintln!(
+                    "[paint-word-width-verify] mismatch: sum {sum} fresh {fresh} text {text:?}"
+                );
+                PAINT_WORD_WIDTH_STATS.with(|stats| {
+                    let (h, m, s, bad) = stats.get();
+                    stats.set((h, m, s, bad + 1));
+                });
+                return fresh;
+            }
+        }
+        return sum;
+    }
+    measure_skia_text_advance_full(text, typeface, style)
 }
 
 /// Position preserved tabs before glyph shaping. A tab is a shift, not a
@@ -5758,7 +9827,7 @@ fn positioned_tab_runs<'a>(
 /// count the block's space advance, including its letter-spacing and
 /// word-spacing; Blink's `Font::TabWidth` skips to the following stop when
 /// the nearest one is closer than half a space.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct TabStops {
     space: f32,
     minimum_gap: f32,
@@ -5773,7 +9842,7 @@ pub(crate) enum TabSize {
 /// The computed `tab-size` of a text style (initial 8).
 pub(crate) fn tab_size(style: &Style) -> TabSize {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(w3cos_dom::css_style::TAB_SIZE_PROPERTY))
         .and_then(|value| match value.strip_suffix("px") {
@@ -5919,10 +9988,11 @@ fn html_text_control_metrics(style: &Style) -> (f32, f32, f32) {
 
 pub(crate) fn tab_stops_for_style(style: &Style) -> TabStops {
     with_text_typeface(" 0", style, |face| {
-        let unspaced = Style {
-            word_spacing: 0.0,
-            letter_spacing: 0.0,
-            ..style.clone()
+        let unspaced = {
+            let mut __style = style.clone();
+            __style.set_word_spacing(0.0);
+            __style.set_letter_spacing(0.0);
+            __style
         };
         TabStops {
             space: measure_skia_text_advance(" ", face, style).max(0.0),
@@ -5952,19 +10022,20 @@ fn positioned_tab_runs_in_context<'a>(
     line_offset: f32,
 ) -> Option<(Vec<(f32, &'a str)>, f32)> {
     if !text.contains('\t')
-        || style.direction != w3cos_std::style::TextDirection::Ltr
+        || style.direction() != w3cos_std::style::TextDirection::Ltr
         || !matches!(
-            style.white_space,
+            style.white_space(),
             w3cos_std::style::WhiteSpace::Pre | w3cos_std::style::WhiteSpace::PreWrap
         )
     {
         return None;
     }
     let stops = block_stops.unwrap_or_else(|| {
-        let unspaced = Style {
-            word_spacing: 0.0,
-            letter_spacing: 0.0,
-            ..style.clone()
+        let unspaced = {
+            let mut __style = style.clone();
+            __style.set_word_spacing(0.0);
+            __style.set_letter_spacing(0.0);
+            __style
         };
         TabStops {
             space: measure_skia_text_advance(" ", typeface, style).max(0.0),
@@ -5994,7 +10065,7 @@ fn positioned_tab_runs_in_context<'a>(
 
 /// Advance of the deterministic Ahem cells covering `text`.
 fn ahem_cell_advance(text: &str, style: &Style) -> f32 {
-    if style.font_variant == w3cos_std::style::FontVariant::SmallCaps {
+    if style.font_variant() == w3cos_std::style::FontVariant::SmallCaps {
         if let Some((_, face)) = registered_typeface_covering(style, text) {
             return font_stack_advance(text, &face, style);
         }
@@ -6004,9 +10075,9 @@ fn ahem_cell_advance(text: &str, style: &Style) -> f32 {
         .chars()
         .filter(|character| is_word_spacing_character(*character))
         .count() as f32
-        * style.word_spacing;
+        * style.word_spacing();
     character_count as f32 * style.font_size
-        + character_count as f32 * style.letter_spacing
+        + character_count as f32 * style.letter_spacing()
         + word_spacing
 }
 
@@ -6045,7 +10116,7 @@ fn font_stack_advance_with_boundaries(
                                 .chars()
                                 .filter(|character| is_word_spacing_character(*character))
                                 .count() as f32
-                                * style.word_spacing
+                                * style.word_spacing()
                     })
         })
 }
@@ -6053,16 +10124,21 @@ fn font_stack_advance_with_boundaries(
 fn unresolved_bidi_segment_boundaries(text: &str, style: &Style) -> Vec<usize> {
     // Prepared inline source runs already carry their segment geometry. Do
     // not quantize that shared shaping context again in the glyph painter.
-    if style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-bidi-visual-order")
-            .is_some_and(|value| value == "1")
-    }) || !text.chars().any(|character| {
-        matches!(
-            unicode_bidi::bidi_class(character),
-            unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
-        )
-    }) {
+    if style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-bidi-visual-order")
+                .is_some_and(|value| value == "1")
+        })
+        || !text.chars().any(|character| {
+            matches!(
+                unicode_bidi::bidi_class(character),
+                unicode_bidi::BidiClass::R | unicode_bidi::BidiClass::AL
+            )
+        })
+    {
         return Vec::new();
     }
     // This input is already in left-to-right visual paint order, including
@@ -6128,7 +10204,145 @@ pub(crate) fn measure_skia_cssom_fragment_advances(
     measure_skia_fragment_advances(fragments, style, true)
 }
 
+fn fragment_advances_cursor_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_FRAGMENT_ADVANCES_CURSOR")
+            .ok()
+            .as_deref()
+        {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        }
+    })
+}
+
 fn measure_skia_fragment_advances(
+    fragments: &[&str],
+    style: &Style,
+    assign_crossing_cluster_to_start: bool,
+) -> Option<Vec<f32>> {
+    match fragment_advances_cursor_mode() {
+        0 => measure_skia_fragment_advances_baseline(
+            fragments,
+            style,
+            assign_crossing_cluster_to_start,
+        ),
+        1 => {
+            measure_skia_fragment_advances_fast(fragments, style, assign_crossing_cluster_to_start)
+        }
+        _ => {
+            let fast = measure_skia_fragment_advances_fast(
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+            );
+            let base = measure_skia_fragment_advances_baseline(
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+            );
+            w3cos_dom::verify_hit!("W3COS_FRAGMENT_ADVANCES_CURSOR");
+            let same = match (&fast, &base) {
+                (Some(a), Some(b)) => {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b.iter())
+                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                }
+                (None, None) => true,
+                _ => false,
+            };
+            if !same {
+                eprintln!(
+                    "[fragment-advances-cursor-verify] mismatch fast={fast:?} base={base:?} fragments={fragments:?}"
+                );
+                return base;
+            }
+            fast
+        }
+    }
+}
+
+fn measure_skia_fragment_advances_fast(
+    fragments: &[&str],
+    style: &Style,
+    assign_crossing_cluster_to_start: bool,
+) -> Option<Vec<f32>> {
+    if fragments.is_empty() || style_uses_ahem(style) {
+        return None;
+    }
+    let text = fragments.concat();
+    if text_layout::font_render_text_for_style(&text, style).as_ref() != text {
+        return None;
+    }
+    let registered = registered_typeface_covering(style, &text);
+    let generic = generic_serif_typeface(style);
+    INTRINSIC_PRIMARY_TYPEFACE.with(|intrinsic| {
+        let primary = registered
+            .as_ref()
+            .map(|(_, face)| face)
+            .or(generic.as_ref())
+            .unwrap_or(intrinsic);
+        let frag_count = fragments.len();
+        let mut advances = vec![0.0; frag_count];
+        let mut run_offset = 0usize;
+        let mut frag = 0usize;
+        let mut frag_end = fragments[0].len();
+        let mut prev_pos = 0usize;
+        for run in css_font_runs(&text, primary, style) {
+            let shaped = crate::skia_text_run::shape_visual_run_with_clusters(
+                run.text,
+                &run.typeface,
+                style,
+            )?;
+            let clusters = shaped.clusters.as_slice();
+            if clusters.first()?.0 != 0 {
+                return None;
+            }
+            if run_offset < prev_pos {
+                frag = 0;
+                frag_end = fragments[0].len();
+            }
+            let run_len = run.text.len();
+            for (index, &(start, advance)) in clusters.iter().enumerate() {
+                let end = match clusters.get(index + 1) {
+                    Some(&(next_start, _)) => {
+                        if start >= next_start {
+                            return None;
+                        }
+                        next_start
+                    }
+                    None => run_len,
+                };
+                let pos = run_offset + start;
+                if frag_end <= pos {
+                    while frag < frag_count && frag_end <= pos {
+                        frag += 1;
+                        if frag < frag_count {
+                            frag_end += fragments[frag].len();
+                        }
+                    }
+                    if frag >= frag_count {
+                        return None;
+                    }
+                }
+                if (!assign_crossing_cluster_to_start && run_offset + end > frag_end)
+                    || !advance.is_finite()
+                {
+                    return None;
+                }
+                advances[frag] += advance;
+                prev_pos = pos;
+            }
+            run_offset += run_len;
+        }
+        (run_offset == text.len() && advances.iter().all(|width| *width >= 0.0)).then_some(advances)
+    })
+}
+
+fn measure_skia_fragment_advances_baseline(
     fragments: &[&str],
     style: &Style,
     assign_crossing_cluster_to_start: bool,
@@ -6193,7 +10407,7 @@ fn measure_skia_fragment_advances(
 
 fn resolved_text_line_height(text: &str, style: &Style) -> f32 {
     let authored = crate::layout::inline_style_line_height(style);
-    if style.line_height_is_normal {
+    if style.line_height_is_normal() {
         resolved_text_font_geometry(text, style)
             .map_or(authored, |metrics| authored.max(metrics.line_spacing()))
     } else {
@@ -6241,7 +10455,7 @@ pub(crate) fn measure_skia_text_intrinsic_size(text: &str, style: &Style) -> (f3
         let lines = text_layout::wrap_text_with_run_width(
             text,
             f32::MAX / 4.0,
-            style.white_space,
+            style.white_space(),
             |line| {
                 let advance = measure_skia_text_advance(line, primary, style);
                 if line == text {
@@ -6305,6 +10519,101 @@ pub(crate) fn measure_skia_wrapped_text_last_baseline(
     measure_skia_wrapped_text_geometry::<true>(text, width, style).1
 }
 
+/// ShapingLineBreaker: the paragraph shaped once, for line breaking that
+/// measures a candidate line on its own only near the available edge. Only
+/// for text whose lines are prefixes of one font run in one direction, so
+/// the paragraph shaping and the standalone line shaping read the same face
+/// and glyphs.
+fn paragraph_widths(
+    prepared: &str,
+    typeface: &Typeface,
+    style: &Style,
+) -> Option<text_layout::ParagraphWidths> {
+    if style_uses_ahem(style)
+        || style.direction() != w3cos_std::style::TextDirection::Ltr
+        || prepared.contains(['\t', '\n', '\r'])
+    {
+        return None;
+    }
+    let (render_text, bidi_boundaries) =
+        text_layout::font_render_text_for_style_with_boundaries(prepared, style);
+    if !bidi_boundaries.is_empty()
+        || render_text.as_ref() != prepared
+        || prepared.chars().any(|character| {
+            matches!(
+                unicode_bidi::bidi_class(character),
+                unicode_bidi::BidiClass::R
+                    | unicode_bidi::BidiClass::AL
+                    | unicode_bidi::BidiClass::AN
+                    | unicode_bidi::BidiClass::LRE
+                    | unicode_bidi::BidiClass::RLE
+                    | unicode_bidi::BidiClass::LRO
+                    | unicode_bidi::BidiClass::RLO
+                    | unicode_bidi::BidiClass::PDF
+                    | unicode_bidi::BidiClass::LRI
+                    | unicode_bidi::BidiClass::RLI
+                    | unicode_bidi::BidiClass::FSI
+                    | unicode_bidi::BidiClass::PDI
+            )
+        })
+    {
+        return None;
+    }
+    let runs = css_font_runs_with_boundaries(prepared, typeface, style, &bidi_boundaries);
+    let [run] = runs.as_slice() else {
+        return None;
+    };
+    if run.text.len() != prepared.len() {
+        return None;
+    }
+    let shaped =
+        crate::skia_text_run::shape_visual_run_with_clusters(run.text, &run.typeface, style)?;
+    text_layout::ParagraphWidths::new(
+        &shaped.clusters,
+        prepared.len(),
+        style.font_size + style.letter_spacing().abs() * 2.0 + style.word_spacing().abs() * 2.0,
+    )
+}
+
+/// On by default (`W3COS_LAYOUT_WRAP_ESTIMATE=0` turns it off): layout's
+/// wrapped-height measurement breaks lines from the paragraph's single
+/// shaping like paint does (`paragraph_widths`), measuring a candidate line
+/// on its own only near the available edge, instead of shaping every
+/// growing line prefix. `=verify` also wraps without it and reports
+/// differing lines.
+pub(crate) fn layout_wrap_estimate_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = LAYOUT_WRAP_ESTIMATE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_LAYOUT_WRAP_ESTIMATE").ok().as_deref() {
+            Some("0") | Some("false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static LAYOUT_WRAP_ESTIMATE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (layout wraps that used the estimate, of those the ones whose lines
+    /// differed from measuring every candidate in verify mode).
+    static LAYOUT_WRAP_ESTIMATE_STATS: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[allow(dead_code)]
+pub(crate) fn layout_wrap_estimate_stats() -> (u32, u32) {
+    LAYOUT_WRAP_ESTIMATE_STATS.with(std::cell::Cell::get)
+}
+
 fn measure_skia_wrapped_text_geometry<const BASELINE: bool>(
     text: &str,
     width: f32,
@@ -6326,9 +10635,12 @@ fn measure_skia_wrapped_text_geometry<const BASELINE: bool>(
         // fragment, not every line. Measure with the same continuation box
         // used by paint, or following blocks advance by an extra wrapped line.
         let continuation_width = if style.display == Display::Inline
-            && style.custom_properties.as_ref().is_some_and(|properties| {
-                properties.contains_key("--w3cos-internal-text-line-width")
-            }) {
+            && style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-text-line-width")
+                }) {
             text_layout::inline_text_continuation_box(
                 LayoutRect {
                     x: 0.0,
@@ -6343,14 +10655,38 @@ fn measure_skia_wrapped_text_geometry<const BASELINE: bool>(
         } else {
             inner_width
         };
-        let lines = text_layout::wrap_text_with_run_width_and_first_line_in(
-            text,
-            continuation_width,
-            first_line_width,
-            style.white_space,
-            crate::line_break::BreakMode::of(style),
-            |line| measure_skia_text_advance(line, primary, style),
-        );
+        let mode = layout_wrap_estimate_mode();
+        let wrap = |estimate: bool| {
+            let mut paragraph = |prepared: &str| paragraph_widths(prepared, primary, style);
+            text_layout::wrap_text_with_run_width_and_first_line_in_estimated(
+                text,
+                continuation_width,
+                first_line_width,
+                style.white_space(),
+                crate::line_break::BreakMode::of(style),
+                |line| measure_skia_text_advance(line, primary, style),
+                estimate.then_some(&mut paragraph as &mut dyn FnMut(&str) -> _),
+            )
+        };
+        let lines = wrap(mode != 0);
+        if mode != 0 {
+            let mut stats = LAYOUT_WRAP_ESTIMATE_STATS.with(std::cell::Cell::get);
+            stats.0 += 1;
+            if mode == 2 {
+                w3cos_dom::verify_hit!("W3COS_LAYOUT_WRAP_ESTIMATE");
+                let exact = wrap(false);
+                if exact != lines {
+                    stats.1 += 1;
+                    eprintln!(
+                        "[layout-wrap-estimate-verify] DIFF: {} lines vs {} measured for {:?}",
+                        lines.len(),
+                        exact.len(),
+                        text.chars().take(40).collect::<String>()
+                    );
+                }
+            }
+            LAYOUT_WRAP_ESTIMATE_STATS.with(|cell| cell.set(stats));
+        }
         let used_line_count = text_layout::used_text_line_count(text, style, &lines);
         let content_height = if used_line_count == 1 {
             measure_skia_text_intrinsic_size(&lines[0], style).1 - padding.top - padding.bottom
@@ -6447,7 +10783,88 @@ pub(crate) fn css_font_runs<'a>(
     runs
 }
 
+/// `W3COS_GLYPH_PAGE` (on by default, `=0`/`=false` off, `=verify`). Blink keeps per-font glyph
+/// pages (`GlyphPage`, one cmap lookup per page rather than per character);
+/// here the primary face's ASCII page is kept as a coverage mask so an ASCII
+/// run the primary fully maps skips the per-character cmap. `verify` also
+/// runs the per-character lookup and compares the runs.
+fn glyph_page_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = GLYPH_PAGE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_GLYPH_PAGE").as_deref() {
+        Ok("0" | "false") => 0,
+        Ok("verify") => 2,
+        _ => 1,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GLYPH_PAGE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// ASCII coverage of each primary face, by Skia unique id (never reused).
+    static GLYPH_PAGES: std::cell::RefCell<std::collections::HashMap<u32, u128>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+    pub(crate) static GLYPH_PAGE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static GLYPH_PAGE_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Bit `c` is set when `primary` maps ASCII character `c` to a glyph.
+fn ascii_glyph_page(primary: &Typeface) -> u128 {
+    let id = primary.unique_id();
+    if let Some(mask) = GLYPH_PAGES.with(|pages| pages.borrow().get(&id).copied()) {
+        return mask;
+    }
+    let unichars: Vec<i32> = (0..128).collect();
+    let mut glyphs = vec![0u16; 128];
+    primary.unichars_to_glyphs(&unichars, &mut glyphs);
+    let mask = glyphs
+        .iter()
+        .enumerate()
+        .filter(|(_, glyph)| **glyph != 0)
+        .fold(0u128, |mask, (index, _)| mask | (1u128 << index));
+    GLYPH_PAGES.with(|pages| pages.borrow_mut().insert(id, mask));
+    mask
+}
+
 fn fallback_font_runs<'a>(
+    text: &'a str,
+    primary: &Typeface,
+    font_weight: u16,
+) -> Vec<FallbackFontRun<'a>> {
+    let mode = glyph_page_mode();
+    if mode != 0 && font_weight == 400 && !text.is_empty() && text.is_ascii() {
+        let mask = ascii_glyph_page(primary);
+        if text.bytes().all(|byte| mask & (1u128 << byte) != 0) {
+            GLYPH_PAGE_HITS.with(|n| n.set(n.get() + 1));
+            let runs = vec![FallbackFontRun {
+                text,
+                typeface: primary.clone(),
+            }];
+            if mode == 2 {
+                w3cos_dom::verify_hit!("W3COS_GLYPH_PAGE");
+                let walked = fallback_font_runs_by_character(text, primary, font_weight);
+                let same = walked.len() == 1
+                    && walked[0].text.len() == text.len()
+                    && walked[0].typeface.unique_id() == primary.unique_id();
+                if !same {
+                    GLYPH_PAGE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                    eprintln!("[glyph-page-verify] mismatch for {text:?}");
+                    return walked;
+                }
+            }
+            return runs;
+        }
+    }
+    fallback_font_runs_by_character(text, primary, font_weight)
+}
+
+fn fallback_font_runs_by_character<'a>(
     text: &'a str,
     primary: &Typeface,
     font_weight: u16,
@@ -6499,6 +10916,44 @@ fn fallback_font_runs<'a>(
     runs
 }
 
+fn weighted_face_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // On by default; `W3COS_WEIGHTED_FACE=0` restores the per-character match.
+    *ENABLED.get_or_init(|| std::env::var("W3COS_WEIGHTED_FACE").map_or(true, |value| value != "0"))
+}
+
+fn weighted_face_verify() -> bool {
+    static VERIFY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VERIFY
+        .get_or_init(|| std::env::var("W3COS_WEIGHTED_FACE_VERIFY").is_ok_and(|value| value == "1"))
+}
+
+/// The primary family's face for `style`, or `None` when the system resolves
+/// the family name to a different family at that weight. Cached per family,
+/// weight and slant; the result does not depend on the character.
+fn weighted_family_face(
+    primary: &Typeface,
+    style: FontStyle,
+    font_weight: u16,
+) -> Option<Typeface> {
+    let family = primary.family_name();
+    let key = (family, font_weight, style.slant() as u8);
+    if let Some(cached) = WEIGHTED_FACE_CACHE.with(|cache| cache.borrow().get(&key).cloned()) {
+        return cached;
+    }
+    let face = crate::font_face::pinned_font_mgr()
+        .match_family_style(&key.0, style)
+        .filter(|face| face.family_name() == key.0);
+    WEIGHTED_FACE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= FONT_FALLBACK_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(key, face.clone());
+    });
+    face
+}
+
 fn typeface_for_character(primary: &Typeface, character: char, font_weight: u16) -> Typeface {
     if font_weight == 400 && primary.unichar_to_glyph(character as i32) != 0 {
         return primary.clone();
@@ -6522,10 +10977,11 @@ fn typeface_for_character(primary: &Typeface, character: char, font_weight: u16)
             // coverage of a missing character.
             // Keep the original UTF-8
             // text and clusters; do not rewrite the DOM or force NFD globally.
-            let probe_style = Style {
-                font_size: 16.0,
-                font_weight,
-                ..Style::default()
+            let probe_style = {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.font_weight = font_weight;
+                __style
             };
             let covered = font_weight == 400
                 && crate::skia_text_run::shape_visual_run(
@@ -6544,12 +11000,40 @@ fn typeface_for_character(primary: &Typeface, character: char, font_weight: u16)
             let matched = if covered {
                 Some(primary.clone())
             } else {
-                crate::font_face::pinned_font_mgr().match_family_style_character(
-                    &primary.family_name(),
-                    style,
-                    &["en", "zh-Hans"],
-                    character as i32,
-                )
+                let weighted = if font_weight != 400 && weighted_face_enabled() {
+                    weighted_family_face(primary, style, font_weight)
+                        .filter(|face| face.unichar_to_glyph(character as i32) != 0)
+                } else {
+                    None
+                };
+                if weighted.is_some() && !weighted_face_verify() {
+                    weighted
+                } else {
+                    let full = crate::font_face::pinned_font_mgr().match_family_style_character(
+                        &primary.family_name(),
+                        style,
+                        &["en", "zh-Hans"],
+                        character as i32,
+                    );
+                    if let Some(face) = weighted.as_ref() {
+                        let same = full.as_ref().is_some_and(|full| {
+                            full.unique_id() == face.unique_id()
+                                || (full.family_name() == face.family_name()
+                                    && full.font_style() == face.font_style())
+                        });
+                        if !same {
+                            eprintln!(
+                                "[weighted-face-verify] mismatch U+{:04X} w{} {:?}: weighted {:?} full {:?}",
+                                character as u32,
+                                font_weight,
+                                primary.family_name(),
+                                face.family_name(),
+                                full.as_ref().map(|full| full.family_name())
+                            );
+                        }
+                    }
+                    full
+                }
             };
             FONT_FALLBACK_CACHE.with(|cache| {
                 let mut cache = cache.borrow_mut();
@@ -6565,9 +11049,9 @@ fn typeface_for_character(primary: &Typeface, character: char, font_weight: u16)
 }
 
 pub(crate) fn text_content_box(rect: LayoutRect, style: &Style) -> LayoutRect {
-    let border_top = style.border_top_width.unwrap_or(style.border_width);
+    let border_top = style.border_top_width().unwrap_or(style.border_width());
     let (border_left, border_right) = crate::paint_artifact::paint_inline_border_widths(style);
-    let border_bottom = style.border_bottom_width.unwrap_or(style.border_width);
+    let border_bottom = style.border_bottom_width().unwrap_or(style.border_width());
     let padding = style.padding_lengths();
     LayoutRect {
         x: rect.x + padding.left + border_left,
@@ -6815,6 +11299,20 @@ fn draw_rounded_rect(canvas: &Canvas, rect: LayoutRect, radii: [f32; 4], paint: 
     if radii.iter().all(|radius| *radius <= 0.0) {
         let mut crisp = paint.clone();
         crisp.set_anti_alias(false);
+        // An opaque solid fill without AA covers each pixel fully or not at
+        // all, and `src + dst * (1 - 1)` is `src`: the CSS SrcOver blender
+        // changes nothing, while Skia's own SrcOver turns an opaque solid
+        // colour into Src and fills spans without reading the destination.
+        if crisp.alpha() == 255
+            && crisp.style() == paint::Style::Fill
+            && crisp.shader().is_none()
+            && crisp.color_filter().is_none()
+            && crisp.mask_filter().is_none()
+            && crisp.image_filter().is_none()
+            && crisp.path_effect().is_none()
+        {
+            crisp.set_blend_mode(skia_safe::BlendMode::SrcOver);
+        }
         canvas.draw_rect(to_rect(rect), &crisp);
         return;
     }
@@ -6859,7 +11357,7 @@ fn draw_skia_inset_shadow(
     style: &Style,
     shadow: &w3cos_std::style::BoxShadow,
 ) {
-    let radius = style.border_radius.max(0.0);
+    let radius = style.border_radius().max(0.0);
     let bounds = to_rect(rect);
     let save = canvas.save();
     if radius > 0.0 {
@@ -6901,6 +11399,58 @@ fn to_rect(rect: LayoutRect) -> Rect {
     Rect::from_xywh(rect.x, rect.y, rect.width.max(0.0), rect.height.max(0.0))
 }
 
+/// `W3COS_RASTER_RGBA_SURFACE=1` (off by default): the CPU frame surface
+/// is RGBA8888 (the read-back layout) instead of N32 (BGRA here), so the
+/// per-frame read-back is a copy, not a swizzle of every pixel. `=verify`
+/// keeps N32 and, per frame, also paints the frame fresh on both surfaces
+/// and compares the pixels (`[raster-rgba-surface-verify]`).
+pub(crate) fn raster_rgba_surface_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = RASTER_RGBA_SURFACE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_RASTER_RGBA_SURFACE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RASTER_RGBA_SURFACE_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    /// (verify frames, frames whose two paints differed).
+    static RASTER_RGBA_SURFACE_STATS: std::cell::Cell<(u32, u32)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn raster_rgba_surface_stats() -> (u32, u32) {
+    RASTER_RGBA_SURFACE_STATS.with(std::cell::Cell::get)
+}
+
+/// A raster surface for a frame: RGBA8888 or N32, premultiplied.
+fn frame_surface(width: u32, height: u32, rgba: bool) -> Option<Surface> {
+    if rgba {
+        let info = ImageInfo::new(
+            (width as i32, height as i32),
+            ColorType::RGBA8888,
+            AlphaType::Premul,
+            None,
+        );
+        Surface::new_raster(&info, None, None)
+    } else {
+        Surface::new_raster_n32_premul((width as i32, height as i32))
+    }
+}
+
 thread_local! {
     // Preserve the N32 framebuffer, but avoid its legacy 256-denominator
     // integer SrcOver shortcut. Browser compositing rounds the normalized
@@ -6934,7 +11484,7 @@ fn opacity_layer_paint(opacity: f32) -> Paint {
 
 pub(crate) fn text_color_paint(style: &Style, opacity: f32) -> Paint {
     let mut paint = color_paint(style.color, opacity);
-    if let Some([r, g, b, a]) = style.color_rgba.filter(|channels| {
+    if let Some([r, g, b, a]) = style.color_rgba().filter(|channels| {
         channels
             .iter()
             .all(|channel| channel.is_finite() && (0.0..=1.0).contains(channel))
@@ -6992,6 +11542,126 @@ fn to_skia_color(color: w3cos_std::color::Color, opacity: f32) -> Color {
 
 #[cfg(test)]
 mod tests {
+    /// Cull extents carried over from last frame through the artifact's
+    /// copied runs equal a full build, when a middle block grew and moved
+    /// every block after it.
+    #[test]
+    fn incremental_cull_extents_match_a_full_build() {
+        use super::{CullIndex, CullMemo};
+        use crate::layout::LayoutRect;
+        use crate::paint_artifact::{PaintArtifact, PaintNode};
+        use w3cos_std::component::ComponentKind;
+        use w3cos_std::style::{Display, Style};
+        let mut block = Style::default();
+        block.display = Display::Block;
+        let mut inline = Style::default();
+        inline.display = Display::Inline;
+        let node = |kind: ComponentKind, style: &Style, parent: Option<usize>| PaintNode {
+            kind,
+            style: style.clone().into(),
+            parent,
+            sticky_counter_signal: None,
+            source_run: None,
+        };
+        let blocks = 24;
+        let nodes = || {
+            let mut nodes = vec![node(ComponentKind::Root, &block, None)];
+            for index in 0..blocks {
+                nodes.push(node(ComponentKind::Root, &block, Some(0)));
+                nodes.push(node(ComponentKind::Root, &inline, Some(3 * index + 1)));
+                nodes.push(node(
+                    ComponentKind::Text {
+                        content: format!("block {index}").into(),
+                    },
+                    &inline,
+                    Some(3 * index + 2),
+                ));
+            }
+            nodes
+        };
+        let layouts = |grown: f32| {
+            let rect = |y: f32, width: f32, height: f32| LayoutRect {
+                x: 0.0,
+                y,
+                width,
+                height,
+            };
+            let mut layouts = vec![(rect(0.0, 200.0, 20.0 * blocks as f32 + grown), 0)];
+            for index in 0..blocks {
+                let extra = if index == blocks / 2 { grown } else { 0.0 };
+                let y = 20.0 * index as f32 + if index > blocks / 2 { grown } else { 0.0 };
+                layouts.push((rect(y, 200.0, 20.0 + extra), 3 * index + 1));
+                // The inline overflows its block when it grew.
+                layouts.push((rect(y, 120.0, 18.0 + 2.0 * extra), 3 * index + 2));
+                layouts.push((rect(y, 100.0, 18.0 + 2.0 * extra), 3 * index + 3));
+            }
+            layouts
+        };
+        let first = PaintArtifact::build_reusing(nodes(), &layouts(0.0), 1, None, None, None);
+        let next =
+            PaintArtifact::build_reusing(nodes(), &layouts(30.0), 2, None, None, Some(&first));
+        // Without append reuse (`W3COS_PAINT_APPEND_REUSE=0` and
+        // `W3COS_PAINT_ARTIFACT_SPLICE=0`) the artifact
+        // copies no runs, so there are no extents to carry over.
+        let Some(runs) = next.append_runs_since(first.serial()) else {
+            assert!(!crate::paint_artifact::paint_append_reuse_enabled());
+            return;
+        };
+        assert!(
+            !runs.is_empty(),
+            "the blocks before the grown one copy as runs"
+        );
+        let memo = CullMemo {
+            serial: first.serial(),
+            extents: CullIndex::build(&first),
+        };
+        let incremental = CullIndex::build_incremental(&next, memo)
+            .ok()
+            .expect("incremental");
+        let full = CullIndex::build(&next);
+        let extent = |e: &super::CullExtents, i: usize| e.key_extent[e.key_of[i] as usize];
+        for index in 0..next.nodes.len() {
+            assert_eq!(
+                extent(&incremental, index),
+                extent(&full, index),
+                "node {index}"
+            );
+        }
+        let grown = 3 * (blocks / 2) + 1;
+        assert!(
+            extent(&full, grown).is_some_and(|e| e.height >= 18.0 + 60.0),
+            "the grown block's extent covers its overflowing inline"
+        );
+        // Frame extents over every box agree with the full build, and the
+        // walked key with the indexed one.
+        let frame_nodes: Vec<(usize, LayoutRect, &ComponentKind, &Style)> = next
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                (
+                    index,
+                    next.rect_by_index[index].unwrap_or(LayoutRect {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 0.0,
+                        height: 0.0,
+                    }),
+                    &node.kind,
+                    &*node.style,
+                )
+            })
+            .collect();
+        let mut index = CullIndex::new(&next);
+        index.frame_extents(&frame_nodes);
+        let frame = index.frame.take().expect("frame extents");
+        for node in 0..next.nodes.len() {
+            let key = CullIndex::key_walk(&next.nodes, node);
+            assert_eq!(key, full.key_of[node], "key of node {node}");
+            assert_eq!(frame.get(&key).copied(), extent(&full, node), "node {node}");
+        }
+    }
+
     #[test]
     #[ignore = "requires the frozen browser color artifact"]
     fn fractional_foreground_blend_matches_frozen_browser_pixels() {
@@ -7050,15 +11720,16 @@ mod tests {
         }
         eprintln!("FRACTIONAL_COLOR_ROUNDING floor_ceil_even={rounding_gaps:?}");
         eprintln!("FRACTIONAL_COLOR_ARITHMETIC post_pre_fma_dest_even_away={arithmetic_gaps:?}");
-        let style = w3cos_std::Style {
-            font_size: 16.0,
-            color: w3cos_std::Color::rgb(0, 128, 0),
-            color_rgba: Some([0.0, 0.5, 0.0, 1.0]),
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.color = w3cos_std::Color::rgb(0, 128, 0);
+            __style.set_color_rgba(Some([0.0, 0.5, 0.0, 1.0]));
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-html-standard-font".into(),
                 "1".into(),
-            )])),
-            ..Default::default()
+            )])));
+            __style
         };
         let face = super::generic_serif_typeface(&style).unwrap();
         let baseline = super::text_baseline(54.0, 16.0, &face, &style, "Filler Text");
@@ -7304,17 +11975,20 @@ mod tests {
     fn outside_text_marker_does_not_apply_line_leading_twice() {
         for kind in ["string", "decimal"] {
             for line_height in [1.0, 3.0] {
-                let style = Style {
-                    display: Display::Inline,
-                    position: w3cos_std::style::Position::Absolute,
-                    font_size: 32.0,
-                    line_height,
-                    line_height_is_normal: false,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
-                        ("--w3cos-internal-html-standard-font".into(), "1".into()),
-                        ("--w3cos-internal-outside-list-marker".into(), kind.into()),
-                    ])),
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style.position = w3cos_std::style::Position::Absolute;
+                    __style.font_size = 32.0;
+                    __style.line_height = line_height;
+                    __style.set_line_height_is_normal(false);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([
+                            ("--w3cos-internal-html-standard-font".into(), "1".into()),
+                            ("--w3cos-internal-outside-list-marker".into(), kind.into()),
+                        ]),
+                    ));
+                    __style
                 };
                 assert_eq!(
                     line_box_half_leading(&style),
@@ -7327,10 +12001,11 @@ mod tests {
 
     #[test]
     fn fractional_foreground_paint_uses_unquantized_rgba() {
-        let mut style = w3cos_std::Style {
-            color: w3cos_std::Color::rgb(0, 128, 0),
-            color_rgba: Some([0.0, 0.5, 0.0, 1.0]),
-            ..Default::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::Color::rgb(0, 128, 0);
+            __style.set_color_rgba(Some([0.0, 0.5, 0.0, 1.0]));
+            __style
         };
         assert_eq!(super::text_color_paint(&style, 1.0).color4f().g, 0.5);
         assert_eq!(super::text_color_paint(&style, 0.5).color4f().a, 0.5);
@@ -7355,11 +12030,12 @@ mod tests {
             let render = |width: f32| {
                 let mut surface = Surface::new_raster_n32_premul((80, 220)).unwrap();
                 surface.canvas().clear(Color::WHITE);
-                let style = Style {
-                    border_width: 1.0,
-                    border_color: w3cos_std::Color::rgb(128, 128, 128),
-                    border_styles: [Some(line_style); 4],
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.set_border_width(1.0);
+                    __style.set_border_color(w3cos_std::Color::rgb(128, 128, 128));
+                    __style.set_border_styles([Some(line_style); 4]);
+                    __style
                 };
                 draw_box_border(
                     surface.canvas(),
@@ -7399,7 +12075,8 @@ mod tests {
             declaration.set_property("outline", "solid red");
             declaration.set_property("outline-width", width);
             assert_eq!(
-                declaration.inner.outline_width, 0.0,
+                declaration.inner.outline_width(),
+                0.0,
                 "{width} must override medium"
             );
         }
@@ -7409,13 +12086,14 @@ mod tests {
     fn opaque_four_color_solid_border_joins_diagonally_without_a_white_seam() {
         let mut surface = Surface::new_raster_n32_premul((24, 24)).unwrap();
         surface.canvas().clear(Color::WHITE);
-        let style = Style {
-            border_width: 5.0,
-            border_top_color: Some(w3cos_std::Color::rgb(255, 165, 0)),
-            border_right_color: Some(w3cos_std::Color::rgb(128, 0, 128)),
-            border_bottom_color: Some(w3cos_std::Color::rgb(0, 128, 128)),
-            border_left_color: Some(w3cos_std::Color::rgb(255, 255, 0)),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_width(5.0);
+            __style.set_border_top_color(Some(w3cos_std::Color::rgb(255, 165, 0)));
+            __style.set_border_right_color(Some(w3cos_std::Color::rgb(128, 0, 128)));
+            __style.set_border_bottom_color(Some(w3cos_std::Color::rgb(0, 128, 128)));
+            __style.set_border_left_color(Some(w3cos_std::Color::rgb(255, 255, 0)));
+            __style
         };
         draw_box_border(
             surface.canvas(),
@@ -7458,12 +12136,13 @@ mod tests {
         for display in [Display::TableColumn, Display::TableColumnGroup] {
             let mut surface = Surface::new_raster_n32_premul((40, 30)).unwrap();
             surface.canvas().clear(Color::WHITE);
-            let style = Style {
-                display,
-                outline_width: 4.0,
-                outline_style: w3cos_std::style::OutlineStyle::Solid,
-                outline_color: w3cos_std::Color::rgb(128, 0, 128),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_outline_width(4.0);
+                __style.set_outline_style(w3cos_std::style::OutlineStyle::Solid);
+                __style.set_outline_color(w3cos_std::Color::rgb(128, 0, 128));
+                __style
             };
             draw_box_outline(
                 surface.canvas(),
@@ -7490,13 +12169,13 @@ mod tests {
     fn outline_shorthand_reaches_runtime_style() {
         let mut declaration = w3cos_dom::css_style::CSSStyleDeclaration::new();
         declaration.set_property("outline", "solid purple 4px");
-        assert_eq!(declaration.inner.outline_width, 4.0);
+        assert_eq!(declaration.inner.outline_width(), 4.0);
         assert_eq!(
-            declaration.inner.outline_style,
+            declaration.inner.outline_style(),
             w3cos_std::style::OutlineStyle::Solid
         );
         assert_eq!(
-            declaration.inner.outline_color,
+            declaration.inner.outline_color(),
             w3cos_std::Color::rgb(128, 0, 128)
         );
     }
@@ -7507,11 +12186,12 @@ mod tests {
         let metrics = test_font();
         let mut surface = Surface::new_raster_n32_premul((40, 30)).unwrap();
         surface.canvas().clear(Color::WHITE);
-        let style = Style {
-            outline_width: 4.0,
-            outline_style: w3cos_std::style::OutlineStyle::Solid,
-            outline_color: w3cos_std::Color::rgb(128, 0, 128),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_outline_width(4.0);
+            __style.set_outline_style(w3cos_std::style::OutlineStyle::Solid);
+            __style.set_outline_color(w3cos_std::Color::rgb(128, 0, 128));
+            __style
         };
         render_node(
             surface.canvas(),
@@ -7544,17 +12224,57 @@ mod tests {
         );
     }
 
+    #[test]
+    fn layout_wrap_estimate_keeps_every_line() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                LAYOUT_WRAP_ESTIMATE_OVERRIDE.with(|value| value.set(None));
+            }
+        }
+        let _off = Off;
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style
+        };
+        let words = "streaming tokens arrive one word at a time and the bubble grows";
+        let mut text = String::new();
+        for round in 0..6 {
+            if round > 0 {
+                text.push(' ');
+            }
+            text.push_str(words);
+            for width in [90.0, 173.5, 260.0] {
+                LAYOUT_WRAP_ESTIMATE_OVERRIDE.with(|value| value.set(Some(0)));
+                let exact = measure_skia_wrapped_text_height(&text, width, &style);
+                LAYOUT_WRAP_ESTIMATE_OVERRIDE.with(|value| value.set(Some(2)));
+                let before = layout_wrap_estimate_stats();
+                let estimated = measure_skia_wrapped_text_height(&text, width, &style);
+                let after = layout_wrap_estimate_stats();
+                assert_eq!(after.0 - before.0, 1, "the estimate must run");
+                assert_eq!(
+                    after.1 - before.1,
+                    0,
+                    "estimated lines differ at width {width}"
+                );
+                assert_eq!(estimated, exact, "height differs at width {width}");
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn multiline_normal_text_includes_each_lines_resolved_fallback_metrics() {
-        let style = Style {
-            font_size: 15.6,
-            font_weight: 700,
-            font_family: Some("monospace".into()),
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            line_height: 18.0 / 15.6,
-            line_height_is_normal: true,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.6;
+            __style.font_weight = 700;
+            __style.font_family = Some("monospace".into());
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.line_height = 18.0 / 15.6;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         let text = "א + - × ÷ \u{a0}\n\u{a0} + - × ÷ ת";
         assert_eq!(
@@ -7569,9 +12289,10 @@ mod tests {
             "Chromium141: two normal lines containing the fallback face occupy 38px"
         );
         assert_eq!(measure_skia_wrapped_text_height(text, 200.0, &style), 38.0);
-        let explicit = Style {
-            line_height_is_normal: false,
-            ..style.clone()
+        let explicit = {
+            let mut __style = style.clone();
+            __style.set_line_height_is_normal(false);
+            __style
         };
         assert_eq!(
             measure_skia_text_intrinsic_size(text, &explicit).1,
@@ -7583,13 +12304,14 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn trailing_bidi_control_keeps_a_fitting_complete_run_on_one_line() {
-        let style = Style {
-            font_size: 15.6,
-            font_weight: 700,
-            font_family: Some("monospace".into()),
-            line_height: 18.0 / 15.6,
-            line_height_is_normal: true,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.6;
+            __style.font_weight = 700;
+            __style.font_family = Some("monospace".into());
+            __style.line_height = 18.0 / 15.6;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         let text = "ת + - × ÷ \u{a0}\u{200f}";
         let (width, height) = measure_skia_text_intrinsic_size(text, &style);
@@ -7607,15 +12329,16 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn rtl_marked_fallback_line_preserves_one_resolved_segment_advance() {
-        let style = Style {
-            font_size: 15.6,
-            font_weight: 700,
-            font_family: Some("monospace".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 15.6;
+            __style.font_weight = 700;
+            __style.font_family = Some("monospace".into());
+            __style
         };
         let mut visual = style.clone();
         visual
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-bidi-visual-order".into(), "1".into());
         let logical = "\u{200f}\u{a0} + - × ÷ א";
@@ -7640,10 +12363,11 @@ mod tests {
             ("(a b א) c d", w3cos_std::style::TextDirection::Ltr),
             ("c d (א a b)", w3cos_std::style::TextDirection::Rtl),
         ] {
-            let style = Style {
-                font_size: 16.0,
-                direction,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.set_direction(direction);
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((160, 40)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -7684,11 +12408,12 @@ mod tests {
             width: 120.421875,
             height: 41.1875,
         });
-        let style = Style {
-            border_width: 3.0,
-            border_color: w3cos_std::Color::rgb(255, 165, 0),
-            background: w3cos_std::Color::rgb(255, 255, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_width(3.0);
+            __style.set_border_color(w3cos_std::Color::rgb(255, 165, 0));
+            __style.background = w3cos_std::Color::rgb(255, 255, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((300, 140)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -7717,13 +12442,14 @@ mod tests {
 
     #[test]
     fn inline_border_half_pixel_uses_layout_advance_before_snapping() {
-        let style = Style {
-            display: Display::Inline,
-            border_width: 3.0,
-            border_right_width: Some(1.0),
-            border_color: w3cos_std::Color::BLACK,
-            border_styles: [Some(w3cos_std::style::BorderLineStyle::Solid); 4],
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_border_width(3.0);
+            __style.set_border_right_width(Some(1.0));
+            __style.set_border_color(w3cos_std::Color::BLACK);
+            __style.set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
+            __style
         };
         let fragment = text_layout::inline_fragment_background_box(
             LayoutRect {
@@ -7760,17 +12486,18 @@ mod tests {
     #[test]
     fn right_aligned_standard_text_keeps_browser_final_glyph_coverage() {
         let face = host_typeface().unwrap();
-        let mut style = Style {
-            display: Display::Block,
-            text_align: TextAlign::Right,
-            color: w3cos_std::Color::BLACK,
-            font_size: 16.0,
-            line_height: 1.375,
-            line_height_is_normal: true,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_text_align(TextAlign::Right);
+            __style.color = w3cos_std::Color::BLACK;
+            __style.font_size = 16.0;
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
@@ -7806,17 +12533,18 @@ mod tests {
     #[test]
     fn centered_standard_text_uses_browser_layout_width_and_glyph_phase() {
         let face = host_typeface().unwrap();
-        let mut style = Style {
-            display: Display::Block,
-            text_align: TextAlign::Center,
-            color: w3cos_std::Color::WHITE,
-            font_size: 16.0,
-            line_height: 1.375,
-            line_height_is_normal: true,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_text_align(TextAlign::Center);
+            __style.color = w3cos_std::Color::WHITE;
+            __style.font_size = 16.0;
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.into(),
@@ -7854,16 +12582,73 @@ mod tests {
         );
     }
 
+    #[test]
+    fn weighted_family_face_matches_per_character_fallback() {
+        let mgr = crate::font_face::pinned_font_mgr();
+        let mut checked = 0;
+        for family in [
+            "Noto Sans",
+            "Noto Serif",
+            "Arimo",
+            "Tinos",
+            "Cousine",
+            "Noto Sans CJK SC",
+        ] {
+            let Some(primary) = mgr.match_family_style(family, FontStyle::normal()) else {
+                continue;
+            };
+            for weight in [100u16, 300, 500, 600, 700, 900] {
+                for slant in [
+                    skia_safe::font_style::Slant::Upright,
+                    skia_safe::font_style::Slant::Italic,
+                ] {
+                    let style = FontStyle::new(
+                        (weight as i32).into(),
+                        skia_safe::font_style::Width::NORMAL,
+                        slant,
+                    );
+                    let Some(face) = weighted_family_face(&primary, style, weight) else {
+                        continue;
+                    };
+                    for character in "aZ09 .,?(".chars() {
+                        if face.unichar_to_glyph(character as i32) == 0 {
+                            continue;
+                        }
+                        let full = mgr
+                            .match_family_style_character(
+                                &primary.family_name(),
+                                style,
+                                &["en", "zh-Hans"],
+                                character as i32,
+                            )
+                            .expect("per-character match");
+                        assert!(
+                            full.unique_id() == face.unique_id()
+                                || (full.family_name() == face.family_name()
+                                    && full.font_style() == face.font_style()),
+                            "{family} w{weight} {slant:?} {character:?}: {} vs {}",
+                            face.family_name(),
+                            full.family_name()
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 100, "checked {checked}");
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn hebrew_fallback_keeps_browser_following_run_origin() {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            font_weight: 400,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.font_weight = 400;
+            __style
         };
         let prefix = "There should be a perfect 6×6 grid of squares below. (Force bidi: א";
         let cursor = font_stack_advance(prefix, &primary, &style);
@@ -7888,12 +12673,13 @@ mod tests {
                 18.0,
                 "Chromium141 v1996: Times regular/bold share the 18px normal line"
             );
-            let style = Style {
-                font_size: 16.0,
-                font_weight: weight,
-                font_family: Some("serif".into()),
-                line_height_is_normal: true,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 16.0;
+                __style.font_weight = weight;
+                __style.font_family = Some("serif".into());
+                __style.set_line_height_is_normal(true);
+                __style
             };
             assert_eq!(
                 resolved_text_font_geometry(". (Force bidi: א)", &style)
@@ -7911,11 +12697,12 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 36.0,
-            font_weight: 400,
-            font_family: Some("PingFang SC".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 36.0;
+            __style.font_weight = 400;
+            __style.font_family = Some("PingFang SC".into());
+            __style
         };
         for (character, family, width) in [
             ('\u{060d}', "Geeza Pro", 16.09375),
@@ -7952,11 +12739,12 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 36.0,
-            font_weight: 400,
-            font_family: Some("PingFang SC".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 36.0;
+            __style.font_weight = 400;
+            __style.font_family = Some("PingFang SC".into());
+            __style
         };
         for (character, counterpart, advance) in [
             ('\u{0387}', '\u{00b7}', 18.0),
@@ -7994,11 +12782,12 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .match_family_style("PingFang SC", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            font_weight: 400,
-            font_family: Some("PingFang SC".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.font_weight = 400;
+            __style.font_family = Some("PingFang SC".into());
+            __style
         };
         for character in ['Ć', 'Ĉ', 'Č', 'Ď'] {
             assert_eq!(
@@ -8035,7 +12824,7 @@ mod tests {
             }
             let mut style = declaration.to_style();
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     w3cos_dom::user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -8099,7 +12888,7 @@ mod tests {
             .unwrap();
         let mut style = w3cos_dom::user_agent::html_default_style("textarea");
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -8171,7 +12960,7 @@ mod tests {
             declaration.set_property("resize", "none");
             let mut textarea = declaration.to_style();
             textarea
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     w3cos_dom::user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -8188,9 +12977,10 @@ mod tests {
                 [
                     PaintNode {
                         kind: ComponentKind::Root,
-                        style: Style::default(),
+                        style: Style::default().into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::TextInput {
@@ -8198,15 +12988,17 @@ mod tests {
                             placeholder: String::new(),
                             secure: false,
                         },
-                        style: textarea,
+                        style: textarea.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
-                        style: declaration.to_style(),
+                        style: declaration.to_style().into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[
@@ -8249,7 +13041,7 @@ mod tests {
                         i,
                         artifact.rect_by_index[i].unwrap(),
                         &node.kind,
-                        &node.style,
+                        node.style.as_style(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -8307,14 +13099,15 @@ mod tests {
             ),
         ] {
             for (x, width) in [(3.0, 30.0), (7.0, 37.0)] {
-                let mut style = Style {
-                    background: fill,
-                    border_width: 2.0,
-                    border_color: w3cos_std::Color::rgb(118, 118, 118),
-                    ..Style::default()
+                let mut style = {
+                    let mut __style = Style::default();
+                    __style.background = fill;
+                    __style.set_border_width(2.0);
+                    __style.set_border_color(w3cos_std::Color::rgb(118, 118, 118));
+                    __style
                 };
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-html-control-appearance".into(),
@@ -8360,17 +13153,18 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         let metrics = test_font();
-        let mut style = Style {
-            font_size: 16.0,
-            line_height: 1.5,
-            color: w3cos_std::Color::BLACK,
-            font_family: Some("Inter".into()),
-            padding: w3cos_std::style::Edges::all(2.0),
-            border_width: 2.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.line_height = 1.5;
+            __style.color = w3cos_std::Color::BLACK;
+            __style.font_family = Some("Inter".into());
+            __style.padding = w3cos_std::style::Edges::all(2.0);
+            __style.set_border_width(2.0);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-html-control-appearance".into(),
@@ -8442,14 +13236,15 @@ mod tests {
                 w3cos_std::Color::rgb(239, 239, 239),
             ),
         ] {
-            let mut style = Style {
-                background: fill,
-                border_width: 2.0,
-                border_color: w3cos_std::Color::rgb(118, 118, 118),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.background = fill;
+                __style.set_border_width(2.0);
+                __style.set_border_color(w3cos_std::Color::rgb(118, 118, 118));
+                __style
             };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-html-control-appearance".into(),
@@ -8483,7 +13278,8 @@ mod tests {
                 "{part}: second border row must be control fill"
             );
             assert_eq!(
-                style.border_width, 2.0,
+                style.border_width(),
+                2.0,
                 "theme painting must not mutate layout"
             );
         }
@@ -8614,40 +13410,45 @@ mod tests {
         // transparent surface before blend; an opaque parent shared with the
         // background does not quantize the intermediate coverage.
         for owner in [None, Some(1), Some(0)] {
-            let mut host_style = Style {
-                background: w3cos_std::Color::rgb(255, 165, 0),
-                ..Style::default()
+            let mut host_style = {
+                let mut __style = Style::default();
+                __style.background = w3cos_std::Color::rgb(255, 165, 0);
+                __style
             };
-            let mut oval_style = Style {
-                background: w3cos_std::Color::BLACK,
-                border_radius: 3.0,
-                ..Style::default()
+            let mut oval_style = {
+                let mut __style = Style::default();
+                __style.background = w3cos_std::Color::BLACK;
+                __style.set_border_radius(3.0);
+                __style
             };
             if owner == Some(0) {
-                host_style.will_change.transform = true;
+                host_style.will_change_mut().transform = true;
             }
             if owner == Some(1) {
-                oval_style.will_change.transform = true;
+                oval_style.will_change_mut().transform = true;
             }
             let artifact = PaintArtifact::build(
                 [
                     PaintNode {
                         kind: ComponentKind::Root,
-                        style: Style::default(),
+                        style: Style::default().into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Column,
-                        style: host_style,
+                        style: host_style.into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
-                        style: oval_style,
+                        style: oval_style.into(),
                         parent: Some(1),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[(host, 0), (host, 1), (oval, 2)],
@@ -8657,7 +13458,14 @@ mod tests {
                 .nodes
                 .iter()
                 .enumerate()
-                .map(|(i, n)| (i, artifact.rect_by_index[i].unwrap(), &n.kind, &n.style))
+                .map(|(i, n)| {
+                    (
+                        i,
+                        artifact.rect_by_index[i].unwrap(),
+                        &n.kind,
+                        n.style.as_style(),
+                    )
+                })
                 .collect::<Vec<_>>();
             let metrics =
                 fontdue::Font::from_bytes(TEST_FONT, fontdue::FontSettings::default()).unwrap();
@@ -8745,26 +13553,31 @@ mod tests {
             [
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: Style::default(),
+                    style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: Style {
-                        filter: Some("blur(4px)".into()),
-                        ..Style::default()
-                    },
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.set_filter(Some("blur(4px)".into()));
+                        __style
+                    })
+                    .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
                         content: "H".into(),
                     },
-                    style: Style::default(),
+                    style: Style::default().into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rect, 0), (rect, 1), (rect, 2)],
@@ -8799,9 +13612,10 @@ mod tests {
     #[test]
     fn glyph_clip_recording_preserves_reentry_and_reuses_unchanged_visibility() {
         let face = primary_typeface(TEST_FONT).unwrap();
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let font = crate::skia_text_run::css_font(&face, 20.0);
         let run = crate::skia_text_run::shape_visual_run("H", &face, &style).unwrap();
@@ -8867,32 +13681,39 @@ mod tests {
             [
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: Style::default(),
+                    style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Column,
-                    style: Style {
-                        overflow: w3cos_std::style::Overflow::Hidden,
-                        ..Style::default()
-                    },
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.set_overflow(w3cos_std::style::Overflow::Hidden);
+                        __style
+                    })
+                    .into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
                         content: "H".into(),
                     },
-                    style: Style {
-                        display: Display::Block,
-                        font_size: 4.0,
-                        line_height: 1.0,
-                        color: w3cos_std::Color::rgb(255, 0, 0),
-                        ..Style::default()
-                    },
+                    style: ({
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.font_size = 4.0;
+                        __style.line_height = 1.0;
+                        __style.color = w3cos_std::Color::rgb(255, 0, 0);
+                        __style
+                    })
+                    .into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(host, 0), (host, 1), (text, 2)],
@@ -8907,7 +13728,7 @@ mod tests {
                     index,
                     artifact.rect_by_index[index]?,
                     &node.kind,
-                    &node.style,
+                    node.style.as_style(),
                 ))
             })
             .collect::<Vec<_>>();
@@ -8969,7 +13790,7 @@ mod tests {
         let mut style = w3cos_dom::user_agent::html_default_style("html");
         style.font_weight = 100;
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.into(),
@@ -9012,7 +13833,7 @@ mod tests {
                 style.font_style = w3cos_std::style::FontStyle::Italic;
                 style.font_weight = weight;
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.into(),
@@ -9049,13 +13870,14 @@ mod tests {
 
     #[test]
     fn explicit_sans_uses_host_browser_metrics_for_short_line_height() {
-        let style = Style {
-            font_family: Some("sans-serif".into()),
-            font_size: 32.0,
-            font_weight: 900,
-            line_height: 1.0,
-            display: Display::Block,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("sans-serif".into());
+            __style.font_size = 32.0;
+            __style.font_weight = 900;
+            __style.line_height = 1.0;
+            __style.display = Display::Block;
+            __style
         };
         let face = HTML_STANDARD_TYPEFACE
             .with(Clone::clone)
@@ -9098,21 +13920,27 @@ mod tests {
                 [
                     PaintNode {
                         kind: ComponentKind::Box,
-                        style: Style {
-                            opacity,
-                            ..Style::default()
-                        },
+                        style: ({
+                            let mut __style = Style::default();
+                            __style.opacity = opacity;
+                            __style
+                        })
+                        .into(),
                         parent: None,
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                     PaintNode {
                         kind: ComponentKind::Box,
-                        style: Style {
-                            background: color,
-                            ..Style::default()
-                        },
+                        style: ({
+                            let mut __style = Style::default();
+                            __style.background = color;
+                            __style
+                        })
+                        .into(),
                         parent: Some(0),
                         sticky_counter_signal: None,
+                        source_run: None,
                     },
                 ],
                 &[(rect, 0), (rect, 1)],
@@ -9122,7 +13950,7 @@ mod tests {
                 .nodes
                 .iter()
                 .enumerate()
-                .map(|(i, n)| (i, rect, &n.kind, &n.style))
+                .map(|(i, n)| (i, rect, &n.kind, n.style.as_style()))
                 .collect::<Vec<_>>();
             let mut rasterizer = SkiaRasterizer::new(TEST_FONT).unwrap();
             for _ in 0..2 {
@@ -9238,21 +14066,28 @@ mod tests {
                         [
                             PaintNode {
                                 kind: ComponentKind::Box,
-                                style: Style {
-                                    opacity,
-                                    ..Style::default()
-                                },
+                                style: ({
+                                    let mut __style = Style::default();
+                                    __style.opacity = opacity;
+                                    __style
+                                })
+                                .into(),
                                 parent: None,
                                 sticky_counter_signal: None,
+                                source_run: None,
                             },
                             PaintNode {
                                 kind: ComponentKind::Box,
-                                style: Style {
-                                    background: w3cos_std::Color::rgb(color[0], color[1], color[2]),
-                                    ..Style::default()
-                                },
+                                style: ({
+                                    let mut __style = Style::default();
+                                    __style.background =
+                                        w3cos_std::Color::rgb(color[0], color[1], color[2]);
+                                    __style
+                                })
+                                .into(),
                                 parent: Some(0),
                                 sticky_counter_signal: None,
+                                source_run: None,
                             },
                         ],
                         &[(rect, 0), (rect, 1)],
@@ -9262,7 +14097,7 @@ mod tests {
                         .nodes
                         .iter()
                         .enumerate()
-                        .map(|(i, n)| (i, rect, &n.kind, &n.style))
+                        .map(|(i, n)| (i, rect, &n.kind, n.style.as_style()))
                         .collect::<Vec<_>>();
                     let mut rasterizer = SkiaRasterizer::new(TEST_FONT).unwrap();
                     let pixels = rasterizer
@@ -9315,9 +14150,10 @@ mod tests {
     #[test]
     fn glyph_clip_rejects_vector_ink_outside_but_keeps_partial_overlap() {
         let face = primary_typeface(TEST_FONT).unwrap();
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let font = crate::skia_text_run::css_font(&face, 20.0);
         let run = crate::skia_text_run::shape_visual_run("H", &face, &style).unwrap();
@@ -9357,9 +14193,10 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", FontStyle::italic())
             .unwrap();
-        let style = Style {
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 20.0;
+            __style
         };
         let font = crate::skia_text_run::css_font(&face, 20.0);
         let run = crate::skia_text_run::shape_visual_run("j", &face, &style).unwrap();
@@ -9376,9 +14213,10 @@ mod tests {
     #[test]
     fn native_embedding_strut_uses_the_intrinsic_measurement_primary() {
         for size in [10.0, 16.0, 24.0] {
-            let style = Style {
-                font_size: size,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = size;
+                __style
             };
             assert!(
                 generic_serif_typeface(&style).is_none(),
@@ -9428,7 +14266,7 @@ mod tests {
                 let mut style = w3cos_dom::user_agent::html_default_style("html");
                 style.font_family = css.map(str::to_string);
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.to_string(),
@@ -9512,11 +14350,12 @@ mod tests {
         }
         let mut results = Vec::new();
         for family in ["W3COS Test Tinos", "W3COS Test Arimo", "W3COS Test Cousine"] {
-            let style = Style {
-                font_family: Some(format!("Ahem, \"{family}\"")),
-                font_size: 64.0,
-                line_height_is_normal: true,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some(format!("Ahem, \"{family}\""));
+                __style.font_size = 64.0;
+                __style.set_line_height_is_normal(true);
+                __style
             };
             let primary = registered_typeface(&style).unwrap().1;
             let mut expected = resolved_font_geometry(&style).unwrap().normal_line_box();
@@ -9550,21 +14389,22 @@ mod tests {
 
     #[test]
     fn mirrored_rtl_font_fallback_matches_equivalent_ltr_visual_glyphs() {
-        let mut style = Style {
-            font_size: 16.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style
         };
-        style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             w3cos_dom::user_agent::HTML_STANDARD_FONT_PROPERTY.to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let face = primary_typeface(TEST_FONT).unwrap();
         let mut captures = Vec::new();
         for (direction, text) in [
             (w3cos_std::style::TextDirection::Ltr, "(a b א) c d"),
             (w3cos_std::style::TextDirection::Rtl, "c d (א a b)"),
         ] {
-            style.direction = direction;
+            style.set_direction(direction);
             let mut surface = Surface::new_raster_n32_premul((128, 40)).unwrap();
             surface.canvas().clear(Color::WHITE);
             draw_text_glyph_line(
@@ -9617,14 +14457,15 @@ mod tests {
                 },
             )
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            color: w3cos_std::Color::WHITE,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.color = w3cos_std::Color::WHITE;
+            __style
         };
         let face = primary_typeface(TEST_FONT).unwrap();
         let mut captures = Vec::new();
@@ -9718,11 +14559,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            color: w3cos_std::Color::rgb(255, 255, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.color = w3cos_std::Color::rgb(255, 255, 0);
+            __style
         };
         let (_, face) = registered_typeface_covering(&style, "B").unwrap();
         let mut captures = Vec::new();
@@ -9803,11 +14645,12 @@ mod tests {
             .unwrap();
         let mut captures = Vec::new();
         for origin in [23.0, 23.375] {
-            let style = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 15.0,
-                font_weight: 400,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 15.0;
+                __style.font_weight = 400;
+                __style
             };
             let (_, face) = registered_typeface_covering(&style, "xx xx").unwrap();
             let mut images = Vec::new();
@@ -9873,11 +14716,12 @@ mod tests {
                 },
             )
             .unwrap();
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: 10.0,
-            line_height: 1.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 10.0;
+            __style.line_height = 1.0;
+            __style
         };
         let glyph = color_paint(w3cos_std::Color::rgb(255, 165, 0), 1.0);
         let aqua = color_paint(w3cos_std::Color::rgb(0, 255, 255), 1.0);
@@ -9940,17 +14784,19 @@ mod tests {
             },
         ];
         let styles = [
-            Style {
-                display: Display::Block,
-                background: w3cos_std::Color::rgb(0, 128, 128),
-                color: w3cos_std::Color::rgb(255, 165, 0),
-                ..style.clone()
+            {
+                let mut __style = style.clone();
+                __style.display = Display::Block;
+                __style.background = w3cos_std::Color::rgb(0, 128, 128);
+                __style.color = w3cos_std::Color::rgb(255, 165, 0);
+                __style
             },
-            Style {
-                display: Display::Block,
-                background: w3cos_std::Color::rgb(0, 255, 255),
-                color: w3cos_std::Color::rgb(255, 165, 0),
-                ..style.clone()
+            {
+                let mut __style = style.clone();
+                __style.display = Display::Block;
+                __style.background = w3cos_std::Color::rgb(0, 255, 255);
+                __style.color = w3cos_std::Color::rgb(255, 165, 0);
+                __style
             },
         ];
         let nodes: Vec<_> = (0..2)
@@ -9986,9 +14832,10 @@ mod tests {
             .unwrap();
         let replay = rgba[(295 * 800 + 83) * 4..(295 * 800 + 83) * 4 + 4].to_vec();
         let root_kind = ComponentKind::Box;
-        let root_style = Style {
-            display: Display::Block,
-            ..Style::default()
+        let root_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         let root_rect = LayoutRect {
             x: 0.0,
@@ -9998,15 +14845,17 @@ mod tests {
         };
         let mut artifact_nodes = vec![crate::paint_artifact::PaintNode {
             kind: root_kind.clone(),
-            style: root_style.clone(),
+            style: root_style.clone().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         artifact_nodes.extend((0..2).map(|i| crate::paint_artifact::PaintNode {
             kind: kinds[i].clone(),
-            style: styles[i].clone(),
+            style: (styles[i].clone()).into(),
             parent: Some(0),
             sticky_counter_signal: None,
+            source_run: None,
         }));
         let mut layouts = vec![(root_rect, 0)];
         layouts.extend(nodes.iter().map(|(index, rect, _, _)| (*rect, index + 1)));
@@ -10078,9 +14927,10 @@ mod tests {
         let artifact = PaintArtifact::build_with_body_background_and_viewport(
             flat.iter().map(|node| crate::paint_artifact::PaintNode {
                 kind: node.kind.clone(),
-                style: node.style.clone(),
+                style: node.style.clone().into(),
                 parent: node.parent,
                 sticky_counter_signal: node.sticky_counter_signal,
+                source_run: None,
             }),
             &layouts,
             1,
@@ -10093,7 +14943,7 @@ mod tests {
             .enumerate()
             .filter_map(|(index, rect)| {
                 let node = &artifact.nodes[index];
-                rect.map(|rect| (index, rect, &node.kind, &node.style))
+                rect.map(|rect| (index, rect, &node.kind, node.style.as_style()))
             })
             .collect();
         nodes.sort_by(|a, b| {
@@ -10314,11 +15164,12 @@ mod tests {
         let mut images = Vec::new();
         let mut advances = Vec::new();
         for weight in [400, 900] {
-            let style = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 24.0,
-                font_weight: weight,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 24.0;
+                __style.font_weight = weight;
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((96, 64)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -10353,18 +15204,20 @@ mod tests {
     fn ancestor_text_decoration_uses_owner_metrics_and_respects_isolation() {
         use w3cos_std::style::{Float, Position, TextDecoration};
         for boundary in ["flow", "inline-block", "float", "absolute"] {
-            let owner = Style {
-                display: Display::Block,
-                font_size: 16.0,
-                color: w3cos_std::Color::rgb(0, 128, 0),
-                text_decoration: TextDecoration::Underline,
-                ..Style::default()
+            let owner = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.font_size = 16.0;
+                __style.color = w3cos_std::Color::rgb(0, 128, 0);
+                __style.set_text_decoration(TextDecoration::Underline);
+                __style
             };
-            let mut child = Style {
-                display: Display::Inline,
-                font_size: 24.0,
-                color: w3cos_std::Color::rgb(0, 0, 255),
-                ..Style::default()
+            let mut child = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = 24.0;
+                __style.color = w3cos_std::Color::rgb(0, 0, 255);
+                __style
             };
             match boundary {
                 "inline-block" => child.display = Display::InlineBlock,
@@ -10397,9 +15250,10 @@ mod tests {
             let artifact = PaintArtifact::build(
                 (0..2).map(|i| crate::paint_artifact::PaintNode {
                     kind: kinds[i].clone(),
-                    style: styles[i].clone(),
+                    style: (styles[i].clone()).into(),
                     parent: if i == 0 { None } else { Some(0) },
                     sticky_counter_signal: None,
+                    source_run: None,
                 }),
                 &layouts,
                 1,
@@ -10454,10 +15308,11 @@ mod tests {
             TextDecoration::Overline,
             TextDecoration::LineThrough,
         ] {
-            let style = Style {
-                font_size: 32.0,
-                text_decoration: decoration,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_size = 32.0;
+                __style.set_text_decoration(decoration);
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((128, 80)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -10498,21 +15353,23 @@ mod tests {
         use crate::paint_artifact::PaintNode;
         use w3cos_std::style::{ColumnFill, Dimension};
         let kind = ComponentKind::Column;
-        let root_style = Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            height: Dimension::Px(100.0),
-            column_width: Dimension::Px(100.0),
-            column_gap: Some(0.0),
-            column_fill: ColumnFill::Auto,
-            ..Style::default()
+        let root_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.height = Dimension::Px(100.0);
+            __style.set_column_width(Dimension::Px(100.0));
+            __style.set_column_gap(Some(0.0));
+            __style.set_column_fill(ColumnFill::Auto);
+            __style
         };
-        let child_style = Style {
-            display: Display::Block,
-            background: w3cos_std::Color::rgb(0, 255, 255),
-            border_bottom_width: Some(3.0),
-            border_color: w3cos_std::Color::rgb(255, 128, 0),
-            ..Style::default()
+        let child_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.background = w3cos_std::Color::rgb(0, 255, 255);
+            __style.set_border_bottom_width(Some(3.0));
+            __style.set_border_color(w3cos_std::Color::rgb(255, 128, 0));
+            __style
         };
         let root = LayoutRect {
             x: 0.0,
@@ -10530,15 +15387,17 @@ mod tests {
             [
                 PaintNode {
                     kind: kind.clone(),
-                    style: root_style.clone(),
+                    style: root_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: kind.clone(),
-                    style: child_style.clone(),
+                    style: child_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(root, 0), (child, 1)],
@@ -10596,20 +15455,23 @@ mod tests {
     fn first_line_background_uses_principal_font_box_across_large_glyph() {
         use crate::paint_artifact::PaintNode;
         for background_image in [None, Some("none")] {
-            let text_style = |size| Style {
-                display: Display::Inline,
-                font_family: Some("Ahem".into()),
-                font_size: size,
-                line_height: 1.0,
-                background_image: background_image.map(str::to_owned),
-                line_height_is_normal: false,
-                background: w3cos_std::Color::rgb(255, 0, 0),
-                color: w3cos_std::Color::rgb(0, 128, 0),
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-background-group".into(),
-                    "first-line".into(),
-                )])),
-                ..Style::default()
+            let text_style = |size| {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = size;
+                __style.line_height = 1.0;
+                __style.set_background_image(background_image.map(str::to_owned));
+                __style.set_line_height_is_normal(false);
+                __style.background = w3cos_std::Color::rgb(255, 0, 0);
+                __style.color = w3cos_std::Color::rgb(0, 128, 0);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-background-group".into(),
+                        "first-line".into(),
+                    )],
+                )));
+                __style
             };
             let kinds = [
                 ComponentKind::Box,
@@ -10624,11 +15486,12 @@ mod tests {
                 },
             ];
             let styles = [
-                Style {
-                    display: Display::Block,
-                    font_family: Some("Ahem".into()),
-                    font_size: 20.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.font_family = Some("Ahem".into());
+                    __style.font_size = 20.0;
+                    __style
                 },
                 text_style(20.0),
                 text_style(100.0),
@@ -10669,9 +15532,10 @@ mod tests {
             let artifact = PaintArtifact::build(
                 (0..4).map(|i| PaintNode {
                     kind: kinds[i].clone(),
-                    style: styles[i].clone(),
+                    style: (styles[i].clone()).into(),
                     parent: (i != 0).then_some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 }),
                 &layouts,
                 1,
@@ -10712,15 +15576,16 @@ mod tests {
     #[test]
     fn resolved_inline_border_font_box_does_not_snap_to_parent_line_top() {
         use crate::paint_artifact::PaintNode;
-        let style = Style {
-            display: Display::Inline,
-            font_size: 20.0,
-            font_family: Some("Ahem".into()),
-            line_height: 1.0,
-            line_height_is_normal: false,
-            border_width: 2.0,
-            border_color: w3cos_std::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 20.0;
+            __style.font_family = Some("Ahem".into());
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_border_width(2.0);
+            __style.set_border_color(w3cos_std::Color::rgb(0, 0, 255));
+            __style
         };
         let font_height = crate::layout::inline_font_height(&style);
         let rect = LayoutRect {
@@ -10746,26 +15611,31 @@ mod tests {
             vec![
                 PaintNode {
                     kind: kind.clone(),
-                    style: Style::default(),
+                    style: Style::default().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: kind.clone(),
-                    style: style.clone(),
+                    style: style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
                         content: "XXXXXX".into(),
                     },
-                    style: Style {
-                        border_width: 0.0,
-                        ..style.clone()
-                    },
+                    style: ({
+                        let mut __style = style.clone();
+                        __style.set_border_width(0.0);
+                        __style
+                    })
+                    .into(),
                     parent: Some(1),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(parent, 0), (rect, 1), (child, 2)],
@@ -10781,18 +15651,20 @@ mod tests {
     #[test]
     fn inline_background_does_not_expand_to_larger_descendant_font() {
         use crate::paint_artifact::PaintNode;
-        let style = Style {
-            display: Display::Inline,
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            background: w3cos_std::Color::rgb(255, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.background = w3cos_std::Color::rgb(255, 0, 0);
+            __style
         };
-        let child_style = Style {
-            font_size: 100.0,
-            background: w3cos_std::Color::TRANSPARENT,
-            ..style.clone()
+        let child_style = {
+            let mut __style = style.clone();
+            __style.font_size = 100.0;
+            __style.background = w3cos_std::Color::TRANSPARENT;
+            __style
         };
         let kind = ComponentKind::Row;
         let rect = LayoutRect {
@@ -10811,17 +15683,19 @@ mod tests {
             vec![
                 PaintNode {
                     kind: kind.clone(),
-                    style: style.clone(),
+                    style: style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: ComponentKind::Text {
                         content: "p".into(),
                     },
-                    style: child_style,
+                    style: child_style.into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rect, 0), (child_rect, 1)],
@@ -10841,14 +15715,14 @@ mod tests {
             content: "X".into(),
         };
         let parent_style = Style::default();
-        let style = Style {
-            position: w3cos_std::style::Position::Absolute,
-            font_size: 20.0,
-            line_height: 1.0,
-            color: w3cos_std::Color::BLACK,
-            // Preserve the gap so the later glyph does not overlap the first.
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.position = w3cos_std::style::Position::Absolute;
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::Color::BLACK;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style
         };
         let rect = LayoutRect {
             x: 0.0,
@@ -10861,15 +15735,17 @@ mod tests {
             let mut paint_nodes = vec![
                 PaintNode {
                     kind: parent.clone(),
-                    style: parent_style.clone(),
+                    style: parent_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: earlier.clone(),
-                    style: style.clone(),
+                    style: style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ];
             let mut layouts = vec![(rect, 0), (rect, 1)];
@@ -10880,9 +15756,10 @@ mod tests {
             if let Some(later) = later {
                 paint_nodes.push(PaintNode {
                     kind: later.clone(),
-                    style: style.clone(),
+                    style: style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 });
                 layouts.push((rect, 2));
                 nodes.push((2, rect, later, &style));
@@ -10942,9 +15819,10 @@ mod tests {
     #[test]
     fn parses_layered_css_gradients_without_splitting_rgba() {
         let value = "radial-gradient(circle at 85% 8%, rgba(22, 119, 255, 0.18), transparent 34%), linear-gradient(160deg, #f7faff 0%, #eef3fb 100%)";
-        let style = Style {
-            background_image: Some(value.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_background_image(Some(value.to_string()));
+            __style
         };
         let layers = crate::background_image::gradient_background_layers(
             &style,
@@ -10973,7 +15851,7 @@ mod tests {
     #[test]
     fn centered_flex_host_centers_lowered_text_content() {
         let mut style = Style::default();
-        style.justify_content = JustifyContent::Center;
+        style.set_justify_content(JustifyContent::Center);
         assert_eq!(effective_text_align(&style), TextAlign::Center);
     }
 
@@ -10981,7 +15859,7 @@ mod tests {
     fn inherited_text_align_does_not_realign_an_inline_fragment() {
         let mut style = Style::default();
         style.display = Display::Inline;
-        style.text_align = TextAlign::Right;
+        style.set_text_align(TextAlign::Right);
         assert_eq!(effective_text_align(&style), TextAlign::Left);
     }
 
@@ -11004,15 +15882,16 @@ mod tests {
                 TextAlign::Center,
             ),
         ] {
-            let mut style = Style {
-                display: Display::Inline,
-                text_align: align,
-                direction,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.set_text_align(align);
+                __style.set_direction(direction);
+                __style
             };
             assert_eq!(effective_text_align(&style), TextAlign::Left);
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-float-line-bands".into(),
@@ -11026,7 +15905,7 @@ mod tests {
     fn text_align_last_overrides_the_final_inline_line() {
         let mut style = Style::default();
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-text-align-last".to_string(),
@@ -11037,39 +15916,41 @@ mod tests {
 
     #[test]
     fn fragmented_inline_text_uses_parent_line_alignment_not_its_own_direction() {
-        let mut line_style = Style {
-            display: Display::Flex,
-            font_size: 20.0,
-            line_height: 1.0,
-            direction: w3cos_std::style::TextDirection::Rtl,
-            ..Style::default()
+        let mut line_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_direction(w3cos_std::style::TextDirection::Rtl);
+            __style
         };
         line_style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
             );
-        let text_style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            direction: w3cos_std::style::TextDirection::Ltr,
-            border_width: 2.0,
-            border_color: w3cos_std::Color::BLACK,
-            padding: w3cos_std::style::Edges {
+        let text_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_direction(w3cos_std::style::TextDirection::Ltr);
+            __style.set_border_width(2.0);
+            __style.set_border_color(w3cos_std::Color::BLACK);
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(5.0),
                 right: w3cos_std::style::Spacing::Px(10.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            margin: w3cos_std::style::Edges {
+            };
+            __style.margin = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(30.0),
                 right: w3cos_std::style::Spacing::Px(60.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let line_kind = ComponentKind::Row;
         let text_kind = ComponentKind::Text {
@@ -11099,15 +15980,17 @@ mod tests {
             [
                 crate::paint_artifact::PaintNode {
                     kind: line_kind.clone(),
-                    style: line_style.clone(),
+                    style: line_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 crate::paint_artifact::PaintNode {
                     kind: text_kind.clone(),
-                    style: text_style.clone(),
+                    style: text_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &layouts,
@@ -11154,11 +16037,12 @@ mod tests {
     #[cfg(target_os = "macos")]
     fn resolved_system_font_geometry_matches_browser_normal_box() {
         for line_height in [1.0, 1.2, 2.0] {
-            let style = Style {
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = line_height;
+                __style
             };
             let metrics = resolved_font_geometry(&style).expect("system Times face");
             assert_eq!(metrics.ascent, 14.0);
@@ -11167,9 +16051,10 @@ mod tests {
             assert_eq!(metrics.line_spacing(), 18.0);
         }
         assert!(
-            resolved_font_geometry(&Style {
-                font_size: 0.0,
-                ..Style::default()
+            resolved_font_geometry(&{
+                let mut __style = Style::default();
+                __style.font_size = 0.0;
+                __style
             })
             .is_none()
         );
@@ -11202,18 +16087,19 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         for (normal, top_aligned) in [(false, false), (false, true), (true, false), (true, true)] {
-            let mut style = Style {
-                display: Display::Inline,
-                font_family: Some("Ahem".into()),
-                font_size: 16.0,
-                line_height: 1.0,
-                color: w3cos_std::Color::BLACK,
-                line_height_is_normal: normal,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.0;
+                __style.color = w3cos_std::Color::BLACK;
+                __style.set_line_height_is_normal(normal);
+                __style
             };
             if top_aligned {
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-vertical-align-keyword".into(),
@@ -11275,16 +16161,17 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         for normal in [false, true] {
-            let mut style = Style {
-                display: Display::Inline,
-                font_size: 16.0,
-                line_height: 1.0,
-                line_height_is_normal: normal,
-                background: w3cos_std::Color::rgb(0, 128, 0),
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = 16.0;
+                __style.line_height = 1.0;
+                __style.set_line_height_is_normal(normal);
+                __style.background = w3cos_std::Color::rgb(0, 128, 0);
+                __style
             };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-vertical-align-keyword".into(),
@@ -11344,14 +16231,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 16.0,
-            line_height: 1.2,
-            line_height_is_normal: true,
-            border_left_width: Some(5.0),
-            border_left_color: Some(w3cos_std::Color::rgb(0, 0, 255)),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style.set_line_height_is_normal(true);
+            __style.set_border_left_width(Some(5.0));
+            __style.set_border_left_color(Some(w3cos_std::Color::rgb(0, 0, 255)));
+            __style
         };
         for has_content in [false, true] {
             let mut surface = Surface::new_raster_n32_premul((64, 48)).unwrap();
@@ -11409,24 +16297,25 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            border_width: 2.0,
-            border_color: w3cos_std::Color::BLACK,
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_border_width(2.0);
+            __style.set_border_color(w3cos_std::Color::BLACK);
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(5.0),
                 right: w3cos_std::style::Spacing::Px(10.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            margin: w3cos_std::style::Edges {
+            };
+            __style.margin = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(30.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((128, 80)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -11464,9 +16353,10 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn generic_serif_matches_the_macos_browser_default_face() {
-        let style = Style {
-            font_family: Some("serif".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style
         };
         let expected = crate::font_face::pinned_font_mgr()
             .match_family_style("Times", FontStyle::normal())
@@ -11480,7 +16370,7 @@ mod tests {
     fn html_unresolved_font_stack_uses_standard_context_not_explicit_serif() {
         let mut standard = w3cos_dom::user_agent::html_default_style("html");
         standard
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 w3cos_dom::user_agent::TEXT_LANGUAGE_PROPERTY.into(),
@@ -11494,9 +16384,10 @@ mod tests {
             "Definitely Missing Font Family",
             "Missing Font One, Missing Font Two",
         ] {
-            let style = Style {
-                font_family: Some(stack.into()),
-                ..standard.clone()
+            let style = {
+                let mut __style = standard.clone();
+                __style.font_family = Some(stack.into());
+                __style
             };
             let actual = generic_serif_typeface(&style).expect("unresolved stack fallback");
             assert_eq!(actual.family_name(), expected.family_name(), "{stack}");
@@ -11509,9 +16400,10 @@ mod tests {
                 measure_skia_text_intrinsic_size("X", &standard)
             );
         }
-        let explicit_serif = Style {
-            font_family: Some("Missing Font One, serif".into()),
-            ..standard
+        let explicit_serif = {
+            let mut __style = standard;
+            __style.font_family = Some("Missing Font One, serif".into());
+            __style
         };
         assert_eq!(
             generic_serif_typeface(&explicit_serif)
@@ -11525,13 +16417,15 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn unknown_font_family_falls_back_to_the_browser_default_serif() {
-        let style = Style {
-            font_family: Some("Definitely Missing Font Family".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Definitely Missing Font Family".into());
+            __style
         };
-        let expected = generic_serif_typeface(&Style {
-            font_family: Some("serif".into()),
-            ..Style::default()
+        let expected = generic_serif_typeface(&{
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style
         })
         .expect("generic serif face");
         let actual = generic_serif_typeface(&style).expect("unknown family fallback");
@@ -11545,11 +16439,12 @@ mod tests {
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
         for family in ["serif", "Ahem", "monospace"] {
-            let style = Style {
-                font_family: Some(family.into()),
-                font_size: 32.0,
-                letter_spacing: 32.0,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some(family.into());
+                __style.font_size = 32.0;
+                __style.set_letter_spacing(32.0);
+                __style
             };
             // The implementation resolves CSS generic families before shaping.
             // Measure the expectation with that same resolved face; using the
@@ -11565,7 +16460,7 @@ mod tests {
                             "monospace" => font.measure_str("0", None).0,
                             _ => font.measure_str(character.to_string(), None).0,
                         };
-                        advance + style.letter_spacing
+                        advance + style.letter_spacing()
                     })
                     .sum::<f32>();
                 let actual = measure_skia_text_advance(text, &typeface, &style);
@@ -11582,14 +16477,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            background: w3cos_std::Color::rgb(255, 255, 0),
-            color: w3cos_std::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.background = w3cos_std::Color::rgb(255, 255, 0);
+            __style.color = w3cos_std::Color::rgba(0, 0, 0, 0);
+            __style
         };
         for paragraph_height in [36.0, 72.0] {
             let mut surface = Surface::new_raster_n32_premul((80, 100)).unwrap();
@@ -11603,8 +16499,8 @@ mod tests {
             let context = crate::paint_artifact::InlineLineContext {
                 line_box: rect,
                 first_line_box: rect,
-                direction: style.direction,
-                text_align: style.text_align,
+                direction: style.direction(),
+                text_align: style.text_align(),
                 line_advance: None,
                 tab_stops: tab_stops_for_style(&style),
             };
@@ -11650,15 +16546,16 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.25,
-            text_indent: w3cos_std::style::Dimension::Px(16.0),
-            background: w3cos_std::color::Color::rgb(255, 255, 0),
-            color: w3cos_std::color::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.25;
+            __style.set_text_indent(w3cos_std::style::Dimension::Px(16.0));
+            __style.background = w3cos_std::color::Color::rgb(255, 255, 0);
+            __style.color = w3cos_std::color::Color::rgba(0, 0, 0, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((80, 120)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -11705,21 +16602,22 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            border_width: 10.0,
-            border_color: w3cos_std::Color::rgb(0, 0, 255),
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_border_width(10.0);
+            __style.set_border_color(w3cos_std::Color::rgb(0, 0, 255));
+            __style.padding = w3cos_std::style::Edges {
                 top: w3cos_std::style::Spacing::Px(20.0),
                 right: w3cos_std::style::Spacing::Px(20.0),
                 bottom: w3cos_std::style::Spacing::Px(20.0),
                 left: w3cos_std::style::Spacing::Px(20.0),
-            },
-            color: w3cos_std::Color::rgb(0, 0, 255),
-            ..Style::default()
+            };
+            __style.color = w3cos_std::Color::rgb(0, 0, 255);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((160, 130)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -11752,18 +16650,19 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 50.0,
-            line_height: 0.2,
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 50.0;
+            __style.line_height = 0.2;
+            __style.padding = w3cos_std::style::Edges {
                 top: w3cos_std::style::Spacing::Px(10.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            background: w3cos_std::color::Color::rgb(0, 128, 0),
-            color: w3cos_std::color::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+            };
+            __style.background = w3cos_std::color::Color::rgb(0, 128, 0);
+            __style.color = w3cos_std::color::Color::rgba(0, 0, 0, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((160, 120)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -11799,14 +16698,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 25.0,
-            line_height: 51.0 / 25.0,
-            background: w3cos_std::Color::rgb(255, 0, 0),
-            color: w3cos_std::Color::rgba(0, 0, 0, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 25.0;
+            __style.line_height = 51.0 / 25.0;
+            __style.background = w3cos_std::Color::rgb(255, 0, 0);
+            __style.color = w3cos_std::Color::rgba(0, 0, 0, 0);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((100, 90)).unwrap();
         surface.canvas().clear(Color::from_argb(255, 0, 128, 0));
@@ -11841,22 +16741,24 @@ mod tests {
     #[test]
     fn passive_split_inline_background_excludes_unused_line_width() {
         use crate::paint_artifact::{PaintArtifact, PaintNode};
-        let host = Style {
-            display: Display::Flex,
-            background: w3cos_std::Color::rgb(0, 0, 255),
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
+        let host = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.background = w3cos_std::Color::rgb(0, 0, 255);
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
                 ("--w3cos-internal-split-inline-fragment".into(), "1".into()),
                 ("--w3cos-internal-split-inline-edge".into(), "1".into()),
-            ])),
-            ..Style::default()
+            ])));
+            __style
         };
-        let text = Style {
-            display: Display::Inline,
-            background: w3cos_std::Color::TRANSPARENT,
-            custom_properties: None,
-            ..host.clone()
+        let text = {
+            let mut __style = host.clone();
+            __style.display = Display::Inline;
+            __style.background = w3cos_std::Color::TRANSPARENT;
+            __style.set_custom_properties(None);
+            __style
         };
         let kinds = [
             ComponentKind::Row,
@@ -11875,9 +16777,10 @@ mod tests {
         let artifact = PaintArtifact::build(
             (0..2).map(|index| PaintNode {
                 kind: kinds[index].clone(),
-                style: styles[index].clone(),
+                style: (styles[index].clone()).into(),
                 parent: (index == 1).then_some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             }),
             &layouts,
             1,
@@ -11923,25 +16826,28 @@ mod tests {
         use w3cos_std::style::Position;
         let blue = w3cos_std::Color::rgba(0, 0, 255, alpha);
         let orange = w3cos_std::Color::rgb(255, 165, 0);
-        let inline = Style {
-            display: Display::Inline,
-            position: Position::Relative,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.125,
-            line_height_is_normal: true,
-            background: blue,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.position = Position::Relative;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.125;
+            __style.set_line_height_is_normal(true);
+            __style.background = blue;
+            __style
         };
-        let text = Style {
-            position: Position::Static,
-            background: w3cos_std::Color::TRANSPARENT,
-            ..inline.clone()
+        let text = {
+            let mut __style = inline.clone();
+            __style.position = Position::Static;
+            __style.background = w3cos_std::Color::TRANSPARENT;
+            __style
         };
-        let block = Style {
-            display: Display::Block,
-            background: orange,
-            ..text.clone()
+        let block = {
+            let mut __style = text.clone();
+            __style.display = Display::Block;
+            __style.background = orange;
+            __style
         };
         let kinds = [
             ComponentKind::Row,
@@ -11972,9 +16878,10 @@ mod tests {
         let artifact = PaintArtifact::build(
             (0..5).map(|i| PaintNode {
                 kind: kinds[i].clone(),
-                style: styles[i].clone(),
+                style: (styles[i].clone()).into(),
                 parent: parents[i],
                 sticky_counter_signal: None,
+                source_run: None,
             }),
             &layouts,
             1,
@@ -12031,12 +16938,13 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 16.0,
-            line_height: 1.2,
-            background: w3cos_std::color::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style.background = w3cos_std::color::Color::rgb(0, 0, 255);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((100, 60)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -12079,14 +16987,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".to_string()),
-            font_size: 24.0,
-            line_height: 0.4,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".to_string());
+            __style.font_size = 24.0;
+            __style.line_height = 0.4;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let rect = LayoutRect {
             x: 10.0,
@@ -12143,7 +17052,7 @@ mod tests {
     #[test]
     fn logical_start_alignment_follows_rtl_direction() {
         let mut style = Style::default();
-        style.direction = w3cos_std::style::TextDirection::Rtl;
+        style.set_direction(w3cos_std::style::TextDirection::Rtl);
         assert_eq!(effective_text_align(&style), TextAlign::Right);
     }
 
@@ -12152,14 +17061,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            direction: w3cos_std::style::TextDirection::Rtl,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            line_height: 1.0,
-            color: w3cos_std::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_direction(w3cos_std::style::TextDirection::Rtl);
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::Color::BLACK;
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((160, 80)).unwrap();
         surface.canvas().clear(Color::WHITE);
@@ -12191,11 +17101,12 @@ mod tests {
 
     #[test]
     fn text_with_background_still_paints_inside_css_padding() {
-        let style = Style {
-            background: w3cos_std::color::Color::WHITE,
-            border_width: 1.0,
-            padding: w3cos_std::style::Edges::xy(14.0, 11.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.background = w3cos_std::color::Color::WHITE;
+            __style.set_border_width(1.0);
+            __style.padding = w3cos_std::style::Edges::xy(14.0, 11.0);
+            __style
         };
         let content = text_paint_box(
             LayoutRect {
@@ -12215,14 +17126,15 @@ mod tests {
 
     #[test]
     fn continued_inline_lines_restore_the_inline_start_edge() {
-        let style = Style {
-            display: Display::Inline,
-            border_left_width: Some(20.0),
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_border_left_width(Some(20.0));
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(20.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let rect = LayoutRect {
             x: 8.0,
@@ -12239,13 +17151,14 @@ mod tests {
 
     #[test]
     fn text_content_box_uses_each_resolved_border_edge() {
-        let style = Style {
-            border_top_width: Some(30.0),
-            border_right_width: Some(4.0),
-            border_bottom_width: Some(6.0),
-            border_left_width: Some(8.0),
-            padding: w3cos_std::style::Edges::all(10.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_border_top_width(Some(30.0));
+            __style.set_border_right_width(Some(4.0));
+            __style.set_border_bottom_width(Some(6.0));
+            __style.set_border_left_width(Some(8.0));
+            __style.padding = w3cos_std::style::Edges::all(10.0);
+            __style
         };
         let content = text_content_box(
             LayoutRect {
@@ -12273,16 +17186,17 @@ mod tests {
             (BorderLineStyle::Groove, 154, 238),
             (BorderLineStyle::Ridge, 238, 154),
         ] {
-            let style = Style {
-                border_width: 10.0,
-                border_color: w3cos_std::color::Color::BLACK,
-                border_top_width: Some(10.0),
-                border_right_width: Some(10.0),
-                border_bottom_width: Some(10.0),
-                border_left_width: Some(10.0),
-                border_styles: [Some(line_style); 4],
-                border_current_color: Some([true; 4]),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.set_border_width(10.0);
+                __style.set_border_color(w3cos_std::color::Color::BLACK);
+                __style.set_border_top_width(Some(10.0));
+                __style.set_border_right_width(Some(10.0));
+                __style.set_border_bottom_width(Some(10.0));
+                __style.set_border_left_width(Some(10.0));
+                __style.set_border_styles([Some(line_style); 4]);
+                __style.set_border_current_color(Some([true; 4]));
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((120, 120)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -12468,10 +17382,11 @@ mod tests {
                     rect,
                     rect,
                     0.0,
-                    &Style {
-                        background_image: Some("url(viewport.svg)".into()),
-                        background_repeat: Some("no-repeat".into()),
-                        ..Style::default()
+                    &{
+                        let mut __style = Style::default();
+                        __style.set_background_image(Some("url(viewport.svg)".into()));
+                        __style.set_background_repeat(Some("no-repeat".into()));
+                        __style
                     },
                     1.0,
                 );
@@ -12538,9 +17453,11 @@ mod tests {
                 height: 4.0,
             },
             0.0,
-            &Style {
-                background_image: Some("url(\"fractional-background.png\")".to_string()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style
+                    .set_background_image(Some("url(\"fractional-background.png\")".to_string()));
+                __style
             },
             1.0,
         );
@@ -12584,11 +17501,12 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(centered-midpoint.png)".into()),
-                background_position: Some("center top".into()),
-                background_repeat: Some("repeat-x".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(centered-midpoint.png)".into()));
+                __style.set_background_position(Some("center top".into()));
+                __style.set_background_repeat(Some("repeat-x".into()));
+                __style
             },
             1.0,
         );
@@ -12633,10 +17551,11 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(fractional-texels.png)".into()),
-                background_position: Some("0.5px 0".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(fractional-texels.png)".into()));
+                __style.set_background_position(Some("0.5px 0".into()));
+                __style
             },
             1.0,
         );
@@ -12680,11 +17599,12 @@ mod tests {
                     rect,
                     rect,
                     0.0,
-                    &Style {
-                        background_image: Some("url(snapped-raster.png)".into()),
-                        background_position: Some("0.5px 0".into()),
-                        background_repeat: Some("no-repeat".into()),
-                        ..Style::default()
+                    &{
+                        let mut __style = Style::default();
+                        __style.set_background_image(Some("url(snapped-raster.png)".into()));
+                        __style.set_background_position(Some("0.5px 0".into()));
+                        __style.set_background_repeat(Some("no-repeat".into()));
+                        __style
                     },
                     1.0,
                 );
@@ -12747,9 +17667,10 @@ mod tests {
                 height: 80.0,
             },
             0.0,
-            &Style {
-                background_image: Some("url(single-tile-bleed.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(single-tile-bleed.png)".into()));
+                __style
             },
             1.0,
         );
@@ -12793,10 +17714,11 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(two-tile-phase.png)".into()),
-                background_position: Some("0.5px 0".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(two-tile-phase.png)".into()));
+                __style.set_background_position(Some("0.5px 0".into()));
+                __style
             },
             1.0,
         );
@@ -12838,9 +17760,10 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(one-pixel-repeat.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(one-pixel-repeat.png)".into()));
+                __style
             },
             1.0,
         );
@@ -12890,9 +17813,10 @@ mod tests {
             rect,
             rect,
             0.0,
-            &Style {
-                background_image: Some("url(two-pixel-repeat.png)".into()),
-                ..Style::default()
+            &{
+                let mut __style = Style::default();
+                __style.set_background_image(Some("url(two-pixel-repeat.png)".into()));
+                __style
             },
             1.0,
         );
@@ -12922,12 +17846,13 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 15.0,
-            line_height: 1.0,
-            background: w3cos_std::color::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 15.0;
+            __style.line_height = 1.0;
+            __style.background = w3cos_std::color::Color::rgb(0, 0, 255);
+            __style
         };
         draw_text_in_rect(
             surface.canvas(),
@@ -12955,6 +17880,130 @@ mod tests {
             &[255, 255, 255, 255],
             "separator must not expand beyond assigned advance"
         );
+    }
+
+    #[test]
+    fn raster_rgba_surface_paints_the_same_pixels_as_n32() {
+        use crate::html_parser_host::InertParserScriptHost;
+        use crate::html_parser_state::StreamingDocumentParser;
+        use std::rc::Rc;
+        let pages = [
+            "<div style='width:130.5px;height:33.3px;margin:2.25px;background:rgba(200,30,90,0.47);\
+             border:1.5px solid rgba(0,120,255,0.6);border-radius:7px;box-shadow:2px 3px 4px rgba(0,0,0,0.35)'>\
+             Blend text \u{c4}\u{d6}</div>",
+            "<p style='opacity:0.55;color:#3a7;font:italic 13.5px serif;margin:1.5px'>Half <b>opaque</b> glyphs</p>\
+             <p style='color:rgba(20,20,200,0.4);font:11px sans-serif'>Translucent text</p>",
+            "<div style='transform:rotate(7deg);width:60px;height:20px;border:2px dashed rgba(10,200,30,0.8);\
+             background:linear-gradient(90deg,red,rgba(0,0,255,0.3))'></div>\
+             <div style='width:50px;height:30px;background:radial-gradient(circle,#ff0 10%,rgba(0,128,0,0.5))'></div>",
+            "<div style='width:80px;height:40px;background:#123;filter:blur(1.5px)'></div>\
+             <div style='width:40px;height:40px;background:rgb(0,0,255);mix-blend-mode:multiply;margin-top:-20px'></div>",
+        ];
+        let frame = |mode: u8, body: &str| {
+            RASTER_RGBA_SURFACE_OVERRIDE.with(|slot| slot.set(Some(mode)));
+            crate::dom::reset_document();
+            crate::jsdom::reset_bridge();
+            let mut parser = StreamingDocumentParser::new_with_script_host(
+                Rc::new(InertParserScriptHost),
+                "https://example.test/rgba-surface.html",
+            )
+            .unwrap();
+            parser
+                .write(&format!(
+                    "<!doctype html><body style='margin:3px'>{body}</body>"
+                ))
+                .unwrap();
+            parser.finish().unwrap();
+            let rgba = crate::headless::render_document_rgba(220, 140)
+                .unwrap()
+                .rgba;
+            RASTER_RGBA_SURFACE_OVERRIDE.with(|slot| slot.set(None));
+            rgba
+        };
+        for body in pages {
+            let n32 = frame(0, body);
+            let rgba = frame(1, body);
+            assert_eq!(n32.len(), rgba.len());
+            let differing = n32
+                .chunks_exact(4)
+                .zip(rgba.chunks_exact(4))
+                .filter(|(a, b)| a != b)
+                .count();
+            assert_eq!(differing, 0, "RGBA surface differs from N32 on {body}");
+            assert!(
+                n32.chunks_exact(4)
+                    .any(|pixel| pixel != [255, 255, 255, 255]),
+                "the page painted something"
+            );
+            let (frames, differed) = raster_rgba_surface_stats();
+            assert_eq!(frame(2, body), n32, "=verify paints on N32");
+            assert_eq!(raster_rgba_surface_stats(), (frames + 1, differed));
+        }
+    }
+
+    /// `W3COS_PAINT_LINE_ROW_MEMO`: inline text under anonymous line rows
+    /// (a block mixing block and inline children) and nested decorated
+    /// inlines answer the line-row walks from the frame memo; the pixels
+    /// equal the per-ancestor lookups, and verify finds no mismatch.
+    #[test]
+    fn line_row_memo_paints_the_same_pixels_as_the_lookups() {
+        use crate::html_parser_host::InertParserScriptHost;
+        use crate::html_parser_state::StreamingDocumentParser;
+        use std::rc::Rc;
+        let pages = [
+            "<div style='font:13px sans-serif'>lead <span style='background:#fd0;padding:2px'>pad\
+             <b style='background:#0af;border:1px solid red'>nested</b> tail</span> words\
+             <div>block child</div>after <i>inline <u>deep</u></i> text</div>",
+            "<p style='font:12px serif;line-height:1.6'><span>one <span>two <span \
+             style='border-bottom:2px solid blue'>three</span></span></span></p>\
+             <div><em>em</em><div style='margin:2px'>mid</div><strong>strong \
+             <small style='background:#cfc'>small</small></strong></div>",
+        ];
+        let frame = |mode: u8, body: &str| {
+            PAINT_LINE_ROW_MEMO_OVERRIDE.with(|slot| slot.set(Some(mode)));
+            crate::dom::reset_document();
+            crate::jsdom::reset_bridge();
+            let mut parser = StreamingDocumentParser::new_with_script_host(
+                Rc::new(InertParserScriptHost),
+                "https://example.test/line-row-memo.html",
+            )
+            .unwrap();
+            parser
+                .write(&format!(
+                    "<!doctype html><body style='margin:3px'>{body}</body>"
+                ))
+                .unwrap();
+            parser.finish().unwrap();
+            let rgba = crate::headless::render_document_rgba(260, 160)
+                .unwrap()
+                .rgba;
+            PAINT_LINE_ROW_MEMO_OVERRIDE.with(|slot| slot.set(None));
+            rgba
+        };
+        for body in pages {
+            let lookups = frame(0, body);
+            let before = PAINT_LINE_ROW_MEMO_STATS.with(std::cell::Cell::get);
+            assert_eq!(
+                frame(1, body),
+                lookups,
+                "the memo paints as the lookups on {body}"
+            );
+            let after = PAINT_LINE_ROW_MEMO_STATS.with(std::cell::Cell::get);
+            assert!(after.0 > before.0, "the memo answered on {body}");
+            assert_eq!(frame(2, body), lookups, "=verify paints as the lookups");
+            let verified = PAINT_LINE_ROW_MEMO_STATS.with(std::cell::Cell::get);
+            assert!(verified.0 > after.0, "verify took the memo on {body}");
+            assert_eq!(
+                verified.1, before.1,
+                "a memo answer differs from the lookup"
+            );
+            assert!(
+                lookups
+                    .chunks_exact(4)
+                    .any(|pixel| pixel != [255, 255, 255, 255]),
+                "the page painted something"
+            );
+        }
     }
 
     #[test]
@@ -13024,12 +18073,13 @@ mod tests {
             Rect::from_xywh(68.0, 50.0, 135.0, 15.0),
             &color_paint(w3cos_std::Color::rgb(0, 0, 255), 1.0),
         );
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: 15.0,
-            line_height: 1.0,
-            color: w3cos_std::Color::rgb(255, 165, 0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 15.0;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::Color::rgb(255, 165, 0);
+            __style
         };
         let (_, face) = registered_typeface_covering(&style, "xx xx xx ").unwrap();
         draw_text_line(
@@ -13064,15 +18114,16 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_size: 10.0,
-            border_color: w3cos_std::color::Color::rgb(0, 0, 255),
-            border_top_width: Some(10.0),
-            border_right_width: Some(0.0),
-            border_bottom_width: Some(10.0),
-            border_left_width: Some(0.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 10.0;
+            __style.set_border_color(w3cos_std::color::Color::rgb(0, 0, 255));
+            __style.set_border_top_width(Some(10.0));
+            __style.set_border_right_width(Some(0.0));
+            __style.set_border_bottom_width(Some(10.0));
+            __style.set_border_left_width(Some(0.0));
+            __style
         };
         draw_text_in_rect(
             surface.canvas(),
@@ -13097,7 +18148,7 @@ mod tests {
         );
 
         let mut terminal = style;
-        terminal.border_right_width = Some(10.0);
+        terminal.set_border_right_width(Some(10.0));
         draw_text_in_rect(
             surface.canvas(),
             LayoutRect {
@@ -13128,13 +18179,14 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
         let metrics_font = test_font();
-        let style = Style {
-            color: w3cos_std::color::Color::rgba(0, 0, 0, 255),
-            font_size: 20.0,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            overflow_x: Some(w3cos_std::style::Overflow::Hidden),
-            overflow_y: Some(w3cos_std::style::Overflow::Hidden),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::color::Color::rgba(0, 0, 0, 255);
+            __style.font_size = 20.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style.set_overflow_x(Some(w3cos_std::style::Overflow::Hidden));
+            __style.set_overflow_y(Some(w3cos_std::style::Overflow::Hidden));
+            __style
         };
         let rect = LayoutRect {
             x: 2.0,
@@ -13179,11 +18231,12 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
         let metrics_font = test_font();
-        let style = Style {
-            color: w3cos_std::color::Color::BLACK,
-            font_size: 20.0,
-            line_height: 1.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style.font_size = 20.0;
+            __style.line_height = 1.2;
+            __style
         };
 
         draw_text_in_rect(
@@ -13221,11 +18274,12 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
         let metrics_font = test_font();
-        let style = Style {
-            color: w3cos_std::color::Color::BLACK,
-            font_size: 16.0,
-            line_height: 1.2,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style
         };
         let used_line_height = crate::layout::inline_style_line_height(&style);
         draw_text_in_rect(
@@ -13305,22 +18359,25 @@ mod tests {
 
     #[test]
     fn block_text_starts_at_the_content_box_top_unless_explicitly_centered() {
-        let block = Style {
-            display: Display::Block,
-            ..Style::default()
+        let block = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         };
         assert_eq!(text_vertical_offset(&block, 84.0, 19.2), 0.0);
 
-        let inline_block = Style {
-            display: Display::InlineBlock,
-            ..Style::default()
+        let inline_block = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style
         };
         assert_eq!(text_vertical_offset(&inline_block, 84.0, 19.2), 0.0);
 
-        let centered = Style {
-            display: Display::Block,
-            justify_content: JustifyContent::Center,
-            ..Style::default()
+        let centered = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_justify_content(JustifyContent::Center);
+            __style
         };
         assert!((text_vertical_offset(&centered, 84.0, 19.2) - 32.4).abs() < 0.01);
     }
@@ -13330,11 +18387,12 @@ mod tests {
         // A short `line-height` overflows the line box symmetrically. The
         // painter must not add that half-leading back as a centring offset, or
         // the glyph lands on the line box top instead of bleeding above it.
-        let inline = Style {
-            display: Display::Inline,
-            font_size: 20.0,
-            line_height: 0.0,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 20.0;
+            __style.line_height = 0.0;
+            __style
         };
         assert_eq!(text_vertical_offset(&inline, 20.0, 0.0), 0.0);
         assert_eq!(text_vertical_offset(&inline, 20.0, 10.0), 0.0);
@@ -13344,15 +18402,17 @@ mod tests {
             w3cos_std::style::Position::Absolute,
             w3cos_std::style::Position::Fixed,
         ] {
-            let blockified = Style {
-                position,
-                ..inline.clone()
+            let blockified = {
+                let mut __style = inline.clone();
+                __style.position = position;
+                __style
             };
             assert!((text_vertical_offset(&blockified, 20.0, 0.0) - 10.0).abs() < 0.01);
         }
-        let floated = Style {
-            float: w3cos_std::style::Float::Left,
-            ..inline.clone()
+        let floated = {
+            let mut __style = inline.clone();
+            __style.float = w3cos_std::style::Float::Left;
+            __style
         };
         assert!((text_vertical_offset(&floated, 20.0, 0.0) - 10.0).abs() < 0.01);
     }
@@ -13390,9 +18450,10 @@ mod tests {
             Display::TableCaption,
             Display::ListItem,
         ] {
-            let style = Style {
-                display,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             };
             assert_eq!(
                 alignment_ink_left("Filler text", ink_left, 16.0, &typeface, &style),
@@ -13403,9 +18464,10 @@ mod tests {
         // Only the displays that generate no box of their own keep the ink
         // compensation, and those never paint text.
         for display in [Display::None, Display::Contents] {
-            let style = Style {
-                display,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             };
             assert_eq!(
                 alignment_ink_left("Filler text", ink_left, 16.0, &typeface, &style),
@@ -13417,14 +18479,13 @@ mod tests {
 
     #[test]
     fn line_box_centers_the_em_box_with_half_leading() {
-        let style = Style {
-            // Ahem's ascent/descent sum is exactly one em. An unspecified
-            // embedding font need not have this geometry.
-            font_family: Some("Ahem".into()),
-            font_size: 30.0,
-            line_height: 4.0,
-            line_height_is_normal: false,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 30.0;
+            __style.line_height = 4.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
         assert_eq!(line_box_half_leading(&style), 45.0);
         assert_eq!(
@@ -13432,9 +18493,10 @@ mod tests {
             69.0
         );
 
-        let inline = Style {
-            display: Display::Inline,
-            ..style
+        let inline = {
+            let mut __style = style;
+            __style.display = Display::Inline;
+            __style
         };
         assert_eq!(line_box_half_leading(&inline), 0.0);
     }
@@ -13446,15 +18508,16 @@ mod tests {
             w3cos_std::style::Position::Absolute,
             w3cos_std::style::Position::Fixed,
         ] {
-            let style = Style {
-                display: Display::Block,
-                position,
-                font_family: Some("monospace".into()),
-                font_size: 32.0,
-                font_weight: 700,
-                line_height: 1.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.position = position;
+                __style.font_family = Some("monospace".into());
+                __style.font_size = 32.0;
+                __style.font_weight = 700;
+                __style.line_height = 1.0;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             let metrics = resolved_font_geometry(&style).unwrap();
             assert_eq!(
@@ -13471,25 +18534,27 @@ mod tests {
             w3cos_std::style::Position::Absolute,
             w3cos_std::style::Position::Fixed,
         ] {
-            let style = Style {
-                display: Display::Inline,
-                position,
-                font_family: Some("Ahem".into()),
-                font_size: 30.0,
-                line_height: 4.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.position = position;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 30.0;
+                __style.line_height = 4.0;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             assert_eq!(line_box_half_leading(&style), 45.0);
         }
-        let floated = Style {
-            display: Display::Inline,
-            float: w3cos_std::style::Float::Left,
-            font_family: Some("Ahem".into()),
-            font_size: 30.0,
-            line_height: 4.0,
-            line_height_is_normal: false,
-            ..Style::default()
+        let floated = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.float = w3cos_std::style::Float::Left;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 30.0;
+            __style.line_height = 4.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
         assert_eq!(line_box_half_leading(&floated), 45.0);
     }
@@ -13497,13 +18562,14 @@ mod tests {
     #[test]
     fn blockified_text_preserves_the_concrete_font_baseline() {
         for family in [None, Some("serif".into()), Some("sans-serif".into())] {
-            let block = Style {
-                display: Display::Block,
-                font_family: family,
-                font_size: 30.0,
-                line_height: 4.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            let block = {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.font_family = family;
+                __style.font_size = 30.0;
+                __style.line_height = 4.0;
+                __style.set_line_height_is_normal(false);
+                __style
             };
             let metrics = resolved_font_geometry(&block).unwrap();
             let baseline = crate::layout::inline_font_baseline_from_line_top(&block, 120.0);
@@ -13521,11 +18587,12 @@ mod tests {
                     w3cos_std::style::Float::Left,
                 ),
             ] {
-                let style = Style {
-                    display: Display::Inline,
-                    position,
-                    float,
-                    ..block.clone()
+                let style = {
+                    let mut __style = block.clone();
+                    __style.display = Display::Inline;
+                    __style.position = position;
+                    __style.float = float;
+                    __style
                 };
                 assert_eq!(
                     metrics.ascent + line_box_half_leading(&style),
@@ -13556,10 +18623,11 @@ mod tests {
         // CSS2 inline-box cases use the browser's generic serif face. Its
         // OpenType positioning adjusts Tw even though Skia's legacy pair
         // adjustment API reports no adjustments for this face.
-        let style = Style {
-            font_family: Some("serif".to_string()),
-            font_size: 16.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".to_string());
+            __style.font_size = 16.0;
+            __style
         };
         let typeface = generic_serif_typeface(&style).expect("macOS generic serif face");
         let separate = ["T", "w", "o"]
@@ -13585,10 +18653,11 @@ mod tests {
                 ..Default::default()
             })
             .expect("register the ligature-capable Chrome control face");
-        let style = Style {
-            font_family: Some(family.into()),
-            font_size: 64.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(family.into());
+            __style.font_size = 64.0;
+            __style
         };
         let split = measure_skia_cssom_fragment_advances(&["f", "i"], &style)
             .expect("shape one physical run across the owner boundary");
@@ -13607,21 +18676,24 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .expect("Skia test typeface");
-        let style = Style {
-            font_family: Some("Ahem".to_string()),
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem".to_string());
+            __style.font_size = 20.0;
+            __style
         };
 
         assert_eq!(measure_skia_text_advance(" A ", &typeface, &style), 60.0);
-        let spaced = Style {
-            word_spacing: 30.0,
-            ..style.clone()
+        let spaced = {
+            let mut __style = style.clone();
+            __style.set_word_spacing(30.0);
+            __style
         };
         assert_eq!(measure_skia_text_advance("A A", &typeface, &spaced), 90.0);
-        let letter_spaced = Style {
-            letter_spacing: 96.0,
-            ..style.clone()
+        let letter_spaced = {
+            let mut __style = style.clone();
+            __style.set_letter_spacing(96.0);
+            __style
         };
         assert_eq!(
             measure_skia_text_advance("xx", &typeface, &letter_spaced),
@@ -13661,13 +18733,102 @@ mod tests {
         );
     }
 
+    /// `W3COS_PAINT_WORD_WIDTH`: summing cached space-separated tokens matches
+    /// a whole-string measure, a longer prefix extension hits those tokens,
+    /// verify finds no mismatches, and the default-off path stays inert.
+    #[test]
+    fn word_width_sums_tokens_and_hits_on_a_prefix_extension() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(None));
+                reset_paint_word_width_for_test();
+            }
+        }
+        let _off = Off;
+        let typeface = crate::font_face::pinned_font_mgr()
+            .new_from_data(TEST_FONT, None)
+            .expect("Skia test typeface");
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("TestSans".to_string());
+            __style.font_size = 16.0;
+            __style
+        };
+        let phrase = "the cat sat on the mat";
+        let longer = "the cat sat on the mat again today";
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(0)));
+        reset_paint_word_width_for_test();
+        let off = measure_skia_text_advance(phrase, &typeface, &style);
+        let (hits, misses, sums, mismatches) = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert_eq!(
+            (hits, misses, sums, mismatches),
+            (0, 0, 0, 0),
+            "default-off must not take the word-width cache"
+        );
+
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(1)));
+        reset_paint_word_width_for_test();
+        let first = measure_skia_text_advance(phrase, &typeface, &style);
+        assert!(
+            (first - off).abs() <= 0.001,
+            "the first word-width sum must match the official measure: {first} vs {off}"
+        );
+        let after_first = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert!(after_first.2 >= 1, "the phrase must be summed from tokens");
+        assert!(
+            after_first.1 >= 2,
+            "the first phrase must miss at least two tokens"
+        );
+
+        let second = measure_skia_text_advance(longer, &typeface, &style);
+        let after_second = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert!(
+            after_second.0 > after_first.0,
+            "a prefix extension must hit already-measured tokens"
+        );
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(0)));
+        let full_longer = measure_skia_text_advance(longer, &typeface, &style);
+        assert!(
+            (second - full_longer).abs() <= 0.001,
+            "the extended sum must match the official measure: {second} vs {full_longer}"
+        );
+
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(2)));
+        reset_paint_word_width_for_test();
+        let verified = measure_skia_text_advance(longer, &typeface, &style);
+        let (_, _, _, mismatches) = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get);
+        assert_eq!(
+            mismatches, 0,
+            "verify must match the official whole-string measure"
+        );
+        assert!((verified - full_longer).abs() <= 0.001);
+
+        // letter-spacing is not split (the last-character spacing would
+        // differ at each token); the official path must still be used.
+        let letter_spaced = {
+            let mut __style = style.clone();
+            __style.set_letter_spacing(2.0);
+            __style
+        };
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(1)));
+        reset_paint_word_width_for_test();
+        let spaced_on = measure_skia_text_advance(phrase, &typeface, &letter_spaced);
+        let sums = PAINT_WORD_WIDTH_STATS.with(std::cell::Cell::get).2;
+        assert_eq!(sums, 0, "letter-spacing must not take the word split");
+        PAINT_WORD_WIDTH_OVERRIDE.with(|value| value.set(Some(0)));
+        let spaced_off = measure_skia_text_advance(phrase, &typeface, &letter_spaced);
+        assert!((spaced_on - spaced_off).abs() <= 0.001);
+    }
+
     #[test]
     fn registered_css_font_supplies_skia_typeface_and_releases_with_owner() {
         const OWNER: u64 = 0x534b_4941_464f_4e54;
         const FAMILY: &str = "W3COS Skia Font Test";
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         assert!(registered_typeface(&style).is_none());
         crate::font_face::FontRegistry::global()
@@ -13692,9 +18853,10 @@ mod tests {
 
     #[test]
     fn generic_serif_selects_a_system_serif_typeface() {
-        let style = Style {
-            font_family: Some("serif".to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".to_string());
+            __style
         };
         let serif = generic_serif_typeface(&style).expect("system serif typeface");
         assert_ne!(serif.family_name(), "Inter");
@@ -13705,11 +18867,12 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Block,
-            color: w3cos_std::color::Color::BLACK,
-            font_family: Some("serif".into()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style.font_family = Some("serif".into());
+            __style
         };
         let kind = ComponentKind::Text {
             content:
@@ -13729,9 +18892,10 @@ mod tests {
                     height,
                 },
                 &kind,
-                &Style {
-                    display,
-                    ..style.clone()
+                &{
+                    let mut __style = style.clone();
+                    __style.display = display;
+                    __style
                 },
                 &typeface,
                 crate::layout::layout_font(),
@@ -13787,10 +18951,11 @@ mod tests {
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
         let text = "Some words justified";
-        let style = Style {
-            font_family: Some("serif".into()),
-            font_size: 20.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 20.0;
+            __style
         };
         let available =
             text_layout::inline_layout_advance(measure_skia_text_advance(text, &primary, &style))
@@ -13818,9 +18983,10 @@ mod tests {
                     expansion,
                 );
             } else {
-                let reference = Style {
-                    word_spacing: 10.0,
-                    ..style.clone()
+                let reference = {
+                    let mut __style = style.clone();
+                    __style.set_word_spacing(10.0);
+                    __style
                 };
                 draw_text_line(
                     surface.canvas(),
@@ -13847,13 +19013,14 @@ mod tests {
         let primary = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: 20.0,
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            background: w3cos_std::Color::rgb(0, 0, 255),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 20.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.background = w3cos_std::Color::rgb(0, 0, 255);
+            __style
         };
         let fragment = LayoutRect {
             x: 80.0,
@@ -13901,11 +19068,12 @@ mod tests {
             .new_from_data(TEST_FONT, None)
             .unwrap();
         let text = "All the words are aligned on the same baseline.";
-        let mut style = Style {
-            font_family: Some("serif".into()),
-            font_size: 15.0,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 15.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style
         };
         w3cos_std::inline_text::set_fragment_ends(&mut style, text, &[8, 13, text.len()]);
         let render = |coalesced| {
@@ -13927,7 +19095,7 @@ mod tests {
             } else {
                 let mut plain = style.clone();
                 plain
-                    .custom_properties
+                    .custom_properties_mut()
                     .as_mut()
                     .unwrap()
                     .remove(w3cos_std::inline_text::FRAGMENT_ENDS);
@@ -13964,12 +19132,13 @@ mod tests {
             .unwrap();
         for family in ["Ahem", "monospace", "serif"] {
             for spacing in [0.0, 12.0] {
-                let style = Style {
-                    font_family: Some(family.into()),
-                    font_size: 20.0,
-                    white_space: w3cos_std::style::WhiteSpace::Pre,
-                    word_spacing: spacing,
-                    ..Style::default()
+                let style = {
+                    let mut __style = Style::default();
+                    __style.font_family = Some(family.into());
+                    __style.font_size = 20.0;
+                    __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+                    __style.set_word_spacing(spacing);
+                    __style
                 };
                 let stop = 8.0 * measure_skia_text_advance(" ", &primary, &style);
                 let text = "A\tB\tC";
@@ -14040,10 +19209,11 @@ mod tests {
             .match_family_style("Courier", FontStyle::normal())
             .unwrap();
         for size in [13.0, 16.0] {
-            let style = Style {
-                font_family: Some("monospace".into()),
-                font_size: size,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("monospace".into());
+                __style.font_size = size;
+                __style
             };
             let runs = css_font_runs("0W", &primary, &style);
             assert!(
@@ -14072,14 +19242,15 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("monospace".to_string()),
-            font_size: 32.0,
-            font_weight: 700,
-            line_height: 1.0,
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("monospace".to_string());
+            __style.font_size = 32.0;
+            __style.font_weight = 700;
+            __style.line_height = 1.0;
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let render = |lines: &[&str]| {
             let mut surface = Surface::new_raster_n32_premul((240, 96)).unwrap();
@@ -14122,21 +19293,23 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let leading = line_box_half_leading(&Style {
-            display: Display::Block,
-            font_family: Some("serif".into()),
-            font_size: 16.0,
-            line_height: 1.2,
-            ..Style::default()
+        let leading = line_box_half_leading(&{
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 16.0;
+            __style.line_height = 1.2;
+            __style
         });
         let render = |display| {
-            let style = Style {
-                display,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height: 1.2,
-                color: w3cos_std::color::Color::BLACK,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.2;
+                __style.color = w3cos_std::color::Color::BLACK;
+                __style
             };
             let mut surface = Surface::new_raster_n32_premul((96, 40)).unwrap();
             surface.canvas().clear(Color::WHITE);
@@ -14194,11 +19367,12 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".into()),
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let render = |fragments: &[(f32, &str)]| {
             let mut surface = Surface::new_raster_n32_premul((96, 32)).unwrap();
@@ -14246,11 +19420,12 @@ mod tests {
         let typeface = crate::font_face::pinned_font_mgr()
             .new_from_data(TEST_FONT, None)
             .unwrap();
-        let style = Style {
-            display: Display::Inline,
-            font_family: Some("serif".to_string()),
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_family = Some("serif".to_string());
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let advance = |text: &str| measure_skia_text_advance(text, &typeface, &style);
         let origin = 11.0;
@@ -14314,11 +19489,12 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .match_family_style("Courier", FontStyle::normal())
             .unwrap();
-        let style = Style {
-            font_family: Some("monospace".into()),
-            font_size: (10.0_f64 * 96.0 / 72.0) as f32,
-            color: w3cos_std::color::Color::BLACK,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("monospace".into());
+            __style.font_size = (10.0_f64 * 96.0 / 72.0) as f32;
+            __style.color = w3cos_std::color::Color::BLACK;
+            __style
         };
         let text = " The   spacing  on      these         two  sentences need to be the    same!  ";
         let shaped = crate::skia_text_run::shape_visual_run(text, &face, &style).unwrap();
@@ -14407,11 +19583,12 @@ mod tests {
             .match_family_style("Times", FontStyle::normal())
             .unwrap();
         for size in [16.0, 24.0, 96.0] {
-            let style = Style {
-                font_family: Some("serif".into()),
-                font_size: size,
-                color: w3cos_std::color::Color::rgb(0, 128, 0),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("serif".into());
+                __style.font_size = size;
+                __style.color = w3cos_std::color::Color::rgb(0, 128, 0);
+                __style
             };
             let shaped =
                 crate::skia_text_run::shape_visual_run("Filler Text", &face, &style).unwrap();
@@ -14468,18 +19645,20 @@ mod tests {
     fn primary_font_strut_skips_unicode_subsets_without_space() {
         const OWNER: u64 = 0x5354_5255_5453_5043;
         const FAMILY: &str = "W3COS Strut Space Subset";
-        let fallback_style = Style {
-            font_size: 100.0,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let fallback_style = {
+            let mut __style = Style::default();
+            __style.font_size = 100.0;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-html-standard-font".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let fallback = resolved_font_geometry(&fallback_style).unwrap();
-        let style = Style {
-            font_family: Some(FAMILY.into()),
-            ..fallback_style
+        let style = {
+            let mut __style = fallback_style;
+            __style.font_family = Some(FAMILY.into());
+            __style
         };
         for (range, includes_space) in [("U+0061, U+0020", true), ("U+0061", false)] {
             crate::font_face::FontRegistry::global().clear_owner(OWNER);
@@ -14515,9 +19694,10 @@ mod tests {
     fn css_font_runs_follow_unicode_range_subsets() {
         const OWNER: u64 = 0x534b_4941_5355_4253;
         const FAMILY: &str = "W3COS Skia Subset Test";
-        let style = Style {
-            font_family: Some(FAMILY.to_string()),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some(FAMILY.to_string());
+            __style
         };
         for unicode_range in ["U+0057", "U+0030-0039"] {
             crate::font_face::FontRegistry::global()
@@ -14546,6 +19726,49 @@ mod tests {
     }
 
     #[cfg(any(target_os = "ios", target_os = "macos"))]
+    /// `W3COS_GLYPH_PAGE`: an ASCII run the primary maps is one primary
+    /// run, like the per-character lookup; others still walk.
+    #[test]
+    fn glyph_page_matches_the_character_walk() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                GLYPH_PAGE_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        let primary = crate::font_face::pinned_font_mgr()
+            .new_from_data(TEST_FONT, None)
+            .unwrap();
+        let texts = ["message 1 alpha beta", "A丹丹B", "tab\there", "", "x"];
+        GLYPH_PAGE_OVERRIDE.with(|m| m.set(Some(0)));
+        let plain: Vec<Vec<(usize, u32)>> = texts
+            .iter()
+            .map(|text| {
+                fallback_font_runs(text, &primary, 400)
+                    .iter()
+                    .map(|run| (run.text.len(), run.typeface.unique_id()))
+                    .collect()
+            })
+            .collect();
+        for mode in [2u8, 1] {
+            GLYPH_PAGE_OVERRIDE.with(|m| m.set(Some(mode)));
+            GLYPH_PAGE_HITS.with(|n| n.set(0));
+            for (text, want) in texts.iter().zip(&plain) {
+                let got: Vec<(usize, u32)> = fallback_font_runs(text, &primary, 400)
+                    .iter()
+                    .map(|run| (run.text.len(), run.typeface.unique_id()))
+                    .collect();
+                assert_eq!(&got, want, "mode {mode} {text:?}");
+            }
+            assert!(
+                GLYPH_PAGE_HITS.with(std::cell::Cell::get) > 0,
+                "mode {mode}: no page hit"
+            );
+        }
+        assert_eq!(GLYPH_PAGE_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
     #[test]
     fn missing_cjk_glyphs_use_one_cached_system_font_run() {
         let primary = crate::font_face::pinned_font_mgr()
@@ -14638,7 +19861,7 @@ mod tests {
         assert_eq!(&plain[center..center + 4], &[255, 0, 0, 255]);
 
         let mut filtered_style = style.clone();
-        filtered_style.filter = Some("invert(1)".into());
+        filtered_style.set_filter(Some("invert(1)".into()));
         let filtered_nodes = [(
             7,
             LayoutRect {
@@ -14678,7 +19901,7 @@ mod tests {
         use crate::paint_artifact::PaintNode;
 
         let mut parent_style = Style::default();
-        parent_style.filter = Some("invert(1)".into());
+        parent_style.set_filter(Some("invert(1)".into()));
         let mut red_style = Style::default();
         red_style.background = w3cos_std::color::Color::rgb(255, 0, 0);
         let mut blue_style = Style::default();
@@ -14710,21 +19933,24 @@ mod tests {
             [
                 PaintNode {
                     kind: parent_kind.clone(),
-                    style: parent_style.clone(),
+                    style: parent_style.clone().into(),
                     parent: None,
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: red_kind.clone(),
-                    style: red_style.clone(),
+                    style: red_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
                 PaintNode {
                     kind: blue_kind.clone(),
-                    style: blue_style.clone(),
+                    style: blue_style.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 },
             ],
             &[(rects[0], 0), (rects[1], 1), (rects[2], 2)],
@@ -14850,12 +20076,13 @@ mod tests {
         let kind = ComponentKind::Image {
             src: file.path().to_string_lossy().into_owned(),
         };
-        let style = Style {
-            padding: w3cos_std::style::Edges {
+        let style = {
+            let mut __style = Style::default();
+            __style.padding = w3cos_std::style::Edges {
                 left: w3cos_std::style::Spacing::Px(2.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
         let nodes = [(
             3,
@@ -15014,6 +20241,16 @@ mod tests {
 
     #[test]
     fn canvas_snapshot_skia_image_reused_until_dirtied() {
+        // The upload/reuse counts are per paint: `W3COS_RASTER_RGBA_SURFACE`
+        // =verify paints each frame twice more.
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RASTER_RGBA_SURFACE_OVERRIDE.with(|slot| slot.set(None));
+            }
+        }
+        let _restore = Restore;
+        RASTER_RGBA_SURFACE_OVERRIDE.with(|slot| slot.set(Some(0)));
         crate::image_loader::reset_cache_stats();
         super::clear_image_texture_cache();
         crate::canvas2d::remove_surface(11);

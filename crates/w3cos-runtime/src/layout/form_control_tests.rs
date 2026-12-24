@@ -4,7 +4,7 @@ use super::*;
 fn button_border_box_intrinsic_includes_its_border_edges() {
     for sizing in [WBoxSizing::BorderBox, WBoxSizing::ContentBox] {
         let mut style = w3cos_dom::user_agent::html_default_style("button");
-        style.box_sizing = sizing;
+        style.set_box_sizing(sizing);
         let text = text_intrinsic_size("Apply", &style);
         let border = if sizing == WBoxSizing::BorderBox {
             4.0
@@ -20,7 +20,7 @@ fn button_border_box_intrinsic_includes_its_border_edges() {
 fn html_text_input_intrinsic_size_uses_control_font_metrics() {
     let mut style = w3cos_dom::user_agent::html_default_style("input");
     style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert("--w3cos-internal-input-size".into(), "20".into());
     let input = Component::text_input("", "", style.clone());
@@ -43,7 +43,7 @@ fn html_text_input_intrinsic_size_uses_control_font_metrics() {
         );
     }
     style
-        .custom_properties
+        .custom_properties_mut()
         .as_mut()
         .unwrap()
         .insert("--w3cos-internal-input-size".into(), "5".into());
@@ -58,19 +58,21 @@ fn html_text_input_intrinsic_size_uses_control_font_metrics() {
 
 #[test]
 fn text_control_exports_inner_font_baseline_not_bottom_border() {
-    let text_style = w3cos_std::Style {
-        display: WDisplay::Inline,
-        font_family: Some("Arial".into()),
-        font_size: 16.0,
-        line_height: 1.2,
-        line_height_is_normal: true,
-        ..w3cos_std::Style::default()
+    let text_style = {
+        let mut __style = w3cos_std::Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_family = Some("Arial".into());
+        __style.font_size = 16.0;
+        __style.line_height = 1.2;
+        __style.set_line_height_is_normal(true);
+        __style
     };
     let control_style = w3cos_dom::user_agent::html_default_style("input");
     let root = Component::row(
-        w3cos_std::Style {
-            display: WDisplay::Block,
-            ..text_style.clone()
+        {
+            let mut __style = text_style.clone();
+            __style.display = WDisplay::Block;
+            __style
         },
         vec![
             Component::text("Text", text_style.clone()),
@@ -110,7 +112,7 @@ fn text_control_exports_inner_font_baseline_not_bottom_border() {
     let text_baseline = layouts[1].0.y + inline_font_content_ascent(&text_style);
     let control_baseline = layouts[2].0.y
         + control_style.padding_lengths().top
-        + control_style.border_width
+        + control_style.border_width()
         + inline_font_content_ascent(&control_style);
     assert!(
         (text_baseline - control_baseline).abs() < 0.01,

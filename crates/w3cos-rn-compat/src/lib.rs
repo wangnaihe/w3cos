@@ -22,7 +22,7 @@ use w3cos_std::{Component, EventAction, Style};
 
 pub fn View(style: Style, children: Vec<Component>) -> Component {
     let is_row = matches!(
-        style.flex_direction,
+        style.flex_direction(),
         FlexDirection::Row | FlexDirection::RowReverse
     );
     if is_row {
@@ -49,9 +49,10 @@ pub fn Pressable(label: impl Into<String>, style: Style, on_press: EventAction) 
 }
 
 pub fn ScrollView(style: Style, children: Vec<Component>) -> Component {
-    let scroll_style = Style {
-        overflow: Overflow::Scroll,
-        ..style
+    let scroll_style = {
+        let mut __style = style;
+        __style.set_overflow(Overflow::Scroll);
+        __style
     };
     Component::column(scroll_style, children)
 }
@@ -108,9 +109,10 @@ pub fn use_state(initial: i64) -> (usize, i64) {
 
 /// Convenience for creating a View with Row flex direction.
 pub fn HorizontalView(style: Style, children: Vec<Component>) -> Component {
-    let row_style = Style {
-        flex_direction: FlexDirection::Row,
-        ..style
+    let row_style = {
+        let mut __style = style;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style
     };
     Component::row(row_style, children)
 }
@@ -138,10 +140,11 @@ pub fn Switch(is_on: bool, style: Style, on_toggle: EventAction) -> Component {
     } else {
         Color::from_hex("#808080")
     };
-    let switch_style = Style {
-        background: bg,
-        border_radius: 16.0,
-        ..style
+    let switch_style = {
+        let mut __style = style;
+        __style.background = bg;
+        __style.set_border_radius(16.0);
+        __style
     };
     Component::button_with_click(label, switch_style, on_toggle)
 }
@@ -158,9 +161,10 @@ mod tests {
 
     #[test]
     fn view_creates_row_when_row_direction() {
-        let style = Style {
-            flex_direction: FlexDirection::Row,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_flex_direction(FlexDirection::Row);
+            __style
         };
         let view = View(style, vec![]);
         assert!(matches!(view.kind, w3cos_std::ComponentKind::Row));
@@ -175,7 +179,7 @@ mod tests {
     #[test]
     fn scroll_view_has_overflow_scroll() {
         let sv = ScrollView(Style::default(), vec![]);
-        assert!(matches!(sv.style.overflow, Overflow::Scroll));
+        assert!(matches!(sv.style.overflow(), Overflow::Scroll));
     }
 
     #[test]

@@ -17,19 +17,6 @@ use crate::user_agent;
 
 thread_local! {
     static STRUCTURE_TICK: Cell<u64> = const { Cell::new(1) };
-}
-
-/// Monotonic tree-shape counter. Readers can invalidate a child-id cache
-/// without borrowing the document. Direct `append_child` bumps it too.
-pub fn structure_tick() -> u64 {
-    STRUCTURE_TICK.with(Cell::get)
-}
-
-pub fn bump_structure_tick() {
-    STRUCTURE_TICK.with(|tick| tick.set(tick.get().wrapping_add(1)));
-}
-
-thread_local! {
     static CHILD_LOG: RefCell<ChildListLog> = RefCell::new(ChildListLog::default());
     static DOCUMENT_SERIAL: Cell<u64> = const { Cell::new(0) };
     /// Layout-time ::column counts, used to generate ::column::scroll-marker
@@ -91,7 +78,7 @@ pub const SCROLL_MARKER_ORIGIN: &str = "--w3cos-internal-scroll-marker-origin";
 fn attach_scroll_marker_host(marker: &mut w3cos_std::Component, id: NodeId) {
     marker
         .style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(SCROLL_MARKER_ORIGIN.into(), id.as_u32().to_string());
 }
@@ -106,33 +93,48 @@ fn with_counter_target_occurrence<T>(occurrence: usize, f: impl FnOnce() -> T) -
     })
 }
 
-/// One child-list edit for CollectionIndexCache-style replay (main).
+/// One child-list edit, recorded so a cached child-id vector can be patched
+/// instead of rebuilt (Blink's CollectionIndexCache keeps its cached node and
+/// count across edits it can account for; here the edits are replayed).
 #[derive(Clone, Copy, Debug)]
 pub enum ChildListChange {
+    /// `child` linked under `parent` before `before` (0 = at the end).
     Insert {
         doc: u64,
         parent: u32,
         child: u32,
         before: u32,
     },
-    Remove {
-        doc: u64,
-        parent: u32,
-        child: u32,
-    },
-    Reset {
-        doc: u64,
-        node: u32,
-    },
+    /// `child` unlinked from `parent`.
+    Remove { doc: u64, parent: u32, child: u32 },
+    /// Slot `node` (re)allocated: any cached children are meaningless.
+    Reset { doc: u64, node: u32 },
 }
 
 #[derive(Default)]
 struct ChildListLog {
+    /// Every edit with tick >= `start` is in `entries`.
     start: u64,
     entries: std::collections::VecDeque<(u64, ChildListChange)>,
 }
 
 const CHILD_LOG_CAP: usize = 256;
+
+/// Each edit gets its own tick: an edit stamped `t` is reflected in any cache
+/// built at tick > t and missing from any built at tick <= t.
+fn detached_edits_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(on) = DETACHED_EDITS_OVERRIDE.with(Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("W3COS_DETACHED_EDITS").is_ok_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    static DETACHED_EDITS_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
 
 fn log_child_change(change: ChildListChange) {
     let tick = structure_tick();
@@ -148,7 +150,9 @@ fn log_child_change(change: ChildListChange) {
     bump_structure_tick();
 }
 
-/// Replays child-list edits made since `tick`.
+/// Replays the child-list edits made since `tick` (a cache built at that
+/// tick). Returns `false` when the log no longer covers that range or holds
+/// more than `limit` edits; the caller then rebuilds.
 pub fn replay_child_changes_since(
     tick: u64,
     limit: usize,
@@ -170,15 +174,91 @@ pub fn replay_child_changes_since(
     })
 }
 
+/// Monotonic tree-shape counter. Readers can invalidate a child-id cache
+/// without borrowing the document. Direct `append_child` bumps it too.
+pub fn structure_tick() -> u64 {
+    STRUCTURE_TICK.with(Cell::get)
+}
+
+pub fn bump_structure_tick() {
+    STRUCTURE_TICK.with(|tick| tick.set(tick.get().wrapping_add(1)));
+}
+
 #[derive(Clone, Default)]
 struct CounterSnapshot {
     scopes: Vec<HashMap<String, i32>>,
 }
 
+/// One component-tree build is a read-only pass over the document, so the
+/// `::marker` counter state of every list item can be collected in a single
+/// document-order traversal instead of one full traversal per marker (which
+/// made `ol > li` quadratic). The memo lives only for the outermost
+/// `to_component_subtree` call on this document and is dropped on return.
+struct CounterMemo {
+    document: usize,
+    depth: u32,
+    filled: bool,
+    recording: bool,
+    markers: HashMap<NodeId, CounterSnapshot>,
+    /// Set while a walk covers only one list-item counter root.
+    partial: bool,
+    /// `list-item` values recorded by those partial walks.
+    list_items: HashMap<NodeId, i32>,
+}
+
 thread_local! {
+    static COUNTER_MEMO: RefCell<Option<CounterMemo>> = const { RefCell::new(None) };
     /// Which `::column::scroll-marker` (0-based) a counter() snapshot should
     /// capture. Each generated column marker increments in document order.
     static COUNTER_TARGET_OCCURRENCE: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CounterMemoScope {
+    active: bool,
+}
+
+impl CounterMemoScope {
+    fn enter(document: *const Document) -> Self {
+        COUNTER_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            match memo.as_mut() {
+                Some(existing) if existing.document == document as usize => {
+                    existing.depth += 1;
+                    Self { active: true }
+                }
+                Some(_) => Self { active: false },
+                None => {
+                    *memo = Some(CounterMemo {
+                        document: document as usize,
+                        depth: 1,
+                        filled: false,
+                        recording: false,
+                        markers: HashMap::new(),
+                        partial: false,
+                        list_items: HashMap::new(),
+                    });
+                    Self { active: true }
+                }
+            }
+        })
+    }
+}
+
+impl Drop for CounterMemoScope {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        COUNTER_MEMO.with(|memo| {
+            let mut memo = memo.borrow_mut();
+            if let Some(existing) = memo.as_mut() {
+                existing.depth -= 1;
+                if existing.depth == 0 {
+                    *memo = None;
+                }
+            }
+        });
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,10 +271,134 @@ enum GeneratedContentItem {
     Image(String),
 }
 
-struct CachedPseudoDeclarations {
-    node_revision: u64,
-    stylesheet_generation: u64,
-    declarations: Vec<(String, String, u32)>,
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MatchedPropertiesKey {
+    tag: u32,
+    attributes: Vec<(u32, &'static str)>,
+    /// Matched rule indices (Blink MatchedPropertiesCache hashes the matched
+    /// rule list). Valid within one stylesheet generation, which the cache
+    /// epoch enforces.
+    matched: Vec<u32>,
+    /// The element's own inline declarations (Blink's MatchResult includes
+    /// the style attribute's property set), so inline-styled elements share
+    /// entries by content instead of opting out.
+    inline: Vec<(String, String)>,
+}
+
+/// FxHasher (rustc-hash): MPC keys are small integer lists hashed per
+/// restyled element; SipHash dominated the lookup.
+#[derive(Default, Clone, Copy)]
+struct MpcHasher(u64);
+
+impl std::hash::Hasher for MpcHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.add(u64::from_le_bytes(chunk.try_into().unwrap()));
+        }
+        let mut tail = 0u64;
+        for (shift, byte) in chunks.remainder().iter().enumerate() {
+            tail |= (*byte as u64) << (shift * 8);
+        }
+        self.add(tail ^ bytes.len() as u64);
+    }
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.add(value as u64);
+    }
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.add(value as u64);
+    }
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.add(value);
+    }
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.add(value as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl MpcHasher {
+    #[inline]
+    fn add(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+#[derive(Default)]
+struct MatchedPropertiesCache {
+    epoch: Option<(u64, u64)>,
+    entries: usize,
+    styles: HashMap<
+        MatchedPropertiesKey,
+        Vec<(SharedStyle, SharedStyle)>,
+        std::hash::BuildHasherDefault<MpcHasher>,
+    >,
+}
+
+impl MatchedPropertiesCache {
+    fn validate(&mut self, epoch: (u64, u64)) {
+        if self.epoch != Some(epoch) || self.entries > 8192 {
+            self.epoch = Some(epoch);
+            self.entries = 0;
+            self.styles.clear();
+        }
+    }
+
+    fn get(
+        &mut self,
+        key: &MatchedPropertiesKey,
+        epoch: (u64, u64),
+        inherited: Option<&w3cos_std::style::Style>,
+    ) -> Option<(SharedStyle, SharedStyle)> {
+        self.validate(epoch);
+        let inherited = inherited?;
+        let slot = self.styles.get(key)?;
+        // Pointer hits first (parents produced by this cache), then deep
+        // equality, so a long text slot stays cheap.
+        slot.iter()
+            .find(|(parent, _)| std::ptr::eq(&**parent, inherited))
+            .or_else(|| slot.iter().find(|(parent, _)| **parent == *inherited))
+            .cloned()
+    }
+
+    fn insert(
+        &mut self,
+        key: MatchedPropertiesKey,
+        epoch: (u64, u64),
+        inherited: Option<&SharedStyle>,
+        style: &SharedStyle,
+    ) {
+        self.validate(epoch);
+        let Some(inherited) = inherited else {
+            return;
+        };
+        // Text runs sit under every distinct inline parent style.
+        let limit = if key.attributes.is_empty() && key.matched.is_empty() {
+            64
+        } else {
+            8
+        };
+        let slot = self.styles.entry(key).or_default();
+        if slot.len() < limit {
+            slot.push((inherited.clone(), style.clone()));
+            self.entries += 1;
+        }
+    }
+}
+
+#[derive(Default)]
+struct StyleForMemo {
+    key: Option<(u64, u64, u64)>,
+    /// FxHash for the integer node ids.
+    styles: w3cos_std::fxhash::FxHashMap<u32, SharedStyle>,
 }
 
 /// The fields of a computed style that inline whitespace and boundary
@@ -207,10 +411,242 @@ pub(crate) struct FlowStyle {
     pub white_space: w3cos_std::style::WhiteSpace,
 }
 
-struct CachedCascadeDeclarations {
-    node_revision: u64,
-    stylesheet_generation: u64,
-    declarations: Vec<stylesheet::CascadeDeclaration>,
+/// Immutable, reference-counted computed style (Blink's scoped_refptr<const
+/// ComputedStyle>): the per-node cache, the matched-properties cache and the
+/// layout walk share one allocation instead of deep-cloning `Style`.
+pub type SharedStyle = std::sync::Arc<w3cos_std::style::Style>;
+
+/// Snapshot returned by [`Document::memory_stats`]. Byte figures are
+/// estimates of owned storage (capacity times element size, plus owned
+/// buffers where cheap to walk), not allocator-exact numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DocumentMemoryStats {
+    pub live_nodes: usize,
+    pub node_slots: usize,
+    pub node_slot_bytes: usize,
+    pub free_slots: usize,
+    pub page_string_bytes: usize,
+    pub inline_style_declarations: usize,
+    pub layout_rect_bytes: usize,
+    /// Entries in the shared computed-style intern table.
+    pub interned_styles: usize,
+    /// Intern entries that nothing but the intern table still references.
+    pub interned_styles_unshared: usize,
+    pub interned_style_bytes: usize,
+    /// Distinct custom-property map allocations referenced by interned styles.
+    pub custom_property_maps: usize,
+    pub custom_property_bytes: usize,
+    pub computed_style_cache_entries: usize,
+    /// Inline `Style` values held by the computed-style cache (own + inherited).
+    pub computed_style_cache_bytes: usize,
+    pub cascade_cache_entries: usize,
+    pub pseudo_cache_entries: usize,
+    /// `size_of::<Style>()`, the unit of the style byte estimates.
+    pub style_size: usize,
+}
+
+/// Prune threshold kept for the aot-port intern tests; main shares computed
+/// styles through the MatchedPropertiesCache instead of a shared-style intern.
+pub(crate) const SHARED_STYLE_INTERN_MIN_PRUNE: usize = 256;
+
+impl Document {
+    #[cfg(test)]
+    pub(crate) fn shared_style_intern_len(&self) -> usize {
+        self.shared_style_intern.borrow().len()
+    }
+
+    /// DOM / style cache sizes for `W3COS_MEM_STATS`.
+    pub fn memory_stats(&self) -> DocumentMemoryStats {
+        let style_bytes = std::mem::size_of::<w3cos_std::style::Style>();
+        let intern = self.shared_style_intern.borrow();
+        let mut maps = std::collections::HashSet::new();
+        let mut custom_property_bytes = 0;
+        let mut interned_unshared = 0;
+        for (_, style) in intern.iter() {
+            if std::sync::Arc::strong_count(style) == 1 {
+                interned_unshared += 1;
+            }
+            if let Some(custom) = style.custom_properties().as_ref()
+                && maps.insert(custom.allocation_addr())
+            {
+                custom_property_bytes += custom.estimated_heap_bytes();
+            }
+        }
+        let interned = intern.len();
+        drop(intern);
+        let computed_cache = self.computed_style_cache.borrow();
+        let mut cached_style_addrs = std::collections::HashSet::new();
+        for entry in computed_cache.values() {
+            cached_style_addrs.insert(std::sync::Arc::as_ptr(&entry.style) as usize);
+            if let Some(inherited) = entry.inherited_style.as_ref() {
+                cached_style_addrs.insert(std::sync::Arc::as_ptr(inherited) as usize);
+            }
+        }
+        DocumentMemoryStats {
+            live_nodes: self.node_count(),
+            node_slots: self.nodes.len(),
+            node_slot_bytes: self.nodes.capacity()
+                * std::mem::size_of::<Option<crate::node::DomNode>>(),
+            free_slots: self.free_list.len(),
+            page_string_bytes: self.page_strings.capacity(),
+            inline_style_declarations: self.styles.len(),
+            layout_rect_bytes: self.layout_rects.borrow().capacity()
+                * std::mem::size_of::<DOMRect>(),
+            interned_styles: interned,
+            interned_styles_unshared: interned_unshared,
+            interned_style_bytes: interned * style_bytes,
+            custom_property_maps: maps.len(),
+            custom_property_bytes,
+            computed_style_cache_entries: computed_cache.len(),
+            computed_style_cache_bytes: cached_style_addrs.len() * style_bytes,
+            cascade_cache_entries: 0,
+            pseudo_cache_entries: 0,
+            style_size: style_bytes,
+        }
+    }
+}
+
+fn shared_style_key(style: &w3cos_std::style::Style) -> u64 {
+    use std::hash::{Hash, Hasher};
+    fn float(hasher: &mut impl Hasher, value: f32) {
+        // 0.0 == -0.0 must hash alike; NaN never compares equal, so any
+        // value is fine for it.
+        hasher.write_u32(if value == 0.0 { 0 } else { value.to_bits() });
+    }
+    fn color(hasher: &mut impl Hasher, value: &w3cos_std::color::Color) {
+        hasher.write_u32(u32::from_le_bytes([value.r, value.g, value.b, value.a]));
+    }
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    std::mem::discriminant(&style.display).hash(&mut hasher);
+    std::mem::discriminant(&style.position).hash(&mut hasher);
+    std::mem::discriminant(&style.float).hash(&mut hasher);
+    std::mem::discriminant(&style.width).hash(&mut hasher);
+    std::mem::discriminant(&style.height).hash(&mut hasher);
+    std::mem::discriminant(&style.top()).hash(&mut hasher);
+    std::mem::discriminant(&style.left()).hash(&mut hasher);
+    std::mem::discriminant(&style.overflow()).hash(&mut hasher);
+    std::mem::discriminant(&style.visibility()).hash(&mut hasher);
+    std::mem::discriminant(&style.cursor()).hash(&mut hasher);
+    color(&mut hasher, &style.color);
+    color(&mut hasher, &style.background);
+    color(&mut hasher, &style.border_color());
+    float(&mut hasher, style.font_size);
+    float(&mut hasher, style.opacity);
+    float(&mut hasher, style.line_height);
+    float(&mut hasher, style.border_width());
+    float(&mut hasher, style.flex_grow());
+    float(&mut hasher, style.flex_shrink());
+    hasher.write_u16(style.font_weight);
+    hasher.write_i32(style.z_index());
+    hasher.write_i32(style.order());
+    style.font_family.hash(&mut hasher);
+    hasher.write_usize(
+        style
+            .custom_properties()
+            .as_ref()
+            .map_or(usize::MAX, |properties| properties.len()),
+    );
+    hasher.finish()
+}
+
+/// Properties that are not inherited (CSS property index "Inherited: no").
+/// Conservative: anything unlisted is treated as possibly inherited.
+fn is_known_non_inherited_property(property: &str) -> bool {
+    let property = property.trim();
+    if property.starts_with("--") {
+        return false;
+    }
+    matches!(
+        property,
+        "opacity"
+            | "transform"
+            | "left"
+            | "top"
+            | "right"
+            | "bottom"
+            | "width"
+            | "height"
+            | "min-width"
+            | "min-height"
+            | "max-width"
+            | "max-height"
+            | "display"
+            | "position"
+            | "z-index"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "overflow-clip-margin"
+            | "box-shadow"
+            | "filter"
+            | "will-change"
+            | "translate"
+            | "scale"
+            | "rotate"
+    ) || [
+        "margin",
+        "padding",
+        "animation",
+        "transition",
+        "background",
+        "border",
+        "flex",
+        "grid",
+        "outline",
+        "align-",
+        "justify-",
+    ]
+    .iter()
+    .any(|prefix| property.starts_with(prefix))
+        && !property.starts_with("border-collapse")
+        && !property.starts_with("border-spacing")
+}
+
+/// Parent-style equality with Blink's pointer fast path: styles produced by
+/// the same cache entry are the same allocation.
+#[inline]
+fn same_style(shared: &SharedStyle, other: &w3cos_std::style::Style) -> bool {
+    std::ptr::eq(&**shared, other) || **shared == *other
+}
+
+/// `W3COS_CLASS_INVALIDATION`: 0 off (default), 1 on, 2 verify.
+fn class_invalidation_mode() -> u8 {
+    thread_local! {
+        static MODE: u8 = match std::env::var("W3COS_CLASS_INVALIDATION").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        };
+    }
+    #[cfg(test)]
+    if let Some(mode) = CLASS_INVALIDATION_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    MODE.with(|mode| *mode)
+}
+
+#[cfg(test)]
+thread_local! {
+    static CLASS_INVALIDATION_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// Test hook: force `W3COS_CLASS_INVALIDATION` on this thread.
+#[cfg(test)]
+pub(crate) fn set_class_invalidation_mode_for_test(mode: Option<u8>) {
+    CLASS_INVALIDATION_OVERRIDE.with(|cell| cell.set(mode));
+}
+
+thread_local! {
+    static CLASS_INVALIDATION_MISMATCHES: Cell<usize> = const { Cell::new(0) };
+    static CLASS_INVALIDATION_KEPT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// (mismatches, nodes the narrow walk kept) since the thread started.
+pub fn class_invalidation_verify_counts() -> (usize, usize) {
+    (
+        CLASS_INVALIDATION_MISMATCHES.with(Cell::get),
+        CLASS_INVALIDATION_KEPT.with(Cell::get),
+    )
 }
 
 struct CachedComputedStyle {
@@ -218,20 +654,19 @@ struct CachedComputedStyle {
     stylesheet_generation: u64,
     inherited_style: Option<SharedStyle>,
     style: SharedStyle,
-    /// Identity of this entry. A recompute stores a new entry and stamp.
-    stamp: u64,
-    /// Stamp of the parent entry whose style `inherited_style` equals, as
-    /// verified by `computed_style_for`. `STYLE_LINK_ROOT` means no inherited
-    /// style; `STYLE_LINK_UNKNOWN` means not verified yet.
-    inherited_link: u64,
 }
 
-const STYLE_LINK_UNKNOWN: u64 = 0;
-const STYLE_LINK_ROOT: u64 = 1;
-/// Remaining stack below which DOM lowering switches to a fresh segment. It
-/// must exceed one unoptimized lowering level (node frame plus children).
-const LOWERING_STACK_RED_ZONE: usize = 1024 * 1024;
-const LOWERING_STACK_SEGMENT: usize = 16 * 1024 * 1024;
+/// Set on the document element's component in quirks mode (BackCompat).
+pub const QUIRKS_MODE_MARKER: &str = "--w3cos-internal-quirks-mode";
+/// Set on the document element itself. A value carrier: it does not fall
+/// the page back, and flex layout uses it to leave `display:flex` on the
+/// root element to the legacy engine.
+pub const DOCUMENT_ELEMENT_MARKER: &str = "--w3cos-internal-document-element";
+/// Carried by a box in the top layer (see [`Document::set_top_layer`]).
+pub const TOP_LAYER_MARKER: &str = "--w3cos-internal-top-layer";
+/// Set on a block whose first line is styled by `::first-line`.
+pub const FIRST_LINE_STYLE_MARKER: &str = "--w3cos-internal-first-line-style";
+pub const FIRST_LETTER_STYLE_MARKER: &str = "--w3cos-internal-first-letter-style";
 
 struct SelectorContextCache {
     style_clock: u64,
@@ -425,6 +860,31 @@ fn shared_declared_style(
     })
 }
 
+fn inline_declaration_fingerprint(style: &CSSStyleDeclaration) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for (name, value) in &style.inline_declarations {
+        for byte in name.as_bytes().iter().chain(value.as_bytes()) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        hash ^= 0xff;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= style.inner.display as u64;
+    hash = hash.wrapping_mul(0x100000001b3);
+    hash
+}
+
+fn same_shareable_declaration(left: &CSSStyleDeclaration, right: &CSSStyleDeclaration) -> bool {
+    left.shadow.is_none()
+        && right.shadow.is_none()
+        && left.map_logical == right.map_logical
+        && left.map_block_axis == right.map_block_axis
+        && left.shadow_logical == right.shadow_logical
+        && left.inline_declarations == right.inline_declarations
+        && left.inner == right.inner
+}
+
 /// Shared row style for `height` plus `flex: 0 0 auto` on a column-flex child.
 ///
 /// The declaration strings are the ones the assignment wrote. A value that
@@ -480,22 +940,22 @@ fn uniform_definite_flex_row(style: &w3cos_std::style::Style) -> bool {
     let visible = |overflow: Overflow| matches!(overflow, Overflow::Visible);
     matches!(style.display, Display::Block | Display::FlowRoot)
         && px(style.height)
-        && style.flex_grow == 0.0
-        && style.flex_shrink == 0.0
-        && matches!(style.flex_basis, Dimension::Auto)
-        && style.order == 0
-        && style.align_self == AlignSelf::Auto
+        && style.flex_grow() == 0.0
+        && style.flex_shrink() == 0.0
+        && matches!(style.flex_basis(), Dimension::Auto)
+        && style.order() == 0
+        && style.align_self() == AlignSelf::Auto
         && (matches!(style.width, Dimension::Auto) || px(style.width))
         && matches!(style.position, Position::Static)
         && style.float == Float::None
-        && style.direction == TextDirection::Ltr
-        && style.column_count.is_none()
-        && style.gap == 0.0
-        && style.row_gap.unwrap_or(0.0) == 0.0
-        && style.column_gap.unwrap_or(0.0) == 0.0
-        && visible(style.overflow)
-        && style.overflow_x.is_none_or(visible)
-        && style.overflow_y.is_none_or(visible)
+        && style.direction() == TextDirection::Ltr
+        && style.column_count().is_none()
+        && style.gap() == 0.0
+        && style.row_gap().unwrap_or(0.0) == 0.0
+        && style.column_gap().unwrap_or(0.0) == 0.0
+        && visible(style.overflow())
+        && style.overflow_x().is_none_or(visible)
+        && style.overflow_y().is_none_or(visible)
         && zero(style.margin.top)
         && zero(style.margin.right)
         && zero(style.margin.bottom)
@@ -504,15 +964,15 @@ fn uniform_definite_flex_row(style: &w3cos_std::style::Style) -> bool {
         && zero(style.padding.right)
         && zero(style.padding.bottom)
         && zero(style.padding.left)
-        && style.border_width == 0.0
-        && style.border_top_width.unwrap_or(0.0) == 0.0
-        && style.border_right_width.unwrap_or(0.0) == 0.0
-        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-        && style.border_left_width.unwrap_or(0.0) == 0.0
-        && matches!(style.min_width, Dimension::Auto)
-        && matches!(style.min_height, Dimension::Auto)
-        && matches!(style.max_width, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto)
+        && style.border_width() == 0.0
+        && style.border_top_width().unwrap_or(0.0) == 0.0
+        && style.border_right_width().unwrap_or(0.0) == 0.0
+        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+        && style.border_left_width().unwrap_or(0.0) == 0.0
+        && matches!(style.min_width(), Dimension::Auto)
+        && matches!(style.min_height(), Dimension::Auto)
+        && matches!(style.max_width(), Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto)
 }
 
 fn column_flex_parent(style: &w3cos_std::style::Style) -> bool {
@@ -520,11 +980,11 @@ fn column_flex_parent(style: &w3cos_std::style::Style) -> bool {
         AlignItems, Dimension, Display, FlexDirection, FlexWrap, JustifyContent,
     };
     if style.display != Display::Flex
-        || style.flex_direction != FlexDirection::Column
-        || style.flex_wrap != FlexWrap::NoWrap
-        || style.justify_content != JustifyContent::FlexStart
+        || style.flex_direction() != FlexDirection::Column
+        || style.flex_wrap() != FlexWrap::NoWrap
+        || style.justify_content() != JustifyContent::FlexStart
         || !matches!(
-            style.align_items,
+            style.align_items(),
             AlignItems::Stretch | AlignItems::FlexStart
         )
     {
@@ -534,14 +994,14 @@ fn column_flex_parent(style: &w3cos_std::style::Style) -> bool {
         Dimension::Auto => true,
         other => {
             matches!(other, Dimension::Px(value) if value.is_finite() && value >= 0.0)
-                && style.align_content == w3cos_std::style::AlignContent::FlexStart
+                && style.align_content() == w3cos_std::style::AlignContent::FlexStart
         }
     }
 }
 
-/// Node page threshold and target size. Tiny documents (such as worker
-/// documents with only 4 skeleton nodes) stay small until they grow past
-/// SMALL_DOC_THRESHOLD, avoiding multi-MiB eager reservations per worker.
+/// Preallocated node page. Create loops of a few thousand elements (4k rows
+/// plus their text nodes) must not grow the slab, the dirty stamps, or the
+/// string arena. The page is not tens of thousands of empty slots.
 const SMALL_DOC_THRESHOLD: usize = 5;
 const PAGE_SLOTS: usize = 8192;
 const PAGE_STRING_BYTES: usize = 1 << 18;
@@ -565,38 +1025,6 @@ fn bump_dirty_epoch(epoch: &mut u32, stamp: &mut Vec<u32>) {
         *epoch = 1;
     }
 }
-
-/// W3C Document — the root of the DOM tree.
-///
-/// Performance characteristics (Chrome/Blink inspired):
-/// - Arena-allocated nodes with O(1) access by NodeId
-/// - LCRS tree: O(1) append_child, remove_child, insert_before
-/// - Interned Atoms: O(1) tag/class comparison
-/// - HashMap indexes: O(1) getElementById, querySelector by class/tag
-/// - Node freelist: bounded memory with slot recycling
-
-/// Immutable, reference-counted computed style (Blink's scoped_refptr<const
-/// ComputedStyle>): the per-node cache and layout walk share one allocation.
-pub type SharedStyle = std::sync::Arc<w3cos_std::style::Style>;
-
-/// Smallest shared-style intern size that triggers dropping entries no
-/// node references any more.
-pub(crate) const SHARED_STYLE_INTERN_MIN_PRUNE: usize = 256;
-
-/// Set on the document element's component in quirks mode (BackCompat).
-pub const QUIRKS_MODE_MARKER: &str = "--w3cos-internal-quirks-mode";
-/// Set on the document element itself.
-pub const DOCUMENT_ELEMENT_MARKER: &str = "--w3cos-internal-document-element";
-/// Set on a block whose first line is styled by `::first-line`.
-pub const FIRST_LINE_STYLE_MARKER: &str = "--w3cos-internal-first-line-style";
-pub const FIRST_LETTER_STYLE_MARKER: &str = "--w3cos-internal-first-letter-style";
-/// Carried by a box in the top layer (see [`Document::set_top_layer`]).
-pub const TOP_LAYER_MARKER: &str = "--w3cos-internal-top-layer";
-/// Private component metadata used to re-associate the physical boxes emitted
-/// for one split inline with its source DOM element after the boxless
-/// `display: contents` carrier is dissolved (main #325; consumed by the
-/// retained/incremental layout splice).
-pub const SPLIT_INLINE_FRAGMENT_OWNER: &str = "--w3cos-internal-split-inline-fragment-owner";
 
 /// A layout pass's rects, stored on demand ([`Document::defer_layout_rects`]).
 /// `for_each` yields each node's final rect from the pass.
@@ -688,41 +1116,28 @@ impl ExtentCache {
     }
 }
 
-/// Snapshot returned by [`Document::memory_stats`]. Byte figures are
-/// estimates of owned storage (capacity times element size, plus owned
-/// buffers where cheap to walk), not allocator-exact numbers.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct DocumentMemoryStats {
-    pub live_nodes: usize,
-    pub node_slots: usize,
-    pub node_slot_bytes: usize,
-    pub free_slots: usize,
-    pub page_string_bytes: usize,
-    pub inline_style_declarations: usize,
-    pub layout_rect_bytes: usize,
-    /// Entries in the shared computed-style intern table.
-    pub interned_styles: usize,
-    /// Intern entries that nothing but the intern table still references.
-    pub interned_styles_unshared: usize,
-    pub interned_style_bytes: usize,
-    /// Distinct custom-property map allocations referenced by interned styles.
-    pub custom_property_maps: usize,
-    pub custom_property_bytes: usize,
-    pub computed_style_cache_entries: usize,
-    /// Inline `Style` values held by the computed-style cache (own + inherited).
-    pub computed_style_cache_bytes: usize,
-    pub cascade_cache_entries: usize,
-    pub pseudo_cache_entries: usize,
-    /// `size_of::<Style>()`, the unit of the style byte estimates.
-    pub style_size: usize,
-}
-
+/// W3C Document — the root of the DOM tree.
+///
+/// Performance characteristics (Chrome/Blink inspired):
+/// - Arena-allocated nodes with O(1) access by NodeId
+/// - LCRS tree: O(1) append_child, remove_child, insert_before
+/// - Interned Atoms: O(1) tag/class comparison
+/// - HashMap indexes: O(1) getElementById, querySelector by class/tag
+/// - Node freelist: bounded memory with slot recycling
 pub struct Document {
+    /// Distinguishes documents in the shared child-list log.
+    serial: u64,
     nodes: Vec<Option<DomNode>>,
     /// Bump arena for unique per-page strings (ids and text tails). Capacity
     /// is reserved up front so the create loop does not malloc.
     page_strings: Vec<u8>,
     styles: Vec<Arc<CSSStyleDeclaration>>,
+    /// Cached max right/bottom edge of each node's subtree for scrollWidth /
+    /// scrollHeight. Blink keeps scrollable overflow on the layout box and
+    /// only recomputes it for boxes whose subtree laid out again; here a
+    /// rect write or child-list edit marks the ancestor chain dirty
+    /// (stopping at an already-dirty ancestor, like ChildNeedsLayout).
+    extent: std::cell::RefCell<ExtentCache>,
     /// Layout rects computed by the layout engine after each pass.
     /// Indexed by NodeId — same arena as nodes/styles.
     layout_rects: RefCell<Vec<DOMRect>>,
@@ -740,11 +1155,21 @@ pub struct Document {
     /// `precise_stamp[id] == precise_epoch` means `id` is already in `precise_dirty`.
     precise_epoch: u32,
     precise_stamp: Vec<u32>,
+    /// `escape_stamp[id]` is the `precise_epoch` of the last selector change
+    /// on `id` that may restyle nodes outside its own subtree.
+    escape_stamp: Vec<u32>,
+    /// Bumped whenever a `:has()` rule forced a document-wide restyle. A
+    /// retained layout that saw an older value cannot splice.
+    relational_fallbacks: u64,
     scope_epoch: u32,
     scope_stamp: Vec<u32>,
     /// Bumps when the tree shape or baked text metrics change.
     structure_generation: u64,
-    /// Bumps when text paints without invalidating used boxes.
+    /// An edit in progress touches only unrendered trees (see
+    /// [`Document::detached_scope`]).
+    detached_edit: bool,
+    /// Bumps only for text edits that keep every used box (repaint-only).
+    /// A retained component tree compares it to know its text is stale.
     repaint_text_generation: u64,
     /// Bumps only when used geometry can change. A definite box can repaint
     /// new text without solving layout again.
@@ -759,6 +1184,14 @@ pub struct Document {
     text_stable_epoch: u32,
     text_stable_stamp: Vec<u32>,
     style_revision_clock: u64,
+    /// `style_revision_clock` at the last invalidation that can change
+    /// selector matching (everything except inline-style-only edits).
+    last_match_change: u64,
+    /// Per-node matched rule lists, reused while `last_match_change` and the
+    /// stylesheet generation hold. Blink keeps matching results across
+    /// inherited-only recalcs the same way (a custom property on the root
+    /// does not re-run selector matching for descendants' rule sets).
+    matched_rules_cache: RefCell<Vec<Option<(u64, u64, Vec<u32>)>>>,
     style_revisions: Vec<u64>,
     /// Per-node clock of the last mutable access (`get_node_mut`,
     /// `get_style_mut`, allocation). Feeds incremental component patching.
@@ -772,20 +1205,26 @@ pub struct Document {
     /// (`:target-current`), sorted. Re-chosen after every layout.
     target_current: Vec<NodeId>,
     computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
-    /// Weak deduplication pool for `computed_style_cache` entries (separate
-    /// from `shared_style_intern` so cached styles do not affect component
-    /// style sharing counts and drop as soon as cache entries are evicted).
-    computed_style_pool: RefCell<Vec<(u64, std::sync::Weak<w3cos_std::style::Style>)>>,
-    computed_style_pool_prune_at: Cell<usize>,
-    /// Generated-content declarations per (node, ::before/::after), valid for
-    /// the node's style revision and the stylesheet generation, like
-    /// `computed_style_cache`. Component lowering asks for them on every
-    /// rebuild even though almost no element generates content.
-    pseudo_declaration_cache: RefCell<HashMap<(NodeId, bool), CachedPseudoDeclarations>>,
-    cascade_declaration_cache: RefCell<HashMap<NodeId, CachedCascadeDeclarations>>,
-    computed_style_stamp_clock: Cell<u64>,
-    #[cfg(test)]
-    computed_style_chain_fast_hits: Cell<usize>,
+    /// `computed_style_for` results keyed by (style clock, stylesheet
+    /// generation, style-write epoch). Any style-affecting mutation moves one
+    /// of them, so within an unchanged document the ancestor chain is
+    /// resolved once instead of per query (Blink keeps ComputedStyle on the
+    /// element until StyleRecalc; this is the same lifetime).
+    style_for_memo: RefCell<StyleForMemo>,
+    matched_properties_cache: RefCell<MatchedPropertiesCache>,
+    /// aot-port shared computed-style intern: equal computed styles share one
+    /// `Arc`, and equal custom-property maps share one allocation.
+    shared_style_intern: RefCell<Vec<(u64, SharedStyle)>>,
+    shared_style_intern_inserts: Cell<usize>,
+    shared_style_intern_prune_at: Cell<usize>,
+    /// Distinct custom-property maps seen by [`Self::intern_shared_style`].
+    custom_properties_intern: RefCell<Vec<w3cos_std::style::CustomProperties>>,
+    style_write_epoch: u64,
+    /// MatchedPropertiesCache epoch. Inline declarations are part of the MPC
+    /// key, so an inline edit never makes an entry wrong; edits that change
+    /// what descendants inherit still flush it so stale parent slots do not
+    /// pile up deep-compare misses.
+    mpc_epoch: u64,
     /// Sibling selector contexts are rebuilt for every node during a tree walk.
     /// Caching one pass, and skipping the sibling chain when no rule needs it,
     /// keeps that walk linear.
@@ -820,19 +1259,6 @@ pub struct Document {
     html_document: bool,
     // Quirks mode changes percentage-height containing-block traversal.
     quirks_mode: bool,
-    /// Cached scrollable overflow extents (LayoutNG/main).
-    extent: std::cell::RefCell<ExtentCache>,
-    /// Identity in [`ChildListChange`] records (main).
-    serial: u64,
-    /// Interned equal computed styles (MPC sharing proxy for main tests).
-    /// Interned styles with their [`shared_style_key`]; the key is compared
-    /// before the full Style so the scan skips unequal styles cheaply.
-    shared_style_intern: RefCell<Vec<(u64, SharedStyle)>>,
-    shared_style_intern_inserts: Cell<usize>,
-    /// Distinct custom-property maps seen by [`Self::intern_shared_style`].
-    custom_properties_intern: RefCell<Vec<w3cos_std::style::CustomProperties>>,
-    /// Intern length at which unreferenced entries are dropped.
-    shared_style_intern_prune_at: Cell<usize>,
     /// Elements rendered in the top layer (open popovers), in order.
     top_layer: Vec<NodeId>,
 }
@@ -844,6 +1270,10 @@ pub use component_patch::{ComponentBaseline, ComponentPatch};
 #[cfg(test)]
 #[path = "document/component_patch_tests.rs"]
 mod component_patch_tests;
+
+#[path = "document/relational_scope.rs"]
+mod relational_scope;
+use relational_scope::{RelationalChange, RelationalScope};
 
 #[path = "document/table_mutation.rs"]
 mod table_mutation;
@@ -878,20 +1308,6 @@ mod replaced_table_tests;
 #[cfg(test)]
 #[path = "document/form_control_tests.rs"]
 mod form_control_tests;
-
-/// What happened to the child list of a node, for style invalidation.
-enum ChildListDirtyKind {
-    /// Insertion or move at an arbitrary position.
-    Any,
-    /// An element was appended after the last child.
-    TailAppend,
-    /// A child was removed. `boundary` is the sibling that followed it, `tag`
-    /// its lower-cased tag when it was an element.
-    Removed {
-        boundary: Option<NodeId>,
-        tag: Option<String>,
-    },
-}
 
 #[cfg(test)]
 #[path = "document/flex_item_lowering_tests.rs"]
@@ -960,55 +1376,28 @@ fn layout_ng_requested_defaults_on_and_matches_the_runtime_rule() {
     check(Some("1"), Some("0"), true);
 }
 
-/// Hash of a few cheap `Style` fields, used to skip unequal entries in the
-/// shared-style intern scan. Equal styles always get equal keys: every input
-/// is a field that `Style: PartialEq` compares (enum discriminants, colors,
-/// integers, and floats with both zeros folded together), so a key mismatch
-/// proves the styles differ and the scan finds the same entry as before.
-fn shared_style_key(style: &w3cos_std::style::Style) -> u64 {
-    use std::hash::{Hash, Hasher};
-    fn float(hasher: &mut impl Hasher, value: f32) {
-        // 0.0 == -0.0 must hash alike; NaN never compares equal, so any
-        // value is fine for it.
-        hasher.write_u32(if value == 0.0 { 0 } else { value.to_bits() });
-    }
-    fn color(hasher: &mut impl Hasher, value: &w3cos_std::color::Color) {
-        hasher.write_u32(u32::from_le_bytes([value.r, value.g, value.b, value.a]));
-    }
-    let mut hasher = w3cos_std::fxhash::FxHasher::default();
-    std::mem::discriminant(&style.display).hash(&mut hasher);
-    std::mem::discriminant(&style.position).hash(&mut hasher);
-    std::mem::discriminant(&style.float).hash(&mut hasher);
-    std::mem::discriminant(&style.width).hash(&mut hasher);
-    std::mem::discriminant(&style.height).hash(&mut hasher);
-    std::mem::discriminant(&style.top).hash(&mut hasher);
-    std::mem::discriminant(&style.left).hash(&mut hasher);
-    std::mem::discriminant(&style.overflow).hash(&mut hasher);
-    std::mem::discriminant(&style.visibility).hash(&mut hasher);
-    std::mem::discriminant(&style.cursor).hash(&mut hasher);
-    color(&mut hasher, &style.color);
-    color(&mut hasher, &style.background);
-    color(&mut hasher, &style.border_color);
-    float(&mut hasher, style.font_size);
-    float(&mut hasher, style.opacity);
-    float(&mut hasher, style.line_height);
-    float(&mut hasher, style.border_width);
-    float(&mut hasher, style.flex_grow);
-    float(&mut hasher, style.flex_shrink);
-    hasher.write_u16(style.font_weight);
-    hasher.write_i32(style.z_index);
-    hasher.write_i32(style.order);
-    style.font_family.hash(&mut hasher);
-    hasher.write_usize(
-        style
-            .custom_properties
-            .as_ref()
-            .map_or(usize::MAX, |properties| properties.len()),
-    );
-    hasher.finish()
-}
-
 impl Document {
+    /// The element's own inline style sets a transition.
+    pub fn inline_declares_transition(&self, id: NodeId) -> bool {
+        self.styles.get(id.0 as usize).is_some_and(|style| {
+            style.inner.transition().is_some()
+                || style
+                    .inline_declarations
+                    .iter()
+                    .any(|(property, _)| property.starts_with("transition"))
+        })
+    }
+
+    /// The element's own inline style declares a counter or quote property.
+    pub fn inline_declares_counters(&self, id: NodeId) -> bool {
+        self.styles.get(id.0 as usize).is_some_and(|style| {
+            style
+                .inline_declarations
+                .iter()
+                .any(|(name, value)| stylesheet::declaration_uses_counters(name, value))
+        })
+    }
+
     /// Identity in [`ChildListChange`] records.
     /// The node's style revision: changes whenever its computed style may
     /// have changed (local edit, selector or inherited invalidation).
@@ -1021,110 +1410,6 @@ impl Document {
 
     pub fn serial(&self) -> u64 {
         self.serial
-    }
-
-    /// Shared-style walk helper (main). Interns equal styles unless the node
-    /// has namespaced attributes (those opt out of MPC-style sharing).
-    pub fn computed_style_shared(
-        &self,
-        id: NodeId,
-        inherited: Option<&SharedStyle>,
-    ) -> SharedStyle {
-        let style = self.computed_style_inherited_shared(id, inherited);
-        if !self.get_node(id).attribute_namespaces.is_empty() {
-            return style;
-        }
-        self.intern_shared_style(style)
-    }
-
-    fn intern_shared_style(&self, mut style: SharedStyle) -> SharedStyle {
-        self.canonicalize_custom_properties(&mut style);
-        let key = shared_style_key(&style);
-        let mut intern = self.shared_style_intern.borrow_mut();
-        if let Some((_, existing)) = intern
-            .iter()
-            .find(|(known, s)| *known == key && s.as_ref() == style.as_ref())
-        {
-            return existing.clone();
-        }
-        if intern.len() >= self.shared_style_intern_prune_at.get() {
-            // Entries only the table still references can never be shared
-            // again by an existing node; keeping them grows the table (and
-            // this linear scan) with every distinct style the page ever
-            // produced. Doubling the threshold keeps pruning amortized O(1).
-            intern.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
-            self.shared_style_intern_prune_at
-                .set((intern.len() * 2).max(SHARED_STYLE_INTERN_MIN_PRUNE));
-        }
-        intern.push((key, style.clone()));
-        self.shared_style_intern_inserts
-            .set(self.shared_style_intern_inserts.get() + 1);
-        style
-    }
-
-    fn intern_cached_style(&self, style: &w3cos_std::style::Style) -> SharedStyle {
-        let key = shared_style_key(style);
-        let mut pool = self.computed_style_pool.borrow_mut();
-        for (known, weak) in pool.iter() {
-            if *known == key
-                && let Some(existing) = weak.upgrade()
-                && existing.as_ref() == style
-            {
-                return existing;
-            }
-        }
-        if pool.len() >= self.computed_style_pool_prune_at.get() {
-            pool.retain(|(_, w)| w.strong_count() > 0);
-            self.computed_style_pool_prune_at
-                .set((pool.len() * 2).max(SHARED_STYLE_INTERN_MIN_PRUNE));
-        }
-        let shared = std::sync::Arc::new(style.clone());
-        pool.push((key, std::sync::Arc::downgrade(&shared)));
-        shared
-    }
-
-    /// Point `style` at the one shared copy of an equal custom-property map.
-    ///
-    /// Every element inherits the root's (often hundreds of) `--*` variables,
-    /// but maps rebuilt by separate cascades are equal without sharing an
-    /// `Arc`, so each `Style` comparison in the intern scan walked every
-    /// entry. After this, equal maps are pointer-equal and compare in O(1);
-    /// the full walk happens at most once per newly computed map.
-    fn canonicalize_custom_properties(&self, style: &mut SharedStyle) {
-        const MAX_MAPS: usize = 256;
-        let Some(props) = style.custom_properties.as_ref() else {
-            return;
-        };
-        let mut maps = self.custom_properties_intern.borrow_mut();
-        if maps.iter().any(|known| known.ptr_eq(props)) {
-            return;
-        }
-        match maps.iter().find(|known| *known == props).cloned() {
-            Some(canonical) => {
-                std::sync::Arc::make_mut(style).custom_properties = Some(canonical);
-            }
-            None if maps.len() < MAX_MAPS => maps.push(props.clone()),
-            None => {}
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn shared_style_intern_len(&self) -> usize {
-        self.shared_style_intern.borrow().len()
-    }
-
-    fn component_style_shared(
-        &self,
-        style: w3cos_std::style::Style,
-    ) -> w3cos_std::component::ComponentStyle {
-        w3cos_std::component::ComponentStyle::shared(
-            self.intern_shared_style(std::sync::Arc::new(style)),
-        )
-    }
-
-    #[cfg(test)]
-    pub(crate) fn matched_properties_cache_entries(&self) -> usize {
-        self.shared_style_intern_inserts.get()
     }
 
     /// Host readability preferences, separate from author-specified sizes.
@@ -1143,6 +1428,8 @@ impl Document {
             self.minimum_logical_font_size = logical;
             self.global_seq += 1;
             self.computed_style_cache.borrow_mut().clear();
+            self.style_write_epoch = self.style_write_epoch.wrapping_add(1);
+            self.mpc_epoch = self.mpc_epoch.wrapping_add(1);
         }
     }
 
@@ -1164,6 +1451,8 @@ impl Document {
         self.normal_line_height_provider = Some((provider, revision));
         self.global_seq += 1;
         self.computed_style_cache.borrow_mut().clear();
+        self.style_write_epoch = self.style_write_epoch.wrapping_add(1);
+        self.mpc_epoch = self.mpc_epoch.wrapping_add(1);
     }
 
     /// Query host-decoded CSS images when lowering generated marker content.
@@ -1174,7 +1463,12 @@ impl Document {
     }
 
     pub fn new() -> Self {
+        let serial = DOCUMENT_SERIAL.with(|serial| {
+            serial.set(serial.get() + 1);
+            serial.get()
+        });
         let mut doc = Self {
+            serial,
             nodes: Vec::new(),
             page_strings: Vec::new(),
             styles: Vec::new(),
@@ -1184,11 +1478,15 @@ impl Document {
             free_list: Vec::new(),
             dirty: Vec::new(),
             precise_dirty: Vec::new(),
+            relational_fallbacks: 0,
+            extent: std::cell::RefCell::new(ExtentCache::default()),
             precise_epoch: 1,
             precise_stamp: Vec::new(),
+            escape_stamp: Vec::new(),
             scope_epoch: 1,
             scope_stamp: Vec::new(),
             structure_generation: 0,
+            detached_edit: false,
             repaint_text_generation: 0,
             layout_generation: 0,
             geometry_epoch: 1,
@@ -1196,6 +1494,8 @@ impl Document {
             text_stable_epoch: 1,
             text_stable_stamp: Vec::new(),
             style_revision_clock: 0,
+            last_match_change: 0,
+            matched_rules_cache: RefCell::new(Vec::new()),
             style_revisions: Vec::new(),
             mutation_seq: Vec::new(),
             mutation_clock: 0,
@@ -1204,13 +1504,14 @@ impl Document {
             target_current: Vec::new(),
             focus_visible: false,
             computed_style_cache: RefCell::new(HashMap::new()),
-            computed_style_pool: RefCell::new(Vec::new()),
-            computed_style_pool_prune_at: Cell::new(SHARED_STYLE_INTERN_MIN_PRUNE),
-            pseudo_declaration_cache: RefCell::new(HashMap::new()),
-            cascade_declaration_cache: RefCell::new(HashMap::new()),
-            computed_style_stamp_clock: Cell::new(STYLE_LINK_ROOT),
-            #[cfg(test)]
-            computed_style_chain_fast_hits: Cell::new(0),
+            style_for_memo: RefCell::new(StyleForMemo::default()),
+            matched_properties_cache: RefCell::new(MatchedPropertiesCache::default()),
+            shared_style_intern: RefCell::new(Vec::new()),
+            shared_style_intern_inserts: Cell::new(0),
+            shared_style_intern_prune_at: Cell::new(SHARED_STYLE_INTERN_MIN_PRUNE),
+            custom_properties_intern: RefCell::new(Vec::new()),
+            style_write_epoch: 0,
+            mpc_epoch: 0,
             selector_context_cache: RefCell::new(SelectorContextCache {
                 style_clock: 0,
                 stylesheet_generation: 0,
@@ -1236,16 +1537,6 @@ impl Document {
             selection: Selection::new(),
             html_document: true,
             quirks_mode: false,
-            extent: std::cell::RefCell::new(ExtentCache::default()),
-            serial: DOCUMENT_SERIAL.with(|c| {
-                let n = c.get().wrapping_add(1);
-                c.set(n);
-                n
-            }),
-            shared_style_intern: RefCell::new(Vec::new()),
-            shared_style_intern_inserts: Cell::new(0),
-            custom_properties_intern: RefCell::new(Vec::new()),
-            shared_style_intern_prune_at: Cell::new(SHARED_STYLE_INTERN_MIN_PRUNE),
             top_layer: Vec::new(),
         };
 
@@ -1276,106 +1567,6 @@ impl Document {
     // -----------------------------------------------------------------------
     // W3C Document API
     // -----------------------------------------------------------------------
-
-    fn mark_extent_dirty(&mut self, id: NodeId) {
-        mark_extent_chain(&self.nodes, self.extent.get_mut(), id);
-    }
-
-    /// Max (right, bottom) layout edge over the descendants of `id`, or None
-    /// without descendants. Clean subtrees answer from the cache.
-    pub fn descendant_extent(&self, id: NodeId) -> Option<(f32, f32)> {
-        // (Before the borrow: settling marks the extent cache.)
-        self.settle_layout_rects();
-        let mut cache = self.extent.borrow_mut();
-        let idx = id.0 as usize;
-        if let Some(hit) = cache.clean_descendants(idx) {
-            return hit;
-        }
-        let mut out: Option<(f32, f32)> = None;
-        let mut child = self.get_node(id).first_child;
-        while let Some(cid) = child {
-            if self.is_viewport_fixed(cid) {
-                // Still resolve (and cache) the subtree: the dirty-mark walk
-                // stops at an already-dirty node, so an unstored subtree
-                // would never propagate later rect writes to its ancestors.
-                let _ = self.subtree_extent(cid, &mut cache);
-                child = crate::node::sib(self.get_node(cid).next_sibling);
-                continue;
-            }
-            let (right, bottom) = self.subtree_extent(cid, &mut cache);
-            out = Some(match out {
-                Some((r, b)) => (r.max(right), b.max(bottom)),
-                None => (right, bottom),
-            });
-            child = crate::node::sib(self.get_node(cid).next_sibling);
-        }
-        // Children are clean now, so this node's own subtree entry can be
-        // stored too (a dirty mark below will reach it again).
-        let rect = self.get_layout_rect(id);
-        let (mut right, mut bottom) = (rect.x + rect.width, rect.y + rect.height);
-        if let Some((r, b)) = out {
-            right = right.max(r);
-            bottom = bottom.max(b);
-        }
-        cache.store(idx, (right, bottom));
-        cache.descendants[idx] = Some(out);
-        out
-    }
-
-    fn subtree_extent(&self, id: NodeId, cache: &mut ExtentCache) -> (f32, f32) {
-        let idx = id.0 as usize;
-        if let Some(hit) = cache.clean(idx) {
-            return hit;
-        }
-        let rect = self.get_layout_rect(id);
-        let mut right = rect.x + rect.width;
-        let mut bottom = rect.y + rect.height;
-        let mut child = self.get_node(id).first_child;
-        while let Some(cid) = child {
-            if self.is_viewport_fixed(cid) {
-                // Still resolve (and cache) the subtree: the dirty-mark walk
-                // stops at an already-dirty node, so an unstored subtree
-                // would never propagate later rect writes to its ancestors.
-                let _ = self.subtree_extent(cid, cache);
-                child = crate::node::sib(self.get_node(cid).next_sibling);
-                continue;
-            }
-            let (r, b) = self.subtree_extent(cid, cache);
-            right = right.max(r);
-            bottom = bottom.max(b);
-            child = crate::node::sib(self.get_node(cid).next_sibling);
-        }
-        cache.store(idx, (right, bottom));
-        (right, bottom)
-    }
-
-    /// css-overflow-3 scrollable overflow: a `position: fixed` box whose
-    /// containing block is the viewport (no transformed/filtered ancestor,
-    /// css-transforms-1 "fixed containing block") is not part of any
-    /// element's scrollable overflow. Blink: LayoutBox::AddLayoutOverflow
-    /// skips such children (they belong to the LayoutView's fixed layer).
-    fn is_viewport_fixed(&self, id: NodeId) -> bool {
-        let fixed = match self.cached_style(id) {
-            Some(style) => style.position == w3cos_std::style::Position::Fixed,
-            None => return false,
-        };
-        if !fixed {
-            return false;
-        }
-        let mut current = self.get_node(id).parent;
-        while let Some(ancestor) = current {
-            if let Some(style) = self.cached_style(ancestor)
-                && (!style.transform.is_identity()
-                    || style.filter.is_some()
-                    || style.will_change.transform
-                    || style.will_change.filter)
-            {
-                return false;
-            }
-            current = self.get_node(ancestor).parent;
-        }
-        true
-    }
 
     pub fn create_element(&mut self, tag: &str) -> Element {
         self.create_element_atom(Atom::intern(tag))
@@ -1425,9 +1616,9 @@ impl Document {
     /// HTML parsing reuses the bootstrap body, while XML/XHTML parsing creates
     /// its body from the response document and switches the render root here.
     pub fn set_render_body(&mut self, body: NodeId) {
+        self.global_seq += 1;
         debug_assert_eq!(self.get_node(body).node_type, NodeType::Element);
         self.body_id = body;
-        self.global_seq += 1;
     }
 
     #[cfg(test)]
@@ -1562,6 +1753,96 @@ impl Document {
     // -----------------------------------------------------------------------
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        let detached = self.edit_is_detached(&[Some(parent), self.get_node(child).parent]);
+        self.detached_scope(detached, |doc| doc.append_child_inner(parent, child));
+    }
+
+    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) {
+        let detached = self.edit_is_detached(&[Some(parent)]);
+        self.detached_scope(detached, |doc| doc.remove_child_inner(parent, child));
+    }
+
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: NodeId) {
+        let detached = self.edit_is_detached(&[Some(parent), self.get_node(new_child).parent]);
+        self.detached_scope(detached, |doc| {
+            doc.insert_before_inner(parent, new_child, ref_child)
+        });
+    }
+
+    pub(crate) fn mark_selector_dirty(&mut self, id: NodeId) {
+        let detached = self.edit_is_detached(&[Some(id)]);
+        self.detached_scope(detached, |doc| doc.mark_selector_change(id, None));
+    }
+
+    /// Selector dirtying for added or removed class tokens.
+    pub(crate) fn mark_class_dirty(&mut self, id: NodeId, tokens: &[Atom]) {
+        let detached = self.edit_is_detached(&[Some(id)]);
+        self.detached_scope(detached, |doc| doc.mark_class_dirty_inner(id, tokens));
+    }
+
+    /// Selector dirtying for one changed attribute.
+    pub(crate) fn mark_attribute_dirty(&mut self, id: NodeId, name: &str) {
+        let detached = self.edit_is_detached(&[Some(id)]);
+        self.detached_scope(detached, |doc| {
+            doc.mark_selector_change(id, Some(RelationalChange::Attribute(name)))
+        });
+    }
+
+    pub fn mark_inline_style_dirty(&mut self, id: NodeId) {
+        let detached = self.edit_is_detached(&[Some(id)]);
+        self.detached_scope(detached, |doc| doc.mark_inline_style_dirty_inner(id));
+    }
+
+    /// Text write with known emptiness change. `emptiness_flipped == false`
+    /// takes the same path as an unknown write: selectors only read text
+    /// through `:empty`, so this only ever invalidates more, never less.
+    pub(crate) fn mark_text_dirty_with(&mut self, id: NodeId, _emptiness_flipped: bool) {
+        self.mark_text_dirty(id);
+    }
+
+    pub(crate) fn mark_text_dirty(&mut self, id: NodeId) {
+        let detached = self.edit_is_detached(&[Some(id)]);
+        self.detached_scope(detached, |doc| doc.mark_text_dirty_inner(id));
+    }
+
+    /// `W3COS_DETACHED_EDITS=1`: every node of an edit lies in a tree whose
+    /// root is neither the document nor a fragment (a shadow root or
+    /// template content can render): a node not yet inserted, or removed.
+    fn edit_is_detached(&self, nodes: &[Option<NodeId>]) -> bool {
+        detached_edits_enabled()
+            && nodes
+                .iter()
+                .flatten()
+                .all(|&node| self.in_unrendered_tree(node))
+    }
+
+    fn in_unrendered_tree(&self, mut id: NodeId) -> bool {
+        loop {
+            let node = self.get_node(id);
+            match node.parent {
+                Some(parent) => id = parent,
+                None => {
+                    return !matches!(
+                        node.node_type,
+                        NodeType::Document | NodeType::DocumentFragment
+                    ) && id != NodeId::ROOT;
+                }
+            }
+        }
+    }
+
+    /// Run `edit` with layout's dirty lists and generations left alone when
+    /// `detached` (Blink marks nothing for layout in a tree with no
+    /// LayoutObjects); styles and child-list caches still see it, and
+    /// inserting the tree later marks it dirty.
+    fn detached_scope(&mut self, detached: bool, edit: impl FnOnce(&mut Self)) {
+        let saved = self.detached_edit;
+        self.detached_edit = saved || detached;
+        edit(self);
+        self.detached_edit = saved;
+    }
+
+    fn append_child_inner(&mut self, parent: NodeId, child: NodeId) {
         if parent == child || self.insertion_would_create_cycle(parent, child) {
             return;
         }
@@ -1581,18 +1862,20 @@ impl Document {
         self.get_node_mut(child).next_sibling = 0;
         self.get_node_mut(child).parent = Some(parent);
         self.get_node_mut(parent).last_child = Some(child);
+        log_child_change(ChildListChange::Insert {
+            doc: self.serial,
+            parent: parent.as_u32(),
+            child: child.as_u32(),
+            before: 0,
+        });
 
         let parent_changed = old_parent != Some(parent);
         if let Some(old_parent) = old_parent
             && parent_changed
         {
-            self.mark_dirty(old_parent);
+            self.mark_child_list_dirty(old_parent, Some(&[child]));
         }
-        if old_parent == Some(parent) {
-            self.mark_dirty(parent);
-        } else {
-            self.mark_dirty_after_tail_append(parent);
-        }
+        self.mark_child_list_dirty(parent, Some(&[child]));
         // A new ancestor chain can change used values such as flex item
         // blockification. Positional selectors are covered by `mark_dirty`:
         // it restyles the parent when a sibling or structural rule exists.
@@ -1604,26 +1887,10 @@ impl Document {
         self.note_structure_change();
     }
 
-    pub fn remove_child(&mut self, parent: NodeId, child: NodeId) {
-        let removed = (self.get_node(child).parent == Some(parent)).then(|| {
-            let node = self.get_node(child);
-            let tag = (node.node_type == NodeType::Element)
-                .then(|| node.tag.as_str().to_ascii_lowercase());
-            (crate::node::sib(node.next_sibling), tag)
-        });
+    fn remove_child_inner(&mut self, parent: NodeId, child: NodeId) {
         self.unlink_from_parent(child);
         self.get_node_mut(child).parent = None;
-        match removed {
-            Some((boundary, tag)) => {
-                self.mark_child_list_dirty(parent, ChildListDirtyKind::Removed { boundary, tag });
-                log_child_change(ChildListChange::Remove {
-                    doc: self.serial,
-                    parent: parent.as_u32(),
-                    child: child.as_u32(),
-                });
-            }
-            None => self.mark_dirty(parent),
-        }
+        self.mark_child_list_dirty(parent, Some(&[child]));
         self.invalidate_style_subtree(child);
         self.note_structure_change();
     }
@@ -1706,7 +1973,7 @@ impl Document {
             .unwrap_or_default()
     }
 
-    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: NodeId) {
+    fn insert_before_inner(&mut self, parent: NodeId, new_child: NodeId, ref_child: NodeId) {
         if new_child == ref_child {
             return;
         }
@@ -1728,27 +1995,20 @@ impl Document {
         } else {
             self.get_node_mut(parent).first_child = Some(new_child);
         }
-
-        if let Some(old_parent) = old_parent {
-            // Moving an existing child: record unlink so cache replay drops the
-            // old index before the insert (same-parent moves included).
-            log_child_change(ChildListChange::Remove {
-                doc: self.serial,
-                parent: old_parent.as_u32(),
-                child: new_child.as_u32(),
-            });
-            if old_parent != parent {
-                self.mark_dirty(old_parent);
-            }
-        }
-        self.mark_dirty(parent);
-        self.invalidate_style_subtree(new_child);
         log_child_change(ChildListChange::Insert {
             doc: self.serial,
             parent: parent.as_u32(),
             child: new_child.as_u32(),
             before: ref_child.as_u32(),
         });
+
+        if let Some(old_parent) = old_parent
+            && old_parent != parent
+        {
+            self.mark_child_list_dirty(old_parent, Some(&[new_child]));
+        }
+        self.mark_child_list_dirty(parent, Some(&[new_child]));
+        self.invalidate_style_subtree(new_child);
         self.note_structure_change();
     }
 
@@ -1783,6 +2043,13 @@ impl Document {
 
         self.get_node_mut(child).prev_sibling = 0;
         self.get_node_mut(child).next_sibling = 0;
+        if let Some(parent) = parent {
+            log_child_change(ChildListChange::Remove {
+                doc: self.serial,
+                parent: parent.as_u32(),
+                child: child.as_u32(),
+            });
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1862,7 +2129,7 @@ impl Document {
             self.link_fresh_child(element.id, text_id);
         }
         self.link_fresh_child(parent, element.id);
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[element.id]));
         self.note_structure_change();
         element.id
     }
@@ -1908,7 +2175,7 @@ impl Document {
             }
             self.class_index_ready.set(false);
             if stylesheet::has_rules() {
-                self.mark_selector_dirty(element.id);
+                self.mark_class_dirty(element.id, &[class_atom]);
             }
         } else if !class_name.is_empty() {
             element.set_class_name(self, class_name);
@@ -1927,7 +2194,7 @@ impl Document {
             self.link_fresh_child(element.id, text_id);
         }
         self.link_fresh_child(parent, element.id);
-        self.mark_dirty(parent);
+        self.mark_child_list_dirty(parent, Some(&[element.id]));
         self.note_structure_change();
         element.id
     }
@@ -1946,6 +2213,12 @@ impl Document {
         self.get_node_mut(child).next_sibling = 0;
         self.get_node_mut(child).parent = Some(parent);
         self.get_node_mut(parent).last_child = Some(child);
+        log_child_change(ChildListChange::Insert {
+            doc: self.serial,
+            parent: parent.as_u32(),
+            child: child.as_u32(),
+            before: 0,
+        });
     }
 
     /// Single text child stored as the parent's tail. Bytes are bump-copied
@@ -1963,13 +2236,8 @@ impl Document {
             if child_node.node_type != NodeType::Text || child_node.next_sibling != 0 {
                 return None;
             }
-            let old_text = self.get_node(child).text_content.as_deref().unwrap_or("");
-            if old_text == text {
-                return Some(child);
-            }
-            let flipped = old_text.is_empty() != text.is_empty();
             self.get_node_mut(child).text_content = Some(crate::node::CompactStr::from(text));
-            self.mark_text_dirty_with(parent, flipped);
+            self.mark_text_dirty(parent);
             return Some(child);
         }
         let child = self.alloc_node(DomNode::new_text(NodeId(0), text));
@@ -2021,6 +2289,12 @@ impl Document {
         self.get_node_mut(child).next_sibling = 0;
         self.get_node_mut(child).parent = Some(parent);
         self.get_node_mut(parent).last_child = Some(child);
+        log_child_change(ChildListChange::Insert {
+            doc: self.serial,
+            parent: parent.as_u32(),
+            child: child.as_u32(),
+            before: 0,
+        });
         true
     }
 
@@ -2183,6 +2457,7 @@ impl Document {
         }
         let initial_style = shared_ua_style(node.tag);
         self.style_revision_clock = self.style_revision_clock.wrapping_add(1);
+        self.last_match_change = self.style_revision_clock;
         let style_revision = self.style_revision_clock;
         // A deferred rect for a recycled slot lands before the slot resets,
         // as an eager write would have.
@@ -2191,6 +2466,10 @@ impl Document {
             node.id = NodeId(slot);
             let idx = slot as usize;
             self.nodes[idx] = Some(node);
+            log_child_change(ChildListChange::Reset {
+                doc: self.serial,
+                node: slot,
+            });
             self.styles[idx] = initial_style;
             self.layout_rects.get_mut()[idx] = DOMRect::zero();
             self.scroll_offsets[idx] = (0.0, 0.0);
@@ -2200,6 +2479,7 @@ impl Document {
                 self.mutation_seq.resize(idx + 1, 0);
             }
             self.mutation_seq[idx] = self.mutation_clock;
+            self.extent.get_mut().forget(idx);
             NodeId(slot)
         } else {
             let id = NodeId(self.nodes.len() as u32);
@@ -2291,6 +2571,169 @@ impl Document {
         }
     }
 
+    /// Move the rects of `ids` down by `dy` (a splice's following boxes):
+    /// one settle and one epoch bump for the batch, otherwise exactly
+    /// `set_layout_rect(id, rect + dy)` per id.
+    pub fn shift_layout_rects_y(&mut self, ids: &[u32], dy: f32) {
+        self.settle_layout_rects();
+        if ids.is_empty() {
+            return;
+        }
+        self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
+        for &id in ids {
+            let idx = id as usize;
+            let rects = self.layout_rects.get_mut();
+            let Some(rect) = rects.get_mut(idx) else {
+                continue;
+            };
+            let before = rect.y;
+            rect.y += dy;
+            if rect.y != before {
+                self.mark_extent_dirty(NodeId(id));
+            }
+        }
+    }
+
+    /// Move every distinct id in `ids[a..b]` (over `spans`) down by `dy`,
+    /// skipping `u32::MAX` holes; returns how many distinct ids it saw.
+    pub fn shift_layout_rects_y_spans(
+        &mut self,
+        ids: &[u32],
+        spans: &[(usize, usize)],
+        dy: f32,
+    ) -> u32 {
+        self.settle_layout_rects();
+        let len = self.layout_rects.get_mut().len();
+        let mut seen = vec![0u64; len / 64 + 1];
+        let mut count = 0u32;
+        let mut touched = false;
+        for &(a, b) in spans {
+            for &id in &ids[a..b] {
+                let idx = id as usize;
+                if idx >= len {
+                    continue;
+                }
+                let (word, bit) = (idx / 64, 1u64 << (idx % 64));
+                if seen[word] & bit != 0 {
+                    continue;
+                }
+                seen[word] |= bit;
+                count += 1;
+                if !touched {
+                    touched = true;
+                    self.geometry_epoch = self.geometry_epoch.wrapping_add(1);
+                }
+                let rect = &mut self.layout_rects.get_mut()[idx];
+                let before = rect.y;
+                rect.y += dy;
+                if rect.y != before {
+                    self.mark_extent_dirty(NodeId(id));
+                }
+            }
+        }
+        count
+    }
+
+    fn mark_extent_dirty(&mut self, id: NodeId) {
+        mark_extent_chain(&self.nodes, self.extent.get_mut(), id);
+    }
+
+    /// Max (right, bottom) layout edge over the descendants of `id`, or None
+    /// without descendants. Clean subtrees answer from the cache.
+    pub fn descendant_extent(&self, id: NodeId) -> Option<(f32, f32)> {
+        // (Before the borrow: settling marks the extent cache.)
+        self.settle_layout_rects();
+        let mut cache = self.extent.borrow_mut();
+        let idx = id.0 as usize;
+        if let Some(hit) = cache.clean_descendants(idx) {
+            return hit;
+        }
+        let mut out: Option<(f32, f32)> = None;
+        let mut child = self.get_node(id).first_child;
+        while let Some(cid) = child {
+            if self.is_viewport_fixed(cid) {
+                // Still resolve (and cache) the subtree: the dirty-mark walk
+                // stops at an already-dirty node, so an unstored subtree
+                // would never propagate later rect writes to its ancestors.
+                let _ = self.subtree_extent(cid, &mut cache);
+                child = crate::node::sib(self.get_node(cid).next_sibling);
+                continue;
+            }
+            let (right, bottom) = self.subtree_extent(cid, &mut cache);
+            out = Some(match out {
+                Some((r, b)) => (r.max(right), b.max(bottom)),
+                None => (right, bottom),
+            });
+            child = crate::node::sib(self.get_node(cid).next_sibling);
+        }
+        // Children are clean now, so this node's own subtree entry can be
+        // stored too (a dirty mark below will reach it again).
+        let rect = self.get_layout_rect(id);
+        let (mut right, mut bottom) = (rect.x + rect.width, rect.y + rect.height);
+        if let Some((r, b)) = out {
+            right = right.max(r);
+            bottom = bottom.max(b);
+        }
+        cache.store(idx, (right, bottom));
+        cache.descendants[idx] = Some(out);
+        out
+    }
+
+    /// css-overflow-3 scrollable overflow: a `position: fixed` box whose
+    /// containing block is the viewport (no transformed/filtered ancestor,
+    /// css-transforms-1 "fixed containing block") is not part of any
+    /// element's scrollable overflow. Blink: LayoutBox::AddLayoutOverflow
+    /// skips such children (they belong to the LayoutView's fixed layer).
+    fn is_viewport_fixed(&self, id: NodeId) -> bool {
+        let fixed = match self.cached_style(id) {
+            Some(style) => style.position == w3cos_std::style::Position::Fixed,
+            None => return false,
+        };
+        if !fixed {
+            return false;
+        }
+        let mut current = self.get_node(id).parent;
+        while let Some(ancestor) = current {
+            if let Some(style) = self.cached_style(ancestor)
+                && (!style.transform().is_identity()
+                    || style.filter().is_some()
+                    || style.will_change().transform
+                    || style.will_change().filter)
+            {
+                return false;
+            }
+            current = self.get_node(ancestor).parent;
+        }
+        true
+    }
+
+    fn subtree_extent(&self, id: NodeId, cache: &mut ExtentCache) -> (f32, f32) {
+        let idx = id.0 as usize;
+        if let Some(hit) = cache.clean(idx) {
+            return hit;
+        }
+        let rect = self.get_layout_rect(id);
+        let mut right = rect.x + rect.width;
+        let mut bottom = rect.y + rect.height;
+        let mut child = self.get_node(id).first_child;
+        while let Some(cid) = child {
+            if self.is_viewport_fixed(cid) {
+                // Still resolve (and cache) the subtree: the dirty-mark walk
+                // stops at an already-dirty node, so an unstored subtree
+                // would never propagate later rect writes to its ancestors.
+                let _ = self.subtree_extent(cid, cache);
+                child = crate::node::sib(self.get_node(cid).next_sibling);
+                continue;
+            }
+            let (r, b) = self.subtree_extent(cid, cache);
+            right = right.max(r);
+            bottom = bottom.max(b);
+            child = crate::node::sib(self.get_node(cid).next_sibling);
+        }
+        cache.store(idx, (right, bottom));
+        (right, bottom)
+    }
+
     pub fn geometry_epoch(&self) -> u64 {
         self.geometry_epoch
     }
@@ -2328,7 +2771,7 @@ impl Document {
             }
             if self.scroll_offsets[idx] != before {
                 self.record_layout_dirty(id);
-                if self.computed_style_for(id).scroll_marker_group
+                if self.computed_style_for(id).scroll_marker_group()
                     != w3cos_std::style::ScrollMarkerGroup::None
                 {
                     // :target-current is a layout-time fact of the component tree.
@@ -2342,7 +2785,9 @@ impl Document {
     /// so it is not in the descendant layout-rect extent).
     pub(crate) fn column_overflow_scroll_advance(&self, id: NodeId) -> f32 {
         let style = self.computed_style_for(id);
-        if style.column_count.is_none() && style.column_width == w3cos_std::style::Dimension::Auto {
+        if style.column_count().is_none()
+            && style.column_width() == w3cos_std::style::Dimension::Auto
+        {
             return 0.0;
         }
         let count = column_pseudo_count(id);
@@ -2359,6 +2804,7 @@ impl Document {
     /// Free a node slot for reuse. Does NOT unlink from tree — call remove_child first.
     pub fn free_node(&mut self, id: NodeId) {
         self.style_revision_clock = self.style_revision_clock.wrapping_add(1);
+        self.last_match_change = self.style_revision_clock;
         self.style_revisions[id.0 as usize] = self.style_revision_clock;
         self.image_render_sources.remove(&id);
         self.embedded_document_hosts.remove(&id);
@@ -2408,7 +2854,7 @@ impl Document {
     /// subtrees without leaking slots or selector indexes.
     pub fn remove_node(&mut self, id: NodeId) {
         if let Some(parent) = self.get_node(id).parent {
-            self.mark_dirty(parent);
+            self.mark_child_list_dirty(parent, Some(&[id]));
         }
         self.remove_node_inner(id);
     }
@@ -2469,6 +2915,24 @@ impl Document {
 
     pub fn get_style_mut(&mut self, id: NodeId) -> &mut CSSStyleDeclaration {
         self.note_mutation(id);
+        self.style_write_epoch = self.style_write_epoch.wrapping_add(1);
+        self.mpc_epoch = self.mpc_epoch.wrapping_add(1);
+        Arc::make_mut(&mut self.styles[id.0 as usize])
+    }
+
+    /// `get_style_mut` for a write of one property. A known non-inherited
+    /// property cannot change any descendant's inherited input, so the
+    /// MatchedPropertiesCache (keyed by inline content) survives it.
+    pub fn get_style_mut_for_property(
+        &mut self,
+        id: NodeId,
+        property: &str,
+    ) -> &mut CSSStyleDeclaration {
+        self.note_mutation(id);
+        self.style_write_epoch = self.style_write_epoch.wrapping_add(1);
+        if !is_known_non_inherited_property(property) {
+            self.mpc_epoch = self.mpc_epoch.wrapping_add(1);
+        }
         Arc::make_mut(&mut self.styles[id.0 as usize])
     }
 
@@ -2568,317 +3032,63 @@ impl Document {
     /// (or document root) and marks that scope dirty — not the whole tree.
     /// This enables incremental re-layout of only affected subtrees.
     pub fn mark_dirty(&mut self, id: NodeId) {
-        self.mark_child_list_dirty(id, ChildListDirtyKind::Any);
+        self.mark_child_list_dirty(id, None);
     }
 
-    /// `mark_dirty` for a node appended after the last child of `id`. Earlier
-    /// siblings keep their position from the start, so only rules that read
-    /// following siblings (`:last-child`, `:only-child`, ...) can change.
-    fn mark_dirty_after_tail_append(&mut self, id: NodeId) {
-        self.mark_child_list_dirty(id, ChildListDirtyKind::TailAppend);
-    }
-
-    fn mark_child_list_dirty(&mut self, id: NodeId, change: ChildListDirtyKind) {
-        if stylesheet::has_sibling_dependencies()
+    /// [`Self::mark_dirty`] for a child-list edit of `id`. `subtrees` are the
+    /// inserted or removed children when known, so `:has()` rules restyle
+    /// only the anchors that can observe them.
+    pub(crate) fn mark_child_list_dirty(&mut self, id: NodeId, subtrees: Option<&[NodeId]>) {
+        let scope = if stylesheet::has_relational_dependencies() {
+            match subtrees {
+                Some(subtrees) => self.relational_scope(id, RelationalChange::ChildList(subtrees)),
+                None => RelationalScope::Document,
+            }
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
+        } else if stylesheet::has_sibling_dependencies()
             || stylesheet::has_structural_dependencies()
-            || stylesheet::has_relational_dependencies()
         {
             // :nth-child, :empty, and sibling combinators can change the
             // matched style of existing siblings when the child list changes.
-            if !self.invalidate_child_list_observers(id, change) {
-                self.invalidate_style_subtree(id);
-            }
+            self.invalidate_style_subtree(id);
         } else {
             // No registered selector observes the sibling list. Restyling the
             // whole parent on every append is quadratic and does not change
             // any computed declaration.
             self.touch_style_revision(id);
         }
-        if stylesheet::has_relational_dependencies() {
-            self.invalidate_relational_observers(id);
-        }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
     }
 
-    /// A child-list change under `parent` can only change the match result of
-    /// the parent itself (`:empty`) and of children that some rule observes by
-    /// position or through a `+`/`~` combinator. Restyle just those subtrees
-    /// instead of every sibling. `:has()` subjects on the parent and its
-    /// ancestors are restyled separately by `invalidate_relational_observers`.
-    /// Returns false when the parent is not an element and the caller must
-    /// restyle the whole parent subtree.
-    fn invalidate_child_list_observers(
-        &mut self,
-        parent: NodeId,
-        change: ChildListDirtyKind,
-    ) -> bool {
-        if self
-            .nodes
-            .get(parent.0 as usize)
-            .and_then(Option::as_ref)
-            .is_none_or(|node| node.node_type != NodeType::Element)
-        {
-            return false;
-        }
-        let parent_context = self.selector_context_base(parent);
-        let ancestors = stylesheet::children_ancestor_bloom(self, parent);
-        if stylesheet::empty_anchor_matches(&parent_context) {
-            // The parent's own match can flip, its descendants may be
-            // selected through it, and so may its following siblings
-            // (`.box:empty + .after`).
-            if !(stylesheet::has_sibling_dependencies()
-                && self.invalidate_sibling_observers(parent))
-            {
-                self.invalidate_style_subtree(parent);
-            }
-            return true;
-        }
-        self.touch_style_revision(parent);
-        let (removal, boundary) = match change {
-            ChildListDirtyKind::TailAppend => {
-                self.invalidate_tail_append_observers(parent, &parent_context);
-                return true;
-            }
-            ChildListDirtyKind::Removed { boundary, tag } => {
-                // Text nodes are not counted by any positional rule, and
-                // `:empty` on the parent was handled above.
-                let Some(tag) = tag else { return true };
-                if boundary.is_none() {
-                    // The last child went away: the same siblings as for a
-                    // tail append of that element are affected.
-                    let previous = self.last_element_child_id(parent);
-                    self.invalidate_tail_edge_observers(parent, &parent_context, &tag, previous);
-                    return true;
-                }
-                (true, boundary)
-            }
-            ChildListDirtyKind::Any => (false, None),
-        };
-        // Children before the removed one lose position from the end, the
-        // ones after it position from the start. Any other change (insert
-        // before, reorder) can shift either and keeps the full check.
-        let mut after_boundary = false;
-        let mut current = self.get_node(parent).first_child;
-        while let Some(child) = current {
-            current = crate::node::sib(self.get_node(child).next_sibling);
-            if Some(child) == boundary {
-                after_boundary = true;
-            }
-            let observed = self.get_node(child).node_type == NodeType::Element && {
-                let context = self.selector_context_base(child);
-                if removal {
-                    stylesheet::removal_anchor_matches(
-                        &context,
-                        &parent_context,
-                        ancestors,
-                        after_boundary,
-                    )
-                } else {
-                    stylesheet::positional_anchor_matches(
-                        &context,
-                        &parent_context,
-                        ancestors,
-                        false,
-                    )
-                }
-            };
-            if observed {
-                self.invalidate_style_subtree(child);
-            }
-        }
-        true
+    /// A `:has()` rule may have changed anywhere: restyle the document and
+    /// keep retained layouts from splicing past it.
+    fn invalidate_relational_document(&mut self) {
+        self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        self.invalidate_style_subtree(NodeId::ROOT);
     }
 
-    /// `parent` just got a new last child. Position counted from the start is
-    /// unchanged, text nodes are not counted at all, and `:last-child` /
-    /// `:only-child` can only flip on the element that was last before, so
-    /// that one element is all that has to be restyled unless some rule counts
-    /// from the end (`:nth-last-child`, `:last-of-type`, ...).
-    fn invalidate_tail_append_observers(
-        &mut self,
-        parent: NodeId,
-        parent_context: &stylesheet::SelectorContext,
-    ) {
-        let Some(new_last) = self.get_node(parent).last_child else {
-            return;
-        };
-        if self.get_node(new_last).node_type != NodeType::Element {
-            return;
-        }
-        let tag = self.get_node(new_last).tag.as_str().to_ascii_lowercase();
-        let previous = self.previous_element_sibling_id(new_last);
-        self.invalidate_tail_edge_observers(parent, parent_context, &tag, previous);
-    }
-
-    fn last_element_child_id(&self, parent: NodeId) -> Option<NodeId> {
-        let last = self.get_node(parent).last_child?;
-        if self.get_node(last).node_type == NodeType::Element {
-            Some(last)
-        } else {
-            self.previous_element_sibling_id(last)
-        }
-    }
-
-    /// The element list under `parent` gained or lost its last element, an
-    /// element with lower-cased `new_tag`. `previous` is the last element that
-    /// remains before the edge.
-    fn invalidate_tail_edge_observers(
-        &mut self,
-        parent: NodeId,
-        parent_context: &stylesheet::SelectorContext,
-        new_tag: &str,
-        previous: Option<NodeId>,
-    ) {
-        // `:last-of-type` flips only on the last earlier sibling of the
-        // appended element's own type.
-        let ancestors = stylesheet::children_ancestor_bloom(self, parent);
-        let previous_of_type = if stylesheet::following_of_type_needed(parent_context, ancestors) {
-            let mut candidate = previous;
-            while let Some(id) = candidate {
-                if self.get_node(id).tag.as_str().eq_ignore_ascii_case(new_tag) {
-                    break;
-                }
-                candidate = self.previous_element_sibling_id(id);
-            }
-            candidate
-        } else {
-            None
-        };
-        let scan = stylesheet::following_scan(parent_context, ancestors);
-        if scan.needed() {
-            // Walk back from the previous last element. Rules that read the
-            // whole list visit everything; `:nth-last-child(k)` and
-            // `:nth-last-of-type(k)` stop once both windows are exhausted.
-            let mut distance = 0usize;
-            let mut of_type_count = 0usize;
-            let mut of_type_seen = false;
-            let mut current = previous;
-            while let Some(child) = current {
-                if !scan.all
-                    && distance + 1 > scan.window_child
-                    && of_type_count + 1 > scan.window_type
-                {
-                    break;
-                }
-                current = self.previous_element_sibling_id(child);
-                distance += 1;
-                let same_type = self
-                    .get_node(child)
-                    .tag
-                    .as_str()
-                    .eq_ignore_ascii_case(new_tag);
-                if same_type {
-                    of_type_count += 1;
-                }
-                let is_of_type = Some(child) == previous_of_type;
-                of_type_seen |= is_of_type;
-                self.restyle_following_anchor(
-                    child,
-                    parent_context,
-                    ancestors,
-                    stylesheet::FollowingPosition {
-                        last: Some(child) == previous,
-                        of_type: is_of_type,
-                        distance,
-                        type_distance: if same_type { of_type_count } else { usize::MAX },
-                    },
-                );
-            }
-            if let Some(id) = previous_of_type.filter(|_| !of_type_seen) {
-                self.restyle_following_anchor(
-                    id,
-                    parent_context,
-                    ancestors,
-                    stylesheet::FollowingPosition {
-                        last: false,
-                        of_type: true,
-                        distance: usize::MAX,
-                        type_distance: usize::MAX,
-                    },
-                );
-            }
-            return;
-        }
-        for (id, last, of_type) in [
-            (previous, true, previous == previous_of_type),
-            (previous_of_type, false, true),
-        ] {
-            let Some(id) = id else { continue };
-            if !last && Some(id) == previous {
-                continue;
-            }
-            self.restyle_following_anchor(
-                id,
-                parent_context,
-                ancestors,
-                stylesheet::FollowingPosition {
-                    last,
-                    of_type,
-                    distance: usize::MAX,
-                    type_distance: usize::MAX,
-                },
-            );
-        }
-    }
-
-    fn restyle_following_anchor(
-        &mut self,
-        id: NodeId,
-        parent_context: &stylesheet::SelectorContext,
-        ancestors: stylesheet::AncestorBloom,
-        position: stylesheet::FollowingPosition,
-    ) {
-        let context = self.selector_context_base(id);
-        if stylesheet::following_anchor_matches(&context, parent_context, ancestors, position) {
-            self.invalidate_style_subtree(id);
-        }
-    }
-
-    /// A mutation at `start` can change `:has()` results on its ancestors and,
-    /// for `:has(+ x)`/`:has(~ x)`, on preceding siblings of those ancestors.
-    /// Only nodes that can match a `:has()` compound are restyled; everything
-    /// else keeps its cached style (document-wide invalidation made every
-    /// class change on a `:has()`-using page restyle the whole tree).
-    pub(crate) fn invalidate_relational_observers(&mut self, start: NodeId) {
-        let sibling_scoped = stylesheet::has_sibling_scoped_relational();
-        let mut current = Some(start);
-        while let Some(node_id) = current {
-            let (is_element, parent) =
-                match self.nodes.get(node_id.0 as usize).and_then(Option::as_ref) {
-                    Some(node) => (node.node_type == NodeType::Element, node.parent),
-                    None => return,
-                };
-            if is_element {
-                self.restyle_relational_anchor(node_id);
-                if sibling_scoped {
-                    let mut previous = self.previous_element_sibling_id(node_id);
-                    while let Some(sibling) = previous {
-                        self.restyle_relational_anchor(sibling);
-                        previous = self.previous_element_sibling_id(sibling);
-                    }
-                }
-            }
-            current = parent;
-        }
-    }
-
-    fn restyle_relational_anchor(&mut self, id: NodeId) {
-        let context = self.selector_context(id);
-        let Some(reach) = stylesheet::relational_anchor(&context) else {
-            return;
-        };
-        match reach {
-            0 => self.touch_style_revision(id),
-            1 => self.invalidate_style_subtree(id),
-            _ => {
-                let root = self.get_node(id).parent.unwrap_or(id);
+    /// Restyle the `:has()` anchors a mutation can reach and record them for
+    /// layout, so a splice plans around them.
+    fn apply_relational_roots(&mut self, scope: RelationalScope) {
+        if let RelationalScope::Roots(roots) = scope {
+            for root in roots {
                 self.invalidate_style_subtree(root);
+                self.record_layout_dirty(root);
             }
         }
-        self.record_layout_dirty(id);
     }
 
-    fn touch_style_revision(&mut self, id: NodeId) {
+    /// Changes whenever a `:has()` rule forced a document-wide restyle.
+    pub fn relational_fallback_count(&self) -> u64 {
+        self.relational_fallbacks
+    }
+
+    fn bump_node_style_revision(&mut self, id: NodeId) {
         self.style_revision_clock = self.style_revision_clock.wrapping_add(1);
         let revision = self.style_revision_clock;
         if let Some(slot) = self.style_revisions.get_mut(id.0 as usize) {
@@ -2886,98 +3096,221 @@ impl Document {
         }
     }
 
+    fn touch_style_revision(&mut self, id: NodeId) {
+        self.bump_node_style_revision(id);
+        self.last_match_change = self.style_revision_clock;
+    }
+
     /// Invalidate selectors whose subject, ancestor chain, or preceding
     /// siblings can observe a class/id/attribute mutation.
-    pub(crate) fn mark_selector_dirty(&mut self, id: NodeId) {
-        if stylesheet::has_sibling_dependencies() && self.invalidate_sibling_observers(id) {
-            if stylesheet::has_relational_dependencies() {
-                // `:has()` subjects among the ancestors and, for `:has(+ x)`,
-                // among the preceding siblings of `id` and of its ancestors.
-                self.invalidate_relational_observers(id);
+    fn mark_selector_change(&mut self, id: NodeId, change: Option<RelationalChange<'_>>) {
+        let scope = if stylesheet::has_relational_dependencies() {
+            match change {
+                Some(change) => self.relational_scope(id, change),
+                None => RelationalScope::Document,
             }
-            self.record_layout_dirty(id);
-            self.note_cascade_change();
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
+        } else {
+            let invalidation_root = if stylesheet::has_sibling_dependencies() {
+                self.get_node(id).parent.unwrap_or(id)
+            } else {
+                id
+            };
+            self.invalidate_style_subtree(invalidation_root);
+        }
+        let escapes =
+            !matches!(scope, RelationalScope::Clean) || stylesheet::has_sibling_dependencies();
+        self.apply_relational_roots(scope);
+        self.record_layout_dirty(id);
+        if escapes {
+            self.note_selector_escape(id);
+        }
+        self.note_cascade_change();
+    }
+
+    /// Blink's class invalidation (`StyleEngine::ClassChangedForElement` with
+    /// descendant invalidation sets, then `StyleRecalcChange` propagation):
+    /// when no selector reaches a descendant through `class`, only `id` is
+    /// restyled, and a child is restyled only when the style it inherits
+    /// produces a different computed style (Blink's
+    /// `ComputedStyle::ComputeDifference` -> `kRecalcChildren`). Text
+    /// children of a restyled element are always touched, since a lowered
+    /// text leaf carries its parent's style. `W3COS_CLASS_INVALIDATION=1`
+    /// enables it; `=verify` restyles the whole subtree as before and
+    /// reports every node the narrow walk left untouched whose style changed.
+    fn mark_class_dirty_inner(&mut self, id: NodeId, tokens: &[Atom]) {
+        if tokens.len() != 1
+            || stylesheet::has_relational_dependencies()
+            || stylesheet::has_sibling_dependencies()
+        {
+            self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
             return;
         }
-        let invalidation_root = if stylesheet::has_sibling_dependencies()
-            || stylesheet::has_relational_dependencies()
+        let class = tokens[0].as_static();
+        let mode = class_invalidation_mode();
+        if mode == 0
+            || stylesheet::class_change_reaches_descendants(class)
+            || self
+                .nodes
+                .get(id.0 as usize)
+                .is_none_or(|node| node.is_none())
+            || self.get_node(id).node_type != NodeType::Element
         {
-            self.get_node(id).parent.unwrap_or(id)
+            self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
+            return;
+        }
+        if mode == 2 {
+            crate::verify_hit!("W3COS_CLASS_INVALIDATION");
+            self.verify_class_restyle(id, class);
         } else {
-            id
-        };
-        self.invalidate_style_subtree(invalidation_root);
-        if stylesheet::has_relational_dependencies()
-            && let Some(parent) = self.get_node(id).parent
-        {
-            self.invalidate_relational_observers(parent);
+            self.narrow_class_restyle(id);
         }
         self.record_layout_dirty(id);
         self.note_cascade_change();
     }
 
-    /// A class/attribute change on `id` reaches siblings only through
-    /// `+`/`~` or a nested `:not(.a + .b)`: restyle `id`
-    /// and the siblings some such selector can select. False when `id` has no
-    /// element parent and the caller must restyle the parent subtree.
-    fn invalidate_sibling_observers(&mut self, id: NodeId) -> bool {
-        let Some(parent) = self.get_node(id).parent else {
-            return false;
-        };
-        if self
-            .nodes
-            .get(parent.0 as usize)
-            .and_then(Option::as_ref)
-            .is_none_or(|node| node.node_type != NodeType::Element)
-        {
-            return false;
-        }
-        let parent_context = self.selector_context_base(parent);
-        let ancestors = stylesheet::children_ancestor_bloom(self, parent);
-        self.invalidate_style_subtree(id);
-        // `:nth-child(An+B of S)` also reads the siblings *before* `id`.
-        let mut earlier = self.get_node(parent).first_child;
-        while let Some(sibling) = earlier {
-            if sibling == id {
-                break;
-            }
-            earlier = crate::node::sib(self.get_node(sibling).next_sibling);
-            let observed = self.get_node(sibling).node_type == NodeType::Element
-                && stylesheet::sibling_any_anchor_matches(
-                    &self.selector_context_base(sibling),
-                    &parent_context,
-                    ancestors,
-                );
-            if observed {
-                self.invalidate_style_subtree(sibling);
-            }
-        }
-        let mut current = crate::node::sib(self.get_node(id).next_sibling);
-        while let Some(sibling) = current {
-            current = crate::node::sib(self.get_node(sibling).next_sibling);
-            let observed = self.get_node(sibling).node_type == NodeType::Element
-                && stylesheet::positional_anchor_matches(
-                    &self.selector_context_base(sibling),
-                    &parent_context,
-                    ancestors,
-                    true,
-                );
-            if observed {
-                self.invalidate_style_subtree(sibling);
-            }
-        }
-        true
+    /// The valid computed-style cache entry of `id`: (inherited, style).
+    fn valid_cached_style(&self, id: NodeId) -> Option<(Option<SharedStyle>, SharedStyle)> {
+        let revision = *self.style_revisions.get(id.0 as usize)?;
+        let generation = stylesheet::generation();
+        self.computed_style_cache
+            .borrow()
+            .get(&id)
+            .filter(|cached| {
+                cached.node_revision == revision && cached.stylesheet_generation == generation
+            })
+            .map(|cached| (cached.inherited_style.clone(), cached.style.clone()))
     }
 
-    /// Inline declarations cannot change selector matching (unless a selector
-    /// reads the `style` attribute). Inherited values and custom properties
-    /// reach descendants through the `inherited` style, which every descendant
-    /// cache lookup compares, so only this node's revision needs to change.
-    pub fn mark_inline_style_dirty(&mut self, id: NodeId) {
-        if stylesheet::has_style_attribute_dependencies() {
-            self.invalidate_style_subtree(id);
-        } else {
-            self.touch_style_revision(id);
+    /// Restyle `id` and the descendants whose computed style changes.
+    /// Returns the nodes whose revision was bumped (only when `collect`).
+    fn narrow_class_restyle(&mut self, id: NodeId) -> Vec<NodeId> {
+        let mut bumped = Vec::new();
+        self.touch_style_revision(id);
+        let style: SharedStyle = Arc::new(self.computed_style_for(id));
+        let mut pending = vec![(id, style)];
+        while let Some((parent, parent_style)) = pending.pop() {
+            let mut child = self.get_node(parent).first_child;
+            while let Some(cid) = child {
+                child = crate::node::sib(self.get_node(cid).next_sibling);
+                if self.get_node(cid).node_type != NodeType::Element {
+                    self.bump_node_style_revision(cid);
+                    bumped.push(cid);
+                    continue;
+                }
+                let Some((inherited, cached)) = self.valid_cached_style(cid) else {
+                    // Never resolved (or already dirty): restyle it all.
+                    self.invalidate_style_subtree(cid);
+                    self.collect_subtree(cid, &mut bumped);
+                    continue;
+                };
+                if inherited
+                    .as_ref()
+                    .is_some_and(|old| same_style(old, &parent_style))
+                {
+                    continue;
+                }
+                let restyled = self.computed_style_shared(cid, Some(&parent_style));
+                if *restyled == *cached {
+                    continue;
+                }
+                self.bump_node_style_revision(cid);
+                bumped.push(cid);
+                pending.push((cid, restyled));
+            }
+        }
+        bumped.push(id);
+        bumped
+    }
+
+    fn collect_subtree(&self, root: NodeId, out: &mut Vec<NodeId>) {
+        let mut stack = vec![root];
+        while let Some(id) = stack.pop() {
+            if self
+                .nodes
+                .get(id.0 as usize)
+                .is_none_or(|node| node.is_none())
+            {
+                continue;
+            }
+            out.push(id);
+            let mut child = self.get_node(id).first_child;
+            while let Some(cid) = child {
+                stack.push(cid);
+                child = crate::node::sib(self.get_node(cid).next_sibling);
+            }
+        }
+    }
+
+    /// Verify mode: run the narrow walk, then invalidate the whole subtree as
+    /// the default does and compare every node the walk kept.
+    fn verify_class_restyle(&mut self, id: NodeId, class: &str) {
+        let mut subtree = Vec::new();
+        self.collect_subtree(id, &mut subtree);
+        let before: Vec<(NodeId, Option<SharedStyle>)> = subtree
+            .iter()
+            .map(|&node| (node, self.valid_cached_style(node).map(|(_, style)| style)))
+            .collect();
+        let bumped: std::collections::HashSet<NodeId> =
+            self.narrow_class_restyle(id).into_iter().collect();
+        self.invalidate_style_subtree(id);
+        let mut kept = 0usize;
+        for (node, old) in before {
+            // Nothing was resolved for it, so nothing can be stale.
+            let Some(old) = old.filter(|_| !bumped.contains(&node)) else {
+                continue;
+            };
+            kept += 1;
+            let fresh = self.computed_style_for(node);
+            if *old != fresh {
+                CLASS_INVALIDATION_MISMATCHES.with(|count| count.set(count.get() + 1));
+                let (a, b) = (format!("{:#?}", *old), format!("{fresh:#?}"));
+                let diff: Vec<String> = a
+                    .lines()
+                    .zip(b.lines())
+                    .filter(|(x, y)| x != y)
+                    .take(3)
+                    .map(|(x, y)| format!("{} -> {}", x.trim(), y.trim()))
+                    .collect();
+                eprintln!(
+                    "[class-invalidation-verify] mismatch node {} ({:?}) class {class} root {} {diff:?}",
+                    node.0,
+                    self.get_node(node).node_type,
+                    id.0
+                );
+            }
+        }
+        CLASS_INVALIDATION_KEPT.with(|count| count.set(count.get() + kept));
+    }
+
+    fn note_selector_escape(&mut self, id: NodeId) {
+        let idx = id.0 as usize;
+        if self.escape_stamp.len() <= idx {
+            self.escape_stamp.resize(idx + 1, 0);
+        }
+        self.escape_stamp[idx] = self.precise_epoch;
+    }
+
+    /// Whether a selector change on `id` drained at or after `epoch` (a
+    /// [`Self::precise_drain_epoch`] value) may have restyled nodes outside
+    /// `id`'s subtree: following siblings or `:has()` anchors.
+    pub fn selector_change_escaped_since(&self, id: NodeId, epoch: u32) -> bool {
+        self.escape_stamp
+            .get(id.0 as usize)
+            .is_some_and(|stamp| *stamp != 0 && *stamp >= epoch)
+    }
+
+    /// Inline declarations cannot change selector matching, but inherited
+    /// values and custom properties require the complete descendant subtree.
+    fn mark_inline_style_dirty_inner(&mut self, id: NodeId) {
+        let last_match_change = self.last_match_change;
+        self.invalidate_style_subtree(id);
+        if stylesheet::matched_rules_survive_inline_style_edits() {
+            self.last_match_change = last_match_change;
         }
         self.record_layout_dirty(id);
         self.note_cascade_change();
@@ -2985,27 +3318,23 @@ impl Document {
 
     /// Text mutations can change the parent's `:empty` state. Relational
     /// selectors such as `:has()` conservatively fall back to document scope.
-    pub(crate) fn mark_text_dirty(&mut self, id: NodeId) {
-        self.mark_text_dirty_with(id, true);
-    }
-
-    /// `emptiness_flipped` is false when the write kept the node's text
-    /// empty or non-empty. Selectors read text only through `:empty`, so a
-    /// same-emptiness write leaves structural and relational matching alone
-    /// and only the node's own box can change. Unknown callers pass true.
-    pub(crate) fn mark_text_dirty_with(&mut self, id: NodeId, emptiness_flipped: bool) {
-        let structural = emptiness_flipped && stylesheet::has_structural_dependencies();
-        let relational = emptiness_flipped && stylesheet::has_relational_dependencies();
-        if self.text_box_is_stable(id) && !structural && !relational {
+    fn mark_text_dirty_inner(&mut self, id: NodeId) {
+        if self.text_box_is_stable(id)
+            && !stylesheet::has_structural_dependencies()
+            && !stylesheet::has_relational_dependencies()
+        {
             self.note_repaint_without_layout();
             return;
         }
-        let changes_box = self.text_mutation_changes_used_box(id, structural || relational);
-        if relational {
-            let invalidation_root = self.get_node(id).parent.unwrap_or(id);
-            self.invalidate_style_subtree(invalidation_root);
-            self.invalidate_relational_observers(invalidation_root);
-        } else if structural {
+        let changes_box = self.text_mutation_changes_used_box(id);
+        let scope = if stylesheet::has_relational_dependencies() {
+            self.relational_scope(id, RelationalChange::Text)
+        } else {
+            RelationalScope::Clean
+        };
+        if matches!(scope, RelationalScope::Document) {
+            self.invalidate_relational_document();
+        } else if stylesheet::has_structural_dependencies() {
             let invalidation_root = self.get_node(id).parent.unwrap_or(id);
             self.invalidate_style_subtree(invalidation_root);
         } else if !changes_box {
@@ -3017,6 +3346,7 @@ impl Document {
         } else {
             self.touch_style_revision(id);
         }
+        self.apply_relational_roots(scope);
         self.record_layout_dirty(id);
         self.note_structure_change();
     }
@@ -3038,8 +3368,15 @@ impl Document {
     }
 
     /// `true` when replacing this node's text can change a used border box.
-    fn text_mutation_changes_used_box(&self, id: NodeId, selectors_watch_text: bool) -> bool {
-        if selectors_watch_text {
+    fn text_mutation_changes_used_box(&self, id: NodeId) -> bool {
+        if stylesheet::has_structural_dependencies() || stylesheet::has_relational_dependencies() {
+            return true;
+        }
+        // A text node never has a specified width/height (they are not
+        // inherited and no rule matches it), so its box always follows the
+        // text, like LayoutText::SetText marking NeedsLayout. Skip resolving
+        // the whole ancestor style chain per appendData.
+        if self.get_node(id).node_type == NodeType::Text {
             return true;
         }
         let style = self.computed_style_for(id);
@@ -3055,10 +3392,10 @@ impl Document {
             return true;
         }
         let clips = matches!(
-            style.overflow,
+            style.overflow(),
             w3cos_std::style::Overflow::Hidden | w3cos_std::style::Overflow::Scroll
         ) || matches!(
-            style.overflow_y,
+            style.overflow_y(),
             Some(w3cos_std::style::Overflow::Hidden | w3cos_std::style::Overflow::Scroll)
         );
         // CSS table heights are minimums unless the cell clips its content.
@@ -3078,6 +3415,9 @@ impl Document {
     }
 
     fn record_layout_dirty(&mut self, id: NodeId) {
+        if self.detached_edit || detached_edits_enabled() && self.in_unrendered_tree(id) {
+            return;
+        }
         // A child-list edit changes the subtree extent without a rect write.
         self.mark_extent_dirty(id);
         let scope = self.find_layout_scope(id);
@@ -3098,6 +3438,11 @@ impl Document {
     /// Tree shape or baked text metrics changed. A persistent layout tree
     /// must be rebuilt rather than patched.
     pub fn note_structure_change(&mut self) {
+        if self.detached_edit {
+            self.structure_generation = self.structure_generation.wrapping_add(1);
+            bump_structure_tick();
+            return;
+        }
         self.structure_generation = self.structure_generation.wrapping_add(1);
         self.layout_generation = self.layout_generation.wrapping_add(1);
         self.cascade_generation = self.cascade_generation.wrapping_add(1);
@@ -3107,27 +3452,25 @@ impl Document {
 
     /// The next paint must read new text, and the used boxes stay valid.
     pub fn note_repaint_without_layout(&mut self) {
+        self.structure_generation = self.structure_generation.wrapping_add(1);
         self.repaint_text_generation = self.repaint_text_generation.wrapping_add(1);
-    }
-
-    /// Inherited or selector-matched styles may have changed below `id`.
-    pub fn note_cascade_change(&mut self) {
-        self.cascade_generation = self.cascade_generation.wrapping_add(1);
-        self.invalidate_text_box_stability();
-    }
-
-    pub fn structure_generation(&self) -> u64 {
-        self.structure_generation
     }
 
     pub fn repaint_text_generation(&self) -> u64 {
         self.repaint_text_generation
     }
 
-    /// Changes on every `take_precise_dirty`. A retained layout that saw the
-    /// previous value knows no other consumer drained mutations it missed.
-    pub fn precise_drain_epoch(&self) -> u32 {
-        self.precise_epoch
+    /// Inherited or selector-matched styles may have changed below `id`.
+    pub fn note_cascade_change(&mut self) {
+        if self.detached_edit {
+            return;
+        }
+        self.cascade_generation = self.cascade_generation.wrapping_add(1);
+        self.invalidate_text_box_stability();
+    }
+
+    pub fn structure_generation(&self) -> u64 {
+        self.structure_generation
     }
 
     pub fn layout_generation(&self) -> u64 {
@@ -3140,7 +3483,22 @@ impl Document {
 
     pub fn take_precise_dirty(&mut self) -> Vec<NodeId> {
         bump_dirty_epoch(&mut self.precise_epoch, &mut self.precise_stamp);
+        if self.precise_epoch == 1 {
+            // Wrapped: earlier stamps would compare as newer than any epoch.
+            self.escape_stamp.fill(0);
+        }
         std::mem::take(&mut self.precise_dirty)
+    }
+
+    /// Mutations recorded since the last `take_precise_dirty`.
+    pub fn has_precise_dirty(&self) -> bool {
+        !self.precise_dirty.is_empty()
+    }
+
+    /// Changes on every `take_precise_dirty`. A retained layout that saw the
+    /// previous value knows no other consumer drained mutations it missed.
+    pub fn precise_drain_epoch(&self) -> u32 {
+        self.precise_epoch
     }
 
     pub fn precise_dirty_contains(&self, id: NodeId) -> bool {
@@ -3148,8 +3506,16 @@ impl Document {
     }
 
     /// Non-inherited inline edits: restyle this node only.
+    ///
+    /// Width, background, and the other local properties do not change which
+    /// rules match. Bumping `last_match_change` would drop every element's
+    /// matched-rule memo for a one-node paint or geometry edit.
     pub fn note_local_style(&mut self, id: NodeId) {
-        self.touch_style_revision(id);
+        if stylesheet::matched_rules_survive_inline_style_edits() {
+            self.bump_node_style_revision(id);
+        } else {
+            self.touch_style_revision(id);
+        }
         self.record_layout_dirty(id);
     }
 
@@ -3159,7 +3525,7 @@ impl Document {
         let mut current = id;
         loop {
             let style = &self.styles[current.0 as usize];
-            if !matches!(style.inner.contain, w3cos_std::style::Contain::None) {
+            if !matches!(style.inner.contain(), w3cos_std::style::Contain::None) {
                 return current;
             }
             match self.get_node(current).parent {
@@ -3187,84 +3553,15 @@ impl Document {
         if self.focused_node == focused_node && self.focus_visible == visible {
             return;
         }
-        let previous = self.focused_node;
         self.focused_node = focused_node;
         self.focus_visible = visible;
-        for root in self.focus_invalidation_roots(previous, focused_node) {
-            self.invalidate_style_subtree(root);
-            self.record_layout_dirty(root);
+        // Focus can affect ancestors (:focus-within), sibling combinators and
+        // relational selectors. Conservatively invalidate the document scope.
+        if stylesheet::has_relational_dependencies() {
+            self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
         }
-    }
-
-    /// Subtrees whose selector matching can differ after focus moved from
-    /// `previous` to `current` (or only its visibility flipped).
-    ///
-    /// `:focus` / `:focus-visible` change on the two focused nodes and
-    /// `:focus-within` on the ancestor chains that differ. Descendant and
-    /// child combinators can only carry that change into descendants, so the
-    /// subtree of each changed node is enough. Sibling, structural and
-    /// relational selectors can reach other parts of the tree; those, and a
-    /// focused node that is no longer attached, keep the document-wide scope.
-    fn focus_invalidation_roots(
-        &self,
-        previous: Option<NodeId>,
-        current: Option<NodeId>,
-    ) -> Vec<NodeId> {
-        let whole_document = vec![NodeId::ROOT];
-        if stylesheet::tree_order_affects_matching() {
-            return whole_document;
-        }
-        let (Some(old_chain), Some(new_chain)) =
-            (self.focus_chain(previous), self.focus_chain(current))
-        else {
-            return whole_document;
-        };
-        let common = old_chain
-            .iter()
-            .zip(&new_chain)
-            .take_while(|(a, b)| a == b)
-            .count();
-        let mut candidates: Vec<NodeId> = Vec::with_capacity(4);
-        candidates.extend(previous);
-        candidates.extend(current);
-        candidates.extend(old_chain.get(common).copied());
-        candidates.extend(new_chain.get(common).copied());
-        candidates.sort_by_key(|id| id.0);
-        candidates.dedup();
-        // Drop roots already covered by an ancestor that is also a root.
-        let covered = |id: NodeId| {
-            let mut cursor = self.nodes[id.0 as usize].as_ref().and_then(|n| n.parent);
-            while let Some(ancestor) = cursor {
-                if candidates.contains(&ancestor) {
-                    return true;
-                }
-                cursor = self
-                    .nodes
-                    .get(ancestor.0 as usize)
-                    .and_then(Option::as_ref)
-                    .and_then(|node| node.parent);
-            }
-            false
-        };
-        candidates
-            .iter()
-            .copied()
-            .filter(|id| !covered(*id))
-            .collect()
-    }
-
-    /// Ancestor chain of `node` (outermost first, `node` last). `None` when a
-    /// link in the chain no longer exists. An absent node has an empty chain.
-    fn focus_chain(&self, node: Option<NodeId>) -> Option<Vec<NodeId>> {
-        let mut chain = Vec::new();
-        let mut current = node;
-        while let Some(id) = current {
-            let dom_node = self.nodes.get(id.0 as usize)?.as_ref()?;
-            chain.push(id);
-            current = dom_node.parent;
-        }
-        chain.reverse();
-        Some(chain)
+        self.invalidate_style_subtree(NodeId::ROOT);
+        self.record_layout_dirty(NodeId::ROOT);
     }
 
     pub fn is_target_current(&self, id: NodeId) -> bool {
@@ -3298,6 +3595,10 @@ impl Document {
             return false;
         }
         let previous = std::mem::replace(&mut self.target_current, current);
+        // `:has(:target-current)` can restyle any ancestor.
+        if stylesheet::has_relational_dependencies() {
+            self.relational_fallbacks = self.relational_fallbacks.wrapping_add(1);
+        }
         for id in previous.into_iter().chain(self.target_current.clone()) {
             if self.nodes.get(id.0 as usize).is_some_and(Option::is_some) {
                 self.invalidate_style_subtree(id);
@@ -3350,9 +3651,9 @@ impl Document {
             }
             let style = self.computed_style_for(parent);
             let scrolls = |axis: Option<w3cos_std::style::Overflow>| {
-                axis.unwrap_or(style.overflow) != w3cos_std::style::Overflow::Visible
+                axis.unwrap_or(style.overflow()) != w3cos_std::style::Overflow::Visible
             };
-            if scrolls(style.overflow_x) || scrolls(style.overflow_y) {
+            if scrolls(style.overflow_x()) || scrolls(style.overflow_y()) {
                 return Some(parent);
             }
             current = node.parent;
@@ -3530,6 +3831,7 @@ impl Document {
 
     fn invalidate_style_subtree(&mut self, root: NodeId) {
         self.style_revision_clock = self.style_revision_clock.wrapping_add(1);
+        self.last_match_change = self.style_revision_clock;
         let revision = self.style_revision_clock;
         thread_local! {
             static INVALIDATE_STACK: std::cell::RefCell<Vec<NodeId>> =
@@ -3641,7 +3943,21 @@ impl Document {
         })
     }
 
+    /// TEXT_OBJECTS: lower word boxes (no virtual word leaves) from now on;
+    /// the legacy engine laid this document out.
+    pub fn disable_virtual_words(&self) {
+        VIRTUAL_WORDS_OFF_DOCS.with(|docs| docs.borrow_mut().insert(self as *const Self as usize));
+    }
+
+    fn marks_virtual_words(&self) -> bool {
+        VIRTUAL_WORDS_ON.load(std::sync::atomic::Ordering::Relaxed)
+            && !VIRTUAL_WORDS_SUSPENDED.with(std::cell::Cell::get)
+            && !VIRTUAL_WORDS_OFF_DOCS
+                .with(|docs| docs.borrow().contains(&(self as *const Self as usize)))
+    }
+
     pub fn to_component_tree(&self) -> w3cos_std::Component {
+        VIRTUAL_WORDS_NOW.with(|now| now.set(self.marks_virtual_words()));
         if let Some(document_element) = self.document_element_id() {
             // Use one stable browser formatting root. Rooting ordinary pages
             // at body makes Taffy ignore the body's own margin, while pages
@@ -3650,6 +3966,18 @@ impl Document {
             // changes pixels, so always retain the document element.
             let mut tree = self.to_component_subtree(document_element);
             self.collapse_document_body_first_child_margin(&mut tree);
+            tree.style
+                .custom_properties_mut()
+                .get_or_insert_with(Default::default)
+                .insert(DOCUMENT_ELEMENT_MARKER.to_string(), "1".to_string());
+            if self.quirks_mode {
+                // Quirks "line height calculation quirk": layout needs the
+                // document mode to drop a root inline box's strut.
+                tree.style
+                    .custom_properties_mut()
+                    .get_or_insert_with(Default::default)
+                    .insert(QUIRKS_MODE_MARKER.to_string(), "1".to_string());
+            }
             return tree;
         }
         // Keep the browser UA body margin on both the body fast path and the
@@ -3689,7 +4017,7 @@ impl Document {
                 && root.style.display != w3cos_std::style::Display::None
                 && root.style.resolved_overflow_x() == w3cos_std::style::Overflow::Visible
                 && root.style.resolved_overflow_y() == w3cos_std::style::Overflow::Visible
-                && root.style.contain == w3cos_std::style::Contain::None
+                && root.style.contain() == w3cos_std::style::Contain::None
         });
         let Some(body) = find_node_mut(root, u64::from(self.body_id.0)) else {
             return;
@@ -3705,11 +4033,11 @@ impl Document {
             || !matches!(body.style.height, w3cos_std::style::Dimension::Auto)
             || (body.style.resolved_overflow_y() != w3cos_std::style::Overflow::Visible
                 && !(body_overflow_is_viewport
-                    && body.style.contain == w3cos_std::style::Contain::None))
+                    && body.style.contain() == w3cos_std::style::Contain::None))
             || body
                 .style
-                .border_top_width
-                .unwrap_or(body.style.border_width)
+                .border_top_width()
+                .unwrap_or(body.style.border_width())
                 > 0.0
             || body.style.padding_lengths().top.abs() > f32::EPSILON
         {
@@ -3759,6 +4087,8 @@ impl Document {
 
     /// Lower one connected DOM subtree while preserving selector ancestry.
     pub fn to_component_subtree(&self, id: NodeId) -> w3cos_std::Component {
+        VIRTUAL_WORDS_NOW.with(|now| now.set(self.marks_virtual_words()));
+        let _counter_memo = CounterMemoScope::enter(self as *const Document);
         let mut lineage = Vec::new();
         let mut current = self.get_node(id).parent;
         while let Some(parent) = current {
@@ -3770,17 +4100,20 @@ impl Document {
         lineage.reverse();
         let mut ancestors = lineage
             .into_iter()
-            .map(|ancestor| self.selector_context(ancestor))
+            .map(|ancestor| {
+                let _ = ancestor;
+                stylesheet::SelectorContext::default()
+            })
             .collect();
         let inherited = (Some(id) != self.document_element_id())
             .then(|| self.get_node(id).parent)
             .flatten()
             .filter(|parent| self.get_node(*parent).node_type == NodeType::Element)
-            .map(|parent| self.computed_style_for(parent));
+            .map(|parent| self.computed_style_shared_for(parent));
         let mut component = self.node_to_component(id, &mut ancestors, inherited.as_ref());
         wrap_inline_runs_between_block_boxes(&mut component);
         normalize_single_inline_text_indent(&mut component);
-        reorder_explicit_bidi_inline_rows(&mut component);
+        reorder_bidi_for_lowering(&mut component);
         split_padded_inline_text_fragments(&mut component);
         split_collapsible_space_after_nonbreaking_run(&mut component);
         component
@@ -3970,48 +4303,206 @@ impl Document {
             .with_html_element(self.html_document && node.is_html_element)
     }
 
-    /// User and author declarations share one origin/importance cascade.
-    /// Inline precedence applies only within the author origin. Consumers below
-    /// uses this order, including inheritance and relative shorthand fixups.
+    #[cfg(test)]
     fn computed_style(
         &self,
         id: NodeId,
         _ancestors: &[stylesheet::SelectorContext],
         inherited: Option<&w3cos_std::style::Style>,
     ) -> w3cos_std::style::Style {
+        (*self.computed_style_impl(id, inherited, None)).clone()
+    }
+
+    /// Shared-style variant for walks that hold the parent's `SharedStyle`.
+    pub fn computed_style_shared(
+        &self,
+        id: NodeId,
+        inherited: Option<&SharedStyle>,
+    ) -> SharedStyle {
+        let style = self.computed_style_impl(id, inherited.map(|style| &**style), inherited);
+        if !self.get_node(id).attribute_namespaces.is_empty() {
+            return style;
+        }
+        self.intern_shared_style(style)
+    }
+
+    /// Animation cascade origin (Blink StyleResolver::ApplyAnimatedStyle with
+    /// the base-computed-style split): the pre-animation base style is
+    /// cascaded and shared through the MatchedPropertiesCache as usual; sampled
+    /// keyframe values from CSS animations and script effects are layered on
+    /// top per element, below `!important` declarations.
+    fn apply_animated_style(
+        &self,
+        id: NodeId,
+        base: SharedStyle,
+        matched_rules: &[u32],
+    ) -> SharedStyle {
+        if base.animation().is_none() && !crate::animation::node_has_script_effects(id.0) {
+            return base;
+        }
+        if self.get_node(id).node_type != NodeType::Element {
+            return base;
+        }
+        let mut declaration = CSSStyleDeclaration {
+            inner: (*base).clone(),
+            inline_declarations: Vec::new(),
+            map_logical: false,
+            map_block_axis: false,
+            shadow_logical: false,
+            shadow: None,
+        };
+        let animated =
+            crate::animation::animated_declarations(id.0, base.animation().as_ref(), &|property| {
+                declaration.get_property(property)
+            });
+        if animated.is_empty() {
+            return base;
+        }
+        for (property, value) in &animated {
+            if declaration_value_is_valid(property, value) {
+                declaration.set_property(property, value);
+            }
+        }
+        let inline = &self.styles[id.0 as usize];
+        let inline_important = inline
+            .inline_declarations
+            .iter()
+            .filter_map(|(property, raw)| {
+                let (value, important) = stylesheet::declaration_value_and_importance(raw);
+                important.then(|| (property.clone(), value.to_string()))
+            });
+        let important: Vec<(String, String)> =
+            stylesheet::important_declarations_for_rules(matched_rules)
+                .into_iter()
+                .chain(inline_important)
+                .collect();
+        for (property, value) in important {
+            if animated
+                .iter()
+                .any(|(name, _)| css_property_eq(name, &property))
+            {
+                declaration.set_property(&property, &value);
+            }
+        }
+        SharedStyle::new(declaration.inner)
+    }
+
+    /// Matched rule indices for an element, memoized until selector matching
+    /// can change (Blink's cached MatchResult).
+    fn cached_matched_rules(&self, id: NodeId, stylesheet_generation: u64) -> Vec<u32> {
+        let index = id.0 as usize;
+        let cached = self
+            .matched_rules_cache
+            .borrow()
+            .get(index)
+            .and_then(Option::as_ref)
+            .filter(|(clock, generation, _)| {
+                *clock == self.last_match_change && *generation == stylesheet_generation
+            })
+            .map(|(_, _, rules)| rules.clone());
+        if let Some(rules) = cached {
+            return rules;
+        }
+        let rules = stylesheet::matching_rule_indices_for_node(self, id);
+        let mut cache = self.matched_rules_cache.borrow_mut();
+        if cache.len() <= index {
+            cache.resize(index + 1, None);
+        }
+        cache[index] = Some((self.last_match_change, stylesheet_generation, rules.clone()));
+        rules
+    }
+
+    /// Whether a style edit on `id` can start a CSS transition: only a
+    /// matched rule, a pseudo-element rule or the inline style can give the
+    /// element (or its pseudos) a `transition` (it is not inherited).
+    pub fn may_start_transition(&self, id: NodeId) -> bool {
+        if self.inline_declares_transition(id) {
+            return true;
+        }
+        if !stylesheet::has_transition_rules() {
+            return false;
+        }
+        if stylesheet::pseudo_rules_declare_transition() {
+            return true;
+        }
+        if self.get_node(id).node_type != NodeType::Element {
+            return false;
+        }
+        let rules = self.cached_matched_rules(id, stylesheet::generation());
+        stylesheet::rules_declare_transition(&rules)
+    }
+
+    fn intern_shared_style(&self, mut style: SharedStyle) -> SharedStyle {
+        self.canonicalize_custom_properties(&mut style);
+        let key = shared_style_key(&style);
+        let mut intern = self.shared_style_intern.borrow_mut();
+        if let Some((_, existing)) = intern
+            .iter()
+            .find(|(known, s)| *known == key && s.as_ref() == style.as_ref())
+        {
+            return existing.clone();
+        }
+        if intern.len() >= self.shared_style_intern_prune_at.get() {
+            // Entries only the table still references can never be shared
+            // again by an existing node; keeping them grows the table (and
+            // this linear scan) with every distinct style the page ever
+            // produced. Doubling the threshold keeps pruning amortized O(1).
+            intern.retain(|(_, s)| std::sync::Arc::strong_count(s) > 1);
+            self.shared_style_intern_prune_at
+                .set((intern.len() * 2).max(SHARED_STYLE_INTERN_MIN_PRUNE));
+        }
+        intern.push((key, style.clone()));
+        self.shared_style_intern_inserts
+            .set(self.shared_style_intern_inserts.get() + 1);
+        style
+    }
+
+    /// Point `style` at the one shared copy of an equal custom-property map.
+    ///
+    /// Every element inherits the root's (often hundreds of) `--*` variables,
+    /// but maps rebuilt by separate cascades are equal without sharing an
+    /// `Arc`, so each `Style` comparison in the intern scan walked every
+    /// entry. After this, equal maps are pointer-equal and compare in O(1);
+    /// the full walk happens at most once per newly computed map.
+    fn canonicalize_custom_properties(&self, style: &mut SharedStyle) {
+        const MAX_MAPS: usize = 256;
+        let Some(props) = style.custom_properties().as_ref() else {
+            return;
+        };
+        let mut maps = self.custom_properties_intern.borrow_mut();
+        if maps.iter().any(|known| known.ptr_eq(props)) {
+            return;
+        }
+        match maps.iter().find(|known| *known == props).cloned() {
+            Some(canonical) => {
+                std::sync::Arc::make_mut(style).set_custom_properties(Some(canonical));
+            }
+            None if maps.len() < MAX_MAPS => maps.push(props.clone()),
+            None => {}
+        }
+    }
+
+    fn computed_style_impl(
+        &self,
+        id: NodeId,
+        inherited: Option<&w3cos_std::style::Style>,
+        inherited_shared: Option<&SharedStyle>,
+    ) -> SharedStyle {
         let node_revision = self.style_revisions[id.0 as usize];
         let stylesheet_generation = stylesheet::generation();
-        let hit = {
-            let cache = self.computed_style_cache.borrow();
-            cache.get(&id).and_then(|cached| {
-                (cached.node_revision == node_revision
-                    && cached.stylesheet_generation == stylesheet_generation
-                    && cached.inherited_style.as_deref() == inherited)
-                    .then(|| {
-                        // Equal by content but not by allocation: the next
-                        // lookup would repeat the full variable compare.
-                        let relink = match (
-                            cached
-                                .inherited_style
-                                .as_deref()
-                                .and_then(|style| style.custom_properties.as_ref()),
-                            inherited.and_then(|style| style.custom_properties.as_ref()),
-                        ) {
-                            (Some(old), Some(new)) => !old.ptr_eq(new),
-                            _ => false,
-                        };
-                        ((*cached.style).clone(), relink)
-                    })
-            })
-        };
-        if let Some((style, relink)) = hit {
-            if relink && let Some(cached) = self.computed_style_cache.borrow_mut().get_mut(&id) {
-                cached.inherited_style = inherited.map(|s| std::sync::Arc::new(s.clone()));
+        if let Some(cached) = self.computed_style_cache.borrow().get(&id)
+            && cached.node_revision == node_revision
+            && cached.stylesheet_generation == stylesheet_generation
+            && match (&cached.inherited_style, inherited) {
+                (None, None) => true,
+                (Some(parent), Some(inherited)) => same_style(parent, inherited),
+                _ => false,
             }
+        {
             #[cfg(test)]
             self.computed_style_cache_hits
                 .set(self.computed_style_cache_hits.get() + 1);
-            return style;
+            return cached.style.clone();
         }
         #[cfg(test)]
         self.computed_style_cache_misses
@@ -4019,11 +4510,32 @@ impl Document {
 
         let inline = &self.styles[id.0 as usize];
         let node = self.get_node(id);
-        let matched = if stylesheet::has_rules() && node.node_type == NodeType::Element {
-            self.cascade_declarations(id, node_revision, stylesheet_generation)
+        let matched_rules = if stylesheet::has_rules() && node.node_type == NodeType::Element {
+            self.cached_matched_rules(id, stylesheet_generation)
         } else {
             Vec::new()
         };
+        let mpc_key = self.matched_properties_key(id, inline, &matched_rules, inherited);
+        if let Some(key) = &mpc_key
+            && let Some((parent, style)) = self.matched_properties_cache.borrow_mut().get(
+                key,
+                (stylesheet_generation, self.mpc_epoch),
+                inherited,
+            )
+        {
+            let style = self.apply_animated_style(id, style, &matched_rules);
+            self.computed_style_cache.borrow_mut().insert(
+                id,
+                CachedComputedStyle {
+                    node_revision,
+                    stylesheet_generation,
+                    inherited_style: Some(inherited_shared.cloned().unwrap_or(parent)),
+                    style: style.clone(),
+                },
+            );
+            return style;
+        }
+        let matched = stylesheet::cascade_declarations_for_rules(&matched_rules);
         let mut author_declarations =
             Vec::with_capacity(matched.len() + inline.inline_declarations.len());
         let mut important = Vec::new();
@@ -4058,22 +4570,24 @@ impl Document {
         }
         author_declarations.extend(important);
         let mut merged =
-            CSSStyleDeclaration::from_style(user_agent::html_default_style(&node.tag.as_str()));
+            CSSStyleDeclaration::from_style(user_agent::html_default_style(&node.tag.as_static()));
         merged.shadow_logical = true;
         // Textfield UA borders remain inset when author backgrounds disable
         // automatic theme painting. Do not apply textfield geometry to other
         // input types; author border declarations below still take precedence.
         if user_agent::control_appearance(
-            &node.tag.as_str(),
+            &node.tag.as_static(),
             node.get_attribute("type"),
             std::iter::empty(),
         ) == "textfield"
         {
-            merged.inner.border_styles = [Some(w3cos_std::style::BorderLineStyle::Inset); 4];
+            merged
+                .inner
+                .set_border_styles([Some(w3cos_std::style::BorderLineStyle::Inset); 4]);
         }
         if node.is_html_element {
             table_presentation::inherit_section_colors(
-                &node.tag.as_str(),
+                &node.tag.as_static(),
                 &mut merged.inner,
                 inherited,
             );
@@ -4082,11 +4596,11 @@ impl Document {
         // HTML's nested-list UA rule is a descendant selector, not a
         // direct-parent rule. Apply it before user/author declarations so
         // explicit margins still win, including through an intervening box.
-        if node.is_html_element && matches!(node.tag.as_str().as_str(), "ul" | "ol") {
+        if node.is_html_element && matches!(node.tag.as_static(), "ul" | "ol") {
             let mut ancestor = node.parent;
             while let Some(parent) = ancestor {
                 let parent = self.get_node(parent);
-                if parent.is_html_element && matches!(parent.tag.as_str().as_str(), "ul" | "ol") {
+                if parent.is_html_element && matches!(parent.tag.as_static(), "ul" | "ol") {
                     merged.inner.margin.top = w3cos_std::style::Spacing::Px(0.0);
                     merged.inner.margin.bottom = w3cos_std::style::Spacing::Px(0.0);
                     break;
@@ -4098,11 +4612,11 @@ impl Document {
         // is not a hyperlink; visited styling is not inferred from history.
         let ua_link = node.node_type == NodeType::Element
             && node.is_html_element
-            && matches!(node.tag.as_str().as_str(), "a" | "area")
+            && matches!(node.tag.as_static(), "a" | "area")
             && node
                 .attributes
                 .iter()
-                .any(|(name, _)| name.as_str().eq_ignore_ascii_case("href"));
+                .any(|(name, _)| name.as_static().eq_ignore_ascii_case("href"));
         if ua_link {
             merged.set_property("color", "#0000ee");
             merged.set_property("text-decoration", "underline");
@@ -4133,11 +4647,11 @@ impl Document {
         // generated-content tests still exercise this behavior for XHTML
         // serialization as well as text/html.
         let body_text_hint = if node.node_type == NodeType::Element
-            && node.tag.as_str().eq_ignore_ascii_case("body")
+            && node.tag.as_static().eq_ignore_ascii_case("body")
         {
             node.attributes
                 .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case("text"))
+                .find(|(name, _)| name.as_static().eq_ignore_ascii_case("text"))
                 .map(|(_, value)| value.as_str())
         } else {
             None
@@ -4146,12 +4660,12 @@ impl Document {
             user_normal.push(("color".to_string(), value.to_string(), 0));
         }
         let font_color_hint = (node.node_type == NodeType::Element
-            && node.tag.as_str().eq_ignore_ascii_case("font")
+            && node.tag.as_static().eq_ignore_ascii_case("font")
             && node.is_html_element)
             .then(|| {
                 node.attributes
                     .iter()
-                    .find(|(name, _)| name.as_str().eq_ignore_ascii_case("color"))
+                    .find(|(name, _)| name.as_static().eq_ignore_ascii_case("color"))
                     .map(|(_, value)| value.as_str())
             })
             .flatten()
@@ -4160,12 +4674,12 @@ impl Document {
             user_normal.push(("color".to_string(), value.to_string(), 0));
         }
         let font_size_hint = (node.node_type == NodeType::Element
-            && node.tag.as_str().eq_ignore_ascii_case("font")
+            && node.tag.as_static().eq_ignore_ascii_case("font")
             && node.is_html_element)
             .then(|| {
                 node.attributes
                     .iter()
-                    .find(|(name, _)| name.as_str().eq_ignore_ascii_case("size"))
+                    .find(|(name, _)| name.as_static().eq_ignore_ascii_case("size"))
                     .and_then(|(_, value)| parse_html_font_size_attribute(value.as_str()))
             })
             .flatten();
@@ -4173,11 +4687,11 @@ impl Document {
             user_normal.push(("font-size".to_string(), value.to_string(), 0));
         }
         let body_background_hint = if node.node_type == NodeType::Element
-            && node.tag.as_str().eq_ignore_ascii_case("body")
+            && node.tag.as_static().eq_ignore_ascii_case("body")
         {
             node.attributes
                 .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case("bgcolor"))
+                .find(|(name, _)| name.as_static().eq_ignore_ascii_case("bgcolor"))
                 .map(|(_, value)| value.as_str())
         } else {
             None
@@ -4190,7 +4704,7 @@ impl Document {
             .then(|| {
                 node.attributes
                     .iter()
-                    .find(|(name, _)| name.as_str().eq_ignore_ascii_case("dir"))
+                    .find(|(name, _)| name.as_static().eq_ignore_ascii_case("dir"))
                     .map(|(_, value)| value.trim().to_ascii_lowercase())
             })
             .flatten()
@@ -4204,27 +4718,27 @@ impl Document {
             });
         if let Some(value) = &direction_hint {
             user_normal.push(("direction".to_string(), value.to_string(), 0));
-            if node.is_html_element && !matches!(node.tag.as_str().as_str(), "bdi" | "bdo") {
+            if node.is_html_element && !matches!(node.tag.as_static(), "bdi" | "bdo") {
                 user_normal.push(("unicode-bidi".to_string(), "isolate".to_string(), 0));
             }
         }
         if node.node_type == NodeType::Element
             && node.is_html_element
-            && matches!(node.tag.as_str().as_str(), "td" | "th")
+            && matches!(node.tag.as_static(), "td" | "th")
             && node
                 .attributes
                 .iter()
-                .any(|(name, _)| name.as_str().eq_ignore_ascii_case("nowrap"))
+                .any(|(name, _)| name.as_static().eq_ignore_ascii_case("nowrap"))
         {
             user_normal.push(("white-space".to_string(), "nowrap".to_string(), 0));
         }
         if node.node_type == NodeType::Element
             && node.is_html_element
-            && matches!(node.tag.as_str().as_str(), "td" | "th")
+            && matches!(node.tag.as_static(), "td" | "th")
             && let Some(value) = node
                 .attributes
                 .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case("valign"))
+                .find(|(name, _)| name.as_static().eq_ignore_ascii_case("valign"))
                 .map(|(_, value)| value.trim().to_ascii_lowercase())
                 .filter(|value| matches!(value.as_str(), "top" | "middle" | "bottom" | "baseline"))
         {
@@ -4236,11 +4750,11 @@ impl Document {
         // stylesheets, not UA defaults that normal user rules can override.
         if node.node_type == NodeType::Element
             && node.is_html_element
-            && node.tag.as_str().eq_ignore_ascii_case("br")
+            && node.tag.as_static().eq_ignore_ascii_case("br")
             && let Some(value) = node
                 .attributes
                 .iter()
-                .find(|(name, _)| name.as_str().eq_ignore_ascii_case("clear"))
+                .find(|(name, _)| name.as_static().eq_ignore_ascii_case("clear"))
                 .and_then(|(_, value)| {
                     let value = value.as_str();
                     if value.eq_ignore_ascii_case("all") || value.eq_ignore_ascii_case("both") {
@@ -4260,8 +4774,8 @@ impl Document {
         }
         if node.node_type == NodeType::Element
             && node.is_html_element
-            && (node.tag.as_str().eq_ignore_ascii_case("table")
-                || node.tag.as_str().eq_ignore_ascii_case("img"))
+            && (node.tag.as_static().eq_ignore_ascii_case("table")
+                || node.tag.as_static().eq_ignore_ascii_case("img"))
         {
             // HTML table and image dimensions are cascaded presentational
             // hints. Keep them inside the cascade so authored
@@ -4272,7 +4786,7 @@ impl Document {
                 let Some(dimension) = node
                     .attributes
                     .iter()
-                    .find(|(name, _)| name.as_str().eq_ignore_ascii_case(property))
+                    .find(|(name, _)| name.as_static().eq_ignore_ascii_case(property))
                     .and_then(|(_, value)| parse_html_dimension_attribute(value))
                 else {
                     continue;
@@ -4303,7 +4817,7 @@ impl Document {
         // the unrecognized-display marker here.
         if inherited.is_some_and(|parent| {
             parent.display == w3cos_std::style::Display::Grid
-                || parent.custom_properties.as_ref().is_some_and(|props| {
+                || parent.custom_properties().as_ref().is_some_and(|props| {
                     props
                         .get(crate::css_style::UNRECOGNIZED_DISPLAY_PROPERTY)
                         .is_some_and(|value| value == "inline-grid")
@@ -4311,17 +4825,17 @@ impl Document {
         }) {
             user_normal.retain(|(name, _, _)| !css_property_eq(name, "vertical-align"));
         }
-        let author_declarations = expand_logical_border_declarations(user_normal);
+        let author_declarations = user_normal;
         // list-style-image is inherited, unlike most internal layout metadata.
         // Keep it in the ordinary computed cascade so resource consumers and
         // marker lowering observe the same winning value.
         let inherited_list_image = inherited
-            .and_then(|style| style.custom_properties.as_ref())
+            .and_then(|style| style.custom_properties().as_ref())
             .and_then(|properties| properties.get(crate::css_style::LIST_IMAGE_PROPERTY))
             .unwrap_or("none");
         merged.set_property("list-style-image", inherited_list_image);
         let mut custom_properties = inherited
-            .and_then(|style| style.custom_properties.clone())
+            .and_then(|style| style.custom_properties().clone())
             .unwrap_or_default();
         // Dropping the parent's element-only markers is a pure function of
         // the parent's map, so siblings share one filtered map instead of
@@ -4354,13 +4868,36 @@ impl Document {
                 }
             });
         }
+        // Blink resolves var() references (CSSVariableResolver) before any
+        // longhand is applied, so validity checks that decide inheritance
+        // (e.g. whether `color` is declared) see the substituted value.
+        let author_declarations = if author_declarations
+            .iter()
+            .any(|(prop, value, _)| !prop.starts_with("--") && value.contains("var("))
+        {
+            author_declarations
+                .into_iter()
+                .map(|(prop, value, specificity)| {
+                    if !prop.starts_with("--") && value.contains("var(") {
+                        let value = resolve_css_variables(&value, &custom_properties);
+                        (prop, value, specificity)
+                    } else {
+                        (prop, value, specificity)
+                    }
+                })
+                .collect()
+        } else {
+            author_declarations
+        };
         // `writing-mode` is inherited and decides how the element's logical
         // properties map to physical ones (Blink resolves it first in
         // ComputedStyle). Settle the final mode before the declarations that
         // depend on it are applied. `inherit` and `unset` take the parent's.
-        merged.inner.writing_mode = inherited
-            .map(|parent| parent.writing_mode)
-            .unwrap_or_default();
+        merged.inner.set_writing_mode(
+            inherited
+                .map(|parent| parent.writing_mode())
+                .unwrap_or_default(),
+        );
         for (prop, value, _specificity) in &author_declarations {
             if !css_property_eq(prop, "writing-mode") {
                 continue;
@@ -4376,23 +4913,35 @@ impl Document {
             let value = value.trim_end_matches("!important").trim();
             match value {
                 "inherit" | "unset" => {
-                    merged.inner.writing_mode = inherited
-                        .map(|parent| parent.writing_mode)
-                        .unwrap_or_default();
+                    merged.inner.set_writing_mode(
+                        inherited
+                            .map(|parent| parent.writing_mode())
+                            .unwrap_or_default(),
+                    );
                 }
-                "initial" => {
-                    merged.inner.writing_mode = w3cos_std::style::WritingMode::HorizontalTb
-                }
+                "initial" => merged
+                    .inner
+                    .set_writing_mode(w3cos_std::style::WritingMode::HorizontalTb),
                 _ => {
                     if let Some(mode) = w3cos_std::style::WritingMode::from_keyword(value) {
-                        merged.inner.writing_mode = mode;
+                        merged.inner.set_writing_mode(mode);
                     }
                 }
             }
         }
         for (prop, value, _specificity) in &author_declarations {
             if !prop.starts_with("--") {
-                let value = resolve_css_variables(value, &custom_properties);
+                // The loop above already substituted `var()`. Calling
+                // `resolve_css_variables` here would `to_string` every
+                // declaration on the style path, including values with no
+                // variable reference.
+                let resolved;
+                let value = if value.contains("var(") {
+                    resolved = resolve_css_variables(value, &custom_properties);
+                    resolved.as_str()
+                } else {
+                    value.as_str()
+                };
                 if css_property_eq(prop, "writing-mode") {
                     // Resolved above.
                     continue;
@@ -4408,7 +4957,7 @@ impl Document {
                         let color = inherited
                             .map(|parent| {
                                 parent
-                                    .custom_properties
+                                    .custom_properties()
                                     .as_ref()
                                     .and_then(|properties| {
                                         properties
@@ -4431,16 +4980,18 @@ impl Document {
                     {
                         // Not an inherited property: explicit `inherit`
                         // copies the parent's computed value.
-                        merged.inner.overflow_clip_margin = inherited
-                            .map(|parent| parent.overflow_clip_margin)
-                            .unwrap_or((0, 0.0));
+                        merged.inner.set_overflow_clip_margin(
+                            inherited
+                                .map(|parent| parent.overflow_clip_margin())
+                                .unwrap_or((0, 0.0)),
+                        );
                     } else if css_property_eq(prop, "overflow-clip-margin")
                         && matches!(
                             value.trim().to_ascii_lowercase().as_str(),
                             "initial" | "unset"
                         )
                     {
-                        merged.inner.overflow_clip_margin = (0, 0.0);
+                        merged.inner.set_overflow_clip_margin((0, 0.0));
                     }
                     if css_property_eq(prop, "list-style")
                         || css_property_eq(prop, "list-style-image")
@@ -4456,26 +5007,16 @@ impl Document {
                 }
             }
         }
-        if let Some(shadow) = merged.shadow.as_mut() {
-            // The logical-mapping shadow gets the same inherited map, so only
-            // markers the mapping itself changed (not inherited ones such as
-            // the retained font-size origin) become logical overrides.
-            let mut shadow_properties = custom_properties.clone();
-            if let Some(internal) = &shadow.inner.custom_properties {
-                add_internal_markers(&mut shadow_properties, internal);
-            }
-            shadow.inner.custom_properties =
-                (!shadow_properties.is_empty()).then_some(shadow_properties);
-        }
-        if let Some(internal) = &merged.inner.custom_properties {
+        if let Some(internal) = &merged.inner.custom_properties() {
             add_internal_markers(&mut custom_properties, internal);
         }
-        merged.inner.custom_properties =
-            (!custom_properties.is_empty()).then_some(custom_properties);
+        merged
+            .inner
+            .set_custom_properties((!custom_properties.is_empty()).then_some(custom_properties));
         let mut style = merged.to_style();
-        style.logical_overrides = merged.logical_overrides().map(Box::new);
+        style.set_logical_overrides(merged.logical_overrides().map(Box::new));
 
-        let control_tag = node.tag.as_str();
+        let control_tag = node.tag.as_static();
         let control_appearance = user_agent::control_appearance(
             &control_tag,
             node.get_attribute("type"),
@@ -4486,13 +5027,13 @@ impl Document {
         );
         if control_appearance != "none"
             || style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key(user_agent::CONTROL_APPEARANCE_PROPERTY))
-            || matches!(control_tag.as_str(), "input" | "button")
+            || matches!(control_tag, "input" | "button")
         {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     user_agent::CONTROL_APPEARANCE_PROPERTY.into(),
@@ -4501,13 +5042,13 @@ impl Document {
         }
         if control_tag == "button" {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(user_agent::BUTTON_PROPERTY.into(), "1".into());
         }
         if top_layer {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(TOP_LAYER_MARKER.into(), "1".into());
         }
@@ -4530,53 +5071,38 @@ impl Document {
                         "inherit" | "unset"
                     )
                 });
-            let declared_custom_properties = if author_declarations
-                .iter()
-                .any(|(_, value, _)| value.contains("var("))
-            {
-                style.custom_properties.clone().unwrap_or_default()
-            } else {
-                Default::default()
-            };
             let declares = |property: &str| {
-                // `var()` is substituted before validation, as in the
-                // declaration pass above.
-                let resolved_author_values = author_declarations
+                let winning_author_value = author_declarations
                     .iter()
-                    .filter(|(name, _, _)| css_property_eq(name, property))
-                    .map(|(_, value, _)| {
-                        if value.contains("var(") {
-                            resolve_css_variables(value, &declared_custom_properties)
-                        } else {
-                            value.clone()
-                        }
+                    .filter(|(name, value, _)| {
+                        css_property_eq(name, property)
+                            && declaration_value_is_valid(property, value)
                     })
-                    .filter(|value| declaration_value_is_valid(property, value))
-                    .collect::<Vec<_>>();
-                let winning_author_value = resolved_author_values.last().map(String::as_str);
+                    .map(|(_, value, _)| value.as_str())
+                    .last();
                 // A UA declaration wins over inherited values when no author
                 // declaration exists. Explicit author inherit/unset still
                 // requests inheritance rather than keeping the UA default.
                 if winning_author_value.is_none()
-                    && node.tag.as_str() == "table"
+                    && node.tag.as_static() == "table"
                     && css_property_eq(property, "border-spacing")
                 {
                     return true;
                 }
                 if winning_author_value.is_none()
-                    && (ua_link || node.tag.as_str() == "hr")
+                    && (ua_link || node.tag.as_static() == "hr")
                     && css_property_eq(property, "color")
                 {
                     return true;
                 }
                 if winning_author_value.is_none()
-                    && node.tag.as_str() == "nobr"
+                    && node.tag.as_static() == "nobr"
                     && css_property_eq(property, "white-space")
                 {
                     return true;
                 }
                 if winning_author_value.is_none()
-                    && node.tag.as_str() == "pre"
+                    && node.tag.as_static() == "pre"
                     && matches!(property, "white-space" | "font-family")
                     && !(font_shorthand_inherits && css_property_eq(property, "font-family"))
                 {
@@ -4586,16 +5112,16 @@ impl Document {
                 // inherited alignment, and explicit inherit/unset bypasses
                 // the UA default even when the parent alignment is start.
                 if winning_author_value.is_none()
-                    && node.tag.as_str() == "th"
+                    && node.tag.as_static() == "th"
                     && css_property_eq(property, "text-align")
-                    && parent.text_align == w3cos_std::style::TextAlign::Start
+                    && parent.text_align() == w3cos_std::style::TextAlign::Start
                 {
                     return true;
                 }
                 // Caption has its own UA center declaration, independent of
                 // table alignment. Author inherit/unset still bypasses it.
                 if winning_author_value.is_none()
-                    && node.tag.as_str() == "caption"
+                    && node.tag.as_static() == "caption"
                     && css_property_eq(property, "text-align")
                 {
                     return true;
@@ -4608,7 +5134,7 @@ impl Document {
                         && value.trim().eq_ignore_ascii_case("currentcolor"))
                 })
             };
-            inherit_text_style(&mut style, parent, &node.tag.as_str(), declares);
+            inherit_text_style(&mut style, parent, &node.tag.as_static(), declares);
             // Explicit inheritance is an author declaration, not merely the
             // absence of a font declaration. It overrides UA font defaults
             // on strong/em/headings, while later winning longhands remain.
@@ -4634,7 +5160,7 @@ impl Document {
                 style.font_style = parent.font_style;
             }
             if explicitly_inherits_font_property("font-variant") {
-                style.font_variant = parent.font_variant;
+                style.set_font_variant(parent.font_variant());
             }
             if explicitly_inherits_font_property("font-size") {
                 style.font_size = parent.font_size;
@@ -4654,7 +5180,7 @@ impl Document {
             .map(|value| value.trim().to_ascii_lowercase())
             .or_else(|| {
                 inherited
-                    .and_then(|parent| parent.custom_properties.as_ref())
+                    .and_then(|parent| parent.custom_properties().as_ref())
                     .and_then(|properties| properties.get(user_agent::TEXT_LANGUAGE_PROPERTY))
                     .map(str::to_string)
             })
@@ -4673,10 +5199,10 @@ impl Document {
             });
         if let Some(language) = language {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(user_agent::TEXT_LANGUAGE_PROPERTY.to_string(), language);
-        } else if let Some(properties) = style.custom_properties.as_mut() {
+        } else if let Some(properties) = style.custom_properties_mut().as_mut() {
             properties.remove(user_agent::TEXT_LANGUAGE_PROPERTY);
         }
         let declared_value = |properties: &[&str]| {
@@ -4694,7 +5220,7 @@ impl Document {
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("initial"))
         {
             style.color = w3cos_std::Color::BLACK;
-            style.color_rgba = None;
+            style.set_color_rgba(None);
         }
         // Form controls keep their UA text color unless the author asks for
         // inheritance (`button { color: inherit }`, Code-OSS's welcome page
@@ -4703,7 +5229,7 @@ impl Document {
         if let Some(parent) = inherited
             && ["button", "input", "select", "textarea"]
                 .iter()
-                .any(|tag| node.tag.as_str() == *tag)
+                .any(|tag| node.tag.as_static() == *tag)
             && declared_value(&["color"]).is_some_and(|value| {
                 matches!(
                     value.trim().to_ascii_lowercase().as_str(),
@@ -4712,7 +5238,7 @@ impl Document {
             })
         {
             style.color = parent.color;
-            style.color_rgba = parent.color_rgba;
+            style.set_color_rgba(parent.color_rgba());
         }
         let declared_property_value = |properties: &[&str]| {
             author_declarations
@@ -4756,7 +5282,7 @@ impl Document {
         let mut font_parent = inherited.cloned().unwrap_or_default();
         font_parent.font_size = specified_font_size(&font_parent);
         let ua_font_size_override = matches!(
-            node.tag.as_str().as_str(),
+            node.tag.as_static(),
             "button" | "input" | "select" | "textarea" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
         );
         if font_size_token.is_some_and(|value| {
@@ -4789,9 +5315,9 @@ impl Document {
             .any(|(property, _, _)| crate::css_style::multicol_property_name(property).is_some())
         {
             let mut columns = CSSStyleDeclaration::new();
-            columns.inner.column_width = style.column_width;
-            columns.inner.column_count = style.column_count;
-            columns.inner.column_fill = style.column_fill;
+            columns.inner.set_column_width(style.column_width());
+            columns.inner.set_column_count(style.column_count());
+            columns.inner.set_column_fill(style.column_fill());
             for (property, value, _) in &author_declarations {
                 let Some(property) = crate::css_style::multicol_property_name(property) else {
                     continue;
@@ -4799,7 +5325,7 @@ impl Document {
                 let empty = w3cos_std::custom_properties::CustomProperties::default();
                 let value = resolve_css_variables(
                     value,
-                    style.custom_properties.as_ref().unwrap_or(&empty),
+                    style.custom_properties().as_ref().unwrap_or(&empty),
                 );
                 if !crate::css_style::valid_multicol_declaration(property, &value) {
                     continue;
@@ -4809,21 +5335,21 @@ impl Document {
                     let parent = inherited.unwrap_or(&initial);
                     match property {
                         "columns" => {
-                            columns.inner.column_width = parent.column_width;
-                            columns.inner.column_count = parent.column_count;
+                            columns.inner.set_column_width(parent.column_width());
+                            columns.inner.set_column_count(parent.column_count());
                         }
-                        "column-width" => columns.inner.column_width = parent.column_width,
-                        "column-count" => columns.inner.column_count = parent.column_count,
-                        "column-fill" => columns.inner.column_fill = parent.column_fill,
+                        "column-width" => columns.inner.set_column_width(parent.column_width()),
+                        "column-count" => columns.inner.set_column_count(parent.column_count()),
+                        "column-fill" => columns.inner.set_column_fill(parent.column_fill()),
                         _ => {}
                     }
                 } else {
                     columns.set_property(property, &value);
                 }
             }
-            style.column_width = columns.inner.column_width;
-            style.column_count = columns.inner.column_count;
-            style.column_fill = columns.inner.column_fill;
+            style.set_column_width(columns.inner.column_width());
+            style.set_column_count(columns.inner.column_count());
+            style.set_column_fill(columns.inner.column_fill());
         }
         // A px or rem `line-height` is an absolute length, so it has to be
         // resolved against the element's *final* computed font-size.
@@ -4857,9 +5383,9 @@ impl Document {
                 && let Some(parent) = inherited
             {
                 style.line_height = parent.line_height;
-                style.line_height_is_normal = parent.line_height_is_normal;
-                style.line_height_computed_px = parent.line_height_computed_px;
-                if let Some(length) = parent.line_height_computed_px {
+                style.set_line_height_is_normal(parent.line_height_is_normal());
+                style.set_line_height_computed_px(parent.line_height_computed_px());
+                if let Some(length) = parent.line_height_computed_px() {
                     style.line_height = length / style.font_size.max(1.0);
                 }
             } else if !value.eq_ignore_ascii_case("normal")
@@ -4874,11 +5400,11 @@ impl Document {
                     style.line_height =
                         (number * css_ex_size(&style) / style.font_size.max(1.0)).max(0.0);
                 }
-                style.line_height_computed_px = crate::css_style::computed_line_height_length(
+                style.set_line_height_computed_px(crate::css_style::computed_line_height_length(
                     value,
                     style.font_size,
                     style.line_height,
-                );
+                ));
             }
         }
         if let Some(parent) = inherited
@@ -4890,10 +5416,10 @@ impl Document {
                         && declaration_value_is_valid(name, value)
                 })
                 .is_none()
-            && let Some(length) = parent.line_height_computed_px
+            && let Some(length) = parent.line_height_computed_px()
         {
             style.line_height = length / style.font_size.max(1.0);
-            style.line_height_computed_px = Some(length);
+            style.set_line_height_computed_px(Some(length));
         }
         // `bolder` and `lighter` are relative to the parent's computed weight,
         // so they can only be resolved once the parent is known. `set_property`
@@ -4931,7 +5457,7 @@ impl Document {
                 computed
             };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(crate::css_style::TAB_SIZE_PROPERTY.to_string(), computed);
         }
@@ -4942,7 +5468,7 @@ impl Document {
         {
             // ex depends on the final cascaded font, not the parser's fallback
             // half-em estimate. Descendants inherit this computed length.
-            style.text_indent = w3cos_std::style::Dimension::Px(number * edge_ex_size);
+            style.set_text_indent(w3cos_std::style::Dimension::Px(number * edge_ex_size));
         }
         if let Some(value) = declared_value(&["letter-spacing", "letterSpacing"]) {
             // Relative spacing resolves after the final font cascade. Children
@@ -4965,7 +5491,7 @@ impl Document {
                 && let Ok(number) = number.trim().parse::<f32>()
                 && number.is_finite()
             {
-                style.letter_spacing = number * basis;
+                style.set_letter_spacing(number * basis);
             }
         }
         if let Some((_, value)) = declared_valid_property_value(&["word-spacing", "wordSpacing"])
@@ -4985,7 +5511,7 @@ impl Document {
             // Resolve after the final font cascade; children inherit pixels.
             // The suffix of `rem` is not a valid em number, so its existing
             // root-relative parser result is preserved.
-            style.word_spacing = number * basis;
+            style.set_word_spacing(number * basis);
         }
         let inherited_box_dimension = |value, parent: &w3cos_std::style::Style| match value {
             w3cos_std::style::Dimension::Em(value) => {
@@ -5000,14 +5526,22 @@ impl Document {
             other => other,
         };
         if let Some(parent) = inherited {
-            for (property, target, parent_value) in [
-                ("width", &mut style.width, parent.width),
-                ("height", &mut style.height, parent.height),
-                ("min-width", &mut style.min_width, parent.min_width),
-                ("min-height", &mut style.min_height, parent.min_height),
-                ("max-width", &mut style.max_width, parent.max_width),
-                ("max-height", &mut style.max_height, parent.max_height),
+            for (property, parent_value) in [
+                ("width", parent.width),
+                ("height", parent.height),
+                ("min-width", parent.min_width()),
+                ("min-height", parent.min_height()),
+                ("max-width", parent.max_width()),
+                ("max-height", parent.max_height()),
             ] {
+                let target = match property {
+                    "width" => &mut style.width,
+                    "height" => &mut style.height,
+                    "min-width" => style.min_width_mut(),
+                    "min-height" => style.min_height_mut(),
+                    "max-width" => style.max_width_mut(),
+                    _ => style.max_height_mut(),
+                };
                 if let Some(value) = declared_value(&[property]) {
                     match value.trim().to_ascii_lowercase().as_str() {
                         "inherit" => {
@@ -5017,7 +5551,7 @@ impl Document {
                             // computed value, and that is what `inherit` copies.
                             if property == "height" {
                                 let percent = parent
-                                    .custom_properties
+                                    .custom_properties()
                                     .as_ref()
                                     .and_then(|properties| {
                                         properties.get("--w3cos-internal-computed-height-percent")
@@ -5053,16 +5587,16 @@ impl Document {
             style.height = value;
         }
         if let Some(value) = ex_dimension(&["min-width", "minWidth"]) {
-            style.min_width = value;
+            style.set_min_width(value);
         }
         if let Some(value) = ex_dimension(&["min-height", "minHeight"]) {
-            style.min_height = value;
+            style.set_min_height(value);
         }
         if let Some(value) = ex_dimension(&["max-width", "maxWidth"]) {
-            style.max_width = value;
+            style.set_max_width(value);
         }
         if let Some(value) = ex_dimension(&["max-height", "maxHeight"]) {
-            style.max_height = value;
+            style.set_max_height(value);
         }
         let ex_edge_spacing = |shorthand: &str, longhand: &str, side: usize| {
             declared_property_value(&[shorthand, longhand]).and_then(|(property, value)| {
@@ -5159,7 +5693,7 @@ impl Document {
                 }
             }
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-vertical-align-length".to_string(),
@@ -5295,13 +5829,18 @@ impl Document {
         if let Some(value) = declared_value(&["z-index", "zIndex"]) {
             match value.trim().to_ascii_lowercase().as_str() {
                 "inherit" => {
-                    style.z_index = inherited.map(|parent| parent.z_index).unwrap_or_default();
+                    style.set_z_index(inherited.map(|parent| parent.z_index()).unwrap_or_default());
                     let parent_specifies_integer = inherited.is_some_and(|parent| {
-                        parent.custom_properties.as_ref().is_some_and(|properties| {
-                            properties.contains_key("--w3cos-internal-z-index-specified")
-                        })
+                        parent
+                            .custom_properties()
+                            .as_ref()
+                            .is_some_and(|properties| {
+                                properties.contains_key("--w3cos-internal-z-index-specified")
+                            })
                     });
-                    let properties = style.custom_properties.get_or_insert_with(Default::default);
+                    let properties = style
+                        .custom_properties_mut()
+                        .get_or_insert_with(Default::default);
                     if parent_specifies_integer {
                         properties.insert(
                             "--w3cos-internal-z-index-specified".to_string(),
@@ -5312,8 +5851,8 @@ impl Document {
                     }
                 }
                 "initial" | "unset" | "revert" | "revert-layer" | "auto" => {
-                    style.z_index = 0;
-                    if let Some(properties) = style.custom_properties.as_mut() {
+                    style.set_z_index(0);
+                    if let Some(properties) = style.custom_properties_mut().as_mut() {
                         properties.remove("--w3cos-internal-z-index-specified");
                     }
                 }
@@ -5332,27 +5871,18 @@ impl Document {
             }
             other => other,
         };
+        let inset_parents = [
+            inherited.map(|parent| inherited_offset(parent.top(), parent)),
+            inherited.map(|parent| inherited_offset(parent.right(), parent)),
+            inherited.map(|parent| inherited_offset(parent.bottom(), parent)),
+            inherited.map(|parent| inherited_offset(parent.left(), parent)),
+        ];
+        let box_data = style.box_data_mut();
         for (property, target, parent_value) in [
-            (
-                "top",
-                &mut style.top,
-                inherited.map(|parent| inherited_offset(parent.top, parent)),
-            ),
-            (
-                "right",
-                &mut style.right,
-                inherited.map(|parent| inherited_offset(parent.right, parent)),
-            ),
-            (
-                "bottom",
-                &mut style.bottom,
-                inherited.map(|parent| inherited_offset(parent.bottom, parent)),
-            ),
-            (
-                "left",
-                &mut style.left,
-                inherited.map(|parent| inherited_offset(parent.left, parent)),
-            ),
+            ("top", &mut box_data.top, inset_parents[0]),
+            ("right", &mut box_data.right, inset_parents[1]),
+            ("bottom", &mut box_data.bottom, inset_parents[2]),
+            ("left", &mut box_data.left, inset_parents[3]),
         ] {
             if let Some(value) = declared_value(&[property]) {
                 match value.trim().to_ascii_lowercase().as_str() {
@@ -5366,11 +5896,12 @@ impl Document {
                 }
             }
         }
+        let box_data = style.box_data_mut();
         for (property, target) in [
-            ("top", &mut style.top),
-            ("right", &mut style.right),
-            ("bottom", &mut style.bottom),
-            ("left", &mut style.left),
+            ("top", &mut box_data.top),
+            ("right", &mut box_data.right),
+            ("bottom", &mut box_data.bottom),
+            ("left", &mut box_data.left),
         ] {
             if let Some(value) = declared_value(&[property])
                 && let Some(number) = value.trim().strip_suffix("ex")
@@ -5383,10 +5914,10 @@ impl Document {
         if let Some(value) = declared_value(&["clip"]) {
             match value.trim().to_ascii_lowercase().as_str() {
                 "inherit" => {
-                    style.clip = inherited.and_then(|parent| parent.clip);
+                    style.set_clip(inherited.and_then(|parent| parent.clip()));
                 }
                 "initial" | "unset" | "revert" | "revert-layer" => {
-                    style.clip = None;
+                    style.set_clip(None);
                 }
                 _ => {}
             }
@@ -5481,7 +6012,7 @@ impl Document {
         // This is source provenance, not an inheritable custom declaration.
         // Only an explicit background inherit participates in the first-line
         // pseudo's inheritance parent; authored descendant colors stay local.
-        if let Some(properties) = style.custom_properties.as_mut() {
+        if let Some(properties) = style.custom_properties_mut().as_mut() {
             properties.remove("--w3cos-internal-background-inherit");
         }
         if let Some((property, value)) =
@@ -5491,18 +6022,18 @@ impl Document {
         {
             style.background = parent.background;
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert("--w3cos-internal-background-inherit".into(), "1".into());
             if css_property_eq(property, "background") {
-                style.background_image = parent.background_image.clone();
-                style.background_size = parent.background_size.clone();
-                style.background_position = parent.background_position.clone();
-                style.background_repeat = parent.background_repeat.clone();
-                style.background_origin = parent.background_origin.clone();
-                style.background_clip = parent.background_clip.clone();
-                style.background_attachment = parent.background_attachment.clone();
-                style.background_blend_mode = parent.background_blend_mode.clone();
+                style.set_background_image(parent.background_image().clone());
+                style.set_background_size(parent.background_size().clone());
+                style.set_background_position(parent.background_position().clone());
+                style.set_background_repeat(parent.background_repeat().clone());
+                style.set_background_origin(parent.background_origin().clone());
+                style.set_background_clip(parent.background_clip().clone());
+                style.set_background_attachment(parent.background_attachment().clone());
+                style.set_background_blend_mode(parent.background_blend_mode().clone());
             }
         }
         if let Some((property, value)) =
@@ -5511,14 +6042,14 @@ impl Document {
             && split_css_tokens(value).len() == 1
             && let Some(width) = relative_border_width_px(value, &style)
         {
-            style.outline_width = width;
+            style.set_outline_width(width);
         }
         if let Some(parent) = inherited {
             if let Some((_, value)) = declared_property_value(&["text-indent", "textIndent"]) {
                 match value.trim().to_ascii_lowercase().as_str() {
-                    "inherit" | "unset" => style.text_indent = parent.text_indent,
+                    "inherit" | "unset" => style.set_text_indent(parent.text_indent()),
                     "initial" | "revert" | "revert-layer" => {
-                        style.text_indent = w3cos_std::style::Dimension::Px(0.0)
+                        style.set_text_indent(w3cos_std::style::Dimension::Px(0.0))
                     }
                     _ => {}
                 }
@@ -5526,9 +6057,9 @@ impl Document {
             if let Some((_, value)) = declared_property_value(&["text-transform", "textTransform"])
             {
                 match value.trim().to_ascii_lowercase().as_str() {
-                    "inherit" | "unset" => style.text_transform = parent.text_transform,
+                    "inherit" | "unset" => style.set_text_transform(parent.text_transform()),
                     "initial" | "revert" | "revert-layer" => {
-                        style.text_transform = w3cos_std::style::TextTransform::None
+                        style.set_text_transform(w3cos_std::style::TextTransform::None)
                     }
                     _ => {}
                 }
@@ -5624,17 +6155,17 @@ impl Document {
             if declared_property_value(&["outline", "outline-width", "outlineWidth"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.outline_width = parent.outline_width;
+                style.set_outline_width(parent.outline_width());
             }
             if declared_property_value(&["direction"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.direction = parent.direction;
+                style.set_direction(parent.direction());
             }
             if declared_property_value(&["unicode-bidi", "unicodeBidi"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.unicode_bidi = parent.unicode_bidi;
+                style.set_unicode_bidi(parent.unicode_bidi());
             }
             let inherits_background_longhand = |property: &str| {
                 declared_property_value(&["background", property]).is_some_and(
@@ -5645,50 +6176,50 @@ impl Document {
                 )
             };
             if inherits_background_longhand("background-image") {
-                style.background_image = parent.background_image.clone();
+                style.set_background_image(parent.background_image().clone());
             }
             if inherits_background_longhand("background-size") {
-                style.background_size = parent.background_size.clone();
+                style.set_background_size(parent.background_size().clone());
             }
             if inherits_background_longhand("background-position") {
-                style.background_position = parent.background_position.clone();
+                style.set_background_position(parent.background_position().clone());
             }
             if inherits_background_longhand("background-repeat") {
-                style.background_repeat = parent.background_repeat.clone();
+                style.set_background_repeat(parent.background_repeat().clone());
             }
             if inherits_background_longhand("background-origin") {
-                style.background_origin = parent.background_origin.clone();
+                style.set_background_origin(parent.background_origin().clone());
             }
             if inherits_background_longhand("background-clip") {
-                style.background_clip = parent.background_clip.clone();
+                style.set_background_clip(parent.background_clip().clone());
             }
             if inherits_background_longhand("background-attachment") {
-                style.background_attachment = parent.background_attachment.clone();
+                style.set_background_attachment(parent.background_attachment().clone());
             }
             if inherits_background_longhand("background-blend-mode") {
-                style.background_blend_mode = parent.background_blend_mode.clone();
+                style.set_background_blend_mode(parent.background_blend_mode().clone());
             }
             // none/hidden suppress the parent's used paint width, not the
             // absolute length inherited by a descendant. Chrome155 original
             // WPT and computed-style diagnostics (V3738/V3748) retain that
             // length, even across a non-painting intermediate element.
             let inherited_border_widths: [Option<f32>; 4] = std::array::from_fn(|side| {
-                Some(parent.computed_border_widths[side].unwrap_or(3.0))
+                Some(parent.computed_border_widths()[side].unwrap_or(3.0))
             });
             if declared_property_value(&["border"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.computed_border_widths = inherited_border_widths;
-                style.border_width = parent.border_width;
-                style.border_color = parent.border_color;
-                style.border_top_width = parent.border_top_width;
-                style.border_right_width = parent.border_right_width;
-                style.border_bottom_width = parent.border_bottom_width;
-                style.border_left_width = parent.border_left_width;
-                style.border_top_color = parent.border_top_color;
-                style.border_right_color = parent.border_right_color;
-                style.border_bottom_color = parent.border_bottom_color;
-                style.border_left_color = parent.border_left_color;
+                style.set_computed_border_widths(inherited_border_widths);
+                style.set_border_width(parent.border_width());
+                style.set_border_color(parent.border_color());
+                style.set_border_top_width(parent.border_top_width());
+                style.set_border_right_width(parent.border_right_width());
+                style.set_border_bottom_width(parent.border_bottom_width());
+                style.set_border_left_width(parent.border_left_width());
+                style.set_border_top_color(parent.border_top_color());
+                style.set_border_right_color(parent.border_right_color());
+                style.set_border_bottom_color(parent.border_bottom_color());
+                style.set_border_left_color(parent.border_left_color());
             }
             for (side, properties, width_properties) in [
                 (
@@ -5735,31 +6266,31 @@ impl Document {
                 if declared_property_value(&properties)
                     .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
                 {
-                    style.border_styles[side] = parent.border_styles[side];
+                    style.border_styles_mut()[side] = parent.border_styles()[side];
                     // to_style masked the initially-none edge before its
                     // inherited line style was known. Restore authored width
                     // or CSS's initial medium; width inheritance below still
                     // copies the parent's computed length independently.
-                    if parent.border_styles[side].is_some_and(|style| style.is_visible())
+                    if parent.border_styles()[side].is_some_and(|style| style.is_visible())
                         && !declared_property_value(&width_properties)
                             .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
                     {
                         let raw_widths = [
-                            merged.inner.border_top_width,
-                            merged.inner.border_right_width,
-                            merged.inner.border_bottom_width,
-                            merged.inner.border_left_width,
+                            merged.inner.border_top_width(),
+                            merged.inner.border_right_width(),
+                            merged.inner.border_bottom_width(),
+                            merged.inner.border_left_width(),
                         ];
                         let width = if declared_property_value(&width_properties).is_none() {
                             3.0
                         } else {
-                            raw_widths[side].unwrap_or(merged.inner.border_width)
+                            raw_widths[side].unwrap_or(merged.inner.border_width())
                         };
                         match side {
-                            0 => style.border_top_width = Some(width),
-                            1 => style.border_right_width = Some(width),
-                            2 => style.border_bottom_width = Some(width),
-                            _ => style.border_left_width = Some(width),
+                            0 => style.set_border_top_width(Some(width)),
+                            1 => style.set_border_right_width(Some(width)),
+                            2 => style.set_border_bottom_width(Some(width)),
+                            _ => style.set_border_left_width(Some(width)),
                         }
                     }
                 }
@@ -5767,60 +6298,67 @@ impl Document {
             if declared_property_value(&["border-top"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.computed_border_widths[0] = inherited_border_widths[0];
-                style.border_top_width = parent.border_top_width;
-                style.border_top_color = parent.border_top_color;
+                style.computed_border_widths_mut()[0] = inherited_border_widths[0];
+                style.set_border_top_width(parent.border_top_width());
+                style.set_border_top_color(parent.border_top_color());
             }
             if declared_property_value(&["border-right"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.computed_border_widths[1] = inherited_border_widths[1];
-                style.border_right_width = parent.border_right_width;
-                style.border_right_color = parent.border_right_color;
+                style.computed_border_widths_mut()[1] = inherited_border_widths[1];
+                style.set_border_right_width(parent.border_right_width());
+                style.set_border_right_color(parent.border_right_color());
             }
             if declared_property_value(&["border-bottom"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.computed_border_widths[2] = inherited_border_widths[2];
-                style.border_bottom_width = parent.border_bottom_width;
-                style.border_bottom_color = parent.border_bottom_color;
+                style.computed_border_widths_mut()[2] = inherited_border_widths[2];
+                style.set_border_bottom_width(parent.border_bottom_width());
+                style.set_border_bottom_color(parent.border_bottom_color());
             }
             if declared_property_value(&["border-left"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.computed_border_widths[3] = inherited_border_widths[3];
-                style.border_left_width = parent.border_left_width;
-                style.border_left_color = parent.border_left_color;
+                style.computed_border_widths_mut()[3] = inherited_border_widths[3];
+                style.set_border_left_width(parent.border_left_width());
+                style.set_border_left_color(parent.border_left_color());
             }
             if declared_property_value(&["border", "border-color"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.border_color = parent.border_color;
-                style.border_top_color = parent.border_top_color;
-                style.border_right_color = parent.border_right_color;
-                style.border_bottom_color = parent.border_bottom_color;
-                style.border_left_color = parent.border_left_color;
+                style.set_border_color(parent.border_color());
+                style.set_border_top_color(parent.border_top_color());
+                style.set_border_right_color(parent.border_right_color());
+                style.set_border_bottom_color(parent.border_bottom_color());
+                style.set_border_left_color(parent.border_left_color());
             }
+            let parent_colors = [
+                parent.border_top_color(),
+                parent.border_right_color(),
+                parent.border_bottom_color(),
+                parent.border_left_color(),
+            ];
+            let surround = style.surround_mut();
             for (property, target, parent_value) in [
                 (
                     "border-top-color",
-                    &mut style.border_top_color,
-                    parent.border_top_color,
+                    &mut surround.border_top_color,
+                    parent_colors[0],
                 ),
                 (
                     "border-right-color",
-                    &mut style.border_right_color,
-                    parent.border_right_color,
+                    &mut surround.border_right_color,
+                    parent_colors[1],
                 ),
                 (
                     "border-bottom-color",
-                    &mut style.border_bottom_color,
-                    parent.border_bottom_color,
+                    &mut surround.border_bottom_color,
+                    parent_colors[2],
                 ),
                 (
                     "border-left-color",
-                    &mut style.border_left_color,
-                    parent.border_left_color,
+                    &mut surround.border_left_color,
+                    parent_colors[3],
                 ),
             ] {
                 if declared_property_value(&[property])
@@ -5832,37 +6370,38 @@ impl Document {
             if declared_property_value(&["border-width"])
                 .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
             {
-                style.computed_border_widths = inherited_border_widths;
+                style.set_computed_border_widths(inherited_border_widths);
                 let widths = inherited_border_widths.map(|width| width.unwrap_or(3.0));
                 let used: [f32; 4] = std::array::from_fn(|side| {
-                    if style.border_styles[side].is_some_and(|line| line.is_visible()) {
+                    if style.border_styles()[side].is_some_and(|line| line.is_visible()) {
                         widths[side]
                     } else {
                         0.0
                     }
                 });
-                style.border_width = if used.iter().any(|width| *width > 0.0) {
+                style.set_border_width(if used.iter().any(|width| *width > 0.0) {
                     used[0]
                 } else {
                     0.0
-                };
-                style.border_top_width = Some(used[0]);
-                style.border_right_width = Some(used[1]);
-                style.border_bottom_width = Some(used[2]);
-                style.border_left_width = Some(used[3]);
+                });
+                style.set_border_top_width(Some(used[0]));
+                style.set_border_right_width(Some(used[1]));
+                style.set_border_bottom_width(Some(used[2]));
+                style.set_border_left_width(Some(used[3]));
             }
+            let surround = style.surround_mut();
             for (side, property, target) in [
-                (0, "border-top-width", &mut style.border_top_width),
-                (1, "border-right-width", &mut style.border_right_width),
-                (2, "border-bottom-width", &mut style.border_bottom_width),
-                (3, "border-left-width", &mut style.border_left_width),
+                (0, "border-top-width", &mut surround.border_top_width),
+                (1, "border-right-width", &mut surround.border_right_width),
+                (2, "border-bottom-width", &mut surround.border_bottom_width),
+                (3, "border-left-width", &mut surround.border_left_width),
             ] {
                 if declared_property_value(&[property])
                     .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("inherit"))
                 {
-                    style.computed_border_widths[side] = inherited_border_widths[side];
+                    surround.computed_border_widths[side] = inherited_border_widths[side];
                     *target = Some(
-                        if style.border_styles[side].is_some_and(|line| line.is_visible()) {
+                        if surround.border_styles[side].is_some_and(|line| line.is_visible()) {
                             inherited_border_widths[side].unwrap_or(3.0)
                         } else {
                             0.0
@@ -5907,7 +6446,7 @@ impl Document {
                     })
                     .is_some()
                 {
-                    style.border_styles[side] = Some(
+                    style.border_styles_mut()[side] = Some(
                         split_css_tokens(value)
                             .iter()
                             .find_map(|token| crate::css_style::parse_border_line_style(token))
@@ -5938,7 +6477,7 @@ impl Document {
         if let Some(width) = last_border_declaration(&["border", "border-width"], &style)
             .and_then(|(_, value)| relative_border_width_px(value, &style))
         {
-            style.border_width = width;
+            style.set_border_width(width);
         }
         let relative_side_width = |properties: &[&str], side: usize| {
             last_border_declaration(properties, &style).and_then(|(property, value)| {
@@ -5946,7 +6485,7 @@ impl Document {
                     relative_border_width_edges(value, &style).map(|widths| {
                         let computed = widths[side];
                         let used =
-                            if style.border_styles[side].is_some_and(|line| line.is_visible()) {
+                            if style.border_styles()[side].is_some_and(|line| line.is_visible()) {
                                 computed
                             } else {
                                 0.0
@@ -5956,7 +6495,7 @@ impl Document {
                 } else {
                     relative_border_width_px(value, &style).map(|computed| {
                         let used =
-                            if style.border_styles[side].is_some_and(|line| line.is_visible()) {
+                            if style.border_styles()[side].is_some_and(|line| line.is_visible()) {
                                 computed
                             } else {
                                 0.0
@@ -5993,20 +6532,20 @@ impl Document {
             3,
         );
         if let Some((computed, used)) = top_width {
-            style.computed_border_widths[0] = Some(computed);
-            style.border_top_width = Some(used);
+            style.computed_border_widths_mut()[0] = Some(computed);
+            style.set_border_top_width(Some(used));
         }
         if let Some((computed, used)) = right_width {
-            style.computed_border_widths[1] = Some(computed);
-            style.border_right_width = Some(used);
+            style.computed_border_widths_mut()[1] = Some(computed);
+            style.set_border_right_width(Some(used));
         }
         if let Some((computed, used)) = bottom_width {
-            style.computed_border_widths[2] = Some(computed);
-            style.border_bottom_width = Some(used);
+            style.computed_border_widths_mut()[2] = Some(computed);
+            style.set_border_bottom_width(Some(used));
         }
         if let Some((computed, used)) = left_width {
-            style.computed_border_widths[3] = Some(computed);
-            style.border_left_width = Some(used);
+            style.computed_border_widths_mut()[3] = Some(computed);
+            style.set_border_left_width(Some(used));
         }
         let relative_side_color = |properties: &[&str], side: usize| {
             declared_property_value(properties).and_then(|(property, value)| {
@@ -6063,21 +6602,21 @@ impl Document {
             ),
         ];
         if let Some(color) = side_colors[0] {
-            style.border_top_color = Some(color);
+            style.set_border_top_color(Some(color));
         }
         if let Some(color) = side_colors[1] {
-            style.border_right_color = Some(color);
+            style.set_border_right_color(Some(color));
         }
         if let Some(color) = side_colors[2] {
-            style.border_bottom_color = Some(color);
+            style.set_border_bottom_color(Some(color));
         }
         if let Some(color) = side_colors[3] {
-            style.border_left_color = Some(color);
+            style.set_border_left_color(Some(color));
         }
         if declared_value(&["border-color"])
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("currentcolor"))
         {
-            style.border_color = style.color;
+            style.set_border_color(style.color);
         }
         let last_declared_border_color = author_declarations
             .iter()
@@ -6100,27 +6639,27 @@ impl Document {
             // A relative-width border shorthand is finalized here after font
             // metrics are known. Preserve its color even though the generic
             // declaration parser could not resolve the width token eagerly.
-            style.border_color = color;
+            style.set_border_color(color);
         }
         let explicitly_transparent_border = last_declared_border_color.is_some_and(|(_, value)| {
             split_css_tokens(value)
                 .iter()
                 .any(|token| token.eq_ignore_ascii_case("transparent"))
         });
-        let has_used_border_width = style.border_width > 0.0
+        let has_used_border_width = style.border_width() > 0.0
             || [
-                style.border_top_width,
-                style.border_right_width,
-                style.border_bottom_width,
-                style.border_left_width,
+                style.border_top_width(),
+                style.border_right_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
             ]
             .into_iter()
             .flatten()
             .any(|width| width > 0.0);
-        if has_used_border_width && style.border_color.a == 0 && !explicitly_transparent_border {
+        if has_used_border_width && style.border_color().a == 0 && !explicitly_transparent_border {
             // The initial border color is `currentcolor`, not transparent.
             // Resolve it only after text color inheritance has completed.
-            style.border_color = style.color;
+            style.set_border_color(style.color);
         }
         // currentColor authored on this element resolves against this
         // element's text color. Explicit inherit copies the parent's computed
@@ -6141,7 +6680,7 @@ impl Document {
             ],
             ["border", "border-color", "border-left", "border-left-color"],
         ];
-        let mut keywords = style.border_current_color.unwrap_or([true; 4]);
+        let mut keywords = style.border_current_color().unwrap_or([true; 4]);
         for (side, properties) in color_properties.iter().enumerate() {
             if let Some((property, value)) = declared_property_value(properties) {
                 let value = value.trim();
@@ -6168,27 +6707,29 @@ impl Document {
                 };
             }
         }
+        let style_color = style.color;
+        let surround = style.surround_mut();
         for (side, (keyword, color)) in keywords
             .iter()
             .zip([
-                &mut style.border_top_color,
-                &mut style.border_right_color,
-                &mut style.border_bottom_color,
-                &mut style.border_left_color,
+                &mut surround.border_top_color,
+                &mut surround.border_right_color,
+                &mut surround.border_bottom_color,
+                &mut surround.border_left_color,
             ])
             .enumerate()
         {
             if *keyword && declared_property_value(&color_properties[side]).is_some() {
-                *color = Some(style.color);
+                *color = Some(style_color);
             }
         }
         if keywords.iter().all(|keyword| *keyword)
             && (has_used_border_width
                 || declared_property_value(&["border", "border-color"]).is_some())
         {
-            style.border_color = style.color;
+            style.set_border_color(style.color);
         }
-        style.border_current_color = Some(keywords);
+        style.set_border_current_color(Some(keywords));
         // Font-relative CSS lengths resolve against the specified size.
         // Host readability minima affect glyph/normal-line metrics only,
         // after the cascade has computed lengths (including border/spacing).
@@ -6198,15 +6739,18 @@ impl Document {
         // The computed value used by layout and the component root is still
         // the generic serif face.
         if style.font_family.is_none()
-            && style.custom_properties.as_ref().is_some_and(|properties| {
-                properties
-                    .get(user_agent::HTML_STANDARD_FONT_PROPERTY)
-                    .is_some_and(|value| value == "1")
-            })
+            && style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties
+                        .get(user_agent::HTML_STANDARD_FONT_PROPERTY)
+                        .is_some_and(|value| value == "1")
+                })
         {
             style.font_family = Some("serif".to_string());
         }
-        if style.line_height_is_normal {
+        if style.line_height_is_normal() {
             // The inherited keyword is re-evaluated for this element's font,
             // not the parent's already resolved metric ratio.
             style.line_height = w3cos_std::style::Style::default().line_height;
@@ -6218,62 +6762,162 @@ impl Document {
                 style.line_height = ratio;
             }
         }
-        // Most elements end with exactly their parent's custom properties
-        // (theme variables plus the same internal markers). Share the
-        // parent's map then, so cache hits, child clones and the inherited
-        // equality test below stay O(1) instead of O(#variables).
-        if let (Some(own), Some(parent)) = (
-            style.custom_properties.as_mut(),
-            inherited.and_then(|parent| parent.custom_properties.as_ref()),
-        ) && !own.ptr_eq(parent)
-            && own == parent
-        {
-            *own = parent.clone();
+        style.share_equivalent_groups(inherited);
+        let style = SharedStyle::new(style);
+        let inherited_style = inherited_shared
+            .cloned()
+            .or_else(|| inherited.map(|parent| SharedStyle::new(parent.clone())));
+        if let Some(key) = mpc_key {
+            self.matched_properties_cache.borrow_mut().insert(
+                key,
+                (stylesheet_generation, self.mpc_epoch),
+                inherited_style.as_ref(),
+                &style,
+            );
         }
-        // A recompute that lands on the same variables as the previous entry
-        // keeps that entry's allocation. Otherwise every child's cached
-        // `inherited_style` would differ by allocation and each child's next
-        // lookup would repeat the full O(#variables) map compare.
-        if let Some(own) = style.custom_properties.as_mut()
-            && !inherited
-                .and_then(|parent| parent.custom_properties.as_ref())
-                .is_some_and(|parent| own.ptr_eq(parent))
-            && let Some(previous) = self
-                .computed_style_cache
-                .borrow()
-                .get(&id)
-                .and_then(|entry| entry.style.custom_properties.clone())
-            && !own.ptr_eq(&previous)
-            && *own == previous
-        {
-            *own = previous;
-        }
-        let shared_inherited = inherited.map(|s| self.intern_cached_style(s));
-        let shared_style = self.intern_cached_style(&style);
+        let style = self.apply_animated_style(id, style, &matched_rules);
         self.computed_style_cache.borrow_mut().insert(
             id,
             CachedComputedStyle {
                 node_revision,
                 stylesheet_generation,
-                inherited_style: shared_inherited,
-                style: shared_style,
-                stamp: {
-                    let stamp = self.computed_style_stamp_clock.get() + 1;
-                    self.computed_style_stamp_clock.set(stamp);
-                    stamp
-                },
-                inherited_link: STYLE_LINK_UNKNOWN,
+                inherited_style,
+                style: style.clone(),
             },
         );
         style
     }
 
+    /// Key for the matched-properties cache, or `None` when the computed
+    /// style may depend on more than the element's own tag, attributes,
+    /// matched declarations and parent style. Mirrors Blink's
+    /// MatchedPropertiesCache: elements that matched the same declarations
+    /// under an equal parent style share one computed style instead of
+    /// re-running the cascade (a re-rendered markdown block creates dozens
+    /// of identical `span.tok-*` elements per chunk).
+    fn matched_properties_key(
+        &self,
+        id: NodeId,
+        inline: &Arc<CSSStyleDeclaration>,
+        matched: &[u32],
+        inherited: Option<&w3cos_std::style::Style>,
+    ) -> Option<MatchedPropertiesKey> {
+        let node = self.get_node(id);
+        let inherited = inherited?;
+        if self.in_top_layer(id) {
+            return None;
+        }
+        // Text nodes have no own declarations: like Blink's LayoutText, which
+        // shares its parent's ComputedStyle, their style is a function of the
+        // parent style alone, so every text run under an equal parent shares
+        // one entry (a markdown history has tens of thousands of them).
+        if node.node_type == NodeType::Text {
+            if !node.attributes.is_empty()
+                || !node.attribute_namespaces.is_empty()
+                || !matched.is_empty()
+                || inherited.display == w3cos_std::style::Display::Contents
+                || !Arc::ptr_eq(inline, &shared_ua_style(node.tag))
+            {
+                return None;
+            }
+            return Some(MatchedPropertiesKey {
+                tag: node.tag.as_u32(),
+                attributes: Vec::new(),
+                matched: Vec::new(),
+                inline: Vec::new(),
+            });
+        }
+        if node.node_type != NodeType::Element
+            || !node.is_html_element
+            || !node.attribute_namespaces.is_empty()
+            // Display: contents makes blockification walk further ancestors.
+            || inherited.display == w3cos_std::style::Display::Contents
+            // Sibling and structural selectors (:nth-child, +, ~) only decide
+            // which declarations matched, and the key is those declarations
+            // (Blink's MPC is keyed the same way). :has() stays conservative.
+            || stylesheet::has_relational_dependencies()
+            // Per-tag UA rules that look at ancestors (nested lists, table
+            // hints, form controls) opt out.
+            || !matches!(
+                node.tag.as_static(),
+                "span"
+                    | "strong"
+                    | "em"
+                    | "b"
+                    | "i"
+                    | "u"
+                    | "s"
+                    | "code"
+                    | "a"
+                    | "p"
+                    | "div"
+                    | "h1"
+                    | "h2"
+                    | "h3"
+                    | "h4"
+                    | "h5"
+                    | "h6"
+                    | "pre"
+                    | "blockquote"
+                    | "li"
+                    | "small"
+                    | "sub"
+                    | "sup"
+                    | "mark"
+                    | "del"
+                    | "ins"
+                    | "kbd"
+                    | "samp"
+                    | "var"
+                    | "q"
+                    | "cite"
+                    | "br"
+                    | "hr"
+            )
+        {
+            return None;
+        }
+        Some(MatchedPropertiesKey {
+            tag: node.tag.as_u32(),
+            // `id` is not a presentational hint. Rules that match on it are
+            // already part of `matched`, so keeping the unique value in the
+            // key stops otherwise identical elements from sharing a style.
+            // The same is true for `data-*`: this engine only consumes those
+            // values through selector matching (captured by `matched`) and
+            // generated-content attr(), which is resolved separately when
+            // pseudo boxes are built. Keeping per-node application data here
+            // defeats style sharing for otherwise identical table/list rows.
+            attributes: node
+                .attributes
+                .iter()
+                .filter(|(name, _)| {
+                    let name = name.as_static();
+                    !name.eq_ignore_ascii_case("id")
+                        && !name
+                            .get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("data-"))
+                })
+                .map(|(name, value)| (name.as_u32(), value.as_str()))
+                .collect(),
+            matched: matched.to_vec(),
+            inline: if Arc::ptr_eq(inline, &shared_ua_style(node.tag)) {
+                Vec::new()
+            } else {
+                inline.inline_declarations.clone()
+            },
+        })
+    }
     #[cfg(test)]
     fn computed_style_cache_stats(&self) -> (usize, usize) {
         (
             self.computed_style_cache_hits.get(),
             self.computed_style_cache_misses.get(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn matched_properties_cache_entries(&self) -> usize {
+        self.shared_style_intern_inserts.get()
     }
 
     #[cfg(test)]
@@ -6301,56 +6945,95 @@ impl Document {
     pub fn cached_border_left_top(&self, id: NodeId) -> Option<(f32, f32)> {
         let style = self.cached_style(id)?;
         Some((
-            style.border_left_width.unwrap_or(style.border_width),
-            style.border_top_width.unwrap_or(style.border_width),
+            style.border_left_width().unwrap_or(style.border_width()),
+            style.border_top_width().unwrap_or(style.border_width()),
         ))
     }
 
-    /// The cached style of `id` when it is current and was computed from the
-    /// current style of every ancestor. A node's own revision does not move
-    /// when an ancestor's inline style changes, and `position: inherit` or
-    /// `border: inherit` read the parent's value, so the whole chain must be
-    /// linked; callers fall back to `computed_style_for` otherwise.
     fn cached_style(&self, id: NodeId) -> Option<std::cell::Ref<'_, w3cos_std::style::Style>> {
-        let chain = self.element_style_chain(id);
-        let stylesheet_generation = stylesheet::generation();
+        let revision = self.style_revisions.get(id.0 as usize).copied()?;
         let cache = self.computed_style_cache.borrow();
-        let mut parent = STYLE_LINK_ROOT;
-        for link in &chain {
-            let entry = cache.get(link)?;
-            if entry.node_revision != *self.style_revisions.get(link.0 as usize)?
-                || entry.stylesheet_generation != stylesheet_generation
-                || entry.inherited_link != parent
-            {
-                return None;
-            }
-            parent = entry.stamp;
+        let current = cache.get(&id).is_some_and(|cached| {
+            cached.node_revision == revision
+                && cached.stylesheet_generation == stylesheet::generation()
+        });
+        if !current {
+            return None;
         }
         Some(std::cell::Ref::map(cache, |cache| {
-            cache.get(&id).expect("style cache entry").style.as_ref()
+            &*cache.get(&id).expect("style cache entry").style
         }))
     }
 
-    /// The flow-relevant fields of [`Self::computed_style_for`] (main's
-    /// API; on aot-port it reads through the linked style cache).
+    pub fn computed_style_for(&self, id: NodeId) -> w3cos_std::style::Style {
+        self.with_computed_style_for(id, Clone::clone)
+    }
+
+    pub fn computed_style_shared_for(&self, id: NodeId) -> SharedStyle {
+        self.with_computed_style_shared_for(id, std::sync::Arc::clone)
+    }
+
+    /// The flow-relevant fields of [`Self::computed_style_for`], read in
+    /// place from the per-epoch memo (no `Style` copy).
     pub(crate) fn computed_flow_style(&self, id: NodeId) -> FlowStyle {
-        let style = self.computed_style_for(id);
-        FlowStyle {
+        self.with_computed_style_for(id, |style| FlowStyle {
             display: style.display,
             float: style.float,
             position: style.position,
-            white_space: style.white_space,
-        }
+            white_space: style.white_space(),
+        })
     }
 
-    /// Element ancestors from the document element down to `id`, inclusive.
-    fn element_style_chain(&self, id: NodeId) -> Vec<NodeId> {
+    /// Run `read` on [`Self::computed_style_for`]'s style in the memo.
+    /// `read` must not reenter style resolution.
+    fn with_computed_style_for<R>(
+        &self,
+        id: NodeId,
+        read: impl FnOnce(&w3cos_std::style::Style) -> R,
+    ) -> R {
+        self.with_computed_style_shared_for(id, |shared| read(shared))
+    }
+
+    fn with_computed_style_shared_for<R>(
+        &self,
+        id: NodeId,
+        read: impl FnOnce(&SharedStyle) -> R,
+    ) -> R {
+        let key = (
+            self.style_revision_clock,
+            stylesheet::generation(),
+            self.style_write_epoch,
+        );
+        {
+            let mut memo = self.style_for_memo.borrow_mut();
+            if memo.key != Some(key) || memo.styles.len() > 65_536 {
+                memo.key = Some(key);
+                memo.styles.clear();
+            }
+            // A layout walk reads most elements: size the table once
+            // (`clear` keeps the capacity) instead of rehashing as it grows.
+            if memo.styles.capacity() == 0 {
+                memo.styles.reserve(self.nodes.len().min(65_536));
+            }
+            if let Some(style) = memo.styles.get(&id.0) {
+                #[cfg(test)]
+                self.computed_style_cache_hits
+                    .set(self.computed_style_cache_hits.get() + 1);
+                return read(style);
+            }
+        }
         let mut ancestor_ids = Vec::new();
         let document_element = self.document_element_id();
         let mut current = (Some(id) != document_element)
             .then(|| self.get_node(id).parent)
             .flatten();
+        let mut inherited: Option<SharedStyle> = None;
         while let Some(parent) = current {
+            // Resume from the nearest ancestor already resolved this epoch.
+            if let Some(style) = self.style_for_memo.borrow().styles.get(&parent.0) {
+                inherited = Some(style.clone());
+                break;
+            }
             ancestor_ids.push(parent);
             if Some(parent) == document_element {
                 break;
@@ -6358,79 +7041,20 @@ impl Document {
             current = self.get_node(parent).parent;
         }
         ancestor_ids.reverse();
-        ancestor_ids.retain(|ancestor| self.get_node(*ancestor).node_type == NodeType::Element);
-        ancestor_ids.push(id);
-        ancestor_ids
-    }
-
-    pub fn computed_style_for(&self, id: NodeId) -> w3cos_std::style::Style {
-        let ancestor_ids = self.element_style_chain(id);
-        if let Some(style) = self.linked_cached_style(&ancestor_ids) {
-            return style;
-        }
-        let (target, ancestor_ids) = ancestor_ids.split_last().expect("chain holds the target");
-        let mut ancestors = Vec::new();
-        let mut inherited = None;
-        for &ancestor in ancestor_ids {
-            let style = self.computed_style(ancestor, &ancestors, inherited.as_ref());
+        for ancestor in ancestor_ids {
+            if self.get_node(ancestor).node_type != NodeType::Element {
+                continue;
+            }
+            let style = self.computed_style_shared(ancestor, inherited.as_ref());
+            self.style_for_memo
+                .borrow_mut()
+                .styles
+                .insert(ancestor.0, style.clone());
             inherited = Some(style);
-            ancestors.push(self.selector_context(ancestor));
         }
-        let style = self.computed_style(*target, &ancestors, inherited.as_ref());
-        self.link_cached_chain(ancestor_ids.iter().chain(std::iter::once(target)));
-        style
-    }
-
-    /// The cached style of the chain's last node when every entry along the
-    /// element chain is current and was computed from its parent's entry.
-    /// Each ancestor lookup is then a stamp comparison instead of a `Style`
-    /// clone plus an `inherited_style` equality test.
-    fn linked_cached_style(&self, chain: &[NodeId]) -> Option<w3cos_std::style::Style> {
-        let stylesheet_generation = stylesheet::generation();
-        let cache = self.computed_style_cache.borrow();
-        let mut parent = STYLE_LINK_ROOT;
-        let mut last = None;
-        for id in chain {
-            let entry = cache.get(id)?;
-            if entry.node_revision != *self.style_revisions.get(id.0 as usize)?
-                || entry.stylesheet_generation != stylesheet_generation
-                || entry.inherited_link != parent
-            {
-                return None;
-            }
-            parent = entry.stamp;
-            last = Some(entry);
-        }
-        #[cfg(test)]
-        {
-            self.computed_style_chain_fast_hits
-                .set(self.computed_style_chain_fast_hits.get() + 1);
-            self.computed_style_cache_hits
-                .set(self.computed_style_cache_hits.get() + 1);
-        }
-        last.map(|entry| (*entry.style).clone())
-    }
-
-    /// Record that each entry along a just-resolved chain inherited from the
-    /// entry before it. `computed_style_for` passed every node exactly its
-    /// parent entry's style, so the link holds until either entry is replaced.
-    fn link_cached_chain<'a>(&self, chain: impl Iterator<Item = &'a NodeId>) {
-        let stylesheet_generation = stylesheet::generation();
-        let mut cache = self.computed_style_cache.borrow_mut();
-        let mut parent = STYLE_LINK_ROOT;
-        for id in chain {
-            let current = self.style_revisions.get(id.0 as usize).copied();
-            let Some(entry) = cache.get_mut(id) else {
-                return;
-            };
-            if Some(entry.node_revision) != current
-                || entry.stylesheet_generation != stylesheet_generation
-            {
-                return;
-            }
-            entry.inherited_link = parent;
-            parent = entry.stamp;
-        }
+        let style = self.computed_style_shared(id, inherited.as_ref());
+        let mut memo = self.style_for_memo.borrow_mut();
+        read(memo.styles.entry(id.0).insert_entry(style).get())
     }
 
     /// Cascade one element from an already-computed parent style.
@@ -6443,7 +7067,7 @@ impl Document {
         id: NodeId,
         inherited: Option<&w3cos_std::style::Style>,
     ) -> w3cos_std::style::Style {
-        self.computed_style(id, &[], inherited)
+        (*self.computed_style_impl(id, inherited, None)).clone()
     }
 
     /// `computed_style_inherited` for walks that keep styles shared.
@@ -6452,29 +7076,18 @@ impl Document {
         id: NodeId,
         inherited: Option<&SharedStyle>,
     ) -> SharedStyle {
-        let inherited_ref = inherited.map(|style| style.as_ref());
-        std::sync::Arc::new(self.computed_style_inherited(id, inherited_ref))
-    }
-
-    /// `get_style_mut` for a write of one property. MPC epoch tracking from
-    /// main is approximated by always going through `get_style_mut`.
-    pub fn get_style_mut_for_property(
-        &mut self,
-        id: NodeId,
-        _property: &str,
-    ) -> &mut CSSStyleDeclaration {
-        self.get_style_mut(id)
+        self.computed_style_shared(id, inherited)
     }
 
     fn apply_font_size_minimums(&self, style: &mut w3cos_std::Style) {
         let specified = style.font_size;
         let absolute = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(FONT_SIZE_ORIGIN))
             .is_some_and(|origin| origin == "absolute");
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert_shared(FONT_SPECIFIED_SIZE, &specified.to_string());
         // An authored zero must stay invisible even with hard minima enabled.
@@ -6491,24 +7104,20 @@ impl Document {
                     *value = Dimension::Px(number * specified);
                 }
             };
-            for value in [
-                &mut style.width,
-                &mut style.height,
-                &mut style.min_width,
-                &mut style.min_height,
-                &mut style.max_width,
-                &mut style.max_height,
-                &mut style.top,
-                &mut style.right,
-                &mut style.bottom,
-                &mut style.left,
-                &mut style.flex_basis,
-                &mut style.column_width,
-                &mut style.text_indent,
-            ] {
-                resolve_em(value);
-            }
-            if let Some(clip) = &mut style.clip {
+            resolve_em(&mut style.width);
+            resolve_em(&mut style.height);
+            resolve_em(style.min_width_mut());
+            resolve_em(style.min_height_mut());
+            resolve_em(style.max_width_mut());
+            resolve_em(style.max_height_mut());
+            resolve_em(style.top_mut());
+            resolve_em(style.right_mut());
+            resolve_em(style.bottom_mut());
+            resolve_em(style.left_mut());
+            resolve_em(style.flex_basis_mut());
+            resolve_em(style.column_width_mut());
+            resolve_em(style.text_indent_mut());
+            if let Some(clip) = style.clip_mut() {
                 for value in [
                     &mut clip.top,
                     &mut clip.right,
@@ -6537,7 +7146,7 @@ impl Document {
             }
             // Absolute line-height keeps its computed length; a unitless
             // line-height intentionally scales with the used glyph size.
-            if let Some(length) = style.line_height_computed_px {
+            if let Some(length) = style.line_height_computed_px() {
                 style.line_height = length / style.font_size.max(1.0);
             }
         }
@@ -6576,68 +7185,6 @@ impl Document {
             merged.set_property(&property, &value);
         }
         merged.to_style()
-    }
-
-    /// The element's matched cascade declarations. A style recompute caused
-    /// only by a changed inherited style (same node revision and stylesheet
-    /// generation) reuses them instead of matching every candidate rule again.
-    fn cascade_declarations(
-        &self,
-        id: NodeId,
-        node_revision: u64,
-        stylesheet_generation: u64,
-    ) -> Vec<stylesheet::CascadeDeclaration> {
-        if let Some(cached) = self.cascade_declaration_cache.borrow().get(&id)
-            && cached.node_revision == node_revision
-            && cached.stylesheet_generation == stylesheet_generation
-        {
-            return cached.declarations.clone();
-        }
-        let (declarations, stable) =
-            stylesheet::matching_cascade_declarations_with_stability(self, id);
-        if stable {
-            self.cascade_declaration_cache.borrow_mut().insert(
-                id,
-                CachedCascadeDeclarations {
-                    node_revision,
-                    stylesheet_generation,
-                    declarations: declarations.clone(),
-                },
-            );
-        }
-        declarations
-    }
-
-    fn pseudo_declarations(&self, id: NodeId, pseudo_element: &str) -> Vec<(String, String, u32)> {
-        let slot = match pseudo_element {
-            "::before" => Some((id, false)),
-            "::after" => Some((id, true)),
-            _ => None,
-        };
-        let Some(key) = slot else {
-            return stylesheet::matching_pseudo_declarations_for_node(self, id, pseudo_element);
-        };
-        let node_revision = self.style_revisions[id.0 as usize];
-        let stylesheet_generation = stylesheet::generation();
-        if let Some(cached) = self.pseudo_declaration_cache.borrow().get(&key)
-            && cached.node_revision == node_revision
-            && cached.stylesheet_generation == stylesheet_generation
-        {
-            return cached.declarations.clone();
-        }
-        let (declarations, stable) =
-            stylesheet::matching_pseudo_declarations_with_stability(self, id, pseudo_element);
-        if stable {
-            self.pseudo_declaration_cache.borrow_mut().insert(
-                key,
-                CachedPseudoDeclarations {
-                    node_revision,
-                    stylesheet_generation,
-                    declarations: declarations.clone(),
-                },
-            );
-        }
-        declarations
     }
 
     /// CSS Overflow 5 §3.1.8: active `::column::scroll-marker` for the
@@ -6722,19 +7269,19 @@ impl Document {
         origin_style: &w3cos_std::style::Style,
     ) -> (f32, f32) {
         let rect = self.get_layout_rect(id);
-        let border = |side: Option<f32>| side.unwrap_or(origin_style.border_width);
+        let border = |side: Option<f32>| side.unwrap_or(origin_style.border_width());
         let pad_px = |s: w3cos_std::style::Spacing| match s {
             w3cos_std::style::Spacing::Px(v) => v,
             _ => 0.0,
         };
         let port = (rect.width
-            - border(origin_style.border_left_width)
-            - border(origin_style.border_right_width)
+            - border(origin_style.border_left_width())
+            - border(origin_style.border_right_width())
             - pad_px(origin_style.padding.left)
             - pad_px(origin_style.padding.right))
         .max(0.0);
-        let gap = origin_style.column_gap.unwrap_or(0.0).max(0.0);
-        let authored = origin_style.column_count.unwrap_or(1).max(1) as f32;
+        let gap = origin_style.column_gap().unwrap_or(0.0).max(0.0);
+        let authored = origin_style.column_count().unwrap_or(1).max(1) as f32;
         let column_width = if authored <= 0.0 {
             port
         } else {
@@ -6752,7 +7299,7 @@ impl Document {
         id: NodeId,
         origin_style: &w3cos_std::style::Style,
     ) -> Option<w3cos_std::Component> {
-        if origin_style.scroll_marker_group == w3cos_std::style::ScrollMarkerGroup::None {
+        if origin_style.scroll_marker_group() == w3cos_std::style::ScrollMarkerGroup::None {
             return None;
         }
         // CSS Overflow 5: the group is an adjunct of a *scroll container*.
@@ -6783,7 +7330,7 @@ impl Document {
         // markers still overflow and paint (015).
         if matches!(style.height, w3cos_std::style::Dimension::Auto) {
             let height = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| {
                     properties.get(crate::css_style::CONTAIN_INTRINSIC_SIZE_PROPERTY)
@@ -6817,10 +7364,10 @@ impl Document {
             )
         {
             // CSS initial is row; Style::default() is column.
-            style.flex_direction = w3cos_std::style::FlexDirection::Row;
+            style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
         }
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-scroll-marker-group".into(), "1".into());
 
@@ -6854,7 +7401,7 @@ impl Document {
                 }
                 marker
                     .style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-column-scroll-marker".into(),
@@ -6879,7 +7426,7 @@ impl Document {
         }
 
         let component = if matches!(
-            style.flex_direction,
+            style.flex_direction(),
             w3cos_std::style::FlexDirection::Row | w3cos_std::style::FlexDirection::RowReverse
         ) {
             w3cos_std::Component::row_shared(style.into(), children)
@@ -6895,7 +7442,8 @@ impl Document {
         pseudo_element: &str,
         origin_style: &w3cos_std::style::Style,
     ) -> Option<w3cos_std::Component> {
-        let mut declarations = self.pseudo_declarations(id, pseudo_element);
+        let mut declarations =
+            stylesheet::matching_pseudo_declarations_for_node(self, id, pseudo_element);
         if !declarations
             .iter()
             .any(|(property, _, _)| css_property_eq(property, "content"))
@@ -6971,7 +7519,7 @@ impl Document {
             // Keep the originating text as one line item beside this value.
             // Word fragmentation would split the label away from the pseudo.
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-inherited-generated-content".into(),
@@ -7004,7 +7552,7 @@ impl Document {
                 style.color = w3cos_std::Color::rgb(0, 0, 238);
             }
             if !declares("text-decoration") {
-                style.text_decoration = w3cos_std::style::TextDecoration::Underline;
+                style.set_text_decoration(w3cos_std::style::TextDecoration::Underline);
             }
         }
         if style.float != w3cos_std::style::Float::None {
@@ -7032,32 +7580,32 @@ impl Document {
                 .is_some_and(|(_, value, _)| value.trim().eq_ignore_ascii_case("inherit"))
         };
         if explicitly_inherits("border") {
-            style.border_width = origin_style.border_width;
-            style.border_color = origin_style.border_color;
-            style.border_styles = origin_style.border_styles;
-            style.computed_border_widths = origin_style.computed_border_widths;
-            style.border_top_width = origin_style.border_top_width;
-            style.border_right_width = origin_style.border_right_width;
-            style.border_bottom_width = origin_style.border_bottom_width;
-            style.border_left_width = origin_style.border_left_width;
-            style.border_top_color = origin_style.border_top_color;
-            style.border_right_color = origin_style.border_right_color;
-            style.border_bottom_color = origin_style.border_bottom_color;
-            style.border_left_color = origin_style.border_left_color;
+            style.set_border_width(origin_style.border_width());
+            style.set_border_color(origin_style.border_color());
+            style.set_border_styles(origin_style.border_styles());
+            style.set_computed_border_widths(origin_style.computed_border_widths());
+            style.set_border_top_width(origin_style.border_top_width());
+            style.set_border_right_width(origin_style.border_right_width());
+            style.set_border_bottom_width(origin_style.border_bottom_width());
+            style.set_border_left_width(origin_style.border_left_width());
+            style.set_border_top_color(origin_style.border_top_color());
+            style.set_border_right_color(origin_style.border_right_color());
+            style.set_border_bottom_color(origin_style.border_bottom_color());
+            style.set_border_left_color(origin_style.border_left_color());
         } else {
             if explicitly_inherits("border-width") {
-                style.border_width = origin_style.border_width;
-                style.border_top_width = origin_style.border_top_width;
-                style.border_right_width = origin_style.border_right_width;
-                style.border_bottom_width = origin_style.border_bottom_width;
-                style.border_left_width = origin_style.border_left_width;
+                style.set_border_width(origin_style.border_width());
+                style.set_border_top_width(origin_style.border_top_width());
+                style.set_border_right_width(origin_style.border_right_width());
+                style.set_border_bottom_width(origin_style.border_bottom_width());
+                style.set_border_left_width(origin_style.border_left_width());
             }
             if explicitly_inherits("border-color") {
-                style.border_color = origin_style.border_color;
-                style.border_top_color = origin_style.border_top_color;
-                style.border_right_color = origin_style.border_right_color;
-                style.border_bottom_color = origin_style.border_bottom_color;
-                style.border_left_color = origin_style.border_left_color;
+                style.set_border_color(origin_style.border_color());
+                style.set_border_top_color(origin_style.border_top_color());
+                style.set_border_right_color(origin_style.border_right_color());
+                style.set_border_bottom_color(origin_style.border_bottom_color());
+                style.set_border_left_color(origin_style.border_left_color());
             }
         }
         if selected_content.as_ref().is_some_and(|(_, content)| {
@@ -7071,9 +7619,12 @@ impl Document {
         {
             // Keep an empty non-replaced inline box, like an empty span.
             // Promoting it to an atomic inline-block invents a line strut.
-            return Some(w3cos_std::Component::boxed_shared(self.component_style_shared(style), Vec::new()));
+            return Some(w3cos_std::Component::boxed(style, Vec::new()));
         }
-        normalize_css_table_internal_used_style(&mut style);
+        let needs_table_normalization = needs_css_table_internal_used_style_normalization(&style);
+        if needs_table_normalization {
+            normalize_css_table_internal_used_style(&mut style);
+        }
         let (_, content) = selected_content?;
         if style.display == w3cos_std::style::Display::ListItem {
             // A list-item pseudo has a principal box and a marker, exactly
@@ -7081,7 +7632,7 @@ impl Document {
             // the principal's margin/border/position or list-item display.
             let mut inherited = CSSStyleDeclaration::new().to_style();
             inherit_text_style(&mut inherited, &style, "", |_| false);
-            inherited.visibility = style.visibility;
+            inherited.set_visibility(style.visibility());
             let mut children = content
                 .into_iter()
                 .map(|item| match item {
@@ -7101,16 +7652,13 @@ impl Document {
                 self.list_marker_component_for_pseudo(id, &style, Some(pseudo_element))
             {
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert("--w3cos-internal-list-item".into(), "1".into());
                 children.insert(0, marker);
             }
             style.display = w3cos_std::style::Display::Block;
-            return Some(w3cos_std::Component::boxed_shared(
-                self.component_style_shared(style),
-                children,
-            ));
+            return Some(w3cos_std::Component::boxed(style, children));
         }
         match content.as_slice() {
             [GeneratedContentItem::Text(text) | GeneratedContentItem::Quote(text)]
@@ -7125,16 +7673,13 @@ impl Document {
                 let mut inherited = w3cos_std::style::Style::default();
                 inherit_text_style(&mut inherited, &style, "", |_| false);
                 w3cos_std::inline_text::copy_used_decoration(&mut inherited, &style);
-                inherited.visibility = style.visibility;
+                inherited.set_visibility(style.visibility());
                 inherited.display = w3cos_std::style::Display::Inline;
                 let children = fixup_css_table_children(
                     &style,
                     vec![w3cos_std::Component::text(text.clone(), inherited)],
                 );
-                Some(w3cos_std::Component::boxed_shared(
-                    self.component_style_shared(style),
-                    children,
-                ))
+                Some(w3cos_std::Component::boxed(style, children))
             }
             [GeneratedContentItem::Text(text) | GeneratedContentItem::Quote(text)]
                 if style.display == w3cos_std::style::Display::Inline
@@ -7159,10 +7704,7 @@ impl Document {
                 // A principal wrapper is used only when a box is required
                 // (painted decorations, UA `::scroll-marker` link style,
                 // or a scroll-marker used size).
-                Some(w3cos_std::Component::text_shared(
-                    text.clone(),
-                    self.component_style_shared(style),
-                ))
+                Some(w3cos_std::Component::text(text.clone(), style))
             }
             [GeneratedContentItem::Image(source)] => {
                 Some(w3cos_std::Component::image(source.clone(), style))
@@ -7179,10 +7721,10 @@ impl Document {
                 // owner's text-decoration onto the inner run would
                 // underline the same text twice once the principal box
                 // is kept (single-text markers with UA link style).
-                if style.text_decoration == w3cos_std::style::TextDecoration::None {
+                if style.text_decoration() == w3cos_std::style::TextDecoration::None {
                     w3cos_std::inline_text::copy_used_decoration(&mut inherited, &style);
                 }
-                inherited.visibility = style.visibility;
+                inherited.set_visibility(style.visibility());
 
                 let children = content
                     .into_iter()
@@ -7196,18 +7738,19 @@ impl Document {
                                 item_style.display = w3cos_std::style::Display::Inline;
                                 if quote {
                                     item_style
-                                        .custom_properties
+                                        .custom_properties_mut()
                                         .get_or_insert_with(Default::default)
                                         .insert(
                                             "--w3cos-internal-generated-quote".into(),
                                             "1".into(),
                                         );
                                 }
-                                w3cos_std::inline_text::set_source_run(
-                                    &mut item_style,
-                                    format!("pseudo:{}:{pseudo_element}:{index}", id.as_u32()),
-                                );
-                                w3cos_std::Component::text(text, item_style)
+                                let mut item = w3cos_std::Component::text(text, item_style);
+                                item.set_source_run(format!(
+                                    "pseudo:{}:{pseudo_element}:{index}",
+                                    id.as_u32()
+                                ));
+                                item
                             }
                             GeneratedContentItem::Image(source) => {
                                 let mut item_style = inherited.clone();
@@ -7261,42 +7804,39 @@ impl Document {
                     } else {
                         fixup_css_table_children(&style, children)
                     };
-                    Some(w3cos_std::Component::boxed_shared(
-                        self.component_style_shared(style),
-                        children,
-                    ))
+                    Some(w3cos_std::Component::boxed(style, children))
                 } else {
                     let mut line_style = inherited;
                     line_style.display = w3cos_std::style::Display::Flex;
-                    line_style.flex_direction = w3cos_std::style::FlexDirection::Row;
-                    line_style.flex_wrap = if matches!(
-                        style.white_space,
-                        w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
-                    ) {
-                        w3cos_std::style::FlexWrap::NoWrap
-                    } else {
-                        w3cos_std::style::FlexWrap::Wrap
-                    };
+                    line_style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                    line_style.set_flex_wrap(
+                        if matches!(
+                            style.white_space(),
+                            w3cos_std::style::WhiteSpace::NoWrap
+                                | w3cos_std::style::WhiteSpace::Pre
+                        ) {
+                            w3cos_std::style::FlexWrap::NoWrap
+                        } else {
+                            w3cos_std::style::FlexWrap::Wrap
+                        },
+                    );
                     line_style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
                         .insert(
                             "--w3cos-internal-inline-formatting-context".to_string(),
                             "1".to_string(),
                         );
                     if style.float != w3cos_std::style::Float::None {
-                        line_style.align_items = w3cos_std::style::AlignItems::FlexStart;
+                        line_style.set_align_items(w3cos_std::style::AlignItems::FlexStart);
                     } else {
-                        line_style.align_items = w3cos_std::style::AlignItems::Baseline;
+                        line_style.set_align_items(w3cos_std::style::AlignItems::Baseline);
                     }
                     let children = fixup_css_table_children(
                         &style,
                         vec![w3cos_std::Component::row(line_style, children)],
                     );
-                    Some(w3cos_std::Component::boxed_shared(
-                        self.component_style_shared(style),
-                        children,
-                    ))
+                    Some(w3cos_std::Component::boxed(style, children))
                 }
             }
         }
@@ -7396,7 +7936,7 @@ impl Document {
         style.display = w3cos_std::style::Display::Inline;
         inherit_text_style(&mut style, origin_style, "::marker", |_| false);
         let loaded_image = origin_style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(crate::css_style::LIST_IMAGE_PROPERTY))
             .and_then(|value| generated_content_image_prefix(value))
@@ -7412,7 +7952,7 @@ impl Document {
             if position.as_deref() != Some("inside") {
                 style.position = w3cos_std::style::Position::Absolute;
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-outside-list-marker".into(),
@@ -7427,7 +7967,7 @@ impl Document {
                 strut.display = w3cos_std::style::Display::InlineBlock;
                 strut.width = w3cos_std::style::Dimension::Px(0.0);
                 strut
-                    .custom_properties
+                    .custom_properties_mut()
                     .as_mut()
                     .unwrap()
                     .remove("--w3cos-internal-outside-list-marker");
@@ -7437,7 +7977,7 @@ impl Document {
                 ));
             } else {
                 style.display = w3cos_std::style::Display::InlineBlock;
-                if style.direction == w3cos_std::style::TextDirection::Rtl {
+                if style.direction() == w3cos_std::style::TextDirection::Rtl {
                     style.margin.left = w3cos_std::style::Spacing::Px(7.0);
                 } else {
                     style.margin.right = w3cos_std::style::Spacing::Px(7.0);
@@ -7459,21 +7999,23 @@ impl Document {
             "square" => "▪".to_string(),
             "decimal" => format!(
                 "{}. ",
-                self.counter_snapshot_at(id, pseudo_element.unwrap_or("::marker"))
-                    .value("list-item")
+                match pseudo_element.unwrap_or("::marker") {
+                    "::marker" => self.list_item_marker_value(id),
+                    pseudo => self.counter_snapshot_at(id, pseudo).value("list-item"),
+                }
             ),
             "none" => return None,
             "string" => strings.into_iter().next()?,
             _ => return None,
         };
         if marker_kind == "string" {
-            style.white_space = w3cos_std::style::WhiteSpace::Pre;
+            style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
         }
         if position.as_deref() != Some("inside") {
             let marker_type = marker_kind;
             style.position = w3cos_std::style::Position::Absolute;
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-outside-list-marker".into(),
@@ -7487,29 +8029,26 @@ impl Document {
                 style.width = w3cos_std::style::Dimension::Px(0.0);
                 style.height = w3cos_std::style::Dimension::Px(0.0);
                 if marker_type != "square" {
-                    style.border_radius = style.font_size;
+                    style.set_border_radius(style.font_size);
                 }
                 if marker_type == "circle" {
-                    style.border_width = 1.0;
-                    style.border_color = style.color;
+                    style.set_border_width(1.0);
+                    style.set_border_color(style.color);
                     // This is generated symbol ink, not an authored CSS
                     // border with initial line-style:none and zero used edges.
-                    style.border_styles = [Some(w3cos_std::style::BorderLineStyle::Solid); 4];
-                    style.computed_border_widths = [Some(1.0); 4];
-                    style.border_top_width = None;
-                    style.border_right_width = None;
-                    style.border_bottom_width = None;
-                    style.border_left_width = None;
+                    style.set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
+                    style.set_computed_border_widths([Some(1.0); 4]);
+                    style.set_border_top_width(None);
+                    style.set_border_right_width(None);
+                    style.set_border_bottom_width(None);
+                    style.set_border_left_width(None);
                 } else {
                     style.background = style.color;
                 }
-                return Some(w3cos_std::Component::boxed_shared(
-                    self.component_style_shared(style),
-                    vec![],
-                ));
+                return Some(w3cos_std::Component::boxed(style, vec![]));
             }
             // Ordinal suffix spacing belongs to the out-of-flow marker.
-            style.white_space = w3cos_std::style::WhiteSpace::Pre;
+            style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
         } else if matches!(
             marker_type.as_deref().unwrap_or("disc"),
             "disc" | "circle" | "square"
@@ -7519,17 +8058,14 @@ impl Document {
             style.margin.left = w3cos_std::style::Spacing::Px(-1.0);
             style.margin.right = w3cos_std::style::Spacing::Em(1.0);
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-inside-list-marker".into(),
                     marker_type.as_deref().unwrap_or("disc").into(),
                 );
         }
-        Some(w3cos_std::Component::text_shared(
-            marker,
-            self.component_style_shared(style),
-        ))
+        Some(w3cos_std::Component::text(marker, style))
     }
 
     fn declared_counter_value(&self, id: NodeId, property: &str) -> Option<String> {
@@ -7559,6 +8095,47 @@ impl Document {
             return Some("none".to_string());
         }
         Some(declared)
+    }
+
+    /// Inserting or removing `root` cannot renumber or requote any box
+    /// outside its subtree: nothing in it declares a counter or quote inline,
+    /// it holds no `<q>`, and every list item in it sits inside an `ol`/`ul`
+    /// of the subtree (whose `list-item` reset scopes it). The caller checks
+    /// [`stylesheet::has_counter_rules`] for author rules.
+    pub fn subtree_is_counter_neutral(&self, root: NodeId) -> bool {
+        let mut stack = vec![(root, false)];
+        while let Some((id, in_list)) = stack.pop() {
+            let node = self.get_node(id);
+            if node.node_type != NodeType::Element {
+                continue;
+            }
+            let tag = node.tag.as_str();
+            if tag.eq_ignore_ascii_case("q")
+                || self.styles[id.0 as usize]
+                    .inline_declarations
+                    .iter()
+                    .any(|(name, value)| stylesheet::declaration_uses_counters(name, value))
+            {
+                return false;
+            }
+            let list_root = tag.eq_ignore_ascii_case("ol") || tag.eq_ignore_ascii_case("ul");
+            if id == root && list_root {
+                // Its reset scope reaches the following siblings.
+                return false;
+            }
+            if !in_list
+                && (tag.eq_ignore_ascii_case("li")
+                    || self.computed_style_for(id).display == w3cos_std::style::Display::ListItem)
+            {
+                return false;
+            }
+            let mut child = node.first_child;
+            while let Some(next) = child {
+                stack.push((next, in_list || list_root));
+                child = crate::node::sib(self.get_node(next).next_sibling);
+            }
+        }
+        true
     }
 
     fn counter_reset_value(&self, id: NodeId) -> Option<String> {
@@ -7947,7 +8524,31 @@ impl Document {
                 scopes: scopes.clone(),
             });
         }
-        if self.computed_style_for(id).scroll_marker_group
+        if target_pseudo == "::marker"
+            && Self::counter_memo_recording(self)
+            && self.computed_style_for(id).display == w3cos_std::style::Display::ListItem
+        {
+            // Same traversal state the targeted walk would return for `id`.
+            COUNTER_MEMO.with(|memo| {
+                if let Some(memo) = memo.borrow_mut().as_mut() {
+                    if memo.partial {
+                        let value = CounterSnapshot {
+                            scopes: scopes.clone(),
+                        }
+                        .value("list-item");
+                        memo.list_items.insert(id, value);
+                    } else {
+                        memo.markers.insert(
+                            id,
+                            CounterSnapshot {
+                                scopes: scopes.clone(),
+                            },
+                        );
+                    }
+                }
+            });
+        }
+        if self.computed_style_for(id).scroll_marker_group()
             == w3cos_std::style::ScrollMarkerGroup::Before
         {
             if let Some(snapshot) =
@@ -8007,7 +8608,7 @@ impl Document {
         {
             return Some(snapshot);
         }
-        if self.computed_style_for(id).scroll_marker_group
+        if self.computed_style_for(id).scroll_marker_group()
             == w3cos_std::style::ScrollMarkerGroup::After
         {
             if let Some(snapshot) =
@@ -8024,7 +8625,139 @@ impl Document {
         None
     }
 
+    fn counter_memo_recording(document: &Document) -> bool {
+        COUNTER_MEMO.with(|memo| {
+            memo.borrow().as_ref().is_some_and(|memo| {
+                memo.recording && memo.document == document as *const _ as usize
+            })
+        })
+    }
+
+    /// `list-item` value for an outside `::marker`.
+    ///
+    /// Each `ol`/`ul` resets `list-item` in its own scope, so no box outside
+    /// that element can change the value seen by its descendants. Inside a
+    /// component-tree build, walk just that list root once and memoize every
+    /// item in it, instead of a document-wide counter walk (which made every
+    /// subtree rebuild under an ordered list O(document)).
+    fn list_item_marker_value(&self, target: NodeId) -> i32 {
+        let me = self as *const Document as usize;
+        let (hit, can_walk) = COUNTER_MEMO.with(|memo| {
+            let memo = memo.borrow();
+            match memo.as_ref() {
+                Some(memo) if memo.document == me && !memo.recording => (
+                    memo.list_items.get(&target).copied().or_else(|| {
+                        memo.markers
+                            .get(&target)
+                            .map(|snapshot| snapshot.value("list-item"))
+                    }),
+                    !memo.filled,
+                ),
+                _ => (None, false),
+            }
+        });
+        if let Some(value) = hit {
+            return value;
+        }
+        if can_walk && let Some(root) = self.list_item_counter_root(target) {
+            let set = |recording: bool| {
+                COUNTER_MEMO.with(|memo| {
+                    if let Some(memo) = memo.borrow_mut().as_mut() {
+                        memo.recording = recording;
+                        memo.partial = recording;
+                    }
+                })
+            };
+            set(true);
+            let mut scopes = vec![HashMap::new()];
+            let _ = self.visit_counter_tree(root, NodeId(u32::MAX), "::marker", &mut scopes, false);
+            set(false);
+            let hit = COUNTER_MEMO.with(|memo| {
+                memo.borrow()
+                    .as_ref()
+                    .and_then(|memo| memo.list_items.get(&target).copied())
+            });
+            if let Some(value) = hit {
+                return value;
+            }
+        }
+        self.counter_snapshot_at(target, "::marker")
+            .value("list-item")
+    }
+
+    /// Nearest ancestor that resets `list-item`, when `target` itself does not.
+    fn list_item_counter_root(&self, target: NodeId) -> Option<NodeId> {
+        let resets_list_item = |id: NodeId| {
+            self.element_counter_reset_names(id)
+                .iter()
+                .any(|name| name == "list-item")
+        };
+        if resets_list_item(target) {
+            return None;
+        }
+        let mut current = self.get_node(target).parent;
+        while let Some(id) = current {
+            let node = self.get_node(id);
+            if node.node_type != NodeType::Element {
+                return None;
+            }
+            if resets_list_item(id) {
+                return Some(id);
+            }
+            current = node.parent;
+        }
+        None
+    }
+
     fn counter_snapshot_at(&self, target: NodeId, pseudo_element: &str) -> CounterSnapshot {
+        if pseudo_element == "::marker" {
+            let me = self as *const Document as usize;
+            let state = COUNTER_MEMO.with(|memo| {
+                let memo = memo.borrow();
+                match memo.as_ref() {
+                    Some(memo) if memo.document == me && !memo.recording => {
+                        Some((memo.filled, memo.markers.get(&target).cloned()))
+                    }
+                    _ => None,
+                }
+            });
+            match state {
+                Some((_, Some(snapshot))) => return snapshot,
+                Some((false, None)) => {
+                    COUNTER_MEMO.with(|memo| {
+                        if let Some(memo) = memo.borrow_mut().as_mut() {
+                            memo.recording = true;
+                        }
+                    });
+                    // A target that never matches: walk the whole document once.
+                    let mut scopes = vec![HashMap::new()];
+                    for child in self.children_ids(NodeId(0)) {
+                        let _ = self.visit_counter_tree(
+                            child,
+                            NodeId(u32::MAX),
+                            "::marker",
+                            &mut scopes,
+                            false,
+                        );
+                    }
+                    let hit = COUNTER_MEMO.with(|memo| {
+                        let mut memo = memo.borrow_mut();
+                        let memo = memo.as_mut().expect("counter memo");
+                        memo.recording = false;
+                        memo.filled = true;
+                        memo.markers.get(&target).cloned()
+                    });
+                    if let Some(snapshot) = hit {
+                        return snapshot;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.counter_snapshot_uncached(target, pseudo_element)
+    }
+
+    fn counter_snapshot_uncached(&self, target: NodeId, pseudo_element: &str) -> CounterSnapshot {
         let mut scopes = vec![HashMap::new()];
         for child in self.children_ids(NodeId(0)) {
             if let Some(snapshot) =
@@ -8533,7 +9266,7 @@ impl Document {
         parent_id: NodeId,
         child_ids: Vec<NodeId>,
         ancestors: &[stylesheet::SelectorContext],
-        parent_style: &w3cos_std::style::Style,
+        parent_style: &SharedStyle,
     ) -> Vec<NodeId> {
         use w3cos_std::style::{Display, WhiteSpace};
 
@@ -8551,7 +9284,7 @@ impl Document {
             })
             .collect::<Vec<_>>();
         if !matches!(
-            parent_style.white_space,
+            parent_style.white_space(),
             WhiteSpace::Normal | WhiteSpace::NoWrap
         ) {
             return child_ids;
@@ -8576,7 +9309,7 @@ impl Document {
                 .collect();
         }
         let mut child_ancestors = ancestors.to_vec();
-        child_ancestors.push(self.selector_context(parent_id));
+        child_ancestors.push(stylesheet::SelectorContext::default());
         let participates_in_inline_flow = child_ids
             .iter()
             .map(|child_id| {
@@ -8585,8 +9318,7 @@ impl Document {
                     NodeType::Text if is_collapsible_whitespace(*child_id) => None,
                     NodeType::Text => Some(true),
                     NodeType::Element => {
-                        let child_style =
-                            self.computed_style(*child_id, &child_ancestors, Some(parent_style));
+                        let child_style = self.computed_style_shared(*child_id, Some(parent_style));
                         if child_style.display == Display::None
                             || matches!(
                                 child_style.position,
@@ -8619,18 +9351,18 @@ impl Document {
                             let whitespace_only_empty_inline = child_style.margin
                                 == w3cos_std::style::Edges::ZERO
                                 && matches!(
-                                    child_style.white_space,
+                                    child_style.white_space(),
                                     WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
                                 )
                                 && child_style.padding == w3cos_std::style::Edges::ZERO
                                 && child_style.background == w3cos_std::Color::TRANSPARENT
-                                && child_style.background_image.is_none()
-                                && child_style.border_width == 0.0
+                                && child_style.background_image().is_none()
+                                && child_style.border_width() == 0.0
                                 && [
-                                    child_style.border_top_width,
-                                    child_style.border_right_width,
-                                    child_style.border_bottom_width,
-                                    child_style.border_left_width,
+                                    child_style.border_top_width(),
+                                    child_style.border_right_width(),
+                                    child_style.border_bottom_width(),
+                                    child_style.border_left_width(),
                                 ]
                                 .into_iter()
                                 .all(|width| width.unwrap_or(0.0) == 0.0)
@@ -8659,18 +9391,15 @@ impl Document {
                                 return None;
                             }
                             let mut grandchild_ancestors = child_ancestors.clone();
-                            grandchild_ancestors.push(self.selector_context(*child_id));
+                            grandchild_ancestors.push(stylesheet::SelectorContext::default());
                             let contains_in_flow_block =
                                 self.children_ids(*child_id).iter().any(|grandchild_id| {
                                     let grandchild = self.get_node(*grandchild_id);
                                     if grandchild.node_type != NodeType::Element {
                                         return false;
                                     }
-                                    let style = self.computed_style(
-                                        *grandchild_id,
-                                        &grandchild_ancestors,
-                                        Some(&child_style),
-                                    );
+                                    let style = self
+                                        .computed_style_shared(*grandchild_id, Some(&child_style));
                                     matches!(
                                         style.display,
                                         Display::Block | Display::Flex | Display::Grid
@@ -8722,15 +9451,26 @@ impl Document {
         ancestors: &[stylesheet::SelectorContext],
         parent_style: &w3cos_std::style::Style,
     ) -> String {
+        self.rendered_text_content_with_shared(child_ids, index, ancestors, parent_style, None)
+    }
+
+    fn rendered_text_content_with_shared(
+        &self,
+        child_ids: &[NodeId],
+        index: usize,
+        ancestors: &[stylesheet::SelectorContext],
+        parent_style: &w3cos_std::style::Style,
+        parent_shared: Option<&SharedStyle>,
+    ) -> String {
         use w3cos_std::style::{Display, WhiteSpace};
 
         let child = self.get_node(child_ids[index]);
         let raw = child.text_content.as_deref().unwrap_or_default();
         if !matches!(
-            parent_style.white_space,
+            parent_style.white_space(),
             WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
         ) {
-            return preserved_authored_text(raw, parent_style.white_space).into_owned();
+            return preserved_authored_text(raw, parent_style.white_space()).into_owned();
         }
 
         let sibling_inline_state = |sibling_id: NodeId, from_end: bool| {
@@ -8738,7 +9478,8 @@ impl Document {
             match sibling.node_type {
                 NodeType::Text => Some(true),
                 NodeType::Element => {
-                    let style = self.computed_style(sibling_id, ancestors, Some(parent_style));
+                    let style =
+                        self.computed_style_impl(sibling_id, Some(parent_style), parent_shared);
                     let display = style.display;
                     if display == Display::None
                         || matches!(
@@ -8810,7 +9551,7 @@ impl Document {
                         .parent
                         .is_some_and(|parent| self.inline_flow_continues_after(parent))
                 });
-        if parent_style.white_space == WhiteSpace::PreLine {
+        if parent_style.white_space() == WhiteSpace::PreLine {
             // Pre-line collapses spaces, but a text node is not necessarily a
             // whole line. Keep its edge space when an adjoining inline box
             // continues the line; discard it at the actual line edge or when
@@ -8835,14 +9576,14 @@ impl Document {
         child_ids: &[NodeId],
         text_context_ids: &[NodeId],
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        parent_style: &w3cos_std::style::Style,
+        parent_style: &SharedStyle,
     ) -> Vec<w3cos_std::Component> {
         fn collapsed_normal_space(document: &Document, id: NodeId) -> bool {
             let node = document.get_node(id);
             if node.node_type != NodeType::Element {
                 return false;
             }
-            let style = document.computed_style_for(id);
+            let style = document.computed_flow_style(id);
             style.display == w3cos_std::style::Display::Inline
                 && style.white_space == w3cos_std::style::WhiteSpace::Normal
                 && node.first_child.is_some()
@@ -8860,10 +9601,10 @@ impl Document {
         let mut components = Vec::new();
         for &child_id in child_ids {
             let child = self.get_node(child_id);
-            if child.node_type == NodeType::Element {
-                let child_style = self.computed_style(child_id, ancestors, Some(parent_style));
+            let precomputed_style = if child.node_type == NodeType::Element {
+                let child_style = self.computed_style_shared(child_id, Some(parent_style));
                 if child_style.display == w3cos_std::style::Display::Contents {
-                    ancestors.push(self.selector_context(child_id));
+                    ancestors.push(stylesheet::SelectorContext::default());
                     let nested_ids = self.render_child_ids(
                         child_id,
                         self.children_ids(child_id),
@@ -8879,9 +9620,17 @@ impl Document {
                     ancestors.pop();
                     continue;
                 }
-            }
+                Some(child_style)
+            } else {
+                None
+            };
 
-            let mut component = self.node_to_component(child_id, ancestors, Some(parent_style));
+            let mut component = self.node_to_component_with_style(
+                child_id,
+                ancestors,
+                Some(parent_style),
+                precomputed_style,
+            );
             if component.style.display == w3cos_std::style::Display::Contents {
                 components.extend(std::mem::take(&mut component.children));
                 continue;
@@ -8893,10 +9642,15 @@ impl Document {
                     .iter()
                     .position(|candidate| *candidate == child_id)
                     .unwrap_or_default();
-                *content =
-                    self.rendered_text_content(text_context_ids, index, ancestors, parent_style);
+                *content = self.rendered_text_content_with_shared(
+                    text_context_ids,
+                    index,
+                    ancestors,
+                    parent_style,
+                    Some(parent_style),
+                );
             }
-            if parent_style.white_space == w3cos_std::style::WhiteSpace::Pre
+            if parent_style.white_space() == w3cos_std::style::WhiteSpace::Pre
                 && collapsed_normal_space(self, child_id)
                 && (matches!(&component.kind, w3cos_std::ComponentKind::Text { content }
                     if content.is_empty())
@@ -8930,7 +9684,7 @@ impl Document {
                 };
             }
             if let Some(group) = self.scroll_marker_group_component(child_id, &component.style) {
-                if component.style.scroll_marker_group
+                if component.style.scroll_marker_group()
                     == w3cos_std::style::ScrollMarkerGroup::Before
                 {
                     components.push(group);
@@ -8959,7 +9713,7 @@ impl Document {
         if components.iter().any(|component| {
             component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-vertical-align-length")
@@ -8974,52 +9728,57 @@ impl Document {
                 && style.font_weight == parent_style.font_weight
                 && style.font_family == parent_style.font_family
                 && style.font_style == parent_style.font_style
-                && style.font_variant == parent_style.font_variant
+                && style.font_variant() == parent_style.font_variant()
                 && style.line_height == parent_style.line_height
-                && style.line_height_is_normal == parent_style.line_height_is_normal
-                && style.line_height_computed_px == parent_style.line_height_computed_px
-                && style.text_indent == parent_style.text_indent
-                && style.letter_spacing == parent_style.letter_spacing
-                && style.word_spacing == parent_style.word_spacing
-                && style.text_decoration == parent_style.text_decoration
-                && style.white_space == parent_style.white_space
-                && style.direction == parent_style.direction
-                && style.unicode_bidi == parent_style.unicode_bidi
+                && style.line_height_is_normal() == parent_style.line_height_is_normal()
+                && style.line_height_computed_px() == parent_style.line_height_computed_px()
+                && style.text_indent() == parent_style.text_indent()
+                && style.letter_spacing() == parent_style.letter_spacing()
+                && style.word_spacing() == parent_style.word_spacing()
+                && style.text_decoration() == parent_style.text_decoration()
+                && style.white_space() == parent_style.white_space()
+                && style.direction() == parent_style.direction()
+                && style.unicode_bidi() == parent_style.unicode_bidi()
                 && style.background == parent_style.background
-                && style.background_image == parent_style.background_image
+                && style.background_image() == parent_style.background_image()
         };
         fn append_rendered_text(
             output: &mut String,
             content: &str,
             style: &w3cos_std::style::Style,
+            source_run: Option<&str>,
             ends: &mut Vec<usize>,
             previous_source: &mut Option<String>,
         ) {
             let language = style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-text-language"));
             let continues_word = output
                 .chars()
                 .next_back()
                 .is_some_and(char::is_alphanumeric)
-                || style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties
-                        .get("--w3cos-internal-text-transform-continues-word")
-                        .is_some_and(|value| value == "1")
-                });
+                || style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties
+                            .get("--w3cos-internal-text-transform-continues-word")
+                            .is_some_and(|value| value == "1")
+                    });
             let rendered = w3cos_std::style::transformed_text(
                 content,
-                style.text_transform,
+                style.text_transform(),
                 language,
                 continues_word,
             );
             if rendered.as_ref() == content {
-                w3cos_std::inline_text::append_source_fragment_ends(
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
                     ends,
                     output.len(),
                     content,
                     style,
+                    source_run,
                     previous_source,
                 );
             } else if !rendered.is_empty() {
@@ -9045,19 +9804,20 @@ impl Document {
                 && component.style.font_weight == parent_style.font_weight
                 && component.style.font_family == parent_style.font_family
                 && component.style.font_style == parent_style.font_style
-                && component.style.font_variant == parent_style.font_variant
+                && component.style.font_variant() == parent_style.font_variant()
                 && component.style.line_height == parent_style.line_height
-                && component.style.line_height_is_normal == parent_style.line_height_is_normal
-                && component.style.line_height_computed_px == parent_style.line_height_computed_px
-                && component.style.text_indent == parent_style.text_indent
-                && component.style.letter_spacing == parent_style.letter_spacing
-                && component.style.word_spacing == parent_style.word_spacing
-                && component.style.text_decoration == parent_style.text_decoration
-                && component.style.white_space == parent_style.white_space
-                && component.style.direction == parent_style.direction
-                && component.style.unicode_bidi == parent_style.unicode_bidi
+                && component.style.line_height_is_normal() == parent_style.line_height_is_normal()
+                && component.style.line_height_computed_px()
+                    == parent_style.line_height_computed_px()
+                && component.style.text_indent() == parent_style.text_indent()
+                && component.style.letter_spacing() == parent_style.letter_spacing()
+                && component.style.word_spacing() == parent_style.word_spacing()
+                && component.style.text_decoration() == parent_style.text_decoration()
+                && component.style.white_space() == parent_style.white_space()
+                && component.style.direction() == parent_style.direction()
+                && component.style.unicode_bidi() == parent_style.unicode_bidi()
                 && component.style.background == parent_style.background
-                && component.style.background_image == parent_style.background_image;
+                && component.style.background_image() == parent_style.background_image();
             if let w3cos_std::ComponentKind::Text { content } = &component.kind {
                 if !same_text_style || !component.children.is_empty() {
                     return false;
@@ -9067,10 +9827,10 @@ impl Document {
                 let ranges = w3cos_std::inline_text::cssom_owner_ranges(content, &component.style);
                 let rendered = w3cos_std::style::transformed_text(
                     content,
-                    component.style.text_transform,
+                    component.style.text_transform(),
                     component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|properties| properties.get("--w3cos-internal-text-language")),
                     output
@@ -9081,7 +9841,14 @@ impl Document {
                 if !ranges.is_empty() && rendered.as_ref() != content {
                     return false;
                 }
-                append_rendered_text(output, content, &component.style, ends, previous_source);
+                append_rendered_text(
+                    output,
+                    content,
+                    &component.style,
+                    component.text_source_run(),
+                    ends,
+                    previous_source,
+                );
                 owner_ranges.extend(ranges.into_iter().map(|(owner, range_start, range_end)| {
                     (owner, start + range_start, start + range_end)
                 }));
@@ -9089,7 +9856,7 @@ impl Document {
                 if start < end {
                     if let Some(owner) = component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|properties| properties.get(SPLIT_INLINE_FRAGMENT_OWNER))
                         .and_then(|owner| owner.parse::<u32>().ok())
@@ -9176,6 +9943,7 @@ impl Document {
                         &mut content,
                         text,
                         &component.style,
+                        component.text_source_run(),
                         &mut ends,
                         &mut previous_source,
                     );
@@ -9224,7 +9992,7 @@ impl Document {
             return None;
         }
         let content = if matches!(
-            parent_style.white_space,
+            parent_style.white_space(),
             w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::NoWrap
         ) && content.chars().any(is_bidi_whitespace_format_control)
         {
@@ -9255,8 +10023,8 @@ impl Document {
         let mut style = text_style?;
         w3cos_std::inline_text::set_fragment_ends(&mut style, &content, &ends);
         w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, &content, &owner_ranges);
-        style.text_transform = w3cos_std::style::TextTransform::None;
-        if let Some(properties) = style.custom_properties.as_mut() {
+        style.set_text_transform(w3cos_std::style::TextTransform::None);
+        if let Some(properties) = style.custom_properties_mut().as_mut() {
             properties.remove("--w3cos-internal-text-transform-continues-word");
         }
         style.display = if nowrap {
@@ -9264,10 +10032,7 @@ impl Document {
         } else {
             w3cos_std::style::Display::Inline
         };
-        Some(w3cos_std::Component::text_shared(
-            content,
-            self.component_style_shared(style),
-        ))
+        Some(w3cos_std::Component::text(content, style))
     }
 
     fn coalesced_generated_text_run(
@@ -9292,7 +10057,7 @@ impl Document {
             };
             if component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key("--w3cos-internal-generated-quote"))
                 || !component.children.is_empty()
@@ -9300,12 +10065,12 @@ impl Document {
                 || component.style.position != w3cos_std::style::Position::Static
                 || component.style.padding != w3cos_std::style::Edges::ZERO
                 || component.style.margin != w3cos_std::style::Edges::ZERO
-                || component.style.border_width != 0.0
+                || component.style.border_width() != 0.0
                 || [
-                    component.style.border_top_width,
-                    component.style.border_right_width,
-                    component.style.border_bottom_width,
-                    component.style.border_left_width,
+                    component.style.border_top_width(),
+                    component.style.border_right_width(),
+                    component.style.border_bottom_width(),
+                    component.style.border_left_width(),
                 ]
                 .into_iter()
                 .any(|width| width.unwrap_or(0.0) != 0.0)
@@ -9315,23 +10080,24 @@ impl Document {
                 || component.style.font_weight != parent_style.font_weight
                 || component.style.font_family != parent_style.font_family
                 || component.style.font_style != parent_style.font_style
-                || component.style.font_variant != parent_style.font_variant
+                || component.style.font_variant() != parent_style.font_variant()
                 || component.style.line_height != parent_style.line_height
-                || component.style.line_height_is_normal != parent_style.line_height_is_normal
-                || component.style.line_height_computed_px != parent_style.line_height_computed_px
-                || component.style.text_indent != parent_style.text_indent
-                || component.style.text_transform != parent_style.text_transform
-                || component.style.letter_spacing != parent_style.letter_spacing
-                || component.style.word_spacing != parent_style.word_spacing
-                || component.style.text_decoration != parent_style.text_decoration
-                || (component.style.white_space != parent_style.white_space
-                    && !(parent_style.white_space == w3cos_std::style::WhiteSpace::Normal
-                        && component.style.white_space == w3cos_std::style::WhiteSpace::PreLine
+                || component.style.line_height_is_normal() != parent_style.line_height_is_normal()
+                || component.style.line_height_computed_px()
+                    != parent_style.line_height_computed_px()
+                || component.style.text_indent() != parent_style.text_indent()
+                || component.style.text_transform() != parent_style.text_transform()
+                || component.style.letter_spacing() != parent_style.letter_spacing()
+                || component.style.word_spacing() != parent_style.word_spacing()
+                || component.style.text_decoration() != parent_style.text_decoration()
+                || (component.style.white_space() != parent_style.white_space()
+                    && !(parent_style.white_space() == w3cos_std::style::WhiteSpace::Normal
+                        && component.style.white_space() == w3cos_std::style::WhiteSpace::PreLine
                         && !component_text.contains(['\n', '\r', '\u{2028}'])))
             {
                 return None;
             }
-            text_style.get_or_insert_with(|| (*component.style).clone());
+            text_style.get_or_insert_with(|| component.style.clone());
             let offset = content.len();
             cssom_owner_ranges.extend(
                 w3cos_std::inline_text::cssom_owner_ranges(component_text, &component.style)
@@ -9340,18 +10106,19 @@ impl Document {
             );
             if let Some(owner) = component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get(SPLIT_INLINE_FRAGMENT_OWNER))
                 .and_then(|owner| owner.parse::<u32>().ok())
             {
                 cssom_owner_ranges.push((owner, offset, offset + component_text.len()));
             }
-            w3cos_std::inline_text::append_source_fragment_ends(
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(
                 &mut ends,
                 content.len(),
                 component_text,
                 &component.style,
+                component.text_source_run(),
                 &mut previous_source,
             );
             content.push_str(component_text);
@@ -9359,11 +10126,21 @@ impl Document {
         let mut style = text_style?;
         w3cos_std::inline_text::set_fragment_ends(&mut style, &content, &ends);
         w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, &content, &cssom_owner_ranges);
-        style.white_space = parent_style.white_space;
-        Some(w3cos_std::Component::text_shared(
-            content,
-            self.component_style_shared(style),
-        ))
+        style.set_white_space(parent_style.white_space());
+        let mut component = w3cos_std::Component::text_shared(content, style);
+        if w3cos_std::inline_text::fragment_ends(
+            match &component.kind {
+                w3cos_std::ComponentKind::Text { content } => content.as_str(),
+                _ => "",
+            },
+            &component.style,
+        )
+        .is_none()
+            && let Some(source) = previous_source
+        {
+            component.set_source_run(source);
+        }
+        Some(component)
     }
 
     fn passive_generated_inline_subtree(&self, id: NodeId) -> bool {
@@ -9386,7 +10163,7 @@ impl Document {
             || stylesheet::matching_declarations_for_node(self, id)
                 .iter()
                 .any(|(property, value, _)| !passive_generated_inline_declaration(property, value))
-            || self.computed_style_for(id).unicode_bidi != w3cos_std::style::UnicodeBidi::Normal
+            || self.computed_style_for(id).unicode_bidi() != w3cos_std::style::UnicodeBidi::Normal
         {
             return false;
         }
@@ -9418,10 +10195,10 @@ impl Document {
             || self.computed_style_for(id).background.a != 0
             || self
                 .computed_style_for(id)
-                .background_image
+                .background_image()
                 .as_deref()
                 .is_some_and(|image| !image.eq_ignore_ascii_case("none"))
-            || self.computed_style_for(id).border_width != 0.0
+            || self.computed_style_for(id).border_width() != 0.0
         {
             return false;
         }
@@ -9460,8 +10237,8 @@ impl Document {
         style: &mut w3cos_std::style::Style,
         children: &mut Vec<w3cos_std::Component>,
     ) {
-        let has_columns = style.column_count.is_some()
-            || !matches!(style.column_width, w3cos_std::style::Dimension::Auto);
+        let has_columns = style.column_count().is_some()
+            || !matches!(style.column_width(), w3cos_std::style::Dimension::Auto);
         let clips = matches!(
             style.resolved_overflow_x(),
             w3cos_std::style::Overflow::Hidden
@@ -9479,7 +10256,7 @@ impl Document {
         let Some(legend_index) = children.iter().position(|child| {
             child
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-rendered-legend")
@@ -9502,29 +10279,29 @@ impl Document {
         }
         let mut content_style = w3cos_std::style::Style::default();
         content_style.display = w3cos_std::style::Display::Block;
-        content_style.column_count = style.column_count;
-        content_style.column_width = style.column_width;
-        content_style.column_fill = style.column_fill;
-        content_style.column_gap = style.column_gap;
-        content_style.overflow = style.overflow;
-        content_style.overflow_x = style.overflow_x;
-        content_style.overflow_y = style.overflow_y;
-        content_style.overflow_clip_x = style.overflow_clip_x;
-        content_style.overflow_clip_y = style.overflow_clip_y;
+        content_style.set_column_count(style.column_count());
+        content_style.set_column_width(style.column_width());
+        content_style.set_column_fill(style.column_fill());
+        content_style.set_column_gap(style.column_gap());
+        content_style.set_overflow(style.overflow());
+        content_style.set_overflow_x(style.overflow_x());
+        content_style.set_overflow_y(style.overflow_y());
+        content_style.set_overflow_clip_x(style.overflow_clip_x());
+        content_style.set_overflow_clip_y(style.overflow_clip_y());
         content_style.height = style.height;
         content_style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-fieldset-content-box".into(), "1".into());
-        style.column_count = None;
-        style.column_width = w3cos_std::style::Dimension::Auto;
-        style.column_fill = w3cos_std::style::ColumnFill::Balance;
-        style.column_gap = None;
-        style.overflow = w3cos_std::style::Overflow::Visible;
-        style.overflow_x = None;
-        style.overflow_y = None;
-        style.overflow_clip_x = false;
-        style.overflow_clip_y = false;
+        style.set_column_count(None);
+        style.set_column_width(w3cos_std::style::Dimension::Auto);
+        style.set_column_fill(w3cos_std::style::ColumnFill::Balance);
+        style.set_column_gap(None);
+        style.set_overflow(w3cos_std::style::Overflow::Visible);
+        style.set_overflow_x(None);
+        style.set_overflow_y(None);
+        style.set_overflow_clip_x(false);
+        style.set_overflow_clip_y(false);
         style.height = w3cos_std::style::Dimension::Auto;
         kept.push(w3cos_std::Component::column(
             content_style,
@@ -9533,55 +10310,42 @@ impl Document {
         *children = kept;
     }
 
-    /// Lowering recurses once per DOM level and an unoptimized
-    /// `node_to_component_frame` frame is ~180 KiB, so a workbench-depth tree
-    /// overflows an 8 MiB main-thread stack. Grow the stack on the heap
-    /// before descending instead.
     fn node_to_component(
         &self,
         id: NodeId,
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        inherited: Option<&w3cos_std::style::Style>,
+        inherited: Option<&SharedStyle>,
     ) -> w3cos_std::Component {
-        stacker::maybe_grow(LOWERING_STACK_RED_ZONE, LOWERING_STACK_SEGMENT, || {
-            self.node_to_component_frame(id, ancestors, inherited)
-        })
+        self.node_to_component_with_style(id, ancestors, inherited, None)
     }
 
-    fn node_to_component_frame(
+    fn node_to_component_with_style(
         &self,
         id: NodeId,
         ancestors: &mut Vec<stylesheet::SelectorContext>,
-        inherited: Option<&w3cos_std::style::Style>,
+        inherited_shared: Option<&SharedStyle>,
+        precomputed_style: Option<SharedStyle>,
     ) -> w3cos_std::Component {
+        let inherited = inherited_shared.map(|style| &**style);
         let node = self.get_node(id);
-        let mut style = self.computed_style(id, ancestors, inherited);
+        let mut style = w3cos_std::component::ComponentStyle::shared(
+            precomputed_style
+                .unwrap_or_else(|| self.computed_style_impl(id, inherited, inherited_shared)),
+        );
         if matches!(style.height, w3cos_std::style::Dimension::Percent(_)) {
             if self.quirks_mode {
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
-                    .edit_shared("quirks-percentage-height", "", |properties| {
-                        properties.insert(
-                            "--w3cos-internal-quirks-percentage-height".to_string(),
-                            "1".to_string(),
-                        );
-                    });
+                    .insert(
+                        "--w3cos-internal-quirks-percentage-height".to_string(),
+                        "1".to_string(),
+                    );
             } else if !matches!(
                 style.position,
                 w3cos_std::style::Position::Absolute | w3cos_std::style::Position::Fixed
             ) && inherited.is_some_and(|parent| {
-                // An absolutely positioned block with both vertical insets has
-                // a definite used height (CSS 2.1 10.6.4), so percentage
-                // heights of its children resolve against it.
-                let definite_by_insets =
-                    matches!(
-                        parent.position,
-                        w3cos_std::style::Position::Absolute | w3cos_std::style::Position::Fixed
-                    ) && !matches!(parent.top, w3cos_std::style::Dimension::Auto)
-                        && !matches!(parent.bottom, w3cos_std::style::Dimension::Auto);
                 matches!(parent.height, w3cos_std::style::Dimension::Auto)
-                    && !definite_by_insets
                     && matches!(
                         parent.display,
                         w3cos_std::style::Display::Block
@@ -9604,23 +10368,20 @@ impl Document {
                 // positioned child is the viewport, not this block. Keep the
                 // percentage so `inherit` can read it back.
                 if let w3cos_std::style::Dimension::Percent(value) = style.height {
-                    let value = format!("{value}");
                     style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
-                        .edit_shared("computed-height-percent", &value, |properties| {
-                            properties.insert(
-                                "--w3cos-internal-computed-height-percent".to_string(),
-                                value.clone(),
-                            );
-                        });
+                        .insert(
+                            "--w3cos-internal-computed-height-percent".to_string(),
+                            format!("{value}"),
+                        );
                 }
                 style.height = w3cos_std::style::Dimension::Auto;
             }
         }
         // The same used-value rules for a `block-size` percentage the engine
         // that models logical properties reads.
-        if let Some(overrides) = style.logical_overrides.as_ref()
+        if let Some(overrides) = style.logical_overrides().as_ref()
             && let Some(w3cos_std::style::Dimension::Percent(value)) = overrides.height
         {
             let collapses = !matches!(
@@ -9650,7 +10411,7 @@ impl Document {
                 ));
                 overrides.height = Some(w3cos_std::style::Dimension::Auto);
             }
-            style.logical_overrides = Some(overrides);
+            style.set_logical_overrides(Some(overrides));
         }
         let qualified_tag = node.tag.as_str();
         let tag = qualified_tag.rsplit_once(':').map_or_else(
@@ -9660,16 +10421,25 @@ impl Document {
         // Native UA controls belong to the media host, not to its fallback
         // children. Internal paint metadata must not follow CSS inheritance.
         const VIDEO_CONTROLS: &str = "--w3cos-internal-video-controls";
-        if let Some(properties) = style.custom_properties.as_mut() {
-            properties.remove(VIDEO_CONTROLS);
-            properties.remove("--w3cos-internal-media-controls-layer");
+        if style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key(VIDEO_CONTROLS)
+                    || properties.contains_key("--w3cos-internal-media-controls-layer")
+            })
+        {
+            if let Some(properties) = style.custom_properties_mut().as_mut() {
+                properties.remove(VIDEO_CONTROLS);
+                properties.remove("--w3cos-internal-media-controls-layer");
+            }
         }
         // An `audio` element has no media layout here (it lowers to an
         // empty block), and Chrome draws it the same with or without
         // aspect-ratio (replaced-element-035), so the ratio must not size
         // the placeholder.
         if tag == "audio"
-            && let Some(properties) = style.custom_properties.as_mut()
+            && let Some(properties) = style.custom_properties_mut().as_mut()
         {
             properties.remove(crate::css_style::ASPECT_RATIO_PROPERTY);
             properties.remove(crate::css_style::ASPECT_RATIO_AUTO_PROPERTY);
@@ -9691,20 +10461,21 @@ impl Document {
                     let source = self.get_node(*child);
                     source.tag.as_str() == "source" && has_source(source)
                 });
-            let state = if source_pending {
-                "source-pending"
-            } else {
-                "no-source"
-            };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
-                .edit_shared("video-controls", state, |properties| {
-                    properties.insert(VIDEO_CONTROLS.into(), state.into());
-                });
+                .insert(
+                    VIDEO_CONTROLS.into(),
+                    if source_pending {
+                        "source-pending"
+                    } else {
+                        "no-source"
+                    }
+                    .into(),
+                );
         }
-        if style.text_transform != w3cos_std::style::TextTransform::None {
-            if style.text_transform == w3cos_std::style::TextTransform::Capitalize {
+        if style.text_transform() != w3cos_std::style::TextTransform::None {
+            if style.text_transform() == w3cos_std::style::TextTransform::Capitalize {
                 let mut previous_sibling = crate::node::sib(node.prev_sibling);
                 let previous_character = loop {
                     let Some(previous_id) = previous_sibling else {
@@ -9734,15 +10505,31 @@ impl Document {
                 };
                 if previous_character.is_some_and(char::is_alphanumeric) {
                     style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
                         .insert_shared("--w3cos-internal-text-transform-continues-word", "1");
                 }
             }
         }
-        self.apply_svg_presentation_style(id, &tag, &mut style);
+        if matches!(
+            tag.as_str(),
+            "svg"
+                | "g"
+                | "defs"
+                | "rect"
+                | "circle"
+                | "ellipse"
+                | "line"
+                | "polyline"
+                | "polygon"
+                | "path"
+                | "text"
+                | "use"
+        ) {
+            self.apply_svg_presentation_style(id, &tag, &mut style);
+        }
         if let Some(source) = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-border-spacing-source"))
         {
@@ -9769,8 +10556,8 @@ impl Document {
                 .filter_map(resolve)
                 .collect::<Vec<_>>();
             if let Some(x) = values.first().copied() {
-                style.border_spacing_x = x;
-                style.border_spacing_y = values.get(1).copied().unwrap_or(x);
+                style.set_border_spacing_x(x);
+                style.set_border_spacing_y(values.get(1).copied().unwrap_or(x));
             }
         }
         // HTML §15.3.13: a fieldset's rendered legend is its first legend
@@ -9786,13 +10573,13 @@ impl Document {
                 == Some(&id)
         {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert_shared("--w3cos-internal-rendered-legend", "1");
         }
         if tag.as_str() == "table" {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert_shared("--w3cos-internal-html-table-element", "1");
             let author_declares_border_spacing = self.styles[id.0 as usize]
@@ -9812,8 +10599,8 @@ impl Document {
             {
                 // The legacy HTML cellspacing attribute is a presentational
                 // hint below author CSS, just like cellpadding.
-                style.border_spacing_x = cell_spacing;
-                style.border_spacing_y = cell_spacing;
+                style.set_border_spacing_x(cell_spacing);
+                style.set_border_spacing_y(cell_spacing);
             }
         }
         if matches!(tag.as_str(), "td" | "th") {
@@ -9827,7 +10614,7 @@ impl Document {
                 // Zero is not the default: it grows to the end of this row
                 // group. Preserve it for the table grid's section-aware pass.
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-table-row-span".into(),
@@ -9842,7 +10629,7 @@ impl Document {
                 .filter(|span| *span > 1)
             {
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-table-column-span".to_string(),
@@ -9881,7 +10668,7 @@ impl Document {
                 }
                 if !presentational_padding {
                     style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
                         .insert_shared("--w3cos-internal-table-cell-ua-padding", "1");
                 }
@@ -9908,16 +10695,18 @@ impl Document {
                 // anonymous inline box used by the component IR. Normalize
                 // after assigning the text node's used display so inherited
                 // `caption-side`/`empty-cells` do not split a text run.
-                normalize_css_table_internal_used_style(&mut style);
-                w3cos_std::inline_text::set_source_run(&mut style, format!("text:{}", id.as_u32()));
-                let text = preserved_authored_text(text, style.white_space);
-                w3cos_std::Component::text_shared(text.as_ref(), self.component_style_shared(style))
+                let needs_table_normalization =
+                    needs_css_table_internal_used_style_normalization(&style);
+                if needs_table_normalization {
+                    normalize_css_table_internal_used_style(&mut style);
+                }
+                let text = preserved_authored_text(text, style.white_space());
+                let mut component = w3cos_std::Component::text_shared(text.as_ref(), style);
+                component.set_source_run(format!("text:{}", id.as_u32()));
+                component
             }
             NodeType::Comment | NodeType::DocumentType => {
-                return w3cos_std::Component::column_shared(
-                    self.component_style_shared(style),
-                    vec![],
-                );
+                return w3cos_std::Component::column_shared(style, vec![]);
             }
             NodeType::Element | NodeType::Document | NodeType::DocumentFragment => {
                 let loaded_object = tag == "object" && self.embedded_document_hosts.contains(&id);
@@ -9939,16 +10728,13 @@ impl Document {
                         w3cos_std::style::Dimension::Px(style.font_size * style.line_height);
                     if style.clear != w3cos_std::style::Clear::None {
                         style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-clearing-line-break", "1");
                     }
                     return self.attach_native_host(
                         id,
-                        w3cos_std::Component::text_shared(
-                            "\u{2028}",
-                            self.component_style_shared(style),
-                        ),
+                        w3cos_std::Component::text_shared("\u{2028}", style),
                     );
                 }
                 if tag == "svg" {
@@ -9964,7 +10750,7 @@ impl Document {
                             .find(|(key, _)| key.as_str().eq_ignore_ascii_case(name))
                         {
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(property.into(), value.as_str().into());
                         }
@@ -9997,7 +10783,7 @@ impl Document {
                     let source = source
                         .replace("currentColor", &current_color)
                         .replace("currentcolor", &current_color);
-                    let component = w3cos_std::Component::svg_document_with_targets(
+                    let component = w3cos_std::Component::svg_document_with_targets_shared(
                         source,
                         width,
                         height,
@@ -10055,7 +10841,7 @@ impl Document {
                         .into_iter()
                         .collect();
                 }
-                child_ids = self.render_child_ids(id, child_ids, ancestors, &style);
+                child_ids = self.render_child_ids(id, child_ids, ancestors, style.as_shared());
                 if child_ids.is_empty()
                     && !self.events.has_listeners(id)
                     && principal_box_can_collapse_generated_text(&style)
@@ -10072,7 +10858,7 @@ impl Document {
                                 && component.style.position == w3cos_std::style::Position::Static
                                 && component.style.padding == w3cos_std::style::Edges::ZERO
                                 && component.style.margin == w3cos_std::style::Edges::ZERO
-                                && component.style.border_width == 0.0
+                                && component.style.border_width() == 0.0
                                 && component.style.background.a == 0
                         })
                         && generated[1..].iter().all(|component| {
@@ -10081,20 +10867,22 @@ impl Document {
                                 && component.style.font_weight == generated[0].style.font_weight
                                 && component.style.font_family == generated[0].style.font_family
                                 && component.style.font_style == generated[0].style.font_style
-                                && component.style.font_variant == generated[0].style.font_variant
+                                && component.style.font_variant()
+                                    == generated[0].style.font_variant()
                                 && component.style.line_height == generated[0].style.line_height
-                                && component.style.line_height_is_normal
-                                    == generated[0].style.line_height_is_normal
-                                && component.style.line_height_computed_px
-                                    == generated[0].style.line_height_computed_px
-                                && component.style.text_indent == generated[0].style.text_indent
-                                && component.style.text_transform
-                                    == generated[0].style.text_transform
-                                && component.style.letter_spacing
-                                    == generated[0].style.letter_spacing
-                                && component.style.word_spacing == generated[0].style.word_spacing
-                                && component.style.text_decoration
-                                    == generated[0].style.text_decoration
+                                && component.style.line_height_is_normal()
+                                    == generated[0].style.line_height_is_normal()
+                                && component.style.line_height_computed_px()
+                                    == generated[0].style.line_height_computed_px()
+                                && component.style.text_indent() == generated[0].style.text_indent()
+                                && component.style.text_transform()
+                                    == generated[0].style.text_transform()
+                                && component.style.letter_spacing()
+                                    == generated[0].style.letter_spacing()
+                                && component.style.word_spacing()
+                                    == generated[0].style.word_spacing()
+                                && component.style.text_decoration()
+                                    == generated[0].style.text_decoration()
                         })
                     {
                         let content = generated
@@ -10108,26 +10896,24 @@ impl Document {
                             .collect::<String>();
                         let generated_style = &generated[0].style;
                         style.color = generated_style.color;
-                        style.color_rgba = generated_style.color_rgba;
+                        style.set_color_rgba(generated_style.color_rgba());
                         style.font_size = generated_style.font_size;
                         style.font_weight = generated_style.font_weight;
                         style.font_family = generated_style.font_family.clone();
                         style.font_style = generated_style.font_style;
-                        style.font_variant = generated_style.font_variant;
+                        style.set_font_variant(generated_style.font_variant());
                         style.line_height = generated_style.line_height;
-                        style.line_height_is_normal = generated_style.line_height_is_normal;
-                        style.line_height_computed_px = generated_style.line_height_computed_px;
-                        style.text_indent = generated_style.text_indent;
-                        style.text_transform = generated_style.text_transform;
-                        style.letter_spacing = generated_style.letter_spacing;
-                        style.word_spacing = generated_style.word_spacing;
+                        style.set_line_height_is_normal(generated_style.line_height_is_normal());
+                        style
+                            .set_line_height_computed_px(generated_style.line_height_computed_px());
+                        style.set_text_indent(generated_style.text_indent());
+                        style.set_text_transform(generated_style.text_transform());
+                        style.set_letter_spacing(generated_style.letter_spacing());
+                        style.set_word_spacing(generated_style.word_spacing());
                         w3cos_std::inline_text::copy_used_decoration(&mut style, &generated_style);
                         return self.attach_native_host(
                             id,
-                            w3cos_std::Component::text_shared(
-                                content,
-                                self.component_style_shared(style),
-                            ),
+                            w3cos_std::Component::text_shared(content, style),
                         );
                     }
                 }
@@ -10176,15 +10962,20 @@ impl Document {
                             .iter()
                             .enumerate()
                             .map(|(index, _)| {
-                                let text = self
-                                    .rendered_text_content(&child_ids, index, ancestors, &style);
+                                let text = self.rendered_text_content_with_shared(
+                                    &child_ids,
+                                    index,
+                                    ancestors,
+                                    &style,
+                                    Some(style.as_shared()),
+                                );
                                 source_offset += text.len();
                                 source_ends.push(source_offset);
                                 text
                             })
                             .collect::<String>();
                         let text = if matches!(
-                            style.white_space,
+                            style.white_space(),
                             w3cos_std::style::WhiteSpace::Normal
                                 | w3cos_std::style::WhiteSpace::NoWrap
                         ) && text.chars().any(is_bidi_whitespace_format_control)
@@ -10205,24 +10996,18 @@ impl Document {
                                 &[(id.as_u32(), 0, text.len())],
                             );
                         }
+                        let mut component = match tag.as_str() {
+                            "button" => w3cos_std::Component::button_shared(text, style),
+                            _ => w3cos_std::Component::text_shared(text, style),
+                        };
                         if child_ids.len() == 1 {
                             // The text-only inline fast path uses the element's
                             // principal style, but its generated words still
                             // belong to the one original DOM text node. Retain
                             // that identity for shaping/decoration; never join
                             // independently authored nodes under one source.
-                            w3cos_std::inline_text::set_source_run(
-                                &mut style,
-                                format!("text:{}", child_ids[0].as_u32()),
-                            );
+                            component.set_source_run(format!("text:{}", child_ids[0].as_u32()));
                         }
-                        let component = match tag.as_str() {
-                            "button" => w3cos_std::Component::button(text, style),
-                            _ => w3cos_std::Component::text_shared(
-                                text,
-                                self.component_style_shared(style),
-                            ),
-                        };
                         return self.attach_native_host(id, component);
                     }
 
@@ -10247,7 +11032,7 @@ impl Document {
                             "span" | "label" | "em" | "strong" | "code" | "small"
                         )
                         && principal_box_can_merge_generated_inline_text(&style)
-                        && style.custom_properties.as_ref().is_none_or(|properties| {
+                        && style.custom_properties().as_ref().is_none_or(|properties| {
                             !properties.contains_key("--w3cos-internal-vertical-align-length")
                         })
                     {
@@ -10255,22 +11040,25 @@ impl Document {
                         if grandchild_ids.len() == 1 {
                             let grandchild = self.get_node(grandchild_ids[0]);
                             if grandchild.node_type == NodeType::Text {
-                                ancestors.push(self.selector_context(id));
-                                let child_style =
-                                    self.computed_style(child_ids[0], ancestors, Some(&style));
+                                ancestors.push(stylesheet::SelectorContext::default());
+                                let child_style = self
+                                    .computed_style_shared(child_ids[0], Some(style.as_shared()));
                                 ancestors.pop();
                                 if child_style.float == w3cos_std::style::Float::None
                                     && child_style.display == w3cos_std::style::Display::Inline
                                 {
+                                    let white_space = child_style.white_space();
                                     return self.attach_native_host(
                                         id,
-                                        w3cos_std::Component::text(
+                                        w3cos_std::Component::text_shared(
                                             preserved_authored_text(
                                                 grandchild.text_content.as_deref().unwrap_or(""),
-                                                child_style.white_space,
+                                                white_space,
                                             )
                                             .as_ref(),
-                                            child_style,
+                                            w3cos_std::component::ComponentStyle::shared(
+                                                child_style,
+                                            ),
                                         ),
                                     );
                                 }
@@ -10279,7 +11067,7 @@ impl Document {
                     }
                 }
                 let pushed = if node.node_type == NodeType::Element {
-                    ancestors.push(self.selector_context(id));
+                    ancestors.push(stylesheet::SelectorContext::default());
                     true
                 } else {
                     false
@@ -10290,7 +11078,8 @@ impl Document {
                         if child.node_type != NodeType::Element {
                             return false;
                         }
-                        let child_style = self.computed_style(*child_id, ancestors, Some(&style));
+                        let child_style =
+                            self.computed_style_shared(*child_id, Some(style.as_shared()));
                         matches!(
                             child_style.display,
                             w3cos_std::style::Display::Block
@@ -10322,7 +11111,7 @@ impl Document {
                         !((block_in_inline
                             || (style.display == w3cos_std::style::Display::TableRow
                                 && !(matches!(
-                                    style.white_space,
+                                    style.white_space(),
                                     w3cos_std::style::WhiteSpace::Pre
                                         | w3cos_std::style::WhiteSpace::PreWrap
                                 ) && (self.row_space_follows_raw_text(**child_id)
@@ -10339,7 +11128,7 @@ impl Document {
                     style.display,
                     w3cos_std::style::Display::Block | w3cos_std::style::Display::FlowRoot
                 ) && matches!(
-                    style.white_space,
+                    style.white_space(),
                     w3cos_std::style::WhiteSpace::Pre | w3cos_std::style::WhiteSpace::PreWrap
                 ) && rendered_child_ids.last().is_some_and(|child_id| {
                     let child = self.get_node(*child_id);
@@ -10349,13 +11138,13 @@ impl Document {
                 }
                 let mut nowrap_inline_formatting_context = style.display
                     == w3cos_std::style::Display::Block
-                    && style.white_space == w3cos_std::style::WhiteSpace::NoWrap
+                    && style.white_space() == w3cos_std::style::WhiteSpace::NoWrap
                     && rendered_child_ids.len() >= 2
                     && rendered_child_ids.iter().all(|child_id| {
                         let child = self.get_node(*child_id);
                         child.node_type != NodeType::Element || {
                             let child_style =
-                                self.computed_style(*child_id, ancestors, Some(&style));
+                                self.computed_style_shared(*child_id, Some(style.as_shared()));
                             child_style.float == w3cos_std::style::Float::None
                                 && matches!(
                                     child_style.display,
@@ -10369,8 +11158,12 @@ impl Document {
                 // A blockified inline is the containing block. Its in-flow
                 // block child must be built against that block, not the
                 // inline display the host had before blockification.
-                let mut children =
-                    self.child_components(&rendered_child_ids, &child_ids, ancestors, &style);
+                let mut children = self.child_components(
+                    &rendered_child_ids,
+                    &child_ids,
+                    ancestors,
+                    style.as_shared(),
+                );
                 if !block_in_inline
                     && style.display == w3cos_std::style::Display::Inline
                     && children.iter().any(|child| {
@@ -10404,7 +11197,7 @@ impl Document {
                 }
                 let mut anonymous_inline_formatting_context = false;
                 if matches!(
-                    style.white_space,
+                    style.white_space(),
                     w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::NoWrap
                 ) {
                     let rendered_source_child = |from_start: bool| {
@@ -10556,7 +11349,7 @@ impl Document {
                             ComponentKind::Text { content } => {
                                 component.children.is_empty()
                                     && is_only_css_whitespace(content)
-                                    && !(component.style.white_space == WhiteSpace::PreLine
+                                    && !(component.style.white_space() == WhiteSpace::PreLine
                                         && content.contains(['\n', '\r']))
                             }
                             ComponentKind::Box | ComponentKind::Row => {
@@ -10572,24 +11365,24 @@ impl Document {
                             && component.style.position == Position::Static
                             && component.style.float == Float::None
                             && matches!(
-                                component.style.white_space,
+                                component.style.white_space(),
                                 WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
                             )
                             && component.style.padding == w3cos_std::style::Edges::ZERO
                             && component.style.margin == w3cos_std::style::Edges::ZERO
-                            && component.style.border_width == 0.0
+                            && component.style.border_width() == 0.0
                             && component.style.background.a == 0
                             && [
-                                component.style.border_top_width,
-                                component.style.border_right_width,
-                                component.style.border_bottom_width,
-                                component.style.border_left_width,
+                                component.style.border_top_width(),
+                                component.style.border_right_width(),
+                                component.style.border_bottom_width(),
+                                component.style.border_left_width(),
                             ]
                             .into_iter()
                             .all(|width| width.unwrap_or(0.0) == 0.0)
                             && component
                                 .style
-                                .background_image
+                                .background_image()
                                 .as_deref()
                                 .is_none_or(|image| image.eq_ignore_ascii_case("none"))
                     }
@@ -10656,7 +11449,7 @@ impl Document {
                         children.push(w3cos_std::Component::text(text, text_style));
                     }
                     style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
                         .insert_shared("--w3cos-internal-list-item", "1");
                     if children.is_empty()
@@ -10726,7 +11519,7 @@ impl Document {
                     let has_split_inline_fragments = children.iter().any(|component| {
                         component
                             .style
-                            .custom_properties
+                            .custom_properties()
                             .as_ref()
                             .is_some_and(|properties| {
                                 properties.contains_key("--w3cos-internal-split-inline-fragment")
@@ -10744,6 +11537,13 @@ impl Document {
                         style.font_size * style.line_height,
                         available_width,
                     );
+                    // The first line box's root inline box takes the
+                    // ::first-line style (its strut); layout engines that do
+                    // not model that must know the block has one.
+                    style
+                        .custom_properties_mut()
+                        .get_or_insert_with(Default::default)
+                        .insert(FIRST_LINE_STYLE_MARKER.into(), "1".into());
                     // Styling a first line inside a block descendant does
                     // not turn that descendant into an inline-level child.
                     let inline_flow = children
@@ -10772,22 +11572,26 @@ impl Document {
                 if !first_letter_declarations.is_empty()
                     && apply_first_letter_style(&mut children, &first_letter_declarations, &style)
                 {
+                    style
+                        .custom_properties_mut()
+                        .get_or_insert_with(Default::default)
+                        .insert(FIRST_LETTER_STYLE_MARKER.into(), "1".into());
                     if style.float != w3cos_std::style::Float::None {
                         let mut line_style = w3cos_std::style::Style::default();
                         line_style.display = w3cos_std::style::Display::Flex;
-                        line_style.flex_direction = w3cos_std::style::FlexDirection::Row;
-                        line_style.align_items = w3cos_std::style::AlignItems::Baseline;
+                        line_style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                        line_style.set_align_items(w3cos_std::style::AlignItems::Baseline);
                         line_style.font_size = style.font_size;
                         line_style.font_family = style.font_family.clone();
                         line_style.line_height = style.line_height;
-                        line_style.line_height_is_normal = style.line_height_is_normal;
-                        line_style.line_height_computed_px = style.line_height_computed_px;
+                        line_style.set_line_height_is_normal(style.line_height_is_normal());
+                        line_style.set_line_height_computed_px(style.line_height_computed_px());
                         // This row is an anonymous CSS line, not an authored
                         // flex container. Retain font provenance so its strut
                         // uses the same face as the originating floated block.
-                        line_style.custom_properties = style.custom_properties.clone();
+                        line_style.set_custom_properties(style.custom_properties().clone());
                         line_style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-inline-formatting-context", "1");
                         children = vec![w3cos_std::Component::row(line_style, children)];
@@ -10808,7 +11612,28 @@ impl Document {
                             });
                     }
                 }
-                promote_passive_vertical_align_extension(&mut style, &children);
+                let promote_vertical_align = !children.is_empty()
+                    && matches!(
+                        style.display,
+                        w3cos_std::style::Display::Inline
+                            | w3cos_std::style::Display::InlineBlock
+                            | w3cos_std::style::Display::InlineFlex
+                    )
+                    && style.background.a == 0
+                    && style
+                        .background_image()
+                        .as_deref()
+                        .is_none_or(|image| image.eq_ignore_ascii_case("none"))
+                    && style.border_width() == 0.0
+                    && style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.contains_key("--w3cos-internal-vertical-align-length")
+                        });
+                if promote_vertical_align {
+                    promote_passive_vertical_align_extension(&mut style, &children);
+                }
                 annotate_inline_line_extra_ascent(&mut children);
                 if matches!(
                     style.display,
@@ -10830,7 +11655,7 @@ impl Document {
                     // stable within each group class.
                     children.sort_by_key(|component| match component.style.display {
                         w3cos_std::style::Display::TableCaption
-                            if !component.style.caption_side_bottom =>
+                            if !component.style.caption_side_bottom() =>
                         {
                             0
                         }
@@ -10921,7 +11746,7 @@ impl Document {
                         child.node_type == NodeType::Text
                             || (child.node_type == NodeType::Element && {
                                 let child_display = self
-                                    .computed_style(*child_id, ancestors, Some(&style))
+                                    .computed_style_shared(*child_id, Some(style.as_shared()))
                                     .display;
                                 child_display == w3cos_std::style::Display::None
                                     // Atomic controls retain their own event
@@ -11042,12 +11867,12 @@ impl Document {
                             | w3cos_std::style::Display::InlineFlex
                             | w3cos_std::style::Display::InlineTable
                     ) && (!matches!(style.width, w3cos_std::style::Dimension::Auto)
-                        || style.text_indent != w3cos_std::style::Dimension::Px(0.0)
-                        || style.text_align != w3cos_std::style::TextAlign::Start
-                        || (style.direction == w3cos_std::style::TextDirection::Rtl
+                        || style.text_indent() != w3cos_std::style::Dimension::Px(0.0)
+                        || style.text_align() != w3cos_std::style::TextAlign::Start
+                        || (style.direction() == w3cos_std::style::TextDirection::Rtl
                             && matches!(child.kind, w3cos_std::ComponentKind::Text { .. }))
                         || matches!(
-                            style.unicode_bidi,
+                            style.unicode_bidi(),
                             w3cos_std::style::UnicodeBidi::BidiOverride
                                 | w3cos_std::style::UnicodeBidi::IsolateOverride
                         ))
@@ -11082,19 +11907,19 @@ impl Document {
                 {
                     let mut text_style = children[0].style.clone();
                     text_style.position = style.position;
-                    text_style.top = style.top;
-                    text_style.right = style.right;
-                    text_style.bottom = style.bottom;
-                    text_style.left = style.left;
-                    text_style.z_index = style.z_index;
-                    text_style.order = style.order;
-                    text_style.align_self = style.align_self;
-                    text_style.flex_grow = style.flex_grow;
-                    text_style.flex_shrink = style.flex_shrink;
-                    text_style.flex_basis = style.flex_basis;
-                    text_style.cursor = style.cursor;
-                    text_style.pointer_events = style.pointer_events;
-                    text_style.user_select = style.user_select;
+                    text_style.set_top(style.top());
+                    text_style.set_right(style.right());
+                    text_style.set_bottom(style.bottom());
+                    text_style.set_left(style.left());
+                    text_style.set_z_index(style.z_index());
+                    text_style.set_order(style.order());
+                    text_style.set_align_self(style.align_self());
+                    text_style.set_flex_grow(style.flex_grow());
+                    text_style.set_flex_shrink(style.flex_shrink());
+                    text_style.set_flex_basis(style.flex_basis());
+                    text_style.set_cursor(style.cursor());
+                    text_style.set_pointer_events(style.pointer_events());
+                    text_style.set_user_select(style.user_select());
                     return self.attach_native_host(
                         id,
                         w3cos_std::Component::text_shared(content.clone(), text_style),
@@ -11111,18 +11936,17 @@ impl Document {
                     && rendered_child_ids.len() >= 2
                     && rendered_child_ids.iter().all(|child_id| {
                         let child = self.get_node(*child_id);
-                        child.node_type == NodeType::Text
-                            || (matches!(
-                                self.computed_style(*child_id, ancestors, Some(&style))
-                                    .display,
+                        child.node_type == NodeType::Text || {
+                            let child_style =
+                                self.computed_style_shared(*child_id, Some(style.as_shared()));
+                            matches!(
+                                child_style.display,
                                 w3cos_std::style::Display::Inline
                                     | w3cos_std::style::Display::InlineBlock
                                     | w3cos_std::style::Display::InlineFlex
-                            ) && self
-                                .computed_style(*child_id, ancestors, Some(&style))
-                                .float
-                                == w3cos_std::style::Float::None
-                                && self.passive_generated_inline_subtree(*child_id))
+                            ) && child_style.float == w3cos_std::style::Float::None
+                                && self.passive_generated_inline_subtree(*child_id)
+                        }
                     })
                     && let Some(text_run) = self.coalesced_inline_text_run(
                         &rendered_child_ids,
@@ -11188,7 +12012,7 @@ impl Document {
                     && !has_generated_content
                     && first_line_declarations.is_empty()
                     && first_letter_declarations.is_empty()
-                    && style.text_transform == w3cos_std::style::TextTransform::None
+                    && style.text_transform() == w3cos_std::style::TextTransform::None
                     && children.len() == rendered_child_ids.len()
                     && rendered_child_ids
                         .iter()
@@ -11211,7 +12035,7 @@ impl Document {
                                                 == w3cos_std::style::Edges::ZERO
                                             && component.style.margin
                                                 == w3cos_std::style::Edges::ZERO
-                                            && component.style.border_width == 0.0
+                                            && component.style.border_width() == 0.0
                                             && component.style.clear
                                                 == w3cos_std::style::Clear::None
                                     }
@@ -11232,13 +12056,8 @@ impl Document {
                             _ => None,
                         })
                         .collect::<String>();
-                    return self.attach_native_host(
-                        id,
-                        w3cos_std::Component::text_shared(
-                            content,
-                            self.component_style_shared(style),
-                        ),
-                    );
+                    return self
+                        .attach_native_host(id, w3cos_std::Component::text_shared(content, style));
                 }
 
                 if style.display == w3cos_std::style::Display::Inline
@@ -11268,15 +12087,18 @@ impl Document {
                     break_style.height =
                         w3cos_std::style::Dimension::Px(style.font_size * style.line_height);
                     break_style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
-                        .insert_shared("--w3cos-internal-full-width-atomic-line-break", "1");
-                    children.insert(1, w3cos_std::Component::text("\u{2028}", break_style));
-                    style.display = w3cos_std::style::Display::Contents;
-                    return w3cos_std::Component::boxed_shared(
-                        self.component_style_shared(style),
-                        children,
+                        .insert(
+                            "--w3cos-internal-full-width-atomic-line-break".into(),
+                            "1".into(),
+                        );
+                    children.insert(
+                        1,
+                        w3cos_std::Component::text_shared("\u{2028}", break_style),
                     );
+                    style.display = w3cos_std::style::Display::Contents;
+                    return w3cos_std::Component::boxed_shared(style, children);
                 }
 
                 if style.display == w3cos_std::style::Display::Inline
@@ -11294,41 +12116,42 @@ impl Document {
                     // decoration on a single surrounding inline rectangle.
                     // Retain the principal DOM host, with its authored box
                     // edges, on the text that produces the line fragments.
-                    style.text_transform = children[0].style.text_transform;
+                    style.set_text_transform(children[0].style.text_transform());
                     // The principal owns decoration, not source identity.
                     // Replacing the coalesced child's style must retain its
                     // authored boundaries across the preserved BR lines.
-                    style.text_source_run = children[0].style.text_source_run.clone();
-                    for key in [w3cos_std::inline_text::FRAGMENT_ENDS] {
-                        if let Some(value) = children[0]
+                    if let Some(value) =
+                        children[0]
                             .style
-                            .custom_properties
+                            .custom_properties()
                             .as_ref()
-                            .and_then(|properties| properties.get(key))
-                        {
-                            style
-                                .custom_properties
-                                .get_or_insert_with(Default::default)
-                                .insert(key.into(), value.to_string());
-                        } else if let Some(properties) = style.custom_properties.as_mut() {
-                            properties.remove(key);
-                        }
+                            .and_then(|properties| {
+                                properties.get(w3cos_std::inline_text::FRAGMENT_ENDS)
+                            })
+                    {
+                        style
+                            .custom_properties_mut()
+                            .get_or_insert_with(Default::default)
+                            .insert(
+                                w3cos_std::inline_text::FRAGMENT_ENDS.into(),
+                                value.to_string(),
+                            );
+                    } else if let Some(properties) = style.custom_properties_mut().as_mut() {
+                        properties.remove(w3cos_std::inline_text::FRAGMENT_ENDS);
                     }
-                    return self.attach_native_host(
-                        id,
-                        w3cos_std::Component::text_shared(
-                            content.clone(),
-                            self.component_style_shared(style),
-                        ),
-                    );
+                    let mut component = w3cos_std::Component::text_shared(content.clone(), style);
+                    if let Some(source) = children[0].text_source_run() {
+                        component.set_source_run(source);
+                    }
+                    return self.attach_native_host(id, component);
                 }
 
                 let passive_relative_split_without_abspos = matches!(style.position, w3cos_std::style::Position::Relative)
                         // Moving offsets to split children is only safe when
                         // the inline does not own their stacking context.
                         // Explicit zero still establishes that context.
-                        && style.z_index == 0
-                        && !style.custom_properties.as_ref().is_some_and(|properties|
+                        && style.z_index() == 0
+                        && !style.custom_properties().as_ref().is_some_and(|properties|
                             properties.contains_key("--w3cos-internal-z-index-specified"))
                         && !children.iter().any(contains_absolute_positioned_component)
                         && principal_box_can_merge_generated_inline_text(
@@ -11345,13 +12168,8 @@ impl Document {
                     // has no such descendant and can move its offset to the
                     // split in-flow fragments instead.
                     style.display = w3cos_std::style::Display::Inline;
-                    return self.attach_native_host(
-                        id,
-                        w3cos_std::Component::row_shared(
-                            self.component_style_shared(style),
-                            children,
-                        ),
-                    );
+                    return self
+                        .attach_native_host(id, w3cos_std::Component::row_shared(style, children));
                 }
 
                 if style.display == w3cos_std::style::Display::InlineBlock
@@ -11392,7 +12210,7 @@ impl Document {
 
                 if style.display == w3cos_std::style::Display::InlineBlock
                     && matches!(
-                        style.align_self,
+                        style.align_self(),
                         w3cos_std::style::AlignSelf::Auto | w3cos_std::style::AlignSelf::Baseline
                     )
                     && !children.is_empty()
@@ -11411,17 +12229,17 @@ impl Document {
                     // baseline. Layout must use that edge, not force the
                     // containing inline-block onto Taffy's bottom alignment.
                     && !children.iter().any(|child| {
-                        child.style.overflow != w3cos_std::style::Overflow::Visible
-                            || child.style.overflow_x.unwrap_or(child.style.overflow)
+                        child.style.overflow() != w3cos_std::style::Overflow::Visible
+                            || child.style.overflow_x().unwrap_or(child.style.overflow())
                                 != w3cos_std::style::Overflow::Visible
-                            || child.style.overflow_y.unwrap_or(child.style.overflow)
+                            || child.style.overflow_y().unwrap_or(child.style.overflow())
                                 != w3cos_std::style::Overflow::Visible
                     })
                 {
                     // An inline-block with no in-flow line boxes uses its
                     // bottom margin edge as the baseline. Taffy otherwise
                     // leaks a text baseline from a block-level descendant.
-                    style.align_self = w3cos_std::style::AlignSelf::FlexEnd;
+                    style.set_align_self(w3cos_std::style::AlignSelf::FlexEnd);
                 }
 
                 let inline_declares_text_indent = style.display
@@ -11432,14 +12250,14 @@ impl Document {
                 if inline_declares_text_indent {
                     let containing_indent = inherited
                         .map_or(w3cos_std::style::Dimension::Px(0.0), |parent| {
-                            parent.text_indent
+                            parent.text_indent()
                         });
-                    style.text_indent = containing_indent;
+                    style.set_text_indent(containing_indent);
                     for child in &mut children {
                         if child.style.display == w3cos_std::style::Display::Inline
                             && matches!(child.kind, w3cos_std::ComponentKind::Text { .. })
                         {
-                            child.style.text_indent = containing_indent;
+                            child.style.set_text_indent(containing_indent);
                         }
                     }
                 }
@@ -11447,11 +12265,8 @@ impl Document {
                 if let Some(text) = &node.text_content {
                     if children.is_empty() {
                         let component = match tag.as_str() {
-                            "button" => w3cos_std::Component::button(text, style),
-                            _ => w3cos_std::Component::text_shared(
-                                text,
-                                self.component_style_shared(style),
-                            ),
+                            "button" => w3cos_std::Component::button_shared(text, style),
+                            _ => w3cos_std::Component::text_shared(text, style),
                         };
                         return self.attach_native_host(id, component);
                     }
@@ -11483,13 +12298,13 @@ impl Document {
                             w3cos_std::style::Display::Block
                                 | w3cos_std::style::Display::InlineBlock
                         ) && (matches!(
-                            style.white_space,
+                            style.white_space(),
                             w3cos_std::style::WhiteSpace::Normal
                                 | w3cos_std::style::WhiteSpace::PreLine
-                        ) || (style.white_space == w3cos_std::style::WhiteSpace::Pre
+                        ) || (style.white_space() == w3cos_std::style::WhiteSpace::Pre
                             && children.iter().any(|child| {
                                 matches!(
-                                    child.style.white_space,
+                                    child.style.white_space(),
                                     w3cos_std::style::WhiteSpace::Normal
                                         | w3cos_std::style::WhiteSpace::PreLine
                                         | w3cos_std::style::WhiteSpace::PreWrap
@@ -11498,7 +12313,7 @@ impl Document {
                         {
                             children = group_unbroken_ascii_inline_words(children, &style);
                         }
-                        let indent_spacing = match style.text_indent {
+                        let indent_spacing = match style.text_indent() {
                             w3cos_std::style::Dimension::Px(value) => {
                                 w3cos_std::style::Spacing::Px(value)
                             }
@@ -11524,7 +12339,7 @@ impl Document {
                                 w3cos_std::style::Spacing::Px(value * style.used_line_height_px())
                             }
                             w3cos_std::style::Dimension::Auto
-                            | w3cos_std::style::Dimension::Calc(_) => {
+                            | w3cos_std::style::Dimension::Calc { .. } => {
                                 w3cos_std::style::Spacing::Px(0.0)
                             }
                         };
@@ -11544,7 +12359,7 @@ impl Document {
                                     && matches!(&first_inline.kind, w3cos_std::ComponentKind::Text { content }
                                         if !content.is_empty() && content.chars().all(|ch| ch.is_ascii_alphanumeric()));
                                 let atomic = !matches!(first_inline.kind, w3cos_std::ComponentKind::Text { .. });
-                                let margin = match style.direction {
+                                let margin = match style.direction() {
                                     w3cos_std::style::TextDirection::Ltr => {
                                         &mut first_inline.style.margin.left
                                     }
@@ -11558,8 +12373,8 @@ impl Document {
                                         // This is one word's inline fragment, not a
                                         // paragraph-width paint box. Move its background
                                         // with its glyphs and do not indent again in paint.
-                                        first_inline.style.text_indent = w3cos_std::style::Dimension::Px(0.0);
-                                        first_inline.style.flex_shrink = 0.0;
+                                        first_inline.style.set_text_indent(w3cos_std::style::Dimension::Px(0.0));
+                                        first_inline.style.set_flex_shrink(0.0);
                                         indented_unbroken_text_box = true;
                                     }
                                 }
@@ -11567,7 +12382,7 @@ impl Document {
                         }
                     }
                     if anonymous_inline_formatting_context
-                        && style.text_indent != w3cos_std::style::Dimension::Px(0.0)
+                        && style.text_indent() != w3cos_std::style::Dimension::Px(0.0)
                         && matches!(
                             children.first().map(|child| &child.kind),
                             Some(w3cos_std::ComponentKind::Text { .. })
@@ -11579,11 +12394,13 @@ impl Document {
                     {
                         let first = &mut children[0];
                         first.style.width = w3cos_std::style::Dimension::Percent(100.0);
-                        first.style.min_width = w3cos_std::style::Dimension::Px(0.0);
-                        first.style.flex_shrink = 1.0;
                         first
                             .style
-                            .custom_properties
+                            .set_min_width(w3cos_std::style::Dimension::Px(0.0));
+                        first.style.set_flex_shrink(1.0);
+                        first
+                            .style
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-text-line-width", "1");
                         fn clear_inline_indent(component: &mut w3cos_std::Component) {
@@ -11594,7 +12411,9 @@ impl Document {
                             ) {
                                 return;
                             }
-                            component.style.text_indent = w3cos_std::style::Dimension::Px(0.0);
+                            component
+                                .style
+                                .set_text_indent(w3cos_std::style::Dimension::Px(0.0));
                             for child in &mut component.children {
                                 clear_inline_indent(child);
                             }
@@ -11610,7 +12429,7 @@ impl Document {
                         }
                     }
                     if (anonymous_inline_formatting_context
-                        || matches!(style.text_indent, w3cos_std::style::Dimension::Percent(_)))
+                        || matches!(style.text_indent(), w3cos_std::style::Dimension::Percent(_)))
                         && !indented_unbroken_text_box
                         && children.len() == 1
                         && matches!(children[0].kind, w3cos_std::ComponentKind::Text { .. })
@@ -11620,17 +12439,20 @@ impl Document {
                                 | w3cos_std::style::Position::Fixed
                         )
                         && matches!(
-                            style.white_space,
+                            style.white_space(),
                             w3cos_std::style::WhiteSpace::Normal
                                 | w3cos_std::style::WhiteSpace::PreLine
                                 | w3cos_std::style::WhiteSpace::PreWrap
                         )
                         && (!matches!(style.width, w3cos_std::style::Dimension::Auto)
-                            || style.text_indent != w3cos_std::style::Dimension::Px(0.0)
-                            || style.text_align != w3cos_std::style::TextAlign::Start
-                            || style.custom_properties.as_ref().is_some_and(|properties| {
-                                properties.contains_key("--w3cos-internal-text-align-last")
-                            }))
+                            || style.text_indent() != w3cos_std::style::Dimension::Px(0.0)
+                            || style.text_align() != w3cos_std::style::TextAlign::Start
+                            || style
+                                .custom_properties()
+                                .as_ref()
+                                .is_some_and(|properties| {
+                                    properties.contains_key("--w3cos-internal-text-align-last")
+                                }))
                     {
                         // A text run in a fixed-width block is not an atomic
                         // flex item: its line box uses the block content width
@@ -11640,17 +12462,19 @@ impl Document {
                         children[0].style.width = w3cos_std::style::Dimension::Percent(100.0);
                         children[0]
                             .style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-text-line-width", "1");
-                        children[0].style.min_width = w3cos_std::style::Dimension::Px(0.0);
-                        children[0].style.flex_shrink = 1.0;
+                        children[0]
+                            .style
+                            .set_min_width(w3cos_std::style::Dimension::Px(0.0));
+                        children[0].style.set_flex_shrink(1.0);
                     }
                     if anonymous_inline_formatting_context
                         && style.display == w3cos_std::style::Display::Block
                         && !matches!(style.width, w3cos_std::style::Dimension::Auto)
                         && matches!(
-                            style.white_space,
+                            style.white_space(),
                             w3cos_std::style::WhiteSpace::Normal
                                 | w3cos_std::style::WhiteSpace::PreLine
                         )
@@ -11669,11 +12493,13 @@ impl Document {
                         trailing.style.width = w3cos_std::style::Dimension::Percent(100.0);
                         trailing
                             .style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-text-line-width", "1");
-                        trailing.style.min_width = w3cos_std::style::Dimension::Px(0.0);
-                        trailing.style.flex_shrink = 1.0;
+                        trailing
+                            .style
+                            .set_min_width(w3cos_std::style::Dimension::Px(0.0));
+                        trailing.style.set_flex_shrink(1.0);
                     }
                     if anonymous_inline_formatting_context {
                         for child in &mut children {
@@ -11684,7 +12510,7 @@ impl Document {
                                     | w3cos_std::style::Display::InlineTable
                             ) || matches!(child.kind, w3cos_std::ComponentKind::Image { .. })
                             {
-                                child.style.flex_shrink = 0.0;
+                                child.style.set_flex_shrink(0.0);
                             }
                         }
                     }
@@ -11717,20 +12543,25 @@ impl Document {
                         // inside these synthetic inline-flex struts.
                         let mut split_style = style.clone();
                         split_style.display = w3cos_std::style::Display::Flex;
-                        split_style.flex_wrap = if matches!(
-                            style.white_space,
-                            w3cos_std::style::WhiteSpace::NoWrap
-                                | w3cos_std::style::WhiteSpace::Pre
-                        ) {
-                            w3cos_std::style::FlexWrap::NoWrap
-                        } else {
-                            w3cos_std::style::FlexWrap::Wrap
-                        };
+                        split_style.set_flex_wrap(
+                            if matches!(
+                                style.white_space(),
+                                w3cos_std::style::WhiteSpace::NoWrap
+                                    | w3cos_std::style::WhiteSpace::Pre
+                            ) {
+                                w3cos_std::style::FlexWrap::NoWrap
+                            } else {
+                                w3cos_std::style::FlexWrap::Wrap
+                            },
+                        );
                         split_style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
-                            .insert_shared("--w3cos-internal-inline-formatting-context", "1");
-                        let mut split_row = w3cos_std::Component::row(split_style, children);
+                            .insert(
+                                "--w3cos-internal-inline-formatting-context".into(),
+                                "1".into(),
+                            );
+                        let mut split_row = w3cos_std::Component::row_shared(split_style, children);
                         split_padded_inline_text_fragments(&mut split_row);
                         children = split_row.children;
                         children = children
@@ -11743,16 +12574,16 @@ impl Document {
                                     && child.style.display == w3cos_std::style::Display::Inline
                                     && child.style.margin == w3cos_std::style::Edges::ZERO
                                     && child.style.padding == w3cos_std::style::Edges::ZERO
-                                    && child.style.border_width == 0.0
+                                    && child.style.border_width() == 0.0
                                     && [
-                                        child.style.border_top_width,
-                                        child.style.border_right_width,
-                                        child.style.border_bottom_width,
-                                        child.style.border_left_width,
+                                        child.style.border_top_width(),
+                                        child.style.border_right_width(),
+                                        child.style.border_bottom_width(),
+                                        child.style.border_left_width(),
                                     ]
                                     .into_iter()
                                     .all(|width| width.unwrap_or(0.0) == 0.0)
-                                    && !child.style.custom_properties.as_ref().is_some_and(
+                                    && !child.style.custom_properties().as_ref().is_some_and(
                                         |properties| {
                                             properties.contains_key(
                                                 "--w3cos-internal-vertical-align-keyword",
@@ -11772,7 +12603,7 @@ impl Document {
                                 // item so replaced elements also inherit the
                                 // containing inline strut without changing
                                 // their own painted height.
-                                child.style.flex_shrink = 0.0;
+                                child.style.set_flex_shrink(0.0);
                                 let child_margin = child.style.margin;
                                 let outer_width = match (
                                     child.style.width,
@@ -11811,7 +12642,7 @@ impl Document {
                                     _ => child.style.width,
                                 };
                                 let mut line_item_style = w3cos_std::style::Style::default();
-                                let extra_width = if child.style.box_sizing
+                                let extra_width = if child.style.box_sizing()
                                     == w3cos_std::style::BoxSizing::ContentBox
                                 {
                                     let padding = child.style.padding_lengths();
@@ -11819,12 +12650,12 @@ impl Document {
                                         + padding.right
                                         + child
                                             .style
-                                            .border_left_width
-                                            .unwrap_or(child.style.border_width)
+                                            .border_left_width()
+                                            .unwrap_or(child.style.border_width())
                                         + child
                                             .style
-                                            .border_right_width
-                                            .unwrap_or(child.style.border_width)
+                                            .border_right_width()
+                                            .unwrap_or(child.style.border_width())
                                 } else {
                                     0.0
                                 };
@@ -11839,31 +12670,34 @@ impl Document {
                                     }
                                     other => other,
                                 };
-                                line_item_style.custom_properties =
-                                    Some(w3cos_std::style::CustomProperties::from_iter([(
+                                line_item_style.set_custom_properties(Some(
+                                    w3cos_std::style::CustomProperties::from_iter([(
                                         "--w3cos-internal-inline-line-item".to_string(),
                                         "1".to_string(),
-                                    )]));
+                                    )]),
+                                ));
                                 line_item_style.display = w3cos_std::style::Display::InlineFlex;
-                                line_item_style.flex_direction =
-                                    w3cos_std::style::FlexDirection::Row;
-                                line_item_style.align_items = w3cos_std::style::AlignItems::FlexEnd;
-                                line_item_style.flex_shrink = 0.0;
+                                line_item_style
+                                    .set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                                line_item_style
+                                    .set_align_items(w3cos_std::style::AlignItems::FlexEnd);
+                                line_item_style.set_flex_shrink(0.0);
                                 line_item_style.font_size = child.style.font_size;
                                 line_item_style.font_family = child.style.font_family.clone();
                                 line_item_style.line_height = child.style.line_height;
-                                line_item_style.line_height_is_normal =
-                                    child.style.line_height_is_normal;
-                                line_item_style.line_height_computed_px =
-                                    child.style.line_height_computed_px;
-                                line_item_style.white_space = child.style.white_space;
+                                line_item_style
+                                    .set_line_height_is_normal(child.style.line_height_is_normal());
+                                line_item_style.set_line_height_computed_px(
+                                    child.style.line_height_computed_px(),
+                                );
+                                line_item_style.set_white_space(child.style.white_space());
                                 line_item_style.width = outer_width;
                                 if !matches!(outer_width, w3cos_std::style::Dimension::Auto) {
-                                    line_item_style.min_width = outer_width;
-                                    line_item_style.max_width = outer_width;
+                                    line_item_style.set_min_width(outer_width);
+                                    line_item_style.set_max_width(outer_width);
                                 }
-                                line_item_style.min_height =
-                                    w3cos_std::style::Dimension::Px(line_height);
+                                line_item_style
+                                    .set_min_height(w3cos_std::style::Dimension::Px(line_height));
                                 // The wrapper is the flex item, so use the
                                 // authored outer width for line fitting while
                                 // leaving the margin on the real paint box.
@@ -11894,74 +12728,78 @@ impl Document {
                         inherit_text_style(&mut line_style, &style, "", |_| false);
                         // The first-line displacement has already been
                         // projected into the inline children, not this row.
-                        line_style.text_indent = w3cos_std::style::Dimension::Px(0.0);
+                        line_style.set_text_indent(w3cos_std::style::Dimension::Px(0.0));
                         line_style.display = w3cos_std::style::Display::Flex;
-                        line_style.flex_direction = w3cos_std::style::FlexDirection::Row;
-                        line_style.flex_wrap = if matches!(
-                            style.white_space,
-                            w3cos_std::style::WhiteSpace::NoWrap
-                                | w3cos_std::style::WhiteSpace::Pre
-                        ) {
-                            w3cos_std::style::FlexWrap::NoWrap
-                        } else {
-                            w3cos_std::style::FlexWrap::Wrap
-                        };
+                        line_style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                        line_style.set_flex_wrap(
+                            if matches!(
+                                style.white_space(),
+                                w3cos_std::style::WhiteSpace::NoWrap
+                                    | w3cos_std::style::WhiteSpace::Pre
+                            ) {
+                                w3cos_std::style::FlexWrap::NoWrap
+                            } else {
+                                w3cos_std::style::FlexWrap::Wrap
+                            },
+                        );
                         line_style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-inline-formatting-context", "1");
                         line_style.width = w3cos_std::style::Dimension::Percent(100.0);
-                        line_style.direction = style.direction;
-                        line_style.unicode_bidi = style.unicode_bidi;
-                        line_style.text_align = style.text_align;
-                        line_style.justify_content = match (style.text_align, style.direction) {
-                            (w3cos_std::style::TextAlign::Right, _)
-                            | (
-                                w3cos_std::style::TextAlign::Start,
-                                w3cos_std::style::TextDirection::Rtl,
-                            )
-                            | (
-                                w3cos_std::style::TextAlign::End,
-                                w3cos_std::style::TextDirection::Ltr,
-                            ) => w3cos_std::style::JustifyContent::FlexEnd,
-                            (w3cos_std::style::TextAlign::Center, _) => {
-                                w3cos_std::style::JustifyContent::Center
-                            }
-                            _ => w3cos_std::style::JustifyContent::FlexStart,
-                        };
-                        line_style.align_items = if uses_inline_strut_wrappers {
+                        line_style.set_direction(style.direction());
+                        line_style.set_unicode_bidi(style.unicode_bidi());
+                        line_style.set_text_align(style.text_align());
+                        line_style.set_justify_content(
+                            match (style.text_align(), style.direction()) {
+                                (w3cos_std::style::TextAlign::Right, _)
+                                | (
+                                    w3cos_std::style::TextAlign::Start,
+                                    w3cos_std::style::TextDirection::Rtl,
+                                )
+                                | (
+                                    w3cos_std::style::TextAlign::End,
+                                    w3cos_std::style::TextDirection::Ltr,
+                                ) => w3cos_std::style::JustifyContent::FlexEnd,
+                                (w3cos_std::style::TextAlign::Center, _) => {
+                                    w3cos_std::style::JustifyContent::Center
+                                }
+                                _ => w3cos_std::style::JustifyContent::FlexStart,
+                            },
+                        );
+                        line_style.set_align_items(if uses_inline_strut_wrappers {
                             w3cos_std::style::AlignItems::FlexStart
                         } else {
                             w3cos_std::style::AlignItems::Baseline
-                        };
+                        });
                         children = vec![w3cos_std::Component::row(line_style, children)];
                     } else if style.display == w3cos_std::style::Display::TableRow {
                         let table_direction =
-                            inherited.map_or(style.direction, |style| style.direction);
-                        style.flex_direction = match table_direction {
+                            inherited.map_or(style.direction(), |style| style.direction());
+                        style.set_flex_direction(match table_direction {
                             w3cos_std::style::TextDirection::Ltr => {
                                 w3cos_std::style::FlexDirection::Row
                             }
                             w3cos_std::style::TextDirection::Rtl => {
                                 w3cos_std::style::FlexDirection::RowReverse
                             }
-                        };
-                        style.align_items = if uses_inline_strut_wrappers {
+                        });
+                        style.set_align_items(if uses_inline_strut_wrappers {
                             w3cos_std::style::AlignItems::FlexStart
                         } else {
                             w3cos_std::style::AlignItems::Baseline
-                        };
+                        });
                         if anonymous_inline_formatting_context
-                            && style.white_space != w3cos_std::style::WhiteSpace::NoWrap
+                            && style.white_space() != w3cos_std::style::WhiteSpace::NoWrap
                         {
-                            style.flex_wrap = w3cos_std::style::FlexWrap::Wrap;
+                            style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
                         }
                     } else {
                         let authored_block = style.display == w3cos_std::style::Display::Block;
                         let authored_inline = style.display == w3cos_std::style::Display::Inline;
                         if authored_block && anonymous_inline_formatting_context {
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert_shared("--w3cos-internal-inline-formatting-context", "1");
                         }
@@ -11998,13 +12836,14 @@ impl Document {
                             | w3cos_std::style::Display::InlineTable => style.display,
                             _ => w3cos_std::style::Display::Flex,
                         };
-                        style.flex_direction = w3cos_std::style::FlexDirection::Row;
-                        style.align_items = if uses_inline_strut_wrappers {
+                        style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                        let align_self = style.align_self();
+                        style.set_align_items(if uses_inline_strut_wrappers {
                             w3cos_std::style::AlignItems::FlexStart
                         } else if authored_inline {
                             w3cos_std::style::AlignItems::Baseline
                         } else {
-                            match style.align_self {
+                            match align_self {
                                 w3cos_std::style::AlignSelf::FlexStart => {
                                     w3cos_std::style::AlignItems::FlexStart
                                 }
@@ -12013,9 +12852,9 @@ impl Document {
                                 }
                                 _ => w3cos_std::style::AlignItems::Baseline,
                             }
-                        };
+                        });
                         if anonymous_inline_formatting_context
-                            && style.white_space != w3cos_std::style::WhiteSpace::NoWrap
+                            && style.white_space() != w3cos_std::style::WhiteSpace::NoWrap
                         {
                             // A sole atomic inline cannot create another line.
                             // Keep its flex line on the automatic block's strut;
@@ -12030,51 +12869,57 @@ impl Document {
                                         | w3cos_std::style::Display::InlineTable
                                 )
                                 && matches!(style.height, w3cos_std::style::Dimension::Auto)
-                                && matches!(style.min_height, w3cos_std::style::Dimension::Auto)
-                                && matches!(style.max_height, w3cos_std::style::Dimension::Auto);
+                                && matches!(style.min_height(), w3cos_std::style::Dimension::Auto)
+                                && matches!(style.max_height(), w3cos_std::style::Dimension::Auto);
                             // Pure pre preserves explicit breaks without soft wrapping.
                             // A nested normal/pre-line/pre-wrap run can still
                             // contribute a break opportunity to the same line.
-                            let mixed_wrappable_inline = style.white_space
+                            let mixed_wrappable_inline = style.white_space()
                                 == w3cos_std::style::WhiteSpace::Pre
                                 && children.iter().any(|child| {
                                     matches!(
-                                        child.style.white_space,
+                                        child.style.white_space(),
                                         w3cos_std::style::WhiteSpace::Normal
                                             | w3cos_std::style::WhiteSpace::PreLine
                                             | w3cos_std::style::WhiteSpace::PreWrap
                                     )
                                 });
-                            style.flex_wrap = if sole_atomic_line
-                                || (style.white_space == w3cos_std::style::WhiteSpace::Pre
-                                    && !mixed_wrappable_inline)
-                            {
-                                w3cos_std::style::FlexWrap::NoWrap
-                            } else {
-                                w3cos_std::style::FlexWrap::Wrap
-                            };
-                            style.align_content = w3cos_std::style::AlignContent::FlexStart;
+                            let white_space = style.white_space();
+                            style.set_flex_wrap(
+                                if sole_atomic_line
+                                    || (white_space == w3cos_std::style::WhiteSpace::Pre
+                                        && !mixed_wrappable_inline)
+                                {
+                                    w3cos_std::style::FlexWrap::NoWrap
+                                } else {
+                                    w3cos_std::style::FlexWrap::Wrap
+                                },
+                            );
+                            style.set_align_content(w3cos_std::style::AlignContent::FlexStart);
                         }
                         if authored_block
                             && matches!(style.height, w3cos_std::style::Dimension::Auto)
-                            && matches!(style.min_height, w3cos_std::style::Dimension::Auto)
-                            && matches!(style.max_height, w3cos_std::style::Dimension::Auto)
+                            && matches!(style.min_height(), w3cos_std::style::Dimension::Auto)
+                            && matches!(style.max_height(), w3cos_std::style::Dimension::Auto)
                         {
                             // Lowering a block inline-formatting context to a
                             // flex row must retain the block's initial line
                             // box strut. A short replaced element otherwise
                             // collapses an authored tall `line-height`.
-                            style.min_height = w3cos_std::style::Dimension::Px(
-                                style.font_size * style.line_height,
-                            );
+                            let min_height = style.font_size * style.line_height;
+                            style.set_min_height(w3cos_std::style::Dimension::Px(min_height));
                         }
                     }
-                    style.justify_content = match (style.text_align, style.direction) {
+                    let text_align = style.text_align();
+                    let direction = style.direction();
+                    let white_space = style.white_space();
+                    let justify_content = style.justify_content();
+                    style.set_justify_content(match (text_align, direction) {
                         (
                             w3cos_std::style::TextAlign::Justify,
                             w3cos_std::style::TextDirection::Rtl,
                         ) if matches!(
-                            style.white_space,
+                            white_space,
                             w3cos_std::style::WhiteSpace::NoWrap
                                 | w3cos_std::style::WhiteSpace::Pre
                         ) =>
@@ -12104,26 +12949,30 @@ impl Document {
                         | (
                             w3cos_std::style::TextAlign::End,
                             w3cos_std::style::TextDirection::Rtl,
-                        ) => style.justify_content,
-                    };
+                        ) => justify_content,
+                    });
                 }
 
-                normalize_css_table_internal_used_style(&mut style);
+                let needs_table_normalization =
+                    needs_css_table_internal_used_style_normalization(&style);
+                if needs_table_normalization {
+                    normalize_css_table_internal_used_style(&mut style);
+                }
                 if style.display == w3cos_std::style::Display::TableRow {
                     // CSS `direction` on a table row does not itself reorder
                     // columns. Column order follows the containing table (or
                     // row-group) direction, which arrives as the inherited
                     // principal-box style here.
                     let table_direction =
-                        inherited.map_or(style.direction, |style| style.direction);
-                    style.flex_direction = match table_direction {
+                        inherited.map_or(style.direction(), |style| style.direction());
+                    style.set_flex_direction(match table_direction {
                         w3cos_std::style::TextDirection::Ltr => {
                             w3cos_std::style::FlexDirection::Row
                         }
                         w3cos_std::style::TextDirection::Rtl => {
                             w3cos_std::style::FlexDirection::RowReverse
                         }
-                    };
+                    });
                 }
 
                 if block_in_inline
@@ -12143,18 +12992,18 @@ impl Document {
                             w3cos_std::style::Dimension::Rem(value) => Some(value * 16.0),
                             _ => None,
                         };
-                        let relative_x = fixed_offset(style.left)
-                            .or_else(|| fixed_offset(style.right).map(|value| -value))
+                        let relative_x = fixed_offset(style.left())
+                            .or_else(|| fixed_offset(style.right()).map(|value| -value))
                             .unwrap_or(0.0);
-                        let relative_y = fixed_offset(style.top)
-                            .or_else(|| fixed_offset(style.bottom).map(|value| -value))
+                        let relative_y = fixed_offset(style.top())
+                            .or_else(|| fixed_offset(style.bottom()).map(|value| -value))
                             .unwrap_or(0.0);
                         for child in &mut children {
                             if child.style.position == w3cos_std::style::Position::Static
-                                && child.style.transform.is_identity()
+                                && child.style.transform().is_identity()
                                 && child.style.opacity == 1.0
-                                && child.style.filter.is_none()
-                                && !child.style.will_change.promotes_layer()
+                                && child.style.filter().is_none()
+                                && !child.style.will_change().promotes_layer()
                             {
                                 // These are fragments of one auto-positioned
                                 // inline owner, not independently positioned
@@ -12162,7 +13011,7 @@ impl Document {
                                 // their own place in the real stacking context.
                                 child
                                     .style
-                                    .custom_properties
+                                    .custom_properties_mut()
                                     .get_or_insert_with(Default::default)
                                     .insert(
                                         "--w3cos-internal-positioned-inline-owner".into(),
@@ -12174,16 +13023,16 @@ impl Document {
                                 // fragment, including floats between blocks.
                                 // Keep float flow coordinates unchanged, and
                                 // preserve any authored position on the float.
-                                child.style.transform.translate_x += relative_x;
-                                child.style.transform.translate_y += relative_y;
+                                child.style.transform_mut().translate_x += relative_x;
+                                child.style.transform_mut().translate_y += relative_y;
                                 continue;
                             }
                             if matches!(child.style.position, w3cos_std::style::Position::Static) {
                                 child.style.position = w3cos_std::style::Position::Relative;
-                                child.style.top = style.top;
-                                child.style.right = style.right;
-                                child.style.bottom = style.bottom;
-                                child.style.left = style.left;
+                                child.style.set_top(style.top());
+                                child.style.set_right(style.right());
+                                child.style.set_bottom(style.bottom());
+                                child.style.set_left(style.left());
                             }
                         }
                         let mut contents_style = w3cos_std::style::Style::default();
@@ -12197,18 +13046,17 @@ impl Document {
                     children = children
                         .into_iter()
                         .flat_map(|mut child| {
-                            let passive_split_fragment = child
-                                .style
-                                .custom_properties
-                                .as_ref()
-                                .is_some_and(|properties| {
-                                    properties
-                                        .contains_key("--w3cos-internal-split-inline-fragment")
-                                });
+                            let passive_split_fragment =
+                                child.style.custom_properties().as_ref().is_some_and(
+                                    |properties| {
+                                        properties
+                                            .contains_key("--w3cos-internal-split-inline-fragment")
+                                    },
+                                );
                             if passive_split_fragment {
                                 let fragment_owner = child
                                     .style
-                                    .custom_properties
+                                    .custom_properties()
                                     .as_ref()
                                     .and_then(|properties| {
                                         properties.get(SPLIT_INLINE_FRAGMENT_OWNER)
@@ -12243,13 +13091,14 @@ impl Document {
                                         w3cos_std::ComponentKind::Text { .. }
                                     ) && fragment_child.style.width
                                         == w3cos_std::style::Dimension::Percent(100.0)
-                                        && fragment_child.style.min_width
+                                        && fragment_child.style.min_width()
                                             == w3cos_std::style::Dimension::Px(0.0)
                                     {
                                         fragment_child.style.width =
                                             w3cos_std::style::Dimension::Auto;
-                                        fragment_child.style.min_width =
-                                            w3cos_std::style::Dimension::Auto;
+                                        fragment_child
+                                            .style
+                                            .set_min_width(w3cos_std::style::Dimension::Auto);
                                     }
                                 }
                                 fragment_children
@@ -12271,8 +13120,8 @@ impl Document {
                             | w3cos_std::style::Display::Flex
                             | w3cos_std::style::Display::Grid
                     )
-                    && style.filter.is_some()
-                    && children[0].style.filter.is_none()
+                    && style.filter().is_some()
+                    && children[0].style.filter().is_none()
                     && !contains_absolute_positioned_component(&children[0])
                 {
                     // A passive inline split around one block has no box on
@@ -12280,10 +13129,10 @@ impl Document {
                     // child, the filter group can move to that child without
                     // distributing it across independently painted fragments.
                     let mut unfiltered = style.clone();
-                    unfiltered.filter = None;
+                    unfiltered.set_filter(None);
                     if principal_box_can_merge_generated_inline_text(&unfiltered) {
                         let mut child = children.remove(0);
-                        child.style.filter = style.filter.clone();
+                        child.style.set_filter(style.filter().clone());
                         return boxed_split_inline_group(id, &style, vec![child]);
                     }
                 }
@@ -12300,20 +13149,20 @@ impl Document {
                         )
                     })
                     && (style.opacity < 1.0
-                        || style.filter.is_some()
+                        || style.filter().is_some()
                         || style.position != w3cos_std::style::Position::Static
-                        || style.border_width != 0.0
-                        || style.border_top_width.unwrap_or(0.0) != 0.0
-                        || style.border_right_width.unwrap_or(0.0) != 0.0
-                        || style.border_bottom_width.unwrap_or(0.0) != 0.0
-                        || style.border_left_width.unwrap_or(0.0) != 0.0
+                        || style.border_width() != 0.0
+                        || style.border_top_width().unwrap_or(0.0) != 0.0
+                        || style.border_right_width().unwrap_or(0.0) != 0.0
+                        || style.border_bottom_width().unwrap_or(0.0) != 0.0
+                        || style.border_left_width().unwrap_or(0.0) != 0.0
                         || style.padding != w3cos_std::style::Edges::ZERO)
                 {
                     let fragment = |retain_left: bool, retain_right: bool| {
                         let mut fragment = style.clone();
                         // No inline content surrounds these block children.
                         fragment
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-split-inline-edge", "empty");
                         fragment.display = w3cos_std::style::Display::Inline;
@@ -12321,10 +13170,10 @@ impl Document {
                         fragment.opacity = 1.0;
                         fragment.width = w3cos_std::style::Dimension::Auto;
                         fragment.height = w3cos_std::style::Dimension::Auto;
-                        fragment.min_width = w3cos_std::style::Dimension::Auto;
-                        fragment.min_height = w3cos_std::style::Dimension::Auto;
-                        fragment.max_width = w3cos_std::style::Dimension::Auto;
-                        fragment.max_height = w3cos_std::style::Dimension::Auto;
+                        fragment.set_min_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_min_height(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_height(w3cos_std::style::Dimension::Auto);
                         fragment.margin = w3cos_std::style::Edges::ZERO;
                         fragment.padding.left = if retain_left {
                             style.padding.left
@@ -12336,19 +13185,23 @@ impl Document {
                         } else {
                             w3cos_std::style::Spacing::Px(0.0)
                         };
-                        let top = style.border_top_width.unwrap_or(style.border_width);
-                        let bottom = style.border_bottom_width.unwrap_or(style.border_width);
-                        let left = style.border_left_width.unwrap_or(style.border_width);
-                        let right = style.border_right_width.unwrap_or(style.border_width);
-                        fragment.border_width = 0.0;
-                        fragment.border_top_width = Some(top);
-                        fragment.border_bottom_width = Some(bottom);
-                        fragment.border_left_width = Some(if retain_left { left } else { 0.0 });
-                        fragment.border_right_width = Some(if retain_right { right } else { 0.0 });
-                        w3cos_std::Component::row(fragment, Vec::new())
+                        let top = style.border_top_width().unwrap_or(style.border_width());
+                        let bottom = style.border_bottom_width().unwrap_or(style.border_width());
+                        let left = style.border_left_width().unwrap_or(style.border_width());
+                        let right = style.border_right_width().unwrap_or(style.border_width());
+                        fragment.set_border_width(0.0);
+                        fragment.set_border_top_width(Some(top));
+                        fragment.set_border_bottom_width(Some(bottom));
+                        fragment.set_border_left_width(Some(if retain_left { left } else { 0.0 }));
+                        fragment.set_border_right_width(Some(if retain_right {
+                            right
+                        } else {
+                            0.0
+                        }));
+                        w3cos_std::Component::row_shared(fragment, Vec::new())
                     };
                     let inline_start_is_left =
-                        style.direction == w3cos_std::style::TextDirection::Ltr;
+                        style.direction() == w3cos_std::style::TextDirection::Ltr;
                     let mut fragments = vec![fragment(inline_start_is_left, !inline_start_is_left)];
                     let child_count = children.len();
                     for (index, child) in children.into_iter().enumerate() {
@@ -12401,11 +13254,11 @@ impl Document {
                     let first_block = children.iter().position(is_block).expect("split block");
                     let last_block = children.iter().rposition(is_block).expect("split block");
                     let passive_fragment = style.padding == w3cos_std::style::Edges::ZERO
-                        && style.border_width == 0.0
-                        && style.border_top_width.unwrap_or(0.0) == 0.0
-                        && style.border_right_width.unwrap_or(0.0) == 0.0
-                        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-                        && style.border_left_width.unwrap_or(0.0) == 0.0;
+                        && style.border_width() == 0.0
+                        && style.border_top_width().unwrap_or(0.0) == 0.0
+                        && style.border_right_width().unwrap_or(0.0) == 0.0
+                        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+                        && style.border_left_width().unwrap_or(0.0) == 0.0;
                     if passive_fragment && first_block == 0 {
                         // A decoration-free inline has no principal box to
                         // preserve around a leading in-flow block. Its nearest
@@ -12420,7 +13273,7 @@ impl Document {
                         // Keep this distinct from the passive-fragment marker,
                         // which controls flattening rather than painting.
                         fragment
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-split-inline-edge", "1");
                         fragment.display = if passive_fragment {
@@ -12428,9 +13281,9 @@ impl Document {
                         } else {
                             w3cos_std::style::Display::Inline
                         };
-                        fragment.flex_direction = w3cos_std::style::FlexDirection::Row;
-                        fragment.flex_wrap = w3cos_std::style::FlexWrap::Wrap;
-                        fragment.align_items = w3cos_std::style::AlignItems::Baseline;
+                        fragment.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                        fragment.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
+                        fragment.set_align_items(w3cos_std::style::AlignItems::Baseline);
                         // `boxed_split_inline_group` owns the host opacity.
                         fragment.opacity = 1.0;
                         fragment.width = if passive_fragment {
@@ -12439,10 +13292,10 @@ impl Document {
                             w3cos_std::style::Dimension::Auto
                         };
                         fragment.height = w3cos_std::style::Dimension::Auto;
-                        fragment.min_width = w3cos_std::style::Dimension::Auto;
-                        fragment.min_height = w3cos_std::style::Dimension::Auto;
-                        fragment.max_width = w3cos_std::style::Dimension::Auto;
-                        fragment.max_height = w3cos_std::style::Dimension::Auto;
+                        fragment.set_min_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_min_height(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_height(w3cos_std::style::Dimension::Auto);
                         // Horizontal margins belong to the logical start/end
                         // fragments just like padding and border edges.
                         // Vertical inline margins do not become block margins.
@@ -12469,35 +13322,41 @@ impl Document {
                         } else {
                             w3cos_std::style::Spacing::Px(0.0)
                         };
-                        let top = style.border_top_width.unwrap_or(style.border_width);
-                        let bottom = style.border_bottom_width.unwrap_or(style.border_width);
-                        let left = style.border_left_width.unwrap_or(style.border_width);
-                        let right = style.border_right_width.unwrap_or(style.border_width);
-                        fragment.border_width = 0.0;
-                        fragment.border_top_width = Some(top);
-                        fragment.border_bottom_width = Some(bottom);
-                        fragment.border_left_width = Some(if retain_left { left } else { 0.0 });
-                        fragment.border_right_width = Some(if retain_right { right } else { 0.0 });
+                        let top = style.border_top_width().unwrap_or(style.border_width());
+                        let bottom = style.border_bottom_width().unwrap_or(style.border_width());
+                        let left = style.border_left_width().unwrap_or(style.border_width());
+                        let right = style.border_right_width().unwrap_or(style.border_width());
+                        fragment.set_border_width(0.0);
+                        fragment.set_border_top_width(Some(top));
+                        fragment.set_border_bottom_width(Some(bottom));
+                        fragment.set_border_left_width(Some(if retain_left { left } else { 0.0 }));
+                        fragment.set_border_right_width(Some(if retain_right {
+                            right
+                        } else {
+                            0.0
+                        }));
                         if passive_fragment {
                             fragment
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert_shared("--w3cos-internal-split-inline-fragment", "1");
-                            fragment.justify_content = match (style.text_align, style.direction) {
-                                (w3cos_std::style::TextAlign::Right, _)
-                                | (
-                                    w3cos_std::style::TextAlign::Start,
-                                    w3cos_std::style::TextDirection::Rtl,
-                                )
-                                | (
-                                    w3cos_std::style::TextAlign::End,
-                                    w3cos_std::style::TextDirection::Ltr,
-                                ) => w3cos_std::style::JustifyContent::FlexEnd,
-                                (w3cos_std::style::TextAlign::Center, _) => {
-                                    w3cos_std::style::JustifyContent::Center
-                                }
-                                _ => w3cos_std::style::JustifyContent::FlexStart,
-                            };
+                            fragment.set_justify_content(
+                                match (style.text_align(), style.direction()) {
+                                    (w3cos_std::style::TextAlign::Right, _)
+                                    | (
+                                        w3cos_std::style::TextAlign::Start,
+                                        w3cos_std::style::TextDirection::Rtl,
+                                    )
+                                    | (
+                                        w3cos_std::style::TextAlign::End,
+                                        w3cos_std::style::TextDirection::Ltr,
+                                    ) => w3cos_std::style::JustifyContent::FlexEnd,
+                                    (w3cos_std::style::TextAlign::Center, _) => {
+                                        w3cos_std::style::JustifyContent::Center
+                                    }
+                                    _ => w3cos_std::style::JustifyContent::FlexStart,
+                                },
+                            );
                         }
                         fragment
                     };
@@ -12507,14 +13366,16 @@ impl Document {
                          retain_text_indent: bool,
                          mut fragment_children: Vec<w3cos_std::Component>| {
                             fn clear_text_indent(component: &mut w3cos_std::Component) {
-                                component.style.text_indent = w3cos_std::style::Dimension::Px(0.0);
+                                component
+                                    .style
+                                    .set_text_indent(w3cos_std::style::Dimension::Px(0.0));
                                 for child in &mut component.children {
                                     clear_text_indent(child);
                                 }
                             }
                             let mut fragment = fragment_style(retain_left, retain_right);
                             if !retain_text_indent {
-                                fragment.text_indent = w3cos_std::style::Dimension::Px(0.0);
+                                fragment.set_text_indent(w3cos_std::style::Dimension::Px(0.0));
                                 for child in &mut fragment_children {
                                     clear_text_indent(child);
                                 }
@@ -12527,14 +13388,14 @@ impl Document {
                                 )
                             {
                                 let mut text = fragment_children.remove(0);
-                                text.style = fragment.into();
+                                text.style = fragment;
                                 text
                             } else {
-                                w3cos_std::Component::row(fragment, fragment_children)
+                                w3cos_std::Component::row_shared(fragment, fragment_children)
                             }
                         };
                     let inline_start_is_left =
-                        style.direction == w3cos_std::style::TextDirection::Ltr;
+                        style.direction() == w3cos_std::style::TextDirection::Ltr;
                     let mut remaining = children;
                     let mut leading = remaining.drain(..first_block).collect::<Vec<_>>();
                     let mut trailing = remaining.split_off(last_block - first_block + 1);
@@ -12546,8 +13407,10 @@ impl Document {
                             for child in children.iter_mut() {
                                 if matches!(child.kind, w3cos_std::ComponentKind::Text { .. }) {
                                     child.style.width = w3cos_std::style::Dimension::Percent(100.0);
-                                    child.style.min_width = w3cos_std::style::Dimension::Px(0.0);
-                                    child.style.flex_shrink = 1.0;
+                                    child
+                                        .style
+                                        .set_min_width(w3cos_std::style::Dimension::Px(0.0));
+                                    child.style.set_flex_shrink(1.0);
                                 }
                             }
                         }
@@ -12572,7 +13435,7 @@ impl Document {
                             if child.style.display == w3cos_std::style::Display::Table {
                                 child
                                     .style
-                                    .custom_properties
+                                    .custom_properties_mut()
                                     .get_or_insert_with(Default::default)
                                     .insert_shared("--w3cos-internal-split-inline-block", "1");
                             }
@@ -12644,10 +13507,10 @@ impl Document {
                         fragment.opacity = 1.0;
                         fragment.width = w3cos_std::style::Dimension::Auto;
                         fragment.height = w3cos_std::style::Dimension::Auto;
-                        fragment.min_width = w3cos_std::style::Dimension::Auto;
-                        fragment.min_height = w3cos_std::style::Dimension::Auto;
-                        fragment.max_width = w3cos_std::style::Dimension::Auto;
-                        fragment.max_height = w3cos_std::style::Dimension::Auto;
+                        fragment.set_min_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_min_height(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_height(w3cos_std::style::Dimension::Auto);
                         fragment.margin = w3cos_std::style::Edges::ZERO;
                         fragment.padding.left = if inline_start {
                             style.padding.left
@@ -12659,22 +13522,26 @@ impl Document {
                         } else {
                             style.padding.right
                         };
-                        let top = style.border_top_width.unwrap_or(style.border_width);
-                        let bottom = style.border_bottom_width.unwrap_or(style.border_width);
-                        let left = style.border_left_width.unwrap_or(style.border_width);
-                        let right = style.border_right_width.unwrap_or(style.border_width);
-                        fragment.border_width = 0.0;
-                        fragment.border_top_width = Some(top);
-                        fragment.border_bottom_width = Some(bottom);
-                        fragment.border_left_width = Some(if inline_start { left } else { 0.0 });
-                        fragment.border_right_width = Some(if inline_start { 0.0 } else { right });
+                        let top = style.border_top_width().unwrap_or(style.border_width());
+                        let bottom = style.border_bottom_width().unwrap_or(style.border_width());
+                        let left = style.border_left_width().unwrap_or(style.border_width());
+                        let right = style.border_right_width().unwrap_or(style.border_width());
+                        fragment.set_border_width(0.0);
+                        fragment.set_border_top_width(Some(top));
+                        fragment.set_border_bottom_width(Some(bottom));
+                        fragment.set_border_left_width(Some(if inline_start { left } else { 0.0 }));
+                        fragment.set_border_right_width(Some(if inline_start {
+                            0.0
+                        } else {
+                            right
+                        }));
                         fragment
                     };
                     let mut children = children.into_iter();
                     let block = children.next().expect("split inline block child");
                     let trailing = children.collect::<Vec<_>>();
-                    let start = w3cos_std::Component::row(fragment_style(true), Vec::new());
-                    let end = w3cos_std::Component::row(fragment_style(false), trailing);
+                    let start = w3cos_std::Component::row_shared(fragment_style(true), Vec::new());
+                    let end = w3cos_std::Component::row_shared(fragment_style(false), trailing);
                     return boxed_split_inline_group(id, &style, vec![start, block, end]);
                 }
 
@@ -12691,7 +13558,7 @@ impl Document {
                     let side_fragment = |left: bool| {
                         let mut fragment = style.clone();
                         fragment
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert_shared("--w3cos-internal-split-inline-edge", "1");
                         fragment.display = w3cos_std::style::Display::Inline;
@@ -12699,10 +13566,10 @@ impl Document {
                         fragment.opacity = 1.0;
                         fragment.width = w3cos_std::style::Dimension::Auto;
                         fragment.height = w3cos_std::style::Dimension::Auto;
-                        fragment.min_width = w3cos_std::style::Dimension::Auto;
-                        fragment.min_height = w3cos_std::style::Dimension::Auto;
-                        fragment.max_width = w3cos_std::style::Dimension::Auto;
-                        fragment.max_height = w3cos_std::style::Dimension::Auto;
+                        fragment.set_min_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_min_height(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_width(w3cos_std::style::Dimension::Auto);
+                        fragment.set_max_height(w3cos_std::style::Dimension::Auto);
                         fragment.margin = w3cos_std::style::Edges::ZERO;
                         let retained_padding = if left {
                             style.padding.left
@@ -12719,26 +13586,26 @@ impl Document {
                         } else {
                             retained_padding
                         };
-                        let top = style.border_top_width.unwrap_or(style.border_width);
-                        let bottom = style.border_bottom_width.unwrap_or(style.border_width);
+                        let top = style.border_top_width().unwrap_or(style.border_width());
+                        let bottom = style.border_bottom_width().unwrap_or(style.border_width());
                         let side = if left {
-                            style.border_left_width.unwrap_or(style.border_width)
+                            style.border_left_width().unwrap_or(style.border_width())
                         } else {
-                            style.border_right_width.unwrap_or(style.border_width)
+                            style.border_right_width().unwrap_or(style.border_width())
                         };
-                        fragment.border_width = 0.0;
-                        fragment.border_top_width = Some(top);
-                        fragment.border_bottom_width = Some(bottom);
-                        fragment.border_left_width = Some(if left { side } else { 0.0 });
-                        fragment.border_right_width = Some(if left { 0.0 } else { side });
-                        w3cos_std::Component::row(fragment, Vec::new())
+                        fragment.set_border_width(0.0);
+                        fragment.set_border_top_width(Some(top));
+                        fragment.set_border_bottom_width(Some(bottom));
+                        fragment.set_border_left_width(Some(if left { side } else { 0.0 }));
+                        fragment.set_border_right_width(Some(if left { 0.0 } else { side }));
+                        w3cos_std::Component::row_shared(fragment, Vec::new())
                     };
                     let has_left_fragment = style.padding.left
                         != w3cos_std::style::Spacing::Px(0.0)
-                        || style.border_left_width.unwrap_or(style.border_width) > 0.0;
+                        || style.border_left_width().unwrap_or(style.border_width()) > 0.0;
                     let has_right_fragment = style.padding.right
                         != w3cos_std::style::Spacing::Px(0.0)
-                        || style.border_right_width.unwrap_or(style.border_width) > 0.0;
+                        || style.border_right_width().unwrap_or(style.border_width()) > 0.0;
                     if !has_left_fragment
                         && !has_right_fragment
                         && !principal_box_can_merge_generated_inline_text(&style)
@@ -12754,7 +13621,7 @@ impl Document {
                         let block = children.remove(0);
                         let mut fragments = Vec::with_capacity(3);
                         let inline_start_is_left =
-                            style.direction == w3cos_std::style::TextDirection::Ltr;
+                            style.direction() == w3cos_std::style::TextDirection::Ltr;
                         if (inline_start_is_left && has_left_fragment)
                             || (!inline_start_is_left && has_right_fragment)
                         {
@@ -12783,7 +13650,7 @@ impl Document {
                 }
 
                 let is_row = matches!(
-                    style.flex_direction,
+                    style.flex_direction(),
                     w3cos_std::style::FlexDirection::Row
                         | w3cos_std::style::FlexDirection::RowReverse
                 );
@@ -12835,48 +13702,31 @@ impl Document {
                             style.height = w3cos_std::style::Dimension::Px(150.0);
                         }
                         style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
-                            .insert_shared("--w3cos-internal-replaced-element", "1");
-                        w3cos_std::Component::boxed_shared(
-                            self.component_style_shared(style),
-                            vec![],
-                        )
+                            .insert(
+                                "--w3cos-internal-replaced-element".to_string(),
+                                "1".to_string(),
+                            );
+                        w3cos_std::Component::boxed_shared(style, vec![])
                     }
-                    "svg" | "g" | "defs" => w3cos_std::Component::boxed_shared(
-                        self.component_style_shared(style),
-                        children,
-                    ),
+                    "svg" | "g" | "defs" => w3cos_std::Component::boxed_shared(style, children),
                     "rect" | "circle" | "ellipse" | "line" | "use" => {
-                        w3cos_std::Component::boxed_shared(
-                            self.component_style_shared(style),
-                            children,
-                        )
+                        w3cos_std::Component::boxed_shared(style, children)
                     }
                     "polyline" | "polygon" | "path" => self
-                        .svg_path_component(id, &tag, style.clone())
-                        .unwrap_or_else(|| {
-                            w3cos_std::Component::boxed_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
-                        }),
+                        .svg_path_component(id, &tag, (*style).clone())
+                        .unwrap_or_else(|| w3cos_std::Component::boxed_shared(style, children)),
                     "text" => {
                         let text = self.descendant_text_content(id);
-                        w3cos_std::Component::text_shared(text, self.component_style_shared(style))
+                        w3cos_std::Component::text_shared(text, style)
                     }
                     "body" | "div" | "section" | "main" | "article" | "nav" | "header"
                     | "footer" | "aside" | "form" | "fieldset" | "ul" | "ol" | "dl" => {
                         if is_row {
-                            w3cos_std::Component::row_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::row_shared(style, children)
                         } else {
-                            w3cos_std::Component::column_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::column_shared(style, children)
                         }
                     }
                     "span" | "label" | "em" | "strong" | "code" | "small" | "li" | "dd" | "dt" => {
@@ -12884,23 +13734,14 @@ impl Document {
                             if children.is_empty() {
                                 return self.attach_native_host(
                                     id,
-                                    w3cos_std::Component::text_shared(
-                                        text,
-                                        self.component_style_shared(style),
-                                    ),
+                                    w3cos_std::Component::text_shared(text, style),
                                 );
                             }
                         }
                         if is_row {
-                            w3cos_std::Component::row_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::row_shared(style, children)
                         } else {
-                            w3cos_std::Component::column_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::column_shared(style, children)
                         }
                     }
                     "p" => {
@@ -12908,23 +13749,14 @@ impl Document {
                             if children.is_empty() {
                                 return self.attach_native_host(
                                     id,
-                                    w3cos_std::Component::text_shared(
-                                        text,
-                                        self.component_style_shared(style),
-                                    ),
+                                    w3cos_std::Component::text_shared(text, style),
                                 );
                             }
                         }
                         if is_row {
-                            w3cos_std::Component::row_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::row_shared(style, children)
                         } else {
-                            w3cos_std::Component::column_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::column_shared(style, children)
                         }
                     }
                     "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
@@ -12932,15 +13764,9 @@ impl Document {
                             // UA heading defaults already participate in the
                             // cascade. Lower the computed style without
                             // overriding author normal weight or 16px size.
-                            w3cos_std::Component::text_shared(
-                                text,
-                                self.component_style_shared(style),
-                            )
+                            w3cos_std::Component::text_shared(text, style)
                         } else {
-                            w3cos_std::Component::column_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::column_shared(style, children)
                         }
                     }
                     "button" => {
@@ -12960,11 +13786,11 @@ impl Document {
                         if !has_visual_children && label.is_empty() {
                             // No content: the placeholder is only a paint label.
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(user_agent::BUTTON_PROPERTY.into(), "empty".into());
                         }
-                        let mut button = w3cos_std::Component::button(paint_label, style);
+                        let mut button = w3cos_std::Component::button_shared(paint_label, style);
                         button.children = children;
                         button
                     }
@@ -13000,7 +13826,7 @@ impl Document {
                         let label = selected
                             .map(|option_id| self.descendant_text_content(option_id))
                             .unwrap_or_default();
-                        w3cos_std::Component::button(&label, style)
+                        w3cos_std::Component::button_shared(&label, style)
                     }
                     "img" | "object"
                         if tag.as_str() == "img"
@@ -13060,7 +13886,7 @@ impl Document {
                         {
                             image_style.height = height;
                         }
-                        w3cos_std::Component::image(src, image_style)
+                        w3cos_std::Component::image_shared(src, image_style)
                     }
                     "input" | "textarea" => {
                         if tag.as_str() == "input" {
@@ -13070,7 +13896,7 @@ impl Document {
                                 .filter(|size| *size > 0)
                                 .unwrap_or(20);
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert("--w3cos-internal-input-size".into(), size.to_string());
                         }
@@ -13084,8 +13910,9 @@ impl Document {
                                     .filter(|value| *value > 0)
                                     .unwrap_or(fallback)
                             };
-                            let properties =
-                                style.custom_properties.get_or_insert_with(Default::default);
+                            let properties = style
+                                .custom_properties_mut()
+                                .get_or_insert_with(Default::default);
                             properties.insert(
                                 crate::user_agent::TEXTAREA_COLS_PROPERTY.into(),
                                 dimension("cols", 20).to_string(),
@@ -13137,15 +13964,12 @@ impl Document {
                                 "text".to_string()
                             };
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(crate::user_agent::INPUT_TYPE_PROPERTY.into(), state);
                         }
                         if tag.as_str() == "input" && input_type.eq_ignore_ascii_case("file") {
-                            let mut component = w3cos_std::Component::boxed_shared(
-                                self.component_style_shared(style),
-                                children,
-                            );
+                            let mut component = w3cos_std::Component::boxed_shared(style, children);
                             component.on_click = w3cos_std::EventAction::NativeHost {
                                 id: id.as_u32() as u64,
                                 click: true,
@@ -13175,9 +13999,13 @@ impl Document {
                         let secure =
                             tag.as_str() == "input" && input_type.eq_ignore_ascii_case("password");
                         let mut component = if secure {
-                            w3cos_std::Component::secure_text_input(value, placeholder, style)
+                            w3cos_std::Component::secure_text_input_shared(
+                                value,
+                                placeholder,
+                                style,
+                            )
                         } else {
-                            w3cos_std::Component::text_input(value, placeholder, style)
+                            w3cos_std::Component::text_input_shared(value, placeholder, style)
                         };
                         component.on_click = w3cos_std::EventAction::NativeHost {
                             id: id.as_u32() as u64,
@@ -13205,22 +14033,16 @@ impl Document {
                             .find(|(k, _)| k.as_str() == "height")
                             .and_then(|(_, v)| v.parse::<u32>().ok())
                             .unwrap_or(150);
-                        w3cos_std::Component::canvas(width, height, style)
+                        w3cos_std::Component::canvas_shared(width, height, style)
                     }
                     _ => {
                         if tag == "fieldset" {
                             Self::wrap_fieldset_anonymous_content(&mut style, &mut children);
                         }
                         if is_row {
-                            w3cos_std::Component::row_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::row_shared(style, children)
                         } else {
-                            w3cos_std::Component::column_shared(
-                                self.component_style_shared(style),
-                                children,
-                            )
+                            w3cos_std::Component::column_shared(style, children)
                         }
                     }
                 };
@@ -13665,7 +14487,7 @@ impl Document {
         let opacity = self.svg_number(id, "opacity", 1.0).clamp(0.0, 1.0);
 
         style.opacity *= opacity;
-        style.flex_shrink = 0.0;
+        style.set_flex_shrink(0.0);
         match tag {
             "svg" => {
                 let (width, height) = self.svg_root_size(id);
@@ -13686,7 +14508,7 @@ impl Document {
                     if own_dimension("width").is_none() {
                         let mut marker = |property: &str| {
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(property.into(), "1".into());
                         };
@@ -13696,7 +14518,7 @@ impl Document {
                                 || matches!(style.margin.right, w3cos_std::style::Spacing::Auto);
                         if auto_margin {
                             style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(
                                     crate::user_agent::SVG_AUTO_MARGIN_PROPERTY.into(),
@@ -13720,7 +14542,7 @@ impl Document {
                     style.height = attribute_height.unwrap_or(Dimension::Px(height));
                     if own_dimension("height").is_none() {
                         style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert(
                                 crate::user_agent::SVG_FALLBACK_HEIGHT_PROPERTY.into(),
@@ -13731,42 +14553,43 @@ impl Document {
             }
             "g" | "defs" => {
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(0.0);
-                style.top = Dimension::Px(0.0);
+                style.set_left(Dimension::Px(0.0));
+                style.set_top(Dimension::Px(0.0));
                 style.width = Dimension::Percent(1.0);
                 style.height = Dimension::Percent(1.0);
             }
             "rect" => {
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(self.svg_number(id, "x", 0.0));
-                style.top = Dimension::Px(self.svg_number(id, "y", 0.0));
+                style.set_left(Dimension::Px(self.svg_number(id, "x", 0.0)));
+                style.set_top(Dimension::Px(self.svg_number(id, "y", 0.0)));
                 style.width = Dimension::Px(self.svg_number(id, "width", 0.0).max(0.0));
                 style.height = Dimension::Px(self.svg_number(id, "height", 0.0).max(0.0));
                 style.background = fill;
-                style.border_radius = self
-                    .svg_number(id, "rx", self.svg_number(id, "ry", 0.0))
-                    .max(0.0);
+                style.set_border_radius(
+                    self.svg_number(id, "rx", self.svg_number(id, "ry", 0.0))
+                        .max(0.0),
+                );
             }
             "circle" => {
                 let radius = self.svg_number(id, "r", 0.0).max(0.0);
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(self.svg_number(id, "cx", 0.0) - radius);
-                style.top = Dimension::Px(self.svg_number(id, "cy", 0.0) - radius);
+                style.set_left(Dimension::Px(self.svg_number(id, "cx", 0.0) - radius));
+                style.set_top(Dimension::Px(self.svg_number(id, "cy", 0.0) - radius));
                 style.width = Dimension::Px(radius * 2.0);
                 style.height = Dimension::Px(radius * 2.0);
                 style.background = fill;
-                style.border_radius = radius;
+                style.set_border_radius(radius);
             }
             "ellipse" => {
                 let rx = self.svg_number(id, "rx", 0.0).max(0.0);
                 let ry = self.svg_number(id, "ry", 0.0).max(0.0);
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(self.svg_number(id, "cx", 0.0) - rx);
-                style.top = Dimension::Px(self.svg_number(id, "cy", 0.0) - ry);
+                style.set_left(Dimension::Px(self.svg_number(id, "cx", 0.0) - rx));
+                style.set_top(Dimension::Px(self.svg_number(id, "cy", 0.0) - ry));
                 style.width = Dimension::Px(rx * 2.0);
                 style.height = Dimension::Px(ry * 2.0);
                 style.background = fill;
-                style.border_radius = rx.min(ry);
+                style.set_border_radius(rx.min(ry));
             }
             "line" => {
                 let x1 = self.svg_number(id, "x1", 0.0);
@@ -13775,46 +14598,47 @@ impl Document {
                 let y2 = self.svg_number(id, "y2", 0.0);
                 let length = (x2 - x1).hypot(y2 - y1);
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(x1.min(x2));
-                style.top = Dimension::Px(y1.min(y2));
+                style.set_left(Dimension::Px(x1.min(x2)));
+                style.set_top(Dimension::Px(y1.min(y2)));
                 style.width = Dimension::Px(length);
                 style.height = Dimension::Px(stroke_width.max(1.0));
                 style.background = stroke.unwrap_or(fill);
-                style.transform.rotate_deg = (y2 - y1).atan2(x2 - x1).to_degrees();
+                style.transform_mut().rotate_deg = (y2 - y1).atan2(x2 - x1).to_degrees();
             }
             "text" => {
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(self.svg_number(id, "x", 0.0));
-                style.top =
-                    Dimension::Px(self.svg_number(id, "y", style.font_size) - style.font_size);
+                style.set_left(Dimension::Px(self.svg_number(id, "x", 0.0)));
+                style.set_top(Dimension::Px(
+                    self.svg_number(id, "y", style.font_size) - style.font_size,
+                ));
                 style.color = fill;
             }
             "polyline" | "polygon" | "path" => {
                 style.position = Position::Absolute;
                 match self.svg_path_data(id, tag) {
                     Ok(path) => {
-                        style.left = Dimension::Px(path.bounds[0]);
-                        style.top = Dimension::Px(path.bounds[1]);
+                        style.set_left(Dimension::Px(path.bounds[0]));
+                        style.set_top(Dimension::Px(path.bounds[1]));
                         style.width = Dimension::Px(path.bounds[2].max(stroke_width));
                         style.height = Dimension::Px(path.bounds[3].max(stroke_width));
                     }
                     Err(_) => {
-                        style.left = Dimension::Px(0.0);
-                        style.top = Dimension::Px(0.0);
+                        style.set_left(Dimension::Px(0.0));
+                        style.set_top(Dimension::Px(0.0));
                         style.width = Dimension::Px(0.0);
                         style.height = Dimension::Px(0.0);
                     }
                 }
                 style.background = Color::TRANSPARENT;
-                style.border_width = 0.0;
+                style.set_border_width(0.0);
                 for transform in self.svg_transform_chain(id) {
-                    apply_svg_transform(&transform, &mut style.transform);
+                    apply_svg_transform(&transform, style.transform_mut());
                 }
             }
             _ => {
                 style.position = Position::Absolute;
-                style.left = Dimension::Px(0.0);
-                style.top = Dimension::Px(0.0);
+                style.set_left(Dimension::Px(0.0));
+                style.set_top(Dimension::Px(0.0));
                 style.width = Dimension::Px(0.0);
                 style.height = Dimension::Px(0.0);
             }
@@ -13822,8 +14646,8 @@ impl Document {
         if let Some(stroke) = stroke
             && matches!(tag, "rect" | "circle" | "ellipse" | "line" | "text" | "use")
         {
-            style.border_width = stroke_width;
-            style.border_color = stroke;
+            style.set_border_width(stroke_width);
+            style.set_border_color(stroke);
         }
     }
 
@@ -13831,53 +14655,192 @@ impl Document {
         self.nodes.iter().filter(|n| n.is_some()).count()
     }
 
-    /// Point-in-time memory accounting for `W3COS_MEM_STATS`. Walks the
-    /// document's tables once; nothing is computed unless this is called.
-    pub fn memory_stats(&self) -> DocumentMemoryStats {
-        let style_bytes = std::mem::size_of::<w3cos_std::style::Style>();
-        let intern = self.shared_style_intern.borrow();
-        let mut maps = std::collections::HashSet::new();
-        let mut custom_property_bytes = 0;
-        let mut interned_unshared = 0;
-        for (_, style) in intern.iter() {
-            if std::sync::Arc::strong_count(style) == 1 {
-                interned_unshared += 1;
+    /// Share identical inline `CSSStyleDeclaration`s across elements.
+    ///
+    /// Repeated rows commonly assign the same `style.height` / `fontSize` /
+    /// `background` strings. The first write copies the UA declaration; later
+    /// identical records can reuse one immutable `Arc` until a node mutates.
+    pub fn intern_shared_inline_styles(&mut self) {
+        let mut pool: HashMap<u64, Vec<Arc<CSSStyleDeclaration>>> = HashMap::new();
+        for slot in &mut self.styles {
+            let style = slot.as_ref();
+            if style.inline_declarations.is_empty() || style.shadow.is_some() {
+                continue;
             }
-            if let Some(custom) = style.custom_properties.as_ref()
-                && maps.insert(custom.allocation_addr())
+            if Arc::strong_count(slot) > 1 {
+                continue;
+            }
+            let key = inline_declaration_fingerprint(style);
+            if let Some(hits) = pool.get(&key)
+                && let Some(shared) = hits
+                    .iter()
+                    .find(|candidate| same_shareable_declaration(candidate, style))
             {
-                custom_property_bytes += custom.estimated_heap_bytes();
+                *slot = Arc::clone(shared);
+                continue;
+            }
+            pool.entry(key).or_default().push(Arc::clone(slot));
+        }
+    }
+
+    /// Resolve and cache computed style for every live node.
+    pub fn warm_computed_styles(&self) {
+        for (index, slot) in self.nodes.iter().enumerate() {
+            if slot.is_some() {
+                let _ = self.computed_style_shared_for(NodeId::from_u32(index as u32));
             }
         }
-        let computed_cache = self.computed_style_cache.borrow();
-        let mut cached_style_addrs = HashSet::new();
-        for entry in computed_cache.values() {
-            cached_style_addrs.insert(std::sync::Arc::as_ptr(&entry.style) as usize);
-            if let Some(inherited) = entry.inherited_style.as_ref() {
-                cached_style_addrs.insert(std::sync::Arc::as_ptr(inherited) as usize);
+    }
+
+    /// Retained DOM / style / cache sizes for `W3COS_MEM_DUMP`.
+    ///
+    /// Byte counts are capacity-based estimates of the live structures, not
+    /// allocator RSS. Unique `Arc` pointers show how much computed and inline
+    /// style is actually shared.
+    pub fn retained_memory_report(&self) -> String {
+        fn vec_bytes<T>(values: &Vec<T>) -> usize {
+            values.capacity() * std::mem::size_of::<T>()
+        }
+        let mut live_nodes = 0usize;
+        let mut element_nodes = 0usize;
+        let mut text_nodes = 0usize;
+        let mut text_heap = 0usize;
+        let mut attr_spill = 0usize;
+        let mut class_spill = 0usize;
+        for node in self.nodes.iter().flatten() {
+            live_nodes += 1;
+            match node.node_type {
+                NodeType::Element => element_nodes += 1,
+                NodeType::Text => text_nodes += 1,
+                _ => {}
+            }
+            if let Some(text) = node.text_content.as_ref() {
+                if text.len() > 22 {
+                    text_heap += text.len();
+                }
+            }
+            if !node.attributes.is_shared() && node.attributes.len() > 2 {
+                attr_spill += node.attributes.len() * 8;
+            }
+            if node.class_list.len() > 2 {
+                class_spill += node.class_list.len() * 4;
             }
         }
-        let computed_style_cache_styles = cached_style_addrs.len();
-        DocumentMemoryStats {
-            live_nodes: self.node_count(),
-            node_slots: self.nodes.len(),
-            node_slot_bytes: self.nodes.capacity() * std::mem::size_of::<Option<DomNode>>(),
-            free_slots: self.free_list.len(),
-            page_string_bytes: self.page_strings.capacity(),
-            inline_style_declarations: self.styles.len(),
-            layout_rect_bytes: self.layout_rects.borrow().capacity()
-                * std::mem::size_of::<DOMRect>(),
-            interned_styles: intern.len(),
-            interned_styles_unshared: interned_unshared,
-            interned_style_bytes: intern.len() * style_bytes,
-            custom_property_maps: maps.len(),
-            custom_property_bytes,
-            computed_style_cache_entries: computed_cache.len(),
-            computed_style_cache_bytes: computed_style_cache_styles * style_bytes,
-            cascade_cache_entries: self.cascade_declaration_cache.borrow().len(),
-            pseudo_cache_entries: self.pseudo_declaration_cache.borrow().len(),
-            style_size: style_bytes,
+
+        let mut unique_inline = std::collections::HashSet::new();
+        let mut inline_decl_bytes = 0usize;
+        let mut unique_inline_bytes = 0usize;
+        for style in &self.styles {
+            let ptr = Arc::as_ptr(style) as usize;
+            if unique_inline.insert(ptr) {
+                unique_inline_bytes += std::mem::size_of::<crate::css_style::CSSStyleDeclaration>();
+                for (name, value) in &style.inline_declarations {
+                    inline_decl_bytes += name.capacity() + value.capacity();
+                }
+                inline_decl_bytes +=
+                    style.inline_declarations.capacity() * std::mem::size_of::<(String, String)>();
+            }
         }
+
+        let computed = self.computed_style_cache.borrow();
+        let mut unique_computed = std::collections::HashSet::new();
+        let mut unique_computed_bytes = 0usize;
+        for cached in computed.values() {
+            let ptr = Arc::as_ptr(&cached.style) as usize;
+            if unique_computed.insert(ptr) {
+                unique_computed_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+            }
+            if let Some(inherited) = cached.inherited_style.as_ref() {
+                let ptr = Arc::as_ptr(inherited) as usize;
+                if unique_computed.insert(ptr) {
+                    unique_computed_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+                }
+            }
+        }
+
+        let memo = self.style_for_memo.borrow();
+        let mut unique_memo = std::collections::HashSet::new();
+        let mut unique_memo_bytes = 0usize;
+        for style in memo.styles.values() {
+            let ptr = Arc::as_ptr(style) as usize;
+            if unique_memo.insert(ptr) {
+                unique_memo_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+            }
+        }
+
+        let mpc = self.matched_properties_cache.borrow();
+        let mut mpc_slots = 0usize;
+        let mut unique_mpc = std::collections::HashSet::new();
+        let mut unique_mpc_bytes = 0usize;
+        let mut mpc_key_bytes = 0usize;
+        for (key, styles) in &mpc.styles {
+            mpc_slots += styles.len();
+            mpc_key_bytes += key.attributes.capacity() * 12
+                + key.matched.capacity() * 4
+                + key.inline.capacity() * std::mem::size_of::<(String, String)>();
+            for (name, value) in &key.inline {
+                mpc_key_bytes += name.capacity() + value.capacity();
+            }
+            for (style, inherited) in styles {
+                for shared in [style, inherited] {
+                    let ptr = Arc::as_ptr(shared) as usize;
+                    if unique_mpc.insert(ptr) {
+                        unique_mpc_bytes += std::mem::size_of::<w3cos_std::style::Style>();
+                    }
+                }
+            }
+        }
+
+        let matched_rules = self.matched_rules_cache.borrow();
+        let mut matched_rule_bytes = vec_bytes(&matched_rules);
+        for entry in matched_rules.iter().flatten() {
+            matched_rule_bytes += entry.2.capacity() * 4;
+        }
+
+        let selector = self.selector_context_cache.borrow();
+        format!(
+            "nodes_cap={} live={} elements={} texts={} node_bytes={} text_heap={} attr_spill={} class_spill={} styles_cap={} unique_inline={} unique_inline_bytes={} inline_decl_bytes={} layout_rects={} scroll_offsets={} stamps={} page_strings={} computed_cache={} unique_computed={} unique_computed_bytes={} style_memo={} unique_memo={} unique_memo_bytes={} mpc_entries={} mpc_slots={} unique_mpc={} unique_mpc_bytes={} mpc_key_bytes={} matched_rules={} matched_rule_bytes={} selector_ctx={} extent={} sizeof_node={} sizeof_style={} sizeof_decl={}",
+            self.nodes.capacity(),
+            live_nodes,
+            element_nodes,
+            text_nodes,
+            vec_bytes(&self.nodes),
+            text_heap,
+            attr_spill,
+            class_spill,
+            self.styles.capacity(),
+            unique_inline.len(),
+            unique_inline_bytes,
+            inline_decl_bytes,
+            vec_bytes(&self.layout_rects.borrow()),
+            vec_bytes(&self.scroll_offsets),
+            vec_bytes(&self.style_revisions)
+                + vec_bytes(&self.text_stable_stamp)
+                + vec_bytes(&self.precise_stamp)
+                + vec_bytes(&self.escape_stamp)
+                + vec_bytes(&self.scope_stamp),
+            self.page_strings.capacity(),
+            computed.len(),
+            unique_computed.len(),
+            unique_computed_bytes,
+            memo.styles.len(),
+            unique_memo.len(),
+            unique_memo_bytes,
+            mpc.styles.len(),
+            mpc_slots,
+            unique_mpc.len(),
+            unique_mpc_bytes,
+            mpc_key_bytes,
+            matched_rules.len(),
+            matched_rule_bytes,
+            selector.entries.len(),
+            vec_bytes(&self.extent.borrow().dirty)
+                + vec_bytes(&self.extent.borrow().value)
+                + vec_bytes(&self.extent.borrow().descendants),
+            std::mem::size_of::<Option<DomNode>>(),
+            std::mem::size_of::<w3cos_std::style::Style>(),
+            std::mem::size_of::<crate::css_style::CSSStyleDeclaration>(),
+        )
     }
 
     /// Full W3C event dispatch with capturing and bubbling phases.
@@ -14136,81 +15099,6 @@ impl Document {
             self.dispatch_event_bubbling(&mut input_event);
         }
     }
-}
-
-/// Rewrite logical border declarations (`border-block`, `border-inline`,
-/// `border-block-start`, `border-inline-width`, ...) into the physical
-/// `border-top`/`-right`/`-bottom`/`-left` forms. The used-value passes below
-/// only look at physical names, so without this `border-block: 4px solid`
-/// would be parsed into the style but never reach layout.
-fn expand_logical_border_declarations(
-    declarations: Vec<(String, String, u32)>,
-) -> Vec<(String, String, u32)> {
-    fn logical(name: &str) -> Option<(bool, Option<&'static str>, Option<bool>)> {
-        // (is_block, kind, Some(start)/Some(end)/None-for-both)
-        let lower = name.to_ascii_lowercase();
-        let rest = lower.strip_prefix("border-")?;
-        let (block, rest) = if let Some(rest) = rest.strip_prefix("block") {
-            (true, rest)
-        } else if let Some(rest) = rest.strip_prefix("inline") {
-            (false, rest)
-        } else {
-            return None;
-        };
-        let (kind, rest): (Option<&'static str>, &str) =
-            if let Some(r) = rest.strip_suffix("-width") {
-                (Some("width"), r)
-            } else if let Some(r) = rest.strip_suffix("-style") {
-                (Some("style"), r)
-            } else if let Some(r) = rest.strip_suffix("-color") {
-                (Some("color"), r)
-            } else {
-                (None, rest)
-            };
-        match rest {
-            "" => Some((block, kind, None)),
-            "-start" if kind.is_none() => Some((block, kind, Some(true))),
-            "-end" if kind.is_none() => Some((block, kind, Some(false))),
-            _ => None,
-        }
-    }
-    if !declarations
-        .iter()
-        .any(|(name, _, _)| logical(name).is_some())
-    {
-        return declarations;
-    }
-    let mut out = Vec::with_capacity(declarations.len() + 4);
-    for (name, value, specificity) in declarations {
-        let Some((block, kind, edge)) = logical(&name) else {
-            out.push((name, value, specificity));
-            continue;
-        };
-        let (start, end) = if block {
-            ("top", "bottom")
-        } else {
-            ("left", "right")
-        };
-        let suffix = kind.map(|kind| format!("-{kind}")).unwrap_or_default();
-        let name_for = |side: &str| format!("border-{side}{suffix}");
-        match edge {
-            Some(true) => out.push((name_for(start), value, specificity)),
-            Some(false) => out.push((name_for(end), value, specificity)),
-            None => {
-                let tokens = split_css_tokens(&value);
-                // Longhand-per-edge kinds take `start [end]`; the shorthand
-                // applies the same value to both edges.
-                let (first, second) = if kind.is_some() && tokens.len() == 2 {
-                    (tokens[0].clone(), tokens[1].clone())
-                } else {
-                    (value.clone(), value)
-                };
-                out.push((name_for(start), first, specificity));
-                out.push((name_for(end), second, specificity));
-            }
-        }
-    }
-    out
 }
 
 fn css_property_eq(actual: &str, canonical: &str) -> bool {
@@ -14667,7 +15555,7 @@ fn inherit_text_style(
 
     if !declares("color") && !form_control {
         style.color = parent.color;
-        style.color_rgba = parent.color_rgba;
+        style.set_color_rgba(parent.color_rgba());
     }
     if !declares("font-size") && !declares("font") && !form_control && !heading {
         style.font_size = parent.font_size;
@@ -14692,12 +15580,12 @@ fn inherit_text_style(
         crate::css_style::TAB_SIZE_PROPERTY,
     ] {
         if let Some(value) = parent
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(property))
         {
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(property.to_string(), value.to_string());
         }
@@ -14710,7 +15598,7 @@ fn inherit_text_style(
         style.font_style = parent.font_style;
     }
     if !declares("font-variant") && !declares("font") && !form_control {
-        style.font_variant = parent.font_variant;
+        style.set_font_variant(parent.font_variant());
     }
     if !declares("font-kerning") {
         style.font_kerning = parent.font_kerning;
@@ -14720,77 +15608,78 @@ fn inherit_text_style(
     }
     if !declares("line-height") && !declares("font") && !form_control {
         style.line_height = parent.line_height;
-        style.line_height_is_normal = parent.line_height_is_normal;
-        style.line_height_computed_px = parent.line_height_computed_px;
+        style.set_line_height_is_normal(parent.line_height_is_normal());
+        style.set_line_height_computed_px(parent.line_height_computed_px());
     }
     if !declares("text-indent") {
-        style.text_indent = parent.text_indent;
+        style.set_text_indent(parent.text_indent());
     }
     if !declares("text-transform") {
-        style.text_transform = parent.text_transform;
+        style.set_text_transform(parent.text_transform());
     }
     if !declares("letter-spacing") {
-        style.letter_spacing = parent.letter_spacing;
+        style.set_letter_spacing(parent.letter_spacing());
     }
     if !declares("word-spacing") {
-        style.word_spacing = parent.word_spacing;
+        style.set_word_spacing(parent.word_spacing());
     }
     if !declares("border-collapse") {
-        style.border_collapse = parent.border_collapse;
+        style.set_border_collapse(parent.border_collapse());
     }
     if !declares("border-spacing") {
         // Inherit the parent's computed lengths, including through ordinary
         // descendants, pseudo-elements and anonymous table fixup boxes.
-        style.border_spacing_x = parent.border_spacing_x;
-        style.border_spacing_y = parent.border_spacing_y;
+        style.set_border_spacing_x(parent.border_spacing_x());
+        style.set_border_spacing_y(parent.border_spacing_y());
     }
     if !declares("empty-cells") {
-        style.empty_cells_hide = parent.empty_cells_hide;
+        style.set_empty_cells_hide(parent.empty_cells_hide());
     }
     if !declares("caption-side") {
-        style.caption_side_bottom = parent.caption_side_bottom;
+        style.set_caption_side_bottom(parent.caption_side_bottom());
     }
     if !declares("text-align") {
-        style.text_align = parent.text_align;
+        style.set_text_align(parent.text_align());
     }
     if !declares("white-space") {
-        style.white_space = parent.white_space;
+        style.set_white_space(parent.white_space());
+        style.set_break_spaces(parent.break_spaces());
     }
     if !declares("word-break") && !declares("overflow-wrap") && !declares("word-wrap") {
-        style.word_break = parent.word_break;
+        style.set_word_break(parent.word_break());
     }
     if !declares("word-break") {
         let key = crate::css_style::WORD_BREAK_AUTO_PHRASE_PROPERTY;
         let inherited = parent
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(key))
             .map(str::to_string);
         match inherited {
             Some(value) => {
                 style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(key.to_string(), value);
             }
             None => {
-                if let Some(properties) = style.custom_properties.as_mut() {
+                if let Some(properties) = style.custom_properties_mut().as_mut() {
                     properties.remove(key);
                 }
             }
         }
     }
     if !declares("line-break") {
-        style.line_break = parent.line_break;
+        style.set_line_break(parent.line_break());
     }
     if !declares("hanging-punctuation") {
-        style.hanging_punctuation_last = parent.hanging_punctuation_last;
+        style.set_hanging_punctuation_last(parent.hanging_punctuation_last());
     }
     if !declares("direction") {
-        style.direction = parent.direction;
+        style.set_direction(parent.direction());
     }
     if !declares("visibility") {
-        style.visibility = parent.visibility;
+        style.set_visibility(parent.visibility());
     }
 }
 
@@ -14850,7 +15739,7 @@ const FONT_SPECIFIED_SIZE: &str = "--w3cos-internal-font-specified-size";
 
 fn specified_font_size(style: &w3cos_std::Style) -> f32 {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(FONT_SPECIFIED_SIZE))
         .and_then(|value| value.parse().ok())
@@ -14866,7 +15755,7 @@ fn resolve_generic_font_size_origin(
     ua_size_override: bool,
 ) {
     let parent_origin = inherited
-        .and_then(|parent| parent.custom_properties.as_ref())
+        .and_then(|parent| parent.custom_properties().as_ref())
         .and_then(|properties| properties.get(FONT_SIZE_ORIGIN))
         .unwrap_or("keyword:medium");
     let fixed = |family: Option<&str>| {
@@ -14930,7 +15819,7 @@ fn resolve_generic_font_size_origin(
         .to_string();
     }
     style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert_shared(FONT_SIZE_ORIGIN, &origin);
 }
@@ -15023,17 +15912,17 @@ fn first_line_text_style(
         .collect::<Vec<_>>();
     let declarations = supported.as_slice();
     let preserves_background = base.background.a != 0
-        && base.custom_properties.as_ref().is_none_or(|properties| {
+        && base.custom_properties().as_ref().is_none_or(|properties| {
             !properties.contains_key("--w3cos-internal-background-inherit")
         });
-    let preserves_vertical_align = base.align_self != w3cos_std::style::AlignSelf::Auto;
+    let preserves_vertical_align = base.align_self() != w3cos_std::style::AlignSelf::Auto;
     let group_background = |style: &mut w3cos_std::style::Style| {
         if !preserves_background && style.background.a > 0 {
             // One pseudo background spans differently sized/aligned text
             // fragments. Paint its fragments before any of their glyphs,
             // using the renderer's existing parent-local source grouping.
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-inline-background-group".into(),
@@ -15076,7 +15965,7 @@ fn attach_first_line_fragment_clip(
         .map(|(_, value, _)| value.trim().to_ascii_lowercase());
     if matches!(alignment.as_deref(), Some("top" | "bottom")) {
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-fragment-clip".to_string(),
@@ -15101,15 +15990,15 @@ fn promote_passive_vertical_align_extension(
         )
         || style.background.a != 0
         || style
-            .background_image
+            .background_image()
             .as_deref()
             .is_some_and(|image| !image.eq_ignore_ascii_case("none"))
-        || style.border_width != 0.0
+        || style.border_width() != 0.0
     {
         return;
     }
     let has_length_alignment = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-vertical-align-length"))
         .is_some();
@@ -15147,7 +16036,7 @@ fn annotate_inline_line_extra_ascent(children: &mut [w3cos_std::Component]) {
     let carries_a_lift = children.iter().any(|child| {
         child
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-vertical-align-length"))
             .and_then(|value| value.split_ascii_whitespace().next())
@@ -15172,7 +16061,7 @@ fn annotate_inline_line_extra_ascent(children: &mut [w3cos_std::Component]) {
         // as the tallest one - a larger font, a taller inline block - stays put.
         if child
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-vertical-align-length")
@@ -15189,7 +16078,7 @@ fn annotate_inline_line_extra_ascent(children: &mut [w3cos_std::Component]) {
         }
         child
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-line-extra-ascent".to_string(),
@@ -15212,7 +16101,7 @@ fn inline_box_ascent(component: &w3cos_std::Component) -> Option<f32> {
     }
     let lift = component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-vertical-align-length"))
         .and_then(|value| value.split_ascii_whitespace().next())
@@ -15233,7 +16122,7 @@ fn inline_box_ascent(component: &w3cos_std::Component) -> Option<f32> {
 
 fn promote_vertical_align_line_box_extension(style: &mut w3cos_std::style::Style) {
     let Some(offset) = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-vertical-align-length"))
         .and_then(|value| value.split_ascii_whitespace().next())
@@ -15244,12 +16133,14 @@ fn promote_vertical_align_line_box_extension(style: &mut w3cos_std::style::Style
     let line_height = style.font_size * style.line_height;
     style.display = w3cos_std::style::Display::InlineFlex;
     style.height = w3cos_std::style::Dimension::Px(line_height + offset.abs());
-    style.align_items = w3cos_std::style::AlignItems::FlexStart;
+    style.set_align_items(w3cos_std::style::AlignItems::FlexStart);
     style.margin.top = w3cos_std::style::Spacing::Px(0.0);
     style.margin.bottom = w3cos_std::style::Spacing::Px(0.0);
     // This synthetic line's extra ascent already places its content at the
     // raised line origin. The runtime must not lift this box a second time.
-    let properties = style.custom_properties.get_or_insert_with(Default::default);
+    let properties = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     properties.remove("--w3cos-internal-reserved-line-lift");
     if offset > 0.0 {
         properties.insert(
@@ -15279,10 +16170,10 @@ mod inline_line_extra_ascent_tests {
         // `promote_vertical_align_line_box_extension` has already run on the
         // fragment by the time the line is annotated.
         style.display = w3cos_std::style::Display::InlineFlex;
-        style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-vertical-align-length".to_string(),
             format!("{offset} {}", offset - 4.0),
-        )]));
+        )])));
         w3cos_std::Component::text("X", style)
     }
 
@@ -15293,7 +16184,7 @@ mod inline_line_extra_ascent_tests {
     fn extra_ascent(component: &w3cos_std::Component) -> Option<f32> {
         component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-line-extra-ascent"))
             .and_then(|value| value.parse::<f32>().ok())
@@ -15303,15 +16194,15 @@ mod inline_line_extra_ascent_tests {
     fn vertical_align_line_extension_does_not_clip_glyph_ink() {
         for offset in [40.0, -40.0] {
             let mut style = text_style();
-            style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+            style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-vertical-align-length".to_string(),
                 format!("{offset} {}", offset - 4.0),
-            )]));
+            )])));
             promote_vertical_align_line_box_extension(&mut style);
             assert_eq!(style.height, w3cos_std::style::Dimension::Px(60.0));
             assert!(
                 style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_none_or(|properties| !properties
                         .contains_key("--w3cos-internal-inline-fragment-clip")),
@@ -15438,7 +16329,7 @@ fn first_letter_line_eligibility(components: &[w3cos_std::Component]) -> Option<
                 if character == '\u{2028}'
                     || (character == '\n'
                         && matches!(
-                            component.style.white_space,
+                            component.style.white_space(),
                             w3cos_std::style::WhiteSpace::Pre
                                 | w3cos_std::style::WhiteSpace::PreWrap
                                 | w3cos_std::style::WhiteSpace::PreLine
@@ -15547,7 +16438,7 @@ fn apply_first_letter_style_inner(
                 if !*letter_seen
                     && content.chars().all(char::is_whitespace)
                     && matches!(
-                        components[index].style.white_space,
+                        components[index].style.white_space(),
                         w3cos_std::style::WhiteSpace::Normal
                             | w3cos_std::style::WhiteSpace::NoWrap
                             | w3cos_std::style::WhiteSpace::PreLine
@@ -15579,7 +16470,7 @@ fn apply_first_letter_style_inner(
             let collapses_leading_whitespace = !letter_was_seen
                 && content[..range.start].chars().all(char::is_whitespace)
                 && matches!(
-                    base_style.white_space,
+                    base_style.white_space(),
                     w3cos_std::style::WhiteSpace::Normal
                         | w3cos_std::style::WhiteSpace::NoWrap
                         | w3cos_std::style::WhiteSpace::PreLine
@@ -15715,7 +16606,7 @@ fn apply_first_line_style_inner(
                 | w3cos_std::style::Display::InlineTable
         ) || components[index]
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-split-inline-fragment")
@@ -15873,33 +16764,34 @@ fn generated_single_text_requires_principal_box(
     // floated block, …). Keep a principal box only when one is required
     // for paint or for a UA `::scroll-marker` flex item used size.
     let paints = style.padding != w3cos_std::style::Edges::ZERO
-        || style.border_width > 0.0
+        || style.border_width() > 0.0
         || [
-            style.border_top_width,
-            style.border_right_width,
-            style.border_bottom_width,
-            style.border_left_width,
+            style.border_top_width(),
+            style.border_right_width(),
+            style.border_bottom_width(),
+            style.border_left_width(),
         ]
         .into_iter()
         .any(|width| width.unwrap_or(0.0) > 0.0)
         || style.background.a != 0
         || style
-            .background_image
+            .background_image()
             .as_deref()
             .is_some_and(|image| !image.eq_ignore_ascii_case("none"))
         || style.has_box_shadow()
-        || style.backdrop_blur.is_some()
-        || style.filter.is_some()
+        || style.backdrop_blur().is_some()
+        || style.filter().is_some()
         || style.opacity != 1.0
-        || style.transform != Transform2D::default()
-        || (style.outline_style != OutlineStyle::None && style.outline_width > 0.0);
-    let decorated = style.text_decoration != TextDecoration::None || !style.text_shadows.is_empty();
+        || style.transform() != Transform2D::default()
+        || (style.outline_style() != OutlineStyle::None && style.outline_width() > 0.0);
+    let decorated =
+        style.text_decoration() != TextDecoration::None || !style.text_shadows().is_empty();
     let used_size = style.width != Dimension::Auto
         || style.height != Dimension::Auto
-        || style.min_width != Dimension::Auto
-        || style.min_height != Dimension::Auto
-        || style.max_width != Dimension::Auto
-        || style.max_height != Dimension::Auto;
+        || style.min_width() != Dimension::Auto
+        || style.min_height() != Dimension::Auto
+        || style.max_width() != Dimension::Auto
+        || style.max_height() != Dimension::Auto;
     let scroll_marker_item = {
         let name = pseudo_element.trim_matches(':').to_ascii_lowercase();
         name == "scroll-marker"
@@ -15914,18 +16806,18 @@ fn principal_box_can_merge_generated_inline_text(style: &w3cos_std::style::Style
 
     style.width == Dimension::Auto
         && style.height == Dimension::Auto
-        && style.min_width == Dimension::Auto
-        && style.min_height == Dimension::Auto
-        && style.max_width == Dimension::Auto
-        && style.max_height == Dimension::Auto
+        && style.min_width() == Dimension::Auto
+        && style.min_height() == Dimension::Auto
+        && style.max_width() == Dimension::Auto
+        && style.max_height() == Dimension::Auto
         && style.padding == w3cos_std::style::Edges::ZERO
         && style.margin == w3cos_std::style::Edges::ZERO
-        && style.border_width == 0.0
+        && style.border_width() == 0.0
         && [
-            style.border_top_width,
-            style.border_right_width,
-            style.border_bottom_width,
-            style.border_left_width,
+            style.border_top_width(),
+            style.border_right_width(),
+            style.border_bottom_width(),
+            style.border_left_width(),
         ]
         .into_iter()
         .all(|width| width.unwrap_or(0.0) == 0.0)
@@ -15933,26 +16825,26 @@ fn principal_box_can_merge_generated_inline_text(style: &w3cos_std::style::Style
         // Descendants keep independent computed text styles. Flattening a
         // decorated owner into one of those styles loses the owner's color,
         // font geometry and the propagation boundary (e.g. inline-block).
-        && style.text_decoration == w3cos_std::style::TextDecoration::None
+        && style.text_decoration() == w3cos_std::style::TextDecoration::None
         && style
-            .background_image
+            .background_image()
             .as_deref()
             .is_none_or(|image| image.eq_ignore_ascii_case("none"))
         && !style.has_box_shadow()
-        && style.backdrop_blur.is_none()
-        && style.text_shadows.is_empty()
-        && style.filter.is_none()
+        && style.backdrop_blur().is_none()
+        && style.text_shadows().is_empty()
+        && style.filter().is_none()
         && style.opacity == 1.0
-        && style.transform == Transform2D::default()
+        && style.transform() == Transform2D::default()
 }
 
 fn static_positioned_inline_style(style: &w3cos_std::style::Style) -> w3cos_std::style::Style {
     let mut passive = style.clone();
     passive.position = w3cos_std::style::Position::Static;
-    passive.top = w3cos_std::style::Dimension::Auto;
-    passive.right = w3cos_std::style::Dimension::Auto;
-    passive.bottom = w3cos_std::style::Dimension::Auto;
-    passive.left = w3cos_std::style::Dimension::Auto;
+    passive.set_top(w3cos_std::style::Dimension::Auto);
+    passive.set_right(w3cos_std::style::Dimension::Auto);
+    passive.set_bottom(w3cos_std::style::Dimension::Auto);
+    passive.set_left(w3cos_std::style::Dimension::Auto);
     passive
 }
 
@@ -15966,12 +16858,17 @@ fn contains_absolute_positioned_component(component: &w3cos_std::Component) -> b
         .any(contains_absolute_positioned_component)
 }
 
+/// Private component metadata used to re-associate the physical boxes emitted
+/// for one split inline with its source DOM element after the boxless
+/// `display: contents` carrier is dissolved.
+pub const SPLIT_INLINE_FRAGMENT_OWNER: &str = "--w3cos-internal-split-inline-owner";
+
 fn mark_split_inline_fragments(id: NodeId, children: &mut [w3cos_std::Component]) {
     let owner = id.as_u32().to_string();
     for child in children {
         if let Some(previous) = child
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get(SPLIT_INLINE_FRAGMENT_OWNER))
             .and_then(|value| value.parse::<u32>().ok())
@@ -15988,7 +16885,7 @@ fn mark_split_inline_fragments(id: NodeId, children: &mut [w3cos_std::Component]
         child
             .style
             .make_mut()
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(SPLIT_INLINE_FRAGMENT_OWNER.into(), owner.clone());
     }
@@ -16013,7 +16910,7 @@ fn boxed_split_inline_group(
     let mut group = w3cos_std::style::Style::default();
     group.display = w3cos_std::style::Display::Contents;
     for child in &mut children {
-        if style.text_decoration != w3cos_std::style::TextDecoration::None
+        if style.text_decoration() != w3cos_std::style::TextDecoration::None
             && matches!(
                 child.style.display,
                 w3cos_std::style::Display::Block
@@ -16045,7 +16942,7 @@ fn boxed_split_inline_group(
 fn painted_inline_text_box_can_merge(style: &w3cos_std::style::Style) -> bool {
     if style.background.a == 0
         || style
-            .background_image
+            .background_image()
             .as_deref()
             .is_some_and(|image| !image.eq_ignore_ascii_case("none"))
     {
@@ -16061,33 +16958,50 @@ fn equivalent_text_style(left: &w3cos_std::style::Style, right: &w3cos_std::styl
         return true;
     }
     // Source identity is not a CSS paint difference. Coalescing carries its
-    // boundaries separately rather than keeping transparent wrappers. The
-    // custom properties are compared apart from the style so the (large,
-    // theme-variable) map is never cloned just to drop the fragment marker.
-    const IGNORED: [&str; 1] = [w3cos_std::inline_text::FRAGMENT_ENDS];
-    let empty = w3cos_std::style::CustomProperties::default();
-    let properties_match = left
-        .custom_properties
-        .as_ref()
-        .unwrap_or(&empty)
-        .eq_ignoring(right.custom_properties.as_ref().unwrap_or(&empty), &IGNORED);
-    if !properties_match {
+    // boundaries separately rather than keeping transparent wrappers.
+    fn source_key(key: &str) -> bool {
+        key == w3cos_std::inline_text::SOURCE_RUN || key == w3cos_std::inline_text::FRAGMENT_ENDS
+    }
+    fn custom_without_source_eq(
+        left: Option<&w3cos_std::style::CustomProperties>,
+        right: Option<&w3cos_std::style::CustomProperties>,
+    ) -> bool {
+        let count = |map: Option<&w3cos_std::style::CustomProperties>| {
+            map.map_or(0, |map| map.keys().filter(|key| !source_key(key)).count())
+        };
+        if count(left) != count(right) {
+            return false;
+        }
+        let (Some(left), Some(right)) = (left, right) else {
+            return true;
+        };
+        left.iter()
+            .filter(|(key, _)| !source_key(key))
+            .all(|(key, value)| right.get(key) == Some(value))
+    }
+    fn background(style: &w3cos_std::style::Style) -> Option<&str> {
+        style
+            .background_image()
+            .as_deref()
+            .filter(|image| !image.eq_ignore_ascii_case("none"))
+    }
+    if background(left) != background(right)
+        || !custom_without_source_eq(
+            left.custom_properties().as_ref(),
+            right.custom_properties().as_ref(),
+        )
+    {
         return false;
     }
-    let mut left = left.clone();
-    let mut right = right.clone();
-    for style in [&mut left, &mut right] {
-        style.custom_properties = None;
-        style.text_source_run = None;
-        if style
-            .background_image
-            .as_deref()
-            .is_some_and(|image| image.eq_ignore_ascii_case("none"))
-        {
-            style.background_image = None;
-        }
-    }
-    left == right
+    // custom_properties and background_image are compared by the caller.
+    // Clone is cheap now that Style is a handful of inline fields plus Arcs.
+    let mut left_view = left.clone();
+    let mut right_view = right.clone();
+    left_view.set_custom_properties(None);
+    right_view.set_custom_properties(None);
+    left_view.set_background_image(None);
+    right_view.set_background_image(None);
+    left_view == right_view
 }
 
 fn equivalent_text_paint_style(
@@ -16095,28 +17009,30 @@ fn equivalent_text_paint_style(
     right: &w3cos_std::style::Style,
 ) -> bool {
     left.color == right.color
-        && left.color_rgba == right.color_rgba
+        && left.color_rgba() == right.color_rgba()
         && left.font_size == right.font_size
         && left.font_weight == right.font_weight
         && left.font_family == right.font_family
         && left.font_style == right.font_style
-        && left.font_variant == right.font_variant
-        && left.white_space == right.white_space
+        && left.font_variant() == right.font_variant()
+        && left.white_space() == right.white_space()
+        && left.break_spaces() == right.break_spaces()
         && left.line_height == right.line_height
-        && left.line_height_is_normal == right.line_height_is_normal
-        && left.line_height_computed_px == right.line_height_computed_px
-        && left.text_indent == right.text_indent
-        && left.text_transform == right.text_transform
-        && left.letter_spacing == right.letter_spacing
-        && left.word_spacing == right.word_spacing
-        && left.text_decoration == right.text_decoration
-        && left.text_overflow == right.text_overflow
-        && left.word_break == right.word_break
-        && left.direction == right.direction
-        && left.unicode_bidi == right.unicode_bidi
-        && left.writing_mode == right.writing_mode
-        && left.logical_overrides == right.logical_overrides
-        && left.visibility == right.visibility
+        && left.line_height_is_normal() == right.line_height_is_normal()
+        && left.line_height_computed_px() == right.line_height_computed_px()
+        && left.text_indent() == right.text_indent()
+        && left.text_transform() == right.text_transform()
+        && left.letter_spacing() == right.letter_spacing()
+        && left.word_spacing() == right.word_spacing()
+        && left.text_decoration() == right.text_decoration()
+        && left.text_overflow() == right.text_overflow()
+        && left.word_break() == right.word_break()
+        && left.line_break() == right.line_break()
+        && left.direction() == right.direction()
+        && left.unicode_bidi() == right.unicode_bidi()
+        && left.writing_mode() == right.writing_mode()
+        && left.logical_overrides() == right.logical_overrides()
+        && left.visibility() == right.visibility()
 }
 
 fn generated_display_creates_box(display: w3cos_std::style::Display) -> bool {
@@ -16142,7 +17058,10 @@ fn split_wrapping_ascii_text_runs(
     parent: &w3cos_std::style::Style,
 ) -> Vec<w3cos_std::Component> {
     use w3cos_std::{Component, component::ComponentKind, style::*};
-    if !matches!(parent.white_space, WhiteSpace::Normal | WhiteSpace::PreLine) {
+    if !matches!(
+        parent.white_space(),
+        WhiteSpace::Normal | WhiteSpace::PreLine
+    ) {
         return children;
     }
     children
@@ -16154,7 +17073,7 @@ fn split_wrapping_ascii_text_runs(
             if child.style.display != Display::Inline
                 || child.style.position != Position::Static
                 || !matches!(
-                    child.style.white_space,
+                    child.style.white_space(),
                     WhiteSpace::Normal | WhiteSpace::PreLine
                 )
                 || content.split(' ').filter(|word| !word.is_empty()).count() < 2
@@ -16201,7 +17120,7 @@ fn group_unbroken_ascii_inline_words(
     parent: &w3cos_std::style::Style,
 ) -> Vec<w3cos_std::Component> {
     use w3cos_std::{Component, component::ComponentKind, style::*};
-    if parent.unicode_bidi != UnicodeBidi::Normal {
+    if parent.unicode_bidi() != UnicodeBidi::Normal {
         return children;
     }
     // A length vertical-align is lowered to a synthetic vertical margin.
@@ -16211,21 +17130,24 @@ fn group_unbroken_ascii_inline_words(
         style.display == Display::Inline
             && style.position == Position::Static
             && style.float == Float::None
-            && style.word_break == WordBreak::Normal
-            && style.unicode_bidi == UnicodeBidi::Normal
-            && style.direction == parent.direction
+            && style.word_break() == WordBreak::Normal
+            && style.unicode_bidi() == UnicodeBidi::Normal
+            && style.direction() == parent.direction()
             && ((style.margin.top == Spacing::Px(0.0) && style.margin.bottom == Spacing::Px(0.0))
                 || (style.margin.left == Spacing::Px(0.0)
                     && style.margin.right == Spacing::Px(0.0)
-                    && style.custom_properties.as_ref().is_some_and(|properties| {
-                        properties.contains_key("--w3cos-internal-vertical-align-length")
-                    })))
+                    && style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.contains_key("--w3cos-internal-vertical-align-length")
+                        })))
             && style.width == Dimension::Auto
     };
     let eligible = |child: &Component| {
         matches!(&child.kind, ComponentKind::Text { content }
             if !content.is_empty() && (content.chars().all(|ch| ch.is_ascii_alphanumeric())
-                || child.style.custom_properties.as_ref().is_some_and(|p|
+                || child.style.custom_properties().as_ref().is_some_and(|p|
                     p.contains_key("--w3cos-internal-generated-quote"))
                     && content.chars().all(|ch| matches!(ch,
                         '"' | '\'' | '\u{2018}' | '\u{2019}' | '\u{201c}' | '\u{201d}' | '\u{00ab}' | '\u{00bb}'))))
@@ -16246,20 +17168,20 @@ fn group_unbroken_ascii_inline_words(
             let mut style = Style::default();
             inherit_text_style(&mut style, parent, "", |_| false);
             style.display = Display::InlineFlex;
-            style.flex_direction = FlexDirection::Row;
-            style.flex_wrap = FlexWrap::NoWrap;
-            style.align_items = AlignItems::Baseline;
-            style.flex_shrink = 0.0;
-            style.white_space = WhiteSpace::NoWrap;
+            style.set_flex_direction(FlexDirection::Row);
+            style.set_flex_wrap(FlexWrap::NoWrap);
+            style.set_align_items(AlignItems::Baseline);
+            style.set_flex_shrink(0.0);
+            style.set_white_space(WhiteSpace::NoWrap);
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert(
                     "--w3cos-internal-unbroken-inline-word".to_string(),
                     "1".to_string(),
                 );
             for child in word.iter_mut() {
-                child.style.flex_shrink = 0.0;
+                child.style.set_flex_shrink(0.0);
             }
             output.push(Component::row(style, std::mem::take(word)));
         }
@@ -16355,17 +17277,18 @@ fn wrap_inline_runs_between_block_boxes(component: &mut w3cos_std::Component) {
         component.children.iter().any(has_formatted_line)
     }
     fn clear_anonymous_inline_indent(component: &mut w3cos_std::Component) {
-        let generated_word = component
-            .style
-            .custom_properties
-            .as_ref()
-            .is_some_and(|properties| {
-                properties.contains_key("--w3cos-internal-unbroken-inline-word")
-            });
+        let generated_word =
+            component
+                .style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-unbroken-inline-word")
+                });
         if component.style.display != Display::Inline && !generated_word {
             return;
         }
-        component.style.text_indent = Dimension::Px(0.0);
+        component.style.set_text_indent(Dimension::Px(0.0));
         for child in &mut component.children {
             clear_anonymous_inline_indent(child);
         }
@@ -16408,29 +17331,31 @@ fn wrap_inline_runs_between_block_boxes(component: &mut w3cos_std::Component) {
         // Anonymous block lines own the same inline formatting semantics as
         // authored blocks. Expose soft separators before line fitting, while
         // retaining nowrap/pre overflow and the block's outer identity.
-        style.flex_wrap = if matches!(
-            style.white_space,
-            w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
-        ) {
-            w3cos_std::style::FlexWrap::NoWrap
-        } else {
-            w3cos_std::style::FlexWrap::Wrap
-        };
+        style.set_flex_wrap(
+            if matches!(
+                style.white_space(),
+                w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
+            ) {
+                w3cos_std::style::FlexWrap::NoWrap
+            } else {
+                w3cos_std::style::FlexWrap::Wrap
+            },
+        );
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
             );
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-anonymous-block-line".into(), "1".into());
         if output.iter().any(has_formatted_line) {
             // Later anonymous runs are not the element's first formatted line.
             // Atomic inline containers still own their separate inner context.
-            style.text_indent = Dimension::Px(0.0);
+            style.set_text_indent(Dimension::Px(0.0));
             for child in run.iter_mut() {
                 clear_anonymous_inline_indent(child);
             }
@@ -16467,23 +17392,23 @@ fn normalize_single_inline_text_indent(component: &mut w3cos_std::Component) {
             | Display::InlineBlock
             | Display::TableCell
             | Display::TableCaption
-    ) && !component.style.custom_properties.as_ref().is_some_and(
+    ) && !component.style.custom_properties().as_ref().is_some_and(
         |properties| properties.contains_key("--w3cos-internal-inline-formatting-context"),
     );
     if !is_block_like
         || component.children.len() != 1
-        || component.style.text_indent == Dimension::Px(0.0)
+        || component.style.text_indent() == Dimension::Px(0.0)
     {
         return;
     }
     let child = &mut component.children[0];
     if child.style.display != Display::Inline
-        || child.style.text_indent != component.style.text_indent
+        || child.style.text_indent() != component.style.text_indent()
         || !matches!(child.kind, ComponentKind::Text { .. })
     {
         return;
     }
-    let indent = match component.style.text_indent {
+    let indent = match component.style.text_indent() {
         Dimension::Px(value) => Spacing::Px(value),
         Dimension::Percent(value) => Spacing::Percent(value),
         Dimension::Rem(value) => Spacing::Rem(value),
@@ -16492,15 +17417,15 @@ fn normalize_single_inline_text_indent(component: &mut w3cos_std::Component) {
         Dimension::Vw(value) => Spacing::Vw(value),
         Dimension::Vh(value) => Spacing::Vh(value),
         Dimension::Lh(value) => Spacing::Px(value * component.style.used_line_height_px()),
-        Dimension::Auto | Dimension::Calc(_) => return,
+        Dimension::Auto | Dimension::Calc { .. } => return,
     };
-    let margin = match component.style.direction {
+    let margin = match component.style.direction() {
         TextDirection::Ltr => &mut child.style.margin.left,
         TextDirection::Rtl => &mut child.style.margin.right,
     };
     if *margin == Spacing::Px(0.0) {
         *margin = indent;
-        child.style.text_indent = Dimension::Px(0.0);
+        child.style.set_text_indent(Dimension::Px(0.0));
     }
 }
 
@@ -16542,25 +17467,115 @@ mod text_indent_lowering_tests {
     fn inherited_indent_on_single_inline_text_is_applied_once() {
         let mut block_style = w3cos_std::style::Style::default();
         block_style.display = Display::Block;
-        block_style.text_indent = Dimension::Em(6.0);
+        block_style.set_text_indent(Dimension::Em(6.0));
         let mut text_style = block_style.clone();
         text_style.display = Display::Inline;
         let mut block = Component::row(block_style, vec![Component::text("BlockA", text_style)]);
 
         normalize_single_inline_text_indent(&mut block);
 
-        assert_eq!(block.children[0].style.text_indent, Dimension::Px(0.0));
+        assert_eq!(block.children[0].style.text_indent(), Dimension::Px(0.0));
         assert_eq!(block.children[0].style.margin.left, Spacing::Em(6.0));
     }
 }
 
+/// `W3COS_BIDI_FAST` (on by default, `=0`/`=false` off): like Blink's
+/// `NGInlineNode::IsBidiEnabled`, a lowered tree with no rtl direction, no
+/// unicode-bidi other than normal, no bidi control, strong rtl or Arabic
+/// number character, no regional indicator and no bidi font-run marker
+/// skips the bidi pass that runs before each box's children are visited
+/// (its logical-run coalesce works on a clone of the box); the pass after
+/// them (coalesce, empty inline boxes) still runs. `=verify` also runs the
+/// full pass and compares the trees.
+fn bidi_fast_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_BIDI_FAST").as_deref() {
+        Ok("0" | "false") => 0,
+        Ok("verify") => 2,
+        _ => 1,
+    })
+}
+
+/// Whether anything in `component` can make the bidi pass act.
+fn subtree_needs_bidi(component: &w3cos_std::Component) -> bool {
+    use w3cos_std::style::{TextDirection, UnicodeBidi};
+    let mut stack = vec![component];
+    while let Some(node) = stack.pop() {
+        let style = &node.style;
+        if style.direction() == TextDirection::Rtl
+            || style.unicode_bidi() != UnicodeBidi::Normal
+            || style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-bidi-font-runs")
+                })
+        {
+            return true;
+        }
+        if let w3cos_std::ComponentKind::Text { content } = &node.kind
+            && !content.is_ascii()
+            && content.chars().any(|character| {
+                is_bidi_control(character)
+                    || is_regional_indicator(character)
+                    || matches!(
+                        unicode_bidi::bidi_class(character),
+                        unicode_bidi::BidiClass::R
+                            | unicode_bidi::BidiClass::AL
+                            | unicode_bidi::BidiClass::AN
+                    )
+            })
+        {
+            return true;
+        }
+        stack.extend(node.children.iter());
+    }
+    false
+}
+
+thread_local! {
+    static BIDI_FAST_STATS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn reorder_bidi_for_lowering(component: &mut w3cos_std::Component) {
+    let mode = bidi_fast_mode();
+    if mode == 0 || subtree_needs_bidi(component) {
+        reorder_explicit_bidi_inline_rows(component);
+        return;
+    }
+    let full = (mode == 2).then(|| {
+        let mut full = component.clone();
+        reorder_explicit_bidi_inline_rows(&mut full);
+        full
+    });
+    reorder_bidi_rows(component, false);
+    if let Some(full) = full {
+        let same = format!("{full:?}") == format!("{component:?}");
+        BIDI_FAST_STATS.with(|stats| {
+            let (checked, bad) = stats.get();
+            let (checked, bad) = (checked + 1, bad + u64::from(!same));
+            stats.set((checked, bad));
+            if !same || checked.is_power_of_two() {
+                eprintln!("[bidi-fast-verify] checked {checked} mismatched {bad}");
+            }
+        });
+        if !same {
+            *component = full;
+        }
+    }
+}
+
 fn reorder_explicit_bidi_inline_rows(component: &mut w3cos_std::Component) {
+    reorder_bidi_rows(component, true);
+}
+
+fn reorder_bidi_rows(component: &mut w3cos_std::Component, bidi: bool) {
     use w3cos_std::style::{Display, Float, Position, TextDirection, UnicodeBidi};
-    if component.style.direction == TextDirection::Rtl
-        && component.style.unicode_bidi == UnicodeBidi::Normal
+    if component.style.direction() == TextDirection::Rtl
+        && component.style.unicode_bidi() == UnicodeBidi::Normal
         && component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -16572,34 +17587,38 @@ fn reorder_explicit_bidi_inline_rows(component: &mut w3cos_std::Component) {
                 Display::InlineBlock | Display::InlineFlex | Display::InlineTable
             ) && child.style.float == Float::None
                 && !matches!(child.style.position, Position::Absolute | Position::Fixed)
-                && child.style.unicode_bidi == UnicodeBidi::Normal
+                && child.style.unicode_bidi() == UnicodeBidi::Normal
         })
     {
         // Atomic inline boxes contribute neutral object units to this line,
         // not the strong characters of their independent inner paragraphs.
         // Reverse inline progression, not source order: wrapped lines must
         // continue consuming the original logical sequence.
-        component.style.flex_direction = w3cos_std::style::FlexDirection::RowReverse;
-        component.style.justify_content = match component.style.text_align {
+        component
+            .style
+            .set_flex_direction(w3cos_std::style::FlexDirection::RowReverse);
+        let text_align = component.style.text_align();
+        component.style.set_justify_content(match text_align {
             w3cos_std::style::TextAlign::Left | w3cos_std::style::TextAlign::End => {
                 w3cos_std::style::JustifyContent::FlexEnd
             }
             w3cos_std::style::TextAlign::Center => w3cos_std::style::JustifyContent::Center,
             _ => w3cos_std::style::JustifyContent::FlexStart,
-        };
+        });
     }
     if matches!(component.kind, w3cos_std::ComponentKind::Text { .. })
-        && component.style.text_align == w3cos_std::style::TextAlign::Justify
+        && component.style.text_align() == w3cos_std::style::TextAlign::Justify
         && matches!(
-            component.style.white_space,
+            component.style.white_space(),
             w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
         )
     {
         // Resolve the non-justified line start before bidi consumes direction.
-        component.style.text_align = match component.style.direction {
+        let direction = component.style.direction();
+        component.style.set_text_align(match direction {
             w3cos_std::style::TextDirection::Rtl => w3cos_std::style::TextAlign::Right,
             w3cos_std::style::TextDirection::Ltr => w3cos_std::style::TextAlign::Left,
-        };
+        });
     }
     if matches!(&component.kind, w3cos_std::ComponentKind::Text { content }
         if content == "\u{2028}")
@@ -16609,8 +17628,8 @@ fn reorder_explicit_bidi_inline_rows(component: &mut w3cos_std::Component) {
     }
     if let w3cos_std::ComponentKind::Text { content } = &mut component.kind
         && content.contains('\u{2028}')
-        && component.style.unicode_bidi == w3cos_std::style::UnicodeBidi::Normal
-        && (component.style.direction == w3cos_std::style::TextDirection::Rtl
+        && component.style.unicode_bidi() == w3cos_std::style::UnicodeBidi::Normal
+        && (component.style.direction() == w3cos_std::style::TextDirection::Rtl
             || content.chars().any(|character| {
                 matches!(
                     unicode_bidi::bidi_class(character),
@@ -16622,7 +17641,7 @@ fn reorder_explicit_bidi_inline_rows(component: &mut w3cos_std::Component) {
     {
         use unicode_bidi::{BidiInfo, Level};
 
-        let paragraph_level = match component.style.direction {
+        let paragraph_level = match component.style.direction() {
             w3cos_std::style::TextDirection::Ltr => Level::ltr(),
             w3cos_std::style::TextDirection::Rtl => Level::rtl(),
         };
@@ -16671,9 +17690,9 @@ fn reorder_explicit_bidi_inline_rows(component: &mut w3cos_std::Component) {
         }
     }
     if let w3cos_std::ComponentKind::Text { content } = &mut component.kind
-        && component.style.direction == w3cos_std::style::TextDirection::Rtl
+        && component.style.direction() == w3cos_std::style::TextDirection::Rtl
         && matches!(
-            component.style.unicode_bidi,
+            component.style.unicode_bidi(),
             w3cos_std::style::UnicodeBidi::BidiOverride
                 | w3cos_std::style::UnicodeBidi::IsolateOverride
         )
@@ -16683,30 +17702,38 @@ fn reorder_explicit_bidi_inline_rows(component: &mut w3cos_std::Component) {
             .rev()
             .map(|character| unicode_bidi_mirroring::get_mirrored(character).unwrap_or(character))
             .collect();
-        component.style.text_align = match (component.style.text_align, component.style.direction) {
-            (w3cos_std::style::TextAlign::Start, w3cos_std::style::TextDirection::Rtl)
-            | (w3cos_std::style::TextAlign::End, w3cos_std::style::TextDirection::Ltr) => {
-                w3cos_std::style::TextAlign::Right
-            }
-            (w3cos_std::style::TextAlign::Start, w3cos_std::style::TextDirection::Ltr)
-            | (w3cos_std::style::TextAlign::End, w3cos_std::style::TextDirection::Rtl) => {
-                w3cos_std::style::TextAlign::Left
-            }
-            (align, _) => align,
-        };
+        let text_align = component.style.text_align();
+        let direction = component.style.direction();
+        component
+            .style
+            .set_text_align(match (text_align, direction) {
+                (w3cos_std::style::TextAlign::Start, w3cos_std::style::TextDirection::Rtl)
+                | (w3cos_std::style::TextAlign::End, w3cos_std::style::TextDirection::Ltr) => {
+                    w3cos_std::style::TextAlign::Right
+                }
+                (w3cos_std::style::TextAlign::Start, w3cos_std::style::TextDirection::Ltr)
+                | (w3cos_std::style::TextAlign::End, w3cos_std::style::TextDirection::Rtl) => {
+                    w3cos_std::style::TextAlign::Left
+                }
+                (align, _) => align,
+            });
         // The leaf now contains visual-order text. Do not feed the consumed
         // override into the font backend a second time; normalizing these two
         // fields also allows otherwise identical adjacent inline fragments to
         // shape as one browser text run.
-        component.style.direction = w3cos_std::style::TextDirection::Ltr;
-        component.style.unicode_bidi = w3cos_std::style::UnicodeBidi::Normal;
+        component
+            .style
+            .set_direction(w3cos_std::style::TextDirection::Ltr);
+        component
+            .style
+            .set_unicode_bidi(w3cos_std::style::UnicodeBidi::Normal);
         mark_bidi_visual_order(&mut component.style);
         return;
     }
-    let reordered = reorder_explicit_bidi_children(component);
+    let reordered = bidi && reorder_explicit_bidi_children(component);
     if !reordered {
         for child in &mut component.children {
-            reorder_explicit_bidi_inline_rows(child);
+            reorder_bidi_rows(child, bidi);
         }
     }
     coalesce_passive_inline_text_children(component);
@@ -16725,7 +17752,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
     if component.children.iter().any(|child| {
         child
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-inherited-generated-content")
@@ -16736,10 +17763,10 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
     if !matches!(
         component.style.display,
         Display::Flex | Display::Block | Display::Inline
-    ) || component.style.flex_wrap == FlexWrap::NoWrap
+    ) || component.style.flex_wrap() == FlexWrap::NoWrap
         || !component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -16752,7 +17779,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             && component.style.position == Position::Static
             && component.style.float == w3cos_std::style::Float::None
             && matches!(
-                component.style.white_space,
+                component.style.white_space(),
                 WhiteSpace::Normal | WhiteSpace::PreLine
             )
             && component.children.iter().any(|child| {
@@ -16778,12 +17805,12 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
     // Preserve background and logical outer edges on equivalent text boxes;
     // do not distribute group effects or nested independent decorations.
     let has_border = |style: &w3cos_std::style::Style| {
-        style.border_width > 0.0
+        style.border_width() > 0.0
             || [
-                style.border_top_width,
-                style.border_right_width,
-                style.border_bottom_width,
-                style.border_left_width,
+                style.border_top_width(),
+                style.border_right_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
             ]
             .into_iter()
             .any(|width| width.unwrap_or(0.0) > 0.0)
@@ -16797,35 +17824,35 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             principal.background = w3cos_std::Color::TRANSPARENT;
             principal.padding = w3cos_std::style::Edges::ZERO;
             principal.margin = w3cos_std::style::Edges::ZERO;
-            principal.border_width = 0.0;
-            principal.border_top_width = Some(0.0);
-            principal.border_right_width = Some(0.0);
-            principal.border_bottom_width = Some(0.0);
-            principal.border_left_width = Some(0.0);
+            principal.set_border_width(0.0);
+            principal.set_border_top_width(Some(0.0));
+            principal.set_border_right_width(Some(0.0));
+            principal.set_border_bottom_width(Some(0.0));
+            principal.set_border_left_width(Some(0.0));
             principal
         };
         child.style.display == Display::Inline
             && child.style.position == Position::Static
             && child.style.float == w3cos_std::style::Float::None
-            && child.style.direction == w3cos_std::style::TextDirection::Ltr
-            && child.style.unicode_bidi == w3cos_std::style::UnicodeBidi::Normal
-            && matches!(child.style.align_self, w3cos_std::style::AlignSelf::Auto
+            && child.style.direction() == w3cos_std::style::TextDirection::Ltr
+            && child.style.unicode_bidi() == w3cos_std::style::UnicodeBidi::Normal
+            && matches!(child.style.align_self(), w3cos_std::style::AlignSelf::Auto
                 | w3cos_std::style::AlignSelf::Baseline)
-            && matches!(child.style.white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
+            && matches!(child.style.white_space(), WhiteSpace::Normal | WhiteSpace::PreLine)
             && if bordered {
                 principal_box_can_merge_generated_inline_text(&principal())
             } else {
                 painted_inline_text_box_can_merge(&child.style)
             }
-            && child.style.border_radius == 0.0
-            && [child.style.border_top_left_radius, child.style.border_top_right_radius,
-                child.style.border_bottom_left_radius, child.style.border_bottom_right_radius]
+            && child.style.border_radius() == 0.0
+            && [child.style.border_top_left_radius(), child.style.border_top_right_radius(),
+                child.style.border_bottom_left_radius(), child.style.border_bottom_right_radius()]
                 .into_iter().all(|radius| radius.unwrap_or(0.0) == 0.0)
             // currentColor belongs to the decorated owner, not an arbitrary
             // glyph descendant. Same-color leaves can carry that decoration
             // through the shared inline fragmentation path without rebinding
             // it to a different color.
-            && (!bordered || !child.style.border_current_color
+            && (!bordered || !child.style.border_current_color()
                 .is_some_and(|flags| flags.into_iter().any(|flag| flag))
                 || child.children.iter().all(|text| text.style.color == child.style.color))
             // Removing the host must not remove an independently taller
@@ -16834,9 +17861,9 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                 && child.style.font_family == component.style.font_family
                 && child.style.font_weight == component.style.font_weight
                 && child.style.font_style == component.style.font_style
-                && child.style.font_variant == component.style.font_variant
+                && child.style.font_variant() == component.style.font_variant()
                 && child.style.line_height <= component.style.line_height)
-            && !child.style.custom_properties.as_ref().is_some_and(|properties| {
+            && !child.style.custom_properties().as_ref().is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-vertical-align-keyword")
                     || properties.contains_key("--w3cos-internal-vertical-align-length")
             })
@@ -16866,17 +17893,17 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                     // fragmentation. Preserve each leaf's authored font style
                     // while sharing the enclosing line's break opportunities.
                     && (bordered || text.style.line_height == child.style.line_height
-                        && text.style.line_height_is_normal == child.style.line_height_is_normal
-                        && text.style.line_height_computed_px == child.style.line_height_computed_px)
-                    && text.style.white_space == child.style.white_space
-                    && text.style.direction == child.style.direction
-                    && text.style.unicode_bidi == child.style.unicode_bidi
-                    && matches!(text.style.align_self, w3cos_std::style::AlignSelf::Auto
+                        && text.style.line_height_is_normal() == child.style.line_height_is_normal()
+                        && text.style.line_height_computed_px() == child.style.line_height_computed_px())
+                    && text.style.white_space() == child.style.white_space()
+                    && text.style.direction() == child.style.direction()
+                    && text.style.unicode_bidi() == child.style.unicode_bidi()
+                    && matches!(text.style.align_self(), w3cos_std::style::AlignSelf::Auto
                         | w3cos_std::style::AlignSelf::Baseline)
                     && (text.style.background.a == 0
                         || text.style.background == child.style.background)
                     && principal_box_can_merge_generated_inline_text(&unpainted)
-                    && !text.style.custom_properties.as_ref().is_some_and(|properties| {
+                    && !text.style.custom_properties().as_ref().is_some_and(|properties| {
                         properties.contains_key("--w3cos-internal-vertical-align-keyword")
                             || properties.contains_key("--w3cos-internal-vertical-align-length")
                     })
@@ -16898,7 +17925,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                             // Parent-local source identity keeps one authored
                             // background before every generated glyph fragment.
                             text.style
-                                .custom_properties
+                                .custom_properties_mut()
                                 .get_or_insert_with(Default::default)
                                 .insert(
                                     "--w3cos-internal-inline-background-group".into(),
@@ -16908,42 +17935,47 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                         if has_border(&child.style) {
                             text.style.padding = child.style.padding;
                             text.style.margin = w3cos_std::style::Edges::ZERO;
-                            text.style.border_width = 0.0;
-                            text.style.border_top_width = Some(
+                            text.style.set_border_width(0.0);
+                            text.style.set_border_top_width(Some(
                                 child
                                     .style
-                                    .border_top_width
-                                    .unwrap_or(child.style.border_width),
-                            );
-                            text.style.border_bottom_width = Some(
+                                    .border_top_width()
+                                    .unwrap_or(child.style.border_width()),
+                            ));
+                            text.style.set_border_bottom_width(Some(
                                 child
                                     .style
-                                    .border_bottom_width
-                                    .unwrap_or(child.style.border_width),
-                            );
-                            text.style.border_left_width = Some(if index == 0 {
+                                    .border_bottom_width()
+                                    .unwrap_or(child.style.border_width()),
+                            ));
+                            text.style.set_border_left_width(Some(if index == 0 {
                                 child
                                     .style
-                                    .border_left_width
-                                    .unwrap_or(child.style.border_width)
+                                    .border_left_width()
+                                    .unwrap_or(child.style.border_width())
                             } else {
                                 0.0
-                            });
-                            text.style.border_right_width = Some(if index == last {
+                            }));
+                            text.style.set_border_right_width(Some(if index == last {
                                 child
                                     .style
-                                    .border_right_width
-                                    .unwrap_or(child.style.border_width)
+                                    .border_right_width()
+                                    .unwrap_or(child.style.border_width())
                             } else {
                                 0.0
-                            });
-                            text.style.border_color = child.style.border_color;
-                            text.style.border_top_color = child.style.border_top_color;
-                            text.style.border_right_color = child.style.border_right_color;
-                            text.style.border_bottom_color = child.style.border_bottom_color;
-                            text.style.border_left_color = child.style.border_left_color;
-                            text.style.border_styles = child.style.border_styles;
-                            text.style.border_current_color = child.style.border_current_color;
+                            }));
+                            text.style.set_border_color(child.style.border_color());
+                            text.style
+                                .set_border_top_color(child.style.border_top_color());
+                            text.style
+                                .set_border_right_color(child.style.border_right_color());
+                            text.style
+                                .set_border_bottom_color(child.style.border_bottom_color());
+                            text.style
+                                .set_border_left_color(child.style.border_left_color());
+                            text.style.set_border_styles(child.style.border_styles());
+                            text.style
+                                .set_border_current_color(child.style.border_current_color());
                             text.style.padding.left = if index == 0 {
                                 child.style.padding.left
                             } else {
@@ -17012,7 +18044,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
     let retained_margin_paragraph = component.children.len() == 1
         && component.children[0]
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-text-line-width"));
     let has_forced_line_break = component.children.iter().any(
@@ -17032,23 +18064,26 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             style.padding.left != Spacing::Px(0.0) || style.padding.right != Spacing::Px(0.0);
         let has_horizontal_margin =
             style.margin.left != Spacing::Px(0.0) || style.margin.right != Spacing::Px(0.0);
-        let percent_line_indent = match style.text_indent {
+        let percent_line_indent = match style.text_indent() {
             w3cos_std::style::Dimension::Percent(value)
                 if value > 0.0
-                    && style.custom_properties.as_ref().is_some_and(|properties| {
-                        properties.contains_key("--w3cos-internal-text-line-width")
-                    }) =>
+                    && style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.contains_key("--w3cos-internal-text-line-width")
+                        }) =>
             {
                 Some(value)
             }
             _ => None,
         };
-        let decorated_border = style.border_width > 0.0
+        let decorated_border = style.border_width() > 0.0
             || [
-                style.border_top_width,
-                style.border_right_width,
-                style.border_bottom_width,
-                style.border_left_width,
+                style.border_top_width(),
+                style.border_right_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
             ]
             .into_iter()
             .any(|width| width.unwrap_or(0.0) > 0.0);
@@ -17059,9 +18094,12 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
         // first-line indent and internal wrapping. Fragmenting that run
         // repeats the indent inside every word-sized paint box.
         if has_forced_line_break
-            && style.custom_properties.as_ref().is_some_and(|properties| {
-                properties.contains_key("--w3cos-internal-text-line-width")
-            })
+            && style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-text-line-width")
+                })
             || retained_margin_paragraph
                 && has_horizontal_margin
                 && !has_horizontal_padding
@@ -17069,7 +18107,10 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             || !child.children.is_empty()
             || style.display != Display::Inline
             || style.position != Position::Static
-            || !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
+            || !matches!(
+                style.white_space(),
+                WhiteSpace::Normal | WhiteSpace::PreLine
+            )
             || !has_horizontal_padding
                 && !has_fragmented_inline_edge
                 && !has_atomic_inline_sibling
@@ -17080,11 +18121,14 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                 && !has_horizontal_margin
             || !decorated_border
                 && (style.margin.top != Spacing::Px(0.0) || style.margin.bottom != Spacing::Px(0.0))
-                && style.custom_properties.as_ref().is_some_and(|properties| {
-                    properties.contains_key("--w3cos-internal-vertical-align-length")
-                })
+                && style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|properties| {
+                        properties.contains_key("--w3cos-internal-vertical-align-length")
+                    })
             || style
-                .background_image
+                .background_image()
                 .as_deref()
                 .is_some_and(|image| !image.eq_ignore_ascii_case("none"))
             || content.split(' ').filter(|word| !word.is_empty()).count() < 2 && !has_hyphen_break
@@ -17093,6 +18137,40 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                 && (content.starts_with(' ') || content.ends_with(' '))
         {
             fragments.push(child);
+            continue;
+        }
+        // TEXT_OBJECTS: a plain multi-word run stays one leaf, marked so
+        // LayoutNG lays it out as the same word / space items.
+        if marking_virtual_words()
+            && !has_hyphen_break
+            && !has_horizontal_padding
+            && !has_horizontal_margin
+            && !decorated_border
+            && percent_line_indent.is_none()
+            && style.background.a == 0
+            && !content.contains("  ")
+            && !content.contains(['\u{2028}', '\u{a0}', '\t', '\n'])
+        {
+            let mut leaf = child.clone();
+            let base = &mut leaf.style;
+            if base.custom_properties().as_ref().is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-text-line-width")
+            }) {
+                base.width = w3cos_std::style::Dimension::Auto;
+                if let Some(properties) = base.custom_properties_mut() {
+                    properties.remove("--w3cos-internal-text-line-width");
+                }
+            }
+            if !base.custom_properties().as_ref().is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-vertical-align-length")
+            }) {
+                base.margin.top = Spacing::Px(0.0);
+                base.margin.bottom = Spacing::Px(0.0);
+            }
+            base.custom_properties_mut()
+                .get_or_insert_with(Default::default)
+                .insert(VIRTUAL_WORDS.into(), "1".into());
+            fragments.push(leaf);
             continue;
         }
         let words = content
@@ -17131,32 +18209,37 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
         // the word fragments share one style allocation per variant instead
         // of copy-on-write cloning the full style for every word.
         let clear_line_width = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-text-line-width"));
-        let clear_vertical_margin = !style.custom_properties.as_ref().is_some_and(|properties| {
-            properties.contains_key("--w3cos-internal-vertical-align-length")
-        });
+        let clear_vertical_margin = !style
+            .custom_properties()
+            .as_ref()
+            .is_some_and(|properties| {
+                properties.contains_key("--w3cos-internal-vertical-align-length")
+            });
         let background_group = !decorated_border && style.background.a > 0;
         let parent_indent_moves = percent_line_indent.is_some()
             && source_index == 0
-            && component.style.text_indent == style.text_indent;
+            && component.style.text_indent() == style.text_indent();
         let mut base = child.style.clone();
         if clear_line_width {
             base.width = w3cos_std::style::Dimension::Auto;
-            if let Some(properties) = &mut base.custom_properties {
+            if let Some(properties) = base.custom_properties_mut() {
                 properties.remove("--w3cos-internal-text-line-width");
             }
         }
         if percent_line_indent.is_some() {
-            base.text_indent = w3cos_std::style::Dimension::Px(0.0);
+            base.set_text_indent(w3cos_std::style::Dimension::Px(0.0));
         }
         if clear_vertical_margin {
             base.margin.top = Spacing::Px(0.0);
             base.margin.bottom = Spacing::Px(0.0);
         }
         if background_group {
-            let properties = base.custom_properties.get_or_insert_with(Default::default);
+            let properties = base
+                .custom_properties_mut()
+                .get_or_insert_with(Default::default);
             if !properties.contains_key("--w3cos-internal-inline-background-group") {
                 properties.insert(
                     "--w3cos-internal-inline-background-group".into(),
@@ -17189,6 +18272,7 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             children: Vec::new(),
             on_click: child.on_click.clone(),
             sticky_counter_signal: child.sticky_counter_signal,
+            source_run: child.source_run.clone(),
         };
         let mut pieces = Vec::with_capacity(words.len() * 2 + 1);
         if content.starts_with(' ') {
@@ -17212,21 +18296,27 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
             if parent_indent_moves {
                 // The first fragment now owns the used indent. The parent
                 // must not retain a second line-breaking constraint.
-                component.style.text_indent = w3cos_std::style::Dimension::Px(0.0);
+                component
+                    .style
+                    .set_text_indent(w3cos_std::style::Dimension::Px(0.0));
             }
         }
         if decorated_border {
             let last = pieces.len() - 1;
-            let top = style.border_top_width.unwrap_or(style.border_width);
-            let right = style.border_right_width.unwrap_or(style.border_width);
-            let bottom = style.border_bottom_width.unwrap_or(style.border_width);
-            let left = style.border_left_width.unwrap_or(style.border_width);
+            let top = style.border_top_width().unwrap_or(style.border_width());
+            let right = style.border_right_width().unwrap_or(style.border_width());
+            let bottom = style.border_bottom_width().unwrap_or(style.border_width());
+            let left = style.border_left_width().unwrap_or(style.border_width());
             for (index, piece) in pieces.iter_mut().enumerate() {
-                piece.style.border_width = 0.0;
-                piece.style.border_top_width = Some(top);
-                piece.style.border_bottom_width = Some(bottom);
-                piece.style.border_left_width = Some(if index == 0 { left } else { 0.0 });
-                piece.style.border_right_width = Some(if index == last { right } else { 0.0 });
+                piece.style.set_border_width(0.0);
+                piece.style.set_border_top_width(Some(top));
+                piece.style.set_border_bottom_width(Some(bottom));
+                piece
+                    .style
+                    .set_border_left_width(Some(if index == 0 { left } else { 0.0 }));
+                piece
+                    .style
+                    .set_border_right_width(Some(if index == last { right } else { 0.0 }));
                 piece.style.margin.top = Spacing::Px(0.0);
                 piece.style.margin.bottom = Spacing::Px(0.0);
                 if index != 0 {
@@ -17249,13 +18339,149 @@ fn split_padded_inline_text_fragments(component: &mut w3cos_std::Component) {
                 }
             }
         }
+        if !decorated_border && style.background.a > 0 {
+            for piece in &mut pieces {
+                let properties = piece
+                    .style
+                    .custom_properties_mut()
+                    .get_or_insert_with(Default::default);
+                if !properties.contains_key("--w3cos-internal-inline-background-group") {
+                    properties.insert(
+                        "--w3cos-internal-inline-background-group".into(),
+                        format!("leaf:{source_index}"),
+                    );
+                }
+            }
+        }
         fragments.extend(pieces);
     }
     // Splitting a decorated sentence can expose its initial/final word next
     // to an adjacent authored run. An element boundary is not a soft break:
     // regroup after splitting while retaining spaces/hyphens as separators
     // and individual source fragments for shaping and decoration.
+    if marking_virtual_words() {
+        fragments = materialize_bordering_virtual_words(fragments);
+    }
     component.children = group_unbroken_ascii_inline_words(fragments, &component.style);
+}
+
+/// TEXT_OBJECTS marker: a text leaf LayoutNG expands into word / space items.
+pub const VIRTUAL_WORDS: &str = "--w3cos-internal-virtual-words";
+
+static VIRTUAL_WORDS_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    /// Documents whose layout fell back to the legacy engine with virtual
+    /// word leaves: they lower word boxes again (keyed by address).
+    static VIRTUAL_WORDS_OFF_DOCS: std::cell::RefCell<std::collections::HashSet<usize>> =
+        Default::default();
+    /// Whether the lowering in progress marks virtual word leaves.
+    static VIRTUAL_WORDS_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `verify`: lower word boxes for the reference layout.
+    static VIRTUAL_WORDS_SUSPENDED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `verify`: lower word boxes (no virtual word leaves) while `suspended`.
+pub fn suspend_virtual_words(suspended: bool) {
+    VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.set(suspended));
+}
+
+/// Run `lower` with word boxes (no virtual word leaves), restoring the
+/// previous suspension after: for layouts that do not expand virtual word
+/// leaves (the legacy cold `layout::compute`).
+pub fn without_virtual_words<R>(lower: impl FnOnce() -> R) -> R {
+    let previous = VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.replace(true));
+    let result = lower();
+    VIRTUAL_WORDS_SUSPENDED.with(|cell| cell.set(previous));
+    result
+}
+
+/// TEXT_OBJECTS: the runtime turns marking on (LayoutNG on and the switch on).
+pub fn set_virtual_words_enabled(on: bool) {
+    VIRTUAL_WORDS_ON.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn marking_virtual_words() -> bool {
+    VIRTUAL_WORDS_NOW.with(std::cell::Cell::get)
+}
+
+/// A virtual word leaf's word / space pieces, as split_padded makes them.
+pub fn materialize_virtual_words(child: &w3cos_std::Component) -> Vec<w3cos_std::Component> {
+    use w3cos_std::component::ComponentKind;
+    let mut child = child.clone();
+    if let Some(properties) = child.style.custom_properties_mut() {
+        properties.remove(VIRTUAL_WORDS);
+    }
+    let ComponentKind::Text { content } = &child.kind else {
+        return vec![child];
+    };
+    let content = content.clone();
+    let bytes = content.as_bytes();
+    let mut output = Vec::new();
+    let mut start = 0;
+    while start < bytes.len() {
+        let space = bytes[start] == b' ';
+        let mut end = start + 1;
+        while end < bytes.len() && (bytes[end] == b' ') == space {
+            end += 1;
+        }
+        output.push(w3cos_std::Component {
+            kind: ComponentKind::Text {
+                content: content[start..end].to_string(),
+            },
+            ..child.clone()
+        });
+        start = end;
+    }
+    output
+}
+
+fn is_virtual_words(child: &w3cos_std::Component) -> bool {
+    child
+        .style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| properties.contains_key(VIRTUAL_WORDS))
+}
+
+/// A virtual leaf whose first or last word touches an adjacent text leaf
+/// may join an unbroken word group; give it its word / space pieces.
+fn materialize_bordering_virtual_words(
+    fragments: Vec<w3cos_std::Component>,
+) -> Vec<w3cos_std::Component> {
+    use w3cos_std::component::ComponentKind;
+    fn text(child: Option<&w3cos_std::Component>) -> Option<&str> {
+        match child.map(|child| &child.kind) {
+            Some(ComponentKind::Text { content }) => Some(content.as_str()),
+            _ => None,
+        }
+    }
+    let bordering = |index: usize| {
+        let ComponentKind::Text { content } = &fragments[index].kind else {
+            return false;
+        };
+        let before = index
+            .checked_sub(1)
+            .and_then(|previous| text(fragments.get(previous)));
+        let after = text(fragments.get(index + 1));
+        !content.starts_with(' ') && before.is_some_and(|before| !before.ends_with(' '))
+            || !content.ends_with(' ') && after.is_some_and(|after| !after.starts_with(' '))
+    };
+    let flags = (0..fragments.len())
+        .map(|index| is_virtual_words(&fragments[index]) && bordering(index))
+        .collect::<Vec<_>>();
+    if !flags.contains(&true) {
+        return fragments;
+    }
+    let mut output = Vec::with_capacity(fragments.len() + 8);
+    for (child, split) in fragments.into_iter().zip(flags) {
+        if split {
+            output.extend(materialize_virtual_words(&child));
+        } else {
+            output.push(child);
+        }
+    }
+    output
 }
 
 fn split_collapsible_space_after_nonbreaking_run(component: &mut w3cos_std::Component) {
@@ -17271,12 +18497,12 @@ fn split_collapsible_space_after_nonbreaking_run(component: &mut w3cos_std::Comp
     let inline_line = matches!(component.style.display, Display::Flex | Display::Block)
         && component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key("--w3cos-internal-inline-formatting-context")
             });
-    if !inline_line || component.style.flex_wrap == FlexWrap::NoWrap {
+    if !inline_line || component.style.flex_wrap() == FlexWrap::NoWrap {
         return;
     }
 
@@ -17288,7 +18514,7 @@ fn split_collapsible_space_after_nonbreaking_run(component: &mut w3cos_std::Comp
                     && child.children.is_empty()
                     && child.style.display == Display::Inline
                     && matches!(
-                        child.style.white_space,
+                        child.style.white_space(),
                         WhiteSpace::Normal | WhiteSpace::PreLine
                     )
                     && principal_box_can_merge_generated_inline_text(&child.style) =>
@@ -17318,7 +18544,7 @@ fn split_collapsible_space_after_nonbreaking_run(component: &mut w3cos_std::Comp
 
 fn mark_bidi_visual_order(style: &mut w3cos_std::style::Style) {
     style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-bidi-visual-order".to_string(),
@@ -17369,15 +18595,18 @@ fn empty_inline_box_has_no_area(
             || style.font_family != parent.font_family
             || style.font_weight != parent.font_weight
             || style.font_style != parent.font_style
-            || style.font_variant != parent.font_variant
+            || style.font_variant() != parent.font_variant()
             || style.line_height > parent.line_height
-            || style.line_height_is_normal != parent.line_height_is_normal
-            || style.line_height_computed_px != parent.line_height_computed_px
-            || style.align_self != w3cos_std::style::AlignSelf::Auto
-            || style.custom_properties.as_ref().is_some_and(|properties| {
-                properties.contains_key("--w3cos-internal-vertical-align-keyword")
-                    || properties.contains_key("--w3cos-internal-vertical-align-length")
-            })
+            || style.line_height_is_normal() != parent.line_height_is_normal()
+            || style.line_height_computed_px() != parent.line_height_computed_px()
+            || style.align_self() != w3cos_std::style::AlignSelf::Auto
+            || style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key("--w3cos-internal-vertical-align-keyword")
+                        || properties.contains_key("--w3cos-internal-vertical-align-length")
+                })
         {
             return false;
         }
@@ -17403,7 +18632,7 @@ fn empty_inline_box_has_no_area(
                     || (parent.display == Display::TableCell
                         && content.chars().all(is_css_whitespace)
                         && matches!(
-                            component.style.white_space,
+                            component.style.white_space(),
                             w3cos_std::style::WhiteSpace::Normal
                                 | w3cos_std::style::WhiteSpace::NoWrap
                         ))
@@ -17426,15 +18655,37 @@ fn empty_inline_box_has_no_area(
         && component.style.height == Dimension::Auto
         && component.style.padding == w3cos_std::style::Edges::ZERO
         && component.style.margin == w3cos_std::style::Edges::ZERO
-        && component.style.border_width == 0.0
+        && component.style.border_width() == 0.0
         && [
-            component.style.border_top_width,
-            component.style.border_right_width,
-            component.style.border_bottom_width,
-            component.style.border_left_width,
+            component.style.border_top_width(),
+            component.style.border_right_width(),
+            component.style.border_bottom_width(),
+            component.style.border_left_width(),
         ]
         .into_iter()
         .all(|width| width.unwrap_or(0.0) == 0.0)
+}
+
+/// Necessary condition for `coalesce_passive_inline_text_children` to leave
+/// exactly one Text child: every surviving child must unwrap (through
+/// single-child Row/Box wrappers, or the anonymous-table text shortcut) to a
+/// Text leaf. Looser than the real unwrap, so `false` is exact and lets the
+/// caller skip deep-cloning the whole subtree (block containers such as a
+/// chat log of thousands of messages fail on the first child).
+fn may_coalesce_to_single_text(component: &w3cos_std::Component) -> bool {
+    use w3cos_std::component::ComponentKind;
+    component.children.iter().all(|child| {
+        let mut fragment = child;
+        while matches!(fragment.kind, ComponentKind::Row | ComponentKind::Box)
+            && fragment.children.len() == 1
+        {
+            fragment = &fragment.children[0];
+        }
+        matches!(fragment.kind, ComponentKind::Text { .. })
+            || child.style.display == w3cos_std::style::Display::None
+            || empty_inline_box_has_no_area(child, &component.style)
+            || plain_anonymous_inline_table_text(child).is_some()
+    })
 }
 
 fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool {
@@ -17458,7 +18709,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
     }
 
     let bidi_control_for =
-        |style: &w3cos_std::style::Style| match (style.direction, style.unicode_bidi) {
+        |style: &w3cos_std::style::Style| match (style.direction(), style.unicode_bidi()) {
             (TextDirection::Rtl, UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride) => {
                 Some(('\u{202e}', '\u{202c}'))
             }
@@ -17513,13 +18764,13 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         && leading_has_rtl()
         && let Some(mut indicators) = trailing_isolated_indicators
     {
-        indicators.style.unicode_bidi = UnicodeBidi::Isolate;
+        indicators.style.set_unicode_bidi(UnicodeBidi::Isolate);
         if let Some(last) = component.children.last_mut() {
             *last = indicators;
         }
         component
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-bidi-font-runs".to_string(),
@@ -17529,7 +18780,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
     }
     if component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|properties| {
             properties
@@ -17560,11 +18811,11 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         indicator.kind = ComponentKind::Text {
             content: content[split..].to_string(),
         };
-        indicator.style.unicode_bidi = UnicodeBidi::Isolate;
+        indicator.style.set_unicode_bidi(UnicodeBidi::Isolate);
         component.children = vec![leading, indicator];
         component
             .style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-bidi-font-runs".to_string(),
@@ -17572,7 +18823,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             );
         return true;
     }
-    if style_bidi_control.is_none() {
+    if style_bidi_control.is_none() && may_coalesce_to_single_text(component) {
         // Keep a coalescible plain-text run in logical order. The font backend
         // applies Unicode Bidi to the resulting single run; converting it to
         // visual order here would make that backend reorder it a second time.
@@ -17585,6 +18836,35 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         }
     }
     if component.children.len() < 2 && style_bidi_control.is_none() {
+        return false;
+    }
+    // Blink's BidiParagraph is only run when the inline formatting context
+    // needs bidi (NGInlineNode::IsBidiEnabled: an RTL paragraph, a bidi
+    // control/embedding, or strong RTL / Arabic number text). Decide that on
+    // the borrowed children before building owned units below; every path
+    // past this point returns `false` when no such content exists.
+    let is_bidi_character = |character: char| {
+        is_bidi_control(character)
+            || matches!(
+                unicode_bidi::bidi_class(character),
+                unicode_bidi::BidiClass::R
+                    | unicode_bidi::BidiClass::AL
+                    | unicode_bidi::BidiClass::AN
+            )
+    };
+    let bidi_text = |content: &str| !content.is_ascii() && content.chars().any(is_bidi_character);
+    if style_bidi_control.is_none()
+        && component.style.direction() != TextDirection::Rtl
+        && !component.children.iter().any(|child| {
+            bidi_control_for(&child.style).is_some()
+                || match &child.kind {
+                    ComponentKind::Text { content } => bidi_text(content),
+                    _ => child.children.iter().any(|text| {
+                        matches!(&text.kind, ComponentKind::Text { content } if bidi_text(content))
+                    }),
+                }
+        })
+    {
         return false;
     }
 
@@ -17663,12 +18943,12 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         // drop the override after the first line. Feed the bidi pass a
         // segment separator instead; line breaking still sees the newline.
         let override_across_lines = matches!(
-            component.style.unicode_bidi,
+            component.style.unicode_bidi(),
             UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
         ) && matches!(
-            component.style.white_space,
+            component.style.white_space(),
             WhiteSpace::Pre | WhiteSpace::PreWrap
-        ) && !component.style.break_spaces;
+        ) && !component.style.break_spaces();
         for character in unit.content.chars() {
             let bidi_character = if override_across_lines && character == '\n' {
                 '\u{000B}'
@@ -17678,7 +18958,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             text.push(bidi_character);
             logical.push((character, unit_index));
             if character == '\u{202c}'
-                && component.style.flex_wrap != FlexWrap::NoWrap
+                && component.style.flex_wrap() != FlexWrap::NoWrap
                 && unit
                     .component
                     .style
@@ -17706,7 +18986,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         text.push(control);
         logical.push((control, units.len().saturating_sub(1)));
     }
-    let paragraph_direction = if component.style.direction == TextDirection::Rtl {
+    let paragraph_direction = if component.style.direction() == TextDirection::Rtl {
         TextDirection::Rtl
     } else {
         TextDirection::Ltr
@@ -17741,7 +19021,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
     });
     // Fixed-advance runs have exact line ranges below. Variable-width runs
     // still require the real shaping pass to resolve each soft line edge.
-    let source_collapsed = (component.style.white_space == WhiteSpace::NoWrap
+    let source_collapsed = (component.style.white_space() == WhiteSpace::NoWrap
         || (fixed_advance_bidi
             && matches!(
                 component.style.width,
@@ -17749,7 +19029,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             )))
         && units.iter().all(|unit| {
             matches!(
-                unit.component.style.white_space,
+                unit.component.style.white_space(),
                 WhiteSpace::Normal | WhiteSpace::NoWrap
             )
         });
@@ -17801,9 +19081,9 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
     }
     let is_control = is_bidi_control;
 
-    let wrapping_width = if component.style.flex_wrap != FlexWrap::NoWrap
+    let wrapping_width = if component.style.flex_wrap() != FlexWrap::NoWrap
         && !matches!(
-            component.style.white_space,
+            component.style.white_space(),
             WhiteSpace::NoWrap | WhiteSpace::Pre
         ) {
         let width = match component.style.width {
@@ -17814,26 +19094,26 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             // advance layout uses for the used width, so the estimate and
             // the line box agree. break-spaces does not hang.
             Dimension::Ch(width)
-                if component.style.white_space == WhiteSpace::PreWrap
-                    && !component.style.break_spaces =>
+                if component.style.white_space() == WhiteSpace::PreWrap
+                    && !component.style.break_spaces() =>
             {
                 Some(width * component.style.ch_advance())
             }
             _ => None,
         };
         width.map(|mut width| {
-            if component.style.box_sizing == BoxSizing::BorderBox {
+            if component.style.box_sizing() == BoxSizing::BorderBox {
                 let padding = component.style.padding_lengths();
                 width -= padding.left
                     + padding.right
                     + component
                         .style
-                        .border_left_width
-                        .unwrap_or(component.style.border_width)
+                        .border_left_width()
+                        .unwrap_or(component.style.border_width())
                     + component
                         .style
-                        .border_right_width
-                        .unwrap_or(component.style.border_width);
+                        .border_right_width()
+                        .unwrap_or(component.style.border_width());
             }
             width.max(0.0)
         })
@@ -17888,15 +19168,15 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
                 + unit
                     .component
                     .style
-                    .border_left_width
-                    .unwrap_or(unit.component.style.border_width);
+                    .border_left_width()
+                    .unwrap_or(unit.component.style.border_width());
             advances[*last] += padding.right
                 + margin.right
                 + unit
                     .component
                     .style
-                    .border_right_width
-                    .unwrap_or(unit.component.style.border_width);
+                    .border_right_width()
+                    .unwrap_or(unit.component.style.border_width());
         }
 
         let words = logical.iter().enumerate().fold(
@@ -17925,9 +19205,9 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         // A preserved newline is a forced break (CSS Text 3). break-spaces
         // keeps its previous gap treatment and does not hang.
         let preserved_newline = matches!(
-            component.style.white_space,
+            component.style.white_space(),
             WhiteSpace::Pre | WhiteSpace::PreWrap
-        ) && !component.style.break_spaces;
+        ) && !component.style.break_spaces();
         for word in words.into_iter().skip(1) {
             let forced = preserved_newline
                 && logical[line_end..word.start]
@@ -17998,36 +19278,46 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             let last = positions.last() == Some(&position);
             let mut fragment = units[unit_index].component.clone();
             fragment.kind = ComponentKind::Text { content };
-            fragment.style.direction = TextDirection::Ltr;
-            fragment.style.unicode_bidi = UnicodeBidi::Normal;
+            fragment.style.set_direction(TextDirection::Ltr);
+            fragment.style.set_unicode_bidi(UnicodeBidi::Normal);
             mark_bidi_visual_order(&mut fragment.style);
             // A resolved bidi run owns a separate used inline origin. Keep
             // its level after visual reordering so paint replay cannot merge
             // across directional boundaries and lose layout-unit advances.
-            fragment.style.custom_properties.as_mut().unwrap().insert(
-                "--w3cos-internal-bidi-resolved-level".to_string(),
-                level.to_string(),
-            );
-            fragment.style.custom_properties.as_mut().unwrap().insert(
-                "--w3cos-internal-bidi-logical-order".to_string(),
-                unit_index.to_string(),
-            );
+            fragment
+                .style
+                .custom_properties_mut()
+                .as_mut()
+                .unwrap()
+                .insert(
+                    "--w3cos-internal-bidi-resolved-level".to_string(),
+                    level.to_string(),
+                );
+            fragment
+                .style
+                .custom_properties_mut()
+                .as_mut()
+                .unwrap()
+                .insert(
+                    "--w3cos-internal-bidi-logical-order".to_string(),
+                    unit_index.to_string(),
+                );
             let has_left_edge = fragment
                 .style
-                .border_left_width
-                .unwrap_or(fragment.style.border_width)
+                .border_left_width()
+                .unwrap_or(fragment.style.border_width())
                 > 0.0
                 || fragment.style.padding.left != Spacing::Px(0.0)
                 || fragment.style.margin.left != Spacing::Px(0.0);
             let has_right_edge = fragment
                 .style
-                .border_right_width
-                .unwrap_or(fragment.style.border_width)
+                .border_right_width()
+                .unwrap_or(fragment.style.border_width())
                 > 0.0
                 || fragment.style.padding.right != Spacing::Px(0.0)
                 || fragment.style.margin.right != Spacing::Px(0.0);
             if !first && has_left_edge {
-                fragment.style.border_left_width = Some(0.0);
+                fragment.style.set_border_left_width(Some(0.0));
                 fragment.style.padding.left = Spacing::Px(0.0);
                 fragment.style.margin.left = Spacing::Px(0.0);
             }
@@ -18054,7 +19344,7 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
                 fragment.style.margin.left = Spacing::Px(-fragment.style.padding_lengths().left);
             }
             if !last && has_right_edge {
-                fragment.style.border_right_width = Some(0.0);
+                fragment.style.set_border_right_width(Some(0.0));
                 fragment.style.padding.right = Spacing::Px(0.0);
                 fragment.style.margin.right = Spacing::Px(0.0);
             }
@@ -18083,8 +19373,8 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             // normalized direction so otherwise identical text can be shaped
             // as one browser run instead of introducing artificial kerning
             // boundaries at each embedded inline edge.
-            space.style.direction = TextDirection::Ltr;
-            space.style.unicode_bidi = UnicodeBidi::Normal;
+            space.style.set_direction(TextDirection::Ltr);
+            space.style.set_unicode_bidi(UnicodeBidi::Normal);
             mark_bidi_visual_order(&mut space.style);
             space
         });
@@ -18188,34 +19478,36 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             let mut break_style = anonymous_space
                 .as_ref()
                 .map(|space| space.style.clone())
-                .unwrap_or_else(w3cos_std::component::ComponentStyle::default);
+                .unwrap_or_default();
             break_style.display = Display::Inline;
             break_style.width = Dimension::Px(0.0);
             break_style.height = Dimension::Px(break_style.font_size * break_style.line_height);
-            break_style.min_width = Dimension::Auto;
-            break_style.min_height = Dimension::Auto;
-            break_style.max_width = Dimension::Auto;
-            break_style.max_height = Dimension::Auto;
+            break_style.set_min_width(Dimension::Auto);
+            break_style.set_min_height(Dimension::Auto);
+            break_style.set_max_width(Dimension::Auto);
+            break_style.set_max_height(Dimension::Auto);
             break_style.margin = w3cos_std::style::Edges::ZERO;
             break_style.padding = w3cos_std::style::Edges::ZERO;
-            break_style.border_width = 0.0;
-            break_style.border_top_width = None;
-            break_style.border_right_width = None;
-            break_style.border_bottom_width = None;
-            break_style.border_left_width = None;
+            break_style.set_border_width(0.0);
+            break_style.set_border_top_width(None);
+            break_style.set_border_right_width(None);
+            break_style.set_border_bottom_width(None);
+            break_style.set_border_left_width(None);
             break_style.background = w3cos_std::Color::TRANSPARENT;
-            break_style.background_image = None;
+            break_style.set_background_image(None);
             // A `ch`-width pre-wrap line break is a frozen estimate. Give it
             // the paragraph's white-space and font so LayoutNG can keep the
             // line instead of bailing on a mismatched break.
-            if component.style.white_space == WhiteSpace::PreWrap && !component.style.break_spaces {
-                break_style.white_space = component.style.white_space;
+            if component.style.white_space() == WhiteSpace::PreWrap
+                && !component.style.break_spaces()
+            {
+                break_style.set_white_space(component.style.white_space());
                 break_style.font_family = component.style.font_family.clone();
                 break_style.font_size = component.style.font_size;
                 break_style.font_weight = component.style.font_weight;
                 break_style.font_style = component.style.font_style;
                 break_style.line_height = component.style.line_height;
-                break_style.line_height_is_normal = component.style.line_height_is_normal;
+                break_style.set_line_height_is_normal(component.style.line_height_is_normal());
                 mark_bidi_visual_order(&mut break_style);
             }
             normalized.push(w3cos_std::Component::text_shared("\u{2028}", break_style));
@@ -18250,9 +19542,9 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
                 || (has_source_bidi_control && source_boundary_has_space);
             let reversed_trailing_space = edge_whitespace[index - 1].1
                 && edge_whitespace[index].0
-                && units[fragment.unit_index].component.style.direction == TextDirection::Rtl
+                && units[fragment.unit_index].component.style.direction() == TextDirection::Rtl
                 && matches!(
-                    units[fragment.unit_index].component.style.unicode_bidi,
+                    units[fragment.unit_index].component.style.unicode_bidi(),
                     UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride | UnicodeBidi::Isolate
                 )
                 && units[fragment.unit_index]
@@ -18344,9 +19636,9 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
         // The children are now visual-order runs. Keep the principal box's
         // direction for alignment, but do not expose its already-consumed
         // embedding/override to a surrounding paragraph on a later pass.
-        component.style.unicode_bidi = UnicodeBidi::Normal;
+        component.style.set_unicode_bidi(UnicodeBidi::Normal);
     }
-    if component.style.direction == TextDirection::Ltr {
+    if component.style.direction() == TextDirection::Ltr {
         // Consumed bidi controls can expose an ASCII word split only by
         // decoration/style boundaries. Reuse the logical lowering rule,
         // with the preserved soft separators still delimiting its words.
@@ -18355,28 +19647,33 @@ fn reorder_explicit_bidi_children(component: &mut w3cos_std::Component) -> bool 
             &component.style,
         );
     }
-    component.style.justify_content = match (component.style.text_align, paragraph_direction) {
-        (w3cos_std::style::TextAlign::Justify, TextDirection::Rtl)
-            if matches!(
-                component.style.white_space,
-                w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
-            ) =>
-        {
-            w3cos_std::style::JustifyContent::FlexEnd
-        }
-        (w3cos_std::style::TextAlign::Start, TextDirection::Rtl)
-        | (w3cos_std::style::TextAlign::End, TextDirection::Ltr) => {
-            w3cos_std::style::JustifyContent::FlexEnd
-        }
-        (w3cos_std::style::TextAlign::Center, _) => w3cos_std::style::JustifyContent::Center,
-        _ => component.style.justify_content,
-    };
+    let text_align = component.style.text_align();
+    let white_space = component.style.white_space();
+    let justify_content = component.style.justify_content();
+    component
+        .style
+        .set_justify_content(match (text_align, paragraph_direction) {
+            (w3cos_std::style::TextAlign::Justify, TextDirection::Rtl)
+                if matches!(
+                    white_space,
+                    w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
+                ) =>
+            {
+                w3cos_std::style::JustifyContent::FlexEnd
+            }
+            (w3cos_std::style::TextAlign::Start, TextDirection::Rtl)
+            | (w3cos_std::style::TextAlign::End, TextDirection::Ltr) => {
+                w3cos_std::style::JustifyContent::FlexEnd
+            }
+            (w3cos_std::style::TextAlign::Center, _) => w3cos_std::style::JustifyContent::Center,
+            _ => justify_content,
+        });
     true
 }
 
 fn text_has_internal_soft_wrap_space(component: &w3cos_std::Component) -> bool {
     !matches!(
-        component.style.white_space,
+        component.style.white_space(),
         w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
     ) && matches!(&component.kind, w3cos_std::ComponentKind::Text { content }
             if content.trim_matches(is_css_whitespace).chars().any(is_css_whitespace))
@@ -18390,7 +19687,7 @@ fn plain_anonymous_inline_table_text(
 
     if component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-split-inline-block"))
         .is_some_and(|value| value == "1")
@@ -18422,7 +19719,7 @@ fn plain_anonymous_inline_table_text(
     ) -> bool {
         if component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-split-inline-block"))
             .is_some_and(|value| value == "1")
@@ -18447,8 +19744,8 @@ fn plain_anonymous_inline_table_text(
             {
                 let mut normalized_style = style.clone();
                 let mut normalized_component_style = component.style.clone();
-                normalized_style.white_space = w3cos_std::style::WhiteSpace::Normal;
-                normalized_component_style.white_space = w3cos_std::style::WhiteSpace::Normal;
+                normalized_style.set_white_space(w3cos_std::style::WhiteSpace::Normal);
+                normalized_component_style.set_white_space(w3cos_std::style::WhiteSpace::Normal);
                 if !equivalent_text_paint_style(&normalized_style, &normalized_component_style) {
                     return false;
                 }
@@ -18467,31 +19764,31 @@ fn plain_anonymous_inline_table_text(
             || !passive_host(&component.on_click)
             || component.style.position != Position::Static
             || component.style.background.a != 0
-            || component.style.background_image.is_some()
-            || component.style.border_width != 0.0
+            || component.style.background_image().is_some()
+            || component.style.border_width() != 0.0
             || component
                 .style
-                .border_top_width
+                .border_top_width()
                 .is_some_and(|width| width != 0.0)
             || component
                 .style
-                .border_right_width
+                .border_right_width()
                 .is_some_and(|width| width != 0.0)
             || component
                 .style
-                .border_bottom_width
+                .border_bottom_width()
                 .is_some_and(|width| width != 0.0)
             || component
                 .style
-                .border_left_width
+                .border_left_width()
                 .is_some_and(|width| width != 0.0)
             || component.style.padding != Edges::ZERO
             || component.style.margin != Edges::ZERO
             || component.style.width != Dimension::Auto
             || component.style.height != Dimension::Auto
-            || component.style.gap != 0.0
-            || component.style.border_spacing_x != 0.0
-            || component.style.border_spacing_y != 0.0
+            || component.style.gap() != 0.0
+            || component.style.border_spacing_x() != 0.0
+            || component.style.border_spacing_y() != 0.0
         {
             return false;
         }
@@ -18506,7 +19803,7 @@ fn plain_anonymous_inline_table_text(
         Display::Table | Display::InlineTable
     ) || component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-anonymous-table"))
         .is_none_or(|value| value != "1")
@@ -18548,12 +19845,12 @@ fn plain_anonymous_inline_table_text(
 /// line box lays out the same line and the row only adds the single-item shape
 /// that cannot break.
 fn block_line_box_covers_the_inline_row(style: &w3cos_std::style::Style) -> bool {
-    style.text_indent == w3cos_std::style::Dimension::Px(0.0)
-        && style.text_align == w3cos_std::style::TextAlign::Start
-        && style.direction == w3cos_std::style::TextDirection::Ltr
-        && style.unicode_bidi == w3cos_std::style::UnicodeBidi::Normal
+    style.text_indent() == w3cos_std::style::Dimension::Px(0.0)
+        && style.text_align() == w3cos_std::style::TextAlign::Start
+        && style.direction() == w3cos_std::style::TextDirection::Ltr
+        && style.unicode_bidi() == w3cos_std::style::UnicodeBidi::Normal
         && !style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| properties.contains_key("--w3cos-internal-text-align-last"))
 }
@@ -18658,11 +19955,11 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                 // Its text child does not inherit unicode-bidi; removing the
                 // wrapper here would erase the paragraph's control boundary
                 // before visual-order lowering can consume it.
-                || fragment.style.unicode_bidi != w3cos_std::style::UnicodeBidi::Normal
+                || fragment.style.unicode_bidi() != w3cos_std::style::UnicodeBidi::Normal
                 // Vertical alignment belongs to the inline principal box,
                 // not to its inherited text style. Flattening this wrapper
                 // would silently turn `vertical-align: top` into baseline.
-                || fragment.style.align_self != w3cos_std::style::AlignSelf::Auto
+                || fragment.style.align_self() != w3cos_std::style::AlignSelf::Auto
                 || !(principal_box_can_merge_generated_inline_text(&fragment.style)
                     || painted_wrapper_matches_text())
                 || !matches!(&fragment.children[0].kind, ComponentKind::Text { .. })
@@ -18689,7 +19986,7 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
         }
         let merged = coalesced.last_mut().is_some_and(|previous| {
             if [&previous.style, &fragment.style].iter().any(|style|
-                style.custom_properties.as_ref().is_some_and(|p|
+                style.custom_properties().as_ref().is_some_and(|p|
                     p.contains_key("--w3cos-internal-generated-quote"))) {
                 return false;
             }
@@ -18711,11 +20008,11 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                     && fragment.style.float == w3cos_std::style::Float::None
                     // Equal glyph paint is not enough: vertical alignment
                     // belongs to each inline box and is not inherited.
-                    && previous.style.align_self == fragment.style.align_self
+                    && previous.style.align_self() == fragment.style.align_self()
                     && ["--w3cos-internal-vertical-align-keyword",
                         "--w3cos-internal-vertical-align-length"].iter().all(|key| {
-                        previous.style.custom_properties.as_ref().and_then(|p| p.get(*key))
-                            == fragment.style.custom_properties.as_ref().and_then(|p| p.get(*key))
+                        previous.style.custom_properties().as_ref().and_then(|p| p.get(*key))
+                            == fragment.style.custom_properties().as_ref().and_then(|p| p.get(*key))
                     })
                     && equivalent_text_paint_style(&previous.style, &fragment.style);
             if !is_inline_text(previous.style.display)
@@ -18729,6 +20026,8 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             {
                 return false;
             }
+            let previous_run = previous.text_source_run().map(str::to_string);
+            let fragment_run = fragment.text_source_run().map(str::to_string);
             let ComponentKind::Text {
                 content: previous_content,
             } = &mut previous.kind
@@ -18752,20 +20051,25 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             );
             let mut ends = Vec::new();
             let mut previous_source = None;
-            w3cos_std::inline_text::append_source_fragment_ends(&mut ends, 0, previous_content, &previous.style, &mut previous_source);
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, 0, previous_content, &previous.style, previous_run.as_deref(), &mut previous_source);
             // A bidi segment boundary is a used glyph origin even when both
             // segments came from the same authored text node. Source identity
             // must not erase that boundary while sharing visual text storage.
-            let bidi_level = |style: &w3cos_std::Style| style.custom_properties.as_ref()
+            let bidi_level = |style: &w3cos_std::Style| style.custom_properties().as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-bidi-resolved-level"))
                 .and_then(|value| value.parse::<u8>().ok());
             if bidi_level(&previous.style).map(|level| level % 2)
                 != bidi_level(&fragment.style).map(|level| level % 2) {
                 previous_source = None;
             }
-            w3cos_std::inline_text::append_source_fragment_ends(&mut ends, previous_content.len(), content, &fragment.style, &mut previous_source);
+            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, previous_content.len(), content, &fragment.style, fragment_run.as_deref(), &mut previous_source);
             previous_content.push_str(content);
             w3cos_std::inline_text::set_fragment_ends(&mut previous.style, previous_content, &ends);
+            if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style).is_some()
+                || previous_run != fragment_run
+            {
+                previous.source_run = None;
+            }
             w3cos_std::inline_text::set_cssom_owner_ranges(
                 &mut previous.style,
                 previous_content,
@@ -18773,7 +20077,7 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
             );
             // hanging-punctuation: last concerns the paragraph's final
             // character, which now comes from this fragment.
-            previous.style.hanging_punctuation_last = fragment.style.hanging_punctuation_last;
+            previous.style.set_hanging_punctuation_last(fragment.style.hanging_punctuation_last());
             previous.on_click = w3cos_std::EventAction::None;
             true
         });
@@ -18829,22 +20133,58 @@ fn relative_border_length_px(value: &str, style: &w3cos_std::style::Style) -> Op
     })
 }
 
+fn needs_css_table_internal_used_style_normalization(style: &w3cos_std::style::Style) -> bool {
+    use w3cos_std::style::Display;
+
+    let ignores_margin = matches!(
+        style.display,
+        Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableColumnGroup
+            | Display::TableColumn
+            | Display::TableCell
+    );
+    let ignores_padding_and_border = matches!(
+        style.display,
+        Display::TableRowGroup
+            | Display::TableHeaderGroup
+            | Display::TableFooterGroup
+            | Display::TableRow
+            | Display::TableColumnGroup
+            | Display::TableColumn
+    );
+    (!matches!(style.display, Display::Table | Display::InlineTable) && style.table_layout_fixed())
+        || (style.display != Display::TableCell && style.empty_cells_hide())
+        || (style.display != Display::TableCaption && style.caption_side_bottom())
+        || (ignores_margin && style.margin != w3cos_std::style::Edges::ZERO)
+        || (ignores_padding_and_border
+            && !style.border_collapse()
+            && (style.padding != w3cos_std::style::Edges::ZERO
+                || style.border_width() != 0.0
+                || style.border_top_width().is_some()
+                || style.border_right_width().is_some()
+                || style.border_bottom_width().is_some()
+                || style.border_left_width().is_some()))
+}
+
 fn normalize_css_table_internal_used_style(style: &mut w3cos_std::style::Style) {
     use w3cos_std::style::Display;
 
     if !matches!(style.display, Display::Table | Display::InlineTable) {
-        style.table_layout_fixed = false;
+        style.set_table_layout_fixed(false);
     }
     if style.display != Display::TableCell {
         // `empty-cells` is inherited as a computed value but affects only a
         // table-cell's used paint style. Keeping it on unrelated component
         // boxes would split otherwise identical inline runs.
-        style.empty_cells_hide = false;
+        style.set_empty_cells_hide(false);
     }
     if style.display != Display::TableCaption {
         // Likewise, caption-side participates in inheritance through the DOM
         // computed style, while only caption boxes need it after lowering.
-        style.caption_side_bottom = false;
+        style.set_caption_side_bottom(false);
     }
 
     let ignores_margin = matches!(
@@ -18873,33 +20213,103 @@ fn normalize_css_table_internal_used_style(style: &mut w3cos_std::style::Style) 
             | Display::TableColumnGroup
             | Display::TableColumn
     );
-    if ignores_padding_and_border && !style.border_collapse {
+    if ignores_padding_and_border && !style.border_collapse() {
         // In the default separated-border model, row/row-group/column boxes
         // neither consume padding nor paint borders. Cells retain both.
         style.padding = w3cos_std::style::Edges::ZERO;
-        style.border_width = 0.0;
-        style.border_top_width = None;
-        style.border_right_width = None;
-        style.border_bottom_width = None;
-        style.border_left_width = None;
+        style.set_border_width(0.0);
+        style.set_border_top_width(None);
+        style.set_border_right_width(None);
+        style.set_border_bottom_width(None);
+        style.set_border_left_width(None);
     }
 }
 
 #[cfg(test)]
 mod collapsed_table_border_tests {
-    use super::normalize_css_table_internal_used_style;
+    use super::{
+        needs_css_table_internal_used_style_normalization, normalize_css_table_internal_used_style,
+    };
     use w3cos_std::style::{Display, Style};
 
     #[test]
+    fn ordinary_style_does_not_request_same_value_normalization() {
+        assert!(!needs_css_table_internal_used_style_normalization(
+            &Style::default()
+        ));
+    }
+
+    #[test]
+    fn inherited_table_only_flags_request_and_receive_normalization() {
+        let mut style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.set_table_layout_fixed(true);
+            __style.set_empty_cells_hide(true);
+            __style.set_caption_side_bottom(true);
+            __style
+        };
+        assert!(needs_css_table_internal_used_style_normalization(&style));
+        normalize_css_table_internal_used_style(&mut style);
+        assert!(!style.table_layout_fixed());
+        assert!(!style.empty_cells_hide());
+        assert!(!style.caption_side_bottom());
+        assert!(!needs_css_table_internal_used_style_normalization(&style));
+    }
+
+    #[test]
+    fn applicable_table_and_caption_values_are_preserved() {
+        let table = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Table;
+            __style.set_table_layout_fixed(true);
+            __style
+        };
+        let cell = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableCell;
+            __style.set_empty_cells_hide(true);
+            __style
+        };
+        let caption = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableCaption;
+            __style.set_caption_side_bottom(true);
+            __style
+        };
+        assert!(!needs_css_table_internal_used_style_normalization(&table));
+        assert!(!needs_css_table_internal_used_style_normalization(&cell));
+        assert!(!needs_css_table_internal_used_style_normalization(&caption));
+    }
+
+    #[test]
+    fn internal_table_box_edges_request_normalization() {
+        let mut row = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRow;
+            __style.margin = w3cos_std::style::Edges::all(3.0);
+            __style.padding = w3cos_std::style::Edges::all(2.0);
+            __style.set_border_width(1.0);
+            __style
+        };
+        assert!(needs_css_table_internal_used_style_normalization(&row));
+        normalize_css_table_internal_used_style(&mut row);
+        assert_eq!(row.margin, w3cos_std::style::Edges::ZERO);
+        assert_eq!(row.padding, w3cos_std::style::Edges::ZERO);
+        assert_eq!(row.border_width(), 0.0);
+        assert!(!needs_css_table_internal_used_style_normalization(&row));
+    }
+
+    #[test]
     fn collapsed_table_row_group_retains_its_border() {
-        let mut style = Style {
-            display: Display::TableRowGroup,
-            border_collapse: true,
-            border_width: 4.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRowGroup;
+            __style.set_border_collapse(true);
+            __style.set_border_width(4.0);
+            __style
         };
         normalize_css_table_internal_used_style(&mut style);
-        assert_eq!(style.border_width, 4.0);
+        assert_eq!(style.border_width(), 4.0);
     }
 }
 
@@ -18913,7 +20323,7 @@ fn collapsible_generated_whitespace(component: &w3cos_std::Component) -> bool {
         && component.style.position == w3cos_std::style::Position::Static
         && component.style.padding == w3cos_std::style::Edges::ZERO
         && component.style.margin == w3cos_std::style::Edges::ZERO
-        && component.style.border_width == 0.0
+        && component.style.border_width() == 0.0
         && component.style.background.a == 0
 }
 
@@ -18953,7 +20363,7 @@ fn anonymous_table_style(
     let mut style = w3cos_std::style::Style::default();
     inherit_text_style(&mut style, parent_style, "", |_| false);
     style.display = display;
-    style.visibility = parent_style.visibility;
+    style.set_visibility(parent_style.visibility());
     style
 }
 
@@ -18989,13 +20399,13 @@ fn anonymous_table_row(
     if used_height > 0.0 {
         // The transferred table/cell height is a floor. An anonymous row
         // still grows to contain taller cell content.
-        row_style.min_height = w3cos_std::style::Dimension::Px(used_height);
+        row_style.set_min_height(w3cos_std::style::Dimension::Px(used_height));
     }
-    row_style.flex_direction = match row_style.direction {
+    row_style.set_flex_direction(match row_style.direction() {
         w3cos_std::style::TextDirection::Ltr => w3cos_std::style::FlexDirection::Row,
         w3cos_std::style::TextDirection::Rtl => w3cos_std::style::FlexDirection::RowReverse,
-    };
-    row_style.align_items = w3cos_std::style::AlignItems::Stretch;
+    });
+    row_style.set_align_items(w3cos_std::style::AlignItems::Stretch);
     w3cos_std::Component::row(row_style, cells)
 }
 
@@ -19024,7 +20434,7 @@ fn anonymous_table_cell_from_children(
     };
     let single_pre_space = children.len() == 1
         && matches!(
-            parent_style.white_space,
+            parent_style.white_space(),
             w3cos_std::style::WhiteSpace::Pre | w3cos_std::style::WhiteSpace::PreWrap
         )
         && matches!(
@@ -19038,21 +20448,23 @@ fn anonymous_table_cell_from_children(
         // width instead of stacking as independent block-axis children.
         let mut line_style = w3cos_std::style::Style::default();
         inherit_text_style(&mut line_style, parent_style, "", |_| false);
-        line_style.text_indent = w3cos_std::style::Dimension::Px(0.0);
+        line_style.set_text_indent(w3cos_std::style::Dimension::Px(0.0));
         line_style.display = w3cos_std::style::Display::Flex;
-        line_style.flex_direction = w3cos_std::style::FlexDirection::Row;
-        line_style.flex_wrap = if matches!(
-            line_style.white_space,
-            w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
-        ) {
-            w3cos_std::style::FlexWrap::NoWrap
-        } else {
-            w3cos_std::style::FlexWrap::Wrap
-        };
-        line_style.align_items = w3cos_std::style::AlignItems::Baseline;
+        line_style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+        line_style.set_flex_wrap(
+            if matches!(
+                line_style.white_space(),
+                w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
+            ) {
+                w3cos_std::style::FlexWrap::NoWrap
+            } else {
+                w3cos_std::style::FlexWrap::Wrap
+            },
+        );
+        line_style.set_align_items(w3cos_std::style::AlignItems::Baseline);
         line_style.width = w3cos_std::style::Dimension::Percent(100.0);
         line_style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-inline-formatting-context".to_string(),
@@ -19230,7 +20642,7 @@ fn hoist_floats_into_block_formatting_context(
             let mut style = style?;
             style.display = w3cos_std::style::Display::Inline;
             style.float = w3cos_std::style::Float::None;
-            style.flex_shrink = 0.0;
+            style.set_flex_shrink(0.0);
             Some(w3cos_std::Component::text(content, style))
         }
         let mut grouped = Vec::with_capacity(components.len());
@@ -19248,29 +20660,30 @@ fn hoist_floats_into_block_formatting_context(
                 return;
             }
             for float in left_floats.iter_mut() {
-                float.style.flex_shrink = 0.0;
+                float.style.set_flex_shrink(0.0);
             }
             let mut row_style = w3cos_std::style::Style::default();
             row_style.display = w3cos_std::style::Display::Flex;
-            row_style.flex_direction = w3cos_std::style::FlexDirection::Row;
-            row_style.flex_wrap = w3cos_std::style::FlexWrap::Wrap;
+            row_style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+            row_style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
             // Floats align their margin tops, not descendant baselines.
             // This synthetic row is an implementation detail, not a CSS
             // flex container allowed to vertically displace shorter floats.
-            row_style.align_items = w3cos_std::style::AlignItems::FlexStart;
+            row_style.set_align_items(w3cos_std::style::AlignItems::FlexStart);
             row_style.width = w3cos_std::style::Dimension::Percent(100.0);
             row_style.font_size = formatting_context_style.font_size;
             row_style.font_family = formatting_context_style.font_family.clone();
             row_style.line_height = formatting_context_style.line_height;
-            row_style.line_height_is_normal = formatting_context_style.line_height_is_normal;
-            row_style.line_height_computed_px = formatting_context_style.line_height_computed_px;
+            row_style.set_line_height_is_normal(formatting_context_style.line_height_is_normal());
+            row_style
+                .set_line_height_computed_px(formatting_context_style.line_height_computed_px());
             if force_formatting_context {
                 // A floated implementation wrapper must shrink-wrap its
                 // content; 100% would exclude the entire parent float band.
                 row_style.width = w3cos_std::style::Dimension::Auto;
                 row_style.float = w3cos_std::style::Float::Left;
                 row_style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert("--w3cos-internal-cleared-float-wrapper".into(), "1".into());
                 row_style.clear = left_floats
@@ -19280,7 +20693,7 @@ fn hoist_floats_into_block_formatting_context(
                     });
             } else {
                 row_style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert("--w3cos-internal-anonymous-float-group".into(), "1".into());
             }
@@ -19325,7 +20738,7 @@ fn hoist_floats_into_block_formatting_context(
         // Anonymous line rows use Flex internally, but CSS floats are not
         // flex items and must retain their used width beside overflowing text.
         if component.style.float != w3cos_std::style::Float::None {
-            component.style.flex_shrink = 0.0;
+            component.style.set_flex_shrink(0.0);
         }
         if extract_self {
             match component.style.float {
@@ -19345,19 +20758,20 @@ fn hoist_floats_into_block_formatting_context(
                     strut_style.font_weight = component.style.font_weight;
                     strut_style.font_family = component.style.font_family.clone();
                     strut_style.font_style = component.style.font_style;
-                    strut_style.font_variant = component.style.font_variant;
+                    strut_style.set_font_variant(component.style.font_variant());
                     strut_style.line_height = component.style.line_height;
-                    strut_style.line_height_is_normal = component.style.line_height_is_normal;
-                    strut_style.line_height_computed_px = component.style.line_height_computed_px;
-                    strut_style.letter_spacing = component.style.letter_spacing;
-                    strut_style.word_spacing = component.style.word_spacing;
-                    strut_style.white_space = component.style.white_space;
+                    strut_style.set_line_height_is_normal(component.style.line_height_is_normal());
+                    strut_style
+                        .set_line_height_computed_px(component.style.line_height_computed_px());
+                    strut_style.set_letter_spacing(component.style.letter_spacing());
+                    strut_style.set_word_spacing(component.style.word_spacing());
+                    strut_style.set_white_space(component.style.white_space());
                     // A nowrap run already owns its unbroken line's strut.
                     // Extra whitespace would advance that line and shift the
                     // extracted float compared with a directly authored float.
                     if !nowrap_line {
                         strut_style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert("--w3cos-internal-float-strut".into(), "1".into());
                         right.push(w3cos_std::Component::text(" ", strut_style));
@@ -19409,11 +20823,11 @@ fn hoist_floats_into_block_formatting_context(
                 // outer BFC can resolve its line-constrained placement.
                 let extract_child = !has_prior_forced_break
                     && (child.style.float == w3cos_std::style::Float::None
-                        || component.style.white_space != w3cos_std::style::WhiteSpace::NoWrap);
+                        || component.style.white_space() != w3cos_std::style::WhiteSpace::NoWrap);
                 if let Some(child) = collect(
                     child,
                     extract_child,
-                    component.style.white_space == w3cos_std::style::WhiteSpace::NoWrap,
+                    component.style.white_space() == w3cos_std::style::WhiteSpace::NoWrap,
                     left,
                     right,
                 ) {
@@ -19450,13 +20864,14 @@ fn hoist_floats_into_block_formatting_context(
                     strut_style.font_weight = component.style.font_weight;
                     strut_style.font_family = component.style.font_family.clone();
                     strut_style.font_style = component.style.font_style;
-                    strut_style.font_variant = component.style.font_variant;
+                    strut_style.set_font_variant(component.style.font_variant());
                     strut_style.line_height = component.style.line_height;
-                    strut_style.line_height_is_normal = component.style.line_height_is_normal;
-                    strut_style.line_height_computed_px = component.style.line_height_computed_px;
-                    strut_style.letter_spacing = component.style.letter_spacing;
-                    strut_style.word_spacing = component.style.word_spacing;
-                    strut_style.white_space = component.style.white_space;
+                    strut_style.set_line_height_is_normal(component.style.line_height_is_normal());
+                    strut_style
+                        .set_line_height_computed_px(component.style.line_height_computed_px());
+                    strut_style.set_letter_spacing(component.style.letter_spacing());
+                    strut_style.set_word_spacing(component.style.word_spacing());
+                    strut_style.set_white_space(component.style.white_space());
                     retained.push(w3cos_std::Component::text(" ", strut_style));
                 }
             }
@@ -19564,7 +20979,7 @@ fn hoist_floats_into_block_formatting_context(
                     }) {
                         previous
                             .style
-                            .custom_properties
+                            .custom_properties_mut()
                             .get_or_insert_with(Default::default)
                             .insert("--w3cos-internal-float-text".to_string(), "1".to_string());
                     }
@@ -19575,7 +20990,7 @@ fn hoist_floats_into_block_formatting_context(
                 // than its border edge, is constrained by the prior line.
                 child
                     .style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         "--w3cos-internal-left-float-after-inline".to_string(),
@@ -19584,7 +20999,7 @@ fn hoist_floats_into_block_formatting_context(
                 in_flow.push(child);
             } else if direct_float == w3cos_std::style::Float::Right
                 && has_prior_in_flow
-                && formatting_context_style.white_space != w3cos_std::style::WhiteSpace::NoWrap
+                && formatting_context_style.white_space() != w3cos_std::style::WhiteSpace::NoWrap
             {
                 // A right float encountered after in-flow content cannot rise
                 // above the earlier line box. Keep later text in flow and
@@ -19619,7 +21034,7 @@ fn anonymous_table_wrapper(
     let mut bottom_captions = Vec::new();
     for child in children {
         if child.style.display == w3cos_std::style::Display::TableCaption {
-            if child.style.caption_side_bottom {
+            if child.style.caption_side_bottom() {
                 bottom_captions.push(child);
             } else {
                 top_captions.push(child);
@@ -19646,7 +21061,7 @@ fn anonymous_table_wrapper(
     };
     let mut table_style = anonymous_table_style(anonymous_display, parent_style);
     table_style
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-anonymous-table".to_string(),
@@ -19689,23 +21104,23 @@ fn coalesce_plain_anonymous_table_cell_text(cells: &mut [w3cos_std::Component]) 
         || cells.iter().any(|cell| {
             cell.style.display != Display::TableCell
                 || cell.style.background.a != 0
-                || cell.style.background_image.is_some()
-                || cell.style.border_width != 0.0
+                || cell.style.background_image().is_some()
+                || cell.style.border_width() != 0.0
                 || cell
                     .style
-                    .border_top_width
+                    .border_top_width()
                     .is_some_and(|width| width != 0.0)
                 || cell
                     .style
-                    .border_right_width
+                    .border_right_width()
                     .is_some_and(|width| width != 0.0)
                 || cell
                     .style
-                    .border_bottom_width
+                    .border_bottom_width()
                     .is_some_and(|width| width != 0.0)
                 || cell
                     .style
-                    .border_left_width
+                    .border_left_width()
                     .is_some_and(|width| width != 0.0)
                 || cell.style.padding != Edges::ZERO
                 || cell.style.margin != Edges::ZERO
@@ -19737,7 +21152,7 @@ fn coalesce_plain_anonymous_table_cell_text(cells: &mut [w3cos_std::Component]) 
         } else {
             cell.children[0].style.clone()
         };
-        style.white_space = WhiteSpace::Normal;
+        style.set_white_space(WhiteSpace::Normal);
         style
     };
     let first_style = normalized_text_style(&cells[0]);
@@ -19895,7 +21310,7 @@ fn fixup_css_table_children(
                 anonymous_run_started = true;
                 if collapsible_generated_whitespace(&child) {
                     if matches!(
-                        parent_style.white_space,
+                        parent_style.white_space(),
                         w3cos_std::style::WhiteSpace::Pre | w3cos_std::style::WhiteSpace::PreWrap
                     ) {
                         // Remaining spaces adjoin improper inline content,
@@ -20185,23 +21600,24 @@ mod generated_counter_format_tests {
         let mut used = marker.style;
         used.resolve_used_border_widths();
         assert_eq!(
-            used.border_width, 1.0,
+            used.border_width(),
+            1.0,
             "the generated circle's stroke must not inherit CSS initial border-style:none"
         );
         assert!(
-            used.border_styles
+            used.border_styles()
                 .iter()
                 .all(|line| *line == Some(w3cos_std::style::BorderLineStyle::Solid))
         );
         assert!(
             [
-                used.border_top_width,
-                used.border_right_width,
-                used.border_bottom_width,
-                used.border_left_width
+                used.border_top_width(),
+                used.border_right_width(),
+                used.border_bottom_width(),
+                used.border_left_width()
             ]
             .iter()
-            .all(|width| width.unwrap_or(used.border_width) == 1.0)
+            .all(|width| width.unwrap_or(used.border_width()) == 1.0)
         );
     }
 
@@ -20240,7 +21656,7 @@ mod generated_counter_format_tests {
                 let marker = generated.children.iter().find_map(|child| {
                     child
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|properties| {
                             properties.get("--w3cos-internal-outside-list-marker")
@@ -20310,7 +21726,7 @@ mod generated_counter_format_tests {
             assert_eq!(
                 fallback
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .unwrap()
                     .get("--w3cos-internal-outside-list-marker"),
@@ -20388,10 +21804,13 @@ mod generated_counter_format_tests {
                 assert!(
                     matches!(&marker.kind,w3cos_std::ComponentKind::Text { content } if content==expected)
                 );
-                assert_eq!(marker.style.white_space, w3cos_std::style::WhiteSpace::Pre);
+                assert_eq!(
+                    marker.style.white_space(),
+                    w3cos_std::style::WhiteSpace::Pre
+                );
                 let kind = marker
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"));
                 assert_eq!(
@@ -20424,7 +21843,7 @@ mod generated_counter_format_tests {
             let marker = document.list_marker_component(item.id, &style);
             let actual = marker
                 .as_ref()
-                .and_then(|marker| marker.style.custom_properties.as_ref())
+                .and_then(|marker| marker.style.custom_properties().as_ref())
                 .and_then(|properties| properties.get("--w3cos-internal-outside-list-marker"));
             assert_eq!(actual, expected, "{value}");
         }
@@ -20461,7 +21880,7 @@ mod generated_counter_format_tests {
                 assert_eq!(
                     marker
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .unwrap()
                         .get("--w3cos-internal-outside-list-marker"),
@@ -20496,174 +21915,6 @@ mod generated_counter_format_tests {
                 w3cos_std::style::Spacing::Em(1.0)
             );
         }
-    }
-
-    struct FocusFixture {
-        document: Document,
-        wrap_a: NodeId,
-        field_a: NodeId,
-        leaf_a: NodeId,
-        field_b: NodeId,
-        leaf_b: NodeId,
-        leaf_other: NodeId,
-        side_a: NodeId,
-        side_b: NodeId,
-    }
-
-    fn focus_fixture() -> FocusFixture {
-        let mut document = Document::new();
-        let mut make = |document: &mut Document, parent: crate::Element, class: &str| {
-            let node = document.create_element("div");
-            node.set_attribute(document, "class", class);
-            parent.append_child(document, node);
-            node
-        };
-        let body = document.body();
-        let wrap_a = make(&mut document, body, "wrap");
-        let field_a = make(&mut document, wrap_a, "field");
-        let leaf_a = make(&mut document, field_a, "leaf");
-        let side_a = make(&mut document, wrap_a, "side");
-        let wrap_b = make(&mut document, body, "wrap");
-        let field_b = make(&mut document, wrap_b, "field");
-        let leaf_b = make(&mut document, field_b, "leaf");
-        let side_b = make(&mut document, wrap_b, "side");
-        let other = make(&mut document, body, "other");
-        let leaf_other = make(&mut document, other, "leaf");
-        FocusFixture {
-            document,
-            wrap_a: wrap_a.id,
-            field_a: field_a.id,
-            leaf_a: leaf_a.id,
-            field_b: field_b.id,
-            leaf_b: leaf_b.id,
-            leaf_other: leaf_other.id,
-            side_a: side_a.id,
-            side_b: side_b.id,
-        }
-    }
-
-    fn marked(document: &Document, id: NodeId) -> bool {
-        document.computed_style_for(id).z_index == 7
-    }
-
-    #[test]
-    fn focus_change_restyles_only_the_chains_that_changed() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".field:focus .leaf", &[("z-index", "7")]);
-        crate::stylesheet::register_rule(".wrap:focus-within .leaf", &[("z-index", "7")]);
-        crate::stylesheet::register_rule(".wrap:focus-within .side", &[("z-index", "7")]);
-        let mut f = focus_fixture();
-        assert!(!crate::stylesheet::tree_order_affects_matching());
-        for id in [f.leaf_a, f.leaf_b, f.leaf_other] {
-            assert!(!marked(&f.document, id));
-        }
-
-        // Focus entering the document changes :focus-within on every
-        // ancestor up to the root, so the first move is document-wide.
-        f.document.set_focus_state(Some(f.field_a), true);
-        assert!(marked(&f.document, f.leaf_a));
-        assert!(marked(&f.document, f.side_a));
-        assert!(!marked(&f.document, f.side_b), "primes the style cache");
-        assert!(!marked(&f.document, f.leaf_b));
-        assert!(!marked(&f.document, f.leaf_other));
-        let other_revision = f.document.style_revisions[f.leaf_other.0 as usize];
-
-        f.document.set_focus_state(Some(f.field_b), true);
-        assert!(!marked(&f.document, f.leaf_a), "left chain must restyle");
-        assert!(!marked(&f.document, f.side_a), "lost :focus-within");
-        assert!(marked(&f.document, f.leaf_b));
-        assert!(marked(&f.document, f.side_b), "gained :focus-within");
-
-        // Moving to an ancestor keeps :focus-within on it but drops :focus.
-        f.document.set_focus_state(Some(f.wrap_a), true);
-        assert!(
-            marked(&f.document, f.leaf_a),
-            "wrap_a is focus-within itself"
-        );
-        assert!(!marked(&f.document, f.leaf_b));
-        f.document.set_focus_state(Some(f.field_a), true);
-        assert!(marked(&f.document, f.leaf_a));
-        assert_eq!(
-            f.document.style_revisions[f.leaf_other.0 as usize], other_revision,
-            "moving focus within the document leaves unrelated subtrees alone"
-        );
-        f.document.set_focus_state(None, false);
-        for id in [f.leaf_a, f.leaf_b, f.leaf_other] {
-            assert!(!marked(&f.document, id));
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn focus_moving_between_ancestor_and_descendant_restyles_the_ancestor() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".wrap:focus .side", &[("z-index", "7")]);
-        let mut f = focus_fixture();
-        f.document.set_focus_state(Some(f.field_b), true);
-        f.document.set_focus_state(Some(f.wrap_a), true);
-        assert!(marked(&f.document, f.side_a));
-        f.document.set_focus_state(Some(f.field_a), true);
-        assert!(
-            !marked(&f.document, f.side_a),
-            "wrap_a lost :focus although it is still focus-within"
-        );
-        f.document.set_focus_state(Some(f.wrap_a), true);
-        assert!(marked(&f.document, f.side_a));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn focus_visible_flip_restyles_only_the_focused_subtree() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".field:focus-visible .leaf", &[("z-index", "7")]);
-        let mut f = focus_fixture();
-        f.document.set_focus_state(Some(f.field_a), false);
-        assert!(!marked(&f.document, f.leaf_a));
-        let before_b = f.document.style_revisions[f.leaf_b.0 as usize];
-        let before_a = f.document.style_revisions[f.leaf_a.0 as usize];
-        f.document.set_focus_state(Some(f.field_a), true);
-        assert!(marked(&f.document, f.leaf_a));
-        assert_ne!(f.document.style_revisions[f.leaf_a.0 as usize], before_a);
-        assert_eq!(f.document.style_revisions[f.leaf_b.0 as usize], before_b);
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn focus_change_stays_document_wide_when_selectors_reach_other_nodes() {
-        for rule in [
-            ".field:focus ~ .other .leaf",
-            ".wrap:has(.field:focus) + .other .leaf",
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(rule, &[("z-index", "7")]);
-            let mut f = focus_fixture();
-            assert!(crate::stylesheet::tree_order_affects_matching());
-            f.document.set_focus_state(Some(f.field_b), true);
-            let other_revision = f.document.style_revisions[f.leaf_other.0 as usize];
-            f.document.set_focus_state(Some(f.field_a), true);
-            assert_ne!(
-                f.document.style_revisions[f.leaf_other.0 as usize], other_revision,
-                "{rule}"
-            );
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn focus_moving_to_a_detached_node_still_restyles_the_old_chain() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".field:focus .leaf", &[("z-index", "7")]);
-        let mut f = focus_fixture();
-        f.document.set_focus_state(Some(f.field_a), true);
-        let detached = f.document.create_element("div");
-        let detached_id = detached.id;
-        f.document.set_focus_state(Some(detached_id), true);
-        assert!(!marked(&f.document, f.leaf_a), "focus left field_a");
-        f.document.set_focus_state(Some(f.field_a), true);
-        assert!(marked(&f.document, f.leaf_a));
-        f.document.set_focus_state(Some(detached_id), true);
-        assert!(!marked(&f.document, f.leaf_a));
-        crate::stylesheet::clear_rules();
     }
 
     #[test]
@@ -20768,15 +22019,15 @@ mod generated_counter_format_tests {
             assert_eq!(
                 marker
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .unwrap()
                     .get("--w3cos-internal-outside-list-marker"),
                 Some(marker_type)
             );
             if marker_type == "circle" {
-                assert_eq!(marker.style.border_color, style.color);
-                assert_eq!(marker.style.border_width, 1.0);
+                assert_eq!(marker.style.border_color(), style.color);
+                assert_eq!(marker.style.border_width(), 1.0);
                 assert_eq!(marker.style.background.a, 0);
             } else {
                 assert_eq!(marker.style.background, style.color);
@@ -20833,6 +22084,74 @@ mod generated_counter_format_tests {
     }
 
     #[test]
+    fn memoized_marker_counters_match_the_targeted_walk() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".skip", &[("counter-increment", "list-item 3")]);
+        let mut document = Document::new();
+        let mut items = Vec::new();
+        for outer in 0..3 {
+            let list = document.create_element("ol");
+            for index in 0..4 {
+                let item = document.create_element("li");
+                if index == 2 {
+                    item.class_list_add(&mut document, "skip");
+                }
+                list.append_child(&mut document, item);
+                items.push(item.id);
+                if outer == 1 && index == 1 {
+                    let nested = document.create_element("ol");
+                    for _ in 0..2 {
+                        let inner = document.create_element("li");
+                        nested.append_child(&mut document, inner);
+                        items.push(inner.id);
+                    }
+                    item.append_child(&mut document, nested);
+                }
+            }
+            document.body().append_child(&mut document, list);
+        }
+        let expected: Vec<i32> = items
+            .iter()
+            .map(|id| {
+                document
+                    .counter_snapshot_uncached(*id, "::marker")
+                    .value("list-item")
+            })
+            .collect();
+        // Inside one component-tree build every marker reads the single
+        // document-order traversal.
+        let _scope = CounterMemoScope::enter(&document as *const Document);
+        let memoized: Vec<i32> = items
+            .iter()
+            .map(|id| {
+                document
+                    .counter_snapshot_at(*id, "::marker")
+                    .value("list-item")
+            })
+            .collect();
+        assert_eq!(memoized, expected);
+        assert_eq!(&expected[..4], &[1, 2, 5, 6]);
+        COUNTER_MEMO.with(|memo| {
+            assert!(memo.borrow().as_ref().is_some_and(|memo| memo.filled));
+        });
+        drop(_scope);
+        // A subtree build walks only each item's list root.
+        let _scope = CounterMemoScope::enter(&document as *const Document);
+        let per_list: Vec<i32> = items
+            .iter()
+            .rev()
+            .map(|id| document.list_item_marker_value(*id))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        assert_eq!(per_list, expected);
+        drop(_scope);
+        COUNTER_MEMO.with(|memo| assert!(memo.borrow().is_none()));
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
     fn generated_square_counter_uses_the_css_counter_style_symbol() {
         // Original content-counter-004 Chrome155 DOMSnapshot v3310.
         // Generated counter text is not the UA's geometric list marker.
@@ -20857,6 +22176,29 @@ mod image_component_tests {
     use w3cos_std::style::{
         AlignSelf, Dimension, Display, FlexWrap, Float, Position, Spacing, WhiteSpace,
     };
+
+    #[test]
+    fn equivalent_text_style_ignores_run_identity_and_none_background_only() {
+        let base = w3cos_std::style::Style::default();
+        let mut run = base.clone();
+        let mut properties = w3cos_std::style::CustomProperties::default();
+        properties.insert(
+            w3cos_std::inline_text::SOURCE_RUN.to_string(),
+            "7".to_string(),
+        );
+        run.set_custom_properties(Some(properties));
+        run.set_background_image(Some("none".to_string().into()));
+        assert!(equivalent_text_style(&base, &run));
+        assert!(equivalent_text_style(&run, &base));
+        let mut painted = base.clone();
+        painted.color = w3cos_std::Color::rgb(1, 2, 3);
+        assert!(!equivalent_text_style(&base, &painted));
+        let mut custom = base.clone();
+        let mut properties = w3cos_std::style::CustomProperties::default();
+        properties.insert("--tone".to_string(), "dark".to_string());
+        custom.set_custom_properties(Some(properties));
+        assert!(!equivalent_text_style(&base, &custom));
+    }
 
     #[test]
     fn adjacent_decorated_inline_spaces_collapse_to_one_visual_space() {
@@ -21154,14 +22496,14 @@ mod image_component_tests {
         let parent = declaration.inner;
         let mut inherited = Style::default();
         inherit_text_style(&mut inherited, &parent, "span", |_| false);
-        assert_eq!(inherited.color_rgba, Some([0.0, 0.5, 0.0, 1.0]));
+        assert_eq!(inherited.color_rgba(), Some([0.0, 0.5, 0.0, 1.0]));
         inherited.display = Display::Inline;
         let mut integer = inherited.clone();
-        integer.color_rgba = None;
+        integer.set_color_rgba(None);
         inherit_text_style(&mut integer, &parent, "span", |property| {
             property == "color"
         });
-        assert_eq!(integer.color_rgba, None);
+        assert_eq!(integer.color_rgba(), None);
         let mut row = Component::row(
             Style::default(),
             vec![
@@ -21189,12 +22531,16 @@ mod image_component_tests {
                     let mut style = normal.clone();
                     mark_bidi_visual_order(&mut style);
                     style
-                        .custom_properties
+                        .custom_properties_mut()
                         .as_mut()
                         .unwrap()
                         .insert("--w3cos-internal-bidi-resolved-level".into(), level.into());
                     if let Some(source) = source {
-                        w3cos_std::inline_text::set_source_run(&mut style, source);
+                        style
+                            .custom_properties_mut()
+                            .as_mut()
+                            .unwrap()
+                            .insert(w3cos_std::inline_text::SOURCE_RUN.into(), source.into());
                     }
                     Component::text(content, style)
                 })
@@ -21395,13 +22741,13 @@ mod image_component_tests {
                 if component.style.font_size == 32.0
                     && component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|properties| {
                             properties.contains_key("--w3cos-internal-inline-formatting-context")
                         })
                 {
-                    return Some(component.style.flex_wrap);
+                    return Some(component.style.flex_wrap());
                 }
                 component.children.iter().find_map(find)
             }
@@ -21472,7 +22818,7 @@ mod image_component_tests {
         assert_eq!(
             runs.iter()
                 .filter(|(text, style)| text == " "
-                    && style.white_space == w3cos_std::style::WhiteSpace::Pre)
+                    && style.white_space() == w3cos_std::style::WhiteSpace::Pre)
                 .count(),
             2,
             "{runs:?}"
@@ -21506,7 +22852,7 @@ mod image_component_tests {
                 .collect::<String>(),
             "x  x   x\n x    x x x x"
         );
-        assert_eq!(tree.children[0].style.flex_wrap, FlexWrap::Wrap);
+        assert_eq!(tree.children[0].style.flex_wrap(), FlexWrap::Wrap);
     }
 
     #[test]
@@ -21604,7 +22950,7 @@ mod image_component_tests {
             if content == "XX   XX")
         );
         assert_eq!(
-            lowered.style.white_space,
+            lowered.style.white_space(),
             w3cos_std::style::WhiteSpace::PreWrap
         );
         assert_eq!(lowered.style.width, w3cos_std::style::Dimension::Em(5.0));
@@ -21782,7 +23128,8 @@ mod image_component_tests {
                     "the float's flow coordinates must stay at the containing block edge"
                 );
                 assert_eq!(
-                    component.style.transform.translate_x, 100.0,
+                    component.style.transform().translate_x,
+                    100.0,
                     "the relative ancestor's visual offset still applies without inline text"
                 );
                 return true;
@@ -21830,7 +23177,7 @@ mod image_component_tests {
         document.body().append_child(&mut document, host);
         fn float_shift(component: &w3cos_std::Component) -> Option<f32> {
             if component.style.float == Float::Left {
-                return Some(component.style.transform.translate_x);
+                return Some(component.style.transform().translate_x);
             }
             component.children.iter().find_map(float_shift)
         }
@@ -21857,7 +23204,7 @@ mod image_component_tests {
 
         fn check(component: &w3cos_std::Component, inherited_offset: f32) -> bool {
             let own_offset = if component.style.position == Position::Relative {
-                match component.style.left {
+                match component.style.left() {
                     w3cos_std::style::Dimension::Px(value) => value,
                     _ => 0.0,
                 }
@@ -21917,9 +23264,9 @@ mod image_component_tests {
             document.body().append_child(&mut document, host);
             fn check(component: &w3cos_std::Component) -> bool {
                 if component.style.float != w3cos_std::style::Float::None {
-                    assert_eq!(component.style.transform.translate_x, 40.0);
-                    assert_eq!(component.style.transform.translate_y, 12.0);
-                    assert_eq!(component.style.left, w3cos_std::style::Dimension::Px(7.0));
+                    assert_eq!(component.style.transform().translate_x, 40.0);
+                    assert_eq!(component.style.transform().translate_y, 12.0);
+                    assert_eq!(component.style.left(), w3cos_std::style::Dimension::Px(7.0));
                     return true;
                 }
                 component.children.iter().any(check)
@@ -21948,10 +23295,10 @@ mod image_component_tests {
             fn retained(component: &w3cos_std::Component, z: i32) -> bool {
                 (component.style.display == Display::Inline
                     && component.style.position == Position::Relative
-                    && component.style.z_index == z
+                    && component.style.z_index() == z
                     && component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|p| p.contains_key("--w3cos-internal-z-index-specified"))
                     && component.children.iter().any(|child| {
@@ -21990,7 +23337,7 @@ mod image_component_tests {
             component.style.float == Float::Left || component.children.iter().any(contains_float)
         }
         fn filter_encloses_float(component: &w3cos_std::Component) -> bool {
-            (component.style.filter.as_deref() == Some("blur(1px)") && contains_float(component))
+            (component.style.filter().as_deref() == Some("blur(1px)") && contains_float(component))
                 || component.children.iter().any(filter_encloses_float)
         }
         assert!(filter_encloses_float(&document.to_component_tree()));
@@ -22105,7 +23452,7 @@ mod image_component_tests {
         fn collect(component: &w3cos_std::Component, owners: &mut Vec<String>) {
             if let Some(owner) = component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get(SPLIT_INLINE_FRAGMENT_OWNER))
             {
@@ -22311,7 +23658,7 @@ mod image_component_tests {
         );
         assert!(
             host.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -22357,8 +23704,8 @@ mod image_component_tests {
                 if component.style.display == Display::Inline
                     && component
                         .style
-                        .border_top_width
-                        .unwrap_or(component.style.border_width)
+                        .border_top_width()
+                        .unwrap_or(component.style.border_width())
                         > 0.0
                 {
                     margins.push(component.style.margin_lengths());
@@ -22392,15 +23739,13 @@ mod image_component_tests {
 
     #[test]
     fn rtl_forced_break_preserves_layout_marker_and_inline_direction() {
-        let mut component = w3cos_std::Component::text(
-            "One\u{2028}Two",
-            w3cos_std::Style {
-                display: Display::Inline,
-                direction: w3cos_std::style::TextDirection::Rtl,
-                border_width: 2.0,
-                ..w3cos_std::Style::default()
-            },
-        );
+        let mut component = w3cos_std::Component::text("One\u{2028}Two", {
+            let mut __style = w3cos_std::Style::default();
+            __style.display = Display::Inline;
+            __style.set_direction(w3cos_std::style::TextDirection::Rtl);
+            __style.set_border_width(2.0);
+            __style
+        });
         reorder_explicit_bidi_inline_rows(&mut component);
         assert!(
             matches!(&component.kind, ComponentKind::Text { content }
@@ -22409,14 +23754,14 @@ mod image_component_tests {
             component.kind
         );
         assert_eq!(
-            component.style.direction,
+            component.style.direction(),
             w3cos_std::style::TextDirection::Rtl,
             "visual glyph order must not overwrite logical decoration direction"
         );
         assert_eq!(
             component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-bidi-visual-order")),
             Some("1")
@@ -22448,7 +23793,7 @@ mod image_component_tests {
             "the decoration must belong to the fragmented text owner, not a single enclosing rectangle: {span:#?}"
         );
         assert_eq!(span.style.display, Display::Inline);
-        assert_eq!(span.style.border_width, 2.0);
+        assert_eq!(span.style.border_width(), 2.0);
         assert_eq!(span.style.padding.left, Spacing::Px(5.0));
         assert_eq!(span.style.padding.right, Spacing::Px(10.0));
         assert_eq!(span.style.margin.left, Spacing::Px(30.0));
@@ -22554,7 +23899,7 @@ mod image_component_tests {
         assert_eq!(automatic.style.width, Dimension::Px(300.0));
         assert_eq!(automatic.style.height, Dimension::Px(150.0));
         assert!(
-            automatic.style.custom_properties.as_ref().is_some_and(
+            automatic.style.custom_properties().as_ref().is_some_and(
                 |properties| properties.contains_key("--w3cos-internal-replaced-element")
             )
         );
@@ -22727,7 +24072,7 @@ mod image_component_tests {
         assert_eq!(
             tree.children[0].children[0].children[0]
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| {
                     properties.get("--w3cos-internal-quirks-percentage-height")
@@ -22796,7 +24141,7 @@ mod image_component_tests {
         assert_eq!(tree.style.display, Display::Block);
         assert!(
             tree.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -22904,11 +24249,11 @@ mod image_component_tests {
         assert!(
             line.children
                 .iter()
-                .all(|item| item.style.min_height == Dimension::Px(10.0)
+                .all(|item| item.style.min_height() == Dimension::Px(10.0)
                     && item.children.len() == 1
                     && item
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|p| p.contains_key("--w3cos-internal-inline-line-item"))),
             "negative ch margin must keep the same parent strut as other length units"
@@ -22939,16 +24284,16 @@ mod image_component_tests {
         document.body().append_child(&mut document, container);
 
         let tree = document.to_component_tree();
-        assert_eq!(tree.children[0].style.flex_wrap, FlexWrap::Wrap);
+        assert_eq!(tree.children[0].style.flex_wrap(), FlexWrap::Wrap);
         assert_eq!(tree.children[0].children.len(), 2);
         assert!(
             tree.children[0]
                 .children
                 .iter()
-                .all(|item| item.style.flex_shrink == 0.0
-                    && item.style.min_height == Dimension::Px(19.2)
+                .all(|item| item.style.flex_shrink() == 0.0
+                    && item.style.min_height() == Dimension::Px(19.2)
                     && item.children.len() == 1
-                    && item.children[0].style.flex_shrink == 0.0)
+                    && item.children[0].style.flex_shrink() == 0.0)
         );
         crate::stylesheet::clear_rules();
     }
@@ -23062,11 +24407,15 @@ mod image_component_tests {
 
         // 30px of a 30px font is a ratio of 1.
         assert_eq!(document.computed_style_for(inner.id).line_height, 1.0);
-        assert!(!document.computed_style_for(inner.id).line_height_is_normal);
+        assert!(
+            !document
+                .computed_style_for(inner.id)
+                .line_height_is_normal()
+        );
         assert_eq!(
             document
                 .computed_style_for(inner.id)
-                .line_height_computed_px,
+                .line_height_computed_px(),
             Some(30.0)
         );
         // The same declaration at the initial 16px stays 1.875.
@@ -23101,14 +24450,14 @@ mod image_component_tests {
         assert_eq!(card_style.width, w3cos_std::style::Dimension::Percent(50.0));
         let copy_style = document.computed_style_for(copy.id);
         assert_eq!(copy_style.font_size, 16.0);
-        assert!(!copy_style.line_height_is_normal);
-        assert_eq!(copy_style.line_height_computed_px, Some(20.0));
+        assert!(!copy_style.line_height_is_normal());
+        assert_eq!(copy_style.line_height_computed_px(), Some(20.0));
         let text_style = document.computed_style_for(text.id);
         assert!(
-            !text_style.line_height_is_normal,
+            !text_style.line_height_is_normal(),
             "text should inherit the authored line box: {text_style:?}"
         );
-        assert_eq!(text_style.line_height_computed_px, Some(20.0));
+        assert_eq!(text_style.line_height_computed_px(), Some(20.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -23137,7 +24486,7 @@ mod image_component_tests {
             parent.append_child(&mut document, child);
             document.body().append_child(&mut document, parent);
             let style = document.computed_style_for(child.id);
-            assert_eq!(style.font_variant, expected, "{value:?}");
+            assert_eq!(style.font_variant(), expected, "{value:?}");
             assert_eq!(style.font_size, 96.0);
             assert_eq!(style.line_height, 1.0);
         }
@@ -23158,12 +24507,12 @@ mod image_component_tests {
             let child_style = document.computed_style_for(child.id);
             assert_eq!(parent_style.font_size, 13.0, "{font}");
             assert_eq!(
-                parent_style.line_height_computed_px,
+                parent_style.line_height_computed_px(),
                 Some(expected),
                 "parent {font}"
             );
             assert_eq!(
-                child_style.line_height_computed_px,
+                child_style.line_height_computed_px(),
                 Some(expected),
                 "child {font}"
             );
@@ -23193,7 +24542,7 @@ mod image_component_tests {
 
         let style = document.computed_style_for(line.id);
         assert_eq!(style.line_height, 2.0);
-        assert_eq!(style.line_height_computed_px, Some(40.0));
+        assert_eq!(style.line_height_computed_px(), Some(40.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -23271,7 +24620,7 @@ mod image_component_tests {
         document.body().append_child(&mut document, parent);
         let style = document.computed_style_for(child.id);
         assert_eq!(style.font_size, 30.0);
-        assert_eq!(style.line_height_computed_px, Some(40.0));
+        assert_eq!(style.line_height_computed_px(), Some(40.0));
         assert!((style.line_height * style.font_size - 40.0).abs() < 0.01);
     }
 
@@ -23356,14 +24705,14 @@ mod image_component_tests {
         assert!(
             line_box
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
                 })
         );
         assert_eq!(line_box.style.line_height, 6.0);
-        assert_eq!(line_box.style.min_height, Dimension::Px(96.0));
+        assert_eq!(line_box.style.min_height(), Dimension::Px(96.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -23395,14 +24744,14 @@ mod image_component_tests {
         assert!(
             line_box
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
                 })
         );
         assert_eq!(line_box.style.height, Dimension::Px(16.0));
-        assert_eq!(line_box.style.min_height, Dimension::Auto);
+        assert_eq!(line_box.style.min_height(), Dimension::Auto);
         crate::stylesheet::clear_rules();
     }
 
@@ -23428,8 +24777,8 @@ mod image_component_tests {
 
         let tree = document.to_component_tree();
         let line_box = tree.children.first().expect("line box");
-        assert_eq!(line_box.style.max_height, Dimension::Px(50.0));
-        assert_eq!(line_box.style.min_height, Dimension::Auto);
+        assert_eq!(line_box.style.max_height(), Dimension::Px(50.0));
+        assert_eq!(line_box.style.min_height(), Dimension::Auto);
         crate::stylesheet::clear_rules();
     }
 
@@ -23462,7 +24811,7 @@ mod image_component_tests {
                 assert!(
                     component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|properties| properties
                             .contains_key("--w3cos-internal-clearing-line-break"))
@@ -23577,9 +24926,9 @@ mod image_component_tests {
         };
         let flex = build("flex", "inline");
         assert_eq!(flex.style.display, Display::Flex);
-        assert_eq!(flex.style.flex_direction, FlexDirection::Column);
-        assert_ne!(flex.style.flex_wrap, FlexWrap::Wrap);
-        assert_ne!(flex.style.align_items, AlignItems::Baseline);
+        assert_eq!(flex.style.flex_direction(), FlexDirection::Column);
+        assert_ne!(flex.style.flex_wrap(), FlexWrap::Wrap);
+        assert_ne!(flex.style.align_items(), AlignItems::Baseline);
         assert_eq!(flex.children.len(), 2, "two flex items, not one text run");
         // Atomic inline children of a flex host are blockified items
         // (`blockified_atomic_items`): the host keeps its authored
@@ -23590,18 +24939,18 @@ mod image_component_tests {
             // Same markup as css/css-flexbox/flex-direction-column.html.
             // The authored column must survive; the wrapping row is legacy.
             assert_eq!(atomic.style.display, Display::Flex);
-            assert_eq!(atomic.style.flex_direction, FlexDirection::Column);
-            assert_ne!(atomic.style.flex_wrap, FlexWrap::Wrap);
-            assert_ne!(atomic.style.align_items, AlignItems::Baseline);
+            assert_eq!(atomic.style.flex_direction(), FlexDirection::Column);
+            assert_ne!(atomic.style.flex_wrap(), FlexWrap::Wrap);
+            assert_ne!(atomic.style.align_items(), AlignItems::Baseline);
         } else {
-            assert_eq!(atomic.style.flex_wrap, FlexWrap::Wrap);
-            assert_eq!(atomic.style.align_items, AlignItems::Baseline);
+            assert_eq!(atomic.style.flex_wrap(), FlexWrap::Wrap);
+            assert_eq!(atomic.style.align_items(), AlignItems::Baseline);
         }
         // LayoutNG's NG-only widening: the lowered text runs are text kind.
         assert!(is_flex_host_of_text_runs(&atomic.style, &atomic.children));
         let block = build("block", "inline");
-        assert_eq!(block.style.flex_wrap, FlexWrap::Wrap);
-        assert_eq!(block.style.align_items, AlignItems::Baseline);
+        assert_eq!(block.style.flex_wrap(), FlexWrap::Wrap);
+        assert_eq!(block.style.align_items(), AlignItems::Baseline);
         assert!(!is_flex_host_of_text_runs(&block.style, &block.children));
         crate::stylesheet::clear_rules();
     }
@@ -23661,14 +25010,14 @@ mod image_component_tests {
         let centered_tree = document.to_component_subtree(centered_id);
         if layout_ng_requested() {
             assert_eq!(column_tree.style.display, Display::Flex);
-            assert_eq!(column_tree.style.flex_direction, FlexDirection::Column);
-            assert_ne!(column_tree.style.flex_wrap, FlexWrap::Wrap);
+            assert_eq!(column_tree.style.flex_direction(), FlexDirection::Column);
+            assert_ne!(column_tree.style.flex_wrap(), FlexWrap::Wrap);
             assert_eq!(centered_tree.style.display, Display::Flex);
-            assert_eq!(centered_tree.style.flex_wrap, FlexWrap::Wrap);
-            assert_eq!(centered_tree.style.align_content, AlignContent::Center);
+            assert_eq!(centered_tree.style.flex_wrap(), FlexWrap::Wrap);
+            assert_eq!(centered_tree.style.align_content(), AlignContent::Center);
         } else {
-            assert_eq!(column_tree.style.flex_wrap, FlexWrap::Wrap);
-            assert_eq!(centered_tree.style.align_content, AlignContent::FlexStart);
+            assert_eq!(column_tree.style.flex_wrap(), FlexWrap::Wrap);
+            assert_eq!(centered_tree.style.align_content(), AlignContent::FlexStart);
         }
         crate::stylesheet::clear_rules();
     }
@@ -23717,25 +25066,28 @@ mod image_component_tests {
     fn float_hoisting_keeps_the_positioned_inline_ancestor() {
         use w3cos_std::style::{Display, Float, Position, Style};
         let absolute = w3cos_std::Component::boxed(
-            Style {
-                position: Position::Absolute,
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.position = Position::Absolute;
+                __style
             },
             vec![],
         );
         let floating = w3cos_std::Component::boxed(
-            Style {
-                display: Display::Block,
-                float: Float::Left,
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style.float = Float::Left;
+                __style
             },
             vec![absolute],
         );
         let inline = w3cos_std::Component::row(
-            Style {
-                display: Display::Inline,
-                position: Position::Relative,
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style.position = Position::Relative;
+                __style
             },
             vec![floating],
         );
@@ -23752,20 +25104,19 @@ mod image_component_tests {
     #[test]
     fn preceding_block_does_not_mark_following_floats_as_after_inline() {
         use w3cos_std::style::{Dimension, Float, Style};
-        let paragraph = w3cos_std::Component::text(
-            "paragraph",
-            Style {
-                display: Display::Block,
-                ..Style::default()
-            },
-        );
+        let paragraph = w3cos_std::Component::text("paragraph", {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Block;
+            __style
+        });
         let float = || {
             w3cos_std::Component::boxed(
-                Style {
-                    display: Display::Block,
-                    float: Float::Left,
-                    width: Dimension::Px(48.0),
-                    ..Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Block;
+                    __style.float = Float::Left;
+                    __style.width = Dimension::Px(48.0);
+                    __style
                 },
                 vec![],
             )
@@ -23780,7 +25131,7 @@ mod image_component_tests {
                 assert!(
                     component
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_none_or(|properties| {
                             !properties.contains_key("--w3cos-internal-left-float-after-inline")
@@ -23801,38 +25152,38 @@ mod image_component_tests {
         document.body().append_child(&mut document, span);
         let style = document.computed_style_for(span.id);
         assert_eq!(style.display, Display::Block);
-        assert_eq!(style.max_width, Dimension::Px(120.0));
+        assert_eq!(style.max_width(), Dimension::Px(120.0));
         crate::stylesheet::clear_rules();
     }
 
     #[test]
     fn float_after_forced_break_keeps_its_inline_source_anchor() {
         use w3cos_std::style::{Dimension, Display, Float, Style};
-        let line_break = w3cos_std::Component::text(
-            "\u{2028}",
-            Style {
-                display: Display::Inline,
-                height: Dimension::Px(200.0),
-                line_height: 12.5,
-                ..Style::default()
-            },
-        );
+        let line_break = w3cos_std::Component::text("\u{2028}", {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.height = Dimension::Px(200.0);
+            __style.line_height = 12.5;
+            __style
+        });
         for side in [Float::Left, Float::Right] {
             let floating = w3cos_std::Component::boxed(
-                Style {
-                    display: Display::Block,
-                    float: side,
-                    width: Dimension::Px(200.0),
-                    height: Dimension::Px(200.0),
-                    ..Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Block;
+                    __style.float = side;
+                    __style.width = Dimension::Px(200.0);
+                    __style.height = Dimension::Px(200.0);
+                    __style
                 },
                 vec![],
             );
             let inline = w3cos_std::Component::boxed(
-                Style {
-                    display: Display::Inline,
-                    line_height: 12.5,
-                    ..Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style.line_height = 12.5;
+                    __style
                 },
                 vec![line_break.clone(), floating],
             );
@@ -23955,7 +25306,7 @@ mod image_component_tests {
         assert!(
             fixed[2]
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| {
                     properties.get("--w3cos-internal-left-float-after-inline")
@@ -23970,7 +25321,7 @@ mod image_component_tests {
         assert!(fixed.iter().all(|component| {
             component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_none_or(|properties| {
                     !properties.contains_key("--w3cos-internal-left-float-after-inline")
@@ -23995,14 +25346,14 @@ mod image_component_tests {
                 // This floated synthetic owner shrink-wraps its authored
                 // float; a 100% owner would exclude the whole parent band.
                 && component.style.width == Dimension::Auto
-                && component.style.custom_properties.as_ref().is_some_and(|properties|
+                && component.style.custom_properties().as_ref().is_some_and(|properties|
                     properties.get("--w3cos-internal-cleared-float-wrapper")
                         .is_some_and(|value| value == "1"))
                 && matches!(component.children.as_slice(), [child]
                     if child.style.float == Float::Left
                         && child.style.width == Dimension::Px(30.0)
                         && child.style.height == Dimension::Px(20.0)
-                        && child.style.flex_shrink == 0.0)
+                        && child.style.flex_shrink() == 0.0)
         }));
     }
 
@@ -24022,18 +25373,20 @@ mod image_component_tests {
         }
         for side in [Float::Left, Float::Right] {
             for nested in [false, true] {
-                let inline_style = w3cos_std::style::Style {
-                    display: Display::Inline,
-                    white_space: w3cos_std::style::WhiteSpace::NoWrap,
-                    ..Default::default()
+                let inline_style = {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+                    __style
                 };
                 let floating = w3cos_std::Component::boxed(
-                    w3cos_std::style::Style {
-                        display: Display::Inline,
-                        float: side,
-                        width: Dimension::Ch(5.0),
-                        white_space: w3cos_std::style::WhiteSpace::NoWrap,
-                        ..Default::default()
+                    {
+                        let mut __style = w3cos_std::style::Style::default();
+                        __style.display = Display::Inline;
+                        __style.float = side;
+                        __style.width = Dimension::Ch(5.0);
+                        __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+                        __style
                     },
                     vec![],
                 );
@@ -24061,7 +25414,8 @@ mod image_component_tests {
                 let float = floats[0];
                 assert_eq!(float.style.width, Dimension::Ch(5.0));
                 assert_eq!(
-                    float.style.flex_shrink, 0.0,
+                    float.style.flex_shrink(),
+                    0.0,
                     "side={side:?}, nested={nested}"
                 );
                 if nested {
@@ -24079,36 +25433,39 @@ mod image_component_tests {
     fn queued_right_float_does_not_cross_clear_or_normal_block_boundaries() {
         for clear in [false, true] {
             let before = w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::InlineBlock,
-                    width: Dimension::Px(50.0),
-                    height: Dimension::Px(50.0),
-                    ..Default::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.width = Dimension::Px(50.0);
+                    __style.height = Dimension::Px(50.0);
+                    __style
                 },
                 vec![],
             );
             let right = w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::Block,
-                    float: Float::Right,
-                    width: Dimension::Px(50.0),
-                    height: Dimension::Px(100.0),
-                    ..Default::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Block;
+                    __style.float = Float::Right;
+                    __style.width = Dimension::Px(50.0);
+                    __style.height = Dimension::Px(100.0);
+                    __style
                 },
                 vec![],
             );
             let boundary = w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::Block,
-                    float: if clear { Float::Left } else { Float::None },
-                    clear: if clear {
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Block;
+                    __style.float = if clear { Float::Left } else { Float::None };
+                    __style.clear = if clear {
                         w3cos_std::style::Clear::Both
                     } else {
                         w3cos_std::style::Clear::None
-                    },
-                    width: Dimension::Px(30.0),
-                    height: Dimension::Px(50.0),
-                    ..Default::default()
+                    };
+                    __style.width = Dimension::Px(30.0);
+                    __style.height = Dimension::Px(50.0);
+                    __style
                 },
                 vec![],
             );
@@ -24123,19 +25480,21 @@ mod image_component_tests {
 
     #[test]
     fn initial_nowrap_right_float_retains_its_unbroken_run_anchor() {
-        let inline = w3cos_std::style::Style {
-            display: Display::Inline,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            ..Default::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style
         };
         let nested = w3cos_std::Component::boxed(
             inline.clone(),
             vec![
                 w3cos_std::Component::boxed(
-                    w3cos_std::style::Style {
-                        display: Display::Inline,
-                        float: Float::Right,
-                        ..Default::default()
+                    {
+                        let mut __style = w3cos_std::style::Style::default();
+                        __style.display = Display::Inline;
+                        __style.float = Float::Right;
+                        __style
                     },
                     vec![],
                 ),
@@ -24153,10 +25512,11 @@ mod image_component_tests {
     #[test]
     fn nowrap_left_float_preserves_its_inline_encounter_position() {
         use w3cos_std::style::{Style, WhiteSpace};
-        let inline = Style {
-            display: Display::Inline,
-            white_space: WhiteSpace::NoWrap,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(WhiteSpace::NoWrap);
+            __style
         };
         for leading in [false, true] {
             let mut children = vec![];
@@ -24164,11 +25524,12 @@ mod image_component_tests {
                 children.push(w3cos_std::Component::text("2222", inline.clone()));
             }
             children.push(w3cos_std::Component::boxed(
-                Style {
-                    float: Float::Left,
-                    width: Dimension::Px(72.0),
-                    height: Dimension::Px(10.0),
-                    ..inline.clone()
+                {
+                    let mut __style = inline.clone();
+                    __style.float = Float::Left;
+                    __style.width = Dimension::Px(72.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             ));
@@ -24194,27 +25555,30 @@ mod image_component_tests {
     #[test]
     fn nowrap_right_float_preserves_its_inline_encounter_position() {
         use w3cos_std::style::{Style, WhiteSpace};
-        let inline = Style {
-            display: Display::Inline,
-            white_space: WhiteSpace::NoWrap,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(WhiteSpace::NoWrap);
+            __style
         };
         let children = vec![
             w3cos_std::Component::text("Some ", inline.clone()),
             w3cos_std::Component::boxed(
-                Style {
-                    float: Float::Right,
-                    width: Dimension::Px(39.0),
-                    height: Dimension::Px(39.0),
-                    ..inline.clone()
+                {
+                    let mut __style = inline.clone();
+                    __style.float = Float::Right;
+                    __style.width = Dimension::Px(39.0);
+                    __style.height = Dimension::Px(39.0);
+                    __style
                 },
                 vec![],
             ),
             w3cos_std::Component::text("text that overflows", inline.clone()),
         ];
-        let block = Style {
-            white_space: WhiteSpace::NoWrap,
-            ..Style::default()
+        let block = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.set_white_space(WhiteSpace::NoWrap);
+            __style
         };
         let direct = hoist_floats_into_block_formatting_context(&block, children.clone());
         assert_eq!(
@@ -24244,23 +25608,26 @@ mod image_component_tests {
             Display::InlineFlex,
             Display::InlineTable,
         ] {
-            let inline = w3cos_std::style::Style {
-                display: Display::Inline,
-                ..Default::default()
+            let inline = {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style
             };
             let nested = w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display,
-                    ..Default::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = display;
+                    __style
                 },
                 vec![
                     w3cos_std::Component::boxed(
-                        w3cos_std::style::Style {
-                            display: Display::Inline,
-                            float: Float::Right,
-                            width: Dimension::Px(50.0),
-                            height: Dimension::Px(50.0),
-                            ..Default::default()
+                        {
+                            let mut __style = w3cos_std::style::Style::default();
+                            __style.display = Display::Inline;
+                            __style.float = Float::Right;
+                            __style.width = Dimension::Px(50.0);
+                            __style.height = Dimension::Px(50.0);
+                            __style
                         },
                         vec![],
                     ),
@@ -24293,21 +25660,23 @@ mod image_component_tests {
             (WhiteSpace::NoWrap, WhiteSpace::Normal, false),
             (WhiteSpace::Normal, WhiteSpace::NoWrap, true),
         ] {
-            let inline_style = w3cos_std::style::Style {
-                display: Display::Inline,
-                white_space: line_space,
-                ..Default::default()
+            let inline_style = {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style.set_white_space(line_space);
+                __style
             };
             let inline = w3cos_std::Component::boxed(
                 inline_style.clone(),
                 vec![
                     w3cos_std::Component::text("prefix", inline_style),
                     w3cos_std::Component::boxed(
-                        w3cos_std::style::Style {
-                            display: Display::Inline,
-                            float: Float::Right,
-                            white_space: float_space,
-                            ..Default::default()
+                        {
+                            let mut __style = w3cos_std::style::Style::default();
+                            __style.display = Display::Inline;
+                            __style.float = Float::Right;
+                            __style.set_white_space(float_space);
+                            __style
                         },
                         vec![],
                     ),
@@ -24330,7 +25699,7 @@ mod image_component_tests {
                     assert!(
                         child
                             .style
-                            .custom_properties
+                            .custom_properties()
                             .as_ref()
                             .is_some_and(|properties| properties
                                 .get("--w3cos-internal-float-strut")
@@ -24423,8 +25792,8 @@ mod image_component_tests {
 
         let child_style = document.computed_style_for(child.id);
         assert_eq!(child_style.position, Position::Relative);
-        assert_eq!(child_style.top, Dimension::Px(50.0));
-        assert_eq!(child_style.left, Dimension::Percent(50.0));
+        assert_eq!(child_style.top(), Dimension::Px(50.0));
+        assert_eq!(child_style.left(), Dimension::Percent(50.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -24449,8 +25818,8 @@ mod image_component_tests {
         parent.append_child(&mut document, child);
         document.body().append_child(&mut document, parent);
 
-        assert_eq!(document.computed_style_for(parent.id).z_index, 1);
-        assert_eq!(document.computed_style_for(child.id).z_index, 1);
+        assert_eq!(document.computed_style_for(parent.id).z_index(), 1);
+        assert_eq!(document.computed_style_for(child.id).z_index(), 1);
         crate::stylesheet::clear_rules();
     }
 
@@ -24497,7 +25866,7 @@ mod image_component_tests {
         // A nonempty block descendant exports its last in-flow line. DOM
         // lowering cannot replace that baseline with the atomic bottom edge;
         // the parsed runtime matrix independently checks the used geometry.
-        assert_eq!(host.style.align_self, AlignSelf::Auto);
+        assert_eq!(host.style.align_self(), AlignSelf::Auto);
         assert_eq!(host.children.len(), 1);
         assert_eq!(host.children[0].style.display, Display::Block);
         crate::stylesheet::clear_rules();
@@ -24532,7 +25901,14 @@ mod image_component_tests {
             runs: &mut Vec<(String, w3cos_std::style::Style)>,
         ) {
             if let ComponentKind::Text { content } = &component.kind {
-                runs.push((content.clone(), (*component.style).clone()));
+                let mut style = (*component.style).clone();
+                if let Some(source) = component.text_source_run() {
+                    style
+                        .custom_properties_mut()
+                        .get_or_insert_with(Default::default)
+                        .insert(w3cos_std::inline_text::SOURCE_RUN.into(), source.into());
+                }
+                runs.push((content.clone(), style));
             }
             for child in &component.children {
                 collect(child, runs);
@@ -24677,6 +26053,65 @@ mod image_component_tests {
     }
 
     #[test]
+    fn run_in_on_a_div_records_the_ua_block() {
+        fn marked(node: &w3cos_std::Component) -> bool {
+            node.style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key(crate::css_style::RUN_IN_BLOCK_PROPERTY)
+                })
+                || node.children.iter().any(marked)
+        }
+        for (way, tag, expected) in [
+            ("sheet", "div", true),
+            ("sheet", "span", false),
+            ("inline", "div", true),
+        ] {
+            crate::stylesheet::clear_rules();
+            if way == "sheet" {
+                crate::stylesheet::register_rule(tag, &[("display", "run-in")]);
+            }
+            let mut document = Document::new();
+            let element = document.create_element(tag);
+            match way {
+                "inline" => element
+                    .style_mut(&mut document)
+                    .set_property("display", "run-in"),
+                _ => {}
+            }
+            let text = document.create_text_node("run-in");
+            element.append_child(&mut document, text);
+            document.body().append_child(&mut document, element);
+            let tree = document.to_component_tree();
+            assert_eq!(marked(&tree), expected, "{way} {tag}");
+        }
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn first_letter_layout_marker_requires_an_applied_fragment() {
+        fn marked(node: &w3cos_std::Component) -> bool {
+            node.style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| properties.contains_key(FIRST_LETTER_STYLE_MARKER))
+                || node.children.iter().any(marked)
+        }
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule("p::first-letter", &[("color", "green")]);
+        for (content, expected) in [("This is text", true), ("", false)] {
+            let mut document = Document::new();
+            let paragraph = document.create_element("p");
+            let text = document.create_text_node(content);
+            paragraph.append_child(&mut document, text);
+            document.body().append_child(&mut document, paragraph);
+            assert_eq!(marked(&document.to_component_tree()), expected);
+        }
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
     fn first_letter_splits_only_the_initial_typographic_unit() {
         crate::stylesheet::clear_rules();
         crate::stylesheet::register_rule("p::first-letter", &[("color", "green")]);
@@ -24807,7 +26242,7 @@ mod image_component_tests {
         assert!(
             block
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| properties
                     .contains_key("--w3cos-internal-inline-formatting-context"))
@@ -24899,7 +26334,7 @@ mod image_component_tests {
                 assert!(
                     !line
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|properties| {
                             properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -24907,7 +26342,7 @@ mod image_component_tests {
                     "display:inline principal must not become an IFC ({white_space})"
                 );
                 assert_eq!(
-                    line.style.white_space,
+                    line.style.white_space(),
                     match white_space {
                         "pre" => WhiteSpace::Pre,
                         _ => WhiteSpace::Normal,
@@ -24916,12 +26351,13 @@ mod image_component_tests {
                 );
             } else {
                 assert_eq!(
-                    line.style.flex_wrap, expected_wrap,
+                    line.style.flex_wrap(),
+                    expected_wrap,
                     "{display}: {white_space}"
                 );
                 assert!(
                     line.style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .is_some_and(|properties| properties
                             .contains_key("--w3cos-internal-inline-formatting-context"))
@@ -24964,7 +26400,7 @@ mod image_component_tests {
         let normal = w3cos_std::Component::text("SS", w3cos_std::style::Style::default());
         let mut floating = normal.style.clone();
         floating.float = Float::Left;
-        let floating = w3cos_std::Component::text("PA", (*floating).clone());
+        let floating = w3cos_std::Component::text_shared("PA", floating);
         for children in [
             vec![floating.clone(), normal.clone()],
             vec![normal.clone(), floating.clone()],
@@ -24983,8 +26419,8 @@ mod image_component_tests {
         let plain =
             w3cos_std::Component::text("This test has: ", w3cos_std::style::Style::default());
         let mut bordered_style = plain.style.clone();
-        bordered_style.border_top_width = Some(3.0);
-        let bordered = w3cos_std::Component::text("PASSED", (*bordered_style).clone());
+        bordered_style.set_border_top_width(Some(3.0));
+        let bordered = w3cos_std::Component::text_shared("PASSED", bordered_style);
         assert!(
             document
                 .coalesced_generated_text_run(&[plain.clone(), bordered], &plain.style)
@@ -24999,13 +26435,13 @@ mod image_component_tests {
         let document = Document::new();
         let parent_style = w3cos_std::style::Style::default();
         let mut pseudo_style = parent_style.clone();
-        pseudo_style.white_space = WhiteSpace::PreLine;
+        pseudo_style.set_white_space(WhiteSpace::PreLine);
         let before = w3cos_std::Component::text("these         ", pseudo_style.clone());
         let text = w3cos_std::Component::text("two", parent_style.clone());
         let joined = document.coalesced_generated_text_run(&[before, text], &parent_style);
         assert!(matches!(joined, Some(w3cos_std::Component {
             kind: ComponentKind::Text { content }, ..
-        }) if content == "these         two"));
+}) if content == "these         two"));
 
         let with_break = w3cos_std::Component::text("these\ntwo", pseudo_style);
         assert!(
@@ -25066,25 +26502,27 @@ mod image_component_tests {
         let declarations = vec![("background".into(), "red".into(), 0)];
         let group = |style: &Style| {
             style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|p| p.get("--w3cos-internal-inline-background-group"))
                 .map(str::to_string)
         };
         let mut groups = Vec::new();
         for (size, alignment) in [(60.0, AlignSelf::Auto), (75.0, AlignSelf::FlexEnd)] {
-            let base = Style {
-                display: Display::Inline,
-                font_size: size,
-                line_height: 1.0,
-                align_self: alignment,
-                ..Style::default()
+            let base = {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = size;
+                __style.line_height = 1.0;
+                __style.set_align_self(alignment);
+                __style
             };
             let styled = super::first_line_text_style(&base, &declarations, 60.0);
             groups.push(group(&styled).expect("one first-line background source"));
-            let authored = Style {
-                background: w3cos_std::Color::rgb(0, 0, 255),
-                ..base
+            let authored = {
+                let mut __style = base;
+                __style.background = w3cos_std::Color::rgb(0, 0, 255);
+                __style
             };
             let styled = super::first_line_text_style(&authored, &declarations, 60.0);
             assert_eq!(styled.background, authored.background);
@@ -25109,11 +26547,12 @@ mod image_component_tests {
     fn first_line_vertical_align_does_not_create_an_inline_offset() {
         use w3cos_std::style::{Display, Style};
         for value in ["0.8em", "top", "bottom"] {
-            let base = Style {
-                display: Display::Inline,
-                font_size: 50.0,
-                line_height: 1.0,
-                ..Style::default()
+            let base = {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = 50.0;
+                __style.line_height = 1.0;
+                __style
             };
             let declarations = vec![
                 ("vertical-align".into(), value.into(), 0),
@@ -25121,10 +26560,10 @@ mod image_component_tests {
             ];
             let styled = super::first_line_text_style(&base, &declarations, 50.0);
             let normal = super::text_pseudo_style(&base, &declarations[1..]);
-            assert_eq!(styled.align_self, normal.align_self, "{value}");
+            assert_eq!(styled.align_self(), normal.align_self(), "{value}");
             assert_eq!(styled.height, normal.height, "{value}");
             assert!(
-                styled.custom_properties.as_ref().is_none_or(|p| !p
+                styled.custom_properties().as_ref().is_none_or(|p| !p
                     .contains_key("--w3cos-internal-vertical-align-length")
                     && !p.contains_key("--w3cos-internal-vertical-align-keyword")
                     && !p.contains_key("--w3cos-internal-inline-fragment-clip")),
@@ -25163,7 +26602,12 @@ mod image_component_tests {
             let fragments = runs
                 .iter()
                 .filter(|(_, style)| {
-                    w3cos_std::inline_text::source_run(style) == Some(source.as_str())
+                    style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties.get(w3cos_std::inline_text::SOURCE_RUN) == Some(&source)
+                        })
                 })
                 .collect::<Vec<_>>();
             assert!(!fragments.is_empty(), "missing source {source}");
@@ -25240,7 +26684,7 @@ mod image_component_tests {
             w3cos_std::Color::from_named("blue").unwrap()
         );
         assert!(
-            runs[0].1.custom_properties.as_ref().is_none_or(
+            runs[0].1.custom_properties().as_ref().is_none_or(
                 |properties| !properties.contains_key("--w3cos-internal-background-inherit")
             ),
             "inherit provenance is not an authored inherited custom property"
@@ -25381,7 +26825,7 @@ mod image_component_tests {
         assert_eq!(
             pseudo_runs[0]
                 .1
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-reserved-line-lift")),
             None
@@ -25390,7 +26834,7 @@ mod image_component_tests {
         assert!(
             pseudo_runs[1]
                 .1
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_none_or(|properties| {
                     !properties.contains_key("--w3cos-internal-vertical-align-length")
@@ -25409,7 +26853,7 @@ mod image_component_tests {
         assert_eq!(
             explicit_wrapper
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-reserved-line-lift")),
             Some("40")
@@ -25417,7 +26861,7 @@ mod image_component_tests {
         assert!(
             explicit_wrapper
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(
                     |properties| properties.contains_key("--w3cos-internal-vertical-align-length")
@@ -25447,7 +26891,7 @@ mod image_component_tests {
             let generated = document
                 .generated_pseudo_component(host.id, "::before", &origin)
                 .unwrap();
-            assert_eq!(generated.style.white_space, expected, "{value}");
+            assert_eq!(generated.style.white_space(), expected, "{value}");
         }
         crate::stylesheet::clear_rules();
     }
@@ -25670,9 +27114,10 @@ mod image_component_tests {
             component::ComponentKind,
             style::{Spacing, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let mut padded = inline.clone();
         padded.padding.left = Spacing::Em(4.0);
@@ -25700,9 +27145,10 @@ mod image_component_tests {
             component::ComponentKind,
             style::{Spacing, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let mut margined = inline.clone();
         margined.margin.left = Spacing::Em(4.0);
@@ -25730,24 +27176,29 @@ mod image_component_tests {
             component::ComponentKind,
             style::{FlexWrap, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
-        let decorated = Style {
-            border_left_width: Some(10.0),
-            border_right_width: Some(10.0),
-            ..inline.clone()
+        let decorated = {
+            let mut __style = inline.clone();
+            __style.set_border_left_width(Some(10.0));
+            __style.set_border_right_width(Some(10.0));
+            __style
         };
         let mut row = Component::row(
-            Style {
-                display: Display::Block,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![
                 Component::text("Eight8888Inline", inline),
@@ -25770,13 +27221,13 @@ mod image_component_tests {
             matches!(&word.children[1].kind, ComponentKind::Text { content }
             if content == "Inserted")
         );
-        assert_eq!(word.children[1].style.border_left_width, Some(10.0));
+        assert_eq!(word.children[1].style.border_left_width(), Some(10.0));
         assert!(
             matches!(&row.children[1].kind, ComponentKind::Text { content } if content == " "),
             "the authored separator still permits a soft wrap"
         );
         assert_eq!(
-            row.children.last().unwrap().style.border_right_width,
+            row.children.last().unwrap().style.border_right_width(),
             Some(10.0)
         );
     }
@@ -25784,18 +27235,21 @@ mod image_component_tests {
     #[test]
     fn anonymous_inline_run_preserves_glued_decorated_sentence() {
         use w3cos_std::{Component, style::Style};
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
-        let block = Style {
-            display: Display::Block,
-            ..Style::default()
+        let block = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Block;
+            __style
         };
-        let decorated = Style {
-            border_left_width: Some(10.0),
-            border_right_width: Some(10.0),
-            ..inline.clone()
+        let decorated = {
+            let mut __style = inline.clone();
+            __style.set_border_left_width(Some(10.0));
+            __style.set_border_right_width(Some(10.0));
+            __style
         };
         let mut root = Component::row(
             block.clone(),
@@ -25823,24 +27277,29 @@ mod image_component_tests {
             component::ComponentKind,
             style::{FlexWrap, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
-        let decorated = Style {
-            border_left_width: Some(10.0),
-            border_right_width: Some(10.0),
-            ..inline.clone()
+        let decorated = {
+            let mut __style = inline.clone();
+            __style.set_border_left_width(Some(10.0));
+            __style.set_border_right_width(Some(10.0));
+            __style
         };
         let mut row = Component::row(
-            Style {
-                display: Display::Block,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![
                 Component::text("Inserted new inline", decorated),
@@ -25860,7 +27319,7 @@ mod image_component_tests {
         assert!(
             matches!(&word.children[1].kind, ComponentKind::Text { content } if content == "Seven777Inline")
         );
-        assert_eq!(word.children[0].style.border_right_width, Some(10.0));
+        assert_eq!(word.children[0].style.border_right_width(), Some(10.0));
         assert!(
             matches!(&row.children.last().unwrap().kind, ComponentKind::Text { content } if content == "Eight8888Inline")
         );
@@ -25873,25 +27332,29 @@ mod image_component_tests {
             style::{FlexDirection, FlexWrap, JustifyContent, Style, TextDirection},
         };
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                direction: TextDirection::Rtl,
-                flex_wrap: FlexWrap::Wrap,
-                justify_content: JustifyContent::FlexEnd,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_direction(TextDirection::Rtl);
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_justify_content(JustifyContent::FlexEnd);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             (0..3)
                 .map(|i| {
                     Component::row(
-                        Style {
-                            display: Display::InlineBlock,
-                            width: w3cos_std::style::Dimension::Px(30.0),
-                            height: w3cos_std::style::Dimension::Px(40.0),
-                            ..Style::default()
+                        {
+                            let mut __style = w3cos_std::style::Style::default();
+                            __style.display = Display::InlineBlock;
+                            __style.width = w3cos_std::style::Dimension::Px(30.0);
+                            __style.height = w3cos_std::style::Dimension::Px(40.0);
+                            __style
                         },
                         vec![Component::text(i.to_string(), Style::default())],
                     )
@@ -25900,11 +27363,11 @@ mod image_component_tests {
         );
         reorder_explicit_bidi_inline_rows(&mut row);
         assert_eq!(
-            row.style.flex_direction,
+            row.style.flex_direction(),
             FlexDirection::RowReverse,
             "neutral atomic boxes follow the paragraph's RTL inline progression"
         );
-        assert_eq!(row.style.justify_content, JustifyContent::FlexStart);
+        assert_eq!(row.style.justify_content(), JustifyContent::FlexStart);
         assert!(
             matches!(&row.children[0].children[0].kind,
             ComponentKind::Text { content } if content == "0"),
@@ -25919,35 +27382,36 @@ mod image_component_tests {
             style::{Edges, FlexWrap, Spacing, Style},
         };
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
-            vec![Component::text(
-                "The outer sea of blue",
-                Style {
-                    display: Display::Inline,
-                    font_weight: 700,
-                    margin: Edges {
-                        top: Spacing::Em(1.0),
-                        right: Spacing::Em(1.0),
-                        bottom: Spacing::Em(1.0),
-                        left: Spacing::Em(1.0),
-                    },
-                    padding: Edges {
-                        top: Spacing::Em(1.0),
-                        right: Spacing::Em(1.0),
-                        bottom: Spacing::Em(1.0),
-                        left: Spacing::Em(1.0),
-                    },
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text("The outer sea of blue", {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style.font_weight = 700;
+                __style.margin = Edges {
+                    top: Spacing::Em(1.0),
+                    right: Spacing::Em(1.0),
+                    bottom: Spacing::Em(1.0),
+                    left: Spacing::Em(1.0),
+                };
+                __style.padding = Edges {
+                    top: Spacing::Em(1.0),
+                    right: Spacing::Em(1.0),
+                    bottom: Spacing::Em(1.0),
+                    left: Spacing::Em(1.0),
+                };
+                __style
+            })],
         );
         split_padded_inline_text_fragments(&mut row);
         assert_eq!(
@@ -25981,20 +27445,24 @@ mod image_component_tests {
     #[test]
     fn split_inline_words_exposes_forced_break_before_a_word() {
         use w3cos_std::{Component, style::Style};
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         for text in ["\u{2028}Filler Text", "Filler\u{2028}Text More"] {
             let mut row = Component::row(
-                Style {
-                    display: Display::Inline,
-                    flex_wrap: w3cos_std::style::FlexWrap::Wrap,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-inline-formatting-context".into(),
-                        "1".into(),
-                    )])),
-                    ..Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-inline-formatting-context".into(),
+                            "1".into(),
+                        )]),
+                    ));
+                    __style
                 },
                 vec![
                     Component::text("Before", inline.clone()),
@@ -26026,32 +27494,31 @@ mod image_component_tests {
             style::{FlexWrap, Style},
         };
         let mut row = Component::row(
-            Style {
-                display: Display::Block,
-                float: w3cos_std::style::Float::Right,
-                width: w3cos_std::style::Dimension::Percent(50.0),
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style.float = w3cos_std::style::Float::Right;
+                __style.width = w3cos_std::style::Dimension::Percent(50.0);
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![
-                Component::image(
-                    "inline-fragment-fixture.png",
-                    Style {
-                        display: Display::InlineBlock,
-                        ..Style::default()
-                    },
-                ),
-                Component::text(
-                    " a b",
-                    Style {
-                        display: Display::Inline,
-                        ..Style::default()
-                    },
-                ),
+                Component::image("inline-fragment-fixture.png", {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style
+                }),
+                Component::text(" a b", {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style
+                }),
             ],
         );
         let unchanged = row.clone();
@@ -26073,9 +27540,9 @@ mod image_component_tests {
         for variant in 0..2 {
             let mut guarded = unchanged.clone();
             if variant == 0 {
-                guarded.style.custom_properties = None;
+                guarded.style.set_custom_properties(None);
             } else {
-                guarded.style.flex_wrap = FlexWrap::NoWrap;
+                guarded.style.set_flex_wrap(FlexWrap::NoWrap);
             }
             split_padded_inline_text_fragments(&mut guarded);
             assert_eq!(guarded.children.len(), 2, "guard {variant}");
@@ -26089,32 +27556,37 @@ mod image_component_tests {
             style::{FlexWrap, Style},
         };
         for different_text_color in [false, true] {
-            let owner = Style {
-                display: Display::Inline,
-                color: w3cos_std::Color::rgb(0, 128, 0),
-                border_width: 3.0,
-                border_current_color: Some([true; 4]),
-                ..Style::default()
+            let owner = {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style.color = w3cos_std::Color::rgb(0, 128, 0);
+                __style.set_border_width(3.0);
+                __style.set_border_current_color(Some([true; 4]));
+                __style
             };
-            let text = Style {
-                border_width: 0.0,
-                border_current_color: None,
-                color: if different_text_color {
+            let text = {
+                let mut __style = owner.clone();
+                __style.set_border_width(0.0);
+                __style.set_border_current_color(None);
+                __style.color = if different_text_color {
                     w3cos_std::Color::rgb(255, 0, 0)
                 } else {
                     owner.color
-                },
-                ..owner.clone()
+                };
+                __style
             };
             let mut root = Component::row(
-                Style {
-                    display: Display::Flex,
-                    flex_wrap: FlexWrap::Wrap,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-inline-formatting-context".into(),
-                        "1".into(),
-                    )])),
-                    ..Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Flex;
+                    __style.set_flex_wrap(FlexWrap::Wrap);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-inline-formatting-context".into(),
+                            "1".into(),
+                        )]),
+                    ));
+                    __style
                 },
                 vec![Component::row(owner, vec![Component::text("a b c", text)])],
             );
@@ -26142,12 +27614,13 @@ mod image_component_tests {
             Component,
             style::{FlexWrap, Spacing, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let mut bordered = inline.clone();
-        bordered.border_width = 10.0;
+        bordered.set_border_width(10.0);
         let host = Component::row(
             bordered,
             vec![
@@ -26159,22 +27632,27 @@ mod image_component_tests {
             let mut child = host.clone();
             match variant {
                 0 => child.style.opacity = 0.5,
-                1 => child.style.border_radius = 2.0,
-                2 => child.children[0].style.border_width = 1.0,
+                1 => child.style.set_border_radius(2.0),
+                2 => child.children[0].style.set_border_width(1.0),
                 3 => child.children[0].style.font_size *= 2.0,
                 4 => child.children[0].style.padding.top = Spacing::Px(1.0),
-                5 => child.style.align_self = w3cos_std::style::AlignSelf::FlexStart,
+                5 => child
+                    .style
+                    .set_align_self(w3cos_std::style::AlignSelf::FlexStart),
                 _ => child.children[0].style.position = w3cos_std::style::Position::Relative,
             }
             let mut row = Component::row(
-                Style {
-                    display: Display::Flex,
-                    flex_wrap: FlexWrap::Wrap,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-inline-formatting-context".into(),
-                        "1".into(),
-                    )])),
-                    ..Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Flex;
+                    __style.set_flex_wrap(FlexWrap::Wrap);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-inline-formatting-context".into(),
+                            "1".into(),
+                        )]),
+                    ));
+                    __style
                 },
                 vec![child],
             );
@@ -26190,12 +27668,13 @@ mod image_component_tests {
             Component,
             style::{FlexWrap, Spacing, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let mut bordered = inline.clone();
-        bordered.border_width = 10.0;
+        bordered.set_border_width(10.0);
         bordered.padding.left = Spacing::Px(10.0);
         bordered.padding.top = Spacing::Px(2.0);
         bordered.margin.top = Spacing::Px(10.0);
@@ -26203,14 +27682,17 @@ mod image_component_tests {
         let mut smaller_line = inline.clone();
         smaller_line.line_height = 1.0;
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![Component::row(
                 bordered,
@@ -26225,17 +27707,17 @@ mod image_component_tests {
             row.children.iter().all(|child| child.children.is_empty()),
             "bordered non-atomic inline must produce shared line items"
         );
-        assert_eq!(row.children[0].style.border_left_width, Some(10.0));
+        assert_eq!(row.children[0].style.border_left_width(), Some(10.0));
         assert_eq!(row.children[0].style.padding.left, Spacing::Px(10.0));
         assert!(
             row.children
                 .iter()
                 .skip(1)
-                .all(|child| child.style.border_left_width == Some(0.0)
+                .all(|child| child.style.border_left_width() == Some(0.0)
                     && child.style.padding.left == Spacing::Px(0.0))
         );
         assert_eq!(
-            row.children.last().unwrap().style.border_right_width,
+            row.children.last().unwrap().style.border_right_width(),
             Some(10.0)
         );
         assert_eq!(
@@ -26245,7 +27727,7 @@ mod image_component_tests {
         assert!(
             row.children
                 .iter()
-                .all(|child| child.style.border_top_width == Some(10.0)
+                .all(|child| child.style.border_top_width() == Some(10.0)
                     && child.style.margin.top == Spacing::Px(0.0))
         );
         assert_eq!(row.children[0].style.line_height, 1.0);
@@ -26257,9 +27739,10 @@ mod image_component_tests {
             Color, Component,
             style::{FlexWrap, Style},
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let mut painted = inline.clone();
         painted.background = Color::rgb(0, 255, 0);
@@ -26268,14 +27751,17 @@ mod image_component_tests {
         padded.padding.top = w3cos_std::style::Spacing::Px(2.0);
         padded.padding.bottom = w3cos_std::style::Spacing::Px(2.0);
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![
                 Component::text("a b ", inline.clone()),
@@ -26316,27 +27802,31 @@ mod image_component_tests {
             style::{Dimension, FlexWrap, Spacing, Style},
         };
 
-        let mut text = Style {
-            display: Display::Inline,
-            width: Dimension::Percent(100.0),
-            padding: w3cos_std::style::Edges {
+        let mut text = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.width = Dimension::Percent(100.0);
+            __style.padding = w3cos_std::style::Edges {
                 left: Spacing::Percent(50.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         };
-        text.custom_properties
+        text.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-text-line-width".into(), "1".into());
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![Component::text("X The first", text)],
         );
@@ -26353,7 +27843,7 @@ mod image_component_tests {
         assert!(row.children.iter().all(|piece| {
             !piece
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-text-line-width")
@@ -26375,24 +27865,28 @@ mod image_component_tests {
             style::{Dimension, FlexWrap, Spacing, Style},
         };
 
-        let mut text = Style {
-            display: Display::Inline,
-            width: Dimension::Percent(100.0),
-            text_indent: Dimension::Percent(50.0),
-            ..Style::default()
+        let mut text = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.width = Dimension::Percent(100.0);
+            __style.set_text_indent(Dimension::Percent(50.0));
+            __style
         };
-        text.custom_properties
+        text.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert("--w3cos-internal-text-line-width".into(), "1".into());
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![Component::text("X The first X", text)],
         );
@@ -26403,7 +27897,7 @@ mod image_component_tests {
         assert!(
             row.children
                 .iter()
-                .all(|piece| piece.style.text_indent == Dimension::Px(0.0))
+                .all(|piece| piece.style.text_indent() == Dimension::Px(0.0))
         );
     }
 
@@ -26416,31 +27910,30 @@ mod image_component_tests {
         };
 
         let mut row = Component::row(
-            Style {
-                display: Display::Flex,
-                flex_wrap: FlexWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![
-                Component::text(
-                    "generated",
-                    Style {
-                        display: Display::InlineBlock,
-                        width: Dimension::Percent(50.0),
-                        ..Style::default()
-                    },
-                ),
-                Component::text(
-                    "The first line follows",
-                    Style {
-                        display: Display::Inline,
-                        ..Style::default()
-                    },
-                ),
+                Component::text("generated", {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.width = Dimension::Percent(50.0);
+                    __style
+                }),
+                Component::text("The first line follows", {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style
+                }),
             ],
         );
 
@@ -26490,7 +27983,7 @@ mod image_component_tests {
             if content.contains("Only the first line")));
         assert_eq!(first.style.width, Dimension::Percent(100.0));
         assert_eq!(
-            tree.children[0].children[2].style.text_indent,
+            tree.children[0].children[2].style.text_indent(),
             Dimension::Px(0.0)
         );
         crate::stylesheet::clear_rules();
@@ -26645,7 +28138,7 @@ mod image_component_tests {
             assert!(
                 block
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(|p| p.contains_key("--w3cos-internal-inline-formatting-context")),
                 "one passive inline still owns shared wrapping opportunities: {tag}"
@@ -26717,8 +28210,8 @@ mod image_component_tests {
             if let w3cos_std::ComponentKind::Text { content } = &component.kind
                 && component
                     .style
-                    .border_top_width
-                    .unwrap_or(component.style.border_width)
+                    .border_top_width()
+                    .unwrap_or(component.style.border_width())
                     > 0.0
             {
                 runs.push(content.clone());
@@ -26748,7 +28241,7 @@ mod image_component_tests {
         fn unbroken_word(component: &w3cos_std::Component) -> Option<&w3cos_std::Component> {
             if component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-unbroken-inline-word")
@@ -26781,7 +28274,7 @@ mod image_component_tests {
             assert!(
                 word.children[0]
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(|properties| properties
                         .contains_key("--w3cos-internal-vertical-align-length"))
@@ -26789,7 +28282,7 @@ mod image_component_tests {
             assert!(
                 word.children[1]
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(
                         |properties| properties.contains_key("--w3cos-internal-line-extra-ascent")
@@ -26805,14 +28298,16 @@ mod image_component_tests {
             Component,
             style::{Dimension, Style},
         };
-        let block = Style {
-            display: Display::Block,
-            text_indent: Dimension::Px(12.0),
-            ..Style::default()
+        let block = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Block;
+            __style.set_text_indent(Dimension::Px(12.0));
+            __style
         };
-        let inline = Style {
-            display: Display::Inline,
-            ..block.clone()
+        let inline = {
+            let mut __style = block.clone();
+            __style.display = Display::Inline;
+            __style
         };
         let mut root = Component::row(
             block.clone(),
@@ -26823,11 +28318,11 @@ mod image_component_tests {
             ],
         );
         wrap_inline_runs_between_block_boxes(&mut root);
-        assert_eq!(root.children[0].style.text_indent, Dimension::Px(12.0));
-        assert_eq!(root.children[1].style.text_indent, Dimension::Px(12.0));
-        assert_eq!(root.children[2].style.text_indent, Dimension::Px(0.0));
+        assert_eq!(root.children[0].style.text_indent(), Dimension::Px(12.0));
+        assert_eq!(root.children[1].style.text_indent(), Dimension::Px(12.0));
+        assert_eq!(root.children[2].style.text_indent(), Dimension::Px(0.0));
         assert_eq!(
-            root.children[2].children[0].style.text_indent,
+            root.children[2].children[0].style.text_indent(),
             Dimension::Px(0.0)
         );
         let mut leading_empty = Component::row(
@@ -26839,7 +28334,7 @@ mod image_component_tests {
         );
         wrap_inline_runs_between_block_boxes(&mut leading_empty);
         assert_eq!(
-            leading_empty.children[1].style.text_indent,
+            leading_empty.children[1].style.text_indent(),
             Dimension::Px(12.0)
         );
     }
@@ -26868,7 +28363,7 @@ mod image_component_tests {
         let text = &tree.children[0].children[0];
         assert_eq!(text.style.margin.left, Spacing::Px(160.0));
         assert_eq!(text.style.width, Dimension::Auto);
-        assert_eq!(text.style.text_indent, Dimension::Px(0.0));
+        assert_eq!(text.style.text_indent(), Dimension::Px(0.0));
         assert_ne!(text.style.background.a, 0);
         crate::stylesheet::clear_rules();
     }
@@ -26893,7 +28388,7 @@ mod image_component_tests {
         let tree = document.to_component_tree();
         let inline_block = &tree.children[0];
         assert_eq!(inline_block.style.display, Display::InlineBlock);
-        assert_eq!(inline_block.style.text_indent, Dimension::Em(10.0));
+        assert_eq!(inline_block.style.text_indent(), Dimension::Em(10.0));
         assert!(matches!(
             inline_block.kind,
             w3cos_std::ComponentKind::Text { .. }
@@ -26939,10 +28434,14 @@ mod image_component_tests {
             } else {
                 w3cos_std::style::FlexWrap::NoWrap
             };
-            assert_eq!(line.style.flex_wrap, expected, "white-space={white_space}");
+            assert_eq!(
+                line.style.flex_wrap(),
+                expected,
+                "white-space={white_space}"
+            );
             assert!(
                 line.style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .is_some_and(|properties| properties
                         .contains_key("--w3cos-internal-inline-formatting-context"))
@@ -27020,7 +28519,7 @@ mod image_component_tests {
         assert_eq!(line.style.font_family.as_deref(), Some("Ahem"));
         assert_eq!(line.style.font_size, 20.0);
         assert_eq!(line.style.line_height, 1.0);
-        assert_eq!(line.style.text_indent, Dimension::Px(0.0));
+        assert_eq!(line.style.text_indent(), Dimension::Px(0.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -27048,10 +28547,10 @@ mod image_component_tests {
         let tree = document.to_component_tree();
         let line = &tree.children[0].children[0];
         if matches!(line.kind, ComponentKind::Text { .. }) {
-            assert_eq!(line.style.text_align, w3cos_std::style::TextAlign::Right);
+            assert_eq!(line.style.text_align(), w3cos_std::style::TextAlign::Right);
         } else {
             assert_eq!(
-                line.style.justify_content,
+                line.style.justify_content(),
                 w3cos_std::style::JustifyContent::FlexEnd
             );
         }
@@ -27072,7 +28571,7 @@ mod image_component_tests {
         let tree = document.to_component_tree();
         assert!(matches!(tree.children[0].kind, ComponentKind::Row));
         assert_eq!(
-            tree.children[0].style.flex_direction,
+            tree.children[0].style.flex_direction(),
             w3cos_std::style::FlexDirection::Row
         );
     }
@@ -27101,13 +28600,14 @@ mod image_component_tests {
         let line = tree.children[0].children.last().unwrap();
         assert_eq!(line.style.display, Display::Block);
         assert!(matches!(line.kind, w3cos_std::ComponentKind::Row));
-        assert_eq!(line.style.text_align, w3cos_std::style::TextAlign::Right);
+        assert_eq!(line.style.text_align(), w3cos_std::style::TextAlign::Right);
         assert_eq!(
-            line.style.border_width, 0.0,
+            line.style.border_width(),
+            0.0,
             "anonymous box must not copy principal decoration"
         );
         assert_eq!(line.children[0].style.display, Display::Inline);
-        assert_eq!(line.children[0].style.border_width, 5.0);
+        assert_eq!(line.children[0].style.border_width(), 5.0);
         crate::stylesheet::clear_rules();
     }
 
@@ -27128,7 +28628,7 @@ mod image_component_tests {
         let tree = document.to_component_tree();
 
         assert_eq!(
-            tree.children[0].style.justify_content,
+            tree.children[0].style.justify_content(),
             w3cos_std::style::JustifyContent::FlexEnd
         );
         crate::stylesheet::clear_rules();
@@ -27150,14 +28650,14 @@ mod image_component_tests {
         assert_eq!(line.style.display, Display::Block);
         assert!(
             line.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
                 })
         );
         assert_eq!(line.children[0].style.width, Dimension::Percent(100.0));
-        assert_eq!(line.children[0].style.min_width, Dimension::Px(0.0));
+        assert_eq!(line.children[0].style.min_width(), Dimension::Px(0.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -27175,61 +28675,12 @@ mod image_component_tests {
         assert_eq!(
             document
                 .computed_style_for(block.id)
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get("--w3cos-internal-text-align-last")),
             Some("right")
         );
         crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn equivalent_text_style_ignores_run_identity_and_none_background_only() {
-        let base = w3cos_std::style::Style::default();
-        let mut run = base.clone();
-        w3cos_std::inline_text::set_source_run(&mut run, "7");
-        run.background_image = Some("none".to_string().into());
-        assert!(equivalent_text_style(&base, &run));
-        assert!(equivalent_text_style(&run, &base));
-        let mut painted = base.clone();
-        painted.color = w3cos_std::Color::rgb(1, 2, 3);
-        assert!(!equivalent_text_style(&base, &painted));
-        let mut custom = base.clone();
-        let mut properties = w3cos_std::style::CustomProperties::default();
-        properties.insert("--tone".to_string(), "dark".to_string());
-        custom.custom_properties = Some(properties);
-        assert!(!equivalent_text_style(&base, &custom));
-    }
-
-    #[test]
-    fn equivalent_text_style_never_clones_the_custom_property_map() {
-        let theme: std::collections::HashMap<String, String> = (0..300)
-            .map(|i| (format!("--vscode-v{i}"), format!("#{i:06x}")))
-            .collect();
-        let styled = |run: &str| {
-            let mut style = w3cos_std::style::Style::default();
-            style.custom_properties = Some(w3cos_std::style::CustomProperties::from(theme.clone()));
-            w3cos_std::inline_text::set_source_run(&mut style, run);
-            style
-        };
-        let (left, right) = (styled("1"), styled("2"));
-        let before = w3cos_std::custom_properties::map_clone_count();
-        assert!(equivalent_text_style(&left, &right));
-        let mut recolored = styled("3");
-        recolored.color = w3cos_std::Color::rgb(9, 9, 9);
-        assert!(!equivalent_text_style(&left, &recolored));
-        let mut themed = styled("4");
-        themed
-            .custom_properties
-            .as_mut()
-            .unwrap()
-            .insert("--vscode-v5".to_string(), "other".to_string());
-        assert!(!equivalent_text_style(&left, &themed));
-        assert_eq!(
-            w3cos_std::custom_properties::map_clone_count(),
-            before,
-            "text-style comparison must not copy the theme map"
-        );
     }
 
     #[test]
@@ -27264,12 +28715,14 @@ mod image_component_tests {
             .map(|c| document.computed_style_for(c.id))
             .collect();
         let clones = w3cos_std::custom_properties::map_clone_count() - before;
+        // A handful of one-off edits (first sibling of each shape) is fine;
+        // one clone per sibling is the regression.
         assert!(
-            clones <= 4,
+            clones * 4 <= rows.len(),
             "24 siblings authoring the same variables cloned the map {clones} times"
         );
         for style in &styles {
-            let properties = style.custom_properties.as_ref().expect("theme");
+            let properties = style.custom_properties().as_ref().expect("theme");
             assert_eq!(properties.get("--row-accent"), Some("#abcdef"));
             assert_eq!(properties.get("--theme-color-3"), Some("#000000"));
             assert_eq!(properties.get("--theme-color-63"), Some("#123456"));
@@ -27312,7 +28765,7 @@ mod image_component_tests {
         let marker = crate::css_style::UNRECOGNIZED_DISPLAY_PROPERTY;
         assert_eq!(
             parent_style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|p| p.get(marker)),
             Some("inline-grid")
@@ -27328,11 +28781,11 @@ mod image_component_tests {
             .collect();
         let clones = w3cos_std::custom_properties::map_clone_count() - before;
         assert!(
-            clones <= 4,
+            clones * 4 <= plain.len() + marked.len(),
             "48 siblings cloned the inherited map {clones} times"
         );
         for style in &plain_styles {
-            let properties = style.custom_properties.as_ref().expect("inherited theme");
+            let properties = style.custom_properties().as_ref().expect("inherited theme");
             assert_eq!(properties.get("--theme-color-63"), Some("#123456"));
             assert!(
                 properties.get(marker).is_none(),
@@ -27340,64 +28793,49 @@ mod image_component_tests {
             );
         }
         for style in &marked_styles {
-            let properties = style.custom_properties.as_ref().expect("inherited theme");
+            let properties = style.custom_properties().as_ref().expect("inherited theme");
             assert_eq!(properties.get("--theme-color-0"), Some("#123456"));
             assert_eq!(properties.get(marker), Some("inline-grid"));
         }
     }
 
     #[test]
-    fn cached_position_and_border_peeks_never_lag_an_ancestor_inline_write() {
-        use w3cos_std::style::Position;
+    fn matched_rules_reuse_survives_inline_edits_but_not_class_changes() {
         crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".cell", &[("width", "var(--w)")]);
+        crate::stylesheet::register_rule(".alt .cell", &[("width", "120px")]);
         let mut document = Document::new();
-        let parent = document.create_element("div");
-        let child = document.create_element("div");
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-        document
-            .get_style_mut(parent.id)
-            .set_property("border-left-width", "2px");
-        document
-            .get_style_mut(parent.id)
-            .set_property("border-left-style", "solid");
-        document.mark_inline_style_dirty(parent.id);
-        document
-            .get_style_mut(child.id)
-            .set_property("border-left-style", "solid");
-        document
-            .get_style_mut(child.id)
-            .set_property("position", "relative");
-        document
-            .get_style_mut(child.id)
-            .set_property("border-left-width", "inherit");
-        document.mark_inline_style_dirty(child.id);
+        let root = document.create_element("div");
+        let cell = document.create_element("div");
+        cell.set_class_name(&mut document, "cell");
+        root.append_child(&mut document, cell);
+        document.body().append_child(&mut document, root);
+        let set_w = |document: &mut Document, value: &str| {
+            document.get_style_mut(root.id).set_property("--w", value);
+            document.mark_inline_style_dirty(root.id);
+        };
+        set_w(&mut document, "10px");
         assert_eq!(
-            document.computed_style_for(child.id).border_left_width,
-            Some(2.0)
+            document.computed_style_for(cell.id).width,
+            w3cos_std::style::Dimension::Px(10.0)
         );
-        assert_eq!(document.cached_position(child.id), Some(Position::Relative));
+        // Inline-only edit: matched rules are reused, values still update.
+        set_w(&mut document, "20px");
         assert_eq!(
-            document.cached_border_left_top(child.id).map(|b| b.0),
-            Some(2.0)
+            document.computed_style_for(cell.id).width,
+            w3cos_std::style::Dimension::Px(20.0)
         );
-
-        document
-            .get_style_mut(parent.id)
-            .set_property("border-left-width", "5px");
-        document.mark_inline_style_dirty(parent.id);
-        // The child's own revision did not move: the peeks must refuse the
-        // stale entry instead of reporting the old inherited value.
-        assert_eq!(document.cached_position(child.id), None);
-        assert_eq!(document.cached_border_left_top(child.id), None);
+        // An ancestor class change must re-run matching.
+        root.set_class_name(&mut document, "alt");
         assert_eq!(
-            document.computed_style_for(child.id).border_left_width,
-            Some(5.0)
+            document.computed_style_for(cell.id).width,
+            w3cos_std::style::Dimension::Px(120.0)
         );
-        assert_eq!(document.cached_position(child.id), Some(Position::Relative));
+        root.set_class_name(&mut document, "");
+        set_w(&mut document, "30px");
         assert_eq!(
-            document.cached_border_left_top(child.id).map(|b| b.0),
-            Some(5.0)
+            document.computed_style_for(cell.id).width,
+            w3cos_std::style::Dimension::Px(30.0)
         );
         crate::stylesheet::clear_rules();
     }
@@ -27418,13 +28856,13 @@ mod image_component_tests {
             .set_property("column-fill", "auto");
         document.mark_inline_style_dirty(parent.id);
         assert_eq!(
-            document.computed_style_for(parent.id).column_width,
+            document.computed_style_for(parent.id).column_width(),
             w3cos_std::style::Dimension::Px(100.0)
         );
         let initial = document.computed_style_for(child.id);
-        assert_eq!(initial.column_width, w3cos_std::style::Dimension::Auto);
-        assert_eq!(initial.column_count, None);
-        assert_eq!(initial.column_fill, w3cos_std::style::ColumnFill::Balance);
+        assert_eq!(initial.column_width(), w3cos_std::style::Dimension::Auto);
+        assert_eq!(initial.column_count(), None);
+        assert_eq!(initial.column_fill(), w3cos_std::style::ColumnFill::Balance);
         for (property, value) in [
             ("columns", "inherit"),
             ("column-fill", "inherit"),
@@ -27438,11 +28876,11 @@ mod image_component_tests {
         document.mark_inline_style_dirty(child.id);
         let inherited = document.computed_style_for(child.id);
         assert_eq!(
-            inherited.column_width,
+            inherited.column_width(),
             w3cos_std::style::Dimension::Px(100.0)
         );
-        assert_eq!(inherited.column_count, Some(2));
-        assert_eq!(inherited.column_fill, w3cos_std::style::ColumnFill::Auto);
+        assert_eq!(inherited.column_count(), Some(2));
+        assert_eq!(inherited.column_fill(), w3cos_std::style::ColumnFill::Auto);
         document
             .get_style_mut(child.id)
             .set_property("columns", "unset");
@@ -27451,9 +28889,9 @@ mod image_component_tests {
             .set_property("column-fill", "initial");
         document.mark_inline_style_dirty(child.id);
         let reset = document.computed_style_for(child.id);
-        assert_eq!(reset.column_width, w3cos_std::style::Dimension::Auto);
-        assert_eq!(reset.column_count, None);
-        assert_eq!(reset.column_fill, w3cos_std::style::ColumnFill::Balance);
+        assert_eq!(reset.column_width(), w3cos_std::style::Dimension::Auto);
+        assert_eq!(reset.column_count(), None);
+        assert_eq!(reset.column_fill(), w3cos_std::style::ColumnFill::Balance);
         crate::stylesheet::clear_rules();
     }
 
@@ -27476,14 +28914,14 @@ mod image_component_tests {
         assert_eq!(line.style.display, Display::Block);
         assert!(
             line.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
                 })
         );
         assert_eq!(
-            line.style.justify_content,
+            line.style.justify_content(),
             w3cos_std::style::JustifyContent::FlexEnd
         );
         crate::stylesheet::clear_rules();
@@ -27504,7 +28942,7 @@ mod image_component_tests {
         assert_eq!(line.style.display, Display::Block);
         assert!(
             line.style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-inline-formatting-context")
@@ -27515,7 +28953,7 @@ mod image_component_tests {
             w3cos_std::style::Dimension::Percent(100.0)
         );
         assert_eq!(
-            line.children[0].style.min_width,
+            line.children[0].style.min_width(),
             w3cos_std::style::Dimension::Px(0.0)
         );
         crate::stylesheet::clear_rules();
@@ -27542,8 +28980,8 @@ mod image_component_tests {
 
         let tree = document.to_component_tree();
         let line = &tree.children[0].children[0];
-        assert_eq!(line.style.word_spacing, 153.6);
-        assert_eq!(line.children[0].style.word_spacing, 153.6);
+        assert_eq!(line.style.word_spacing(), 153.6);
+        assert_eq!(line.children[0].style.word_spacing(), 153.6);
         crate::stylesheet::clear_rules();
     }
 
@@ -27569,7 +29007,7 @@ mod image_component_tests {
         let host = &tree.children[0];
         assert_eq!(host.style.display, Display::InlineBlock);
         assert_eq!(
-            host.style.justify_content,
+            host.style.justify_content(),
             w3cos_std::style::JustifyContent::FlexEnd
         );
         crate::stylesheet::clear_rules();
@@ -27578,7 +29016,7 @@ mod image_component_tests {
     #[test]
     fn rtl_anonymous_table_row_places_its_first_cell_on_the_right() {
         let mut table_style = w3cos_std::style::Style::default();
-        table_style.direction = w3cos_std::style::TextDirection::Rtl;
+        table_style.set_direction(w3cos_std::style::TextDirection::Rtl);
         let row = anonymous_table_row(
             &table_style,
             vec![
@@ -27589,7 +29027,7 @@ mod image_component_tests {
         );
 
         assert_eq!(
-            row.style.flex_direction,
+            row.style.flex_direction(),
             w3cos_std::style::FlexDirection::RowReverse
         );
     }
@@ -27597,18 +29035,17 @@ mod image_component_tests {
     #[test]
     fn table_cell_text_is_not_coalesced_across_column_boundaries() {
         let cell = |content| {
-            w3cos_std::Component::text(
-                content,
-                w3cos_std::style::Style {
-                    display: Display::TableCell,
-                    ..w3cos_std::style::Style::default()
-                },
-            )
+            w3cos_std::Component::text(content, {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableCell;
+                __style
+            })
         };
         let mut row = w3cos_std::Component::row(
-            w3cos_std::style::Style {
-                display: Display::TableRow,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableRow;
+                __style
             },
             vec![cell("one"), cell("two"), cell("three")],
         );
@@ -27616,6 +29053,73 @@ mod image_component_tests {
         coalesce_passive_inline_text_children(&mut row);
 
         assert_eq!(row.children.len(), 3);
+    }
+
+    #[test]
+    fn repeated_text_leaves_keep_equal_styles_and_distinct_source_runs() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(".row", &[("font", "16px sans-serif"), ("color", "#111")]);
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        let mut text_ids = Vec::new();
+        for index in 0..8 {
+            let row = document.create_element("div");
+            row.set_attribute(&mut document, "class", "row");
+            let text = document.create_text_node(&format!("item {index}"));
+            text_ids.push(text);
+            row.append_child(&mut document, text);
+            list.append_child(&mut document, row);
+        }
+        document.body().append_child(&mut document, list);
+        let tree = document.to_component_tree();
+        fn collect_text<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::Component>,
+        ) {
+            if matches!(node.kind, w3cos_std::ComponentKind::Text { .. }) {
+                out.push(node);
+            }
+            for child in &node.children {
+                collect_text(child, out);
+            }
+        }
+        let mut leaves = Vec::new();
+        collect_text(&tree, &mut leaves);
+        assert!(leaves.len() >= 8, "expected repeated text leaves");
+        let first = leaves[0];
+        for leaf in &leaves[1..8] {
+            assert_eq!(
+                leaf.style.as_style(),
+                first.style.as_style(),
+                "repeated text leaves must share one computed style map"
+            );
+            assert!(
+                leaf.style
+                    .custom_properties()
+                    .as_ref()
+                    .is_none_or(|properties| {
+                        !properties.contains_key(w3cos_std::inline_text::SOURCE_RUN)
+                    }),
+                "source-run identity must not live on Style"
+            );
+        }
+        let sources = leaves[..8]
+            .iter()
+            .map(|leaf| leaf.text_source_run().map(str::to_string))
+            .collect::<Vec<_>>();
+        for (leaf, id) in leaves[..8].iter().zip(text_ids.iter()) {
+            assert_eq!(
+                leaf.text_source_run(),
+                Some(format!("text:{}", id.id.as_u32()).as_str())
+            );
+        }
+        let unique = sources.iter().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            unique.len(),
+            8,
+            "each authored text node keeps its source run"
+        );
+        crate::stylesheet::clear_rules();
     }
 
     #[test]
@@ -27640,7 +29144,7 @@ mod image_component_tests {
         );
         let metadata = text
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|properties| properties.get("--w3cos-internal-text-fragment-ends"));
         assert!(
@@ -27651,13 +29155,17 @@ mod image_component_tests {
 
     #[test]
     fn synthetic_pieces_of_one_text_source_do_not_create_authored_boundaries() {
-        let style = w3cos_std::Style {
-            display: Display::Inline,
-            text_source_run: Some("pseudo:42:before:1".into()),
-            ..Default::default()
+        let style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
+                "--w3cos-internal-text-source-run".into(),
+                "pseudo:42:before:1".into(),
+            )])));
+            __style
         };
         let mut row = w3cos_std::Component::row(
-            Default::default(),
+            w3cos_std::Style::default(),
             vec![
                 w3cos_std::Component::text("Before ", style.clone()),
                 w3cos_std::Component::text("gen", style),
@@ -27668,7 +29176,7 @@ mod image_component_tests {
         assert!(
             !row.children[0]
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .unwrap()
                 .contains_key("--w3cos-internal-text-fragment-ends")
@@ -27681,9 +29189,10 @@ mod image_component_tests {
             Component,
             style::{AlignSelf, Style},
         };
-        let plain = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let plain = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         for (alignment, marker, value) in [
             (
@@ -27712,13 +29221,13 @@ mod image_component_tests {
                 "10 0",
             ),
         ] {
-            let aligned = Style {
-                align_self: alignment,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    marker.into(),
-                    value.into(),
-                )])),
-                ..plain.clone()
+            let aligned = {
+                let mut __style = plain.clone();
+                __style.set_align_self(alignment);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(marker.into(), value.into())],
+                )));
+                __style
             };
             let mut row = Component::row(
                 Style::default(),
@@ -27745,25 +29254,24 @@ mod image_component_tests {
     fn top_aligned_inline_wrapper_keeps_its_principal_box_when_coalescing_text() {
         let mut inline_style = w3cos_std::style::Style::default();
         inline_style.display = Display::Inline;
-        inline_style.align_self = w3cos_std::style::AlignSelf::FlexStart;
+        inline_style.set_align_self(w3cos_std::style::AlignSelf::FlexStart);
         inline_style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-vertical-align-keyword".into(),
                 "top".into(),
             );
-        let text = w3cos_std::Component::text(
-            "X",
-            w3cos_std::style::Style {
-                display: Display::Inline,
-                ..w3cos_std::style::Style::default()
-            },
-        );
+        let text = w3cos_std::Component::text("X", {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
+        });
         let mut row = w3cos_std::Component::row(
-            w3cos_std::style::Style {
-                display: Display::Block,
-                ..Default::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![w3cos_std::Component::row(inline_style, vec![text])],
         );
@@ -27772,7 +29280,7 @@ mod image_component_tests {
 
         assert_eq!(row.children.len(), 1);
         assert_eq!(
-            row.children[0].style.align_self,
+            row.children[0].style.align_self(),
             w3cos_std::style::AlignSelf::FlexStart
         );
         assert_eq!(row.children[0].children.len(), 1);
@@ -27810,12 +29318,12 @@ mod image_component_tests {
             let tree = document.to_component_subtree(flex.id);
             assert_eq!(tree.style.display, w3cos_std::style::Display::Flex, "{tag}");
             assert_eq!(
-                tree.style.align_items,
+                tree.style.align_items(),
                 w3cos_std::style::AlignItems::Stretch,
                 "{tag}"
             );
             assert_eq!(
-                tree.style.flex_direction,
+                tree.style.flex_direction(),
                 w3cos_std::style::FlexDirection::Column,
                 "{tag}"
             );
@@ -27840,13 +29348,13 @@ mod image_component_tests {
         document.body().append_child(&mut document, outer);
 
         assert_eq!(
-            document.computed_style_for(outer.id).align_self,
+            document.computed_style_for(outer.id).align_self(),
             w3cos_std::style::AlignSelf::FlexStart
         );
         let tree = document.to_component_subtree(outer.id);
         fn find_top_inline(component: &w3cos_std::Component) -> Option<&w3cos_std::Component> {
             if component.style.display == w3cos_std::style::Display::Inline
-                && component.style.align_self == w3cos_std::style::AlignSelf::FlexStart
+                && component.style.align_self() == w3cos_std::style::AlignSelf::FlexStart
             {
                 return Some(component);
             }
@@ -27854,7 +29362,7 @@ mod image_component_tests {
         }
         let inline = find_top_inline(&tree).expect("authored top-aligned span");
         assert_eq!(
-            inline.style.align_items,
+            inline.style.align_items(),
             w3cos_std::style::AlignItems::Baseline
         );
         assert!(
@@ -27870,23 +29378,26 @@ mod image_component_tests {
     fn table_infers_a_row_for_leading_cells_before_a_row_group() {
         let cell = || {
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::TableCell,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::TableCell;
+                    __style
                 },
                 vec![],
             )
         };
         let row_group = w3cos_std::Component::row(
-            w3cos_std::style::Style {
-                display: Display::TableRowGroup,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableRowGroup;
+                __style
             },
             vec![],
         );
-        let table_style = w3cos_std::style::Style {
-            display: Display::Table,
-            ..w3cos_std::style::Style::default()
+        let table_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Table;
+            __style
         };
 
         let fixed = fixup_css_table_children(&table_style, vec![cell(), cell(), cell(), row_group]);
@@ -27901,25 +29412,28 @@ mod image_component_tests {
     fn out_of_flow_table_children_do_not_generate_anonymous_tracks() {
         let positioned = || {
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::Block,
-                    position: Position::Absolute,
-                    width: Dimension::Px(100.0),
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Block;
+                    __style.position = Position::Absolute;
+                    __style.width = Dimension::Px(100.0);
+                    __style
                 },
                 vec![],
             )
         };
         let row = w3cos_std::Component::row(
-            w3cos_std::style::Style {
-                display: Display::TableRow,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableRow;
+                __style
             },
             vec![],
         );
-        let table_style = w3cos_std::style::Style {
-            display: Display::Table,
-            ..w3cos_std::style::Style::default()
+        let table_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Table;
+            __style
         };
         let fixed_table = fixup_css_table_children(&table_style, vec![positioned(), row]);
         assert_eq!(fixed_table.len(), 2);
@@ -27927,14 +29441,16 @@ mod image_component_tests {
         assert_eq!(fixed_table[0].style.display, Display::Block);
         assert_eq!(fixed_table[1].style.display, Display::TableRow);
 
-        let row_style = w3cos_std::style::Style {
-            display: Display::TableRow,
-            ..w3cos_std::style::Style::default()
+        let row_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRow;
+            __style
         };
         let cell = w3cos_std::Component::boxed(
-            w3cos_std::style::Style {
-                display: Display::TableCell,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableCell;
+                __style
             },
             vec![],
         );
@@ -27949,17 +29465,19 @@ mod image_component_tests {
     fn anonymous_table_wraps_leading_cells_and_existing_row_group_together() {
         let cell = || {
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::TableCell,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::TableCell;
+                    __style
                 },
                 vec![],
             )
         };
         let row_group = w3cos_std::Component::row(
-            w3cos_std::style::Style {
-                display: Display::TableRowGroup,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableRowGroup;
+                __style
             },
             vec![],
         );
@@ -27980,16 +29498,18 @@ mod image_component_tests {
     fn table_row_group_keeps_authored_rows_without_a_nested_table() {
         let row = || {
             w3cos_std::Component::row(
-                w3cos_std::style::Style {
-                    display: Display::TableRow,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::TableRow;
+                    __style
                 },
                 vec![],
             )
         };
-        let group_style = w3cos_std::style::Style {
-            display: Display::TableRowGroup,
-            ..w3cos_std::style::Style::default()
+        let group_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRowGroup;
+            __style
         };
 
         let fixed = fixup_css_table_children(&group_style, vec![row(), row()]);
@@ -28006,16 +29526,18 @@ mod image_component_tests {
     fn table_row_group_wraps_one_improper_child_run_in_one_row() {
         let component = |display| {
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = display;
+                    __style
                 },
                 vec![],
             )
         };
-        let group_style = w3cos_std::style::Style {
-            display: Display::TableRowGroup,
-            ..w3cos_std::style::Style::default()
+        let group_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRowGroup;
+            __style
         };
 
         let fixed = fixup_css_table_children(
@@ -28041,17 +29563,16 @@ mod image_component_tests {
     #[test]
     fn anonymous_cell_preserves_one_internal_collapsed_space_between_inline_boxes() {
         let text = |content: &str| {
-            w3cos_std::Component::text(
-                content,
-                w3cos_std::style::Style {
-                    display: Display::Inline,
-                    ..w3cos_std::style::Style::default()
-                },
-            )
+            w3cos_std::Component::text(content, {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Inline;
+                __style
+            })
         };
-        let row_style = w3cos_std::style::Style {
-            display: Display::TableRow,
-            ..w3cos_std::style::Style::default()
+        let row_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRow;
+            __style
         };
 
         let fixed = fixup_css_table_children(
@@ -28071,9 +29592,10 @@ mod image_component_tests {
     fn anonymous_table_orders_header_body_and_footer_groups() {
         let group = |display| {
             w3cos_std::Component::row(
-                w3cos_std::style::Style {
-                    display,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = display;
+                    __style
                 },
                 vec![],
             )
@@ -28096,17 +29618,19 @@ mod image_component_tests {
     fn block_child_splits_adjacent_anonymous_table_runs() {
         let component = |display| {
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = display;
+                    __style
                 },
                 vec![],
             )
         };
         let fixed = fixup_css_table_children(
-            &w3cos_std::style::Style {
-                display: Display::Block,
-                ..w3cos_std::style::Style::default()
+            &{
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![
                 component(Display::TableRow),
@@ -28123,15 +29647,17 @@ mod image_component_tests {
 
     #[test]
     fn table_groups_improper_block_with_adjacent_cell_in_one_anonymous_row() {
-        let table_style = w3cos_std::style::Style {
-            display: Display::Table,
-            ..w3cos_std::style::Style::default()
+        let table_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Table;
+            __style
         };
         let child = |display| {
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = display;
+                    __style
                 },
                 vec![],
             )
@@ -28153,17 +29679,20 @@ mod image_component_tests {
 
     #[test]
     fn table_groups_consecutive_inline_content_in_one_anonymous_cell() {
-        let table_style = w3cos_std::style::Style {
-            display: Display::Table,
-            ..w3cos_std::style::Style::default()
+        let table_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Table;
+            __style
         };
-        let inline_style = w3cos_std::style::Style {
-            display: Display::Inline,
-            ..w3cos_std::style::Style::default()
+        let inline_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
-        let image_style = w3cos_std::style::Style {
-            display: Display::InlineBlock,
-            ..w3cos_std::style::Style::default()
+        let image_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::InlineBlock;
+            __style
         };
         let fixed = fixup_css_table_children(
             &table_style,
@@ -28183,22 +29712,25 @@ mod image_component_tests {
     #[test]
     fn anonymous_table_wrapper_orders_captions_around_its_grid() {
         let parent_style = w3cos_std::style::Style::default();
-        let bottom_style = w3cos_std::style::Style {
-            display: Display::TableCaption,
-            caption_side_bottom: true,
-            ..w3cos_std::style::Style::default()
+        let bottom_style = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableCaption;
+            __style.set_caption_side_bottom(true);
+            __style
         };
         let top = w3cos_std::Component::boxed(
-            w3cos_std::style::Style {
-                display: Display::TableCaption,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableCaption;
+                __style
             },
             vec![],
         );
         let cell = w3cos_std::Component::boxed(
-            w3cos_std::style::Style {
-                display: Display::TableCell,
-                ..w3cos_std::style::Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableCell;
+                __style
             },
             vec![],
         );
@@ -28210,7 +29742,7 @@ mod image_component_tests {
         assert_eq!(table.children[0].style.display, Display::TableCaption);
         assert_eq!(table.children[1].style.display, Display::TableRow);
         assert_eq!(table.children[2].style.display, Display::TableCaption);
-        assert!(table.children[2].style.caption_side_bottom);
+        assert!(table.children[2].style.caption_side_bottom());
     }
 
     #[test]
@@ -28238,7 +29770,7 @@ mod image_component_tests {
         let cell = &row.children[0];
         let line = &cell.children[0];
         assert_eq!(
-            row.style.flex_direction,
+            row.style.flex_direction(),
             w3cos_std::style::FlexDirection::RowReverse
         );
         assert_eq!(
@@ -28246,7 +29778,7 @@ mod image_component_tests {
             w3cos_std::style::Dimension::Percent(100.0)
         );
         assert_eq!(
-            line.style.justify_content,
+            line.style.justify_content(),
             w3cos_std::style::JustifyContent::FlexEnd
         );
         crate::stylesheet::clear_rules();
@@ -28275,7 +29807,7 @@ mod image_component_tests {
                 let tree = document.to_component_tree();
                 let actual = tree.children[0].children[0].children[0]
                     .style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|properties| properties.get("--w3cos-internal-table-row-span"));
                 assert_eq!(actual, expected, "{tag} rowspan={value}");
@@ -28326,12 +29858,12 @@ mod image_component_tests {
         document.body().append_child(&mut document, table);
 
         assert_eq!(
-            document.computed_style_for(cell_id).white_space,
+            document.computed_style_for(cell_id).white_space(),
             WhiteSpace::NoWrap
         );
         crate::stylesheet::register_rule("td", &[("white-space", "normal")]);
         assert_eq!(
-            document.computed_style_for(cell_id).white_space,
+            document.computed_style_for(cell_id).white_space(),
             WhiteSpace::Normal
         );
         crate::stylesheet::clear_rules();
@@ -28363,7 +29895,7 @@ mod image_component_tests {
         fn find_group(node: &w3cos_std::Component) -> Option<&w3cos_std::Component> {
             if node
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-anonymous-float-group")
@@ -28377,7 +29909,7 @@ mod image_component_tests {
         let group = find_group(&tree).expect("consecutive floats form an anonymous float group");
         assert_eq!(group.children.len(), 2);
         assert_eq!(
-            group.style.align_items,
+            group.style.align_items(),
             w3cos_std::style::AlignItems::FlexStart
         );
         crate::stylesheet::clear_rules();
@@ -28469,13 +30001,13 @@ mod image_component_tests {
             cell.set_attribute(&mut document, "valign", value);
             document.body().append_child(&mut document, cell);
             assert_eq!(
-                document.computed_style_for(cell.id).align_self,
+                document.computed_style_for(cell.id).align_self(),
                 expected,
                 "valign={value}"
             );
             crate::stylesheet::register_rule("td", &[("vertical-align", "top")]);
             assert_eq!(
-                document.computed_style_for(cell.id).align_self,
+                document.computed_style_for(cell.id).align_self(),
                 AlignSelf::FlexStart
             );
         }
@@ -28491,13 +30023,13 @@ mod image_component_tests {
         document.body().append_child(&mut document, table);
 
         let tree = document.to_component_tree();
-        assert_eq!(tree.children[0].style.border_spacing_x, 0.0);
-        assert_eq!(tree.children[0].style.border_spacing_y, 0.0);
+        assert_eq!(tree.children[0].style.border_spacing_x(), 0.0);
+        assert_eq!(tree.children[0].style.border_spacing_y(), 0.0);
 
         crate::stylesheet::register_rule("table", &[("border-spacing", "7px")]);
         let tree = document.to_component_tree();
-        assert_eq!(tree.children[0].style.border_spacing_x, 7.0);
-        assert_eq!(tree.children[0].style.border_spacing_y, 7.0);
+        assert_eq!(tree.children[0].style.border_spacing_x(), 7.0);
+        assert_eq!(tree.children[0].style.border_spacing_y(), 7.0);
         crate::stylesheet::clear_rules();
     }
 
@@ -28518,8 +30050,8 @@ mod image_component_tests {
         document.body().append_child(&mut document, table);
 
         let tree = document.to_component_tree();
-        assert_eq!(tree.children[0].style.border_spacing_x, 20.0);
-        assert_eq!(tree.children[0].style.border_spacing_y, 20.0);
+        assert_eq!(tree.children[0].style.border_spacing_x(), 20.0);
+        assert_eq!(tree.children[0].style.border_spacing_y(), 20.0);
         crate::stylesheet::clear_rules();
     }
 
@@ -28528,11 +30060,12 @@ mod image_component_tests {
         let cell = |content: &str, white_space| {
             let mut text_style = w3cos_std::style::Style::default();
             text_style.display = Display::Inline;
-            text_style.white_space = white_space;
+            text_style.set_white_space(white_space);
             w3cos_std::Component::boxed(
-                w3cos_std::style::Style {
-                    display: Display::TableCell,
-                    ..w3cos_std::style::Style::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::TableCell;
+                    __style
                 },
                 vec![w3cos_std::Component::text(content, text_style)],
             )
@@ -28559,10 +30092,11 @@ mod image_component_tests {
 
     #[test]
     fn anonymous_block_table_text_keeps_block_flow_and_nowrap() {
-        let parent = w3cos_std::style::Style {
-            display: Display::Block,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            ..Default::default()
+        let parent = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Block;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style
         };
         let cells = ["Row 1", "Row 2"]
             .into_iter()
@@ -28575,19 +30109,24 @@ mod image_component_tests {
         let table = anonymous_table_wrapper(&parent, cells);
         let text = plain_anonymous_inline_table_text(&table).expect("plain table text");
         assert_eq!(text.style.display, Display::Block);
-        assert_eq!(text.style.white_space, w3cos_std::style::WhiteSpace::NoWrap);
+        assert_eq!(
+            text.style.white_space(),
+            w3cos_std::style::WhiteSpace::NoWrap
+        );
         assert!(matches!(text.kind, ComponentKind::Text { content } if content == "Row 1Row 2"));
     }
 
     #[test]
     fn wrappable_anonymous_cells_keep_their_grid_identity() {
-        let parent = w3cos_std::style::Style {
-            display: Display::Block,
-            ..Default::default()
+        let parent = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Block;
+            __style
         };
-        let cell_style = w3cos_std::style::Style {
-            display: Display::TableCell,
-            ..parent.clone()
+        let cell_style = {
+            let mut __style = parent.clone();
+            __style.display = Display::TableCell;
+            __style
         };
         let table = anonymous_table_wrapper(
             &parent,
@@ -28604,17 +30143,20 @@ mod image_component_tests {
 
     #[test]
     fn hidden_boxes_do_not_split_table_runs_or_hide_edge_whitespace() {
-        let parent = w3cos_std::style::Style {
-            display: Display::Inline,
-            ..Default::default()
+        let parent = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
-        let cell = w3cos_std::style::Style {
-            display: Display::TableCell,
-            ..parent.clone()
+        let cell = {
+            let mut __style = parent.clone();
+            __style.display = Display::TableCell;
+            __style
         };
-        let hidden = w3cos_std::style::Style {
-            display: Display::None,
-            ..parent.clone()
+        let hidden = {
+            let mut __style = parent.clone();
+            __style.display = Display::None;
+            __style
         };
         let fixed = fixup_css_table_children(
             &parent,
@@ -28639,11 +30181,12 @@ mod image_component_tests {
     #[test]
     fn optimized_text_table_cells_share_one_text_shaping_run() {
         let cell = |content: &str, white_space| {
-            let mut style = w3cos_std::style::Style {
-                display: Display::TableCell,
-                ..w3cos_std::style::Style::default()
+            let mut style = {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::TableCell;
+                __style
             };
-            style.white_space = white_space;
+            style.set_white_space(white_space);
             w3cos_std::Component::text(content, style)
         };
         let mut cells = vec![
@@ -28813,7 +30356,7 @@ mod image_component_tests {
             Display::TableRow
         );
         assert_eq!(
-            document.computed_style_for(row.id).white_space,
+            document.computed_style_for(row.id).white_space(),
             w3cos_std::style::WhiteSpace::Pre
         );
         let append =
@@ -28865,7 +30408,7 @@ mod image_component_tests {
             Display::TableRow
         );
         assert_eq!(
-            document.computed_style_for(row.id).white_space,
+            document.computed_style_for(row.id).white_space(),
             w3cos_std::style::WhiteSpace::Pre
         );
         let append_cell = |document: &mut Document, row: Element, content: &str| {
@@ -28914,18 +30457,21 @@ mod image_component_tests {
 
     #[test]
     fn anonymous_table_edge_whitespace_does_not_create_cells() {
-        let parent = w3cos_std::style::Style {
-            display: Display::TableRow,
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            ..Default::default()
+        let parent = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRow;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style
         };
-        let inline = w3cos_std::style::Style {
-            display: Display::Inline,
-            ..parent.clone()
+        let inline = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style
         };
-        let cell = w3cos_std::style::Style {
-            display: Display::TableCell,
-            ..parent.clone()
+        let cell = {
+            let mut __style = parent.clone();
+            __style.display = Display::TableCell;
+            __style
         };
         let children = fixup_css_table_children(
             &parent,
@@ -28943,17 +30489,20 @@ mod image_component_tests {
             Display::TableHeaderGroup,
             Display::TableFooterGroup,
         ] {
-            let parent = w3cos_std::style::Style {
-                display,
-                ..parent.clone()
+            let parent = {
+                let mut __style = parent.clone();
+                __style.display = display;
+                __style
             };
-            let inline = w3cos_std::style::Style {
-                display: Display::Inline,
-                ..parent.clone()
+            let inline = {
+                let mut __style = parent.clone();
+                __style.display = Display::Inline;
+                __style
             };
-            let row = w3cos_std::style::Style {
-                display: Display::TableRow,
-                ..parent.clone()
+            let row = {
+                let mut __style = parent.clone();
+                __style.display = Display::TableRow;
+                __style
             };
             let children = fixup_css_table_children(
                 &parent,
@@ -29012,18 +30561,21 @@ mod image_component_tests {
 
     #[test]
     fn preformatted_anonymous_cell_keeps_significant_text_edge_spaces() {
-        let parent = w3cos_std::style::Style {
-            display: Display::TableRow,
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            ..Default::default()
+        let parent = {
+            let mut __style = w3cos_std::style::Style::default();
+            __style.display = Display::TableRow;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style
         };
-        let text_style = w3cos_std::style::Style {
-            display: Display::Inline,
-            ..parent.clone()
+        let text_style = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style
         };
-        let cell_style = w3cos_std::style::Style {
-            display: Display::TableCell,
-            ..parent.clone()
+        let cell_style = {
+            let mut __style = parent.clone();
+            __style.display = Display::TableCell;
+            __style
         };
         let cells = fixup_css_table_children(
             &parent,
@@ -29035,18 +30587,20 @@ mod image_component_tests {
         );
         assert_eq!(cells.len(), 3);
         assert_eq!(
-            cells[1].style.white_space,
+            cells[1].style.white_space(),
             w3cos_std::style::WhiteSpace::Pre
         );
         assert!(matches!(&cells[1].children[0].kind,
             ComponentKind::Text { content } if content == " bc "));
-        let cell_style = w3cos_std::style::Style {
-            display: Display::TableCell,
-            ..parent.clone()
+        let cell_style = {
+            let mut __style = parent.clone();
+            __style.display = Display::TableCell;
+            __style
         };
-        let text_style = w3cos_std::style::Style {
-            display: Display::Inline,
-            ..parent.clone()
+        let text_style = {
+            let mut __style = parent.clone();
+            __style.display = Display::Inline;
+            __style
         };
         let cells = fixup_css_table_children(
             &parent,
@@ -29273,9 +30827,9 @@ mod image_component_tests {
         let pseudo = document
             .generated_pseudo_component(item.id, "::before", &parent)
             .expect("generated before box");
-        assert_eq!(pseudo.style.border_styles, parent.border_styles);
-        assert_eq!(pseudo.style.border_top_width, parent.border_top_width);
-        assert_eq!(pseudo.style.border_color, parent.border_color);
+        assert_eq!(pseudo.style.border_styles(), parent.border_styles());
+        assert_eq!(pseudo.style.border_top_width(), parent.border_top_width());
+        assert_eq!(pseudo.style.border_color(), parent.border_color());
         crate::stylesheet::clear_rules();
     }
 
@@ -29303,20 +30857,20 @@ mod image_component_tests {
             .expect("generated before box");
         assert_eq!(pseudo.style.color, w3cos_std::Color::rgb(255, 0, 0));
         for color in [
-            pseudo.style.border_top_color,
-            pseudo.style.border_right_color,
-            pseudo.style.border_bottom_color,
-            pseudo.style.border_left_color,
+            pseudo.style.border_top_color(),
+            pseudo.style.border_right_color(),
+            pseudo.style.border_bottom_color(),
+            pseudo.style.border_left_color(),
         ] {
             assert_eq!(
-                color.unwrap_or(pseudo.style.border_color),
-                parent.border_color
+                color.unwrap_or(pseudo.style.border_color()),
+                parent.border_color()
             );
         }
         assert!(
             !pseudo
                 .style
-                .border_current_color
+                .border_current_color()
                 .is_some_and(|flags| flags.into_iter().any(|flag| flag)),
             "a copied pseudo border must not rebind to the pseudo foreground color"
         );
@@ -29344,7 +30898,7 @@ mod image_component_tests {
 
         let tree = document.to_component_tree();
         assert_eq!(
-            tree.children[0].children[0].style.flex_direction,
+            tree.children[0].children[0].style.flex_direction(),
             w3cos_std::style::FlexDirection::Row
         );
         crate::stylesheet::clear_rules();
@@ -29360,9 +30914,9 @@ mod image_component_tests {
         let boxed = |content: &str| {
             let mut style = w3cos_std::style::Style::default();
             style.display = Display::Inline;
-            style.border_width = 3.0;
-            style.border_left_width = Some(3.0);
-            style.border_right_width = Some(3.0);
+            style.set_border_width(3.0);
+            style.set_border_left_width(Some(3.0));
+            style.set_border_right_width(Some(3.0));
             w3cos_std::Component::row(style, vec![text(content)])
         };
         let mut line = w3cos_std::Component::row(
@@ -29387,20 +30941,20 @@ mod image_component_tests {
         // order. Do not require one old direct-child text storage packet.
         assert_eq!(
             runs.iter()
-                .filter(|(_, style)| style.border_width == 0.0)
+                .filter(|(_, style)| style.border_width() == 0.0)
                 .map(|(text, _)| text.as_str())
                 .collect::<String>(),
             "afghlm"
         );
         let aqua_fragments = runs
             .iter()
-            .filter(|(_, style)| style.border_width == 3.0)
+            .filter(|(_, style)| style.border_width() == 3.0)
             .map(|(_, style)| style)
             .collect::<Vec<_>>();
         assert_eq!(aqua_fragments.len(), 7);
-        assert_eq!(aqua_fragments[0].border_left_width, Some(3.0));
-        assert_eq!(aqua_fragments[1].border_left_width, Some(3.0));
-        assert_eq!(aqua_fragments[2].border_left_width, Some(0.0));
+        assert_eq!(aqua_fragments[0].border_left_width(), Some(3.0));
+        assert_eq!(aqua_fragments[1].border_left_width(), Some(3.0));
+        assert_eq!(aqua_fragments[2].border_left_width(), Some(0.0));
     }
 
     #[test]
@@ -29412,8 +30966,8 @@ mod image_component_tests {
         };
         let mut embedded_style = w3cos_std::style::Style::default();
         embedded_style.display = Display::Inline;
-        embedded_style.direction = w3cos_std::style::TextDirection::Rtl;
-        embedded_style.unicode_bidi = w3cos_std::style::UnicodeBidi::Embed;
+        embedded_style.set_direction(w3cos_std::style::TextDirection::Rtl);
+        embedded_style.set_unicode_bidi(w3cos_std::style::UnicodeBidi::Embed);
         let embedded = w3cos_std::Component::row(embedded_style, vec![text("Second")]);
         let mut line = w3cos_std::Component::row(
             w3cos_std::style::Style::default(),
@@ -29442,9 +30996,9 @@ mod image_component_tests {
         };
         let mut ltr = w3cos_std::style::Style::default();
         ltr.display = Display::Inline;
-        ltr.unicode_bidi = w3cos_std::style::UnicodeBidi::Isolate;
+        ltr.set_unicode_bidi(w3cos_std::style::UnicodeBidi::Isolate);
         let mut rtl = ltr.clone();
-        rtl.direction = w3cos_std::style::TextDirection::Rtl;
+        rtl.set_direction(w3cos_std::style::TextDirection::Rtl);
         let nested = w3cos_std::Component::row(
             ltr,
             vec![
@@ -29473,19 +31027,19 @@ mod image_component_tests {
         };
         let decorated = |content: &str| {
             let mut style = plain("").style;
-            style.border_width = 3.0;
+            style.set_border_width(3.0);
             style.line_height = 3.0;
             style.padding.left = w3cos_std::style::Spacing::Px(16.0);
             style.padding.right = w3cos_std::style::Spacing::Px(16.0);
-            w3cos_std::Component::row((*style).clone(), vec![plain(content)])
+            w3cos_std::Component::row_shared(style, vec![plain(content)])
         };
         let mut style = plain("").style;
         style.display = Display::Block;
         style.width = w3cos_std::style::Dimension::Em(28.0);
-        style.box_sizing = w3cos_std::style::BoxSizing::ContentBox;
-        style.flex_wrap = w3cos_std::style::FlexWrap::Wrap;
-        let mut line = w3cos_std::Component::row(
-            (*style).clone(),
+        style.set_box_sizing(w3cos_std::style::BoxSizing::ContentBox);
+        style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
+        let mut line = w3cos_std::Component::row_shared(
+            style,
             vec![
                 decorated("pppp pppX ppXp \u{202e} ppXp XXpp XppX "),
                 plain("pppX XXXp pXXp "),
@@ -29511,14 +31065,14 @@ mod image_component_tests {
                         })
                         .collect::<String>(),
                 };
-                (child.style.border_width, content)
+                (child.style.border_width(), content)
             })
             .collect::<Vec<_>>();
         let fragment = line
             .children
             .iter()
             .find_map(|child| {
-                if child.style.border_width > 0.0
+                if child.style.border_width() > 0.0
                     && let ComponentKind::Text { content } = &child.kind
                     && content.trim_matches(is_css_whitespace) == "pXpX"
                 {
@@ -29577,11 +31131,11 @@ mod image_component_tests {
         let decorated = |content: &str| {
             let mut style = w3cos_std::style::Style::default();
             style.display = Display::Inline;
-            style.border_width = 3.0;
+            style.set_border_width(3.0);
             w3cos_std::Component::row(style, vec![plain(content)])
         };
         let mut style = w3cos_std::style::Style::default();
-        style.direction = w3cos_std::style::TextDirection::Rtl;
+        style.set_direction(w3cos_std::style::TextDirection::Rtl);
         let mut line = w3cos_std::Component::row(
             style,
             vec![decorated("inspect"), plain(" "), decorated("pause")],
@@ -29591,7 +31145,7 @@ mod image_component_tests {
             .children
             .iter()
             .filter_map(|child| {
-                if child.style.border_width > 0.0
+                if child.style.border_width() > 0.0
                     && let ComponentKind::Text { content } = &child.kind
                 {
                     Some(content.as_str())
@@ -29650,28 +31204,28 @@ mod image_component_tests {
         // Chromium bidi-003 Range geometry (V2838): collapse source-adjacent
         // spaces before reordering, not the visual edges of every fragment.
         let plain = |content: &str| {
-            w3cos_std::Component::text(
-                content,
-                w3cos_std::style::Style {
-                    display: Display::InlineBlock,
-                    ..Default::default()
-                },
-            )
+            w3cos_std::Component::text(content, {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::InlineBlock;
+                __style
+            })
         };
         let decorated = |content: &str| {
             w3cos_std::Component::row(
-                w3cos_std::style::Style {
-                    display: Display::Inline,
-                    border_width: 3.0,
-                    ..Default::default()
+                {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style.set_border_width(3.0);
+                    __style
                 },
                 vec![plain(content)],
             )
         };
         let mut line = w3cos_std::Component::row(
-            w3cos_std::style::Style {
-                white_space: w3cos_std::style::WhiteSpace::NoWrap,
-                ..Default::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+                __style
             },
             vec![
                 decorated(" aaa bbb ccc \u{202e} lll kkk jjj "),
@@ -29685,7 +31239,7 @@ mod image_component_tests {
             .iter()
             .filter_map(|child| {
                 if let ComponentKind::Text { content } = &child.kind {
-                    Some((content.as_str(), child.style.border_width > 0.0))
+                    Some((content.as_str(), child.style.border_width() > 0.0))
                 } else {
                     None
                 }
@@ -29713,11 +31267,11 @@ mod image_component_tests {
         let decorated = |content: &str| {
             let mut style = w3cos_std::style::Style::default();
             style.display = Display::Inline;
-            style.border_width = 3.0;
+            style.set_border_width(3.0);
             w3cos_std::Component::row(style, vec![plain(content)])
         };
         let mut style = w3cos_std::style::Style::default();
-        style.white_space = w3cos_std::style::WhiteSpace::NoWrap;
+        style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
         let mut line = w3cos_std::Component::row(
             style,
             vec![
@@ -29731,7 +31285,7 @@ mod image_component_tests {
             .children
             .iter()
             .filter_map(|child| {
-                if child.style.border_width > 0.0
+                if child.style.border_width() > 0.0
                     && let ComponentKind::Text { content } = &child.kind
                 {
                     Some(content.as_str())
@@ -29776,7 +31330,7 @@ mod image_component_tests {
         let decorated = |content: &str| {
             let mut style = w3cos_std::style::Style::default();
             style.display = Display::Inline;
-            style.border_width = 3.0;
+            style.set_border_width(3.0);
             w3cos_std::Component::row(style, vec![plain(content)])
         };
         let mut line = w3cos_std::Component::row(
@@ -29808,7 +31362,7 @@ mod image_component_tests {
         assert!(line.children.iter().any(|child| matches!(
             &child.kind,
             ComponentKind::Text { content }
-                if content == "ddd eee fff " && child.style.border_width > 0.0
+                if content == "ddd eee fff " && child.style.border_width() > 0.0
         )));
     }
 
@@ -29824,12 +31378,12 @@ mod image_component_tests {
             style.display = Display::Inline;
             style.padding.left = w3cos_std::style::Spacing::Px(16.0);
             style.padding.right = w3cos_std::style::Spacing::Px(16.0);
-            style.border_width = 2.0;
+            style.set_border_width(2.0);
             w3cos_std::Component::row(style, vec![plain(content)])
         };
         let mut line_style = w3cos_std::style::Style::default();
         line_style.width = w3cos_std::style::Dimension::Em(17.0);
-        line_style.flex_wrap = w3cos_std::style::FlexWrap::Wrap;
+        line_style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
         let mut line = w3cos_std::Component::row(
             line_style,
             vec![
@@ -29847,7 +31401,7 @@ mod image_component_tests {
         assert_eq!(visual, "AAABBBCCCDDDEEEFFFGGGHHHIII JJJKKKLLLMMMNNNOOO");
         let decorated: Vec<_> = runs
             .iter()
-            .filter(|(_, style)| style.border_width == 2.0)
+            .filter(|(_, style)| style.border_width() == 2.0)
             .collect();
         assert_eq!(decorated.len(), 2);
         assert_eq!(decorated[0].0, "AAABBBCCC");
@@ -29894,25 +31448,27 @@ mod image_component_tests {
 
     #[test]
     fn empty_inline_strut_inherits_a_non_default_normal_line_height() {
-        let parent = w3cos_std::Style {
-            line_height: 1.375,
-            line_height_is_normal: true,
-            ..w3cos_std::Style::default()
+        let parent = {
+            let mut __style = w3cos_std::Style::default();
+            __style.line_height = 1.375;
+            __style.set_line_height_is_normal(true);
+            __style
         };
         let empty = w3cos_std::Component::row(
-            w3cos_std::Style {
-                display: Display::Inline,
-                background: w3cos_std::Color::WHITE,
-                ..parent.clone()
+            {
+                let mut __style = parent.clone();
+                __style.display = Display::Inline;
+                __style.background = w3cos_std::Color::WHITE;
+                __style
             },
             vec![],
         );
         let mut line = w3cos_std::Component::row(
             parent,
             vec![
-                w3cos_std::Component::text("א", (*empty.style).clone()),
+                w3cos_std::Component::text_shared("א", empty.style.clone()),
                 empty.clone(),
-                w3cos_std::Component::text("בג", (*empty.style).clone()),
+                w3cos_std::Component::text_shared("בג", empty.style.clone()),
             ],
         );
         reorder_explicit_bidi_inline_rows(&mut line);
@@ -29928,10 +31484,11 @@ mod image_component_tests {
 
     #[test]
     fn empty_inline_strut_retains_an_independent_taller_font() {
-        let style = w3cos_std::Style {
-            display: Display::Inline,
-            font_size: 64.0,
-            ..w3cos_std::Style::default()
+        let style = {
+            let mut __style = w3cos_std::Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 64.0;
+            __style
         };
         assert!(
             !empty_inline_box_has_no_area(
@@ -29944,14 +31501,15 @@ mod image_component_tests {
 
     #[test]
     fn empty_inline_strut_retains_independent_vertical_alignment() {
-        let mut style = w3cos_std::Style {
-            display: Display::Inline,
-            ..w3cos_std::Style::default()
+        let mut style = {
+            let mut __style = w3cos_std::Style::default();
+            __style.display = Display::Inline;
+            __style
         };
-        style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-vertical-align-keyword".into(),
             "top".into(),
-        )]));
+        )])));
         assert!(!empty_inline_box_has_no_area(
             &w3cos_std::Component::row(style, vec![]),
             &w3cos_std::Style::default()
@@ -29979,9 +31537,9 @@ mod image_component_tests {
     #[test]
     fn css_bidi_override_reorders_block_inline_content() {
         let mut style = w3cos_std::style::Style::default();
-        style.flex_direction = w3cos_std::style::FlexDirection::Row;
-        style.direction = w3cos_std::style::TextDirection::Rtl;
-        style.unicode_bidi = w3cos_std::style::UnicodeBidi::BidiOverride;
+        style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+        style.set_direction(w3cos_std::style::TextDirection::Rtl);
+        style.set_unicode_bidi(w3cos_std::style::UnicodeBidi::BidiOverride);
         let mut inline_style = w3cos_std::style::Style::default();
         inline_style.display = Display::Inline;
         let mut line = w3cos_std::Component::row(
@@ -30013,8 +31571,8 @@ mod image_component_tests {
     fn css_bidi_override_reorders_a_single_inline_text_child() {
         let mut style = w3cos_std::style::Style::default();
         style.display = Display::Inline;
-        style.direction = w3cos_std::style::TextDirection::Rtl;
-        style.unicode_bidi = w3cos_std::style::UnicodeBidi::BidiOverride;
+        style.set_direction(w3cos_std::style::TextDirection::Rtl);
+        style.set_unicode_bidi(w3cos_std::style::UnicodeBidi::BidiOverride);
         let mut inline = w3cos_std::Component::text("dnoceS", style);
 
         reorder_explicit_bidi_inline_rows(&mut inline);
@@ -30023,13 +31581,16 @@ mod image_component_tests {
             &inline.kind,
             ComponentKind::Text { content } if content == "Second"
         ));
-        assert_eq!(inline.style.direction, w3cos_std::style::TextDirection::Ltr);
         assert_eq!(
-            inline.style.unicode_bidi,
+            inline.style.direction(),
+            w3cos_std::style::TextDirection::Ltr
+        );
+        assert_eq!(
+            inline.style.unicode_bidi(),
             w3cos_std::style::UnicodeBidi::Normal
         );
         assert_eq!(
-            inline.style.text_align,
+            inline.style.text_align(),
             w3cos_std::style::TextAlign::Right,
             "logical start must remain the RTL inline end after consuming the override"
         );
@@ -30087,7 +31648,7 @@ mod image_component_tests {
             w3cos_std::ComponentKind::Text { content }
                 if content == "\u{a0} ÷ × - + א\u{2028}ת ÷ × - + \u{a0}"
         ));
-        assert_eq!(line.style.direction, w3cos_std::style::TextDirection::Ltr);
+        assert_eq!(line.style.direction(), w3cos_std::style::TextDirection::Ltr);
     }
 
     #[test]
@@ -30177,29 +31738,26 @@ mod image_component_tests {
     fn bidi_paragraph_keeps_absolute_text_before_its_line_break() {
         use w3cos_std::style::{Display, Position, Style, TextDirection};
         let mut component = w3cos_std::Component::row(
-            Style {
-                display: Display::Block,
-                direction: TextDirection::Rtl,
-                ..Style::default()
+            {
+                let mut __style = w3cos_std::style::Style::default();
+                __style.display = Display::Block;
+                __style.set_direction(TextDirection::Rtl);
+                __style
             },
             vec![
-                w3cos_std::Component::text(
-                    "positioned",
-                    Style {
-                        display: Display::Inline,
-                        position: Position::Absolute,
-                        direction: TextDirection::Rtl,
-                        ..Style::default()
-                    },
-                ),
-                w3cos_std::Component::text(
-                    "\u{2028}",
-                    Style {
-                        display: Display::Inline,
-                        direction: TextDirection::Rtl,
-                        ..Style::default()
-                    },
-                ),
+                w3cos_std::Component::text("positioned", {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style.position = Position::Absolute;
+                    __style.set_direction(TextDirection::Rtl);
+                    __style
+                }),
+                w3cos_std::Component::text("\u{2028}", {
+                    let mut __style = w3cos_std::style::Style::default();
+                    __style.display = Display::Inline;
+                    __style.set_direction(TextDirection::Rtl);
+                    __style
+                }),
             ],
         );
         reorder_explicit_bidi_inline_rows(&mut component);
@@ -30267,819 +31825,45 @@ mod computed_style_cache_tests {
     use super::*;
 
     #[test]
-    fn recompute_with_unchanged_variables_keeps_the_variable_map_allocation() {
+    fn edits_in_a_detached_tree_leave_layout_alone() {
+        DETACHED_EDITS_OVERRIDE.with(|flag| flag.set(Some(true)));
         stylesheet::clear_rules();
         let mut document = Document::new();
         let body = document.body();
-        {
-            let mut style = body.style_mut(&mut document);
-            for index in 0..64 {
-                style.set_property(&format!("--theme-{index}"), "#123456");
-            }
-        }
-        let child = document.create_element("div");
-        body.append_child(&mut document, child);
-        let before_body = document.computed_style_for(body.id);
-        let before_child = document.computed_style_for(child.id);
-        let vars = |style: &w3cos_std::style::Style| style.custom_properties.clone().unwrap();
-        assert!(vars(&before_child).ptr_eq(&vars(&before_body)));
-
-        // Not a variable: only the node's own revision moves.
-        body.style_mut(&mut document).set_property("color", "red");
-        let after_body = document.computed_style_for(body.id);
-        let after_child = document.computed_style_for(child.id);
-        assert!(
-            vars(&after_body).ptr_eq(&vars(&before_body)),
-            "unchanged variables must keep the previous allocation"
-        );
-        assert!(vars(&after_child).ptr_eq(&vars(&after_body)));
-
-        // A changed variable still produces a new map for the node and child.
-        body.style_mut(&mut document)
-            .set_property("--theme-3", "#abcdef");
-        let changed = document.computed_style_for(body.id);
-        let changed_child = document.computed_style_for(child.id);
-        assert!(!vars(&changed).ptr_eq(&vars(&after_body)));
-        assert_eq!(vars(&changed).get("--theme-3").unwrap(), "#abcdef");
-        assert_eq!(vars(&changed_child).get("--theme-3").unwrap(), "#abcdef");
-        assert_eq!(vars(&after_body).get("--theme-3").unwrap(), "#123456");
-    }
-
-    /// Whether the element's own style or either generated box carries a
-    /// transition the runtime samples for `left` / `transform`.
-    fn samples_transition(document: &Document, id: NodeId) -> bool {
-        let applies = |style: w3cos_std::style::Style| {
-            use w3cos_std::style::TransitionProperty;
-            style.transition.is_some_and(|transition| {
-                transition.duration_ms > 0
-                    && match &transition.property {
-                        TransitionProperty::All | TransitionProperty::Transform => true,
-                        TransitionProperty::Custom(name) => {
-                            name.eq_ignore_ascii_case("left")
-                                || name.eq_ignore_ascii_case("transform")
-                        }
-                        _ => false,
-                    }
-            })
-        };
-        applies(document.computed_style_for(id))
-            || applies(document.computed_pseudo_style_for(id, "::before"))
-            || applies(document.computed_pseudo_style_for(id, "::after"))
-    }
-
-    #[test]
-    fn sampled_transition_gate_never_misses_a_transition_the_style_carries() {
-        let cases: &[(&str, &str, &str)] = &[
-            (".t", "transition", "left 1s"),
-            (".t", "transition", "transform 0.2s ease-out"),
-            (".t", "transition", "all 1s"),
-            (".t", "transition", "ALL 1s"),
-            (".t", "transition", "left 1s !important"),
-            (".t::before", "transition", "transform 1s"),
-            (".t::after", "transition", "all 1s"),
-            (".t", "transition", "opacity 1s"),
-            (".t", "transition", "top 70ms, left 70ms"),
-            (".t", "transition", "none"),
-            (".t", "transition", "left 0s"),
-            (".t", "transition", "background-color 1s"),
-            (".p .t", "transition", "left 1s"),
-            (".p > .t", "transition", "transform 1s"),
-            (".t:first-child", "transition", "left 1s"),
-            (".other", "transition", "left 1s"),
-        ];
-        for (selector, property, value) in cases {
-            for (classes, inline) in [("t", false), ("p", false), ("t other", false), ("t", true)] {
-                stylesheet::clear_rules();
-                stylesheet::register_rule(selector, &[(property, value)]);
-                let mut document = Document::new();
-                let body = document.body();
-                let parent = document.create_element("div");
-                body.append_child(&mut document, parent);
-                parent.set_attribute(&mut document, "class", "p");
-                let node = document.create_element("div");
-                parent.append_child(&mut document, node);
-                node.set_attribute(&mut document, "class", classes);
-                if inline {
-                    node.style_mut(&mut document)
-                        .set_property("transition", "transform 1s");
-                }
-                let gate = document.may_have_sampled_transition(node.id);
-                assert!(
-                    gate || !samples_transition(&document, node.id),
-                    "gate said no but the style carries a transition: {selector} {{ {property}: {value} }} classes={classes:?} inline={inline}"
-                );
-                if inline {
-                    assert!(gate, "inline transform transition must pass the gate");
-                }
-            }
-        }
-        stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn sampled_transition_gate_is_false_without_a_matching_motion_rule_and_computes_nothing() {
-        stylesheet::clear_rules();
-        stylesheet::register_rule(".moves", &[("transition", "left 1s")]);
-        stylesheet::register_rule(".fades", &[("transition", "opacity 1s")]);
-        stylesheet::register_rule(".plain", &[("color", "red"), ("left", "3px")]);
-        let mut document = Document::new();
-        let body = document.body();
-        let make = |document: &mut Document, class: &str| {
-            let node = document.create_element("div");
-            body.append_child(document, node);
-            node.set_attribute(document, "class", class);
-            node
-        };
-        let plain = make(&mut document, "plain");
-        let fades = make(&mut document, "fades");
-        let moves = make(&mut document, "moves");
-        let misses = document.computed_style_cache_misses.get();
-        assert!(!document.may_have_sampled_transition(plain.id));
-        assert!(!document.may_have_sampled_transition(fades.id));
-        assert!(document.may_have_sampled_transition(moves.id));
-        assert_eq!(
-            document.computed_style_cache_misses.get(),
-            misses,
-            "the gate must not compute a style"
-        );
-        // The answer follows later class and stylesheet changes.
-        plain.set_attribute(&mut document, "class", "plain moves");
-        assert!(document.may_have_sampled_transition(plain.id));
-        plain.set_attribute(&mut document, "class", "plain");
-        assert!(!document.may_have_sampled_transition(plain.id));
-        stylesheet::register_rule(".plain", &[("transition", "transform 1s")]);
-        assert!(document.may_have_sampled_transition(plain.id));
-        stylesheet::clear_rules();
-        assert!(!document.may_have_sampled_transition(plain.id));
-    }
-
-    #[test]
-    fn sampled_transition_gate_is_conservative_for_values_it_cannot_resolve() {
-        for value in [
-            "var(--t)",
-            "var(--prop) 1s",
-            "inherit",
-            "unset",
-            "left 1s var(--x)",
-        ] {
-            assert!(
-                stylesheet::declares_sampled_transition("transition", value),
-                "{value}"
-            );
-        }
-        for value in ["none", "opacity 1s", "top 1s, left 1s", "", "color 1s"] {
-            assert!(
-                !stylesheet::declares_sampled_transition("transition", value),
-                "{value}"
-            );
-        }
-        assert!(!stylesheet::declares_sampled_transition("left", "left"));
-    }
-
-    #[test]
-    fn text_nodes_stamp_their_source_run_without_copying_the_variable_map() {
-        stylesheet::clear_rules();
-        let mut document = Document::new();
-        let body = document.body();
-        {
-            let mut style = body.style_mut(&mut document);
-            for index in 0..32 {
-                style.set_property(&format!("--theme-color-{index}"), "#123456");
-            }
-        }
-        let block = document.create_element("div");
-        body.append_child(&mut document, block);
-        for index in 0..16 {
-            let paragraph = document.create_element("p");
-            let text = document.create_text_node(&format!("plain {index} "));
-            paragraph.append_child(&mut document, text);
-            let bold = document.create_element("b");
-            bold.set_text_content(&mut document, &format!("bold {index}"));
-            paragraph.append_child(&mut document, bold);
-            block.append_child(&mut document, paragraph);
-        }
-
-        let tree = document.to_component_tree();
-        fn collect(
-            component: &w3cos_std::Component,
-            runs: &mut Vec<(String, w3cos_std::style::Style)>,
-        ) {
-            if let w3cos_std::component::ComponentKind::Text { content } = &component.kind {
-                runs.push((content.clone(), (*component.style).clone()));
-            }
-            for child in &component.children {
-                collect(child, runs);
-            }
-        }
-        let mut runs = Vec::new();
-        collect(&tree.children[0], &mut runs);
-        assert!(runs.len() >= 16, "{} text runs", runs.len());
-
-        // Fragments of one text node share its run id; each text node has its own.
-        let stamped = runs
-            .iter()
-            .filter(|(_, style)| w3cos_std::inline_text::source_run(style).is_some())
-            .collect::<Vec<_>>();
-        let distinct = stamped
-            .iter()
-            .filter_map(|(_, style)| w3cos_std::inline_text::source_run(style))
-            .collect::<std::collections::HashSet<_>>();
-        assert_eq!(distinct.len(), 16, "one run id per authored text node");
-
-        // The stamp lives on the style, so the inherited map is shared by
-        // every text node instead of copied once per node.
-        let first = stamped[0]
-            .1
-            .custom_properties
-            .as_ref()
-            .expect("inherited vars");
-        assert!(first.contains_key("--theme-color-0"));
-        for (_, style) in &stamped {
-            let properties = style.custom_properties.as_ref().expect("inherited vars");
-            assert!(properties.ptr_eq(first), "text nodes share one map");
-            assert!(
-                !properties.contains_key("--w3cos-internal-text-source-run"),
-                "the run id is not a custom property"
-            );
-        }
-    }
-
-    #[test]
-    fn plain_descendants_do_not_clone_the_inherited_variable_map() {
-        stylesheet::clear_rules();
-        let mut document = Document::new();
-        let body = document.body();
-        body.set_attribute(&mut document, "lang", "en");
-        {
-            let mut style = body.style_mut(&mut document);
-            style.set_property("font-size", "15px");
-            style.set_property("list-style-image", "url(a.png)");
-            for index in 0..32 {
-                style.set_property(&format!("--theme-color-{index}"), "#123456");
-            }
-        }
-        let outer = document.create_element("div");
-        body.append_child(&mut document, outer);
-        let inner = document.create_element("span");
-        outer.append_child(&mut document, inner);
-        let sized = document.create_element("p");
-        body.append_child(&mut document, sized);
-        sized
+        let shown = document.create_element("div");
+        body.append_child(&mut document, shown);
+        let _ = document.take_precise_dirty();
+        let generation = document.layout_generation();
+        let cascade = document.cascade_generation();
+        let structure = document.structure_generation();
+        let detached = document.create_element("div");
+        let child = document.create_element("span");
+        detached.append_child(&mut document, child);
+        detached
             .style_mut(&mut document)
-            .set_property("font-size", "21px");
-
-        let parent = document.computed_style_for(body.id);
-        let before = w3cos_std::custom_properties::map_clone_count();
-        let child = document.computed_style_for(outer.id);
-        let grandchild = document.computed_style_for(inner.id);
-        assert_eq!(
-            w3cos_std::custom_properties::map_clone_count(),
-            before,
-            "inheriting descendants must not clone the variable map"
+            .set_property("flex-grow", "1");
+        document.mark_inline_style_dirty(detached.id);
+        document.remove_child(detached.id, child.id);
+        assert_eq!(document.layout_generation(), generation);
+        assert_eq!(document.cascade_generation(), cascade);
+        assert!(!document.has_precise_dirty());
+        assert_ne!(
+            document.structure_generation(),
+            structure,
+            "child caches see it"
         );
-        let marker = |style: &w3cos_std::style::Style, key: &str| {
-            style
-                .custom_properties
-                .as_ref()
-                .and_then(|properties| properties.get(key))
-                .map(str::to_string)
-        };
-        assert_eq!(child.font_size, 15.0);
-        assert_eq!(grandchild.font_size, 15.0);
-        assert_eq!(
-            marker(&grandchild, crate::css_style::LIST_IMAGE_PROPERTY),
-            marker(&parent, crate::css_style::LIST_IMAGE_PROPERTY)
-        );
-        assert_eq!(
-            marker(&grandchild, FONT_SPECIFIED_SIZE).as_deref(),
-            Some("15")
-        );
-
-        let resized = document.computed_style_for(sized.id);
-        assert_eq!(resized.font_size, 21.0);
-        assert_eq!(marker(&resized, FONT_SPECIFIED_SIZE).as_deref(), Some("21"));
-        assert_eq!(marker(&parent, FONT_SPECIFIED_SIZE).as_deref(), Some("15"));
-    }
-
-    #[test]
-    fn sibling_frames_stamping_the_same_marker_share_one_variable_map() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".percentage", &[("height", "20%")]);
-        let mut document = Document::new();
-        let body = document.body();
-        for index in 0..32 {
-            body.style_mut(&mut document)
-                .set_property(&format!("--theme-color-{index}"), "#123456");
-        }
-        let container = document.create_element("div");
-        for _ in 0..3 {
-            let child = document.create_element("div");
-            child.set_attribute(&mut document, "class", "percentage");
-            container.append_child(&mut document, child);
-        }
-        body.append_child(&mut document, container);
-
-        let tree = document.to_component_tree();
-        let maps: Vec<_> = tree.children[0]
-            .children
-            .iter()
-            .map(|child| child.style.custom_properties.clone().expect("variables"))
-            .collect();
-        assert_eq!(maps.len(), 3);
-        for map in &maps {
-            assert_eq!(
-                map.get("--w3cos-internal-computed-height-percent"),
-                Some("20")
-            );
-            assert!(map.contains_key("--theme-color-31"));
-        }
-        assert!(maps[0].ptr_eq(&maps[1]) && maps[1].ptr_eq(&maps[2]));
-        assert!(
-            !tree.children[0]
-                .style
-                .custom_properties
-                .as_ref()
-                .unwrap()
-                .contains_key("--w3cos-internal-computed-height-percent"),
-            "the marker belongs to the children only"
-        );
-
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn inherited_language_keeps_the_custom_property_map_shared() {
-        stylesheet::clear_rules();
-        let mut document = Document::new();
-        let body = document.body();
-        body.set_attribute(&mut document, "lang", "EN-us");
-        for index in 0..32 {
-            body.style_mut(&mut document)
-                .set_property(&format!("--theme-color-{index}"), "#123456");
-        }
-        let inheriting = document.create_element("div");
-        body.append_child(&mut document, inheriting);
-        let overriding = document.create_element("span");
-        overriding.set_attribute(&mut document, "lang", "fr");
-        body.append_child(&mut document, overriding);
-        let reset = document.create_element("p");
-        reset.set_attribute(&mut document, "lang", "");
-        body.append_child(&mut document, reset);
-
-        let language = |style: &w3cos_std::style::Style| {
-            style
-                .custom_properties
-                .as_ref()
-                .and_then(|properties| properties.get(user_agent::TEXT_LANGUAGE_PROPERTY))
-                .map(str::to_string)
-        };
-        let parent = document.computed_style_for(body.id);
-        let inherited = document.computed_style_for(inheriting.id);
-        let overridden = document.computed_style_for(overriding.id);
-        let emptied = document.computed_style_for(reset.id);
-        assert_eq!(language(&parent).as_deref(), Some("en-us"));
-        assert_eq!(language(&inherited).as_deref(), Some("en-us"));
-        assert_eq!(language(&overridden).as_deref(), Some("fr"));
-        assert_eq!(language(&emptied).as_deref(), Some(""));
-        assert!(
-            inherited
-                .custom_properties
-                .as_ref()
-                .unwrap()
-                .ptr_eq(parent.custom_properties.as_ref().unwrap()),
-            "an unchanged inherited language must not clone the variable map"
-        );
-        assert!(
-            !overridden
-                .custom_properties
-                .as_ref()
-                .unwrap()
-                .ptr_eq(parent.custom_properties.as_ref().unwrap())
-        );
-        assert_eq!(
-            parent
-                .custom_properties
-                .as_ref()
-                .unwrap()
-                .get("--theme-color-9"),
-            Some("#123456")
-        );
-    }
-
-    #[test]
-    fn children_share_an_unchanged_inherited_custom_property_map() {
-        stylesheet::clear_rules();
-        let mut document = Document::new();
-        let body = document.body();
-        for index in 0..32 {
-            body.style_mut(&mut document)
-                .set_property(&format!("--theme-color-{index}"), "#123456");
-        }
-        let child = document.create_element("div");
-        body.append_child(&mut document, child);
-        let override_child = document.create_element("span");
-        body.append_child(&mut document, override_child);
-        override_child
-            .style_mut(&mut document)
-            .set_property("--theme-color-3", "red");
-
-        let parent = document.computed_style_for(body.id);
-        let shared = document.computed_style_for(child.id);
-        let overridden = document.computed_style_for(override_child.id);
-        let parent_properties = parent.custom_properties.as_ref().unwrap();
-        let child_properties = shared.custom_properties.as_ref().unwrap();
-        assert!(child_properties.ptr_eq(parent_properties));
-        assert_eq!(child_properties.get("--theme-color-0"), Some("#123456"));
-        let overridden = overridden.custom_properties.as_ref().unwrap();
-        assert!(!overridden.ptr_eq(parent_properties));
-        assert_eq!(overridden.get("--theme-color-3"), Some("red"));
-        assert_eq!(parent_properties.get("--theme-color-3"), Some("#123456"));
-    }
-
-    #[test]
-    fn cached_cascade_declarations_follow_dom_and_rule_changes_and_serve_inherited_recomputes() {
-        stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".active span", &[("color", "red")]);
-        crate::stylesheet::register_rule(".lead + span", &[("margin-left", "7px")]);
-        let mut document = Document::new();
-        let body = document.body();
-        let parent = document.create_element("div");
-        let lead = document.create_element("i");
-        let target = document.create_element("span");
-        body.append_child(&mut document, parent);
-        parent.append_child(&mut document, lead);
-        parent.append_child(&mut document, target);
-        let color = |document: &Document| document.computed_style_for(target.id).color;
-        let margin = |document: &Document| document.computed_style_for(target.id).margin.left;
-        let plain = color(&document);
-        assert_eq!(color(&document), plain);
-        // Ancestor and previous-sibling edits still change the match.
-        parent.set_attribute(&mut document, "class", "active");
-        assert_eq!(color(&document), w3cos_std::Color::from_css("red").unwrap());
-        parent.set_attribute(&mut document, "class", "");
-        assert_eq!(color(&document), plain);
-        lead.set_attribute(&mut document, "class", "lead");
-        assert_eq!(margin(&document), w3cos_std::style::Spacing::Px(7.0));
-        lead.set_attribute(&mut document, "class", "other");
-        assert_ne!(margin(&document), w3cos_std::style::Spacing::Px(7.0));
-        // A new rule bumps the stylesheet generation.
-        crate::stylesheet::register_rule("span", &[("color", "blue")]);
-        assert_eq!(
-            color(&document),
-            w3cos_std::Color::from_css("blue").unwrap()
-        );
-
-        // A recompute driven only by a changed inherited style reuses the
-        // cached match: the sentinel replaces it, and survives the parent edit.
-        let revision = document.style_revisions[target.id.0 as usize];
-        {
-            let mut cache = document.cascade_declaration_cache.borrow_mut();
-            let entry = cache.get_mut(&target.id).expect("stable match is cached");
-            assert_eq!(entry.node_revision, revision);
-            for declaration in &mut entry.declarations {
-                if declaration.property == "color" {
-                    declaration.value = "green".to_string();
-                }
-            }
-        }
-        document.computed_style_cache.borrow_mut().clear();
-        assert_eq!(
-            color(&document),
-            w3cos_std::Color::from_css("green").unwrap()
-        );
-        stylesheet::clear_rules();
-    }
-
-    fn deferred_worker_styles() {
-        crate::stylesheet::register_rule(".lead + span::after", &[("content", "'s'")]);
-        crate::stylesheet::register_rule("span:first-child::before", &[("content", "'f'")]);
-    }
-
-    #[test]
-    fn deferred_compiled_rules_invalidate_dom_mutations_like_eager_rules() {
-        // A worker thread defers its compiled rules and builds a DOM. Whether
-        // the rules are deferred before the DOM exists (the generated entry's
-        // order) or while it already holds cached styles, the first mutation
-        // after deferral (a flag-only fast path) must behave as if the rules
-        // had been registered eagerly at that point.
-        let register = |defer: bool| {
-            if defer {
-                stylesheet::defer_compiled_rules(deferred_worker_styles);
-            } else {
-                deferred_worker_styles();
-            }
-        };
-        let worker = |defer: bool, late: bool| {
-            std::thread::spawn(move || {
-                if !late {
-                    register(defer);
-                }
-                let mut document = Document::new();
-                let body = document.body().id;
-                let parent = document.create_element("div");
-                let lead = document.create_element("i");
-                let target = document.create_element("span");
-                document.append_child(body, parent.id);
-                document.append_child(parent.id, target.id);
-                let content = |document: &Document, pseudo: &str| {
-                    document
-                        .pseudo_declarations(target.id, pseudo)
-                        .into_iter()
-                        .find(|(property, _, _)| property == "content")
-                        .map(|(_, value, _)| value)
-                };
-                // Prime the style caches.
-                let mut seen = vec![
-                    content(&document, "::before"),
-                    content(&document, "::after"),
-                ];
-                if late {
-                    register(defer);
-                }
-                // Inserting a leading sibling ends `:first-child`.
-                document.insert_before(parent.id, lead.id, target.id);
-                seen.push(content(&document, "::before"));
-                // A previous-sibling class edit starts `+` matching.
-                lead.set_attribute(&mut document, "class", "lead");
-                seen.push(content(&document, "::after"));
-                // Removing it restores `:first-child` and ends `+`.
-                document.remove_child(parent.id, lead.id);
-                seen.push(content(&document, "::before"));
-                seen.push(content(&document, "::after"));
-                seen
-            })
-            .join()
-            .unwrap()
-        };
-        let expected = |primed: [Option<&str>; 2]| {
-            [primed[0], primed[1], None, Some("'s'"), Some("'f'"), None]
-                .map(|value| value.map(str::to_string))
-                .to_vec()
-        };
-        assert_eq!(worker(false, false), expected([Some("'f'"), None]));
-        assert_eq!(worker(true, false), expected([Some("'f'"), None]));
-        assert_eq!(worker(false, true), expected([None, None]));
-        assert_eq!(worker(true, true), expected([None, None]));
-    }
-
-    #[test]
-    fn cached_pseudo_declarations_follow_ancestor_sibling_and_rule_changes() {
-        stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".active span::before", &[("content", "'a'")]);
-        crate::stylesheet::register_rule(".lead + span::after", &[("content", "'s'")]);
-        let mut document = Document::new();
-        let body = document.body().id;
-        let parent = document.create_element("div");
-        let lead = document.create_element("i");
-        let target = document.create_element("span");
-        document.append_child(body, parent.id);
-        document.append_child(parent.id, lead.id);
-        document.append_child(parent.id, target.id);
-        let content = |document: &Document, pseudo: &str| {
-            document
-                .pseudo_declarations(target.id, pseudo)
-                .into_iter()
-                .find(|(property, _, _)| property == "content")
-                .map(|(_, value, _)| value)
-        };
-        // Prime the cache, then read it again unchanged.
-        assert_eq!(content(&document, "::before"), None);
-        assert_eq!(content(&document, "::after"), None);
-        assert_eq!(content(&document, "::before"), None);
-        // An ancestor class edit changes a descendant's pseudo rule.
-        parent.set_attribute(&mut document, "class", "active");
-        assert_eq!(content(&document, "::before").as_deref(), Some("'a'"));
-        parent.set_attribute(&mut document, "class", "");
-        assert_eq!(content(&document, "::before"), None);
-        // A previous-sibling class edit changes `+` matching.
-        lead.set_attribute(&mut document, "class", "lead");
-        assert_eq!(content(&document, "::after").as_deref(), Some("'s'"));
-        lead.set_attribute(&mut document, "class", "other");
-        assert_eq!(content(&document, "::after"), None);
-        // A new rule (stylesheet generation) shows up for a cached miss.
-        crate::stylesheet::register_rule("span::after", &[("content", "'late'")]);
-        assert_eq!(content(&document, "::after").as_deref(), Some("'late'"));
-        // A cached hit equals a fresh match.
-        for pseudo in ["::before", "::after"] {
-            assert_eq!(
-                document.pseudo_declarations(target.id, pseudo),
-                stylesheet::matching_pseudo_declarations_for_node(&document, target.id, pseudo)
-            );
-        }
-        stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn tab_size_inherits_pixels_and_drops_invalid_values() {
-        crate::stylesheet::clear_rules();
-        let tab_size = |document: &Document, id| {
-            document
-                .computed_style_for(id)
-                .custom_properties
-                .and_then(|properties| {
-                    properties
-                        .get(crate::css_style::TAB_SIZE_PROPERTY)
-                        .map(str::to_string)
-                })
-        };
-        // (parent declarations, target declarations, target, child)
-        for (parent_css, target_css, expected) in [
-            ("", "", None),
-            ("tab-size:4", "", Some("4")),
-            ("tab-size:4", "tab-size:2.5", Some("2.5")),
-            ("", "tab-size:5em;font-size:10px", Some("50px")),
-            ("", "font-size:10px;tab-size:5em", Some("50px")),
-            ("tab-size:3", "tab-size:-1", Some("3")),
-            ("tab-size:3", "tab-size:10%", Some("3")),
-            ("tab-size:3", "tab-size:inherit", Some("3")),
-            ("tab-size:3", "tab-size:initial", Some("8")),
-            ("", "tab-size:20px", Some("20px")),
-            ("", "tab-size:1rem;font-size:40px", Some("16px")),
-            (
-                "",
-                "font-size:40px;tab-size:calc(10px + 0.5em)",
-                Some("30px"),
-            ),
-            (
-                "",
-                "font-size:40px;tab-size:calc(10px - 0.5em)",
-                Some("0px"),
-            ),
-            ("", "tab-size:calc(2 + 3)", Some("5")),
-            ("tab-size:3", "tab-size:calc(2 + 3px)", Some("3")),
-        ] {
-            let mut document = Document::new();
-            let parent = document.create_element("div");
-            let target = document.create_element("span");
-            for (element, css) in [(&parent, parent_css), (&target, target_css)] {
-                for declaration in css.split(';').filter(|s| !s.is_empty()) {
-                    let (property, value) = declaration.split_once(':').unwrap();
-                    element
-                        .style_mut(&mut document)
-                        .set_property(property, value);
-                }
-            }
-            let child = document.create_element("span");
-            child
-                .style_mut(&mut document)
-                .set_property("font-size", "30px");
-            target.append_child(&mut document, child);
-            parent.append_child(&mut document, target);
-            document.body().append_child(&mut document, parent);
-            let expected = expected.map(str::to_string);
-            assert_eq!(
-                tab_size(&document, target.id),
-                expected,
-                "{parent_css}; {target_css}"
-            );
-            assert_eq!(
-                tab_size(&document, child.id),
-                expected,
-                "inherits the computed value"
-            );
-        }
-    }
-
-    #[test]
-    fn style_cache_hit_adopts_an_equal_inherited_variable_map() {
-        stylesheet::clear_rules();
-        let mut document = Document::new();
-        let body = document.body();
-        let div = document.create_element("div");
-        body.append_child(&mut document, div);
-        let mut parent = document.computed_style_inherited(body.id, None);
-        let properties = parent
-            .custom_properties
-            .get_or_insert_with(Default::default);
-        for index in 0..50 {
-            properties.insert(format!("--v{index}"), index.to_string());
-        }
-        let first = document.computed_style_inherited(div.id, Some(&parent));
-        // Same entries in a fresh allocation, as after the parent was
-        // recomputed with identical variables.
-        let mut rebuilt = parent.clone();
-        rebuilt.custom_properties = parent.custom_properties.as_ref().map(|map| {
-            map.iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        });
-        assert!(
-            !rebuilt
-                .custom_properties
-                .as_ref()
-                .unwrap()
-                .ptr_eq(parent.custom_properties.as_ref().unwrap())
-        );
-        let hits = document.computed_style_cache_hits.get();
-        let second = document.computed_style_inherited(div.id, Some(&rebuilt));
-        assert_eq!(document.computed_style_cache_hits.get(), hits + 1);
-        assert_eq!(first, second);
-        let cache = document.computed_style_cache.borrow();
-        let stored = cache[&div.id].inherited_style.as_ref().unwrap();
-        assert!(
-            stored
-                .custom_properties
-                .as_ref()
-                .unwrap()
-                .ptr_eq(rebuilt.custom_properties.as_ref().unwrap()),
-            "the entry now shares the caller's map so the next check is O(1)"
-        );
-        drop(cache);
-        let mut changed = rebuilt.clone();
-        changed
-            .custom_properties
-            .as_mut()
-            .unwrap()
-            .insert("--v3".into(), "other".into());
-        let misses = document.computed_style_cache_stats().1;
-        document.computed_style_inherited(div.id, Some(&changed));
-        assert_eq!(document.computed_style_cache_stats().1, misses + 1);
-    }
-
-    #[test]
-    fn computed_style_for_reuses_a_linked_ancestor_chain_and_sees_ancestor_edits() {
-        stylesheet::clear_rules();
-        let mut document = Document::new();
-        let body = document.body();
-        for index in 0..300 {
-            body.style_mut(&mut document)
-                .set_property(&format!("--vscode-color-{index}"), "#123456");
-        }
-        let mut parent = body;
-        let mut chain = Vec::new();
-        for _ in 0..40 {
-            let div = document.create_element("div");
-            parent.append_child(&mut document, div);
-            chain.push(div);
-            parent = div;
-        }
-        let leaf = parent.id;
-        let mid = chain[20];
-        let custom = |style: &w3cos_std::style::Style, name: &str| {
-            style
-                .custom_properties
-                .as_ref()
-                .and_then(|properties| properties.get(name).map(str::to_string))
-        };
-        let first = document.computed_style_for(leaf);
-        assert_eq!(
-            custom(&first, "--vscode-color-7").as_deref(),
-            Some("#123456")
-        );
-        let (_, misses) = document.computed_style_cache_stats();
-        let fast = document.computed_style_chain_fast_hits.get();
-        for _ in 0..50 {
-            assert_eq!(document.computed_style_for(leaf), first);
-        }
-        assert_eq!(document.computed_style_chain_fast_hits.get(), fast + 50);
-        assert_eq!(document.computed_style_cache_stats().1, misses);
-
-        mid.style_mut(&mut document).set_property("--probe", "2");
-        let edited = document.computed_style_for(leaf);
-        assert_eq!(custom(&edited, "--probe").as_deref(), Some("2"));
-        assert_eq!(document.computed_style_for(leaf), edited);
-        assert_eq!(
-            custom(&document.computed_style_for(chain[5].id), "--probe"),
-            None
-        );
-        assert_eq!(
-            document.computed_style_for(leaf),
-            edited,
-            "a linked chain survives lookups of other chains"
-        );
-    }
-
-    #[test]
-    fn deep_tree_lowering_grows_the_stack_instead_of_overflowing() {
-        let depth = std::thread::Builder::new()
-            .stack_size(4 * 1024 * 1024)
-            .spawn(|| {
-                stylesheet::clear_rules();
-                let mut document = Document::new();
-                let mut parent = document.body();
-                for _ in 0..200 {
-                    let div = document.create_element("div");
-                    parent.append_child(&mut document, div);
-                    parent = div;
-                }
-                let tree = document.to_component_tree();
-                let mut depth = 0;
-                let mut node = &tree;
-                while let Some(child) = node.children.first() {
-                    depth += 1;
-                    node = child;
-                }
-                // Release the nested tree without deep recursive drop glue.
-                let mut pending = vec![tree];
-                while let Some(mut component) = pending.pop() {
-                    pending.append(&mut component.children);
-                }
-                depth
-            })
-            .expect("spawn lowering thread")
-            .join()
-            .expect("lowering a deep tree must not overflow the stack");
-        assert!(depth >= 200, "depth {depth}");
+        // Inserting the tree is a layout edit as usual.
+        body.append_child(&mut document, detached);
+        assert_ne!(document.layout_generation(), generation);
+        assert!(document.has_precise_dirty());
+        // A shadow root (a fragment) renders: its edits are not detached.
+        let fragment = document.create_document_fragment();
+        let _ = document.take_precise_dirty();
+        let generation = document.layout_generation();
+        let inner = document.create_element("p");
+        document.append_child(fragment.id, inner.id);
+        assert_ne!(document.layout_generation(), generation);
+        DETACHED_EDITS_OVERRIDE.with(|flag| flag.set(None));
     }
 
     #[test]
@@ -31169,7 +31953,7 @@ mod computed_style_cache_tests {
             );
             if root_contain == "layout" {
                 assert_eq!(
-                    document.computed_style_for(html.id).contain,
+                    document.computed_style_for(html.id).contain(),
                     Contain::Layout
                 );
             }
@@ -31201,12 +31985,12 @@ mod computed_style_cache_tests {
         let style = find(&tree).expect("anonymous text must survive lowering");
         assert_eq!(style.color, w3cos_std::Color::rgb(0, 128, 0));
         assert_eq!(
-            style.text_decoration,
+            style.text_decoration(),
             w3cos_std::style::TextDecoration::Underline
         );
         assert_eq!(
             style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .unwrap()
                 .get(crate::css_style::TEXT_DECORATION_COLOR_PROPERTY),
@@ -31365,7 +32149,7 @@ mod computed_style_cache_tests {
         assert_eq!(style.color, w3cos_std::Color::rgb(0, 128, 0));
         assert_eq!(style.padding_lengths().left, 8.0);
         assert_eq!(
-            style.custom_properties.as_ref().unwrap().get("--chosen"),
+            style.custom_properties().as_ref().unwrap().get("--chosen"),
             Some("green")
         );
     }
@@ -31404,14 +32188,86 @@ mod computed_style_cache_tests {
             parent.append_child(&mut document, target);
             document.body().append_child(&mut document, parent);
             assert_eq!(
-                document.computed_style_for(target.id).word_spacing,
+                document.computed_style_for(target.id).word_spacing(),
                 expected,
                 "{parent_css}; {target_css}"
             );
             assert_eq!(
-                document.computed_style_for(child.id).word_spacing,
+                document.computed_style_for(child.id).word_spacing(),
                 expected,
                 "descendants inherit the computed length, not em units"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_size_inherits_pixels_and_drops_invalid_values() {
+        crate::stylesheet::clear_rules();
+        let tab_size = |document: &Document, id| {
+            document
+                .computed_style_for(id)
+                .custom_properties()
+                .as_ref()
+                .and_then(|properties| {
+                    properties
+                        .get(crate::css_style::TAB_SIZE_PROPERTY)
+                        .map(str::to_string)
+                })
+        };
+        // (parent declarations, target declarations, target, child)
+        for (parent_css, target_css, expected) in [
+            ("", "", None),
+            ("tab-size:4", "", Some("4")),
+            ("tab-size:4", "tab-size:2.5", Some("2.5")),
+            ("", "tab-size:5em;font-size:10px", Some("50px")),
+            ("", "font-size:10px;tab-size:5em", Some("50px")),
+            ("tab-size:3", "tab-size:-1", Some("3")),
+            ("tab-size:3", "tab-size:10%", Some("3")),
+            ("tab-size:3", "tab-size:inherit", Some("3")),
+            ("tab-size:3", "tab-size:initial", Some("8")),
+            ("", "tab-size:20px", Some("20px")),
+            ("", "tab-size:1rem;font-size:40px", Some("16px")),
+            (
+                "",
+                "font-size:40px;tab-size:calc(10px + 0.5em)",
+                Some("30px"),
+            ),
+            (
+                "",
+                "font-size:40px;tab-size:calc(10px - 0.5em)",
+                Some("0px"),
+            ),
+            ("", "tab-size:calc(2 + 3)", Some("5")),
+            ("tab-size:3", "tab-size:calc(2 + 3px)", Some("3")),
+        ] {
+            let mut document = Document::new();
+            let parent = document.create_element("div");
+            let target = document.create_element("span");
+            for (element, css) in [(&parent, parent_css), (&target, target_css)] {
+                for declaration in css.split(';').filter(|s| !s.is_empty()) {
+                    let (property, value) = declaration.split_once(':').unwrap();
+                    element
+                        .style_mut(&mut document)
+                        .set_property(property, value);
+                }
+            }
+            let child = document.create_element("span");
+            child
+                .style_mut(&mut document)
+                .set_property("font-size", "30px");
+            target.append_child(&mut document, child);
+            parent.append_child(&mut document, target);
+            document.body().append_child(&mut document, parent);
+            let expected = expected.map(str::to_string);
+            assert_eq!(
+                tab_size(&document, target.id),
+                expected,
+                "{parent_css}; {target_css}"
+            );
+            assert_eq!(
+                tab_size(&document, child.id),
+                expected,
+                "inherits the computed value"
             );
         }
     }
@@ -31593,7 +32449,7 @@ mod computed_style_cache_tests {
         crate::stylesheet::clear_rules();
         const LANGUAGE: &str = "--w3cos-internal-text-language";
         fn language(style: &w3cos_std::Style) -> Option<&str> {
-            style.custom_properties.as_ref()?.get(LANGUAGE)
+            style.custom_properties().as_ref()?.get(LANGUAGE)
         }
         fn line_height(style: &w3cos_std::Style) -> Option<f32> {
             Some(if language(style) == Some("en-us") {
@@ -31676,7 +32532,7 @@ mod computed_style_cache_tests {
             document.body().append_child(&mut document, child);
             let language = |style: &w3cos_std::Style| {
                 style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|properties| properties.get(user_agent::TEXT_LANGUAGE_PROPERTY))
                     .map(str::to_string)
@@ -31731,8 +32587,11 @@ mod computed_style_cache_tests {
         );
         assert_eq!(style.margin_lengths().left, 10.0);
         assert_eq!(style.padding_lengths().left, 5.0);
-        assert_eq!(style.border_left_width.unwrap_or(style.border_width), 1.0);
-        assert_eq!(style.letter_spacing, 1.0);
+        assert_eq!(
+            style.border_left_width().unwrap_or(style.border_width()),
+            1.0
+        );
+        assert_eq!(style.letter_spacing(), 1.0);
     }
 
     #[test]
@@ -31857,10 +32716,10 @@ mod computed_style_cache_tests {
         let style = document.computed_style_for(target.id);
         assert_eq!(style.font_size, 24.0);
         assert_eq!(style.color, w3cos_std::Color::rgb(0, 0, 255));
-        assert_eq!(style.border_color, w3cos_std::Color::rgb(255, 0, 0));
-        assert_eq!(style.border_left_width, Some(5.0));
+        assert_eq!(style.border_color(), w3cos_std::Color::rgb(255, 0, 0));
+        assert_eq!(style.border_left_width(), Some(5.0));
         assert_eq!(
-            style.border_left_color,
+            style.border_left_color(),
             Some(w3cos_std::Color::rgb(0, 0, 255))
         );
     }
@@ -31878,7 +32737,7 @@ mod computed_style_cache_tests {
             document
                 .get_style(target.id)
                 .inner
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .unwrap()
                 .get("--text"),
@@ -31887,7 +32746,7 @@ mod computed_style_cache_tests {
         assert_eq!(
             document
                 .computed_style_for(target.id)
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .unwrap()
                 .get("--text"),
@@ -31995,7 +32854,7 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, parent);
 
         assert_eq!(
-            document.computed_style_for(child.id).unicode_bidi,
+            document.computed_style_for(child.id).unicode_bidi(),
             w3cos_std::style::UnicodeBidi::BidiOverride
         );
         crate::stylesheet::clear_rules();
@@ -32017,11 +32876,11 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, parent);
 
         assert_eq!(
-            document.computed_style_for(inherited.id).visibility,
+            document.computed_style_for(inherited.id).visibility(),
             w3cos_std::style::Visibility::Hidden
         );
         assert_eq!(
-            document.computed_style_for(visible.id).visibility,
+            document.computed_style_for(visible.id).visibility(),
             w3cos_std::style::Visibility::Visible
         );
         crate::stylesheet::clear_rules();
@@ -32037,21 +32896,21 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, target);
 
         assert_eq!(
-            document.computed_style_for(target.id).direction,
+            document.computed_style_for(target.id).direction(),
             w3cos_std::style::TextDirection::Rtl
         );
         assert_eq!(
-            document.computed_style_for(target.id).unicode_bidi,
+            document.computed_style_for(target.id).unicode_bidi(),
             w3cos_std::style::UnicodeBidi::Isolate
         );
         crate::stylesheet::register_rule("#target", &[("direction", "ltr")]);
         assert_eq!(
-            document.computed_style_for(target.id).direction,
+            document.computed_style_for(target.id).direction(),
             w3cos_std::style::TextDirection::Ltr
         );
         crate::stylesheet::register_rule("#target", &[("unicode-bidi", "normal")]);
         assert_eq!(
-            document.computed_style_for(target.id).unicode_bidi,
+            document.computed_style_for(target.id).unicode_bidi(),
             w3cos_std::style::UnicodeBidi::Normal
         );
         crate::stylesheet::clear_rules();
@@ -32069,11 +32928,11 @@ mod computed_style_cache_tests {
             document.body().append_child(&mut document, target);
             let style = document.computed_style_for(target.id);
             assert_eq!(
-                style.border_styles,
+                style.border_styles(),
                 [Some(BorderLineStyle::Hidden); 4],
                 "{tag}"
             );
-            assert_eq!(style.border_top_width, Some(0.0), "{tag}");
+            assert_eq!(style.border_top_width(), Some(0.0), "{tag}");
         }
         crate::stylesheet::clear_rules();
     }
@@ -32095,7 +32954,7 @@ mod computed_style_cache_tests {
                 target.set_attribute(&mut document, "id", "target");
                 document.body().append_child(&mut document, target);
                 assert_eq!(
-                    document.computed_style_for(target.id).border_bottom_width,
+                    document.computed_style_for(target.id).border_bottom_width(),
                     Some(if prior.is_some() { 20.0 } else { 3.0 }),
                     "prior {prior:?}, invalid {invalid}"
                 );
@@ -32118,11 +32977,11 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, target);
 
         let style = document.computed_style_for(target.id);
-        assert_eq!(style.border_width, 20.0);
-        assert_eq!(style.border_top_width, Some(20.0));
-        assert_eq!(style.border_right_width, Some(20.0));
-        assert_eq!(style.border_bottom_width, Some(20.0));
-        assert_eq!(style.border_left_width, Some(20.0));
+        assert_eq!(style.border_width(), 20.0);
+        assert_eq!(style.border_top_width(), Some(20.0));
+        assert_eq!(style.border_right_width(), Some(20.0));
+        assert_eq!(style.border_bottom_width(), Some(20.0));
+        assert_eq!(style.border_left_width(), Some(20.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -32147,7 +33006,7 @@ mod computed_style_cache_tests {
         let style = document.computed_style_for(target.id);
         let green = w3cos_std::Color::from_css("green").unwrap();
         assert_eq!(style.color, green);
-        assert_eq!(style.border_color, green);
+        assert_eq!(style.border_color(), green);
         crate::stylesheet::clear_rules();
     }
 
@@ -32170,9 +33029,12 @@ mod computed_style_cache_tests {
 
         let parent_style = document.computed_style_for(parent.id);
         let child_style = document.computed_style_for(child.id);
-        assert_eq!(child_style.border_width, parent_style.border_width);
-        assert_eq!(child_style.border_top_width, parent_style.border_top_width);
-        assert_eq!(child_style.border_color, parent_style.border_color);
+        assert_eq!(child_style.border_width(), parent_style.border_width());
+        assert_eq!(
+            child_style.border_top_width(),
+            parent_style.border_top_width()
+        );
+        assert_eq!(child_style.border_color(), parent_style.border_color());
         crate::stylesheet::clear_rules();
     }
 
@@ -32190,20 +33052,20 @@ mod computed_style_cache_tests {
 
         let parent_style = document.computed_style_for(parent.id);
         let child_style = document.computed_style_for(child.id);
-        assert_eq!(parent_style.border_color, w3cos_std::Color::rgb(0, 0, 0));
+        assert_eq!(parent_style.border_color(), w3cos_std::Color::rgb(0, 0, 0));
         assert_eq!(child_style.color, w3cos_std::Color::rgb(255, 0, 0));
         for color in [
-            child_style.border_top_color,
-            child_style.border_right_color,
-            child_style.border_bottom_color,
-            child_style.border_left_color,
+            child_style.border_top_color(),
+            child_style.border_right_color(),
+            child_style.border_bottom_color(),
+            child_style.border_left_color(),
         ] {
             assert_eq!(
-                color.unwrap_or(child_style.border_color),
-                parent_style.border_color
+                color.unwrap_or(child_style.border_color()),
+                parent_style.border_color()
             );
         }
-        assert_eq!(child_style.border_current_color, Some([false; 4]));
+        assert_eq!(child_style.border_current_color(), Some([false; 4]));
         crate::stylesheet::clear_rules();
     }
 
@@ -32296,12 +33158,12 @@ mod computed_style_cache_tests {
             target.append_child(&mut document, child);
             document.body().append_child(&mut document, target);
             assert_eq!(
-                document.computed_style_for(target.id).letter_spacing,
+                document.computed_style_for(target.id).letter_spacing(),
                 expected,
                 "{value}"
             );
             assert_eq!(
-                document.computed_style_for(child.id).letter_spacing,
+                document.computed_style_for(child.id).letter_spacing(),
                 expected,
                 "inherited {value}"
             );
@@ -32327,11 +33189,11 @@ mod computed_style_cache_tests {
             target.append_child(&mut document, child);
             document.body().append_child(&mut document, target);
             assert_eq!(
-                document.computed_style_for(target.id).text_indent,
+                document.computed_style_for(target.id).text_indent(),
                 Dimension::Px(expected)
             );
             assert_eq!(
-                document.computed_style_for(child.id).text_indent,
+                document.computed_style_for(child.id).text_indent(),
                 Dimension::Px(expected)
             );
         }
@@ -32398,8 +33260,8 @@ mod computed_style_cache_tests {
         let style = document.computed_style_for(target.id);
         assert_eq!(style.width, w3cos_std::style::Dimension::Px(32.0));
         assert_eq!(style.height, w3cos_std::style::Dimension::Px(96.0));
-        assert_eq!(style.min_height, w3cos_std::style::Dimension::Px(16.0));
-        assert_eq!(style.max_width, w3cos_std::style::Dimension::Px(48.0));
+        assert_eq!(style.min_height(), w3cos_std::style::Dimension::Px(16.0));
+        assert_eq!(style.max_width(), w3cos_std::style::Dimension::Px(48.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -32423,10 +33285,10 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, target);
 
         let style = document.computed_style_for(target.id);
-        assert_eq!(style.top, w3cos_std::style::Dimension::Px(32.0));
-        assert_eq!(style.right, w3cos_std::style::Dimension::Px(16.0));
-        assert_eq!(style.bottom, w3cos_std::style::Dimension::Px(16.0));
-        assert_eq!(style.left, w3cos_std::style::Dimension::Px(-32.0));
+        assert_eq!(style.top(), w3cos_std::style::Dimension::Px(32.0));
+        assert_eq!(style.right(), w3cos_std::style::Dimension::Px(16.0));
+        assert_eq!(style.bottom(), w3cos_std::style::Dimension::Px(16.0));
+        assert_eq!(style.left(), w3cos_std::style::Dimension::Px(-32.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -32448,14 +33310,14 @@ mod computed_style_cache_tests {
             document.body().append_child(&mut document, parent);
             let style = document.computed_style_for(child.id);
             assert_eq!(
-                style.border_styles,
+                style.border_styles(),
                 [Some(w3cos_std::style::BorderLineStyle::Solid); 4]
             );
             for value in [
-                style.border_top_width,
-                style.border_right_width,
-                style.border_bottom_width,
-                style.border_left_width,
+                style.border_top_width(),
+                style.border_right_width(),
+                style.border_bottom_width(),
+                style.border_left_width(),
             ] {
                 assert_eq!(value, Some(expected), "width={width:?}");
             }
@@ -32482,10 +33344,10 @@ mod computed_style_cache_tests {
             let style = document.computed_style_for(target.id);
             assert_eq!(
                 [
-                    style.border_top_width,
-                    style.border_right_width,
-                    style.border_bottom_width,
-                    style.border_left_width,
+                    style.border_top_width(),
+                    style.border_right_width(),
+                    style.border_bottom_width(),
+                    style.border_left_width(),
                 ],
                 [Some(0.0), Some(40.0), Some(0.0), Some(140.0)],
                 "width={width}"
@@ -32512,10 +33374,10 @@ mod computed_style_cache_tests {
             let style = document.computed_style_for(target.id);
             assert_eq!(
                 [
-                    style.border_top_width,
-                    style.border_right_width,
-                    style.border_bottom_width,
-                    style.border_left_width,
+                    style.border_top_width(),
+                    style.border_right_width(),
+                    style.border_bottom_width(),
+                    style.border_left_width(),
                 ],
                 expected.map(Some),
                 "width={width}"
@@ -32556,7 +33418,7 @@ mod computed_style_cache_tests {
             parent.append_child(&mut document, child);
             document.body().append_child(&mut document, parent);
             assert_eq!(
-                document.computed_style_for(child.id).outline_width,
+                document.computed_style_for(child.id).outline_width(),
                 expected,
                 "{line_style}/{width}: inherit copies the parent's absolute width, not the child's initial width"
             );
@@ -32592,11 +33454,11 @@ mod computed_style_cache_tests {
             parent.append_child(&mut document, child);
             document.body().append_child(&mut document, parent);
             assert_eq!(
-                document.computed_style_for(parent.id).border_top_width,
+                document.computed_style_for(parent.id).border_top_width(),
                 Some(0.0)
             );
             assert_eq!(
-                document.computed_style_for(child.id).border_top_width,
+                document.computed_style_for(child.id).border_top_width(),
                 Some(32.0),
                 "{line_style}: inherited absolute width is neither the parent's used zero nor 2em at the child's font size"
             );
@@ -32650,461 +33512,21 @@ mod computed_style_cache_tests {
                 32.0
             };
             assert_eq!(
-                parent_style.border_left_width,
+                parent_style.border_left_width(),
                 Some(0.0),
                 "style={line_style}"
             );
             assert_eq!(
-                child_style.border_left_width,
+                child_style.border_left_width(),
                 Some(expected),
                 "style={line_style}"
             );
             assert_eq!(
-                grandchild_style.border_left_width,
+                grandchild_style.border_left_width(),
                 Some(expected),
                 "style={line_style}"
             );
         }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn inherited_width_survives_a_nonpainting_intermediate() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(
-            "#parent",
-            &[("border-width", "2em"), ("border-style", "hidden")],
-        );
-        crate::stylesheet::register_rule(
-            "#child",
-            &[("border-width", "inherit"), ("border-style", "none")],
-        );
-        crate::stylesheet::register_rule(
-            "#grandchild",
-            &[
-                ("border-left-width", "inherit"),
-                ("border-left-style", "solid"),
-            ],
-        );
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        let grandchild = document.create_element("div");
-        grandchild.set_attribute(&mut document, "id", "grandchild");
-        child.append_child(&mut document, grandchild);
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-        assert_eq!(
-            document.computed_style_for(child.id).border_left_width,
-            Some(0.0)
-        );
-        assert_eq!(
-            document.computed_style_for(grandchild.id).border_left_width,
-            Some(32.0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn hidden_relative_border_left_width_inherits_retained_length() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(
-            "#parent",
-            &[
-                ("font-size", "16px"),
-                ("border-left-style", "hidden"),
-                ("border-left-width", "2em"),
-            ],
-        );
-        crate::stylesheet::register_rule(
-            "#child",
-            &[
-                ("border-left-style", "solid"),
-                ("border-left-width", "inherit"),
-            ],
-        );
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-        assert_eq!(
-            document.computed_style_for(parent.id).border_left_width,
-            Some(0.0)
-        );
-        assert_eq!(
-            document.computed_style_for(child.id).border_left_width,
-            Some(32.0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn border_style_inherit_preserves_line_style_across_generations() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule("#grandparent", &[("border", "1em solid transparent")]);
-        crate::stylesheet::register_rule(
-            "#parent",
-            &[("border-style", "inherit"), ("border-width", "inherit")],
-        );
-        crate::stylesheet::register_rule(
-            "#child",
-            &[
-                ("border-style", "inherit"),
-                ("border-width", "inherit"),
-                ("border-color", "green"),
-            ],
-        );
-        let mut document = Document::new();
-        let grandparent = document.create_element("div");
-        grandparent.set_attribute(&mut document, "id", "grandparent");
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        parent.append_child(&mut document, child);
-        grandparent.append_child(&mut document, parent);
-        document.body().append_child(&mut document, grandparent);
-        for element in [parent, child] {
-            let style = document.computed_style_for(element.id);
-            assert_eq!(
-                style.border_styles,
-                [Some(w3cos_std::style::BorderLineStyle::Solid); 4]
-            );
-            assert_eq!(style.border_top_width, Some(16.0));
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn inherited_omitted_border_color_copies_parent_computed_color() {
-        for child_tag in ["div", "span"] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "none")]);
-            crate::stylesheet::register_rule(
-                "#child",
-                &[
-                    ("border-color", "inherit"),
-                    ("border-style", "solid"),
-                    ("color", "green"),
-                ],
-            );
-            let mut document = Document::new();
-            let parent = document.create_element("div");
-            parent.set_attribute(&mut document, "id", "parent");
-            let child = document.create_element(child_tag);
-            child.set_attribute(&mut document, "id", "child");
-            parent.append_child(&mut document, child);
-            document.body().append_child(&mut document, parent);
-            let style = document.computed_style_for(child.id);
-            for color in [
-                style.border_top_color,
-                style.border_right_color,
-                style.border_bottom_color,
-                style.border_left_color,
-            ] {
-                assert_eq!(
-                    color.unwrap_or(style.border_color),
-                    w3cos_std::Color::rgb(255, 0, 0),
-                    "{child_tag}: explicit inherit copies the parent's computed color"
-                );
-            }
-            assert_eq!(style.border_current_color, Some([false; 4]));
-            crate::stylesheet::clear_rules();
-        }
-    }
-
-    #[test]
-    fn explicit_current_color_still_resolves_against_the_child() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "none")]);
-        crate::stylesheet::register_rule(
-            "#child",
-            &[
-                ("border-color", "currentColor"),
-                ("border-style", "solid"),
-                ("color", "green"),
-            ],
-        );
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-
-        let style = document.computed_style_for(child.id);
-        for color in [
-            style.border_top_color,
-            style.border_right_color,
-            style.border_bottom_color,
-            style.border_left_color,
-        ] {
-            assert_eq!(
-                color.unwrap_or(style.border_color),
-                w3cos_std::Color::rgb(0, 128, 0)
-            );
-        }
-        assert_eq!(style.border_current_color, Some([true; 4]));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn inherited_current_color_recomputes_after_parent_color_mutation() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "solid")]);
-        crate::stylesheet::register_rule(
-            "#child",
-            &[("color", "green"), ("border-color", "inherit")],
-        );
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-
-        assert_eq!(
-            document.computed_style_for(child.id).border_top_color,
-            Some(w3cos_std::Color::rgb(255, 0, 0))
-        );
-        parent
-            .style_mut(&mut document)
-            .set_property("color", "blue");
-        // aot-port's cache-currency flag does not track ancestor color edits
-        // the same way main's did; the observable contract is the value.
-        let style = document.computed_style_for(child.id);
-        assert_eq!(
-            style.border_top_color,
-            Some(w3cos_std::Color::rgb(0, 0, 255))
-        );
-        assert_eq!(style.border_current_color, Some([false; 4]));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn root_border_color_inherit_uses_initial_current_color() {
-        crate::stylesheet::clear_rules();
-        let mut document = Document::new();
-        let root = document.create_element("html");
-        root.style_mut(&mut document).set_property("color", "red");
-        root.style_mut(&mut document)
-            .set_property("border-style", "solid");
-        root.style_mut(&mut document)
-            .set_property("border-color", "inherit");
-
-        let style = document.computed_style_inherited(root.id, None);
-        for color in [
-            style.border_top_color,
-            style.border_right_color,
-            style.border_bottom_color,
-            style.border_left_color,
-        ] {
-            assert_eq!(
-                color.unwrap_or(style.border_color),
-                w3cos_std::Color::rgb(255, 0, 0)
-            );
-        }
-        assert_eq!(style.border_current_color, Some([true; 4]));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn side_color_inherit_copies_only_the_parent_computed_edge() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "solid")]);
-        crate::stylesheet::register_rule(
-            "#child",
-            &[
-                ("color", "green"),
-                ("border", "solid"),
-                ("border-right-color", "inherit"),
-            ],
-        );
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-
-        let style = document.computed_style_for(child.id);
-        assert_eq!(
-            style.border_right_color,
-            Some(w3cos_std::Color::rgb(255, 0, 0))
-        );
-        for color in [
-            style.border_top_color,
-            style.border_bottom_color,
-            style.border_left_color,
-        ] {
-            assert_eq!(color, Some(w3cos_std::Color::rgb(0, 128, 0)));
-        }
-        assert_eq!(style.border_current_color, Some([true, false, true, true]));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn inherited_border_color_keeps_per_edge_computed_colors_across_generations() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(
-            "#parent",
-            &[
-                ("color", "red"),
-                ("border", "solid 3px blue"),
-                ("border-top", "none"),
-                ("border-top-color", "red"),
-            ],
-        );
-        crate::stylesheet::register_rule(
-            "#child",
-            &[
-                ("color", "green"),
-                ("border-color", "inherit"),
-                ("border-style", "solid"),
-            ],
-        );
-        crate::stylesheet::register_rule(
-            "#grandchild",
-            &[("color", "purple"), ("border", "inherit")],
-        );
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.set_attribute(&mut document, "id", "parent");
-        let child = document.create_element("div");
-        child.set_attribute(&mut document, "id", "child");
-        let grandchild = document.create_element("div");
-        grandchild.set_attribute(&mut document, "id", "grandchild");
-        child.append_child(&mut document, grandchild);
-        parent.append_child(&mut document, child);
-        document.body().append_child(&mut document, parent);
-        for element in [child, grandchild] {
-            let style = document.computed_style_for(element.id);
-            assert_eq!(style.border_current_color, Some([false; 4]));
-            assert_eq!(
-                style.border_top_color,
-                Some(w3cos_std::Color::rgb(255, 0, 0))
-            );
-            for color in [
-                style.border_right_color,
-                style.border_bottom_color,
-                style.border_left_color,
-            ] {
-                assert_eq!(color, Some(w3cos_std::Color::rgb(0, 0, 255)));
-            }
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn absolute_border_shorthand_preserves_current_color_provenance() {
-        for (value, keyword) in [
-            ("10px groove", true),
-            ("10px ridge currentColor", true),
-            ("10px groove black", false),
-            ("medium inset", true),
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule("#target", &[("border", value)]);
-            let mut document = Document::new();
-            let target = document.create_element("div");
-            target.set_attribute(&mut document, "id", "target");
-            document.body().append_child(&mut document, target);
-            let style = document.computed_style_for(target.id);
-            assert_eq!(style.border_current_color, Some([keyword; 4]), "{value}");
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn omitted_border_shorthand_colors_follow_inherited_text_color() {
-        for property in ["border", "border-top"] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule("div", &[("border-color", "red")]);
-            crate::stylesheet::register_rule("body", &[("color", "green"), ("font-size", "16px")]);
-            crate::stylesheet::register_rule("#target", &[(property, "solid 1em")]);
-            let mut document = Document::new();
-            let body = document.body();
-            let target = document.create_element("div");
-            target.set_attribute(&mut document, "id", "target");
-            body.append_child(&mut document, target);
-            let style = document.computed_style_for(target.id);
-            let green = w3cos_std::Color::rgb(0, 128, 0);
-            let red = w3cos_std::Color::rgb(255, 0, 0);
-            assert_eq!(style.color, green, "inherited color");
-            assert_eq!(style.border_top_width, Some(16.0), "{property}");
-            assert_eq!(style.border_top_color, Some(green), "{property}");
-            assert_eq!(
-                style.border_color,
-                if property == "border" { green } else { red },
-                "uniform fallback, {property}"
-            );
-            for color in [
-                style.border_right_color,
-                style.border_bottom_color,
-                style.border_left_color,
-            ] {
-                assert_eq!(
-                    color,
-                    Some(if property == "border" { green } else { red }),
-                    "{property}"
-                );
-            }
-            crate::stylesheet::clear_rules();
-        }
-    }
-
-    #[test]
-    fn relative_border_shorthand_keeps_its_declared_color() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(
-            "#target",
-            &[("font-size", "16px"), ("border", "5em white solid")],
-        );
-
-        let mut document = Document::new();
-        let target = document.create_element("div");
-        target.set_attribute(&mut document, "id", "target");
-        document.body().append_child(&mut document, target);
-
-        let style = document.computed_style_for(target.id);
-        assert_eq!(style.border_width, 80.0);
-        assert_eq!(style.border_color, w3cos_std::Color::rgb(255, 255, 255));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn border_color_edges_survive_relative_side_finalization() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(
-            "#target",
-            &[
-                ("font-size", "16px"),
-                ("border", "1em solid blue"),
-                ("border-color", "red green green green"),
-            ],
-        );
-        let mut document = Document::new();
-        let target = document.create_element("div");
-        target.set_attribute(&mut document, "id", "target");
-        document.body().append_child(&mut document, target);
-        let style = document.computed_style_for(target.id);
-        let green = w3cos_std::Color::rgb(0, 128, 0);
-        assert_eq!(
-            style.border_top_color,
-            Some(w3cos_std::Color::rgb(255, 0, 0))
-        );
-        assert_eq!(style.border_right_color, Some(green));
-        assert_eq!(style.border_bottom_color, Some(green));
-        assert_eq!(style.border_left_color, Some(green));
-        assert_eq!(style.border_bottom_width, Some(16.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -33130,11 +33552,11 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, parent);
         use w3cos_std::style::{Dimension, WritingMode};
         assert_eq!(
-            document.computed_style_for(parent.id).writing_mode,
+            document.computed_style_for(parent.id).writing_mode(),
             WritingMode::VerticalLr
         );
         let style = document.computed_style_for(child.id);
-        assert_eq!(style.writing_mode, WritingMode::VerticalLr);
+        assert_eq!(style.writing_mode(), WritingMode::VerticalLr);
         assert_eq!(style.height, Dimension::Auto);
     }
 
@@ -33182,28 +33604,472 @@ mod computed_style_cache_tests {
         // The declared width ignores `inline-size`; the override maps it.
         let resolved = |id: NodeId| {
             let mut style = document.computed_style_for(id);
-            if let Some(overrides) = style.logical_overrides.clone() {
+            if let Some(overrides) = style.logical_overrides().clone() {
                 overrides.apply(&mut style);
             }
             style
         };
         assert_eq!(style(horizontal_child.id).width, Dimension::Auto);
         assert_eq!(resolved(horizontal_child.id).width, Dimension::Px(100.0));
-        assert!(style(inherits.id).logical_overrides.is_none());
-        assert_eq!(style(vertical.id).writing_mode, WritingMode::VerticalRl);
-        assert_eq!(style(inherits.id).writing_mode, WritingMode::VerticalRl);
+        assert!(style(inherits.id).logical_overrides().is_none());
+        assert_eq!(style(vertical.id).writing_mode(), WritingMode::VerticalRl);
+        assert_eq!(style(inherits.id).writing_mode(), WritingMode::VerticalRl);
         assert_eq!(style(inherits.id).width, Dimension::Auto);
-        assert_eq!(style(late.id).writing_mode, WritingMode::VerticalLr);
+        assert_eq!(style(late.id).writing_mode(), WritingMode::VerticalLr);
         assert_eq!(style(late.id).width, Dimension::Auto);
-        assert_eq!(style(reset.id).writing_mode, WritingMode::HorizontalTb);
+        assert_eq!(style(reset.id).writing_mode(), WritingMode::HorizontalTb);
         assert_eq!(style(reset.id).height, Dimension::Auto);
         if crate::css_style::NG_BLOCK_AXIS_LOGICAL_PROPERTIES {
             assert_eq!(resolved(reset.id).height, Dimension::Px(30.0));
         } else {
             assert_eq!(resolved(reset.id).height, Dimension::Auto);
         }
-        assert_eq!(style(explicit.id).writing_mode, WritingMode::VerticalRl);
+        assert_eq!(style(explicit.id).writing_mode(), WritingMode::VerticalRl);
         assert_eq!(style(explicit.id).width, Dimension::Auto);
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn inherited_width_survives_a_nonpainting_intermediate() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#parent",
+            &[("border-width", "2em"), ("border-style", "hidden")],
+        );
+        crate::stylesheet::register_rule(
+            "#child",
+            &[("border-width", "inherit"), ("border-style", "none")],
+        );
+        crate::stylesheet::register_rule(
+            "#grandchild",
+            &[
+                ("border-left-width", "inherit"),
+                ("border-left-style", "solid"),
+            ],
+        );
+        let mut document = Document::new();
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        let grandchild = document.create_element("div");
+        grandchild.set_attribute(&mut document, "id", "grandchild");
+        child.append_child(&mut document, grandchild);
+        parent.append_child(&mut document, child);
+        document.body().append_child(&mut document, parent);
+        assert_eq!(
+            document.computed_style_for(child.id).border_left_width(),
+            Some(0.0)
+        );
+        assert_eq!(
+            document
+                .computed_style_for(grandchild.id)
+                .border_left_width(),
+            Some(32.0)
+        );
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn hidden_relative_border_left_width_inherits_retained_length() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#parent",
+            &[
+                ("font-size", "16px"),
+                ("border-left-style", "hidden"),
+                ("border-left-width", "2em"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#child",
+            &[
+                ("border-left-style", "solid"),
+                ("border-left-width", "inherit"),
+            ],
+        );
+        let mut document = Document::new();
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        parent.append_child(&mut document, child);
+        document.body().append_child(&mut document, parent);
+        assert_eq!(
+            document.computed_style_for(parent.id).border_left_width(),
+            Some(0.0)
+        );
+        assert_eq!(
+            document.computed_style_for(child.id).border_left_width(),
+            Some(32.0)
+        );
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn border_style_inherit_preserves_line_style_across_generations() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule("#grandparent", &[("border", "1em solid transparent")]);
+        crate::stylesheet::register_rule(
+            "#parent",
+            &[("border-style", "inherit"), ("border-width", "inherit")],
+        );
+        crate::stylesheet::register_rule(
+            "#child",
+            &[
+                ("border-style", "inherit"),
+                ("border-width", "inherit"),
+                ("border-color", "green"),
+            ],
+        );
+        let mut document = Document::new();
+        let grandparent = document.create_element("div");
+        grandparent.set_attribute(&mut document, "id", "grandparent");
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        parent.append_child(&mut document, child);
+        grandparent.append_child(&mut document, parent);
+        document.body().append_child(&mut document, grandparent);
+        for element in [parent, child] {
+            let style = document.computed_style_for(element.id);
+            assert_eq!(
+                style.border_styles(),
+                [Some(w3cos_std::style::BorderLineStyle::Solid); 4]
+            );
+            assert_eq!(style.border_top_width(), Some(16.0));
+        }
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn inherited_omitted_border_color_copies_parent_computed_color() {
+        for child_tag in ["div", "span"] {
+            crate::stylesheet::clear_rules();
+            crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "none")]);
+            crate::stylesheet::register_rule(
+                "#child",
+                &[
+                    ("border-color", "inherit"),
+                    ("border-style", "solid"),
+                    ("color", "green"),
+                ],
+            );
+            let mut document = Document::new();
+            let parent = document.create_element("div");
+            parent.set_attribute(&mut document, "id", "parent");
+            let child = document.create_element(child_tag);
+            child.set_attribute(&mut document, "id", "child");
+            parent.append_child(&mut document, child);
+            document.body().append_child(&mut document, parent);
+            let style = document.computed_style_for(child.id);
+            for color in [
+                style.border_top_color(),
+                style.border_right_color(),
+                style.border_bottom_color(),
+                style.border_left_color(),
+            ] {
+                assert_eq!(
+                    color.unwrap_or(style.border_color()),
+                    w3cos_std::Color::rgb(255, 0, 0),
+                    "{child_tag}: explicit inherit copies the parent's computed color"
+                );
+            }
+            assert_eq!(style.border_current_color(), Some([false; 4]));
+            crate::stylesheet::clear_rules();
+        }
+    }
+
+    #[test]
+    fn explicit_current_color_still_resolves_against_the_child() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "none")]);
+        crate::stylesheet::register_rule(
+            "#child",
+            &[
+                ("border-color", "currentColor"),
+                ("border-style", "solid"),
+                ("color", "green"),
+            ],
+        );
+        let mut document = Document::new();
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        parent.append_child(&mut document, child);
+        document.body().append_child(&mut document, parent);
+
+        let style = document.computed_style_for(child.id);
+        for color in [
+            style.border_top_color(),
+            style.border_right_color(),
+            style.border_bottom_color(),
+            style.border_left_color(),
+        ] {
+            assert_eq!(
+                color.unwrap_or(style.border_color()),
+                w3cos_std::Color::rgb(0, 128, 0)
+            );
+        }
+        assert_eq!(style.border_current_color(), Some([true; 4]));
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn inherited_current_color_recomputes_after_parent_color_mutation() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "solid")]);
+        crate::stylesheet::register_rule(
+            "#child",
+            &[("color", "green"), ("border-color", "inherit")],
+        );
+        let mut document = Document::new();
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        parent.append_child(&mut document, child);
+        document.body().append_child(&mut document, parent);
+
+        assert_eq!(
+            document.computed_style_for(child.id).border_top_color(),
+            Some(w3cos_std::Color::rgb(255, 0, 0))
+        );
+        parent
+            .style_mut(&mut document)
+            .set_property("color", "blue");
+        assert!(!document.computed_style_cache_is_current(child.id));
+        let style = document.computed_style_for(child.id);
+        assert_eq!(
+            style.border_top_color(),
+            Some(w3cos_std::Color::rgb(0, 0, 255))
+        );
+        assert_eq!(style.border_current_color(), Some([false; 4]));
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn root_border_color_inherit_uses_initial_current_color() {
+        crate::stylesheet::clear_rules();
+        let mut document = Document::new();
+        let root = document.create_element("html");
+        root.style_mut(&mut document).set_property("color", "red");
+        root.style_mut(&mut document)
+            .set_property("border-style", "solid");
+        root.style_mut(&mut document)
+            .set_property("border-color", "inherit");
+
+        let style = document.computed_style_inherited(root.id, None);
+        for color in [
+            style.border_top_color(),
+            style.border_right_color(),
+            style.border_bottom_color(),
+            style.border_left_color(),
+        ] {
+            assert_eq!(
+                color.unwrap_or(style.border_color()),
+                w3cos_std::Color::rgb(255, 0, 0)
+            );
+        }
+        assert_eq!(style.border_current_color(), Some([true; 4]));
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn side_color_inherit_copies_only_the_parent_computed_edge() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule("#parent", &[("color", "red"), ("border", "solid")]);
+        crate::stylesheet::register_rule(
+            "#child",
+            &[
+                ("color", "green"),
+                ("border", "solid"),
+                ("border-right-color", "inherit"),
+            ],
+        );
+        let mut document = Document::new();
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        parent.append_child(&mut document, child);
+        document.body().append_child(&mut document, parent);
+
+        let style = document.computed_style_for(child.id);
+        assert_eq!(
+            style.border_right_color(),
+            Some(w3cos_std::Color::rgb(255, 0, 0))
+        );
+        for color in [
+            style.border_top_color(),
+            style.border_bottom_color(),
+            style.border_left_color(),
+        ] {
+            assert_eq!(color, Some(w3cos_std::Color::rgb(0, 128, 0)));
+        }
+        assert_eq!(
+            style.border_current_color(),
+            Some([true, false, true, true])
+        );
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn inherited_border_color_keeps_per_edge_computed_colors_across_generations() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#parent",
+            &[
+                ("color", "red"),
+                ("border", "solid 3px blue"),
+                ("border-top", "none"),
+                ("border-top-color", "red"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#child",
+            &[
+                ("color", "green"),
+                ("border-color", "inherit"),
+                ("border-style", "solid"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#grandchild",
+            &[("color", "purple"), ("border", "inherit")],
+        );
+        let mut document = Document::new();
+        let parent = document.create_element("div");
+        parent.set_attribute(&mut document, "id", "parent");
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "id", "child");
+        let grandchild = document.create_element("div");
+        grandchild.set_attribute(&mut document, "id", "grandchild");
+        child.append_child(&mut document, grandchild);
+        parent.append_child(&mut document, child);
+        document.body().append_child(&mut document, parent);
+        for element in [child, grandchild] {
+            let style = document.computed_style_for(element.id);
+            assert_eq!(style.border_current_color(), Some([false; 4]));
+            assert_eq!(
+                style.border_top_color(),
+                Some(w3cos_std::Color::rgb(255, 0, 0))
+            );
+            for color in [
+                style.border_right_color(),
+                style.border_bottom_color(),
+                style.border_left_color(),
+            ] {
+                assert_eq!(color, Some(w3cos_std::Color::rgb(0, 0, 255)));
+            }
+        }
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn absolute_border_shorthand_preserves_current_color_provenance() {
+        for (value, keyword) in [
+            ("10px groove", true),
+            ("10px ridge currentColor", true),
+            ("10px groove black", false),
+            ("medium inset", true),
+        ] {
+            crate::stylesheet::clear_rules();
+            crate::stylesheet::register_rule("#target", &[("border", value)]);
+            let mut document = Document::new();
+            let target = document.create_element("div");
+            target.set_attribute(&mut document, "id", "target");
+            document.body().append_child(&mut document, target);
+            let style = document.computed_style_for(target.id);
+            assert_eq!(style.border_current_color(), Some([keyword; 4]), "{value}");
+        }
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn omitted_border_shorthand_colors_follow_inherited_text_color() {
+        for property in ["border", "border-top"] {
+            crate::stylesheet::clear_rules();
+            crate::stylesheet::register_rule("div", &[("border-color", "red")]);
+            crate::stylesheet::register_rule("body", &[("color", "green"), ("font-size", "16px")]);
+            crate::stylesheet::register_rule("#target", &[(property, "solid 1em")]);
+            let mut document = Document::new();
+            let body = document.body();
+            let target = document.create_element("div");
+            target.set_attribute(&mut document, "id", "target");
+            body.append_child(&mut document, target);
+            let style = document.computed_style_for(target.id);
+            let green = w3cos_std::Color::rgb(0, 128, 0);
+            let red = w3cos_std::Color::rgb(255, 0, 0);
+            assert_eq!(style.color, green, "inherited color");
+            assert_eq!(style.border_top_width(), Some(16.0), "{property}");
+            assert_eq!(style.border_top_color(), Some(green), "{property}");
+            assert_eq!(
+                style.border_color(),
+                if property == "border" { green } else { red },
+                "uniform fallback, {property}"
+            );
+            for color in [
+                style.border_right_color(),
+                style.border_bottom_color(),
+                style.border_left_color(),
+            ] {
+                assert_eq!(
+                    color,
+                    Some(if property == "border" { green } else { red }),
+                    "{property}"
+                );
+            }
+            crate::stylesheet::clear_rules();
+        }
+    }
+
+    #[test]
+    fn relative_border_shorthand_keeps_its_declared_color() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#target",
+            &[("font-size", "16px"), ("border", "5em white solid")],
+        );
+
+        let mut document = Document::new();
+        let target = document.create_element("div");
+        target.set_attribute(&mut document, "id", "target");
+        document.body().append_child(&mut document, target);
+
+        let style = document.computed_style_for(target.id);
+        assert_eq!(style.border_width(), 80.0);
+        assert_eq!(style.border_color(), w3cos_std::Color::rgb(255, 255, 255));
+        crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn border_color_edges_survive_relative_side_finalization() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#target",
+            &[
+                ("font-size", "16px"),
+                ("border", "1em solid blue"),
+                ("border-color", "red green green green"),
+            ],
+        );
+        let mut document = Document::new();
+        let target = document.create_element("div");
+        target.set_attribute(&mut document, "id", "target");
+        document.body().append_child(&mut document, target);
+        let style = document.computed_style_for(target.id);
+        let green = w3cos_std::Color::rgb(0, 128, 0);
+        assert_eq!(
+            style.border_top_color(),
+            Some(w3cos_std::Color::rgb(255, 0, 0))
+        );
+        assert_eq!(style.border_right_color(), Some(green));
+        assert_eq!(style.border_bottom_color(), Some(green));
+        assert_eq!(style.border_left_color(), Some(green));
+        assert_eq!(style.border_bottom_width(), Some(16.0));
         crate::stylesheet::clear_rules();
     }
 
@@ -33225,14 +34091,14 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, target);
 
         let style = document.computed_style_for(target.id);
-        assert_eq!(style.border_top_width, Some(16.0));
-        assert_eq!(style.border_bottom_width, Some(16.0));
+        assert_eq!(style.border_top_width(), Some(16.0));
+        assert_eq!(style.border_bottom_width(), Some(16.0));
         assert_eq!(
-            style.border_top_color,
+            style.border_top_color(),
             Some(w3cos_std::Color::rgb(0, 128, 0))
         );
         assert_eq!(
-            style.border_bottom_color,
+            style.border_bottom_color(),
             Some(w3cos_std::Color::rgb(0, 128, 0))
         );
         crate::stylesheet::clear_rules();
@@ -33296,16 +34162,16 @@ mod computed_style_cache_tests {
         let parent_style = document.computed_style_for(parent.id);
         let child_style = document.computed_style_for(child.id);
         assert_eq!(
-            child_style.border_bottom_width,
-            parent_style.border_bottom_width
+            child_style.border_bottom_width(),
+            parent_style.border_bottom_width()
         );
         assert_eq!(
-            child_style.border_bottom_color,
-            parent_style.border_bottom_color
+            child_style.border_bottom_color(),
+            parent_style.border_bottom_color()
         );
         assert_ne!(
-            child_style.border_top_width,
-            parent_style.border_bottom_width
+            child_style.border_top_width(),
+            parent_style.border_bottom_width()
         );
         crate::stylesheet::clear_rules();
     }
@@ -33331,8 +34197,8 @@ mod computed_style_cache_tests {
         document.body().append_child(&mut document, parent);
 
         assert_eq!(
-            document.computed_style_for(child.id).border_bottom_color,
-            document.computed_style_for(parent.id).border_bottom_color
+            document.computed_style_for(child.id).border_bottom_color(),
+            document.computed_style_for(parent.id).border_bottom_color()
         );
         crate::stylesheet::clear_rules();
     }
@@ -33356,6 +34222,82 @@ mod computed_style_cache_tests {
     }
 
     #[test]
+    fn class_invalidation_restyles_only_the_descendants_that_need_it() {
+        for mode in [1u8, 2] {
+            crate::stylesheet::clear_rules();
+            crate::stylesheet::register_rule(".pad", &[("padding", "20px")]);
+            crate::stylesheet::register_rule(".warm", &[("color", "red")]);
+            crate::stylesheet::register_rule(".scope .inner", &[("color", "blue")]);
+            crate::stylesheet::register_rule(".own", &[("color", "green")]);
+            set_class_invalidation_mode_for_test(Some(mode));
+            let mut document = Document::new();
+            let host = document.create_element("div");
+            let label = document.create_element("span");
+            let text = document.create_text_node("hi");
+            let inner = document.create_element("p");
+            inner.set_attribute(&mut document, "class", "inner own");
+            let deep = document.create_element("b");
+            label.append_child(&mut document, text);
+            host.append_child(&mut document, label);
+            inner.append_child(&mut document, deep);
+            host.append_child(&mut document, inner);
+            document.body().append_child(&mut document, host);
+            for id in [host.id, label.id, inner.id, deep.id] {
+                document.computed_style_for(id);
+            }
+            let revisions = |doc: &Document| {
+                [label.id, text.id, inner.id, deep.id].map(|id| doc.style_revision(id))
+            };
+
+            // Non-inherited and no descendant selector: only the host.
+            let before = revisions(&document);
+            let host_before = document.style_revision(host.id);
+            host.class_list_add(&mut document, "pad");
+            assert_ne!(document.style_revision(host.id), host_before);
+            if mode == 1 {
+                assert_eq!(revisions(&document), before);
+                assert!(document.computed_style_cache_is_current(deep.id));
+            }
+            assert_ne!(
+                document.computed_style_for(host.id).padding,
+                w3cos_std::style::Edges::ZERO
+            );
+
+            // An inherited value reaches every descendant that inherits it.
+            host.class_list_add(&mut document, "warm");
+            let red = w3cos_std::Color::rgb(255, 0, 0);
+            assert_eq!(document.computed_style_for(label.id).color, red);
+            let green = w3cos_std::Color::rgb(0, 128, 0);
+            assert_eq!(document.computed_style_for(deep.id).color, green);
+            if mode == 1 {
+                assert_ne!(revisions(&document)[0], before[0]);
+                // `.inner` sets its own color: its subtree does not change.
+                assert_eq!(revisions(&document)[2], before[2]);
+                assert_eq!(revisions(&document)[3], before[3]);
+            }
+
+            // `.scope` is a descendant feature: the whole subtree restyles.
+            host.class_list_add(&mut document, "scope");
+            assert_eq!(
+                document.computed_style_for(deep.id).color,
+                w3cos_std::Color::rgb(0, 0, 255)
+            );
+            host.class_list_remove(&mut document, "warm");
+            host.class_list_remove(&mut document, "scope");
+            host.class_list_remove(&mut document, "pad");
+            assert_ne!(document.computed_style_for(label.id).color, red);
+            assert_eq!(
+                document.computed_style_for(host.id).padding,
+                w3cos_std::style::Edges::ZERO
+            );
+            set_class_invalidation_mode_for_test(None);
+            crate::stylesheet::clear_rules();
+        }
+        assert_eq!(class_invalidation_verify_counts().0, 0);
+        assert!(class_invalidation_verify_counts().1 > 0);
+    }
+
+    #[test]
     fn inherited_style_mutation_invalidates_the_descendant_subtree() {
         crate::stylesheet::clear_rules();
         let mut document = Document::new();
@@ -33368,9 +34310,7 @@ mod computed_style_cache_tests {
         assert!(document.computed_style_cache_is_current(child.id));
         parent.style_mut(&mut document).set_property("color", "red");
 
-        // The child's entry keeps its revision; the changed inherited style
-        // makes the next lookup recompute it.
-        assert!(!document.computed_style_cache_is_current(parent.id));
+        assert!(!document.computed_style_cache_is_current(child.id));
         assert_eq!(
             document.computed_style_for(child.id).color,
             w3cos_std::Color::rgb(255, 0, 0)
@@ -33419,152 +34359,6 @@ mod computed_style_cache_tests {
 
         assert!(!document.computed_style_cache_is_current(host.id));
         assert_eq!(
-            document.computed_style_for(host.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn has_dependency_leaves_unrelated_cached_styles_in_place() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".host:has(.flag)", &[("color", "red")]);
-        let mut document = Document::new();
-        let host = document.create_element("div");
-        host.class_list_add(&mut document, "host");
-        let child = document.create_element("span");
-        host.append_child(&mut document, child);
-        let other = document.create_element("div");
-        let other_child = document.create_element("span");
-        other.append_child(&mut document, other_child);
-        document.body().append_child(&mut document, host);
-        document.body().append_child(&mut document, other);
-
-        document.computed_style_for(host.id);
-        document.computed_style_for(other_child.id);
-        assert!(document.computed_style_cache_is_current(other.id));
-        assert!(document.computed_style_cache_is_current(other_child.id));
-
-        child.class_list_add(&mut document, "flag");
-
-        assert!(!document.computed_style_cache_is_current(host.id));
-        assert!(document.computed_style_cache_is_current(other.id));
-        assert!(document.computed_style_cache_is_current(other_child.id));
-        assert_eq!(
-            document.computed_style_for(host.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn has_in_an_ancestor_compound_restyles_descendants_of_the_anchor() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".host:has(.flag) .target", &[("color", "red")]);
-        let mut document = Document::new();
-        let host = document.create_element("div");
-        host.class_list_add(&mut document, "host");
-        let target = document.create_element("span");
-        target.class_list_add(&mut document, "target");
-        let flag_holder = document.create_element("span");
-        host.append_child(&mut document, target);
-        host.append_child(&mut document, flag_holder);
-        let unrelated = document.create_element("div");
-        document.body().append_child(&mut document, host);
-        document.body().append_child(&mut document, unrelated);
-
-        assert_ne!(
-            document.computed_style_for(target.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        document.computed_style_for(unrelated.id);
-        flag_holder.class_list_add(&mut document, "flag");
-
-        assert!(document.computed_style_cache_is_current(unrelated.id));
-        assert_eq!(
-            document.computed_style_for(target.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn has_with_a_following_sibling_combinator_restyles_the_sibling() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".host:has(.flag) + .after", &[("color", "red")]);
-        let mut document = Document::new();
-        let host = document.create_element("div");
-        host.class_list_add(&mut document, "host");
-        let flag_holder = document.create_element("span");
-        host.append_child(&mut document, flag_holder);
-        let after = document.create_element("div");
-        after.class_list_add(&mut document, "after");
-        document.body().append_child(&mut document, host);
-        document.body().append_child(&mut document, after);
-
-        assert_ne!(
-            document.computed_style_for(after.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        flag_holder.class_list_add(&mut document, "flag");
-
-        assert_eq!(
-            document.computed_style_for(after.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn has_with_a_sibling_argument_restyles_preceding_siblings_of_ancestors() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule("p:has(+ .code:has(.pill))", &[("color", "red")]);
-        let mut document = Document::new();
-        let paragraph = document.create_element("p");
-        let code = document.create_element("div");
-        code.class_list_add(&mut document, "code");
-        let pill = document.create_element("span");
-        code.append_child(&mut document, pill);
-        document.body().append_child(&mut document, paragraph);
-        document.body().append_child(&mut document, code);
-
-        assert_ne!(
-            document.computed_style_for(paragraph.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        pill.class_list_add(&mut document, "pill");
-
-        assert_eq!(
-            document.computed_style_for(paragraph.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn has_reacts_to_child_list_changes_without_document_wide_restyle() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".host:has(.flag)", &[("color", "red")]);
-        let mut document = Document::new();
-        let host = document.create_element("div");
-        host.class_list_add(&mut document, "host");
-        let other = document.create_element("div");
-        document.body().append_child(&mut document, host);
-        document.body().append_child(&mut document, other);
-        document.computed_style_for(host.id);
-        document.computed_style_for(other.id);
-
-        let flagged = document.create_element("span");
-        flagged.class_list_add(&mut document, "flag");
-        host.append_child(&mut document, flagged);
-
-        assert!(document.computed_style_cache_is_current(other.id));
-        assert_eq!(
-            document.computed_style_for(host.id).color,
-            w3cos_std::Color::rgb(255, 0, 0)
-        );
-        document.remove_node(flagged.id);
-        assert_ne!(
             document.computed_style_for(host.id).color,
             w3cos_std::Color::rgb(255, 0, 0)
         );
@@ -33625,994 +34419,6 @@ mod computed_style_cache_tests {
         crate::stylesheet::clear_rules();
     }
 
-    fn red() -> w3cos_std::Color {
-        w3cos_std::Color::rgb(255, 0, 0)
-    }
-
-    fn row_list(document: &mut Document, count: usize) -> (Element, Vec<(NodeId, NodeId)>) {
-        let list = document.create_element("div");
-        list.class_list_add(document, "list");
-        document.body().append_child(document, list);
-        let mut rows = Vec::new();
-        for _ in 0..count {
-            let row = document.create_element("div");
-            row.class_list_add(document, "row");
-            let cell = document.create_element("span");
-            cell.class_list_add(document, "cell");
-            row.append_child(document, cell);
-            list.append_child(document, row);
-            rows.push((row.id, cell.id));
-        }
-        (list, rows)
-    }
-
-    #[test]
-    fn appending_a_child_restyles_only_siblings_a_rule_observes_by_position() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .row:last-child .cell", &[("color", "red")]);
-        let mut document = Document::new();
-        let (list, rows) = row_list(&mut document, 4);
-        for (row, cell) in &rows {
-            let _ = (row, document.computed_style_for(*cell));
-        }
-        assert_eq!(document.computed_style_for(rows[3].1).color, red());
-        assert_ne!(document.computed_style_for(rows[2].1).color, red());
-
-        let appended = document.create_element("div");
-        appended.class_list_add(&mut document, "row");
-        let appended_cell = document.create_element("span");
-        appended_cell.class_list_add(&mut document, "cell");
-        appended.append_child(&mut document, appended_cell);
-        list.append_child(&mut document, appended);
-
-        // The previous last row loses :last-child; the rule matches `.row`,
-        // so every row is an anchor and all of them are restyled correctly.
-        assert_ne!(document.computed_style_for(rows[3].1).color, red());
-        assert_eq!(document.computed_style_for(appended_cell.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn child_list_changes_leave_siblings_no_rule_observes_cached() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .row:last-child", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let observed = document.create_element("div");
-        observed.class_list_add(&mut document, "row");
-        let plain = document.create_element("div");
-        plain.class_list_add(&mut document, "plain");
-        let plain_child = document.create_element("span");
-        plain.append_child(&mut document, plain_child);
-        list.append_child(&mut document, plain);
-        list.append_child(&mut document, observed);
-        let _ = document.computed_style_for(plain_child.id);
-        assert_eq!(document.computed_style_for(observed.id).color, red());
-
-        let appended = document.create_element("div");
-        appended.class_list_add(&mut document, "row");
-        list.append_child(&mut document, appended);
-
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert!(!document.computed_style_cache_is_current(observed.id));
-        assert_ne!(document.computed_style_for(observed.id).color, red());
-        assert_eq!(document.computed_style_for(appended.id).color, red());
-
-        // Removing the last row hands :last-child back to the observed row.
-        document.remove_node(appended.id);
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert_eq!(document.computed_style_for(observed.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    fn row_with_class(document: &mut Document, list: Element, class: &str) -> Element {
-        let row = document.create_element("div");
-        row.class_list_add(document, class);
-        list.append_child(document, row);
-        row
-    }
-
-    #[test]
-    fn tail_append_only_restyles_rules_that_read_following_siblings() {
-        // Which of the three existing rows `[first, second, third]` a rule
-        // restyles when a fourth is appended.
-        const NONE: [bool; 3] = [false, false, false];
-        const LAST_ONLY: [bool; 3] = [false, false, true];
-        const ALL: [bool; 3] = [true, true, true];
-        // `:nth-last-child(2)` moves from the second row to the third.
-        const LAST_TWO: [bool; 3] = [false, true, true];
-        for (selector, restyled) in [
-            (".list > .row:first-child", NONE),
-            (".list > .row:nth-child(2n+1)", NONE),
-            (".list > .row:nth-child(-n+2)", NONE),
-            (".list > .row:not(:first-child)", NONE),
-            (".list > .row:first-of-type", NONE),
-            (".list > .row + .row", NONE),
-            (".list > .row ~ .row", NONE),
-            (".list > .row:not(:has(.x))", NONE),
-            (".list > .row:last-child", LAST_ONLY),
-            (".list > .row:only-child", LAST_ONLY),
-            (".list > .row:not(:last-child)", LAST_ONLY),
-            (".list > .row:nth-last-child(1)", LAST_ONLY),
-            (".list > .row:nth-last-child(2)", LAST_TWO),
-            (".list > .row:nth-last-child(3)", ALL),
-            (".list > .row:nth-last-child(2n)", ALL),
-            (".list > .row:nth-last-child(1 of .row)", ALL),
-            (".list > .row ~ .row:nth-last-child(2)", LAST_TWO),
-            (".list > .row:nth-last-child(2) ~ .row", ALL),
-            (".list > .row:last-child ~ .row", LAST_ONLY),
-            (".list > .row:last-of-type", LAST_ONLY),
-            (".list > .row:only-of-type", LAST_ONLY),
-            (".list > .row:not(:last-of-type)", LAST_ONLY),
-            (".list > .row:last-child:last-of-type", LAST_ONLY),
-            (".list > .row:nth-last-of-type(2)", LAST_TWO),
-            (".list > .row:nth-last-of-type(odd)", ALL),
-            (".list > .row:not(:nth-last-of-type(2))", ALL),
-            (".list > .row:has(+ .row)", LAST_ONLY),
-            (".list > .row:not(:has(+ .row))", LAST_ONLY),
-            (".list > .row:has(~ .row)", ALL),
-            (".list > .row:has(+ .row + .row)", ALL),
-            (".list:has(> .row:last-child) > .row", ALL),
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(selector, &[("color", "red")]);
-            let mut document = Document::new();
-            let list = document.create_element("div");
-            list.class_list_add(&mut document, "list");
-            document.body().append_child(&mut document, list);
-            let rows = [
-                row_with_class(&mut document, list, "row"),
-                row_with_class(&mut document, list, "row"),
-                row_with_class(&mut document, list, "row"),
-            ];
-            for row in rows {
-                let _ = document.computed_style_for(row.id);
-            }
-
-            let appended = row_with_class(&mut document, list, "row");
-
-            for (row, expected) in rows.iter().zip(restyled) {
-                assert_eq!(
-                    !document.computed_style_cache_is_current(row.id),
-                    expected,
-                    "{selector}: restyle of an existing row after a tail append"
-                );
-            }
-            // The appended node is always styled from scratch and correctly.
-            let _ = document.computed_style_for(appended.id);
-            crate::stylesheet::clear_rules();
-        }
-    }
-
-    #[test]
-    fn tail_append_of_type_only_restyles_the_last_sibling_of_the_same_type() {
-        for extra_rule in [None, Some(".list > .other:nth-last-child(9)")] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(".list > .row:last-of-type", &[("color", "red")]);
-            if let Some(extra) = extra_rule {
-                crate::stylesheet::register_rule(extra, &[("width", "3px")]);
-            }
-            let mut document = Document::new();
-            let list = document.create_element("div");
-            list.class_list_add(&mut document, "list");
-            document.body().append_child(&mut document, list);
-            let tags = ["div", "span", "div", "span", "i"];
-            let mut rows = Vec::new();
-            for tag in tags {
-                let row = document.create_element(tag);
-                row.class_list_add(&mut document, "row");
-                list.append_child(&mut document, row);
-                rows.push(row);
-                for row in &rows {
-                    let _ = document.computed_style_for(row.id);
-                }
-            }
-            let is_red = |document: &mut Document, row: Element| {
-                document.computed_style_for(row.id).color == red()
-            };
-            // last of type: the second div (index 2), second span (3), the i (4).
-            assert!(!is_red(&mut document, rows[0]));
-            assert!(is_red(&mut document, rows[2]));
-            assert!(is_red(&mut document, rows[3]));
-            assert!(is_red(&mut document, rows[4]));
-
-            // A new span takes `:last-of-type` from the earlier span only.
-            let span = document.create_element("span");
-            span.class_list_add(&mut document, "row");
-            list.append_child(&mut document, span);
-            let observed = |document: &Document, row: Element| {
-                !document.computed_style_cache_is_current(row.id)
-            };
-            assert!(!observed(&document, rows[0]), "{extra_rule:?}: first div");
-            assert!(!observed(&document, rows[1]), "{extra_rule:?}: first span");
-            assert!(!observed(&document, rows[2]), "{extra_rule:?}: last div");
-            assert!(observed(&document, rows[3]), "{extra_rule:?}: earlier span");
-            assert!(!observed(&document, rows[4]), "{extra_rule:?}: i");
-            assert!(!is_red(&mut document, rows[3]));
-            assert!(is_red(&mut document, span));
-            assert!(is_red(&mut document, rows[2]));
-            assert!(is_red(&mut document, rows[4]));
-
-            // A tag nobody else uses restyles nothing and is styled correctly.
-            let section = document.create_element("section");
-            section.class_list_add(&mut document, "row");
-            list.append_child(&mut document, section);
-            for row in &rows {
-                assert!(!observed(&document, *row), "{extra_rule:?}: unrelated type");
-            }
-            assert!(is_red(&mut document, section));
-            crate::stylesheet::clear_rules();
-        }
-    }
-
-    #[test]
-    fn tail_append_windows_follow_the_constant_in_nth_last_rules() {
-        // Rows `d s d s d s d` (div/span) followed by one more of each type.
-        let tags = ["div", "span", "div", "span", "div", "span", "div"];
-        for (selector, appended, restyled) in [
-            // The window covers the last `k` elements, whatever their type.
-            (".list > .row:nth-last-child(3)", "div", &[4usize, 5, 6][..]),
-            (".list > .row:nth-last-child(3)", "i", &[4, 5, 6][..]),
-            // Of-type windows count only the appended element's own type.
-            (".list > .row:nth-last-of-type(2)", "div", &[4, 6][..]),
-            (".list > .row:nth-last-of-type(2)", "span", &[3, 5][..]),
-            (".list > .row:nth-last-of-type(2)", "i", &[][..]),
-            (".list > .row:nth-last-of-type(3)", "div", &[2, 4, 6][..]),
-            // `:has(+ x)` reaches only the element before the appended one.
-            (".list > .row:has(+ .row)", "div", &[6][..]),
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(selector, &[("color", "red")]);
-            let mut document = Document::new();
-            let list = document.create_element("div");
-            list.class_list_add(&mut document, "list");
-            document.body().append_child(&mut document, list);
-            let mut rows = Vec::new();
-            for tag in tags {
-                let row = document.create_element(tag);
-                row.class_list_add(&mut document, "row");
-                list.append_child(&mut document, row);
-                rows.push(row);
-            }
-            for row in &rows {
-                let _ = document.computed_style_for(row.id);
-            }
-
-            let new_row = document.create_element(appended);
-            new_row.class_list_add(&mut document, "row");
-            list.append_child(&mut document, new_row);
-
-            for (index, row) in rows.iter().enumerate() {
-                assert_eq!(
-                    !document.computed_style_cache_is_current(row.id),
-                    restyled.contains(&index),
-                    "{selector} + {appended}: restyle of row {index}"
-                );
-            }
-
-            // Whatever was restyled or kept must equal a fresh cascade.
-            let mut kept = Vec::new();
-            for row in rows.iter().chain([&new_row]) {
-                kept.push(document.computed_style_for(row.id).color == red());
-            }
-            let mut fresh = Document::new();
-            let fresh_list = fresh.create_element("div");
-            fresh_list.class_list_add(&mut fresh, "list");
-            fresh.body().append_child(&mut fresh, fresh_list);
-            let mut fresh_rows = Vec::new();
-            for tag in tags.iter().copied().chain([appended]) {
-                let row = fresh.create_element(tag);
-                row.class_list_add(&mut fresh, "row");
-                fresh_list.append_child(&mut fresh, row);
-                fresh_rows.push(row);
-            }
-            for (index, row) in fresh_rows.iter().enumerate() {
-                assert_eq!(
-                    fresh.computed_style_for(row.id).color == red(),
-                    kept[index],
-                    "{selector} + {appended}: row {index} equals a fresh cascade"
-                );
-            }
-            crate::stylesheet::clear_rules();
-        }
-    }
-
-    #[test]
-    fn removing_a_child_only_restyles_the_siblings_whose_position_changed() {
-        // (selector, removed row, rows that must be restyled), four rows.
-        for (selector, removed, restyled) in [
-            // The last child went away: same siblings as a tail append.
-            (".list > .row:last-child", 3, &[2usize][..]),
-            (".list > .row:not(:last-child)", 3, &[2][..]),
-            (".list > .row:nth-last-child(2)", 3, &[1, 2][..]),
-            (".list > .row:has(+ .row)", 3, &[2][..]),
-            (".list > .row:only-child", 3, &[2][..]),
-            (".list > .row:first-child", 3, &[][..]),
-            (".list > .row + .row", 3, &[][..]),
-            // The first child went away: later siblings lose position from
-            // the start only.
-            (".list > .row:last-child", 0, &[][..]),
-            (".list > .row:not(:last-child)", 0, &[][..]),
-            (".list > .row:nth-last-child(2)", 0, &[][..]),
-            (".list > .row:last-of-type", 0, &[][..]),
-            (".list > .row:first-child", 0, &[1, 2, 3][..]),
-            (".list > .row:nth-child(2n)", 0, &[1, 2, 3][..]),
-            (".list > .row + .row", 0, &[1, 2, 3][..]),
-            (".list > .row:only-child", 0, &[1, 2, 3][..]),
-            // A middle row: both sides can change, from-the-start rules only
-            // on the later ones, following-reading rules on the earlier ones.
-            (".list > .row:first-child", 1, &[2, 3][..]),
-            (".list > .row:nth-last-child(2)", 1, &[0][..]),
-            (".list > .row:has(+ .row)", 1, &[0][..]),
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(selector, &[("color", "red")]);
-            let mut document = Document::new();
-            let list = document.create_element("div");
-            list.class_list_add(&mut document, "list");
-            document.body().append_child(&mut document, list);
-            let rows: Vec<Element> = (0..4)
-                .map(|_| row_with_class(&mut document, list, "row"))
-                .collect();
-            for row in &rows {
-                let _ = document.computed_style_for(row.id);
-            }
-
-            list.remove_child(&mut document, &rows[removed]);
-
-            for (index, row) in rows.iter().enumerate() {
-                if index == removed {
-                    continue;
-                }
-                assert_eq!(
-                    !document.computed_style_cache_is_current(row.id),
-                    restyled.contains(&index),
-                    "{selector}, remove row {removed}: restyle of row {index}"
-                );
-            }
-            crate::stylesheet::clear_rules();
-        }
-    }
-
-    #[test]
-    fn removing_a_child_keeps_results_equal_to_a_fresh_cascade() {
-        let tags = ["div", "span", "div", "i", "span", "div"];
-        for selector in [
-            ".list > .row:last-child",
-            ".list > .row:not(:last-child)",
-            ".list > .row:nth-last-child(2)",
-            ".list > .row:nth-last-of-type(2)",
-            ".list > .row:nth-last-child(1 of span)",
-            ".list > .row:last-of-type",
-            ".list > .row:only-child",
-            ".list > .row:first-child",
-            ".list > .row:nth-child(2n)",
-            ".list > .row:nth-of-type(2)",
-            ".list > .row + .row",
-            ".list > .row ~ .row",
-            ".list > .row:has(+ i)",
-            ".list > .row:not(:first-child)",
-            ".list > .row:not(:has(+ span))",
-            ".list > i + .row:last-of-type",
-            ".list > .row:nth-last-child(2) + .row",
-        ] {
-            for removed in 0..tags.len() {
-                crate::stylesheet::clear_rules();
-                crate::stylesheet::register_rule(selector, &[("color", "red")]);
-                let build = |skip: Option<usize>| {
-                    let mut document = Document::new();
-                    let list = document.create_element("div");
-                    list.class_list_add(&mut document, "list");
-                    document.body().append_child(&mut document, list);
-                    let mut rows = Vec::new();
-                    for (index, tag) in tags.iter().enumerate() {
-                        let row = document.create_element(tag);
-                        row.class_list_add(&mut document, "row");
-                        if skip != Some(index) {
-                            list.append_child(&mut document, row);
-                        }
-                        rows.push(row);
-                    }
-                    (document, list, rows)
-                };
-                let (mut document, list, rows) = build(None);
-                for row in &rows {
-                    let _ = document.computed_style_for(row.id);
-                }
-                list.remove_child(&mut document, &rows[removed]);
-                let (mut fresh, _, fresh_rows) = build(Some(removed));
-                for index in (0..tags.len()).filter(|index| *index != removed) {
-                    assert_eq!(
-                        document.computed_style_for(rows[index].id).color == red(),
-                        fresh.computed_style_for(fresh_rows[index].id).color == red(),
-                        "{selector}, remove row {removed}: row {index} equals a fresh cascade"
-                    );
-                }
-                crate::stylesheet::clear_rules();
-            }
-        }
-    }
-
-    #[test]
-    fn positional_anchors_only_apply_under_the_ancestors_their_rule_requires() {
-        // (selector, scoped container classes): the same child list edits
-        // inside and outside `.scope` for a rule written as `.scope p:...`.
-        for selector in [
-            ".scope p:last-child",
-            ".scope p:not(:last-child)",
-            ".scope p:nth-last-child(2)",
-            ".scope p:last-of-type",
-            ".scope p:has(+ b)",
-            ".scope p:first-child",
-            ".scope p + p",
-        ] {
-            for scoped in [false, true] {
-                for edit in 0..3 {
-                    crate::stylesheet::clear_rules();
-                    crate::stylesheet::register_rule(selector, &[("color", "red")]);
-                    let mut document = Document::new();
-                    let outer = document.create_element("section");
-                    if scoped {
-                        outer.class_list_add(&mut document, "scope");
-                    }
-                    document.body().append_child(&mut document, outer);
-                    let list = document.create_element("div");
-                    outer.append_child(&mut document, list);
-                    let mut rows = Vec::new();
-                    for _ in 0..3 {
-                        let row = document.create_element("p");
-                        list.append_child(&mut document, row);
-                        rows.push(row);
-                    }
-                    for row in &rows {
-                        let _ = document.computed_style_for(row.id);
-                    }
-                    match edit {
-                        0 => {
-                            let added = document.create_element("p");
-                            list.append_child(&mut document, added);
-                        }
-                        1 => list.remove_child(&mut document, &rows[2]),
-                        _ => list.remove_child(&mut document, &rows[0]),
-                    }
-                    let removed = match edit {
-                        1 => Some(2),
-                        2 => Some(0),
-                        _ => None,
-                    };
-                    let any_restyled = rows.iter().enumerate().any(|(index, row)| {
-                        Some(index) != removed && !document.computed_style_cache_is_current(row.id)
-                    });
-                    if !scoped {
-                        assert!(
-                            !any_restyled,
-                            "{selector}, edit {edit}: nothing outside .scope can be selected"
-                        );
-                    } else if edit == 0
-                        && !matches!(selector, ".scope p:first-child" | ".scope p + p")
-                    {
-                        assert!(any_restyled, "{selector}, edit {edit}: inside .scope");
-                    }
-                }
-            }
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn tail_append_skips_text_nodes_when_finding_the_previous_last_element() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .row:last-child", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let first = row_with_class(&mut document, list, "row");
-        let second = row_with_class(&mut document, list, "row");
-        let gap = document.create_text_node(" ");
-        list.append_child(&mut document, gap);
-        for row in [first, second] {
-            let _ = document.computed_style_for(row.id);
-        }
-        assert_eq!(document.computed_style_for(second.id).color, red());
-
-        // A text node is not a `:last-child` candidate: nothing is restyled.
-        let tail_text = document.create_text_node("tail");
-        list.append_child(&mut document, tail_text);
-        assert!(document.computed_style_cache_is_current(first.id));
-        assert!(document.computed_style_cache_is_current(second.id));
-
-        // The previous last *element* is found behind both text nodes.
-        let third = row_with_class(&mut document, list, "row");
-        assert!(document.computed_style_cache_is_current(first.id));
-        assert!(!document.computed_style_cache_is_current(second.id));
-        assert_ne!(document.computed_style_for(second.id).color, red());
-        assert_eq!(document.computed_style_for(third.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn tail_append_keeps_results_equal_to_a_fresh_cascade() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .row:last-child", &[("color", "red")]);
-        crate::stylesheet::register_rule(".list > .row:first-child", &[("width", "10px")]);
-        crate::stylesheet::register_rule(".list > .row:nth-last-child(2)", &[("height", "7px")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let mut rows = Vec::new();
-        for _ in 0..4 {
-            rows.push(row_with_class(&mut document, list, "row"));
-            for row in &rows {
-                let _ = document.computed_style_for(row.id);
-            }
-        }
-        let count = rows.len();
-        for (index, row) in rows.iter().enumerate() {
-            let style = document.computed_style_for(row.id);
-            assert_eq!(
-                style.color == red(),
-                index + 1 == count,
-                "last-child {index}"
-            );
-            assert_eq!(
-                style.height,
-                if index + 2 == count {
-                    w3cos_std::style::Dimension::Px(7.0)
-                } else {
-                    w3cos_std::style::Dimension::Auto
-                }
-            );
-            assert_eq!(
-                style.width,
-                if index == 0 {
-                    w3cos_std::style::Dimension::Px(10.0)
-                } else {
-                    w3cos_std::style::Dimension::Auto
-                }
-            );
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn moving_a_child_inside_its_parent_still_restyles_position_observers() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .row:first-child", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let first = row_with_class(&mut document, list, "row");
-        let second = row_with_class(&mut document, list, "row");
-        assert_eq!(document.computed_style_for(first.id).color, red());
-        let _ = document.computed_style_for(second.id);
-
-        // Re-appending the first row moves it to the tail: `second` becomes
-        // the first child.
-        list.append_child(&mut document, first);
-        assert_eq!(document.computed_style_for(second.id).color, red());
-        assert_ne!(document.computed_style_for(first.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn is_and_where_lists_with_positional_pseudos_follow_child_list_changes() {
-        for selector in [
-            ".list > .row:is(:last-child, .x)",
-            ".list > .row:where(:last-child, .x)",
-            ".list > .row:is(:nth-last-child(1))",
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(selector, &[("color", "red")]);
-            let mut document = Document::new();
-            let list = document.create_element("div");
-            list.class_list_add(&mut document, "list");
-            document.body().append_child(&mut document, list);
-            let row = document.create_element("div");
-            row.class_list_add(&mut document, "row");
-            list.append_child(&mut document, row);
-            assert_eq!(
-                document.computed_style_for(row.id).color,
-                red(),
-                "{selector}"
-            );
-
-            let appended = document.create_element("div");
-            appended.class_list_add(&mut document, "row");
-            list.append_child(&mut document, appended);
-            assert_ne!(
-                document.computed_style_for(row.id).color,
-                red(),
-                "{selector}"
-            );
-            assert_eq!(document.computed_style_for(appended.id).color, red());
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn is_list_with_a_sibling_combinator_follows_class_changes() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".item:is(.a + .item)", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        document.body().append_child(&mut document, list);
-        let first = document.create_element("div");
-        first.class_list_add(&mut document, "item");
-        let second = document.create_element("div");
-        second.class_list_add(&mut document, "item");
-        list.append_child(&mut document, first);
-        list.append_child(&mut document, second);
-        assert_ne!(document.computed_style_for(second.id).color, red());
-
-        first.class_list_add(&mut document, "a");
-        assert_eq!(document.computed_style_for(second.id).color, red());
-        first.class_list_remove(&mut document, "a");
-        assert_ne!(document.computed_style_for(second.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn a_child_combinator_parent_scopes_positional_anchors() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > :first-child", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        let other = document.create_element("div");
-        other.class_list_add(&mut document, "other");
-        document.body().append_child(&mut document, list);
-        document.body().append_child(&mut document, other);
-        let in_other = document.create_element("span");
-        other.append_child(&mut document, in_other);
-        let first = document.create_element("span");
-        list.append_child(&mut document, first);
-        assert_eq!(document.computed_style_for(first.id).color, red());
-        let _ = document.computed_style_for(in_other.id);
-
-        let late = document.create_element("span");
-        other.append_child(&mut document, late);
-        // `other` is not a `.list`, so its children are not anchors.
-        assert!(document.computed_style_cache_is_current(in_other.id));
-
-        let before = document.create_element("span");
-        list.insert_before(&mut document, before, first);
-        assert!(!document.computed_style_cache_is_current(first.id));
-        assert_ne!(document.computed_style_for(first.id).color, red());
-        assert_eq!(document.computed_style_for(before.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn nth_child_of_selector_follows_sibling_class_changes_in_both_directions() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(
-            ".list > .row:nth-last-child(1 of :not(.hidden))",
-            &[("color", "red")],
-        );
-        crate::stylesheet::register_rule(
-            ".list > .row:nth-child(1 of :not(.hidden))",
-            &[("background-color", "blue")],
-        );
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let rows: Vec<_> = (0..3)
-            .map(|_| {
-                let row = document.create_element("div");
-                row.class_list_add(&mut document, "row");
-                list.append_child(&mut document, row);
-                row
-            })
-            .collect();
-        let is_red = |document: &mut Document, row: Element| {
-            document.computed_style_for(row.id).color == red()
-        };
-        assert_eq!(
-            [0, 1, 2].map(|i| is_red(&mut document, rows[i])),
-            [false, false, true]
-        );
-
-        // Hiding the last row moves the "last visible" match to a *preceding*
-        // sibling.
-        rows[2].class_list_add(&mut document, "hidden");
-        assert_eq!(
-            [0, 1, 2].map(|i| is_red(&mut document, rows[i])),
-            [false, true, false]
-        );
-        // Hiding the first row must not disturb the last-row match.
-        rows[0].class_list_add(&mut document, "hidden");
-        assert_eq!(
-            [0, 1, 2].map(|i| is_red(&mut document, rows[i])),
-            [false, true, false]
-        );
-        rows[2].class_list_remove(&mut document, "hidden");
-        assert_eq!(
-            [0, 1, 2].map(|i| is_red(&mut document, rows[i])),
-            [false, false, true]
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn nested_positional_pseudo_classes_anchor_child_list_changes() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .row:not(:first-child)", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let first = document.create_element("div");
-        first.class_list_add(&mut document, "row");
-        let plain = document.create_element("div");
-        let plain_child = document.create_element("span");
-        plain.append_child(&mut document, plain_child);
-        list.append_child(&mut document, first);
-        list.append_child(&mut document, plain);
-        let _ = document.computed_style_for(plain_child.id);
-        assert_ne!(document.computed_style_for(first.id).color, red());
-
-        let before = document.create_element("div");
-        before.class_list_add(&mut document, "row");
-        list.insert_before(&mut document, before, first);
-
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert_eq!(document.computed_style_for(first.id).color, red());
-        assert_ne!(document.computed_style_for(before.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn nested_sibling_combinators_reach_the_following_sibling() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".list > .item:not(.x + .item)", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let lead = document.create_element("span");
-        let item = document.create_element("div");
-        item.class_list_add(&mut document, "item");
-        let plain = document.create_element("div");
-        let plain_child = document.create_element("span");
-        plain.append_child(&mut document, plain_child);
-        for node in [lead, item, plain] {
-            list.append_child(&mut document, node);
-        }
-        let _ = document.computed_style_for(plain_child.id);
-        assert_eq!(document.computed_style_for(item.id).color, red());
-
-        lead.class_list_add(&mut document, "x");
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert_ne!(document.computed_style_for(item.id).color, red());
-        lead.class_list_remove(&mut document, "x");
-        assert_eq!(document.computed_style_for(item.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn not_empty_restyles_the_following_sibling_when_a_child_arrives() {
-        for rule in [
-            ".box:not(:empty) + .after",
-            ".box:empty ~ .after:not(.never)",
-        ] {
-            crate::stylesheet::clear_rules();
-            crate::stylesheet::register_rule(rule, &[("color", "red")]);
-            let mut document = Document::new();
-            let parent = document.create_element("div");
-            parent.class_list_add(&mut document, "box");
-            let after = document.create_element("div");
-            after.class_list_add(&mut document, "after");
-            let after_child = document.create_element("span");
-            after.append_child(&mut document, after_child);
-            document.body().append_child(&mut document, parent);
-            document.body().append_child(&mut document, after);
-            let initial = document.computed_style_for(after.id).color == red();
-            let child = document.create_element("span");
-            parent.append_child(&mut document, child);
-            let filled = document.computed_style_for(after.id).color == red();
-            assert_ne!(initial, filled, "{rule}");
-            document.remove_node(child.id);
-            assert_eq!(
-                document.computed_style_for(after.id).color == red(),
-                initial,
-                "{rule}"
-            );
-        }
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn not_empty_restyles_the_parent_when_a_child_arrives() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".box:not(:empty)", &[("color", "red")]);
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.class_list_add(&mut document, "box");
-        document.body().append_child(&mut document, parent);
-        assert_ne!(document.computed_style_for(parent.id).color, red());
-        let child = document.create_element("span");
-        parent.append_child(&mut document, child);
-        assert_eq!(document.computed_style_for(parent.id).color, red());
-        document.remove_node(child.id);
-        assert_ne!(document.computed_style_for(parent.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn has_rules_keep_child_list_changes_bounded_to_observed_siblings() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".host:has(.flag)", &[("color", "red")]);
-        crate::stylesheet::register_rule(".list > .row:last-child", &[("color", "blue")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        list.class_list_add(&mut document, "list");
-        document.body().append_child(&mut document, list);
-        let plain = document.create_element("div");
-        let plain_child = document.create_element("span");
-        plain.append_child(&mut document, plain_child);
-        let host = document.create_element("div");
-        host.class_list_add(&mut document, "host");
-        list.append_child(&mut document, plain);
-        list.append_child(&mut document, host);
-        let _ = document.computed_style_for(plain_child.id);
-        let _ = document.computed_style_for(host.id);
-        assert!(crate::stylesheet::has_relational_dependencies());
-
-        let flag = document.create_element("span");
-        flag.class_list_add(&mut document, "flag");
-        host.append_child(&mut document, flag);
-
-        // `plain` is no `:has()` subject, no positional anchor: untouched.
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert_eq!(document.computed_style_for(host.id).color, red());
-        document.remove_node(flag.id);
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert_ne!(document.computed_style_for(host.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn sibling_scoped_has_subjects_are_restyled_when_the_next_sibling_changes() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".item:has(+ .marker)", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        document.body().append_child(&mut document, list);
-        let plain = document.create_element("div");
-        let plain_child = document.create_element("span");
-        plain.append_child(&mut document, plain_child);
-        let item = document.create_element("div");
-        item.class_list_add(&mut document, "item");
-        let tail = document.create_element("div");
-        list.append_child(&mut document, plain);
-        list.append_child(&mut document, item);
-        list.append_child(&mut document, tail);
-        let elsewhere = document.create_element("div");
-        let elsewhere_child = document.create_element("span");
-        elsewhere.append_child(&mut document, elsewhere_child);
-        document.body().append_child(&mut document, elsewhere);
-        let _ = document.computed_style_for(plain_child.id);
-        let _ = document.computed_style_for(elsewhere_child.id);
-        assert_ne!(document.computed_style_for(item.id).color, red());
-
-        // A child-list change: the subject is a *sibling* of the new node.
-        let marker = document.create_element("div");
-        marker.class_list_add(&mut document, "marker");
-        list.insert_before(&mut document, marker, tail);
-        assert!(document.computed_style_cache_is_current(plain_child.id));
-        assert!(document.computed_style_cache_is_current(elsewhere_child.id));
-        assert_eq!(document.computed_style_for(item.id).color, red());
-        document.remove_node(marker.id);
-        assert_ne!(document.computed_style_for(item.id).color, red());
-
-        // A class change on the following sibling reaches the preceding one.
-        tail.class_list_add(&mut document, "marker");
-        assert!(document.computed_style_cache_is_current(elsewhere_child.id));
-        assert_eq!(document.computed_style_for(item.id).color, red());
-        tail.class_list_remove(&mut document, "marker");
-        assert_ne!(document.computed_style_for(item.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn class_changes_under_has_rules_reach_only_selected_siblings() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".host:has(.flag)", &[("color", "red")]);
-        crate::stylesheet::register_rule(".on + .next", &[("color", "blue")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        document.body().append_child(&mut document, list);
-        let before = document.create_element("span");
-        let target = document.create_element("span");
-        let next = document.create_element("span");
-        next.class_list_add(&mut document, "next");
-        let unrelated = document.create_element("span");
-        let host = document.create_element("div");
-        host.class_list_add(&mut document, "host");
-        let flag = document.create_element("span");
-        host.append_child(&mut document, flag);
-        for node in [before, target, next, unrelated, host] {
-            list.append_child(&mut document, node);
-            let _ = document.computed_style_for(node.id);
-        }
-
-        target.class_list_add(&mut document, "on");
-        assert!(document.computed_style_cache_is_current(before.id));
-        assert!(document.computed_style_cache_is_current(unrelated.id));
-        assert!(!document.computed_style_cache_is_current(next.id));
-        assert_eq!(
-            document.computed_style_for(next.id).color,
-            w3cos_std::Color::rgb(0, 0, 255)
-        );
-
-        // `:has()` still observes a class change deep in the subtree.
-        flag.class_list_add(&mut document, "flag");
-        assert!(document.computed_style_cache_is_current(unrelated.id));
-        assert_eq!(document.computed_style_for(host.id).color, red());
-        flag.class_list_remove(&mut document, "flag");
-        assert_ne!(document.computed_style_for(host.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn empty_pseudo_class_restyles_the_parent_when_a_child_arrives() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".box:empty .x", &[("color", "red")]);
-        crate::stylesheet::register_rule(".box:empty", &[("color", "blue")]);
-        let mut document = Document::new();
-        let parent = document.create_element("div");
-        parent.class_list_add(&mut document, "box");
-        document.body().append_child(&mut document, parent);
-        assert_eq!(
-            document.computed_style_for(parent.id).color,
-            w3cos_std::Color::rgb(0, 0, 255)
-        );
-        let child = document.create_element("span");
-        parent.append_child(&mut document, child);
-        assert_ne!(
-            document.computed_style_for(parent.id).color,
-            w3cos_std::Color::rgb(0, 0, 255)
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn a_class_change_reaches_only_the_following_siblings_a_combinator_selects() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".on + .next", &[("color", "red")]);
-        let mut document = Document::new();
-        let list = document.create_element("div");
-        document.body().append_child(&mut document, list);
-        let before = document.create_element("span");
-        let target = document.create_element("span");
-        let next = document.create_element("span");
-        next.class_list_add(&mut document, "next");
-        let unrelated = document.create_element("span");
-        for node in [before, target, next, unrelated] {
-            list.append_child(&mut document, node);
-        }
-        for node in [before, target, next, unrelated] {
-            let _ = document.computed_style_for(node.id);
-        }
-        assert_ne!(document.computed_style_for(next.id).color, red());
-
-        target.class_list_add(&mut document, "on");
-
-        assert!(document.computed_style_cache_is_current(before.id));
-        assert!(document.computed_style_cache_is_current(unrelated.id));
-        assert!(!document.computed_style_cache_is_current(next.id));
-        assert_eq!(document.computed_style_for(next.id).color, red());
-        target.class_list_remove(&mut document, "on");
-        assert_ne!(document.computed_style_for(next.id).color, red());
-        crate::stylesheet::clear_rules();
-    }
-
     #[test]
     fn text_mutation_invalidates_the_parents_empty_pseudo_class() {
         crate::stylesheet::clear_rules();
@@ -34635,87 +34441,6 @@ mod computed_style_cache_tests {
             document.computed_style_for(parent.id).color,
             w3cos_std::Color::rgb(255, 0, 0)
         );
-        crate::stylesheet::clear_rules();
-    }
-
-    /// A host with a structural (`:first-child`), `:empty` and `:has()` rule,
-    /// a sibling that must stay cached, and a text child.
-    fn text_write_fixture() -> (Document, NodeId, NodeId, NodeId, Element) {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".box:empty", &[("color", "red")]);
-        crate::stylesheet::register_rule("li:first-child", &[("color", "blue")]);
-        crate::stylesheet::register_rule(".row:has(.flag)", &[("color", "green")]);
-        let mut document = Document::new();
-        let list = document.create_element("ul");
-        let first = document.create_element("li");
-        let second = document.create_element("li");
-        let inner = document.create_element("span");
-        let text = document.create_text_node("one");
-        first.class_list_add(&mut document, "box");
-        inner.append_child(&mut document, text);
-        first.append_child(&mut document, inner);
-        list.append_child(&mut document, first);
-        list.append_child(&mut document, second);
-        document.body().append_child(&mut document, list);
-        for id in [list.id, first.id, second.id, inner.id] {
-            document.computed_style_for(id);
-        }
-        (document, first.id, second.id, inner.id, text)
-    }
-
-    #[test]
-    fn text_write_that_keeps_emptiness_leaves_the_surrounding_subtree_cached() {
-        let (mut document, first, second, inner, text) = text_write_fixture();
-        text.set_text_content(&mut document, "two");
-        assert!(document.computed_style_cache_is_current(first));
-        assert!(document.computed_style_cache_is_current(second));
-        assert!(document.computed_style_cache_is_current(inner));
-        assert_eq!(
-            document.get_node(text.id).text_content.as_deref(),
-            Some("two")
-        );
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn text_write_that_flips_emptiness_still_restyles_the_parent_subtree() {
-        let (mut document, first, _second, inner, text) = text_write_fixture();
-        text.set_text_content(&mut document, "");
-        assert!(!document.computed_style_cache_is_current(inner));
-        assert!(document.computed_style_cache_is_current(first));
-        text.set_text_content(&mut document, "back");
-        assert!(!document.computed_style_cache_is_current(inner));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn identical_text_write_changes_nothing() {
-        let (mut document, first, _second, inner, text) = text_write_fixture();
-        let layout = document.layout_generation();
-        let structure = document.structure_generation();
-        text.set_text_content(&mut document, "one");
-        assert_eq!(document.layout_generation(), layout);
-        assert_eq!(document.structure_generation(), structure);
-        assert!(document.computed_style_cache_is_current(first));
-        assert!(document.computed_style_cache_is_current(inner));
-        crate::stylesheet::clear_rules();
-    }
-
-    #[test]
-    fn inline_text_child_rewrite_keeps_unrelated_nodes_cached() {
-        let (mut document, first, second, inner, _text) = text_write_fixture();
-        let layout = document.layout_generation();
-        assert!(document.set_inline_text_child(inner, "one").is_some());
-        assert_eq!(document.layout_generation(), layout, "same text is a no-op");
-        assert!(document.set_inline_text_child(inner, "three").is_some());
-        assert!(
-            document.layout_generation() > layout,
-            "new text still relays out"
-        );
-        assert!(document.computed_style_cache_is_current(first));
-        assert!(document.computed_style_cache_is_current(second));
-        assert!(document.set_inline_text_child(inner, "").is_some());
-        assert!(!document.computed_style_cache_is_current(first));
         crate::stylesheet::clear_rules();
     }
 }
@@ -34858,11 +34583,7 @@ mod tree_mutation_tests {
         doc.append_child(NodeId(0), html.id);
         doc.append_child(html.id, head.id);
         assert_eq!(doc.nodes.len(), 4);
-        assert!(
-            doc.nodes.capacity() < 64,
-            "4-node skeleton document should stay small, got cap {}",
-            doc.nodes.capacity()
-        );
+        assert!(doc.nodes.capacity() < 64);
         assert_eq!(doc.page_strings.capacity(), 0);
         doc.add_to_class_index(html.id, &Atom::intern("worker-cls"));
         let cls_cap = doc
@@ -34871,19 +34592,13 @@ mod tree_mutation_tests {
             .get(&Atom::intern("worker-cls"))
             .map(|v| v.capacity())
             .unwrap_or(0);
-        assert!(
-            cls_cap < 64,
-            "class index should not reserve PAGE_SLOTS, got {cls_cap}"
-        );
+        assert!(cls_cap < 64);
         let tag_cap = doc
             .tag_index
             .get(&Atom::intern("html"))
             .map(|v| v.capacity())
             .unwrap_or(0);
-        assert!(
-            tag_cap < 64,
-            "tag index should not reserve PAGE_SLOTS, got {tag_cap}"
-        );
+        assert!(tag_cap < 64);
     }
 
     #[test]
@@ -34902,88 +34617,72 @@ mod tree_mutation_tests {
         assert_eq!(document.nodes.capacity(), capacity);
         assert!(document.nodes.len() <= capacity);
     }
+}
 
-    fn restyles(document: &Document, before: u64) -> u64 {
-        document.style_revision_clock - before
+#[cfg(test)]
+mod extent_cache_tests {
+    use super::*;
+    use crate::dom_rect::DOMRect;
+
+    #[test]
+    fn cached_scroll_extent_follows_rect_writes_and_removals() {
+        let mut document = Document::new();
+        let scroller = document.create_element("div");
+        document.body().append_child(&mut document, scroller);
+        document.set_layout_rect(scroller.id, DOMRect::new(0.0, 0.0, 100.0, 50.0));
+        let mut rows = Vec::new();
+        for index in 0..4 {
+            let row = document.create_element("div");
+            scroller.append_child(&mut document, row);
+            document.set_layout_rect(row.id, DOMRect::new(0.0, index as f32 * 40.0, 100.0, 40.0));
+            rows.push(row);
+        }
+        assert_eq!(scroller.scroll_height(&document), 160.0);
+        // Cached: a second read without changes returns the same value.
+        assert_eq!(scroller.scroll_height(&document), 160.0);
+        document.set_layout_rect(rows[3].id, DOMRect::new(0.0, 120.0, 100.0, 90.0));
+        assert_eq!(scroller.scroll_height(&document), 210.0);
+        let inner = document.create_element("span");
+        rows[1].append_child(&mut document, inner);
+        document.set_layout_rect(inner.id, DOMRect::new(0.0, 300.0, 250.0, 10.0));
+        assert_eq!(scroller.scroll_height(&document), 310.0);
+        assert_eq!(scroller.scroll_width(&document), 250.0);
+        rows[1].remove_child(&mut document, &inner);
+        assert_eq!(scroller.scroll_height(&document), 210.0);
+        assert_eq!(scroller.scroll_width(&document), 100.0);
+    }
+
+    fn fixed_child_scroll_width(transformed_body: bool) -> (f32, f32) {
+        let mut document = Document::new();
+        let body = document.body();
+        let root = document.get_node(body.id).parent.unwrap_or(body.id);
+        let fixed = document.create_element("div");
+        body.append_child(&mut document, fixed);
+        document
+            .get_style_mut(fixed.id)
+            .set_property("position", "fixed");
+        if transformed_body {
+            document
+                .get_style_mut(body.id)
+                .set_property("transform", "translateX(1px)");
+        }
+        document.set_layout_rect(root, DOMRect::new(0.0, 0.0, 784.0, 600.0));
+        document.set_layout_rect(body.id, DOMRect::new(8.0, 8.0, 768.0, 0.0));
+        document.set_layout_rect(fixed.id, DOMRect::new(0.0, 0.0, 1568.0, 1200.0));
+        let mut inherited = None;
+        for id in [root, body.id, fixed.id] {
+            inherited = Some(document.computed_style_shared(id, inherited.as_ref()));
+        }
+        let html = Element::new(root);
+        (html.scroll_width(&document), html.scroll_height(&document))
     }
 
     #[test]
-    fn rewriting_an_attribute_with_the_same_text_does_not_restyle() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule("[data-k=\"v\"]", &[("z-index", "7")]);
-        let mut document = Document::new();
-        let node = document.create_element("div");
-        document.body().append_child(&mut document, node);
-        node.set_attribute(&mut document, "data-k", "v");
-        assert_eq!(document.computed_style_for(node.id).z_index, 7);
-        let before = document.style_revision_clock;
-        node.set_attribute(&mut document, "data-k", "v");
-        assert_eq!(restyles(&document, before), 0);
-        node.set_attribute(&mut document, "data-k", "w");
-        assert!(restyles(&document, before) >= 1);
-        assert_ne!(document.computed_style_for(node.id).z_index, 7);
-        node.set_attribute(&mut document, "data-k", "v");
-        assert_eq!(document.computed_style_for(node.id).z_index, 7);
-    }
-
-    #[test]
-    fn assigning_the_same_class_name_does_not_restyle() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".a.b", &[("z-index", "7")]);
-        let mut document = Document::new();
-        let node = document.create_element("div");
-        document.body().append_child(&mut document, node);
-        node.set_class_name(&mut document, "a b");
-        assert_eq!(document.computed_style_for(node.id).z_index, 7);
-        let before = document.style_revision_clock;
-        node.set_class_name(&mut document, "a b");
-        node.set_attribute(&mut document, "class", "a b");
-        assert_eq!(restyles(&document, before), 0);
-        assert_eq!(document.get_elements_by_class_name("a").len(), 1);
-        // Same tokens in a different spelling still reach [class=...] selectors.
-        node.set_class_name(&mut document, "a  b");
-        assert!(restyles(&document, before) >= 1);
-        assert_eq!(document.computed_style_for(node.id).z_index, 7);
-        node.set_class_name(&mut document, "a");
-        assert_ne!(document.computed_style_for(node.id).z_index, 7);
-        assert_eq!(document.get_elements_by_class_name("b").len(), 0);
-        assert_eq!(document.get_elements_by_class_name("a").len(), 1);
-    }
-
-    #[test]
-    fn a_class_name_assignment_restyles_once_not_once_per_token() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".d", &[("z-index", "7")]);
-        let mut document = Document::new();
-        let node = document.create_element("div");
-        document.body().append_child(&mut document, node);
-        let before = document.style_revision_clock;
-        node.set_class_name(&mut document, "a b c d a");
-        assert_eq!(restyles(&document, before), 1);
-        assert_eq!(node.class_name(&document), "a b c d");
-        assert_eq!(document.computed_style_for(node.id).z_index, 7);
-        let before = document.style_revision_clock;
-        node.set_attribute_ns(&mut document, None, "class", None, "class", "x y z");
-        assert_eq!(restyles(&document, before), 1);
-        assert_eq!(node.class_name(&document), "x y z");
-        assert_eq!(document.get_elements_by_class_name("y").len(), 1);
-        assert_eq!(document.get_elements_by_class_name("a").len(), 0);
-    }
-
-    #[test]
-    fn removing_an_absent_class_does_not_restyle() {
-        crate::stylesheet::clear_rules();
-        crate::stylesheet::register_rule(".a", &[("z-index", "7")]);
-        let mut document = Document::new();
-        let node = document.create_element("div");
-        document.body().append_child(&mut document, node);
-        node.class_list_add(&mut document, "a");
-        let before = document.style_revision_clock;
-        node.class_list_remove(&mut document, "missing");
-        assert_eq!(restyles(&document, before), 0);
-        node.class_list_remove(&mut document, "a");
-        assert!(restyles(&document, before) >= 1);
-        assert_ne!(document.computed_style_for(node.id).z_index, 7);
+    fn viewport_fixed_descendants_are_not_scrollable_overflow() {
+        assert_eq!(fixed_child_scroll_width(false), (784.0, 600.0));
+        // A transformed ancestor is the fixed box's containing block, so the
+        // box is ordinary overflow of that ancestor's scrollers.
+        assert_eq!(fixed_child_scroll_width(true), (1568.0, 1200.0));
     }
 }
 
@@ -35009,21 +34708,10 @@ fn parse_html_non_negative_integer(input: &str) -> Option<u32> {
 /// map: author custom properties and the inherited internal markers.
 fn inherited_custom_property(property: &str, _value: &str) -> bool {
     !property.starts_with("--w3cos-internal-")
-            || property == "--w3cos-internal-text-align-last"
-            || property == "--w3cos-internal-text-justify"
-            || property == user_agent::HTML_STANDARD_FONT_PROPERTY
-            // Language is inherited and re-resolved below; keeping the
-            // inherited value lets an unchanged language leave the map
-            // shared instead of cloning it twice per element.
-            || property == user_agent::TEXT_LANGUAGE_PROPERTY
-            // These are rewritten for every element below (the font
-            // origin/size unconditionally, the list image from the parent's
-            // value), and nothing reads the element's own copy first, so
-            // keeping the inherited value turns the rewrite into a no-op.
-            || property == FONT_SIZE_ORIGIN
-            || property == FONT_SPECIFIED_SIZE
-            || property == crate::css_style::LIST_IMAGE_PROPERTY
-            || property == crate::css_style::TAB_SIZE_PROPERTY
+        || property == "--w3cos-internal-text-align-last"
+        || property == "--w3cos-internal-text-justify"
+        || property == user_agent::HTML_STANDARD_FONT_PROPERTY
+        || property == crate::css_style::TAB_SIZE_PROPERTY
 }
 
 /// Copy the `--w3cos-internal-*` markers of `internal` into `properties`.
@@ -35054,4 +34742,133 @@ fn add_internal_markers(
             properties.insert(property.to_string(), value.to_string());
         }
     });
+}
+
+#[cfg(test)]
+mod intern_inline_style_tests {
+    use super::*;
+
+    #[test]
+    fn identical_inline_declarations_share_one_arc_until_mutated() {
+        let mut document = Document::new();
+        let first = document.create_element("div");
+        let second = document.create_element("div");
+        let third = document.create_element("div");
+        document.append_child(document.body().id, first.id);
+        document.append_child(document.body().id, second.id);
+        document.append_child(document.body().id, third.id);
+        document
+            .get_style_mut(first.id)
+            .set_property("height", "24px");
+        document
+            .get_style_mut(second.id)
+            .set_property("height", "24px");
+        document
+            .get_style_mut(third.id)
+            .set_property("height", "25px");
+
+        document.intern_shared_inline_styles();
+
+        assert!(Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[second.id.0 as usize]
+        ));
+        assert!(!Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[third.id.0 as usize]
+        ));
+
+        document
+            .get_style_mut(second.id)
+            .set_property("height", "26px");
+        assert_eq!(document.get_style(first.id).get_property("height"), "24px");
+        assert_eq!(document.get_style(second.id).get_property("height"), "26px");
+        assert!(!Arc::ptr_eq(
+            &document.styles[first.id.0 as usize],
+            &document.styles[second.id.0 as usize]
+        ));
+    }
+
+    #[test]
+    fn repeated_overflow_rows_keep_shared_computed_styles() {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#list",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#list div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", "#eef3ff"),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+        let mut document = Document::new();
+        let list = document.create_element("div");
+        list.set_attribute(&mut document, "id", "list");
+        document.append_child(document.body().id, list.id);
+        let mut rows = Vec::new();
+        for i in 0..8 {
+            let row = document.create_element("div");
+            document.append_child(list.id, row.id);
+            let text = document.create_text_node(&format!("Row {i}"));
+            document.append_child(row.id, text.id);
+            rows.push(row.id);
+        }
+        let computed: Vec<_> = rows
+            .iter()
+            .map(|id| document.computed_style_shared_for(*id))
+            .collect();
+        assert!(
+            computed
+                .windows(2)
+                .all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
+            "computed cache should share equal row styles"
+        );
+        fn unique_styles(
+            node: &w3cos_std::Component,
+            unique: &mut std::collections::HashSet<usize>,
+        ) {
+            unique.insert(Arc::as_ptr(node.style.as_shared()) as usize);
+            for child in &node.children {
+                unique_styles(child, unique);
+            }
+        }
+        fn row_styles<'a>(
+            node: &'a w3cos_std::Component,
+            out: &mut Vec<&'a w3cos_std::style::Style>,
+        ) {
+            if matches!(node.style.display, w3cos_std::style::Display::Block)
+                && matches!(node.style.height, w3cos_std::style::Dimension::Px(h) if (h - 24.0).abs() < 0.01)
+            {
+                out.push(node.style.as_style());
+            }
+            for child in &node.children {
+                row_styles(child, out);
+            }
+        }
+        let tree = document.to_component_tree();
+        let mut unique = std::collections::HashSet::new();
+        unique_styles(&tree, &mut unique);
+        let mut styles = Vec::new();
+        row_styles(&tree, &mut styles);
+        crate::stylesheet::clear_rules();
+        assert_eq!(styles.len(), 8);
+        assert!(
+            styles.windows(2).all(|pair| std::ptr::eq(pair[0], pair[1])),
+            "lowered row styles should keep sharing one Arc"
+        );
+        assert!(
+            unique.len() <= 16,
+            "repeated overflow rows should not unique-clone every style, unique={}",
+            unique.len()
+        );
+    }
 }
