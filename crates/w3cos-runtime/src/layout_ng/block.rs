@@ -396,10 +396,28 @@ pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'st
         .custom_properties()
         .as_ref()
         .is_some_and(|props| {
-            props.keys().any(|key| {
-                key.starts_with("--w3cos-internal")
+            // The candidate keys depend only on the map, so they are
+            // collected once per map (marker_scan) instead of rescanning
+            // every key of a shared map for every box and pass.
+            if let Some(hit) = super::marker_scan::unsupported_marker_hit(
+                props,
+                allowed,
+                unsupported_marker_candidate,
+            ) {
+                return hit;
+            }
+            props
+                .keys()
+                .any(|key| unsupported_marker_candidate(key) && !allowed.contains(&key))
+        })
+        .then_some("internal-marker")
+}
+
+/// A `--w3cos-internal*` key that `unsupported_marker` rejects unless the
+/// stage allows it.
+fn unsupported_marker_candidate(key: &str) -> bool {
+    key.starts_with("--w3cos-internal")
                     && !is_value_carrier_marker(key)
-                    && !allowed.contains(&key)
                     // Intrinsic width keywords: in-flow blocks resolve
                     // them (keyword_inline_size), flex containers through
                     // apply_width_keywords.
@@ -418,9 +436,6 @@ pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'st
                     && key != MAX_WIDTH_KEYWORD
                     && key != MIN_HEIGHT_KEYWORD
                     && key != MAX_HEIGHT_KEYWORD
-            })
-        })
-        .then_some("internal-marker")
 }
 
 /// `vertical-align` applies to inline-level boxes and table cells only

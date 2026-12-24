@@ -1347,6 +1347,7 @@ fn persistent_nodes_plan<'a>(
     })
 }
 
+#[cfg(debug_assertions)]
 type AdjustedNodes = (
     Vec<PaintNode>,
     Vec<Option<LayoutRect>>,
@@ -1363,6 +1364,7 @@ type AdjustedNodes = (
 );
 
 /// `=verify`: the persistent build equals the full one.
+#[cfg(debug_assertions)]
 fn persistent_nodes_same(fast: &AdjustedNodes, full: &AdjustedNodes) -> bool {
     let nodes = fast.0.len() == full.0.len()
         && fast.0.iter().zip(&full.0).all(|(a, b)| {
@@ -6013,7 +6015,12 @@ impl PaintArtifact {
                 has_percentage_padding,
             )
         };
+        // The verify comparison formats adjusted styles (Debug), so release
+        // builds keep the persistent result without comparing it.
+        #[cfg(debug_assertions)]
         let verify = persist_mode == 2 || persist_inplace_mode() == 2;
+        #[cfg(not(debug_assertions))]
+        let verify = false;
         let source_nodes = (verify && plan.is_some()).then(|| {
             let mut source = nodes.clone();
             // The full build starts from flat-tree nodes, not recycled ones.
@@ -6041,7 +6048,8 @@ impl PaintArtifact {
             has_percentage_padding,
         ) = {
             let fast = adjust(nodes, plan.as_ref());
-            match source_nodes {
+            #[cfg(debug_assertions)]
+            let fast = match source_nodes {
                 Some(source) => {
                     w3cos_dom::verify_hit!("W3COS_PAINT_PERSIST_INPLACE");
                     w3cos_dom::verify_hit!("W3COS_PAINT_PERSISTENT_NODES");
@@ -6062,7 +6070,10 @@ impl PaintArtifact {
                     }
                 }
                 None => fast,
-            }
+            };
+            #[cfg(not(debug_assertions))]
+            let _ = source_nodes;
+            fast
         };
         if let Some(plan) = plan.as_ref() {
             PERSISTENT_NODES_STATS.with(|stats| {

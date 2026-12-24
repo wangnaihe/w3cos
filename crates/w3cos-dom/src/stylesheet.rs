@@ -1478,7 +1478,7 @@ pub fn matching_declarations_for_context(
                     && rule_matches(rule, &ctx, ancestors)
             })
             .collect();
-        matched.sort_by_key(|rule| (rule.specificity, rule.order));
+        w3cos_std::cold_sort::sort_by_key(&mut matched, |rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
             for (prop, value) in rule.declarations.iter() {
@@ -1557,7 +1557,9 @@ fn matched_property_value(
                 })
         })
         .collect::<Vec<_>>();
-    declarations.sort_by_key(|(priority, specificity, order, _)| (*priority, *specificity, *order));
+    w3cos_std::cold_sort::sort_by_key(&mut declarations, |(priority, specificity, order, _)| {
+        (*priority, *specificity, *order)
+    });
     declarations.pop().map(|(_, _, _, value)| value)
 }
 
@@ -1810,7 +1812,7 @@ pub fn matching_pseudo_declarations_with_stability(
                     .all(|(_, query)| container_query_matches(&rules, document, node, query))
             })
             .collect();
-        matched.sort_by_key(|rule| (rule.specificity, rule.order));
+        w3cos_std::cold_sort::sort_by_key(&mut matched, |rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
             for (property, value) in rule.declarations.iter() {
