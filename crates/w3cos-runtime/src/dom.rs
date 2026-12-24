@@ -1224,7 +1224,7 @@ fn style_fingerprint(style: &w3cos_std::style::Style) -> u64 {
 
 fn intern_component_style(
     style: &mut w3cos_std::ComponentStyle,
-    pool: &mut std::collections::HashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
+    pool: &mut w3cos_std::fxhash::FxHashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
 ) {
     let key = style_fingerprint(style);
     let ptr = std::sync::Arc::as_ptr(style.as_shared()) as usize;
@@ -1257,14 +1257,14 @@ fn intern_component_style(
 fn share_equivalent_component_styles(node: &mut w3cos_std::Component) {
     fn walk(
         node: &mut w3cos_std::Component,
-        pool: &mut std::collections::HashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
+        pool: &mut w3cos_std::fxhash::FxHashMap<u64, Vec<std::sync::Arc<w3cos_std::style::Style>>>,
     ) {
         intern_component_style(&mut node.style, pool);
         for child in &mut node.children {
             walk(child, pool);
         }
     }
-    let mut pool = std::collections::HashMap::new();
+    let mut pool = w3cos_std::fxhash::FxHashMap::default();
     walk(node, &mut pool);
 }
 

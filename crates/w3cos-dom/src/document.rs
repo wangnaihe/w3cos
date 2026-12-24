@@ -1206,7 +1206,8 @@ pub struct Document {
     /// Active `<a href="#...">` markers of `scroll-target-group` containers
     /// (`:target-current`), sorted. Re-chosen after every layout.
     target_current: Vec<NodeId>,
-    computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
+    /// FxHash: keyed by internal node ids, private to the document.
+    computed_style_cache: RefCell<w3cos_std::fxhash::FxHashMap<NodeId, CachedComputedStyle>>,
     /// `computed_style_for` results keyed by (style clock, stylesheet
     /// generation, style-write epoch). Any style-affecting mutation moves one
     /// of them, so within an unchanged document the ancestor chain is
@@ -1505,7 +1506,7 @@ impl Document {
             focused_node: None,
             target_current: Vec::new(),
             focus_visible: false,
-            computed_style_cache: RefCell::new(HashMap::new()),
+            computed_style_cache: RefCell::new(Default::default()),
             style_for_memo: RefCell::new(StyleForMemo::default()),
             matched_properties_cache: RefCell::new(MatchedPropertiesCache::default()),
             shared_style_intern: RefCell::new(Vec::new()),
@@ -14698,7 +14699,8 @@ impl Document {
     /// `background` strings. The first write copies the UA declaration; later
     /// identical records can reuse one immutable `Arc` until a node mutates.
     pub fn intern_shared_inline_styles(&mut self) {
-        let mut pool: HashMap<u64, Vec<Arc<CSSStyleDeclaration>>> = HashMap::new();
+        let mut pool: w3cos_std::fxhash::FxHashMap<u64, Vec<Arc<CSSStyleDeclaration>>> =
+            Default::default();
         for slot in &mut self.styles {
             let style = slot.as_ref();
             if style.inline_declarations.is_empty() || style.shadow.is_some() {
