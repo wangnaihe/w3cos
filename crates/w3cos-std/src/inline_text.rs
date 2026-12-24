@@ -132,11 +132,27 @@ pub fn append_cssom_box_owner(style: &mut Style, owner: u32) {
 /// Anonymous text paints its decorating element's used properties; CSS
 /// element boxes still do not inherit these properties by default.
 pub fn copy_used_decoration(style: &mut Style, owner: &Style) {
-    style.set_text_decoration(owner.text_decoration());
+    // Every write to the inherited group goes through `Arc::make_mut`, which
+    // unshares it even when the value does not change. A text run usually
+    // already carries its parent's decoration, so only write what differs:
+    // otherwise each lowered text node would hold its own copy of an
+    // inherited group (and custom-property map) equal to its siblings',
+    // and later style sharing would compare them deeply.
+    let decoration = owner.text_decoration();
+    if style.text_decoration() != decoration {
+        style.set_text_decoration(decoration);
+    }
+    let current = style
+        .custom_properties()
+        .as_ref()
+        .and_then(|p| p.get(DECORATION_COLOR));
     let value = owner
         .custom_properties()
         .as_ref()
         .and_then(|p| p.get(DECORATION_COLOR));
+    if current == value {
+        return;
+    }
     if let Some(value) = value {
         style
             .custom_properties_mut()
@@ -565,6 +581,100 @@ mod tests {
         assert!(fragment_ends(text, &style).is_none());
         set_cssom_owner_ranges(&mut style, text, &[(9, 6, 11)]);
         assert_eq!(cssom_owner_ranges(text, &style), vec![(9, 6, 11)]);
+    }
+
+    #[test]
+    fn unchanged_used_decoration_keeps_the_shared_inherited_group() {
+        use std::sync::Arc;
+        let mut owner = Style::default();
+        owner.set_text_decoration(crate::style::TextDecoration::Underline);
+        owner.set_custom_properties(Some(crate::style::CustomProperties::from_iter([(
+            "--theme".to_string(),
+            "dark".to_string(),
+        )])));
+        // A text node starts from its parent's computed style, so it shares
+        // the parent's inherited group and custom-property map.
+        let mut text = owner.clone();
+        assert!(Arc::ptr_eq(&text.inherited, &owner.inherited));
+        copy_used_decoration(&mut text, &owner);
+        assert!(
+            Arc::ptr_eq(&text.inherited, &owner.inherited),
+            "a no-op decoration copy must not unshare the inherited group"
+        );
+        assert_eq!(text, owner);
+
+        // Copying the same decoration onto a separately built but equal
+        // style leaves its groups untouched as well.
+        let mut separate = owner.clone();
+        separate.inherited = Arc::new((*owner.inherited).clone());
+        let separate_inherited = Arc::clone(&separate.inherited);
+        copy_used_decoration(&mut separate, &owner);
+        assert!(Arc::ptr_eq(&separate.inherited, &separate_inherited));
+        assert_eq!(separate, owner);
+
+        // Idempotent: copying twice changes nothing.
+        copy_used_decoration(&mut text, &owner);
+        assert!(Arc::ptr_eq(&text.inherited, &owner.inherited));
+    }
+
+    #[test]
+    fn changed_used_decoration_is_copied_without_touching_the_owner() {
+        use std::sync::Arc;
+        let mut owner = Style::default();
+        owner.set_text_decoration(crate::style::TextDecoration::Underline);
+        owner.set_custom_properties(Some(crate::style::CustomProperties::from_iter([
+            (DECORATION_COLOR.into(), "rgb(1, 2, 3)".into()),
+            ("--theme".to_string(), "dark".to_string()),
+        ])));
+        let owner_before = owner.clone();
+
+        // Different decoration and decoration color: both are copied, and
+        // the owner keeps its own group.
+        let mut text = Style::default();
+        copy_used_decoration(&mut text, &owner);
+        assert_eq!(
+            text.text_decoration(),
+            crate::style::TextDecoration::Underline
+        );
+        assert_eq!(
+            text.custom_properties()
+                .as_ref()
+                .unwrap()
+                .get(DECORATION_COLOR),
+            Some("rgb(1, 2, 3)")
+        );
+        assert_eq!(owner, owner_before);
+
+        // Same decoration, but the text carries a stale decoration color the
+        // owner does not have: only that marker is removed.
+        let mut plain_owner = Style::default();
+        plain_owner.set_custom_properties(Some(crate::style::CustomProperties::from_iter([(
+            "--theme".to_string(),
+            "dark".to_string(),
+        )])));
+        let mut stale = plain_owner.clone();
+        stale
+            .custom_properties_mut()
+            .as_mut()
+            .unwrap()
+            .insert(DECORATION_COLOR.into(), "red".into());
+        copy_used_decoration(&mut stale, &plain_owner);
+        assert_eq!(stale.custom_properties(), plain_owner.custom_properties());
+        assert!(!Arc::ptr_eq(&stale.inherited, &plain_owner.inherited));
+
+        // Same decoration color, different decoration line.
+        let mut line_only = owner.clone();
+        line_only.set_text_decoration(crate::style::TextDecoration::None);
+        copy_used_decoration(&mut line_only, &owner);
+        assert_eq!(line_only, owner);
+
+        // Owner without custom properties at all, text without either.
+        let bare_owner = Style::default();
+        let mut bare = Style::default();
+        let bare_inherited = Arc::clone(&bare.inherited);
+        copy_used_decoration(&mut bare, &bare_owner);
+        assert!(Arc::ptr_eq(&bare.inherited, &bare_inherited));
+        assert_eq!(bare, bare_owner);
     }
 
     #[test]
