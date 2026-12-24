@@ -444,13 +444,14 @@ impl IntegrityLevel {
 /// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
 /// `HeapAllocation::aux` bit: the object has private brands in
 /// [`SIDE_PRIVATE_BRANDS`] instead of a `Box<RareObjectData>`.
-const AUX_SIDE_BRANDS: u8 = 2;
+const AUX_SIDE_BRANDS: u8 = 1 << 2;
 /// `HeapAllocation::aux` bit: the object owns a [`crate::promise`] state in
 /// `PROMISE_OWNER` keyed by its address.
-const AUX_PROMISE_STATE: u8 = 4;
-/// `HeapAllocation::aux` bits 3..=4: [`IntegrityLevel`] stored inline so
+const AUX_PROMISE_STATE: u8 = 1 << 3;
+/// `HeapAllocation::aux` bits 4..=5: [`IntegrityLevel`] stored inline so
 /// `Object.freeze` / `seal` / `preventExtensions` allocate no `RareObjectData`.
-const AUX_INTEGRITY_SHIFT: u8 = 3;
+/// Bits 0 and 1 hold the getter and bigint-value flags.
+const AUX_INTEGRITY_SHIFT: u8 = 4;
 const AUX_INTEGRITY_MASK: u8 = 0b11 << AUX_INTEGRITY_SHIFT;
 
 const _: () = assert!(std::mem::size_of::<RareObjectData>() == 24);
@@ -556,6 +557,7 @@ impl Drop for JsObject {
     }
 }
 const AUX_HAS_GETTER: u8 = 1;
+const AUX_HAS_BIGINT: u8 = 1 << 1;
 
 /// A JavaScript-like dynamic object with string-keyed properties,
 /// prototype chain, and optional Proxy handler for trap interception.
@@ -599,6 +601,44 @@ impl JsObject {
         } else {
             aux & !AUX_HAS_GETTER
         });
+    }
+
+    #[inline]
+    pub(crate) fn has_bigint_value(&self) -> bool {
+        self.heap_allocation.aux() & AUX_HAS_BIGINT != 0
+    }
+
+    #[inline]
+    fn set_has_bigint_value(&self, value: bool) {
+        if value {
+            crate::bigint::note_bigint_created();
+        }
+        let aux = self.heap_allocation.aux();
+        self.heap_allocation.set_aux(if value {
+            aux | AUX_HAS_BIGINT
+        } else {
+            aux & !AUX_HAS_BIGINT
+        });
+    }
+
+    fn init_aux_flags(&self) {
+        let mut has_getter = false;
+        let mut has_bigint = false;
+        let _ = self.properties.any_key(|key| {
+            let s: &str = key.as_ref();
+            if s.starts_with("__w3cos_getter_") {
+                has_getter = true;
+            } else if s == crate::bigint::VALUE {
+                has_bigint = true;
+            }
+            has_getter && has_bigint
+        });
+        if has_getter {
+            self.set_has_getter_properties(true);
+        }
+        if has_bigint {
+            self.set_has_bigint_value(true);
+        }
     }
 
     pub fn new() -> Self {
@@ -646,7 +686,6 @@ impl JsObject {
 
     fn from_interned_map(properties: HashMap<JsString, Value>) -> Self {
         let properties = PropertyMap::from_interned_hashmap(properties);
-        let has_getter_properties = properties.any_key(|key| key.starts_with("__w3cos_getter_"));
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let object = Self {
             properties,
@@ -654,7 +693,7 @@ impl JsObject {
             rare: None,
             heap_allocation,
         };
-        object.set_has_getter_properties(has_getter_properties);
+        object.init_aux_flags();
         object.refresh_heap_accounting();
         object
     }
@@ -666,7 +705,6 @@ impl JsObject {
             .map(|(key, value)| (JsString::intern(&key), value))
             .collect();
         let properties = PropertyMap::from_interned_hashmap(properties);
-        let has_getter_properties = properties.any_key(|key| key.starts_with("__w3cos_getter_"));
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let object = Self {
             properties,
@@ -677,7 +715,7 @@ impl JsObject {
             }))),
             heap_allocation,
         };
-        object.set_has_getter_properties(has_getter_properties);
+        object.init_aux_flags();
         object.refresh_heap_accounting();
         object
     }
@@ -707,7 +745,6 @@ impl JsObject {
             .map(|(key, value)| (JsString::intern(&key), value))
             .collect();
         let properties = PropertyMap::from_interned_hashmap(properties);
-        let has_getter_properties = properties.any_key(|key| key.starts_with("__w3cos_getter_"));
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let object = Self {
             properties,
@@ -718,7 +755,7 @@ impl JsObject {
             }))),
             heap_allocation,
         };
-        object.set_has_getter_properties(has_getter_properties);
+        object.init_aux_flags();
         object.refresh_heap_accounting();
         object
     }
@@ -791,7 +828,7 @@ impl JsObject {
     }
 
     /// Raise (never lower) the recorded integrity level. Stored inline in
-    /// `HeapAllocation::aux` bits 3..=4 so `Object.freeze` / `seal` /
+    /// `HeapAllocation::aux` bits 4..=5 so `Object.freeze` / `seal` /
     /// `preventExtensions` need no `RareObjectData` allocation.
     pub(crate) fn raise_integrity(&mut self, level: IntegrityLevel) {
         if level > self.integrity() {
@@ -934,6 +971,8 @@ impl JsObject {
     pub fn set_direct(&mut self, key: &str, value: Value) {
         if key.starts_with("__w3cos_getter_") {
             self.set_has_getter_properties(true);
+        } else if key == crate::bigint::VALUE {
+            self.set_has_bigint_value(true);
         }
         if self.properties.insert_str(key, value).is_none() {
             self.refresh_heap_accounting();
@@ -989,6 +1028,9 @@ impl JsObject {
         self.properties = template.properties.clone();
         if template.has_getter_properties() {
             self.set_has_getter_properties(true);
+        }
+        if template.has_bigint_value() {
+            self.set_has_bigint_value(true);
         }
         self.refresh_heap_accounting();
         true
@@ -1074,6 +1116,8 @@ impl JsObject {
                 .properties
                 .any_key(|key| key.starts_with("__w3cos_getter_"));
             self.set_has_getter_properties(has_getter);
+        } else if removed && key == crate::bigint::VALUE {
+            self.set_has_bigint_value(false);
         }
         if removed {
             self.refresh_heap_accounting();
@@ -1177,6 +1221,9 @@ impl JsObject {
         if let Some(desc) = descriptor.as_object() {
             let desc = desc.borrow();
             if let Some(val) = desc.properties.get("value") {
+                if key == crate::bigint::VALUE {
+                    self.set_has_bigint_value(true);
+                }
                 self.properties.insert(JsString::intern(key), val);
                 self.properties.remove(&format!("__w3cos_getter_{key}"));
                 self.properties.remove(&format!("__w3cos_setter_{key}"));
@@ -1372,6 +1419,9 @@ impl JsObject {
         };
         clone.set_has_getter_properties(self.has_getter_properties());
         clone.raise_integrity(self.integrity());
+        if self.has_bigint_value() {
+            clone.set_has_bigint_value(true);
+        }
         clone.refresh_heap_accounting();
         Value::Object(Rc::new(RefCell::new(clone)))
     }

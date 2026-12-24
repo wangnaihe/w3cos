@@ -33,20 +33,40 @@ pub(crate) fn authored_line_styles(
     style: &Style,
     lines: &[String],
 ) -> Option<Vec<Style>> {
+    // One line and no fragment-end or CSSOM-owner stamp: the line's ends
+    // are just its length and it has no owner ranges, which reads the same as
+    // `style` (`line_metadata_reads_unchanged`), so the answer is `None`
+    // whether or not the line is found below.
+    if lines.len() == 1
+        && style.custom_properties().as_ref().is_none_or(|properties| {
+            properties
+                .get(w3cos_std::inline_text::FRAGMENT_ENDS)
+                .is_none()
+                && properties
+                    .get(w3cos_std::inline_text::CSSOM_OWNER_RANGES)
+                    .is_none()
+        })
+    {
+        return None;
+    }
+    authored_line_styles_full(text, style, lines)
+}
+
+fn authored_line_styles_full(text: &str, style: &Style, lines: &[String]) -> Option<Vec<Style>> {
     let ends =
         w3cos_std::inline_text::fragment_ends(text, style).unwrap_or_else(|| vec![text.len()]);
-    let normalized = prepare_text_for_white_space(text, style.white_space);
+    let normalized = prepare_text_for_white_space(text, style.white_space());
     let ends = ends
         .into_iter()
-        .map(|end| prepare_text_for_white_space(&text[..end], style.white_space).len())
+        .map(|end| prepare_text_for_white_space(&text[..end], style.white_space()).len())
         .collect::<Vec<_>>();
     let owner_ranges = w3cos_std::inline_text::cssom_owner_ranges(text, style)
         .into_iter()
         .map(|(owner, start, end)| {
             (
                 owner,
-                prepare_text_for_white_space(&text[..start], style.white_space).len(),
-                prepare_text_for_white_space(&text[..end], style.white_space).len(),
+                prepare_text_for_white_space(&text[..start], style.white_space()).len(),
+                prepare_text_for_white_space(&text[..end], style.white_space()).len(),
             )
         })
         .collect::<Vec<_>>();
@@ -62,20 +82,30 @@ pub(crate) fn authored_line_styles(
             .map(|offset| offset - start)
             .chain(std::iter::once(line.len()))
             .collect::<Vec<_>>();
-        let mut line_style = style.clone();
-        w3cos_std::inline_text::set_fragment_ends(&mut line_style, line, &local_ends);
         let local_owner_ranges = owner_ranges
             .iter()
             .filter_map(|(owner, owner_start, owner_end)| {
-                // Owners that end before (or start after) this line clip to
-                // an empty range. `bool::then_some` evaluates its tuple
-                // eagerly, so the line-relative offsets must only be computed
-                // once the clipped range is known to be non-empty.
                 let local_start = (*owner_start).max(start);
                 let local_end = (*owner_end).min(end);
+                // Disjoint owners can precede this line. Do not subtract
+                // the line start until the intersection is known nonempty.
                 (local_start < local_end).then(|| (*owner, local_start - start, local_end - start))
             })
             .collect::<Vec<_>>();
+        if lines.len() == 1
+            && w3cos_std::inline_text::line_metadata_reads_unchanged(
+                style,
+                line,
+                &local_ends,
+                &local_owner_ranges,
+            )
+        {
+            // The one line's style would read the same as `style`, which
+            // callers fall back to; skip the clone.
+            return None;
+        }
+        let mut line_style = style.clone();
+        w3cos_std::inline_text::set_fragment_ends(&mut line_style, line, &local_ends);
         w3cos_std::inline_text::set_cssom_owner_ranges(&mut line_style, line, &local_owner_ranges);
         result.push(line_style);
         cursor = end;
@@ -114,10 +144,11 @@ pub(crate) fn inline_text_continuation_box(
     }
     let padding = style.padding_lengths();
     let margin = style.margin_lengths();
-    match style.direction {
+    match style.direction() {
         w3cos_std::style::TextDirection::Ltr => {
-            let start =
-                padding.left + margin.left + style.border_left_width.unwrap_or(style.border_width);
+            let start = padding.left
+                + margin.left
+                + style.border_left_width().unwrap_or(style.border_width());
             crate::layout::LayoutRect {
                 x: content.x - start,
                 width: content.width + start,
@@ -127,7 +158,7 @@ pub(crate) fn inline_text_continuation_box(
         w3cos_std::style::TextDirection::Rtl => {
             let start = padding.right
                 + margin.right
-                + style.border_right_width.unwrap_or(style.border_width);
+                + style.border_right_width().unwrap_or(style.border_width());
             crate::layout::LayoutRect {
                 width: content.width + start,
                 ..content
@@ -139,17 +170,17 @@ pub(crate) fn inline_text_continuation_box(
 /// Slice an inline decoration around a shaped line's advance box. Horizontal
 /// edges occur only at the logical first/last fragment; margins never paint.
 pub(crate) fn inline_fragment_border_widths(style: &Style, first: bool, last: bool) -> [f32; 4] {
-    let rtl = style.direction == w3cos_std::style::TextDirection::Rtl;
+    let rtl = style.direction() == w3cos_std::style::TextDirection::Rtl;
     [
-        style.border_top_width.unwrap_or(style.border_width),
+        style.border_top_width().unwrap_or(style.border_width()),
         if (last && !rtl) || (first && rtl) {
-            style.border_right_width.unwrap_or(style.border_width)
+            style.border_right_width().unwrap_or(style.border_width())
         } else {
             0.0
         },
-        style.border_bottom_width.unwrap_or(style.border_width),
+        style.border_bottom_width().unwrap_or(style.border_width()),
         if (first && !rtl) || (last && rtl) {
-            style.border_left_width.unwrap_or(style.border_width)
+            style.border_left_width().unwrap_or(style.border_width())
         } else {
             0.0
         },
@@ -166,19 +197,19 @@ pub(crate) fn inline_fragment_background_box(
     last: bool,
 ) -> crate::layout::LayoutRect {
     let padding = style.padding_lengths();
-    let rtl = style.direction == w3cos_std::style::TextDirection::Rtl;
+    let rtl = style.direction() == w3cos_std::style::TextDirection::Rtl;
     let left = if (first && !rtl) || (last && rtl) {
-        padding.left + style.border_left_width.unwrap_or(style.border_width)
+        padding.left + style.border_left_width().unwrap_or(style.border_width())
     } else {
         0.0
     };
     let right = if (last && !rtl) || (first && rtl) {
-        padding.right + style.border_right_width.unwrap_or(style.border_width)
+        padding.right + style.border_right_width().unwrap_or(style.border_width())
     } else {
         0.0
     };
-    let top = padding.top + style.border_top_width.unwrap_or(style.border_width);
-    let bottom = padding.bottom + style.border_bottom_width.unwrap_or(style.border_width);
+    let top = padding.top + style.border_top_width().unwrap_or(style.border_width());
+    let bottom = padding.bottom + style.border_bottom_width().unwrap_or(style.border_width());
     crate::layout::LayoutRect {
         x: line.x - left,
         y: line.y - top,
@@ -514,24 +545,6 @@ fn merge_orphan_punctuation_lines(lines: &mut Vec<String>) {
     }
 }
 
-/// Byte index of the last ASCII space in `current` when overflowing `next`
-/// would otherwise split a Latin-style word. Returns `None` when the break
-/// falls on whitespace or CJK (already a break opportunity) or the line holds a
-/// single unbroken word, which keeps the character-level fallback.
-fn word_break_split(current: &str, next: char) -> Option<usize> {
-    let last = current.chars().last()?;
-    if next.is_whitespace()
-        || last.is_whitespace()
-        || is_cjk_line_break_character(next)
-        || is_cjk_line_break_character(last)
-    {
-        return None;
-    }
-    let split = current.rfind(' ')?;
-    (split + 1 < current.len() && current[..split].chars().any(|c| !c.is_whitespace()))
-        .then_some(split)
-}
-
 fn collapses_wrap_space(white_space: WhiteSpace) -> bool {
     matches!(white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
 }
@@ -620,17 +633,6 @@ where
                 flush(&mut lines, &mut current, &mut current_w);
                 current.push(last);
                 current_w = char_width(last);
-            } else if let Some(split) = word_break_split(&current, ch) {
-                // Wrapping mid-word is only a last resort: move the partial
-                // word to the next line when an earlier space allows it.
-                let remainder = current[split + 1..].to_string();
-                current.truncate(split);
-                while current.ends_with(' ') {
-                    current.pop();
-                }
-                flush(&mut lines, &mut current, &mut current_w);
-                current_w = remainder.chars().map(&mut char_width).sum();
-                current = remainder;
             } else {
                 flush(&mut lines, &mut current, &mut current_w);
             }
@@ -717,13 +719,211 @@ fn wrap_greedy_with_line_width(
     max_defer_lines: usize,
     preserve_spaces: bool,
     mode: crate::line_break::BreakMode,
+    line_width: impl FnMut(usize) -> f32,
+    run_width: impl FnMut(&str) -> f32,
+) -> Vec<String> {
+    wrap_greedy_with_line_width_estimated(
+        text,
+        max_defer_lines,
+        preserve_spaces,
+        mode,
+        line_width,
+        run_width,
+        None,
+    )
+}
+
+/// Cluster advances of a whole paragraph, shaped once, and the largest
+/// difference between a line measured from them and the same line shaped
+/// on its own (the contextual shaping lost at the two cut points).
+pub(crate) struct ParagraphWidths {
+    /// UTF-8 start of each cluster of the prepared text, ascending.
+    starts: Vec<usize>,
+    /// `before[i]` is the summed advance of clusters `0..i`.
+    before: Vec<f32>,
+    len: usize,
+    margin: f32,
+    /// `W3COS_PARAGRAPH_INDEX`: `by_byte[b]` is the number of clusters
+    /// starting before byte `b` (`0..=len`), so the per-character checks of
+    /// the line breaker read offsets without a search (Blink's ShapeResult
+    /// keeps per-character data indexed by offset).
+    by_byte: Option<Vec<u32>>,
+}
+
+/// `W3COS_PARAGRAPH_INDEX=1|verify` (default off): see
+/// [`ParagraphWidths::by_byte`]. `verify` also searches and compares.
+fn paragraph_index_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = PARAGRAPH_INDEX_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_PARAGRAPH_INDEX").as_deref() {
+        Ok("1") => 1,
+        Ok("verify") => 2,
+        _ => 0,
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARAGRAPH_INDEX_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static PARAGRAPH_INDEX_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl ParagraphWidths {
+    pub(crate) fn new(clusters: &[(usize, f32)], len: usize, margin: f32) -> Option<Self> {
+        if clusters.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || clusters.last().is_some_and(|last| last.0 >= len)
+            || !margin.is_finite()
+        {
+            return None;
+        }
+        let mut before = Vec::with_capacity(clusters.len() + 1);
+        let mut sum = 0.0f32;
+        before.push(0.0);
+        for (_, advance) in clusters {
+            if !advance.is_finite() {
+                return None;
+            }
+            sum += advance;
+            before.push(sum);
+        }
+        let starts: Vec<usize> = clusters.iter().map(|(start, _)| *start).collect();
+        let by_byte = (paragraph_index_mode() != 0).then(|| {
+            let mut by_byte = Vec::with_capacity(len + 1);
+            let mut count = 0usize;
+            for byte in 0..=len {
+                while count < starts.len() && starts[count] < byte {
+                    count += 1;
+                }
+                by_byte.push(count as u32);
+            }
+            by_byte
+        });
+        Some(Self {
+            starts,
+            before,
+            len,
+            margin,
+            by_byte,
+        })
+    }
+
+    /// Number of clusters starting before `byte`.
+    fn clusters_before(&self, byte: usize) -> usize {
+        let searched = || self.starts.partition_point(|&start| start < byte);
+        match self.by_byte.as_ref().and_then(|by_byte| by_byte.get(byte)) {
+            Some(&count) => {
+                let count = count as usize;
+                if paragraph_index_mode() == 2 {
+                    w3cos_dom::verify_hit!("W3COS_PARAGRAPH_INDEX");
+                    if count != searched() {
+                        PARAGRAPH_INDEX_MISMATCHES.with(|n| n.set(n.get() + 1));
+                        eprintln!("[paragraph-index-verify] mismatch at byte {byte}");
+                        return searched();
+                    }
+                }
+                count
+            }
+            None => searched(),
+        }
+    }
+
+    /// Advance of the clusters starting before `byte`.
+    fn advance_before(&self, byte: usize) -> f32 {
+        self.before[self.clusters_before(byte)]
+    }
+
+    /// A cut that does not split a cluster (Blink reuses a ShapeResult only
+    /// at safe-to-break offsets; a partial cluster such as half an emoji ZWJ
+    /// sequence shapes to different glyphs on its own).
+    fn is_cluster_boundary(&self, byte: usize) -> bool {
+        if byte == self.len {
+            return true;
+        }
+        if self.by_byte.is_some() && byte < self.len {
+            let index = self.clusters_before(byte);
+            return self.starts.get(index) == Some(&byte);
+        }
+        self.starts.binary_search(&byte).is_ok()
+    }
+
+    /// Whether `text[start..end]` certainly fits `available`: both cuts are
+    /// cluster boundaries and its paragraph advance stays a whole margin
+    /// short of it.
+    fn certainly_fits(&self, start: usize, end: usize, available: f32) -> bool {
+        self.is_cluster_boundary(start)
+            && self.is_cluster_boundary(end)
+            && self.advance_before(end) - self.advance_before(start) + self.margin < available
+    }
+
+    /// Whether the whole paragraph certainly overflows `available`: its
+    /// advance exceeds it by more than a whole margin.
+    fn certainly_overflows(&self, available: f32) -> bool {
+        self.advance_before(self.len) - self.margin > available
+    }
+}
+
+/// `W3COS_WRAP_FIT_ESTIMATE=1|verify` (default off): the one-line check
+/// before greedy wrapping reads the paragraph's single shaping (Blink's
+/// line breaker takes the whole paragraph's ShapeResult width) and shapes
+/// the whole text on its own only when that lands within a margin of the
+/// available width. `verify` also shapes it and reports a differing answer.
+pub(crate) fn wrap_fit_estimate_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = WRAP_FIT_ESTIMATE_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_WRAP_FIT_ESTIMATE").as_deref() {
+            Ok("1") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRAP_FIT_ESTIMATE_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+thread_local! {
+    pub(crate) static WRAP_FIT_ESTIMATE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    pub(crate) static WRAP_FIT_ESTIMATE_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+fn wrap_estimate_verify() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("W3COS_WRAP_ESTIMATE_VERIFY").is_some_and(|v| v != "0"))
+}
+
+/// Greedy wrapping that measures a candidate line on its own only when its
+/// advance in the paragraph's single shaping (`estimate`, Blink's
+/// ShapingLineBreaker reading line widths from the paragraph ShapeResult)
+/// comes within a margin of the available width. Lines far from the edge
+/// fit whatever the cut points' contextual shaping does, so skipping their
+/// exact measurement keeps every break where it was.
+fn wrap_greedy_with_line_width_estimated(
+    text: &str,
+    max_defer_lines: usize,
+    preserve_spaces: bool,
+    mode: crate::line_break::BreakMode,
     mut line_width: impl FnMut(usize) -> f32,
     mut run_width: impl FnMut(&str) -> f32,
+    mut estimate: Option<&mut dyn FnMut(&str) -> Option<ParagraphWidths>>,
 ) -> Vec<String> {
     // Shaping prefixes is not monotonic: a trailing directional control can
     // change neutral resolution and reduce the complete run's advance. Never
     // invent a soft break when that complete run fits the first available band.
     // Mandatory breaks still take the ordinary line-by-line path below.
+    // Shaped on the first overflow check, like the opportunities.
+    let mut paragraph: Option<Option<ParagraphWidths>> = None;
     if !text.is_empty()
         && !text
             .chars()
@@ -731,7 +931,45 @@ fn wrap_greedy_with_line_width(
     {
         let available_width = line_width(0).max(1.0);
         let fitting_roundoff = available_width * f32::EPSILON * 4.0;
-        if run_width(text) <= available_width + fitting_roundoff {
+        let limit = available_width + fitting_roundoff;
+        let fit_mode = wrap_fit_estimate_mode();
+        // `Some(fits)` when the paragraph shaping decides it.
+        let estimated = match (fit_mode, estimate.as_mut()) {
+            (0, _) | (_, None) => None,
+            (_, Some(estimate)) => paragraph
+                .get_or_insert_with(|| estimate(text))
+                .as_ref()
+                .and_then(|widths| {
+                    if widths.certainly_fits(0, text.len(), limit) {
+                        Some(true)
+                    } else if widths.certainly_overflows(limit) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }),
+        };
+        let fits = match estimated {
+            Some(fits) if fit_mode == 1 => {
+                WRAP_FIT_ESTIMATE_HITS.with(|n| n.set(n.get() + 1));
+                fits
+            }
+            Some(fits) => {
+                WRAP_FIT_ESTIMATE_HITS.with(|n| n.set(n.get() + 1));
+                w3cos_dom::verify_hit!("W3COS_WRAP_FIT_ESTIMATE");
+                let exact = run_width(text) <= limit;
+                if exact != fits {
+                    WRAP_FIT_ESTIMATE_MISMATCHES.with(|n| n.set(n.get() + 1));
+                    eprintln!(
+                        "[wrap-fit-estimate-verify] mismatch: estimate {fits} exact {exact} for {} bytes",
+                        text.len()
+                    );
+                }
+                exact
+            }
+            None => run_width(text) <= limit,
+        };
+        if fits {
             return vec![text.to_string()];
         }
     }
@@ -772,7 +1010,30 @@ fn wrap_greedy_with_line_width(
         // ulps; do not turn that numerical loss into a CSS soft break. This is
         // far below a 1/64px LayoutUnit, so genuinely narrower lines still wrap.
         let fitting_roundoff = available_width.max(1.0) * f32::EPSILON * 4.0;
-        if current.chars().count() > 1 && run_width(&current) > available_width + fitting_roundoff {
+        let certainly_fits = estimate.as_mut().is_some_and(|estimate| {
+            paragraph
+                .get_or_insert_with(|| estimate(text))
+                .as_ref()
+                .is_some_and(|widths| {
+                    widths.certainly_fits(
+                        current_start,
+                        position + ch.len_utf8(),
+                        available_width + fitting_roundoff,
+                    )
+                })
+        });
+        if certainly_fits && wrap_estimate_verify() {
+            let exact = run_width(&current);
+            if exact > available_width + fitting_roundoff {
+                eprintln!(
+                    "[wrap-estimate-verify] {current:?} exact {exact} > available {available_width}"
+                );
+            }
+        }
+        if !certainly_fits
+            && current.chars().count() > 1
+            && run_width(&current) > available_width + fitting_roundoff
+        {
             if mode.hang_last_punctuation
                 && position + ch.len_utf8() == text.len()
                 && crate::line_break::is_hangable_last(ch)
@@ -934,47 +1195,74 @@ thread_local! {
 }
 
 pub fn char_advance(ch: char, font_size: f32, font: &fontdue::Font) -> f32 {
+    ASCII_ADVANCE.with(|slot| char_advance_cached(ch, font_size, font, &mut slot.borrow_mut()))
+}
+
+type AsciiAdvanceCache = (Option<GlyphMetricKey>, [f32; 128]);
+
+/// [`char_advance`] against an already borrowed ASCII cache.
+///
+/// A positive slot under the *primary* font's key was stored only after that
+/// font itself was found to contain the glyph (the store uses the effective
+/// font's key, and a fallback font never shares the primary key unless it has
+/// the same content and settings, hence the same coverage). So an ASCII hit
+/// here returns exactly what the full path below would compute, without the
+/// coverage lookups or fallback resolution.
+#[inline]
+fn char_advance_cached(
+    ch: char,
+    font_size: f32,
+    font: &fontdue::Font,
+    cache: &mut AsciiAdvanceCache,
+) -> f32 {
     if is_non_rendering_format_character(ch) {
         return 0.0;
     }
-    let ch = font_glyph_character(ch);
-    let fallback = if font.chars().contains_key(&ch) {
+    let glyph = font_glyph_character(ch);
+    let mut primary_key = None;
+    if (glyph as u32) < 128 {
+        let key = GlyphMetricKey::new(font, font_size);
+        if cache.0 == Some(key) {
+            let advance = cache.1[glyph as usize];
+            if advance > 0.0 {
+                return advance;
+            }
+        }
+        primary_key = Some(key);
+    }
+    let fallback = if font.chars().contains_key(&glyph) {
         None
     } else {
-        crate::font_face::parsed_fallback(ch)
+        crate::font_face::parsed_fallback(glyph)
     };
     let font = fallback.as_deref().unwrap_or(font);
-    if !font.chars().contains_key(&ch) {
-        return estimated_char_width(ch, font_size);
+    if !font.chars().contains_key(&glyph) {
+        return estimated_char_width(glyph, font_size);
     }
-    let ascii = (ch as u32) < 128;
-    let key = GlyphMetricKey::new(font, font_size);
-    if ascii {
-        let cached = ASCII_ADVANCE.with(|slot| {
-            let slot = slot.borrow();
-            (slot.0 == Some(key))
-                .then(|| slot.1[ch as usize])
-                .filter(|advance| *advance > 0.0)
-        });
-        if let Some(advance) = cached {
+    let ascii = (glyph as u32) < 128;
+    let key = if fallback.is_none() {
+        primary_key.unwrap_or_else(|| GlyphMetricKey::new(font, font_size))
+    } else {
+        GlyphMetricKey::new(font, font_size)
+    };
+    if ascii && fallback.is_some() && cache.0 == Some(key) {
+        let advance = cache.1[glyph as usize];
+        if advance > 0.0 {
             return advance;
         }
     }
-    let advance = font.metrics(ch, font_size).advance_width;
+    let advance = font.metrics(glyph, font_size).advance_width;
     let advance = if advance > 0.0 {
         advance
     } else {
-        estimated_char_width(ch, font_size)
+        estimated_char_width(glyph, font_size)
     };
-    let advance = snapped_glyph_advance(ch, advance, font_size);
+    let advance = snapped_glyph_advance(glyph, advance, font_size);
     if ascii && advance > 0.0 {
-        ASCII_ADVANCE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.0 != Some(key) {
-                *slot = (Some(key), [0.0; 128]);
-            }
-            slot.1[ch as usize] = advance;
-        });
+        if cache.0 != Some(key) {
+            *cache = (Some(key), [0.0; 128]);
+        }
+        cache.1[glyph as usize] = advance;
     }
     advance
 }
@@ -1065,21 +1353,28 @@ pub(crate) fn font_render_text_for_style_with_boundaries<'a>(
     style: &w3cos_std::style::Style,
 ) -> (Cow<'a, str>, Vec<usize>) {
     let language = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get("--w3cos-internal-text-language"));
-    let continues_word = style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-text-transform-continues-word")
-            .is_some_and(|value| value == "1")
-    });
+    let continues_word = style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-text-transform-continues-word")
+                .is_some_and(|value| value == "1")
+        });
     let transformed =
-        w3cos_std::style::transformed_text(text, style.text_transform, language, continues_word);
-    if style.custom_properties.as_ref().is_some_and(|properties| {
-        properties
-            .get("--w3cos-internal-bidi-visual-order")
-            .is_some_and(|value| value == "1")
-    }) {
+        w3cos_std::style::transformed_text(text, style.text_transform(), language, continues_word);
+    if style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties
+                .get("--w3cos-internal-bidi-visual-order")
+                .is_some_and(|value| value == "1")
+        })
+    {
         if transformed
             .chars()
             .any(|character| font_glyph_character(character) != character)
@@ -1092,9 +1387,9 @@ pub(crate) fn font_render_text_for_style_with_boundaries<'a>(
         return (transformed, Vec::new());
     }
     match transformed {
-        Cow::Borrowed(text) => font_render_text_with_boundaries(text, style.direction),
+        Cow::Borrowed(text) => font_render_text_with_boundaries(text, style.direction()),
         Cow::Owned(text) => {
-            let (rendered, boundaries) = font_render_text_with_boundaries(&text, style.direction);
+            let (rendered, boundaries) = font_render_text_with_boundaries(&text, style.direction());
             (Cow::Owned(rendered.into_owned()), boundaries)
         }
     }
@@ -1149,7 +1444,7 @@ pub fn wrapped_block_height_estimate(content: &str, width: f32, style: &Style) -
         inner_w,
         style.font_size,
         style.line_height,
-        style.white_space,
+        style.white_space(),
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
@@ -1164,7 +1459,7 @@ pub fn text_intrinsic_size_estimate(content: &str, style: &Style, wrap_width: f3
         inner_w,
         style.font_size,
         style.line_height,
-        style.white_space,
+        style.white_space(),
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
@@ -1199,10 +1494,10 @@ fn text_intrinsic_size_font_slow(
 ) -> (f32, f32) {
     let inner_w =
         (wrap_width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space);
+    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
-    let h = if used_line_count == 1 && style.line_height_computed_px.is_none() {
+    let h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
         single_line_content_height(&lines[0], style.font_size, style.line_height, font)
     } else {
         used_line_count as f32 * line_h
@@ -1212,7 +1507,7 @@ fn text_intrinsic_size_font_slow(
         .map(|line| measure_text_width_font(line, style.font_size, font))
         .fold(0.0f32, f32::max);
     let mut width = max_line_w + style.padding_lengths().left + style.padding_lengths().right;
-    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width {
+    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width() {
         width = width.max(min_width);
     }
     (
@@ -1240,10 +1535,10 @@ fn wrapped_block_height_font_slow(
     font: &fontdue::Font,
 ) -> f32 {
     let inner_w = (width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space);
+    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
-    let block_h = if used_line_count == 1 && style.line_height_computed_px.is_none() {
+    let block_h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
         single_line_content_height(&lines[0], style.font_size, style.line_height, font)
     } else {
         // An authored length (`line-height: 20px`) is the line box. Ink may
@@ -1262,14 +1557,80 @@ pub fn single_line_vertical_metrics(
 ) -> (f32, f32) {
     let mut top = f32::MAX;
     let mut bottom = f32::MIN;
-    for character in text.chars() {
-        let Some((char_top, char_bottom)) = glyph_vertical_extent(character, font_size, font)
-        else {
-            continue;
-        };
-        top = top.min(char_top);
-        bottom = bottom.max(char_bottom);
-    }
+    // The font and size are fixed for the whole string, so borrow the ASCII
+    // vertical cache once and resolve its font key once per string.
+    ASCII_VERTICAL.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let mut checked = false;
+        // Resolves the cache key on the first ASCII glyph only, so strings
+        // without ASCII glyphs never touch the font key.
+        macro_rules! ensure_key {
+            () => {
+                if !checked {
+                    checked = true;
+                    let key = GlyphMetricKey::new(font, font_size);
+                    if slot.0 != Some(key) {
+                        slot.0 = Some(key);
+                        slot.1 = [(0, 0.0, 0.0); 128];
+                    }
+                }
+            };
+        }
+        let bytes = text.as_bytes();
+        if bytes.iter().all(u8::is_ascii) {
+            // ASCII has no non-rendering format characters and no
+            // `font_glyph_character` remapping, so bytes index the cache directly.
+            for &byte in bytes {
+                ensure_key!();
+                let entry = slot.1[byte as usize];
+                let extent = match entry.0 {
+                    1 => continue,
+                    2 => (entry.1, entry.2),
+                    _ => {
+                        let Some(extent) =
+                            uncached_glyph_vertical_extent(byte as char, font_size, font)
+                        else {
+                            slot.1[byte as usize] = (1, 0.0, 0.0);
+                            continue;
+                        };
+                        slot.1[byte as usize] = (2, extent.0, extent.1);
+                        extent
+                    }
+                };
+                top = top.min(extent.0);
+                bottom = bottom.max(extent.1);
+            }
+        } else {
+            for character in text.chars() {
+                if is_non_rendering_format_character(character) {
+                    continue;
+                }
+                let ch = font_glyph_character(character);
+                let extent = if (ch as u32) < 128 {
+                    ensure_key!();
+                    let entry = slot.1[ch as usize];
+                    match entry.0 {
+                        1 => continue,
+                        2 => Some((entry.1, entry.2)),
+                        _ => {
+                            let extent = uncached_glyph_vertical_extent(ch, font_size, font);
+                            slot.1[ch as usize] = match extent {
+                                None => (1, 0.0, 0.0),
+                                Some((top, bottom)) => (2, top, bottom),
+                            };
+                            extent
+                        }
+                    }
+                } else {
+                    uncached_glyph_vertical_extent(ch, font_size, font)
+                };
+                if let Some((char_top, char_bottom)) = extent {
+                    top = top.min(char_top);
+                    bottom = bottom.max(char_bottom);
+                }
+            }
+        }
+    });
     if top == f32::MAX {
         (-font_size, font_size * 0.2)
     } else {
@@ -1277,13 +1638,16 @@ pub fn single_line_vertical_metrics(
     }
 }
 
+type AsciiVerticalCache = (Option<GlyphMetricKey>, [(u8, f32, f32); 128]);
+
 thread_local! {
     /// Per-ASCII vertical extents for one font metric key. `tag` 0 is empty,
     /// 1 is a zero-ink glyph that does not contribute, 2 is a real extent.
-    static ASCII_VERTICAL: RefCell<(Option<GlyphMetricKey>, [(u8, f32, f32); 128])> =
+    static ASCII_VERTICAL: RefCell<AsciiVerticalCache> =
         const { RefCell::new((None, [(0, 0.0, 0.0); 128])) };
 }
 
+#[cfg(test)]
 fn glyph_vertical_extent(
     character: char,
     font_size: f32,
@@ -1295,39 +1659,28 @@ fn glyph_vertical_extent(
     let ch = font_glyph_character(character);
     if (ch as u32) < 128 {
         let key = GlyphMetricKey::new(font, font_size);
-        let cached = ASCII_VERTICAL.with(|slot| {
-            let slot = slot.borrow();
-            (slot.0 == Some(key)).then(|| slot.1[ch as usize])
-        });
-        if let Some(entry) = cached {
-            return match entry.0 {
+        return ASCII_VERTICAL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.0 != Some(key) {
+                slot.0 = Some(key);
+                slot.1 = [(0, 0.0, 0.0); 128];
+            }
+            let entry = slot.1[ch as usize];
+            match entry.0 {
                 1 => None,
                 2 => Some((entry.1, entry.2)),
                 _ => {
                     let extent = uncached_glyph_vertical_extent(ch, font_size, font);
-                    store_ascii_vertical(key, ch, extent);
+                    slot.1[ch as usize] = match extent {
+                        None => (1, 0.0, 0.0),
+                        Some((top, bottom)) => (2, top, bottom),
+                    };
                     extent
                 }
-            };
-        }
-        let extent = uncached_glyph_vertical_extent(ch, font_size, font);
-        store_ascii_vertical(key, ch, extent);
-        return extent;
+            }
+        });
     }
     uncached_glyph_vertical_extent(ch, font_size, font)
-}
-
-fn store_ascii_vertical(key: GlyphMetricKey, ch: char, extent: Option<(f32, f32)>) {
-    ASCII_VERTICAL.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        if slot.0 != Some(key) {
-            *slot = (Some(key), [(0, 0.0, 0.0); 128]);
-        }
-        slot.1[ch as usize] = match extent {
-            None => (1, 0.0, 0.0),
-            Some((top, bottom)) => (2, top, bottom),
-        };
-    });
 }
 
 fn uncached_glyph_vertical_extent(
@@ -1381,7 +1734,7 @@ pub(crate) fn fast_text_intrinsic_size(
     let (advance, content_height) = fast_single_line(content, style, wrap_width, font)?;
     let padding = style.padding_lengths();
     let mut width = advance + padding.left + padding.right;
-    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width {
+    if let w3cos_std::style::Dimension::Px(min_width) = style.min_width() {
         width = width.max(min_width);
     }
     Some((width, content_height + padding.top + padding.bottom))
@@ -1406,7 +1759,7 @@ fn fast_single_line(
     wrap_width: f32,
     font: &fontdue::Font,
 ) -> Option<(f32, f32)> {
-    if !matches!(style.white_space, WhiteSpace::Normal | WhiteSpace::NoWrap) {
+    if !matches!(style.white_space(), WhiteSpace::Normal | WhiteSpace::NoWrap) {
         return None;
     }
     if !css_collapse_is_identity(content) {
@@ -1415,14 +1768,14 @@ fn fast_single_line(
     let padding = style.padding_lengths();
     let raw_inner = wrap_width - padding.left - padding.right;
     let advance = measure_text_width_font(content, style.font_size, font);
-    if style.white_space == WhiteSpace::Normal {
+    if style.white_space() == WhiteSpace::Normal {
         // `wrap_greedy` treats a max width of 1px as the narrow-constraint
         // path, and a run wraps only when the next glyph would exceed it.
         if raw_inner <= 1.0 || advance > raw_inner {
             return None;
         }
     }
-    let content_height = if style.line_height_computed_px.is_none() {
+    let content_height = if style.line_height_computed_px().is_none() {
         single_line_content_height(content, style.font_size, style.line_height, font)
     } else {
         crate::layout::inline_style_line_height(style)
@@ -1468,9 +1821,13 @@ pub fn split_preedit_suffix<'a>(display: &'a str, suffix: &str) -> Option<(&'a s
 }
 
 pub fn measure_text_width_font(text: &str, font_size: f32, font: &fontdue::Font) -> f32 {
-    text.chars()
-        .map(|ch| char_advance(ch, font_size, font))
-        .sum()
+    // Borrow the ASCII advance cache once per string instead of once per char.
+    ASCII_ADVANCE.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        text.chars()
+            .map(|ch| char_advance_cached(ch, font_size, font, &mut cache))
+            .sum()
+    })
 }
 
 /// Pixel origin for a glyph — shared by ink measurement and CPU paint.
@@ -1718,6 +2075,29 @@ pub(crate) fn wrap_text_with_run_width_and_first_line_in(
     mode: crate::line_break::BreakMode,
     run_width: impl FnMut(&str) -> f32,
 ) -> Vec<String> {
+    wrap_text_with_run_width_and_first_line_in_estimated(
+        text,
+        max_width,
+        first_line_width,
+        white_space,
+        mode,
+        run_width,
+        None,
+    )
+}
+
+/// `wrap_text_with_run_width_and_first_line_in` that reads candidate line
+/// widths from the paragraph's single shaping (`estimate`) and measures a
+/// line on its own only near the available edge.
+pub(crate) fn wrap_text_with_run_width_and_first_line_in_estimated(
+    text: &str,
+    max_width: f32,
+    first_line_width: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    run_width: impl FnMut(&str) -> f32,
+    estimate: Option<&mut dyn FnMut(&str) -> Option<ParagraphWidths>>,
+) -> Vec<String> {
     let text = prepare_text_for_white_space(text, white_space);
     if matches!(white_space, WhiteSpace::NoWrap | WhiteSpace::Pre) {
         return text
@@ -1725,13 +2105,21 @@ pub(crate) fn wrap_text_with_run_width_and_first_line_in(
             .map(str::to_string)
             .collect();
     }
-    wrap_greedy_with_run_width(
+    let first_line_width = first_line_width.max(1.0);
+    wrap_greedy_with_line_width_estimated(
         &text,
-        max_width,
-        first_line_width.max(1.0),
+        1,
         white_space == WhiteSpace::PreWrap,
         mode,
+        |index| {
+            if index == 0 {
+                first_line_width
+            } else {
+                max_width
+            }
+        },
         run_width,
+        estimate,
     )
 }
 
@@ -1926,6 +2314,7 @@ pub fn retained_text_paint_layout_with_run_width_and_line_widths(
         font_identity,
         run_width,
         measure_ink,
+        None,
     )
 }
 
@@ -1939,6 +2328,7 @@ pub(crate) fn retained_text_paint_layout_with_run_width_and_line_widths_in(
     font_identity: u64,
     run_width: impl FnMut(&str) -> f32,
     mut measure_ink: impl FnMut(&str) -> InkBounds,
+    estimate: Option<&mut dyn FnMut(&str) -> Option<ParagraphWidths>>,
 ) -> Rc<TextPaintLayout> {
     cached_text_paint_layout(
         text,
@@ -1949,14 +2339,23 @@ pub(crate) fn retained_text_paint_layout_with_run_width_and_line_widths_in(
         mode,
         font_identity,
         || {
-            let lines = wrap_text_with_run_width_and_line_widths_in(
-                text,
-                max_width,
-                line_widths,
-                white_space,
-                mode,
-                run_width,
-            );
+            let prepared = prepare_text_for_white_space(text, white_space);
+            let lines = if matches!(white_space, WhiteSpace::NoWrap | WhiteSpace::Pre) {
+                prepared
+                    .split(['\n', FORCED_LINE_BREAK])
+                    .map(str::to_string)
+                    .collect()
+            } else {
+                wrap_greedy_with_line_width_estimated(
+                    &prepared,
+                    line_widths.len().max(1),
+                    white_space == WhiteSpace::PreWrap,
+                    mode,
+                    |index| line_widths.get(index).copied().unwrap_or(max_width),
+                    run_width,
+                    estimate,
+                )
+            };
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -2061,19 +2460,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn authored_line_styles_skip_owner_ranges_that_end_before_the_line() {
+        // An owner range that ends before a later line must be dropped
+        // for that line rather than underflow its line-local offsets.
+        let text = "aaa bbb";
+        let mut style = Style::default();
+        w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, text, &[(7, 0, 3)]);
+        let lines = vec!["aaa".to_string(), "bbb".to_string()];
+        let styles = authored_line_styles_full(text, &style, &lines).expect("two line styles");
+        assert_eq!(styles.len(), 2);
+        assert_eq!(
+            w3cos_std::inline_text::cssom_owner_ranges("aaa", &styles[0]),
+            vec![(7, 0, 3)]
+        );
+        assert!(w3cos_std::inline_text::cssom_owner_ranges("bbb", &styles[1]).is_empty());
+    }
+
+    #[test]
+    fn authored_line_styles_one_line_early_out_matches_full_path() {
+        // The early out claims the full path returns `None` for one line of
+        // a run with no fragment-end or owner stamp, whatever the line is.
+        let mut styles = vec![Style::default()];
+        let mut pre = Style::default();
+        pre.set_white_space(WhiteSpace::Pre);
+        styles.push(pre);
+        let mut source = Style::default();
+        source.set_custom_properties(Some(Default::default()));
+        source.custom_properties_mut().as_mut().unwrap().insert(
+            w3cos_std::inline_text::SOURCE_RUN.to_string(),
+            "1".to_string(),
+        );
+        styles.push(source);
+        for style in &styles {
+            for text in ["", "one", "  one  two ", "a\nb", "x"] {
+                for line in ["", "one", "one two", "zzz", text] {
+                    let lines = [line.to_string()];
+                    assert_eq!(
+                        authored_line_styles(text, style, &lines),
+                        authored_line_styles_full(text, style, &lines),
+                        "{text:?} {line:?}"
+                    );
+                    assert_eq!(authored_line_styles(text, style, &lines), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn break_spaces_leading_space_is_a_wrap_opportunity_that_keeps_the_word() {
         // overflow-wrap-break-word-006: " XXXXX " in a 5ch box with
         // white-space: break-spaces and overflow-wrap: break-word wraps after
         // the leading space so the word stays intact on the next line.
         let mut style = w3cos_std::style::Style::default();
-        style.white_space = WhiteSpace::PreWrap;
-        style.break_spaces = true;
-        style.word_break = w3cos_std::style::WordBreak::BreakWord;
+        style.set_white_space(WhiteSpace::PreWrap);
+        style.set_break_spaces(true);
+        style.set_word_break(w3cos_std::style::WordBreak::BreakWord);
         let lines = wrap_text_with_run_width_and_first_line_in(
             " XXXXX ",
             100.0,
             100.0,
-            style.white_space,
+            style.white_space(),
             crate::line_break::BreakMode::of(&style),
             |run| run.chars().count() as f32 * 20.0,
         );
@@ -2184,23 +2630,34 @@ mod tests {
     }
 
     #[test]
-    fn owner_ranges_ending_before_a_later_line_are_clipped_not_underflowed() {
-        // A coalesced run whose first owner ends before the second line
-        // starts: clipping that owner to the second line yields an empty
-        // range, which must be dropped rather than turned into
-        // `owner_end - line_start` (an unsigned underflow).
-        let text = "aaa bbb";
+    fn authored_owner_ranges_skip_disjoint_wrapped_lines() {
+        let text = "alpha bravo charlie delta echo tail";
         let mut style = Style::default();
-        w3cos_std::inline_text::set_cssom_owner_ranges(&mut style, text, &[(1, 0, 3), (2, 4, 7)]);
-        let lines = vec!["aaa".into(), "bbb".into()];
-        let styles = authored_line_styles(text, &style, &lines).unwrap();
-        assert_eq!(
-            w3cos_std::inline_text::cssom_owner_ranges(&lines[0], &styles[0]),
-            vec![(1, 0, 3)]
+        w3cos_std::inline_text::set_cssom_owner_ranges(
+            &mut style,
+            text,
+            &[(17, 0, 30), (18, 31, 35)],
         );
+        let lines = vec![
+            "alpha bravo".into(),
+            "charlie".into(),
+            "delta echo".into(),
+            "tail".into(),
+        ];
+        let styles = authored_line_styles(text, &style, &lines).unwrap();
+        let owners = lines
+            .iter()
+            .zip(styles.iter())
+            .map(|(line, style)| w3cos_std::inline_text::cssom_owner_ranges(line, style))
+            .collect::<Vec<_>>();
         assert_eq!(
-            w3cos_std::inline_text::cssom_owner_ranges(&lines[1], &styles[1]),
-            vec![(2, 0, 3)]
+            owners,
+            [
+                vec![(17, 0, 11)],
+                vec![(17, 0, 7)],
+                vec![(17, 0, 10)],
+                vec![(18, 0, 4)],
+            ]
         );
     }
 
@@ -2378,19 +2835,20 @@ mod tests {
     fn inline_continuation_restores_first_fragment_margin_and_edges_only() {
         use w3cos_std::style::{Spacing, TextDirection};
         for direction in [TextDirection::Ltr, TextDirection::Rtl] {
-            let mut style = Style {
-                display: Display::Inline,
-                direction,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.set_direction(direction);
+                __style
             };
             if direction == TextDirection::Ltr {
                 style.margin.left = Spacing::Px(100.0);
                 style.padding.left = Spacing::Px(6.0);
-                style.border_left_width = Some(4.0);
+                style.set_border_left_width(Some(4.0));
             } else {
                 style.margin.right = Spacing::Px(100.0);
                 style.padding.right = Spacing::Px(6.0);
-                style.border_right_width = Some(4.0);
+                style.set_border_right_width(Some(4.0));
             }
             let content = crate::layout::LayoutRect {
                 x: if direction == TextDirection::Ltr {
@@ -2525,18 +2983,6 @@ mod tests {
                 .iter()
                 .all(|line| line.chars().count() as f32 <= max_width)
         );
-    }
-
-    #[test]
-    fn char_width_wrap_moves_a_split_word_to_the_next_line() {
-        // A space that overflows is consumed by the soft wrap.
-        let lines = wrap_text_with_char_width("aa bb cc", 5.0, WhiteSpace::Normal, |_| 1.0);
-        assert_eq!(lines, vec!["aa bb", "cc"]);
-        let lines = wrap_text_with_char_width("aa bbbb", 5.0, WhiteSpace::Normal, |_| 1.0);
-        assert_eq!(lines, vec!["aa", "bbbb"]);
-        // A single over-long word still falls back to character breaks.
-        let lines = wrap_text_with_char_width("abcdefgh", 3.0, WhiteSpace::Normal, |_| 1.0);
-        assert_eq!(lines, vec!["abc", "def", "gh"]);
     }
 
     #[test]
@@ -2766,10 +3212,10 @@ mod tests {
     #[test]
     fn visual_order_marker_skips_a_second_bidi_reorder() {
         let mut style = w3cos_std::style::Style::default();
-        style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-bidi-visual-order".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         assert_eq!(font_render_text_for_style("םול🇱🇮", &style), "םול🇱🇮");
         assert_eq!(
             font_render_text_for_style("א ÷ × - + \u{00a0}", &style),
@@ -2831,10 +3277,11 @@ mod tests {
         assert_eq!(
             used_text_line_count(
                 content,
-                &Style {
-                    display: Display::Inline,
-                    white_space: WhiteSpace::Pre,
-                    ..Style::default()
+                &{
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style.set_white_space(WhiteSpace::Pre);
+                    __style
                 },
                 &lines,
             ),
@@ -2843,10 +3290,11 @@ mod tests {
         assert_eq!(
             used_text_line_count(
                 content,
-                &Style {
-                    display: Display::Block,
-                    white_space: WhiteSpace::Pre,
-                    ..Style::default()
+                &{
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.set_white_space(WhiteSpace::Pre);
+                    __style
                 },
                 &lines,
             ),
@@ -2996,9 +3444,10 @@ mod tests {
             (TextTransform::Uppercase, "FILLER TEXT FILLER"),
             (TextTransform::Lowercase, "filler text filler"),
         ] {
-            let style = Style {
-                text_transform: transform,
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.set_text_transform(transform);
+                __style
             };
             assert_eq!(
                 font_render_text_for_style("filler text FILLER", &style),
@@ -3006,33 +3455,30 @@ mod tests {
             );
         }
 
-        let turkish = Style {
-            text_transform: TextTransform::Uppercase,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let turkish = {
+            let mut __style = Style::default();
+            __style.set_text_transform(TextTransform::Uppercase);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-text-language".to_string(),
                 "tr".to_string(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         assert_eq!(font_render_text_for_style("i ı", &turkish), "İ I");
         assert_eq!(
-            font_render_text_for_style(
-                "I İ",
-                &Style {
-                    text_transform: TextTransform::Lowercase,
-                    ..turkish
-                }
-            ),
+            font_render_text_for_style("I İ", &{
+                let mut __style = turkish;
+                __style.set_text_transform(TextTransform::Lowercase);
+                __style
+            }),
             "ı i"
         );
         assert_eq!(
-            font_render_text_for_style(
-                "ᾀᾐᾠᾳῃῳ",
-                &Style {
-                    text_transform: TextTransform::Uppercase,
-                    ..Style::default()
-                }
-            ),
+            font_render_text_for_style("ᾀᾐᾠᾳῃῳ", &{
+                let mut __style = Style::default();
+                __style.set_text_transform(TextTransform::Uppercase);
+                __style
+            }),
             // Chromium141 full uppercase; old simple-case WPT references
             // remain a separate strict-reference result.
             "ἈΙἨΙὨΙΑΙΗΙΩΙ"
@@ -3111,18 +3557,19 @@ mod tests {
     #[test]
     fn single_line_fast_path_matches_wrapping_measure() {
         let font = inter_font();
-        let mut style = Style {
-            font_size: 14.0,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.font_size = 14.0;
+            __style
         };
         style.padding.top = w3cos_std::style::Spacing::Px(4.0);
         style.padding.right = w3cos_std::style::Spacing::Px(4.0);
         style.padding.bottom = w3cos_std::style::Spacing::Px(4.0);
         style.padding.left = w3cos_std::style::Spacing::Px(4.0);
-        style.min_width = w3cos_std::style::Dimension::Px(8.0);
+        style.set_min_width(w3cos_std::style::Dimension::Px(8.0));
 
         for white_space in [WhiteSpace::Normal, WhiteSpace::NoWrap] {
-            style.white_space = white_space;
+            style.set_white_space(white_space);
             for (text, width) in [
                 ("Item 12", 360.0),
                 ("Item 12", 80.0),
@@ -3147,22 +3594,22 @@ mod tests {
             }
         }
 
-        style.white_space = WhiteSpace::Normal;
+        style.set_white_space(WhiteSpace::Normal);
         let narrow = "Item 12 Item 12 Item 12 Item 12";
         assert!(fast_text_intrinsic_size(narrow, &style, 40.0, &font).is_none());
         let wrapped = text_intrinsic_size_font_slow(narrow, &style, 40.0, &font);
         let unwrapped = text_intrinsic_size_font_slow("Item", &style, 400.0, &font);
         assert!(wrapped.1 > unwrapped.1);
 
-        style.line_height_computed_px = Some(20.0);
+        style.set_line_height_computed_px(Some(20.0));
         let authored = text_intrinsic_size_font_slow("Item 3", &style, 360.0, &font);
         assert_same_size(
             fast_text_intrinsic_size("Item 3", &style, 360.0, &font).unwrap(),
             authored,
         );
 
-        style.line_height_computed_px = None;
-        style.white_space = WhiteSpace::Normal;
+        style.set_line_height_computed_px(None);
+        style.set_white_space(WhiteSpace::Normal);
         for text in [" Item", "Item ", "Item  2", "a\nb", "你好", "pre\t"] {
             assert!(
                 fast_text_intrinsic_size(text, &style, 360.0, &font).is_none(),
@@ -3173,7 +3620,267 @@ mod tests {
                 "{text}"
             );
         }
-        style.white_space = WhiteSpace::Pre;
+        style.set_white_space(WhiteSpace::Pre);
         assert!(fast_text_intrinsic_size("Item 1", &style, 360.0, &font).is_none());
+    }
+
+    #[test]
+    fn paragraph_width_estimate_keeps_every_break() {
+        // A run width with contextual shaping at the cuts: a line loses 3px
+        // when it ends in 'o' (a kerning pair) and gains 2px when it starts
+        // in 'W'.
+        let run_width = |line: &str| {
+            let mut width = line.chars().count() as f32 * 10.0;
+            if line.ends_with('o') {
+                width -= 3.0;
+            }
+            if line.starts_with('W') {
+                width += 2.0;
+            }
+            width
+        };
+        let text = "Wo Wo Wooo oWo Wo foo bar Wo baz quux Woo Wo";
+        let mut estimate = |prepared: &str| {
+            let clusters: Vec<(usize, f32)> =
+                prepared.char_indices().map(|(at, _)| (at, 10.0)).collect();
+            ParagraphWidths::new(&clusters, prepared.len(), 10.0)
+        };
+        for width in [25.0, 39.0, 40.0, 41.0, 57.0, 60.0, 97.0, 140.0] {
+            let plain = wrap_greedy_with_line_width(
+                text,
+                1,
+                false,
+                crate::line_break::BreakMode::default(),
+                |_| width,
+                run_width,
+            );
+            let estimated = wrap_greedy_with_line_width_estimated(
+                text,
+                1,
+                false,
+                crate::line_break::BreakMode::default(),
+                |_| width,
+                run_width,
+                Some(&mut estimate),
+            );
+            assert_eq!(plain, estimated, "width {width}");
+        }
+    }
+
+    /// `W3COS_WRAP_FIT_ESTIMATE`: the one-line check read from the
+    /// paragraph shaping keeps every break, and skips shaping the whole
+    /// text on its own when the answer is clear.
+    #[test]
+    fn wrap_fit_estimate_keeps_every_break() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        let text = "Wo Wo Wooo oWo Wo foo bar Wo baz quux Woo Wo";
+        let mut estimate = |prepared: &str| {
+            let clusters: Vec<(usize, f32)> =
+                prepared.char_indices().map(|(at, _)| (at, 10.0)).collect();
+            ParagraphWidths::new(&clusters, prepared.len(), 10.0)
+        };
+        for mode in [2u8, 1] {
+            WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(Some(mode)));
+            WRAP_FIT_ESTIMATE_HITS.with(|n| n.set(0));
+            for width in [25.0, 40.0, 97.0, 140.0, 430.0, 438.0, 440.0, 445.0, 600.0] {
+                let run_width = |line: &str| {
+                    let mut width = line.chars().count() as f32 * 10.0;
+                    if line.ends_with('o') {
+                        width -= 3.0;
+                    }
+                    if line.starts_with('W') {
+                        width += 2.0;
+                    }
+                    width
+                };
+                WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(Some(0)));
+                let plain = wrap_greedy_with_line_width_estimated(
+                    text,
+                    1,
+                    false,
+                    crate::line_break::BreakMode::default(),
+                    |_| width,
+                    run_width,
+                    Some(&mut estimate),
+                );
+                WRAP_FIT_ESTIMATE_OVERRIDE.with(|m| m.set(Some(mode)));
+                let whole = std::cell::Cell::new(0);
+                let counted = |line: &str| {
+                    if line == text {
+                        whole.set(whole.get() + 1);
+                    }
+                    run_width(line)
+                };
+                let estimated = wrap_greedy_with_line_width_estimated(
+                    text,
+                    1,
+                    false,
+                    crate::line_break::BreakMode::default(),
+                    |_| width,
+                    counted,
+                    Some(&mut estimate),
+                );
+                assert_eq!(plain, estimated, "mode {mode} width {width}");
+                if mode == 1 && (width < 400.0 || width > 450.0) {
+                    assert_eq!(whole.get(), 0, "width {width}: shaped the whole text");
+                }
+            }
+            assert!(WRAP_FIT_ESTIMATE_HITS.with(std::cell::Cell::get) > 0);
+        }
+        assert_eq!(WRAP_FIT_ESTIMATE_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
+    /// `W3COS_PARAGRAPH_INDEX`: the byte index answers like the searches.
+    #[test]
+    fn paragraph_index_matches_the_search() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                PARAGRAPH_INDEX_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        let clusters = [(0, 10.0), (1, 10.0), (4, 7.5), (5, 3.0), (9, 1.0)];
+        PARAGRAPH_INDEX_OVERRIDE.with(|m| m.set(Some(0)));
+        let plain = ParagraphWidths::new(&clusters, 11, 2.0).unwrap();
+        for mode in [2u8, 1] {
+            PARAGRAPH_INDEX_OVERRIDE.with(|m| m.set(Some(mode)));
+            let indexed = ParagraphWidths::new(&clusters, 11, 2.0).unwrap();
+            assert!(indexed.by_byte.is_some());
+            for byte in 0..=11 {
+                assert_eq!(
+                    indexed.advance_before(byte).to_bits(),
+                    plain.advance_before(byte).to_bits(),
+                    "byte {byte}"
+                );
+                assert_eq!(
+                    indexed.is_cluster_boundary(byte),
+                    plain.is_cluster_boundary(byte),
+                    "byte {byte}"
+                );
+                for end in byte..=11 {
+                    for available in [5.0, 20.0, 40.0] {
+                        assert_eq!(
+                            indexed.certainly_fits(byte, end, available),
+                            plain.certainly_fits(byte, end, available)
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(PARAGRAPH_INDEX_MISMATCHES.with(std::cell::Cell::get), 0);
+    }
+
+    #[test]
+    fn paragraph_width_estimate_never_cuts_a_cluster() {
+        // "e" + combining acute shaped as one cluster.
+        let widths = ParagraphWidths::new(&[(0, 10.0), (1, 10.0), (4, 10.0)], 5, 0.0).unwrap();
+        assert!(widths.certainly_fits(0, 4, 100.0));
+        assert!(!widths.certainly_fits(0, 2, 100.0));
+        assert!(widths.certainly_fits(1, 5, 100.0));
+        assert!(!widths.certainly_fits(0, 5, 30.0));
+        assert!(ParagraphWidths::new(&[(1, 1.0), (0, 1.0)], 2, 0.0).is_none());
+    }
+
+    fn reference_char_advance(ch: char, font_size: f32, font: &fontdue::Font) -> f32 {
+        // Pre-optimization `char_advance`, kept verbatim as an oracle.
+        if is_non_rendering_format_character(ch) {
+            return 0.0;
+        }
+        let ch = font_glyph_character(ch);
+        let fallback = if font.chars().contains_key(&ch) {
+            None
+        } else {
+            crate::font_face::parsed_fallback(ch)
+        };
+        let font = fallback.as_deref().unwrap_or(font);
+        if !font.chars().contains_key(&ch) {
+            return estimated_char_width(ch, font_size);
+        }
+        let advance = font.metrics(ch, font_size).advance_width;
+        let advance = if advance > 0.0 {
+            advance
+        } else {
+            estimated_char_width(ch, font_size)
+        };
+        snapped_glyph_advance(ch, advance, font_size)
+    }
+
+    #[test]
+    fn char_advance_ascii_fast_path_matches_reference_across_fonts() {
+        let parse = |bytes: &[u8]| {
+            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap()
+        };
+        let fonts = [
+            inter_font(),
+            parse(include_bytes!("../assets/test-fonts/Arimo-Regular.ttf")),
+            parse(include_bytes!("../assets/test-fonts/Cousine-Regular.ttf")),
+            parse(include_bytes!("../assets/CJK-Subset.ttf")),
+        ];
+        let chars: Vec<char> = (0u32..0x300)
+            .filter_map(char::from_u32)
+            .chain(['\u{200b}', '\u{feff}', '\u{200e}', '\u{4e2d}', '\u{ff21}'])
+            .collect();
+        for size in [12.0f32, 16.0, 32.0] {
+            for font in &fonts {
+                // Cold and warm passes, alternating fonts so the single-slot
+                // cache is repeatedly replaced.
+                for _ in 0..2 {
+                    for &ch in &chars {
+                        let expected = reference_char_advance(ch, size, font);
+                        let actual = char_advance(ch, size, font);
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "char {ch:?} size {size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn measure_text_width_font_matches_per_char_advance() {
+        let cjk = fontdue::Font::from_bytes(
+            include_bytes!("../assets/CJK-Subset.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        let inter = inter_font();
+        let samples = [
+            "",
+            "Hello, world! 0123",
+            "a\u{200b}b\u{feff}c",
+            "nbsp\u{00a0}space",
+            "ASCII then \u{4e2d}\u{6587} mixed",
+            "\t\n control",
+        ];
+        for font in [&inter, &cjk] {
+            for text in samples {
+                for size in [14.0f32, 20.0] {
+                    let measured = measure_text_width_font(text, size, font);
+                    let per_char: f32 = text.chars().map(|ch| char_advance(ch, size, font)).sum();
+                    let reference: f32 = text
+                        .chars()
+                        .map(|ch| reference_char_advance(ch, size, font))
+                        .sum();
+                    assert_eq!(measured.to_bits(), per_char.to_bits(), "{text:?}");
+                    assert_eq!(measured.to_bits(), reference.to_bits(), "{text:?}");
+                }
+            }
+        }
+        // Non-rendering format characters contribute nothing.
+        assert_eq!(char_advance('\u{200b}', 20.0, &inter), 0.0);
+        assert_eq!(
+            measure_text_width_font("ab\u{200b}", 20.0, &inter).to_bits(),
+            measure_text_width_font("ab", 20.0, &inter).to_bits()
+        );
     }
 }

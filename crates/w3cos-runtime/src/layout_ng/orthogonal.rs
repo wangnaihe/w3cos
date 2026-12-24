@@ -39,7 +39,7 @@ pub(super) enum Flow {
 }
 
 fn flow_of(style: &Style) -> Option<Flow> {
-    match style.writing_mode {
+    match style.writing_mode() {
         WritingMode::VerticalLr => Some(Flow::Lr),
         WritingMode::VerticalRl => Some(Flow::Rl),
         _ => None,
@@ -76,7 +76,7 @@ pub(super) const INERT_MARKERS: &[&str] = &[
 ];
 
 fn has_internal_marker(style: &Style, allowed: &[&str]) -> bool {
-    style.custom_properties.as_ref().is_some_and(|props| {
+    style.custom_properties().as_ref().is_some_and(|props| {
         props.keys().any(|key| {
             key.starts_with("--w3cos-internal")
                 && !INERT_MARKERS.contains(&key)
@@ -91,17 +91,17 @@ fn plain_flow_style(style: &Style, flow: Flow) -> bool {
     flow_of(style) == Some(flow)
         && style.float == Float::None
         && style.clear == Clear::None
-        && style.unicode_bidi == UnicodeBidi::Normal
+        && style.unicode_bidi() == UnicodeBidi::Normal
         && !block::non_visible_overflow(style)
-        && matches!(style.text_align, TextAlign::Start)
-        && style.text_decoration == TextDecoration::None
-        && style.column_count.is_none()
-        && style.column_width == Dimension::Auto
+        && matches!(style.text_align(), TextAlign::Start)
+        && style.text_decoration() == TextDecoration::None
+        && style.column_count().is_none()
+        && style.column_width() == Dimension::Auto
 }
 
 fn plain_style(style: &Style, flow: Flow) -> bool {
     plain_flow_style(style, flow)
-        && style.direction == TextDirection::Ltr
+        && style.direction() == TextDirection::Ltr
         && style.position == Position::Static
 }
 
@@ -112,13 +112,13 @@ fn plain_root_style(style: &Style, flow: Flow) -> bool {
     matches!(style.float, Float::None | Float::Left | Float::Right)
         && flow_of(style) == Some(flow)
         && style.clear == Clear::None
-        && style.unicode_bidi == UnicodeBidi::Normal
+        && style.unicode_bidi() == UnicodeBidi::Normal
         && !block::non_visible_overflow(style)
-        && matches!(style.text_align, TextAlign::Start)
-        && style.text_decoration == TextDecoration::None
-        && style.column_count.is_none()
-        && style.column_width == Dimension::Auto
-        && style.direction == TextDirection::Ltr
+        && matches!(style.text_align(), TextAlign::Start)
+        && style.text_decoration() == TextDecoration::None
+        && style.column_count().is_none()
+        && style.column_width() == Dimension::Auto
+        && style.direction() == TextDirection::Ltr
         && style.position == Position::Static
 }
 
@@ -155,7 +155,7 @@ fn grid_item_flow(flat: &[FlatNodeInfo], index: usize, patched: bool) -> Option<
         let parent = info.parent?;
         flat[parent]
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .filter(|props| props.contains_key(super::grid::VERTICAL_MARKER))?;
     }
@@ -165,7 +165,7 @@ fn grid_item_flow(flat: &[FlatNodeInfo], index: usize, patched: bool) -> Option<
             ComponentKind::Box | ComponentKind::Column | ComponentKind::Row
         )
         || !plain_flow_style(style, flow)
-        || (!patched && style.direction != TextDirection::Ltr)
+        || (!patched && style.direction() != TextDirection::Ltr)
         || !matches!(style.position, Position::Absolute | Position::Static)
         || block::is_author_flex(style)
         || block::is_author_grid(style)
@@ -177,10 +177,10 @@ fn grid_item_flow(flat: &[FlatNodeInfo], index: usize, patched: bool) -> Option<
             style.margin.left,
         ]
         .contains(&Spacing::Auto)
-        || ![style.min_width, style.max_width, style.max_height]
+        || ![style.min_width(), style.max_width(), style.max_height()]
             .iter()
             .all(|d| matches!(d, Dimension::Auto))
-        || !(matches!(style.min_height, Dimension::Auto) || is_ifc_strut(style))
+        || !(matches!(style.min_height(), Dimension::Auto) || is_ifc_strut(style))
     {
         return None;
     }
@@ -192,10 +192,10 @@ fn grid_item_flow(flat: &[FlatNodeInfo], index: usize, patched: bool) -> Option<
 /// line-height artifact: the transposed frame lays the lines out itself.
 fn is_ifc_strut(style: &Style) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|p| p.contains_key(inline::IFC_MARKER))
-        && style.min_height == Dimension::Px(style.font_size * style.line_height)
+        && style.min_height() == Dimension::Px(style.font_size * style.line_height)
 }
 
 /// The grid patch's check on an author-style item (unmarked, ltr).
@@ -220,7 +220,7 @@ fn descendants_plain(flat: &[FlatNodeInfo], index: usize, flow: Flow) -> bool {
         let display_ok = match s.display {
             Display::Block | Display::FlowRoot | Display::Inline | Display::InlineBlock => true,
             Display::Flex => s
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|p| p.contains_key(inline::IFC_MARKER)),
             _ => false,
@@ -245,7 +245,7 @@ pub(super) fn root_flow(flat: &[FlatNodeInfo], index: usize) -> Option<Flow> {
     let style = info.style;
     let flow = flow_of(style)?;
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.contains_key(GRID_ITEM_MARKER))
     {
@@ -261,8 +261,8 @@ pub(super) fn root_flow(flat: &[FlatNodeInfo], index: usize) -> Option<Flow> {
     } else {
         [].as_slice()
     };
-    if parent_style.writing_mode != WritingMode::HorizontalTb
-        || parent_style.direction != TextDirection::Ltr
+    if parent_style.writing_mode() != WritingMode::HorizontalTb
+        || parent_style.direction() != TextDirection::Ltr
         || !(matches!(parent_style.display, Display::Block | Display::FlowRoot)
             || (floated && block::is_float_group(parent_style)))
         || block::is_author_flex(parent_style)
@@ -331,13 +331,13 @@ fn map_sides<T: Copy>(physical: [T; 4], flow: Flow) -> [T; 4] {
 /// The style of a subtree box in transposed (horizontal-tb) space.
 pub(super) fn transpose_style(style: &Style, flow: Flow) -> Style {
     let mut out = style.clone();
-    out.writing_mode = WritingMode::HorizontalTb;
+    out.set_writing_mode(WritingMode::HorizontalTb);
     out.width = style.height;
     out.height = style.width;
-    out.min_width = style.min_height;
-    out.min_height = style.min_width;
-    out.max_width = style.max_height;
-    out.max_height = style.max_width;
+    out.set_min_width(style.min_height());
+    out.set_min_height(style.min_width());
+    out.set_max_width(style.max_height());
+    out.set_max_height(style.max_width());
     let margin = map_sides(
         [
             style.margin.top,
@@ -365,13 +365,13 @@ pub(super) fn transpose_style(style: &Style, flow: Flow) -> Style {
     out.padding.bottom = padding[2];
     out.padding.left = padding[3];
     let border = map_sides(block::border_widths(style), flow);
-    out.border_top_width = Some(border[0]);
-    out.border_right_width = Some(border[1]);
-    out.border_bottom_width = Some(border[2]);
-    out.border_left_width = Some(border[3]);
-    out.border_styles = map_sides(style.border_styles, flow);
-    out.computed_border_widths = map_sides(style.computed_border_widths, flow);
-    out.custom_properties
+    out.set_border_top_width(Some(border[0]));
+    out.set_border_right_width(Some(border[1]));
+    out.set_border_bottom_width(Some(border[2]));
+    out.set_border_left_width(Some(border[3]));
+    out.set_border_styles(map_sides(style.border_styles(), flow));
+    out.set_computed_border_widths(map_sides(style.computed_border_widths(), flow));
+    out.custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(TRANSPOSE_MARKER.to_string(), String::new());
     out
@@ -379,7 +379,7 @@ pub(super) fn transpose_style(style: &Style, flow: Flow) -> Style {
 
 pub(super) fn is_transposed(style: &Style) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.contains_key(TRANSPOSE_MARKER))
 }
@@ -439,7 +439,7 @@ pub(super) fn layout(
     // resolver, whose containing block direction is the grid's patched one
     // (the item itself and its content are ltr).
     let item = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.contains_key(GRID_ITEM_MARKER));
     let floated = matches!(style.float, Float::Left | Float::Right);
@@ -489,7 +489,7 @@ pub(super) fn layout(
     // The physical height is this root's inline size: a percentage of an
     // indefinite containing block resolves against the initial containing
     // block's height (the orthogonal fallback size).
-    let has_percent_height = [style.height, style.min_height, style.max_height]
+    let has_percent_height = [style.height, style.min_height(), style.max_height()]
         .iter()
         .any(|d| d.has_percentage());
     if has_percent_height && space.percentage_block.is_none() {
@@ -499,17 +499,17 @@ pub(super) fn layout(
     }
     let height_basis = space.percentage_block;
     inner.width = resolve_percent(style.height, height_basis);
-    inner.min_width = resolve_percent(style.min_height, height_basis);
-    inner.max_width = resolve_percent(style.max_height, height_basis);
+    inner.set_min_width(resolve_percent(style.min_height(), height_basis));
+    inner.set_max_width(resolve_percent(style.max_height(), height_basis));
     inner.height = resolve_percent(style.width, Some(cb_width));
-    inner.min_height = resolve_percent(style.min_width, Some(cb_width));
-    inner.max_height = resolve_percent(style.max_width, Some(cb_width));
+    inner.set_min_height(resolve_percent(style.min_width(), Some(cb_width)));
+    inner.set_max_height(resolve_percent(style.max_width(), Some(cb_width)));
 
     if item {
         inner.position = Position::Static;
-        inner.direction = TextDirection::Ltr;
+        inner.set_direction(TextDirection::Ltr);
         if is_ifc_strut(style) {
-            inner.min_width = Dimension::Auto;
+            inner.set_min_width(Dimension::Auto);
         }
     }
     if (item || floated)
@@ -517,7 +517,7 @@ pub(super) fn layout(
     {
         // Content sizes: the physical width is the block size, the
         // physical height (when definite) the inline size.
-        inner.box_sizing = w3cos_std::style::BoxSizing::ContentBox;
+        inner.set_box_sizing(w3cos_std::style::BoxSizing::ContentBox);
         inner.height = Dimension::Px(width);
         if let Some(height) = height {
             inner.width = Dimension::Px(height);

@@ -1011,7 +1011,9 @@ fn sync_views(changed: &Rc<RefCell<Vec<u8>>>) {
                     decoded.push(view.kind.decode(&bytes[start..end]));
                 }
             }
-            storage.borrow_mut().replace_values(decoded);
+            let mut storage = storage.borrow_mut();
+            storage.replace_values(decoded);
+            storage.mark_binary_cache_synced();
         }
     });
 }
@@ -1021,9 +1023,6 @@ fn sync_views(changed: &Rc<RefCell<Vec<u8>>>) {
 /// setters, Atomics) touch a few bytes; re-decoding every aliasing view in
 /// full made a byte-at-a-time copy loop quadratic in the buffer size.
 fn sync_views_range(changed: &Rc<RefCell<Vec<u8>>>, start: usize, end: usize) {
-    if start >= end {
-        return;
-    }
     VIEWS.with(|views| {
         let views = views.borrow();
         let bytes = changed.borrow();
@@ -1035,21 +1034,54 @@ fn sync_views_range(changed: &Rc<RefCell<Vec<u8>>>, start: usize, end: usize) {
             let view_end = view.offset + view.length * width;
             let lo = start.max(view.offset);
             let hi = end.min(view_end);
-            if lo >= hi {
-                continue;
-            }
             let Some(storage) = view.storage.upgrade() else {
                 continue;
             };
+            let mut storage = storage.borrow_mut();
+            if lo >= hi
+                && (storage.is_lazy()
+                    || (storage.len()
+                        == view
+                            .length
+                            .min(bytes.len().saturating_sub(view.offset) / width)
+                        && !storage.binary_cache_dirty()))
+            {
+                continue;
+            }
+            // Lazy storage decodes from the bytes on generic access, so it
+            // needs no refresh and must stay lazy.
+            if storage.is_lazy() {
+                continue;
+            }
+            let available = view
+                .length
+                .min(bytes.len().saturating_sub(view.offset) / width);
+            // A structural operation may have changed the materialized storage.
+            // Preserve full synchronization's repair behavior in that rare case.
+            if storage.len() != available || storage.binary_cache_dirty() {
+                let decoded = (0..available)
+                    .map(|index| {
+                        let offset = view.offset + index * width;
+                        #[cfg(test)]
+                        SYNC_VIEW_DECODE_COUNT.with(|count| count.set(count.get() + 1));
+                        view.kind.decode(&bytes[offset..offset + width])
+                    })
+                    .collect();
+                storage.replace_values(decoded);
+                storage.mark_binary_cache_synced();
+                continue;
+            }
             let first = (lo - view.offset) / width;
             let last = (hi - view.offset).div_ceil(width).min(view.length);
-            let mut storage = storage.borrow_mut();
             for index in first..last {
                 let from = view.offset + index * width;
                 if from + width <= bytes.len() {
+                    #[cfg(test)]
+                    SYNC_VIEW_DECODE_COUNT.with(|count| count.set(count.get() + 1));
                     storage.set_value(index, view.kind.decode(&bytes[from..from + width]));
                 }
             }
+            storage.mark_binary_cache_synced();
         }
     });
 }
@@ -1509,22 +1541,16 @@ pub(crate) fn typed_array_call_method(value: &Value, key: &str, args: Vec<Value>
         "sort" => {
             let comparator = args.first().cloned().unwrap_or(Value::Undefined);
             let mut snapshot = values();
-            snapshot.sort_by(|left, right| {
-                if comparator.is_function() {
-                    let result = comparator
-                        .call(Value::Undefined, vec![left.clone(), right.clone()])
-                        .to_number();
-                    if result.is_nan() || result == 0.0 {
-                        std::cmp::Ordering::Equal
-                    } else if result < 0.0 {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                } else {
-                    typed_array_sort_order(left, right)
-                }
-            });
+            if comparator.is_undefined() {
+                crate::js_sort::sort_by(&mut snapshot, typed_array_sort_order);
+            } else if comparator.is_callable() {
+                crate::js_sort::sort_with_comparefn(&mut snapshot, &comparator);
+            } else {
+                binary_error(
+                    "TypeError",
+                    "the comparison function must be either a function or undefined",
+                );
+            }
             for (index, item) in snapshot.into_iter().enumerate() {
                 set_typed_array_index(value, index, item);
             }
@@ -1576,22 +1602,16 @@ pub(crate) fn typed_array_call_method(value: &Value, key: &str, args: Vec<Value>
         "toSorted" => {
             let comparator = args.first().cloned().unwrap_or(Value::Undefined);
             let mut snapshot = values();
-            snapshot.sort_by(|left, right| {
-                if comparator.is_function() {
-                    let result = comparator
-                        .call(Value::Undefined, vec![left.clone(), right.clone()])
-                        .to_number();
-                    if result.is_nan() || result == 0.0 {
-                        std::cmp::Ordering::Equal
-                    } else if result < 0.0 {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                } else {
-                    typed_array_sort_order(left, right)
-                }
-            });
+            if comparator.is_undefined() {
+                crate::js_sort::sort_by(&mut snapshot, typed_array_sort_order);
+            } else if comparator.is_callable() {
+                crate::js_sort::sort_with_comparefn(&mut snapshot, &comparator);
+            } else {
+                binary_error(
+                    "TypeError",
+                    "the comparison function must be either a function or undefined",
+                );
+            }
             typed_array_from_values(kind, snapshot)
         }
         "with" => {
@@ -2064,6 +2084,11 @@ pub fn data_view_class() -> Value {
 }
 
 #[cfg(test)]
+thread_local! {
+    static SYNC_VIEW_DECODE_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::PanicValue;
@@ -2081,6 +2106,325 @@ mod tests {
         assert!(stats.capacity_bytes >= stats.bytes);
         assert!(stats.view_entries >= before.view_entries + 2);
         drop((first, second));
+    }
+
+    #[test]
+    fn indexed_writes_synchronize_only_intersecting_alias_elements() {
+        for length in [32, 64, 128] {
+            let array = typed_array_value(vec![Value::Number(0.0); length]);
+            SYNC_VIEW_DECODE_COUNT.with(|count| count.set(0));
+            for index in 0..length {
+                set_typed_array_index(&array, index, Value::Number(7.0));
+            }
+            let decoded = SYNC_VIEW_DECODE_COUNT.with(|count| count.get());
+            eprintln!("indexed writes length={length}, synchronized_elements={decoded}");
+            assert_eq!(bytes_of(&array).unwrap(), vec![7; length]);
+            // Lazily decoded typed arrays keep no materialized elements, so an
+            // indexed write decodes nothing; once materialized, each write
+            // refreshes exactly the written element.
+            let expected = if is_lazy(&array) { 0 } else { length };
+            assert_eq!(
+                decoded, expected,
+                "each write changes one element, not the whole view"
+            );
+        }
+    }
+
+    fn assert_materialized_view_matches_bytes(view: &Value) {
+        let (bytes, offset, length, kind, _) = view_for(view).unwrap();
+        let bytes = bytes.borrow();
+        let expected: Vec<_> = (0..length)
+            .filter_map(|index| {
+                let start = offset + index * kind.bytes();
+                bytes
+                    .get(start..start + kind.bytes())
+                    .map(|raw| kind.decode(raw).to_js_string())
+            })
+            .collect();
+        let actual: Vec<_> = view
+            .as_array()
+            .unwrap()
+            .borrow()
+            .iter()
+            .map(|v| v.to_js_string())
+            .collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ranged_sync_covers_mixed_width_offset_and_unaligned_data_view_writes() {
+        let buffer = new_buffer(vec![0; 32]);
+        let bytes = new_view(buffer.clone(), 0, 32, Kind::Uint8);
+        let words = new_view(buffer.clone(), 2, 8, Kind::Uint16);
+        let doubles = new_view(buffer.clone(), 0, 4, Kind::Float64);
+        let unrelated = typed_array_value(vec![Value::Number(9.0); 32]);
+        let disjoint = new_view(buffer.clone(), 24, 8, Kind::Uint8);
+        let data = crate::class::construct(&data_view_class(), vec![buffer.clone()]);
+        // [3, 7) intersects three Uint16 elements and one Float64 element.
+        SYNC_VIEW_DECODE_COUNT.with(|count| count.set(0));
+        data.call_method(
+            "setUint32",
+            vec![Value::from(3), Value::from(0x12345678), Value::Bool(false)],
+        );
+        // Views whose elements are still lazily decoded are not refreshed;
+        // only materialized alias views decode the intersecting elements.
+        let materialized_intersection: usize = [&bytes, &words, &doubles, &disjoint]
+            .iter()
+            .zip([4, 3, 1, 0])
+            .filter(|(view, _)| !is_lazy(view))
+            .map(|(_, count)| count)
+            .sum();
+        assert_eq!(
+            SYNC_VIEW_DECODE_COUNT.with(|count| count.get()),
+            materialized_intersection
+        );
+        for view in [&bytes, &words, &doubles, &disjoint, &unrelated] {
+            assert_materialized_view_matches_bytes(view);
+        }
+        assert_eq!(bytes_of(&unrelated).unwrap(), vec![9; 32]);
+        // Updating the last byte must include the wider element which contains it.
+        bytes.set_property("31", Value::from(42));
+        for view in [&bytes, &words, &doubles, &disjoint] {
+            assert_materialized_view_matches_bytes(view);
+        }
+        let before = bytes_of(&bytes).unwrap();
+        bytes.set_property("32", Value::from(99));
+        assert_eq!(bytes_of(&bytes).unwrap(), before);
+    }
+
+    #[test]
+    fn ranged_sync_preserves_partial_bigint_writes_on_conversion_error() {
+        let buffer = new_buffer(vec![0; 24]);
+        let big = new_view(buffer.clone(), 0, 3, Kind::BigInt64);
+        let alias = new_view(buffer, 0, 24, Kind::Uint8);
+        let source = Value::array(vec![crate::bigint::parse("7"), Value::Undefined]);
+        let error = crate::catch_js(|| big.call_method("set", vec![source])).unwrap_err();
+        assert_eq!(error.get_property("name").to_js_string(), "TypeError");
+        assert_eq!(big.get_property("0").to_js_string(), "7");
+        assert_eq!(big.get_property("1").to_js_string(), "0");
+        assert_materialized_view_matches_bytes(&big);
+        assert_materialized_view_matches_bytes(&alias);
+        assert_eq!(
+            alias.as_array().unwrap().borrow().get(0).unwrap(),
+            Value::from(7)
+        );
+    }
+
+    #[test]
+    fn ranged_sync_preserves_reentrant_comparator_alias_observation() {
+        let array = typed_array_value(vec![Value::from(3), Value::from(2), Value::from(1)]);
+        let alias = array.call_method("subarray", vec![]);
+        let target = array.clone();
+        let observed = alias.clone();
+        let comparator = Value::function(move |_, args| {
+            target.set_property("0", Value::from(11));
+            assert_eq!(
+                observed.as_array().unwrap().borrow().get(0).unwrap(),
+                Value::from(11)
+            );
+            assert_materialized_view_matches_bytes(&observed);
+            Value::Number(args[0].to_number() - args[1].to_number())
+        });
+        array.call_method("sort", vec![comparator]);
+        assert_eq!(bytes_of(&array).unwrap(), vec![1, 2, 3]);
+        assert_materialized_view_matches_bytes(&alias);
+    }
+
+    #[test]
+    fn ranged_sync_repairs_same_length_generic_mutations() {
+        for operation in ["splice", "delete", "pop_push", "empty_fill"] {
+            let array = typed_array_value(vec![
+                Value::Number(1.0),
+                Value::Number(2.0),
+                Value::Number(3.0),
+            ]);
+            match operation {
+                "delete" => {
+                    array.delete_property("0");
+                }
+                "pop_push" => {
+                    array.call_method("pop", vec![]);
+                    array.call_method("push", vec![Value::Number(99.0)]);
+                }
+                _ => {
+                    array.call_method(
+                        "splice",
+                        vec![Value::Number(0.0), Value::Number(1.0), Value::Number(99.0)],
+                    );
+                }
+            }
+            if operation == "empty_fill" {
+                fill_array_buffer_view(&array, &[]);
+            } else {
+                set_typed_array_index(&array, 1, Value::Number(4.0));
+            }
+            assert_materialized_view_matches_bytes(&array);
+            assert!(!array.as_array().unwrap().borrow().binary_cache_dirty());
+            SYNC_VIEW_DECODE_COUNT.with(|count| count.set(0));
+            set_typed_array_index(&array, 1, Value::Number(5.0));
+            SYNC_VIEW_DECODE_COUNT.with(|count| assert_eq!(count.get(), 1));
+        }
+    }
+
+    #[test]
+    fn ranged_sync_retains_full_resize_repair_and_prunes_dead_views() {
+        let buffer = new_buffer(vec![0; 8]);
+        let array = new_view(buffer.clone(), 0, 8, Kind::Uint8);
+        let state = buffer_state(&buffer).unwrap();
+        let dead = new_view(buffer.clone(), 2, 4, Kind::Uint8);
+        drop(dead);
+        // Internal storage repair remains compatible with the previous full sync.
+        array.as_array().unwrap().borrow_mut().clear();
+        array.set_property("3", Value::from(8));
+        assert_materialized_view_matches_bytes(&array);
+        state.borrow_mut().resize(4, 0);
+        sync_views(&state);
+        assert_eq!(array.as_array().unwrap().borrow().len(), 4);
+        array.set_property("2", Value::from(5));
+        assert_materialized_view_matches_bytes(&array);
+        state.borrow_mut().resize(8, 0);
+        sync_views(&state);
+        assert_materialized_view_matches_bytes(&array);
+        state.borrow_mut().clear();
+        sync_views(&state);
+        assert!(array.as_array().unwrap().borrow().is_empty());
+        array.set_property("0", Value::from(9));
+        assert!(array.as_array().unwrap().borrow().is_empty());
+        assert!(VIEWS.with(|views| {
+            views
+                .borrow()
+                .iter()
+                .all(|view| view.storage.upgrade().is_some())
+        }));
+    }
+
+    #[test]
+    fn ranged_sync_bulk_methods_and_atomics_keep_aliases_current() {
+        let buffer = shared_array_buffer_value(vec![0; 64]);
+        let array = new_view(buffer.clone(), 0, 16, Kind::Int32);
+        let alias = new_view(buffer, 4, 24, Kind::Uint8);
+        for (method, args) in [
+            ("fill", vec![Value::from(7)]),
+            (
+                "set",
+                vec![Value::array(vec![
+                    Value::from(1),
+                    Value::from(2),
+                    Value::from(3),
+                ])],
+            ),
+            (
+                "copyWithin",
+                vec![Value::from(1), Value::from(0), Value::from(3)],
+            ),
+            ("reverse", vec![]),
+            ("sort", vec![]),
+        ] {
+            array.call_method(method, args);
+            assert_materialized_view_matches_bytes(&array);
+            assert_materialized_view_matches_bytes(&alias);
+        }
+        atomic_store(vec![array.clone(), Value::from(2), Value::from(17)]);
+        atomic_update(
+            vec![array.clone(), Value::from(2), Value::from(4)],
+            AtomicUpdate::Add,
+        );
+        assert_eq!(array.get_property("2"), Value::from(21));
+        atomic_compare_exchange(vec![
+            array.clone(),
+            Value::from(2),
+            Value::from(21),
+            Value::from(22),
+        ]);
+        assert_materialized_view_matches_bytes(&array);
+        assert_materialized_view_matches_bytes(&alias);
+        fill_array_buffer_view(&alias, &[1, 2, 3]).unwrap();
+        assert_materialized_view_matches_bytes(&array);
+        assert_materialized_view_matches_bytes(&alias);
+    }
+
+    #[test]
+    fn fresh_typed_array_construction_does_not_resynchronize_each_element() {
+        let mut measurements = Vec::new();
+        for length in [32, 64, 128, 65_537] {
+            SYNC_VIEW_DECODE_COUNT.with(|count| count.set(0));
+            let started = std::time::Instant::now();
+            let array = typed_array_value(vec![Value::Number(7.0); length]);
+            let decoded = SYNC_VIEW_DECODE_COUNT.with(|count| count.get());
+            eprintln!(
+                "construction length={length}, synchronized_elements={decoded}, elapsed={:?}",
+                started.elapsed()
+            );
+            assert_eq!(bytes_of(&array).unwrap(), vec![7; length]);
+            measurements.push(decoded);
+        }
+        assert_eq!(
+            measurements,
+            vec![0, 0, 0, 0],
+            "fresh backing stores have no existing aliases"
+        );
+    }
+
+    #[test]
+    fn fresh_typed_array_copies_do_not_resynchronize_each_element() {
+        let source = typed_array_value(vec![Value::Number(3.0); 128]);
+        SYNC_VIEW_DECODE_COUNT.with(|count| count.set(0));
+        let copy = source.call_method("slice", vec![]);
+        assert_eq!(SYNC_VIEW_DECODE_COUNT.with(|count| count.get()), 0);
+        assert_eq!(bytes_of(&copy).unwrap(), vec![3; 128]);
+        assert!(
+            !copy
+                .get_property("buffer")
+                .strict_eq(&source.get_property("buffer"))
+        );
+        copy.set_property("0", Value::Number(9.0));
+        assert_eq!(source.get_property("0"), Value::Number(3.0));
+    }
+
+    #[test]
+    fn bulk_typed_array_construction_preserves_kind_encoding() {
+        for name in TYPED_ARRAY_NAMES {
+            let kind = Kind::from_name(name);
+            let values = if matches!(kind, Kind::BigInt64 | Kind::BigUint64) {
+                vec![crate::bigint::parse("-2"), crate::bigint::parse("17")]
+            } else {
+                vec![
+                    Value::Number(-2.5),
+                    Value::Number(300.25),
+                    Value::Number(f64::NAN),
+                ]
+            };
+            let expected: Vec<u8> = values.iter().flat_map(|value| kind.encode(value)).collect();
+            let array =
+                crate::class::construct(&typed_array_class(name), vec![Value::array(values)]);
+            assert_eq!(bytes_of(&array).unwrap(), expected, "{name}");
+            assert_eq!(
+                array.get_property("length").to_number() as usize,
+                expected.len() / kind.bytes()
+            );
+            let stored = array.as_array().unwrap().borrow().to_vec();
+            for (index, bytes) in expected.chunks_exact(kind.bytes()).enumerate() {
+                assert_eq!(
+                    stored[index].to_js_string(),
+                    kind.decode(bytes).to_js_string(),
+                    "{name} element {index}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_typed_array_conversion_errors_leave_source_unchanged() {
+        let source = Value::array(vec![crate::bigint::parse("7"), Value::Undefined]);
+        let error = crate::catch_js(|| {
+            crate::class::construct(&typed_array_class("BigInt64Array"), vec![source.clone()])
+        })
+        .expect_err("invalid BigInt conversion must throw");
+        assert_eq!(error.get_property("name").to_js_string(), "TypeError");
+        assert_eq!(source.get_property("0").to_js_string(), "7");
+        assert!(source.get_property("1").is_undefined());
+        let empty = typed_array_value(Vec::new());
+        assert_eq!(bytes_of(&empty).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
@@ -2871,4 +3215,150 @@ mod tests {
 
 pub(crate) fn is_typed_array_view(value: &Value) -> bool {
     view_for(value).is_some()
+}
+
+#[cfg(test)]
+mod js_sort_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn show(array: &Value) -> String {
+        typed_array_values(array)
+            .unwrap()
+            .iter()
+            .map(|value| {
+                if value
+                    .as_number()
+                    .is_some_and(|n| n == 0.0 && n.is_sign_negative())
+                {
+                    "-0".to_string()
+                } else {
+                    value.to_js_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn random_comparator() -> Value {
+        let seed = Rc::new(Cell::new(12345_u64));
+        Value::function(move |_, _| {
+            let mut s = seed.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            seed.set(s);
+            Value::Number((s % 3) as f64 - 1.0)
+        })
+    }
+
+    fn sorted_copy(array: &Value) -> Vec<i64> {
+        let mut result: Vec<i64> = typed_array_values(array)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_number() as i64)
+            .collect();
+        result.sort_unstable();
+        result
+    }
+
+    #[test]
+    fn inconsistent_comparator_never_panics() {
+        for len in [2, 10, 23, 64, 100, 257, 1000] {
+            for method in ["sort", "toSorted"] {
+                let input: Vec<Value> = (0..len)
+                    .map(|i| Value::Number(((i * 37) % len) as f64))
+                    .collect();
+                let array = construct_typed_array(Kind::Uint32, &[Value::array(input)]);
+                let result = array.call_method(method, vec![random_comparator()]);
+                let checked = if method == "sort" { array } else { result };
+                assert_eq!(
+                    sorted_copy(&checked),
+                    (0..len as i64).collect::<Vec<_>>(),
+                    "{method} len {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nan_comparator_result_means_equal_and_sort_is_stable() {
+        let array = typed_array_value(vec![Value::from(3), Value::from(1), Value::from(2)]);
+        array.call_method(
+            "sort",
+            vec![Value::function(|_, _| Value::Number(f64::NAN))],
+        );
+        assert_eq!(show(&array), "3,1,2");
+        let array = typed_array_value(vec![Value::from(3), Value::from(1), Value::from(2)]);
+        array.call_method("sort", vec![Value::function(|_, _| Value::Number(-0.0))]);
+        assert_eq!(show(&array), "3,1,2");
+
+        // Keys repeat, so stability shows in the original order of ties.
+        let array = typed_array_value(
+            [5, 4, 3, 2, 6, 1, 8]
+                .iter()
+                .map(|&n| Value::from(n))
+                .collect(),
+        );
+        let calls = Rc::new(Cell::new(0));
+        let counter = calls.clone();
+        let sorted = array.call_method(
+            "toSorted",
+            vec![Value::function(move |_, args| {
+                counter.set(counter.get() + 1);
+                // Compare by parity so even and odd values tie among themselves.
+                Value::Number((args[0].to_number() % 2.0) - (args[1].to_number() % 2.0))
+            })],
+        );
+        assert!(calls.get() > 0);
+        assert_eq!(show(&sorted), "4,2,6,8,5,3,1");
+        assert_eq!(show(&array), "5,4,3,2,6,1,8");
+    }
+
+    #[test]
+    fn default_sort_orders_numbers_bigints_and_negative_zero() {
+        let floats = construct_typed_array(
+            Kind::Float64,
+            &[Value::array(vec![
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(f64::NAN),
+                Value::Number(-0.0),
+                Value::Number(-1.0),
+                Value::Number(f64::INFINITY),
+            ])],
+        );
+        floats.call_method("sort", vec![]);
+        assert_eq!(show(&floats), "-1,-0,0,1,Infinity,NaN");
+        let sorted = floats.call_method("toSorted", vec![]);
+        assert_eq!(show(&sorted), "-1,-0,0,1,Infinity,NaN");
+
+        let big = construct_typed_array(
+            Kind::BigInt64,
+            &[Value::array(vec![
+                crate::bigint::parse("3"),
+                crate::bigint::parse("-1"),
+                crate::bigint::parse("2"),
+            ])],
+        );
+        big.call_method("sort", vec![]);
+        assert_eq!(show(&big), "-1,2,3");
+    }
+
+    #[test]
+    fn non_callable_comparator_throws_type_error() {
+        for method in ["sort", "toSorted"] {
+            let array = typed_array_value(vec![Value::from(2), Value::from(1)]);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                array.call_method(method, vec![Value::Number(5.0)])
+            }));
+            let thrown = outcome
+                .expect_err("non-callable comparator must throw")
+                .downcast::<crate::PanicValue>()
+                .expect("JS throw");
+            assert_eq!(thrown.0.get_property("name").to_js_string(), "TypeError");
+            assert_eq!(show(&array), "2,1");
+        }
+    }
 }

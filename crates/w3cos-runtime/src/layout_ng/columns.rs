@@ -23,7 +23,7 @@ pub(super) fn establishes(style: &Style) -> bool {
             | Display::ListItem
             | Display::TableCell
             | Display::TableCaption
-    ) && (style.column_count.is_some() || style.column_width != Dimension::Auto)
+    ) && (style.column_count().is_some() || style.column_width() != Dimension::Auto)
 }
 
 /// Inc 7: horizontal-tb block multicol may have auto/percent/ch width or
@@ -38,7 +38,7 @@ pub(super) fn eligible(flat: &[FlatNodeInfo], index: usize) -> bool {
     if !establishes(style) {
         return false;
     }
-    if style.writing_mode != WritingMode::HorizontalTb {
+    if style.writing_mode() != WritingMode::HorizontalTb {
         return false;
     }
     if matches!(style.width, Dimension::Auto) && matches!(style.height, Dimension::Auto) {
@@ -68,14 +68,14 @@ pub(super) fn used_width(
 
 /// Number of columns that fit the content width at `column_width` + gap.
 pub(super) fn count(style: &Style, content_width: f32, column_width: f32) -> usize {
-    let gap = style.column_gap.unwrap_or(style.font_size).max(0.0);
+    let gap = style.column_gap().unwrap_or(style.font_size).max(0.0);
     let stride = column_width + gap;
     if stride <= 0.0 || !content_width.is_finite() {
         return 1;
     }
     let fitted = ((content_width + gap) / stride).round().max(1.0) as usize;
     style
-        .column_count
+        .column_count()
         .map_or(fitted, |n| fitted.min(n.max(1) as usize))
         .max(1)
 }
@@ -95,7 +95,7 @@ pub(super) fn content_block_size(
     }
     let n = column_count.max(1) as f32;
     let balanced = (flow_height / n).ceil().max(0.0);
-    match style.column_fill {
+    match style.column_fill() {
         ColumnFill::Auto => {
             // Auto with indefinite height fills one column (CSS Multicol
             // §7.1): the flow height is the used height.
@@ -126,7 +126,7 @@ pub(super) fn auto_content_block_size(
     monoliths: &[(f32, f32)],
 ) -> f32 {
     let height = content_block_size(style, None, flow_height, column_count);
-    match style.column_fill {
+    match style.column_fill() {
         ColumnFill::Auto => height,
         ColumnFill::Balance | ColumnFill::BalanceAll => snap_balanced_height(height, monoliths),
     }
@@ -139,28 +139,31 @@ mod tests {
 
     #[test]
     fn balance_splits_flow_across_columns() {
-        let style = Style {
-            column_count: Some(3),
-            column_fill: ColumnFill::Balance,
-            column_gap: Some(0.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_column_count(Some(3));
+            __style.set_column_fill(ColumnFill::Balance);
+            __style.set_column_gap(Some(0.0));
+            __style
         };
         assert_eq!(content_block_size(&style, None, 300.0, 3), 100.0);
         assert_eq!(content_block_size(&style, Some(80.0), 300.0, 3), 80.0);
-        let auto = Style {
-            column_fill: ColumnFill::Auto,
-            ..style
+        let auto = {
+            let mut __style = style;
+            __style.set_column_fill(ColumnFill::Auto);
+            __style
         };
         assert_eq!(content_block_size(&auto, None, 300.0, 3), 300.0);
     }
 
     #[test]
     fn balance_snaps_off_a_monolithic_child() {
-        let style = Style {
-            column_count: Some(2),
-            column_fill: ColumnFill::Balance,
-            column_gap: Some(16.0),
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.set_column_count(Some(2));
+            __style.set_column_fill(ColumnFill::Balance);
+            __style.set_column_gap(Some(16.0));
+            __style
         };
         // Three 22px boxes in a 66px flow: 66/2 = 33 would cut the second
         // box. The used height is 44 (two boxes in the first column).

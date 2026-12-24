@@ -34,6 +34,16 @@ pub(super) struct RuleSet {
     /// `declares_sampled_transition`). An element none of them match cannot
     /// carry a sampled transition, so style change tracking skips it.
     motion_rules: Vec<usize>,
+    /// Container queries or `[style]` selectors: matching can change
+    /// without a class/id/attribute/tree mutation.
+    has_match_volatile_rules: bool,
+    /// Some rule declares `transition*`.
+    has_transition_rules: bool,
+    has_counter_rules: bool,
+    /// Bits of pseudo-elements that have at least one rule.
+    /// `::before` = 1, `::after` = 2, `::first-line` = 4,
+    /// `::first-letter` = 8, anything else = 16.
+    pseudo_kinds: u8,
 }
 
 /// Which siblings a rule reads *after* its subject. A tail append (a new last
@@ -241,9 +251,6 @@ impl Buckets {
         }
     }
 
-    /// Candidate rule indices. Order is unspecified (callers sort by
-    /// specificity and rule order); each rule lives in exactly one bucket, so
-    /// only repeated attribute/class keys can duplicate an index.
     fn candidates_for_node(&self, document: &Document, node: NodeId) -> Vec<usize> {
         let node = document.get_node(node);
         let mut candidates = Vec::with_capacity(self.universal_rules.len() + 16);
@@ -325,6 +332,21 @@ impl AttributeSelector {
 }
 
 impl RuleSet {
+    /// Visit each candidate bucket of `node` (universal, id, class, attribute,
+    /// tag). Indices may repeat across buckets, so callers dedup.
+    pub(super) fn for_each_candidate_bucket(
+        &self,
+        document: &Document,
+        node: NodeId,
+        mut visit: impl FnMut(&[usize]),
+    ) {
+        let candidates = self.main.candidates_for_node(document, node);
+        visit(&candidates);
+    }
+
+    /// Candidate rule indices. Order is unspecified (callers sort by
+    /// specificity and rule order); each rule lives in exactly one bucket, so
+    /// only repeated attribute/class keys can duplicate an index.
     pub(super) fn document_scope_for_node(
         &self,
         document: &Document,
@@ -361,6 +383,10 @@ impl RuleSet {
         self.positional_anchors.clear();
         self.empty_anchors.clear();
         self.motion_rules.clear();
+        self.has_match_volatile_rules = false;
+        self.has_transition_rules = false;
+        self.has_counter_rules = false;
+        self.pseudo_kinds = 0;
         for index in 0..self.rules.len() {
             self.index_rule(index);
         }
@@ -405,6 +431,33 @@ impl RuleSet {
 
         self.index_positional_anchors(index);
 
+        self.has_transition_rules |= self.rules[index]
+            .declarations
+            .iter()
+            .any(|(property, _)| property.starts_with("transition"));
+        self.has_counter_rules |= self.rules[index]
+            .declarations
+            .iter()
+            .any(|(property, value)| declaration_uses_counters(property, value));
+        if let Some(pseudo) = &self.rules[index].pseudo_element {
+            self.pseudo_kinds |= pseudo_kind_bit(pseudo);
+        }
+        self.has_match_volatile_rules |= self.rules[index]
+            .declarations
+            .iter()
+            .any(|(property, _)| property.as_ref() == super::CONTAINER_QUERY_MARKER)
+            || self.rules[index].chain.iter().any(|compound| {
+                compound
+                    .attributes
+                    .iter()
+                    .any(|attribute| attribute.name().eq_ignore_ascii_case("style"))
+                    || compound.pseudo_classes.iter().any(|pseudo| match pseudo {
+                        super::PseudoClass::Not(selector) | super::PseudoClass::Has(selector) => {
+                            selector.to_ascii_lowercase().contains("style")
+                        }
+                        _ => false,
+                    })
+            });
         self.has_style_attribute_dependencies |= self.rules[index]
             .chain
             .iter()
@@ -689,8 +742,24 @@ impl RuleSet {
         self.pseudo.candidates_for_node(document, node)
     }
 
+    pub(super) fn has_pseudo_kind(&self, pseudo_element: &str) -> bool {
+        self.pseudo_kinds & pseudo_kind_bit(pseudo_element) != 0
+    }
+
     pub(super) fn has_sibling_dependencies(&self) -> bool {
         self.has_sibling_dependencies
+    }
+
+    pub(super) fn has_transition_rules(&self) -> bool {
+        self.has_transition_rules
+    }
+
+    pub(super) fn has_counter_rules(&self) -> bool {
+        self.has_counter_rules
+    }
+
+    pub(super) fn has_match_volatile_rules(&self) -> bool {
+        self.has_match_volatile_rules
     }
 
     pub(super) fn has_relational_dependencies(&self) -> bool {
@@ -765,6 +834,26 @@ fn selector_text_reads_style_attribute(selector: &str) -> bool {
                 .is_some_and(|next| next.is_ascii_alphanumeric() || next == '-' || next == '_')
         })
     }) || (lower.contains('|') && lower.contains("style"))
+}
+
+/// A declaration that creates, changes, or reads a CSS counter or the quote
+/// depth: lowering a box then depends on the boxes before it in tree order.
+pub(super) fn declaration_uses_counters(property: &str, value: &str) -> bool {
+    let property = property.trim();
+    if property
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("counter-"))
+    {
+        return true;
+    }
+    if property.eq_ignore_ascii_case("quotes") {
+        return true;
+    }
+    if property.eq_ignore_ascii_case("content") {
+        let value = value.to_ascii_lowercase();
+        return value.contains("counter") || value.contains("quote");
+    }
+    false
 }
 
 fn pseudo_has_sibling_dependency(pseudo: &super::PseudoClass) -> bool {
@@ -1020,6 +1109,16 @@ fn rule_bucket(subject: &CompoundSelector) -> RuleBucket<'_> {
         return RuleBucket::Tag(tag);
     }
     RuleBucket::Universal
+}
+
+fn pseudo_kind_bit(name: &str) -> u8 {
+    match name {
+        "::before" => 1,
+        "::after" => 2,
+        "::first-line" => 4,
+        "::first-letter" => 8,
+        _ => 16,
+    }
 }
 
 fn attribute_index_key(name: &str) -> String {

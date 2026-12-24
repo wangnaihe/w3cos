@@ -2112,7 +2112,7 @@ impl Builder {
                         .values()
                         .copied()
                         .collect::<Vec<_>>();
-                    block_bindings.sort_by_key(|binding| binding.0);
+                    w3cos_std::cold_sort::sort_by_key(&mut block_bindings, |binding| binding.0);
                     for binding in block_bindings {
                         self.emit(Instruction::RefreshBinding { binding });
                     }
@@ -3021,7 +3021,7 @@ impl Builder {
                 .values()
                 .copied()
                 .collect::<Vec<_>>();
-            switch_bindings.sort_by_key(|binding| binding.0);
+            w3cos_std::cold_sort::sort_by_key(&mut switch_bindings, |binding| binding.0);
             for binding in switch_bindings {
                 self.emit(Instruction::RefreshBinding { binding });
             }

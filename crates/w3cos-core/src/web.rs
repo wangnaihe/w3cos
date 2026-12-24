@@ -2487,9 +2487,10 @@ fn params_value(
         params.set_property(
             "sort",
             Value::function(move |_, _| {
-                state
-                    .borrow_mut()
-                    .sort_by(|left, right| left.0.cmp(&right.0));
+                let mut pairs = state.borrow_mut();
+                crate::js_sort::sort_by(&mut pairs, |left, right| {
+                    crate::js_sort::compare_utf16(&left.0, &right.0)
+                });
                 sync_to_url!(state, link);
                 Value::Undefined
             }),

@@ -1729,7 +1729,7 @@ fn gen_dom_style_calls(style: &StyleDecl, var: &str, out: &mut String, indent: &
     }
     if let Some(fill) = style.column_fill {
         let mut declaration = w3cos_dom::css_style::CSSStyleDeclaration::new();
-        declaration.inner.column_fill = fill;
+        declaration.inner.set_column_fill(fill);
         out.push_str(&sp("column-fill", &declaration.get_property("column-fill")));
     }
     if let Some(x) = style.border_spacing_x {

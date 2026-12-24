@@ -22,6 +22,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
@@ -32,13 +33,111 @@ use std::sync::{Arc, OnceLock};
 /// still resistant to crafted collisions) makes equal maps that were built or
 /// cloned the same way lay out identically, and [`CustomProperties`] equality
 /// can then compare them entry by entry in iteration order without hashing.
-fn shared_state() -> RandomState {
+/// `W3COS_CUSTOM_PROPS_FXHASH`: custom-property maps hash their `&str` keys
+/// with `RandomState` (SipHash). With this switch on they use the crate's
+/// `FxHasher` instead (Blink keys its caches with WTF's StringHasher rather
+/// than a DoS-resistant hash). One process-wide hasher is still shared, so
+/// maps built or cloned alike keep identical layouts and equality keeps its
+/// ordered fast path. On by default (unset or unparsed); `0` / `false`
+/// selects the SipHash baseline; `1` / `true` enables FxHash;
+/// `verify` uses FxHash and checks every lookup against a scan of the map
+/// entries (`[custom-props-fxhash-verify]`).
+fn custom_props_fxhash_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_CUSTOM_PROPS_FXHASH").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+thread_local! {
+    static CPFX_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `[verify-hit] W3COS_CUSTOM_PROPS_FXHASH`, once per process, in verify mode.
+#[cold]
+fn w3cos_dom_verify_hit() {
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SEEN.load(std::sync::atomic::Ordering::Relaxed)
+        && !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("[verify-hit] W3COS_CUSTOM_PROPS_FXHASH");
+    }
+}
+
+#[inline]
+fn fxhash_on() -> bool {
+    custom_props_fxhash_mode() != 0
+}
+
+/// The hasher of every custom-property map. In SipHash mode the Fx state is
+/// never touched; the layout check in `with_shared_state` compares the hash
+/// of `"--"`, which differs between the two hashers.
+#[derive(Clone)]
+struct CpBuildHasher {
+    std: RandomState,
+    fx: crate::fxhash::FxBuildHasher,
+}
+
+#[derive(Clone)]
+enum CpHasher {
+    Std(<RandomState as BuildHasher>::Hasher),
+    Fx(crate::fxhash::FxHasher),
+}
+
+impl BuildHasher for CpBuildHasher {
+    type Hasher = CpHasher;
+    #[inline]
+    fn build_hasher(&self) -> CpHasher {
+        if fxhash_on() {
+            CpHasher::Fx(self.fx.build_hasher())
+        } else {
+            CpHasher::Std(self.std.build_hasher())
+        }
+    }
+}
+
+macro_rules! cp_hash_delegate {
+    ($($name:ident: $t:ty),*) => {$(#[inline]
+        fn $name(&mut self, value: $t) {
+            match self {
+                CpHasher::Std(h) => h.$name(value),
+                CpHasher::Fx(h) => h.$name(value),
+            }
+        })*};
+}
+
+impl Hasher for CpHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            CpHasher::Std(h) => h.write(bytes),
+            CpHasher::Fx(h) => h.write(bytes),
+        }
+    }
+    cp_hash_delegate!(write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64, write_u128: u128, write_usize: usize);
+    #[inline]
+    fn finish(&self) -> u64 {
+        match self {
+            CpHasher::Std(h) => h.finish(),
+            CpHasher::Fx(h) => h.finish(),
+        }
+    }
+}
+
+fn shared_state() -> CpBuildHasher {
     static STATE: OnceLock<RandomState> = OnceLock::new();
-    STATE.get_or_init(RandomState::new).clone()
+    CpBuildHasher {
+        std: STATE.get_or_init(RandomState::new).clone(),
+        fx: crate::fxhash::FxBuildHasher::default(),
+    }
 }
 
 type Text = Arc<str>;
-type Map = HashMap<Text, Text>;
+type Map = HashMap<Text, Text, CpBuildHasher>;
 
 fn with_shared_state(map: Map) -> Map {
     use std::hash::BuildHasher;
@@ -62,7 +161,7 @@ const OVERLAY_MAX_LOCAL: usize = 64;
 #[derive(Clone)]
 struct Overlay {
     base: Arc<Inner>,
-    local: HashMap<Text, Option<Text>>,
+    local: HashMap<Text, Option<Text>, CpBuildHasher>,
     len: usize,
 }
 
@@ -185,6 +284,32 @@ impl Inner {
     }
 
     fn get_entry(&self, property: &str) -> Option<(&Text, &Text)> {
+        let found = self.get_entry_hashed(property);
+        if custom_props_fxhash_mode() == 2 {
+            self.verify_get_entry(property, found);
+        }
+        found
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_get_entry(&self, property: &str, found: Option<(&Text, &Text)>) {
+        w3cos_dom_verify_hit();
+        let scanned = self
+            .iter()
+            .find(|(key, _)| *key == property)
+            .map(|(_, value)| value);
+        let hashed = found.map(|(_, value)| &**value);
+        if scanned != hashed {
+            CPFX_MISMATCHES.with(|n| n.set(n.get() + 1));
+            eprintln!(
+                "[custom-props-fxhash-verify] mismatch: {property:?} hashed {hashed:?} scanned {scanned:?}"
+            );
+        }
+    }
+
+    #[inline]
+    fn get_entry_hashed(&self, property: &str) -> Option<(&Text, &Text)> {
         match &self.overlay {
             None => self.map.get_key_value(property),
             Some(overlay) => match overlay.local.get_key_value(property) {
@@ -380,7 +505,7 @@ enum IterState<'a> {
     Flat(std::collections::hash_map::Iter<'a, Text, Text>),
     Base(
         std::collections::hash_map::Iter<'a, Text, Text>,
-        &'a HashMap<Text, Option<Text>>,
+        &'a HashMap<Text, Option<Text>, CpBuildHasher>,
     ),
     Local(std::collections::hash_map::Iter<'a, Text, Option<Text>>),
 }
@@ -759,6 +884,7 @@ impl CustomProperties {
             .collect()
     }
 
+    #[inline]
     pub fn get(&self, property: &str) -> Option<&str> {
         if !self.may_contain(property) {
             return None;
@@ -772,6 +898,7 @@ impl CustomProperties {
             .map(|(key, value)| (&**key, &**value))
     }
 
+    #[inline]
     pub fn contains_key(&self, property: &str) -> bool {
         self.may_contain(property) && self.0.get_entry(property).is_some()
     }
@@ -1460,5 +1587,129 @@ mod tests {
         }));
         assert_eq!(rebuilt.0.fingerprint(), walked_fingerprint(&fresh));
         assert_eq!(rebuilt, fresh);
+    }
+
+    /// `get` / `contains_key` answer exactly what a scan of the entries
+    /// answers, for internal `--w3cos-internal-*` markers and ordinary
+    /// properties alike, across every mutation path (flat maps, overlays on
+    /// large shared maps, shared-edit memoization, clones, serde).
+    #[test]
+    fn lookups_match_a_scan_after_every_kind_of_mutation() {
+        const KEYS: [&str; 8] = [
+            "--w3cos-internal-vertical-align-keyword",
+            "--w3cos-internal-vertical-align-length",
+            "--w3cos-internal-inline-formatting-context",
+            "--w3cos-internal-stretch",
+            "--theme-3",
+            "--theme-150",
+            "--marker",
+            "--missing",
+        ];
+        fn check(map: &CustomProperties, model: &HashMap<String, String>) {
+            assert_eq!(map.len(), model.len());
+            assert_eq!(map.is_empty(), model.is_empty());
+            for key in KEYS.iter().copied().chain(model.keys().map(String::as_str)) {
+                let expected = model.get(key).map(String::as_str);
+                assert_eq!(map.get(key), expected, "get {key}");
+                assert_eq!(
+                    map.contains_key(key),
+                    expected.is_some(),
+                    "contains_key {key}"
+                );
+            }
+        }
+        fn model_of(map: &CustomProperties) -> HashMap<String, String> {
+            map.iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        }
+        // Empty map.
+        let mut map = CustomProperties::new();
+        let mut model = HashMap::new();
+        check(&map, &model);
+        // Ordinary custom properties only, then internal markers stamped,
+        // overwritten, removed and cleared.
+        for i in 0..6 {
+            let (k, v) = (format!("--theme-{i}"), i.to_string());
+            map.insert(k.clone(), v.clone());
+            model.insert(k, v);
+        }
+        check(&map, &model);
+        for (k, v) in [
+            ("--w3cos-internal-vertical-align-keyword", "middle"),
+            ("--w3cos-internal-vertical-align-length", "4px"),
+            ("--w3cos-internal-vertical-align-keyword", "top"),
+        ] {
+            map.insert(k.into(), v.into());
+            model.insert(k.into(), v.into());
+            check(&map, &model);
+        }
+        let snapshot = map.clone();
+        let snapshot_model = model.clone();
+        map.remove("--w3cos-internal-vertical-align-length");
+        model.remove("--w3cos-internal-vertical-align-length");
+        check(&map, &model);
+        map.retain(|key, _| !key.starts_with("--w3cos-internal-"));
+        model.retain(|key, _| !key.starts_with("--w3cos-internal-"));
+        check(&map, &model);
+        // The clone kept its own entries.
+        check(&snapshot, &snapshot_model);
+        map.extend([("--w3cos-internal-stretch".to_string(), "1".to_string())]);
+        model.insert("--w3cos-internal-stretch".into(), "1".into());
+        check(&map, &model);
+        let json = serde_json::to_string(&map).unwrap();
+        let decoded: CustomProperties = serde_json::from_str(&json).unwrap();
+        check(&decoded, &model);
+        map.clear();
+        model.clear();
+        check(&map, &model);
+        check(&snapshot, &snapshot_model);
+
+        // A large shared theme: writes overlay it, and `insert_shared` /
+        // `remove_shared` go through the shared-edit memo.
+        let theme: CustomProperties = (0..200)
+            .map(|i| (format!("--theme-{i}"), i.to_string()))
+            .collect();
+        let theme_model = model_of(&theme);
+        check(&theme, &theme_model);
+        for _ in 0..2 {
+            let mut stamped = theme.clone();
+            stamped.insert_shared("--w3cos-internal-inline-formatting-context", "1");
+            let mut stamped_model = theme_model.clone();
+            stamped_model.insert(
+                "--w3cos-internal-inline-formatting-context".into(),
+                "1".into(),
+            );
+            check(&stamped, &stamped_model);
+            stamped.insert(
+                "--w3cos-internal-vertical-align-keyword".into(),
+                "sub".into(),
+            );
+            stamped_model.insert(
+                "--w3cos-internal-vertical-align-keyword".into(),
+                "sub".into(),
+            );
+            check(&stamped, &stamped_model);
+            let merged = stamped.clone();
+            stamped.remove_shared("--w3cos-internal-inline-formatting-context");
+            stamped_model.remove("--w3cos-internal-inline-formatting-context");
+            check(&stamped, &stamped_model);
+            stamped.remove("--w3cos-internal-vertical-align-keyword");
+            stamped_model.remove("--w3cos-internal-vertical-align-keyword");
+            check(&stamped, &stamped_model);
+            check(&merged, &{
+                let mut m = stamped_model.clone();
+                m.insert(
+                    "--w3cos-internal-inline-formatting-context".into(),
+                    "1".into(),
+                );
+                m.insert(
+                    "--w3cos-internal-vertical-align-keyword".into(),
+                    "sub".into(),
+                );
+                m
+            });
+            check(&theme, &theme_model);
+        }
     }
 }

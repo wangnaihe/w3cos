@@ -219,6 +219,12 @@ impl Atom {
 
     /// Interned bytes. The arena never relocates or frees a stored string.
     pub fn as_static(self) -> &'static str {
+        // Static qualified names sit at fixed ids `0..QUALIFIED_NAMES.len()`
+        // and their bytes are `'static` literals, so the common case skips the
+        // thread-local table lookup entirely.
+        if let Some(name) = QUALIFIED_NAMES.get(self.0 as usize) {
+            return name;
+        }
         INTERN_TABLE.with(|t| t.borrow().as_static(self.0))
     }
 

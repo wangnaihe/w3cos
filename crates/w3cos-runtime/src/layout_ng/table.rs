@@ -26,7 +26,7 @@ use w3cos_std::style::{
     Style, TextDirection, Visibility,
 };
 
-const TABLE_MARKERS: &[&str] = &[
+pub(super) const TABLE_MARKERS: &[&str] = &[
     "--w3cos-internal-html-table-element",
     "--w3cos-internal-border-spacing-source",
     "--w3cos-internal-table-cell-ua-padding",
@@ -133,7 +133,7 @@ fn ancestor_table(flat: &[FlatNodeInfo], index: usize) -> Option<usize> {
 
 fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get(key))
 }
@@ -154,7 +154,7 @@ pub(super) fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str
     if !matches!(style.position, Position::Static | Position::Relative) {
         return Some("table:position");
     }
-    if style.column_count.is_some() || style.column_width != Dimension::Auto {
+    if style.column_count().is_some() || style.column_width() != Dimension::Auto {
         return Some("table:columns");
     }
     let end = flat[table].subtree_end;
@@ -199,11 +199,11 @@ pub(super) fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str
                 ))
             && [
                 node.style.width,
-                node.style.min_width,
-                node.style.max_width,
+                node.style.min_width(),
+                node.style.max_width(),
                 node.style.height,
-                node.style.min_height,
-                node.style.max_height,
+                node.style.min_height(),
+                node.style.max_height(),
             ]
             .iter()
             .any(|dim| matches!(dim, Dimension::Calc(_)))
@@ -217,10 +217,10 @@ pub(super) fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str
         if offset != 0
             && node.style.position == Position::Relative
             && (![
-                node.style.top,
-                node.style.right,
-                node.style.bottom,
-                node.style.left,
+                node.style.top(),
+                node.style.right(),
+                node.style.bottom(),
+                node.style.left(),
             ]
             .iter()
             .all(|inset| matches!(inset, Dimension::Auto))
@@ -257,7 +257,7 @@ pub(super) fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str
         {
             return Some("table:text-track");
         }
-        if node.style.visibility == Visibility::Collapse
+        if node.style.visibility() == Visibility::Collapse
             && matches!(
                 node.style.display,
                 Display::TableRow
@@ -280,7 +280,7 @@ pub(super) fn reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str
 }
 
 fn percent_height(style: &Style) -> bool {
-    [style.height, style.min_height, style.max_height]
+    [style.height, style.min_height(), style.max_height()]
         .iter()
         .any(|dim| dim.has_percentage())
 }
@@ -393,7 +393,7 @@ fn cell_padding(style: &Style, space: &ConstraintSpace) -> [f32; 4] {
 }
 
 fn valign_of(style: &Style) -> Valign {
-    match style.align_self {
+    match style.align_self() {
         AlignSelf::FlexStart => Valign::Top,
         AlignSelf::FlexEnd => Valign::Bottom,
         AlignSelf::Center => Valign::Middle,
@@ -411,7 +411,7 @@ fn border_box_of(
     let pad = cell_padding(style, space);
     let border = border_widths(style);
     let edges = pad[1] + pad[3] + border[1] + border[3];
-    Some(match style.box_sizing {
+    Some(match style.box_sizing() {
         BoxSizing::BorderBox => specified.max(0.0),
         BoxSizing::ContentBox => (specified + edges).max(0.0),
     })
@@ -427,7 +427,7 @@ fn border_box_block(style: &Style, dim: Dimension, space: &ConstraintSpace) -> O
     let pad_b = spacing_px(style, style.padding.bottom, space.available_inline, space);
     let border = border_widths(style);
     let edges = pad_t + pad_b + border[0] + border[2];
-    Some(match style.box_sizing {
+    Some(match style.box_sizing() {
         BoxSizing::BorderBox => specified.max(0.0),
         BoxSizing::ContentBox => (specified + edges).max(0.0),
     })
@@ -443,7 +443,7 @@ fn content_contribution(style: &Style, space: &ConstraintSpace, collapsed: bool)
     };
     let edges = pad[1] + pad[3] + border[1] + border[3];
     Some(
-        match style.box_sizing {
+        match style.box_sizing() {
             BoxSizing::BorderBox => {
                 (specified - edges).max(0.0) + if collapsed { 0.0 } else { edges }
             }
@@ -454,7 +454,12 @@ fn content_contribution(style: &Style, space: &ConstraintSpace, collapsed: bool)
 }
 
 fn max_contribution(style: &Style, space: &ConstraintSpace, collapsed: bool) -> Option<f32> {
-    let specified = length_px(style.max_width, style, Some(space.available_inline), space)?;
+    let specified = length_px(
+        style.max_width(),
+        style,
+        Some(space.available_inline),
+        space,
+    )?;
     let pad = cell_padding(style, space);
     let border = if collapsed {
         [0.0; 4]
@@ -462,14 +467,19 @@ fn max_contribution(style: &Style, space: &ConstraintSpace, collapsed: bool) -> 
         border_widths(style)
     };
     let edges = pad[1] + pad[3] + border[1] + border[3];
-    Some(match style.box_sizing {
+    Some(match style.box_sizing() {
         BoxSizing::BorderBox => (specified - edges).max(0.0) + if collapsed { 0.0 } else { edges },
         BoxSizing::ContentBox => (specified + edges).max(0.0),
     })
 }
 
 fn min_contribution(style: &Style, space: &ConstraintSpace, collapsed: bool) -> Option<f32> {
-    let specified = length_px(style.min_width, style, Some(space.available_inline), space)?;
+    let specified = length_px(
+        style.min_width(),
+        style,
+        Some(space.available_inline),
+        space,
+    )?;
     let pad = cell_padding(style, space);
     let border = if collapsed {
         [0.0; 4]
@@ -477,7 +487,7 @@ fn min_contribution(style: &Style, space: &ConstraintSpace, collapsed: bool) -> 
         border_widths(style)
     };
     let edges = pad[1] + pad[3] + border[1] + border[3];
-    Some(match style.box_sizing {
+    Some(match style.box_sizing() {
         BoxSizing::BorderBox => (specified - edges).max(0.0) + if collapsed { 0.0 } else { edges },
         BoxSizing::ContentBox => (specified + edges).max(0.0),
     })
@@ -519,7 +529,7 @@ fn cell_content_minmax(
         let margin_l = spacing_px(style, style.margin.left, 0.0, space);
         let margin_r = spacing_px(style, style.margin.right, 0.0, space);
         let specified = length_px(style.width, style, None, space).map(|width| {
-            let content = match style.box_sizing {
+            let content = match style.box_sizing() {
                 BoxSizing::BorderBox => (width - edges).max(0.0),
                 BoxSizing::ContentBox => width.max(0.0),
             };
@@ -858,7 +868,7 @@ fn build_columns(
                 let gaps = if collapsed {
                     0.0
                 } else {
-                    flat[table].style.border_spacing_x * cell.column_span.saturating_sub(1) as f32
+                    flat[table].style.border_spacing_x() * cell.column_span.saturating_sub(1) as f32
                 };
                 distribute_span(
                     &mut columns,
@@ -888,7 +898,7 @@ fn build_columns(
         let gaps = if collapsed {
             0.0
         } else {
-            flat[table].style.border_spacing_x * cell.column_span.saturating_sub(1) as f32
+            flat[table].style.border_spacing_x() * cell.column_span.saturating_sub(1) as f32
         };
         let min = (content.min.unwrap_or(content.max).max(0.0) + edges - gaps).max(0.0);
         let max = (content.max.max(0.0) + edges - gaps).max(0.0);
@@ -1176,18 +1186,18 @@ fn assign_fixed(columns: &mut [Column], inner: f32) {
 }
 
 fn spacing_of(style: &Style) -> (f32, f32) {
-    if style.border_collapse {
+    if style.border_collapse() {
         (0.0, 0.0)
     } else {
         (
-            style.border_spacing_x.max(0.0),
-            style.border_spacing_y.max(0.0),
+            style.border_spacing_x().max(0.0),
+            style.border_spacing_y().max(0.0),
         )
     }
 }
 
 fn edge(style: &Style, side: usize) -> (f32, bool) {
-    let hidden = style.border_styles[side] == Some(BorderLineStyle::Hidden);
+    let hidden = style.border_styles()[side] == Some(BorderLineStyle::Hidden);
     let width = border_widths(style)[side].max(0.0);
     if hidden {
         (0.0, true)
@@ -1376,7 +1386,7 @@ fn caption_block(
     // own width, min/max, padding, and margins resolve against that width.
     let mut nested = *space;
     nested.available_inline = width.max(0.0);
-    nested.rtl = style.direction == TextDirection::Rtl;
+    nested.rtl = style.direction() == TextDirection::Rtl;
     nested.bfc_x = 0.0;
     nested.bfc_y = 0.0;
     nested.forced_bfc = false;
@@ -1417,7 +1427,7 @@ fn layout_cell_fragment(
     let mut nested = *space;
     nested.available_inline = content_width.max(0.0);
     nested.percentage_block = None;
-    nested.rtl = flat[index].style.direction == TextDirection::Rtl;
+    nested.rtl = flat[index].style.direction() == TextDirection::Rtl;
     nested.bfc_x = 0.0;
     nested.bfc_y = 0.0;
     nested.forced_bfc = true;
@@ -1459,10 +1469,10 @@ pub(super) fn append_text_leaf_line(
     space: &ConstraintSpace,
 ) -> bool {
     if content.is_empty()
-        || style
-            .custom_properties
-            .as_ref()
-            .is_some_and(|props| props.contains_key("--w3cos-internal-bidi-logical-order"))
+        || style.custom_properties().as_ref().is_some_and(|props| {
+            props.may_contain("--w3cos-internal-bidi-logical-order")
+                && props.contains_key("--w3cos-internal-bidi-logical-order")
+        })
     {
         return false;
     }
@@ -1507,7 +1517,7 @@ fn content_extent(fragment: &BoxFragment, border_bottom: f32, pad_bottom: f32) -
 
 fn row_specified_height(style: &Style, space: &ConstraintSpace) -> f32 {
     length_px(style.height, style, None, space)
-        .or_else(|| length_px(style.min_height, style, None, space))
+        .or_else(|| length_px(style.min_height(), style, None, space))
         .unwrap_or(0.0)
         .max(0.0)
 }
@@ -1563,7 +1573,7 @@ fn intrinsic_border_box_inner(
 ) -> Option<MinMax> {
     let style = flat[index].style;
     let grid = grid_of(flat, index);
-    let collapsed = style.border_collapse;
+    let collapsed = style.border_collapse();
     let (spacing_x, _) = spacing_of(style);
     let grid = match grid {
         Some(grid) => grid,
@@ -1575,7 +1585,7 @@ fn intrinsic_border_box_inner(
         &grid,
         space,
         collapsed,
-        style.table_layout_fixed,
+        style.table_layout_fixed(),
     )?;
     let n = columns.len();
     let gaps = if collapsed {
@@ -1645,11 +1655,11 @@ fn intrinsic_border_box_inner(
             let min = sizes.min.unwrap_or(sizes.max) + box_edges;
             (min, sizes.max + box_edges)
         };
-        if let Some(min) = border_box_of(caption_style, caption_style.min_width, space, None) {
+        if let Some(min) = border_box_of(caption_style, caption_style.min_width(), space, None) {
             cap_min = cap_min.max(min);
             cap_max = cap_max.max(min);
         }
-        if let Some(max) = border_box_of(caption_style, caption_style.max_width, space, None) {
+        if let Some(max) = border_box_of(caption_style, caption_style.max_width(), space, None) {
             cap_max = cap_max.min(max).max(cap_min);
         }
         let margin_l = spacing_px(
@@ -1700,7 +1710,7 @@ fn target_border_width(
     let limited = sized.map(|content| content + edges);
     if parent_assigns_used_size(flat, index) {
         let border = limited.unwrap_or(cb);
-        if style.table_layout_fixed {
+        if style.table_layout_fixed() {
             return snap(border.max(0.0));
         }
         // Real column content can grow the item (a 100px child under
@@ -1712,7 +1722,7 @@ fn target_border_width(
         // Fixed layout uses the specified width even when content is wider
         // (CSS 2.1 17.5.2). An overconstrained column group grows the table
         // later. Automatic layout's width is a minimum of the min-content.
-        let floor = if style.table_layout_fixed {
+        let floor = if style.table_layout_fixed() {
             0.0
         } else {
             content_floor
@@ -1749,7 +1759,7 @@ pub(super) fn layout_with_block_size(
     honor_specified_block: bool,
 ) -> Option<LayoutResult> {
     let style = flat[index].style;
-    let collapsed = style.border_collapse;
+    let collapsed = style.border_collapse();
     let grid = grid_of(flat, index).why("table:grid")?;
     // No cells: border-spacing would open a gap between captions (HTML's
     // 2px spacing on each side of an empty anonymous row).
@@ -1764,7 +1774,7 @@ pub(super) fn layout_with_block_size(
         &grid,
         space,
         collapsed,
-        style.table_layout_fixed,
+        style.table_layout_fixed(),
     )
     .why("table:columns")?;
     let n = columns.len();
@@ -1832,7 +1842,7 @@ pub(super) fn layout_with_block_size(
         edges,
     );
     // Fixed layout with an overconstrained first row grows the table.
-    if style.table_layout_fixed {
+    if style.table_layout_fixed() {
         let specified_sum: f32 = columns
             .iter()
             .filter(|column| column.fixed || column.percent > 0.0)
@@ -1844,26 +1854,32 @@ pub(super) fn layout_with_block_size(
     // Automatic layout treats the used width as a minimum of the
     // min-content size (CSS 2.1 17.5.2). Fixed layout keeps the specified
     // or containing-block width; only an overconstrained first row grows it.
-    if !style.table_layout_fixed && !parent_assigns_used_size(flat, index) {
+    if !style.table_layout_fixed() && !parent_assigns_used_size(flat, index) {
         border_width = border_width.max(content_floor);
     }
     // Flex and grid already resolved min/max against the item's base.
     // An automatic table's min-content still wins over `max-width` there
     // (the item fragment grows and paints over a smaller flex area).
     if !parent_assigns_used_size(flat, index) {
-        if let Some(max_width) =
-            border_box_of(style, style.max_width, space, Some(space.available_inline))
-        {
-            let floor = if style.table_layout_fixed {
+        if let Some(max_width) = border_box_of(
+            style,
+            style.max_width(),
+            space,
+            Some(space.available_inline),
+        ) {
+            let floor = if style.table_layout_fixed() {
                 0.0
             } else {
                 content_floor
             };
             border_width = border_width.min(max_width).max(floor).max(0.0);
         }
-        if let Some(min_width) =
-            border_box_of(style, style.min_width, space, Some(space.available_inline))
-        {
+        if let Some(min_width) = border_box_of(
+            style,
+            style.min_width(),
+            space,
+            Some(space.available_inline),
+        ) {
             border_width = border_width.max(min_width);
         }
     }
@@ -1872,7 +1888,7 @@ pub(super) fn layout_with_block_size(
     } else {
         (border_width - edges - gaps_x).max(0.0)
     };
-    if style.table_layout_fixed {
+    if style.table_layout_fixed() {
         // Percent columns in fixed layout resolve against the final border box.
         for column in &mut columns {
             if column.percent > 0.0 {
@@ -1943,7 +1959,7 @@ pub(super) fn layout_with_block_size(
         let mut result = layout_cell_fragment(flat, cell.index, content_width, space)?;
         let extent = content_extent(&result.fragment, border[2], pad[2]);
         let specified = length_px(style.height, style, None, space)
-            .map(|height| match style.box_sizing {
+            .map(|height| match style.box_sizing() {
                 BoxSizing::BorderBox => height.max(0.0),
                 BoxSizing::ContentBox => height.max(0.0) + border[0] + border[2] + pad[0] + pad[2],
             })
@@ -2141,20 +2157,20 @@ pub(super) fn layout_with_block_size(
                 .then(|| length_px(style.height, style, space.percentage_block, space))
                 .flatten()
         })
-        .map(|height| match style.box_sizing {
+        .map(|height| match style.box_sizing() {
             BoxSizing::BorderBox => height.max(0.0),
             BoxSizing::ContentBox => (height + border[0] + border[2] + pad[0] + pad[2]).max(0.0),
         });
     if honor_specified_block {
-        if let Some(min_height) = border_box_block(style, style.min_height, space) {
+        if let Some(min_height) = border_box_block(style, style.min_height(), space) {
             specified_border_height = Some(
                 specified_border_height
                     .map(|height| height.max(min_height))
                     .unwrap_or(min_height),
             );
         }
-        if let Some(max_height) = border_box_block(style, style.max_height, space) {
-            let min_height = border_box_block(style, style.min_height, space).unwrap_or(0.0);
+        if let Some(max_height) = border_box_block(style, style.max_height(), space) {
+            let min_height = border_box_block(style, style.min_height(), space).unwrap_or(0.0);
             // A min-height above max-height wins (CSS 2.1 10.7).
             if min_height <= max_height {
                 if let Some(height) = specified_border_height.as_mut() {
@@ -2209,7 +2225,7 @@ pub(super) fn layout_with_block_size(
     }
     let top_captions: f32 = caption_results
         .iter()
-        .filter(|(caption, _, _)| !flat[*caption].style.caption_side_bottom)
+        .filter(|(caption, _, _)| !flat[*caption].style.caption_side_bottom())
         .map(|(_, result, margin)| margin[0] + result.fragment.height + margin[2])
         .sum();
     let origin_y = if collapsed {
@@ -2362,7 +2378,7 @@ pub(super) fn layout_with_block_size(
         cell.fragment.height = slot_h;
     }
 
-    if style.direction == TextDirection::Rtl && border_width > 0.0 {
+    if style.direction() == TextDirection::Rtl && border_width > 0.0 {
         for origin in &mut cell_origin {
             origin.0 = snap(border_width - origin.0 - origin.2);
         }
@@ -2370,7 +2386,7 @@ pub(super) fn layout_with_block_size(
 
     let bottom_captions: f32 = caption_results
         .iter()
-        .filter(|(caption, _, _)| flat[*caption].style.caption_side_bottom)
+        .filter(|(caption, _, _)| flat[*caption].style.caption_side_bottom())
         .map(|(_, result, margin)| margin[0] + result.fragment.height + margin[2])
         .sum();
     let mut table_height =
@@ -2417,7 +2433,7 @@ pub(super) fn layout_with_block_size(
     for (caption, result, margin) in &caption_results {
         let (dx, dy) = super::oof::relative_offset(flat[*caption].style, &caption_space);
         let outer = margin[0] + result.fragment.height + margin[2];
-        let y = if flat[*caption].style.caption_side_bottom {
+        let y = if flat[*caption].style.caption_side_bottom() {
             let y = cap_bottom + margin[0];
             cap_bottom += outer;
             y
@@ -2542,7 +2558,7 @@ pub(super) fn layout_with_block_size(
             width += spacing_x * spec.span.saturating_sub(1) as f32;
         }
         width = snap(width);
-        let x = if style.direction == TextDirection::Rtl {
+        let x = if style.direction() == TextDirection::Rtl {
             snap(border_width - col_x[spec.column] - width)
         } else {
             col_x[spec.column]
@@ -2596,7 +2612,7 @@ pub(super) fn layout_with_block_size(
             y: border[0] + pad[0],
             width: (border_width - border[1] - border[3] - pad[1] - pad[3]).max(0.0),
             height: (table_height - border[0] - border[2] - pad[0] - pad[2]).max(0.0),
-            rtl: style.direction == TextDirection::Rtl,
+            rtl: style.direction() == TextDirection::Rtl,
         };
         let (placed_oof, rest) = super::oof::resolve(
             flat,
@@ -2635,7 +2651,7 @@ pub(super) fn layout_with_block_size(
 /// a span; otherwise it covers one column.
 fn column_span(style: &Style) -> usize {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get("--w3cos-internal-table-column-span"))
         .and_then(|span| span.parse::<usize>().ok())

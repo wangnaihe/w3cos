@@ -1910,7 +1910,7 @@ impl PropertyMap {
         // An unordered HashMap has no insertion order: use sorted key order
         // (deterministic, and shared by every literal with the same keys).
         let mut order: Vec<JsString> = map.keys().cloned().collect();
-        order.sort();
+        crate::js_sort::sort_by(&mut order, |left, right| left.cmp(right));
         if order.len() > MAX_BULK_SHAPE_KEYS || !order.iter().all(|key| is_shape_key(key.as_str()))
         {
             let mut has_index_key = false;

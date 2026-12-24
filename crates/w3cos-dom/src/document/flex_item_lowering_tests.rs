@@ -32,7 +32,7 @@ fn flex_container_with_inline_block_text_items_keeps_its_alignment() {
         component.children.iter().find_map(find)
     }
     let container = find(&tree).expect("flex container");
-    assert_eq!(container.style.align_items, AlignItems::Stretch);
+    assert_eq!(container.style.align_items(), AlignItems::Stretch);
     assert_eq!(container.children.len(), 2);
     crate::stylesheet::clear_rules();
 }
@@ -61,7 +61,7 @@ fn break_spaces_auto_width_block_does_not_pin_line_width_in_the_component_tree()
     fn find_test<'a>(component: &'a w3cos_std::Component) -> Option<&'a w3cos_std::Component> {
         if component
             .style
-            .white_space
+            .white_space()
             == w3cos_std::style::WhiteSpace::PreWrap
             && matches!(component.kind, w3cos_std::ComponentKind::Box)
             || component.children.iter().any(|child| {
@@ -87,14 +87,15 @@ fn break_spaces_auto_width_block_does_not_pin_line_width_in_the_component_tree()
             };
             let marker = child
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| {
                     properties.contains_key("--w3cos-internal-text-line-width")
                 });
             format!(
                 "{kind} ws={:?} width={:?} marker={marker}",
-                child.style.white_space, child.style.width
+                child.style.white_space(),
+                child.style.width
             )
         })
         .collect();
@@ -102,7 +103,7 @@ fn break_spaces_auto_width_block_does_not_pin_line_width_in_the_component_tree()
         test_box.children.iter().all(|child| {
             child
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_none_or(|properties| {
                     !properties.contains_key("--w3cos-internal-text-line-width")
@@ -111,8 +112,8 @@ fn break_spaces_auto_width_block_does_not_pin_line_width_in_the_component_tree()
         "line-width wrapping is a legacy Taffy concern; the shared tree must stay unmarked so NG-on is unchanged, children={summary:?} parent_display={:?} parent_width={:?} parent_ws={:?} parent_marker={:?}",
         test_box.style.display,
         test_box.style.width,
-        test_box.style.white_space,
-        test_box.style.custom_properties,
+        test_box.style.white_space(),
+        test_box.style.custom_properties(),
     );
     assert!(
         test_box
@@ -147,7 +148,7 @@ fn grid_lanes_keeps_initial_align_items_in_the_component_tree() {
     fn find(component: &w3cos_std::Component) -> Option<&w3cos_std::Component> {
         if component
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|properties| {
                 properties.contains_key(crate::css_style::GRID_LANES_PROPERTY)
@@ -158,6 +159,6 @@ fn grid_lanes_keeps_initial_align_items_in_the_component_tree() {
         component.children.iter().find_map(find)
     }
     let container = find(&tree).expect("grid-lanes container");
-    assert_eq!(container.style.align_items, AlignItems::Stretch);
+    assert_eq!(container.style.align_items(), AlignItems::Stretch);
     crate::stylesheet::clear_rules();
 }

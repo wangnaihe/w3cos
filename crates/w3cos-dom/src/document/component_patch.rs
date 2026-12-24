@@ -105,10 +105,6 @@ impl Document {
         }
     }
 
-    fn live_node(&self, id: NodeId) -> Option<&crate::node::DomNode> {
-        self.nodes.get(id.0 as usize).and_then(Option::as_ref)
-    }
-
     /// Nodes touched since `base`, or `None` when the history is unusable.
     fn nodes_changed_since(&self, base: &ComponentBaseline) -> Option<Vec<NodeId>> {
         if base.global_seq != self.global_seq
@@ -360,7 +356,7 @@ impl PatchCx<'_> {
                 break;
             };
             if sibling_node.node_type == NodeType::Element {
-                if doc.computed_style_for(sibling).text_transform != TextTransform::None {
+                if doc.computed_style_for(sibling).text_transform() != TextTransform::None {
                     return Visit::NeedParent;
                 }
                 break;

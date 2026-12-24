@@ -66,9 +66,9 @@ fn unit(v: f32) -> f32 {
 
 fn has_marker(style: &Style, key: &str) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
-        .is_some_and(|props| props.contains_key(key))
+        .is_some_and(|props| props.may_contain(key) && props.contains_key(key))
 }
 
 fn row_axis(direction: FlexDirection) -> bool {
@@ -95,7 +95,7 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
     // (`block-size`) whose items carry `calc()` widths: gap-003/008 and
     // their references only agree while both sides ignore both, so they
     // stay on legacy together.
-    if style.custom_properties.as_ref().is_some_and(|props| {
+    if style.custom_properties().as_ref().is_some_and(|props| {
         props
             .keys()
             .any(|key| key.starts_with("--w3cos-internal-logical-size-"))
@@ -104,9 +104,9 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         let mut child = index + 1;
         while child < end {
             let item = flat[child].style;
-            if [item.width, item.min_width, item.max_width]
+            if [item.width, item.min_width(), item.max_width()]
                 .iter()
-                .any(|dim| matches!(dim, Dimension::Calc(_)))
+                .any(|dim| matches!(dim, Dimension::Calc { .. }))
             {
                 return Some("flex:logical-calc");
             }
@@ -118,7 +118,7 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
     // under `writing-mode`, neither of which is stored; both sides of
     // that reftest have to stay on legacy. `max-height` and `aspect-ratio`
     // make the main size definite enough to wrap here.
-    let column_wrap = style.flex_wrap != FlexWrap::NoWrap && !row_axis(style.flex_direction);
+    let column_wrap = style.flex_wrap() != FlexWrap::NoWrap && !row_axis(style.flex_direction());
     // `flex-line-count` also shrinks the cross space offered to the items
     // (Flexbox 2 §6.1); only the balancing step models its line count.
     if flex_line_count(style) > 1 && !has_marker(style, BALANCE_MARKER) {
@@ -127,18 +127,18 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
     if column_wrap
         && balance_min_lines(style).is_none()
         && matches!(style.height, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto)
         && !has_marker(style, "--w3cos-internal-aspect-ratio")
-        && (style.gap > 0.0
-            || style.row_gap.unwrap_or(0.0) > 0.0
-            || style.column_gap.unwrap_or(0.0) > 0.0)
+        && (style.gap() > 0.0
+            || style.row_gap().unwrap_or(0.0) > 0.0
+            || style.column_gap().unwrap_or(0.0) > 0.0)
     {
         return Some("flex:wrap-column");
     }
     // A nowrap row aligns first baselines below. Anything else with
     // `align-items: baseline` stays here, ahead of the later reasons.
     let baseline = baseline_reason(flat, index);
-    if style.align_items == AlignItems::Baseline
+    if style.align_items() == AlignItems::Baseline
         && let Some(reason) = baseline
     {
         return Some(reason);
@@ -150,15 +150,15 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
     // the existing stretch / flex-start path. Wrapped lines pack with the
     // same distribution as `justify-content`, including `space-between`,
     // `space-around`, and `space-evenly`.
-    if style.flex_wrap == FlexWrap::NoWrap
+    if style.flex_wrap() == FlexWrap::NoWrap
         && !matches!(
-            style.align_content,
+            style.align_content(),
             AlignContent::Stretch | AlignContent::FlexStart
         )
     {
         return Some("flex:align-content");
     }
-    let row = row_axis(style.flex_direction);
+    let row = row_axis(style.flex_direction());
     for child in rendered_children(flat, index) {
         let child_style = flat[child].style;
         if oof::is_out_of_flow(child_style) {
@@ -167,7 +167,7 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         if child_style.float != Float::None {
             return Some("flex:float");
         }
-        if child_style.align_self == AlignSelf::Baseline
+        if child_style.align_self() == AlignSelf::Baseline
             && let Some(reason) = baseline
         {
             return Some(reason);
@@ -192,7 +192,7 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         {
             return Some("flex:text-space");
         }
-        if subtree_has_float(flat, child) {
+        if super::cache::subtree_has_float(flat, child, || subtree_has_float(flat, child)) {
             return Some("flex:float-descendant");
         }
         // Percentage main sizes on the column item itself cycle through
@@ -213,9 +213,9 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
 /// (the typed enums fold it into `stretch`; `set_last_baseline` writes the
 /// marker).
 fn authored_last_baseline(container: &Style, child: &Style) -> bool {
-    let key = |name: &str| format!("--w3cos-internal-last-baseline-{name}");
-    has_marker(child, &key("align-self"))
-        || (child.align_self == AlignSelf::Auto && has_marker(container, &key("align-items")))
+    has_marker(child, "--w3cos-internal-last-baseline-align-self")
+        || (child.align_self() == AlignSelf::Auto
+            && has_marker(container, "--w3cos-internal-last-baseline-align-items"))
 }
 
 /// Whether the item can join the last-baseline group of a horizontal row
@@ -223,9 +223,9 @@ fn authored_last_baseline(container: &Style, child: &Style) -> bool {
 /// only horizontal items of a horizontal container.
 fn last_baseline_item(container: &Style, child: &Style) -> bool {
     use w3cos_std::style::WritingMode;
-    container.writing_mode == WritingMode::HorizontalTb
-        && child.writing_mode == WritingMode::HorizontalTb
-        && container.flex_wrap != FlexWrap::WrapReverse
+    container.writing_mode() == WritingMode::HorizontalTb
+        && child.writing_mode() == WritingMode::HorizontalTb
+        && container.flex_wrap() != FlexWrap::WrapReverse
         && authored_last_baseline(container, child)
 }
 
@@ -235,8 +235,8 @@ fn last_baseline_item(container: &Style, child: &Style) -> bool {
 fn item_align_with_last(container: &Style, child: &Style, auto_margin: bool) -> AlignItems {
     use w3cos_std::style::WritingMode;
     if !auto_margin
-        && container.writing_mode == WritingMode::HorizontalTb
-        && container.flex_wrap != FlexWrap::WrapReverse
+        && container.writing_mode() == WritingMode::HorizontalTb
+        && container.flex_wrap() != FlexWrap::WrapReverse
         && authored_last_baseline(container, child)
     {
         return AlignItems::FlexEnd;
@@ -254,18 +254,18 @@ fn item_align_with_last(container: &Style, child: &Style, auto_margin: bool) -> 
 /// its groups on NG but exports the container's own baseline.
 fn column_cross_baseline(flat: &[FlatNodeInfo], index: usize) -> bool {
     let style = flat[index].style;
-    if row_axis(style.flex_direction) || style.direction == TextDirection::Rtl {
+    if row_axis(style.flex_direction()) || style.direction() == TextDirection::Rtl {
         return false;
     }
-    if style.flex_wrap == FlexWrap::WrapReverse {
+    if style.flex_wrap() == FlexWrap::WrapReverse {
         return false;
     }
-    if style.flex_wrap != FlexWrap::NoWrap && !matches!(style.height, Dimension::Auto) {
+    if style.flex_wrap() != FlexWrap::NoWrap && !matches!(style.height, Dimension::Auto) {
         return false;
     }
-    style.align_items == AlignItems::Baseline
+    style.align_items() == AlignItems::Baseline
         || rendered_children(flat, index)
-            .any(|child| flat[child].style.align_self == AlignSelf::Baseline)
+            .any(|child| flat[child].style.align_self() == AlignSelf::Baseline)
 }
 
 /// The item's first or last baseline, measured from `origin` (the item's
@@ -309,8 +309,8 @@ fn unexported_baseline(flat: &[FlatNodeInfo], index: usize) -> bool {
             return true;
         }
         if style.display == Display::Flex
-            && style.flex_wrap != FlexWrap::NoWrap
-            && !row_axis(style.flex_direction)
+            && style.flex_wrap() != FlexWrap::NoWrap
+            && !row_axis(style.flex_direction())
         {
             return true;
         }
@@ -338,23 +338,23 @@ fn baseline_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> 
     // Column baseline groups are implemented for a horizontal-tb
     // container (cross axis = inline). A vertical container stays on
     // legacy. Row items still need an exported first baseline.
-    if !row_axis(style.flex_direction) {
-        if style.writing_mode != w3cos_std::style::WritingMode::HorizontalTb {
+    if !row_axis(style.flex_direction()) {
+        if style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb {
             return Some("flex:baseline-column");
         }
         // #447: definite-height wrap and rtl stay on legacy. A
         // `wrap-reverse` column lays out its baseline groups on LayoutNG
         // (flex_column_baseline_groups_match_chrome).
-        if style.direction == TextDirection::Rtl {
+        if style.direction() == TextDirection::Rtl {
             return Some("flex:baseline");
         }
-        if style.flex_wrap != FlexWrap::NoWrap && !matches!(style.height, Dimension::Auto) {
+        if style.flex_wrap() != FlexWrap::NoWrap && !matches!(style.height, Dimension::Auto) {
             return Some("flex:baseline");
         }
         return None;
     }
     for child in rendered_children(flat, index) {
-        if baseline_participant(style.align_items, flat[child].style.align_self)
+        if baseline_participant(style.align_items(), flat[child].style.align_self())
             && unexported_baseline(flat, child)
         {
             return Some("flex:baseline-nested");
@@ -490,14 +490,20 @@ fn percent_block_size(style: &Style) -> bool {
     // `flex-basis: 0%` is a definite zero (`flex: 1`), not a cyclic
     // percentage. A non-zero percentage basis or a percentage block size
     // still cycles through the automatic minimum.
-    let basis = match style.flex_basis {
+    let basis = match style.flex_basis() {
         Dimension::Percent(value) => value.abs() > EPS,
         _ => false,
     };
     basis
-        || style.height.has_percentage()
-        || style.min_height.has_percentage()
-        || style.max_height.has_percentage()
+        || matches!(style.height, Dimension::Percent(_) | Dimension::Calc { .. })
+        || matches!(
+            style.min_height(),
+            Dimension::Percent(_) | Dimension::Calc { .. }
+        )
+        || matches!(
+            style.max_height(),
+            Dimension::Percent(_) | Dimension::Calc { .. }
+        )
 }
 
 struct Item {
@@ -571,7 +577,7 @@ fn outer_at(item: &Item, content: f32) -> f32 {
 }
 
 fn to_content(style: &Style, edges: f32, size: f32) -> f32 {
-    match style.box_sizing {
+    match style.box_sizing() {
         BoxSizing::BorderBox => (size - edges).max(0.0),
         BoxSizing::ContentBox => size.max(0.0),
     }
@@ -587,9 +593,7 @@ fn definite(
 ) -> Option<Option<f32>> {
     match dim {
         Dimension::Auto => Some(None),
-        Dimension::Percent(_) | Dimension::Calc(_) if basis.is_none() && dim.has_percentage() => {
-            None
-        }
+        Dimension::Percent(_) | Dimension::Calc { .. } if basis.is_none() => None,
         other => Some(block::resolve_length(other, basis, style, space)),
     }
 }
@@ -602,7 +606,7 @@ fn spacing_px(style: &Style, spacing: Spacing, cb: f32, space: &ConstraintSpace)
 }
 
 fn is_rtl(style: &Style) -> bool {
-    style.direction == TextDirection::Rtl
+    style.direction() == TextDirection::Rtl
 }
 
 /// Set on a vertical-writing-mode flex container whose axes
@@ -620,7 +624,7 @@ struct Flip {
 
 fn flip(style: &Style) -> Flip {
     match style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|p| p.get(VERTICAL_MARKER))
     {
@@ -689,14 +693,14 @@ fn cross_margin_sides(
 fn item_align(container: &Style, child: &Style) -> AlignItems {
     let (start, end) = cross_margin_sides(
         child,
-        container.flex_direction,
-        container.flex_wrap == FlexWrap::WrapReverse,
+        container.flex_direction(),
+        container.flex_wrap() == FlexWrap::WrapReverse,
         flip(container),
     );
     if matches!(start, Spacing::Auto) || matches!(end, Spacing::Auto) {
         AlignItems::FlexStart
     } else {
-        used_align(container.align_items, child.align_self)
+        used_align(container.align_items(), child.align_self())
     }
 }
 
@@ -723,7 +727,7 @@ fn content_minmax(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpace) 
             super::table::content_intrinsic_border_box(flat, index, space).why("flex:intrinsic")?;
         let style = info.style;
         let side = |spacing| spacing_px(style, spacing, 0.0, space);
-        let edges = if style.border_collapse {
+        let edges = if style.border_collapse() {
             0.0
         } else {
             let border = block::border_widths(style);
@@ -746,13 +750,13 @@ fn content_minmax(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpace) 
         // the container. DOM lowering forces `flex-shrink: 0`, so the
         // 300px default cannot shrink; a positive flex-grow fills from a
         // zero base instead (display-flex-svg-overflow-default).
-        if info.style.flex_grow > 0.0
+        if info.style.flex_grow() > 0.0
             && matches!(info.style.width, Dimension::Auto)
             && matches!(info.style.height, Dimension::Auto)
-            && matches!(info.style.min_width, Dimension::Auto)
-            && matches!(info.style.max_width, Dimension::Auto)
-            && matches!(info.style.min_height, Dimension::Auto)
-            && matches!(info.style.max_height, Dimension::Auto)
+            && matches!(info.style.min_width(), Dimension::Auto)
+            && matches!(info.style.max_width(), Dimension::Auto)
+            && matches!(info.style.min_height(), Dimension::Auto)
+            && matches!(info.style.max_height(), Dimension::Auto)
             && matches!(info.kind, w3cos_std::ComponentKind::SvgDocument { .. })
             && !block::svg_has_intrinsic_ratio(info.kind, info.style)
         {
@@ -848,7 +852,7 @@ pub(super) fn container_min_max_at(
     if block::size_contained(style) {
         return Some(MinMax::exact(block::contain_intrinsic_size(style).0));
     }
-    let row = row_axis(style.flex_direction);
+    let row = row_axis(style.flex_direction());
     let line = match block {
         Some(block) => Some(block),
         // A percentage height of an indefinite containing block is `auto`
@@ -874,10 +878,12 @@ pub(super) fn container_min_max_at(
             }
         }
     };
-    let multiline = style.flex_wrap != FlexWrap::NoWrap;
+    let multiline = style.flex_wrap() != FlexWrap::NoWrap;
     let column_line = if !row && multiline {
-        line.or(block::resolve_length(style.max_height, None, style, space)
-            .map(|size| to_content(style, item_edges(style, space, 0.0, false), size)))
+        line.or(
+            block::resolve_length(style.max_height(), None, style, space)
+                .map(|size| to_content(style, item_edges(style, space, 0.0, false), size)),
+        )
     } else {
         None
     };
@@ -890,7 +896,7 @@ pub(super) fn container_min_max_at(
     let use_spec = row
         && rendered_children(flat, index).any(|child| {
             !oof::is_out_of_flow(flat[child].style)
-                && matches!(flat[child].style.flex_basis, Dimension::Px(_))
+                && matches!(flat[child].style.flex_basis(), Dimension::Px(_))
         });
     for child in rendered_children(flat, index) {
         if oof::is_out_of_flow(flat[child].style) {
@@ -934,7 +940,7 @@ pub(super) fn container_min_max_at(
         }
     }
     if row && count > 1 {
-        let gaps = style.column_gap.unwrap_or(style.gap).max(0.0) * (count - 1) as f32;
+        let gaps = style.column_gap().unwrap_or(style.gap()).max(0.0) * (count - 1) as f32;
         sizes.max += gaps;
         if !multiline {
             sizes.min = sizes.min.map(|min| min + gaps);
@@ -945,7 +951,7 @@ pub(super) fn container_min_max_at(
             if use_spec {
                 return super::bail("flex:balance-intrinsic-basis");
             }
-            let gap = style.column_gap.unwrap_or(style.gap).max(0.0);
+            let gap = style.column_gap().unwrap_or(style.gap()).max(0.0);
             sizes.max = balanced_min_extent(&row_maxes, gap, lines);
         }
     }
@@ -1021,8 +1027,8 @@ fn spec_item(
         min,
         max,
         outer_extra,
-        grow: style.flex_grow.max(0.0),
-        shrink: style.flex_shrink.max(0.0),
+        grow: style.flex_grow().max(0.0),
+        shrink: style.flex_shrink().max(0.0),
     })
 }
 
@@ -1094,8 +1100,8 @@ fn column_wrap_max_content(
     main: f32,
 ) -> Option<f32> {
     let style = flat[index].style;
-    let row_gap = style.row_gap.unwrap_or(style.gap).max(0.0);
-    let column_gap = style.column_gap.unwrap_or(style.gap).max(0.0);
+    let row_gap = style.row_gap().unwrap_or(style.gap()).max(0.0);
+    let column_gap = style.column_gap().unwrap_or(style.gap()).max(0.0);
     let items = column_wrap_items(flat, index, space, Some(main), None, 1)?;
     let mut total = 0.0_f32;
     let mut lines = 0usize;
@@ -1132,7 +1138,7 @@ fn column_wrap_items(
     let mut children: Vec<usize> = rendered_children(flat, index)
         .filter(|&child| !oof::is_out_of_flow(flat[child].style))
         .collect();
-    children.sort_by_key(|&child| flat[child].style.order);
+    w3cos_std::cold_sort::sort_by_key(&mut children, |&child| flat[child].style.order());
     let mut items = Vec::with_capacity(children.len());
     for child in children {
         let child_style = flat[child].style;
@@ -1142,14 +1148,14 @@ fn column_wrap_items(
             .max(0.0);
         let main_edges = item_edges(child_style, space, 0.0, false);
         let cross_edges = item_edges(child_style, space, 0.0, true);
-        let (start, end) = main_margin_sides(child_style, style.flex_direction, flip(style));
+        let (start, end) = main_margin_sides(child_style, style.flex_direction(), flip(style));
         let main_margins =
             spacing_px(child_style, start, 0.0, space) + spacing_px(child_style, end, 0.0, space);
         let (cross_start, cross_end) =
-            cross_margin_sides(child_style, style.flex_direction, false, flip(style));
+            cross_margin_sides(child_style, style.flex_direction(), false, flip(style));
         let cross_margins = spacing_px(child_style, cross_start, 0.0, space)
             + spacing_px(child_style, cross_end, 0.0, space);
-        let basis_auto = matches!(child_style.flex_basis, Dimension::Auto)
+        let basis_auto = matches!(child_style.flex_basis(), Dimension::Auto)
             && matches!(child_style.height, Dimension::Auto);
         let measured = if basis_auto {
             let mut width = (cross - cross_margins - cross_edges).max(0.0);
@@ -1157,7 +1163,10 @@ fn column_wrap_items(
             // content width, not its max-content contribution
             // (balance-percentage-size-001).
             if let Some(basis) = inner_width
-                && child_style.width.has_percentage()
+                && matches!(
+                    child_style.width,
+                    Dimension::Percent(_) | Dimension::Calc { .. }
+                )
                 && let Some(size) =
                     block::resolve_length(child_style.width, Some(basis), child_style, space)
             {
@@ -1169,7 +1178,7 @@ fn column_wrap_items(
                 && lines > 1
                 && matches!(child_style.width, Dimension::Auto)
             {
-                let column_gap = style.column_gap.unwrap_or(style.gap).max(0.0);
+                let column_gap = style.column_gap().unwrap_or(style.gap()).max(0.0);
                 let share = (basis - column_gap * (lines - 1) as f32) / lines as f32;
                 width = width.min(to_content(
                     child_style,
@@ -1281,7 +1290,7 @@ fn balanced_column_extent(
     inner_width: f32,
 ) -> Option<f32> {
     let style = flat[index].style;
-    let row_gap = style.row_gap.unwrap_or(style.gap).max(0.0);
+    let row_gap = style.row_gap().unwrap_or(style.gap()).max(0.0);
     let items = column_wrap_items(flat, index, space, None, Some(inner_width), lines)?;
     let outers: Vec<f32> = items.iter().map(|item| item.0).collect();
     Some(balanced_min_extent(&outers, row_gap, lines))
@@ -1296,8 +1305,8 @@ fn balanced_column_max_content(
     lines: usize,
 ) -> Option<f32> {
     let style = flat[index].style;
-    let row_gap = style.row_gap.unwrap_or(style.gap).max(0.0);
-    let column_gap = style.column_gap.unwrap_or(style.gap).max(0.0);
+    let row_gap = style.row_gap().unwrap_or(style.gap()).max(0.0);
+    let column_gap = style.column_gap().unwrap_or(style.gap()).max(0.0);
     let items = column_wrap_items(flat, index, space, None, None, 1)?;
     let outers: Vec<f32> = items.iter().map(|item| item.0).collect();
     let ranges = min_max_partition(&outers, row_gap, lines);
@@ -1383,7 +1392,8 @@ fn stretched_ratio_main(
         return Some(None);
     };
     let mut inline = ratio.inline_from_block(stretched);
-    if matches!(style.min_width, Dimension::Auto) && !block::computed_scrolls_in_axis(style, true) {
+    if matches!(style.min_width(), Dimension::Auto) && !block::computed_scrolls_in_axis(style, true)
+    {
         let content = content_minmax(flat, child, space).why("flex:intrinsic")?;
         inline = inline.max(content.min.unwrap_or(content.max));
     }
@@ -1402,14 +1412,15 @@ fn stretched_row_cross(
     line: Option<f32>,
 ) -> Option<Option<f32>> {
     let style = flat[child].style;
-    let (start, end) = cross_margin_sides(style, container.flex_direction, false, flip(container));
+    let (start, end) =
+        cross_margin_sides(style, container.flex_direction(), false, flip(container));
     let Some(line) = line else {
         return Some(None);
     };
-    if !row_axis(container.flex_direction)
-        || container.flex_wrap != FlexWrap::NoWrap
+    if !row_axis(container.flex_direction())
+        || container.flex_wrap() != FlexWrap::NoWrap
         || !matches!(style.height, Dimension::Auto)
-        || used_align(container.align_items, style.align_self) != AlignItems::Stretch
+        || used_align(container.align_items(), style.align_self()) != AlignItems::Stretch
         || matches!(start, Spacing::Auto)
         || matches!(end, Spacing::Auto)
     {
@@ -1443,19 +1454,20 @@ fn stretched_column_wrap_max(
     line: Option<f32>,
 ) -> Option<Option<f32>> {
     let style = flat[child].style;
-    let (start, end) = cross_margin_sides(style, container.flex_direction, false, flip(container));
+    let (start, end) =
+        cross_margin_sides(style, container.flex_direction(), false, flip(container));
     let Some(line) = line else {
         return Some(None);
     };
-    if !row_axis(container.flex_direction)
-        || container.flex_wrap != FlexWrap::NoWrap
+    if !row_axis(container.flex_direction())
+        || container.flex_wrap() != FlexWrap::NoWrap
         || !block::is_author_flex(style)
-        || row_axis(style.flex_direction)
-        || style.flex_wrap == FlexWrap::NoWrap
-        || !matches!(style.flex_basis, Dimension::Auto)
+        || row_axis(style.flex_direction())
+        || style.flex_wrap() == FlexWrap::NoWrap
+        || !matches!(style.flex_basis(), Dimension::Auto)
         || !matches!(style.width, Dimension::Auto)
         || !matches!(style.height, Dimension::Auto)
-        || used_align(container.align_items, style.align_self) != AlignItems::Stretch
+        || used_align(container.align_items(), style.align_self()) != AlignItems::Stretch
         || matches!(start, Spacing::Auto)
         || matches!(end, Spacing::Auto)
     {
@@ -1504,7 +1516,7 @@ fn column_aspect_main(style: &Style, content_width: f32) -> Option<f32> {
 /// marker (a width/height ratio), whatever the item's own sizes are.
 fn aspect_block_size(style: &Style, content_width: f32) -> Option<f32> {
     let ratio = style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-internal-aspect-ratio")?
         .parse::<f32>()
@@ -1599,8 +1611,8 @@ fn inline_contribution(
     // §5.2.1, Blink's ComputeMinAndMaxContentContribution). A replaced
     // box's is compressible: its min-content contribution is zero
     // (§5.2.2).
-    let cyclic =
-        style.width.has_percentage() && definite(style.width, None, style, space).is_none();
+    let cyclic = matches!(style.width, Dimension::Percent(_) | Dimension::Calc { .. })
+        && definite(style.width, None, style, space).is_none();
     let sizes = match definite(style.width, None, style, space).unwrap_or(None) {
         Some(size) => MinMax::exact(to_content(style, edges, size) + edges),
         None => {
@@ -1625,10 +1637,10 @@ fn inline_contribution(
 /// needs no separate walk of the item's content.
 fn defers_column_content_min(flat: &[FlatNodeInfo], index: usize, row: bool) -> bool {
     let style = flat[index].style;
-    !row && matches!(style.min_height, Dimension::Auto)
+    !row && matches!(style.min_height(), Dimension::Auto)
         && matches!(style.height, Dimension::Auto)
-        && matches!(style.flex_basis, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto | Dimension::Px(_))
+        && matches!(style.flex_basis(), Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto | Dimension::Px(_))
         && !has_marker(style, "--w3cos-internal-flex-basis-content")
         && !has_marker(style, "--w3cos-internal-aspect-ratio")
         && !block::computed_scrolls_in_axis(style, false)
@@ -1664,7 +1676,7 @@ fn block_content_min(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpac
     // the sum of its items: lay it out (Blink lays out the flex item to
     // get its content block size, FlexLayoutAlgorithm::ConstructAndAppend
     // FlexItems).
-    if block::is_author_flex(info.style) && row_axis(info.style.flex_direction) {
+    if block::is_author_flex(info.style) && row_axis(info.style.flex_direction()) {
         let laid =
             block::layout_block_sized(flat, index, space, false, None).why("flex:nested-row")?;
         let border = block::border_widths(info.style);
@@ -1718,12 +1730,12 @@ fn block_contribution(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpa
     };
     // A length `min-height` / `max-height` bounds the box's block size
     // (flex-minimum-height-flex-items-019).
-    let inner = if let Dimension::Px(min) = style.min_height {
+    let inner = if let Dimension::Px(min) = style.min_height() {
         inner.max(to_content(style, edges, min))
     } else {
         inner
     };
-    let inner = if let Dimension::Px(max) = style.max_height {
+    let inner = if let Dimension::Px(max) = style.max_height() {
         inner.min(to_content(style, edges, max))
     } else {
         inner
@@ -1759,9 +1771,9 @@ fn resolve_main_limits_with(
     defer_content_min: bool,
 ) -> Option<(f32, f32)> {
     let (min_dim, max_dim, specified) = if row {
-        (style.min_width, style.max_width, style.width)
+        (style.min_width(), style.max_width(), style.width)
     } else {
-        (style.min_height, style.max_height, style.height)
+        (style.min_height(), style.max_height(), style.height)
     };
     let min = if matches!(min_dim, Dimension::Auto) && defer_content_min {
         0.0
@@ -1782,7 +1794,7 @@ fn resolve_main_limits_with(
                 | w3cos_std::ComponentKind::Canvas { .. }
                 | w3cos_std::ComponentKind::SvgDocument { .. }
         ) && !matches!(main_dim, Dimension::Auto)
-            && !cross_dim.has_percentage();
+            && !matches!(cross_dim, Dimension::Percent(_) | Dimension::Calc { .. });
         let content_min = if natural_replaced {
             // A replaced item's min-content size is its natural size (its
             // own main size read as auto), with a definite cross size
@@ -1840,14 +1852,14 @@ fn flex_base(
     measured: Option<f32>,
 ) -> Option<f32> {
     let property = if row { style.width } else { style.height };
-    let basis = match style.flex_basis {
+    let basis = match style.flex_basis() {
         Dimension::Auto => property,
         other => other,
     };
     // A percentage flex-basis against an indefinite container main size
     // behaves as `content` (css-flexbox §7.2.1; percentage-heights-017).
     let resolved = if (!row && inner.is_none() && matches!(basis, Dimension::Percent(_)))
-        || (matches!(style.flex_basis, Dimension::Auto)
+        || (matches!(style.flex_basis(), Dimension::Auto)
             && has_marker(style, "--w3cos-internal-flex-basis-content"))
     {
         Some(None)
@@ -2039,7 +2051,7 @@ fn align_lines(kind: AlignContent, free: f32, count: usize) -> (f32, f32) {
 /// `justify-content: safe <position>`.
 fn safe_justify(style: &Style) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get("--w3cos-internal-justify-content"))
         .is_some_and(|value| value.split_ascii_whitespace().any(|token| token == "safe"))
@@ -2051,7 +2063,7 @@ fn safe_justify(style: &Style) -> bool {
 /// container were ltr.
 fn side_keyword(style: &Style) -> Option<&str> {
     let value = style
-        .custom_properties
+        .custom_properties()
         .as_ref()?
         .get("--w3cos-internal-justify-content")?;
     let keyword = value.split_ascii_whitespace().last()?;
@@ -2066,16 +2078,16 @@ fn side_keyword(style: &Style) -> Option<&str> {
 /// to resolve: an rtl container, or a `row-reverse` one (whose main-start
 /// edge is the physical right under ltr).
 fn side_keyword_needs_direction(style: &Style) -> bool {
-    is_rtl(style) || style.flex_direction == FlexDirection::RowReverse
+    is_rtl(style) || style.flex_direction() == FlexDirection::RowReverse
 }
 
 /// A `start` / `end` / `left` / `right` keyword on a horizontal-tb column
 /// or reversed column, whose physical resolution ignores the direction.
 fn is_physical_column_side(style: &Style) -> bool {
     matches!(
-        style.flex_direction,
+        style.flex_direction(),
         FlexDirection::Column | FlexDirection::ColumnReverse
-    ) && style.writing_mode == w3cos_std::style::WritingMode::HorizontalTb
+    ) && style.writing_mode() == w3cos_std::style::WritingMode::HorizontalTb
         && matches!(
             side_keyword(style),
             Some("start" | "end" | "left" | "right")
@@ -2089,7 +2101,7 @@ fn rtl_justify_unsupported(style: &Style) -> bool {
         && !is_physical_column_side(style)
         && side_keyword_needs_direction(style)
         && (!matches!(
-            style.flex_direction,
+            style.flex_direction(),
             FlexDirection::Row | FlexDirection::RowReverse
         ) || !matches!(
             side_keyword(style),
@@ -2109,7 +2121,7 @@ fn justify_kind(style: &Style) -> JustifyContent {
         && let Some(keyword) = side_keyword(style)
     {
         let top = keyword != "end";
-        let reverse = style.flex_direction == FlexDirection::ColumnReverse;
+        let reverse = style.flex_direction() == FlexDirection::ColumnReverse;
         return if top != reverse {
             JustifyContent::FlexStart
         } else {
@@ -2119,12 +2131,12 @@ fn justify_kind(style: &Style) -> JustifyContent {
     // The enum folds `left` / `right` into `flex-start`, so even a plain
     // ltr row reads the authored keyword.
     if matches!(
-        style.flex_direction,
+        style.flex_direction(),
         FlexDirection::Row | FlexDirection::RowReverse
     ) && let Some(keyword) = side_keyword(style)
         && matches!(keyword, "start" | "end" | "left" | "right")
     {
-        let reverse = style.flex_direction == FlexDirection::RowReverse;
+        let reverse = style.flex_direction() == FlexDirection::RowReverse;
         let left_is_main_start = is_rtl(style) == reverse;
         let main_start = match keyword {
             "left" => left_is_main_start,
@@ -2138,25 +2150,28 @@ fn justify_kind(style: &Style) -> JustifyContent {
             JustifyContent::FlexEnd
         };
     }
-    style.justify_content
+    style.justify_content()
 }
 
 /// Markers that change what a container or item lays out as in ways the
 /// transposed axes do not model (logical sizes, intrinsic keywords, aspect
 /// ratios, unrecognized flex values, safe alignment, balancing).
 pub(super) fn vertical_unmodelled_marker(style: &Style) -> bool {
-    style.custom_properties.as_ref().is_some_and(|properties| {
-        properties.keys().any(|key| {
-            key.starts_with("--w3cos-internal-")
-                && (key.contains("logical-size")
-                    || key.contains("keyword")
-                    || key.contains("aspect-ratio")
-                    || key.contains("unrecognized")
-                    || key.contains("safe-")
-                    || key.contains("line-count")
-                    || key.contains("balance"))
+    style
+        .custom_properties()
+        .as_ref()
+        .is_some_and(|properties| {
+            properties.keys().any(|key| {
+                key.starts_with("--w3cos-internal-")
+                    && (key.contains("logical-size")
+                        || key.contains("keyword")
+                        || key.contains("aspect-ratio")
+                        || key.contains("unrecognized")
+                        || key.contains("safe-")
+                        || key.contains("line-count")
+                        || key.contains("balance"))
+            })
         })
-    })
 }
 
 pub(super) fn percent_spacing(edges: &w3cos_std::style::Edges) -> bool {
@@ -2186,7 +2201,7 @@ pub(super) fn vertical_flex_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
         // Sideways modes share the vertical block flow (`sideways-rl` is
         // `vertical-rl`); `sideways-lr` additionally runs its inline axis
         // bottom to top, which `direction: ltr` already means for it.
-        let (block, sideways_lr) = match style.writing_mode {
+        let (block, sideways_lr) = match style.writing_mode() {
             WritingMode::VerticalRl | WritingMode::SidewaysRl => ("rl", false),
             WritingMode::VerticalLr => ("lr", false),
             WritingMode::SidewaysLr => ("lr", true),
@@ -2200,13 +2215,13 @@ pub(super) fn vertical_flex_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
         if style.display != Display::Flex
             || !matches!(style.width, Dimension::Px(_))
             || !matches!(style.height, Dimension::Px(_))
-            || !limit_ok(style.min_width)
-            || !limit_ok(style.min_height)
-            || !limit_ok(style.max_width)
-            || !limit_ok(style.max_height)
+            || !limit_ok(style.min_width())
+            || !limit_ok(style.min_height())
+            || !limit_ok(style.max_width())
+            || !limit_ok(style.max_height())
             || percent_spacing(&style.margin)
             || percent_spacing(&style.padding)
-            || style.align_items == AlignItems::Baseline
+            || style.align_items() == AlignItems::Baseline
             || vertical_unmodelled_marker(style)
             || side_keyword(style).is_some()
         {
@@ -2220,10 +2235,10 @@ pub(super) fn vertical_flex_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                     && !(qualifies[child]
                         && matches!(child_style.width, Dimension::Px(_))
                         && matches!(child_style.height, Dimension::Px(_))))
-                || child_style.writing_mode != style.writing_mode
+                || child_style.writing_mode() != style.writing_mode()
                 || child_style.position != w3cos_std::style::Position::Static
                 || child_style.float != Float::None
-                || child_style.align_self == AlignSelf::Baseline
+                || child_style.align_self() == AlignSelf::Baseline
                 || percent_spacing(&child_style.margin)
                 || percent_spacing(&child_style.padding)
                 || vertical_unmodelled_marker(child_style)
@@ -2236,22 +2251,22 @@ pub(super) fn vertical_flex_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
             continue;
         }
         let mut transposed = style.clone();
-        transposed.flex_direction = match style.flex_direction {
+        transposed.set_flex_direction(match style.flex_direction() {
             FlexDirection::Row => FlexDirection::Column,
             FlexDirection::RowReverse => FlexDirection::ColumnReverse,
             FlexDirection::Column => FlexDirection::Row,
             FlexDirection::ColumnReverse => FlexDirection::RowReverse,
-        };
-        transposed.row_gap = Some(style.column_gap.unwrap_or(style.gap));
-        transposed.column_gap = Some(style.row_gap.unwrap_or(style.gap));
-        transposed.direction = TextDirection::Ltr;
+        });
+        transposed.set_row_gap(Some(style.column_gap().unwrap_or(style.gap())));
+        transposed.set_column_gap(Some(style.row_gap().unwrap_or(style.gap())));
+        transposed.set_direction(TextDirection::Ltr);
         let value = if is_rtl(style) != sideways_lr {
             format!("{block} rtl")
         } else {
             block.to_string()
         };
         transposed
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(VERTICAL_MARKER.to_string(), value);
         qualifies[index] = true;
@@ -2399,13 +2414,13 @@ fn layout_item_basis(
     // basis (percentage-heights-007), or one whose height transfers from an
     // aspect ratio (flex-aspect-ratio-032).
     let style = flat[index].style;
-    let inflexible_length = (style.flex_grow <= 0.0
-        && style.flex_shrink <= 0.0
-        && matches!(style.flex_basis, Dimension::Px(_)))
+    let inflexible_length = (style.flex_grow() <= 0.0
+        && style.flex_shrink() <= 0.0
+        && matches!(style.flex_basis(), Dimension::Px(_)))
         // `flex-basis: auto` over a length `height` keeps that height a
         // percentage basis; `flex-basis: content` does not
         // (flex-basis-content-percentage-height, percentage-heights-016).
-        || (matches!(style.flex_basis, Dimension::Auto)
+        || (matches!(style.flex_basis(), Dimension::Auto)
             && matches!(style.height, Dimension::Px(_))
             && !has_marker(style, "--w3cos-internal-flex-basis-content"));
     nested.fixed_block_indefinite = (!row
@@ -2468,7 +2483,7 @@ fn layout_with(
         // (container_min_max_at), as for a block.
         metrics = block::apply_width_keywords(flat, index, space, metrics)?;
     }
-    let direction = style.flex_direction;
+    let direction = style.flex_direction();
     let row = row_axis(direction);
     let reverse = reverse_axis(direction);
     let [bt, br, bb, bl] = metrics.border;
@@ -2494,9 +2509,9 @@ fn layout_with(
     if specified_height.is_none() && block::size_contained(style) {
         specified_height = Some(block::contain_intrinsic_size(style).1);
     }
-    let column_wrap = !row && style.flex_wrap != FlexWrap::NoWrap;
+    let column_wrap = !row && style.flex_wrap() != FlexWrap::NoWrap;
     let max_main = if column_wrap {
-        block::resolve_length(style.max_height, space.percentage_block, style, space)
+        block::resolve_length(style.max_height(), space.percentage_block, style, space)
             .map(|size| to_content_h(size))
     } else {
         None
@@ -2524,9 +2539,9 @@ fn layout_with(
         (None, false)
     };
     let gap = if row {
-        style.column_gap.unwrap_or(style.gap)
+        style.column_gap().unwrap_or(style.gap())
     } else {
-        style.row_gap.unwrap_or(style.gap)
+        style.row_gap().unwrap_or(style.gap())
     }
     .max(0.0);
 
@@ -2567,7 +2582,7 @@ fn layout_with(
         // (flex-item-percentage-height-img-001).
         let basis_space;
         let measure_space = if row
-            && style.flex_wrap == FlexWrap::NoWrap
+            && style.flex_wrap() == FlexWrap::NoWrap
             && matches!(child_style.height, Dimension::Auto)
             && !block::is_replaced(flat[child].kind)
             && item_align(style, child_style) == AlignItems::Stretch
@@ -2629,7 +2644,7 @@ fn layout_with(
         let (cross_start, cross_end) = cross_margin_sides(
             child_style,
             direction,
-            style.flex_wrap == FlexWrap::WrapReverse,
+            style.flex_wrap() == FlexWrap::WrapReverse,
             flip(style),
         );
         let (auto_main_start, auto_main_end) = (
@@ -2695,7 +2710,7 @@ fn layout_with(
             // with its line's share of the width
             // (balance-available-size-001).
             if column_wrap && let Some(lines) = balance_min_lines(style) {
-                let column_gap = style.column_gap.unwrap_or(style.gap).max(0.0);
+                let column_gap = style.column_gap().unwrap_or(style.gap()).max(0.0);
                 let share = (inner_width - column_gap * (lines - 1) as f32) / lines as f32;
                 available = available
                     .min((share - margin_cross_start - margin_cross_end - cross_edges).max(0.0));
@@ -2780,14 +2795,14 @@ fn layout_with(
                 None => None,
             };
         }
-        let content_basis = matches!(child_style.flex_basis, Dimension::Auto)
+        let content_basis = matches!(child_style.flex_basis(), Dimension::Auto)
             && has_marker(child_style, "--w3cos-internal-flex-basis-content");
-        let basis_auto = (matches!(child_style.flex_basis, Dimension::Auto)
+        let basis_auto = (matches!(child_style.flex_basis(), Dimension::Auto)
             && matches!(child_style.height, Dimension::Auto))
             || content_basis
             // A percentage basis with an indefinite main size is `content`.
             || (inner_main.is_none()
-                && matches!(child_style.flex_basis, Dimension::Percent(_)));
+                && matches!(child_style.flex_basis(), Dimension::Percent(_)));
         // `flex-basis: content` on a column item with an aspect ratio and a
         // definite width: the block size transferred from that width, not
         // the item's own `height` (css-flexbox §9.2.3 B; flex-aspect-ratio-022).
@@ -2835,14 +2850,14 @@ fn layout_with(
         };
         let min = match (flat[child].kind, measured) {
             (w3cos_std::ComponentKind::Text { .. }, Some(height))
-                if !row && matches!(child_style.min_height, Dimension::Auto) =>
+                if !row && matches!(child_style.min_height(), Dimension::Auto) =>
             {
                 min.max(height)
             }
             (kind, Some(height))
                 if block::is_replaced(kind)
                     && !row
-                    && matches!(child_style.min_height, Dimension::Auto)
+                    && matches!(child_style.min_height(), Dimension::Auto)
                     && !block::computed_scrolls_in_axis(child_style, false) =>
             {
                 height.min(max)
@@ -2853,7 +2868,7 @@ fn layout_with(
             (kind, _)
                 if !row
                     && !block::is_replaced(kind)
-                    && matches!(child_style.min_height, Dimension::Auto)
+                    && matches!(child_style.min_height(), Dimension::Auto)
                     && matches!(child_style.height, Dimension::Auto)
                     && !block::computed_scrolls_in_axis(child_style, false) =>
             {
@@ -2885,10 +2900,10 @@ fn layout_with(
             stretched_ratio_main(flat, child, style, space, inner_width, specified_height)
                 .why("flex:aspect-ratio")?
         {
-            if matches!(child_style.flex_basis, Dimension::Auto) {
+            if matches!(child_style.flex_basis(), Dimension::Auto) {
                 base = transferred;
             }
-            if matches!(child_style.min_width, Dimension::Auto)
+            if matches!(child_style.min_width(), Dimension::Auto)
                 && !block::computed_scrolls_in_axis(child_style, true)
             {
                 min = transferred.min(max);
@@ -2904,16 +2919,16 @@ fn layout_with(
                 flat[child].kind,
                 w3cos_std::ComponentKind::SvgDocument { .. }
             ) || block::svg_has_intrinsic_ratio(flat[child].kind, child_style);
-            if transfer && matches!(child_style.flex_basis, Dimension::Auto) {
+            if transfer && matches!(child_style.flex_basis(), Dimension::Auto) {
                 base = transferred;
             }
             if transfer
-                && matches!(child_style.min_width, Dimension::Auto)
+                && matches!(child_style.min_width(), Dimension::Auto)
                 && !block::computed_scrolls_in_axis(child_style, true)
             {
                 min = transferred.min(max);
             }
-        } else if matches!(child_style.min_width, Dimension::Auto)
+        } else if matches!(child_style.min_width(), Dimension::Auto)
             && !block::computed_scrolls_in_axis(child_style, true)
         {
             // With a specified width the content size suggestion is still
@@ -2959,9 +2974,9 @@ fn layout_with(
         .why("flex:keyword-limit")?;
         items.push(Item {
             index: child,
-            order: child_style.order,
-            grow: child_style.flex_grow.max(0.0),
-            shrink: child_style.flex_shrink.max(0.0),
+            order: child_style.order(),
+            grow: child_style.flex_grow().max(0.0),
+            shrink: child_style.flex_shrink().max(0.0),
             base,
             min,
             max,
@@ -2980,7 +2995,7 @@ fn layout_with(
             auto_cross_end,
             align: item_align_with_last(style, child_style, auto_cross_start || auto_cross_end),
             last_baseline: (row
-                || style.writing_mode == w3cos_std::style::WritingMode::HorizontalTb)
+                || style.writing_mode() == w3cos_std::style::WritingMode::HorizontalTb)
                 && !auto_cross_start
                 && !auto_cross_end
                 && last_baseline_item(style, child_style),
@@ -2992,7 +3007,7 @@ fn layout_with(
     // A definite main size, or a max-height used as that limit, is what
     // makes a column wrap (Flexbox §9.2). An automatic block size with
     // neither is one line and stays on the single-line path below.
-    if style.flex_wrap != FlexWrap::NoWrap
+    if style.flex_wrap() != FlexWrap::NoWrap
         && let Some(inner) = inner_main
     {
         return layout_wrapped(
@@ -3057,16 +3072,16 @@ fn layout_with(
     // whatever align-content says (CSS Flexbox §9.4 step 15). An automatic
     // wrap column takes this path too; there only stretch and flex-start
     // are handled.
-    let nowrap = style.flex_wrap == FlexWrap::NoWrap;
+    let nowrap = style.flex_wrap() == FlexWrap::NoWrap;
     if !nowrap
         && !matches!(
-            style.align_content,
+            style.align_content(),
             AlignContent::Stretch | AlignContent::FlexStart
         )
     {
         return super::bail("flex:align-content");
     }
-    let definite_line = if nowrap || style.align_content == AlignContent::Stretch {
+    let definite_line = if nowrap || style.align_content() == AlignContent::Stretch {
         content_cross_definite
     } else {
         None
@@ -3074,7 +3089,7 @@ fn layout_with(
     // Baseline participants (FlexLayoutAlgorithm::BuildFlexLines): the
     // line's baseline size is the largest ascent plus the largest descent,
     // unless the single line has a definite cross size.
-    let wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+    let wrap_reverse = style.flex_wrap() == FlexWrap::WrapReverse;
     let mut ascents = vec![None; items.len()];
     let mut minors = vec![false; items.len()];
     let mut max_ascent = None::<f32>;
@@ -3207,7 +3222,7 @@ fn layout_with(
 
     // `wrap-reverse` on an automatic column packs the single line at the
     // cross end (the right). A safe overflow stays at the cross start.
-    let column_wrap_reverse = !row && style.flex_wrap == FlexWrap::WrapReverse;
+    let column_wrap_reverse = !row && style.flex_wrap() == FlexWrap::WrapReverse;
     let safe_cross = has_marker(style, "--w3cos-internal-safe-align-content");
     let reverse_cross = column_wrap_reverse && !(safe_cross && max_margin_box > inner_width + EPS);
     let line_origin = if reverse_cross {
@@ -3416,7 +3431,8 @@ fn layout_with(
     } else {
         (content_cross, content_main)
     };
-    if let Some(max) = block::resolve_length(style.max_height, space.percentage_block, style, space)
+    if let Some(max) =
+        block::resolve_length(style.max_height(), space.percentage_block, style, space)
     {
         let max = to_content_h(max);
         if height > max + EPS {
@@ -3424,9 +3440,10 @@ fn layout_with(
         }
         height = height.min(max);
     }
-    if let Some(min) = block::resolve_length(style.min_height, space.percentage_block, style, space)
+    if let Some(min) =
+        block::resolve_length(style.min_height(), space.percentage_block, style, space)
     {
-        if !matches!(style.min_height, Dimension::Auto) {
+        if !matches!(style.min_height(), Dimension::Auto) {
             let min = to_content_h(min);
             if height + EPS < min {
                 return super::bail("flex:clamp");
@@ -3509,7 +3526,7 @@ pub(super) const BALANCE_MARKER: &str = "--w3cos-internal-flex-balance";
 /// `flex-line-count` (initial 1).
 fn flex_line_count(style: &Style) -> usize {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get(FLEX_LINE_COUNT))
         .and_then(|value| value.parse().ok())
@@ -3648,23 +3665,23 @@ fn layout_wrapped(
     main_gap: f32,
     oof_children: &[usize],
 ) -> Option<LayoutResult> {
-    let direction = style.flex_direction;
+    let direction = style.flex_direction();
     let row = row_axis(direction);
     // Vertical-container column baseline groups stay on legacy.
     if !row
-        && style.writing_mode != w3cos_std::style::WritingMode::HorizontalTb
+        && style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb
         && items.iter().any(|item| item.align == AlignItems::Baseline)
     {
         return super::bail("flex:baseline-column");
     }
     let reverse = reverse_axis(direction);
-    let wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+    let wrap_reverse = style.flex_wrap() == FlexWrap::WrapReverse;
     let [bt, br, bb, bl] = metrics.border;
     let [pt, pr, pb, pl] = metrics.padding;
     let cross_gap = (if row {
-        style.row_gap.unwrap_or(style.gap)
+        style.row_gap().unwrap_or(style.gap())
     } else {
-        style.column_gap.unwrap_or(style.gap)
+        style.column_gap().unwrap_or(style.gap())
     })
     .max(0.0);
     let lines = if has_marker(style, BALANCE_MARKER) {
@@ -3836,7 +3853,7 @@ fn layout_wrapped(
     } else {
         Some(inner_width)
     };
-    if style.align_content == AlignContent::Stretch
+    if style.align_content() == AlignContent::Stretch
         && let Some(definite) = definite_cross
     {
         let extra = definite - packed;
@@ -3924,7 +3941,7 @@ fn layout_wrapped(
     let (cross_lead, cross_between) = if safe_cross && cross_free < -EPS {
         (0.0, 0.0)
     } else {
-        align_lines(style.align_content, cross_free, line_cross.len())
+        align_lines(style.align_content(), cross_free, line_cross.len())
     };
     let mut cross_cursor = if reverse_cross {
         used_cross - cross_lead
@@ -3941,7 +3958,7 @@ fn layout_wrapped(
         // (align-content-rounding) from missing the container edge after
         // the gaps are split.
         let last_line = line_index + 1 == lines.len();
-        if style.align_content == AlignContent::SpaceBetween
+        if style.align_content() == AlignContent::SpaceBetween
             && lines.len() > 1
             && used_cross + EPS >= packed
             && last_line
@@ -4129,7 +4146,8 @@ fn layout_wrapped(
         (content_cross, content_main)
     };
     let to_content_h = |size: f32| to_content(style, bt + bb + pt + pb, size);
-    if let Some(max) = block::resolve_length(style.max_height, space.percentage_block, style, space)
+    if let Some(max) =
+        block::resolve_length(style.max_height(), space.percentage_block, style, space)
     {
         let max = to_content_h(max);
         if height > max + EPS {
@@ -4137,9 +4155,10 @@ fn layout_wrapped(
         }
         height = height.min(max);
     }
-    if let Some(min) = block::resolve_length(style.min_height, space.percentage_block, style, space)
+    if let Some(min) =
+        block::resolve_length(style.min_height(), space.percentage_block, style, space)
     {
-        if !matches!(style.min_height, Dimension::Auto) {
+        if !matches!(style.min_height(), Dimension::Auto) {
             let min = to_content_h(min);
             if height + EPS < min {
                 return clamp_retry(row && specified_height.is_none(), min);
@@ -4226,9 +4245,9 @@ fn clamp_cross(
     space: &ConstraintSpace,
 ) -> Option<f32> {
     let (min_dim, max_dim) = if row {
-        (style.min_height, style.max_height)
+        (style.min_height(), style.max_height())
     } else {
-        (style.min_width, style.max_width)
+        (style.min_width(), style.max_width())
     };
     // Percentages of an indefinite basis are `none` / `0` (css-sizing-3).
     if let Some(max) = definite(max_dim, basis, style, space).unwrap_or(None) {
@@ -4273,10 +4292,10 @@ fn oof_candidates(
     if flipped.y {
         return super::bail("flex:oof-flip");
     }
-    let direction = style.flex_direction;
+    let direction = style.flex_direction();
     let row = row_axis(direction);
     let reverse = reverse_axis(direction);
-    let wrap_reverse = style.flex_wrap == FlexWrap::WrapReverse;
+    let wrap_reverse = style.flex_wrap() == FlexWrap::WrapReverse;
     let (main_size, cross_size) = if row {
         (width, height)
     } else {
@@ -4386,7 +4405,7 @@ fn clamp_retry(retry: bool, height: f32) -> Option<LayoutResult> {
 
 fn custom_property<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get(key))
 }
@@ -4395,7 +4414,7 @@ fn custom_property<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
 /// margin box, whether the axis runs end to start physically, and whether
 /// overflow falls back to the start. `None` for a keyword not modelled.
 fn main_alignment(style: &Style, row: bool, reverse: bool, rtl: bool) -> Option<(f32, bool, bool)> {
-    let enum_keyword = match style.justify_content {
+    let enum_keyword = match style.justify_content() {
         JustifyContent::FlexStart => "normal",
         JustifyContent::FlexEnd => "flex-end",
         JustifyContent::Center => "center",
@@ -4461,7 +4480,7 @@ fn cross_alignment(
     }
     let own = match custom_property(child, "--w3cos-internal-align-self") {
         Some(value) => value,
-        None => match child.align_self {
+        None => match child.align_self() {
             AlignSelf::Auto => "auto",
             AlignSelf::FlexStart => "flex-start",
             AlignSelf::FlexEnd => "flex-end",
@@ -4472,7 +4491,7 @@ fn cross_alignment(
     };
     let value = if own == "auto" {
         custom_property(container, "--w3cos-internal-align-items")
-            .unwrap_or(align_name(container.align_items))
+            .unwrap_or(align_name(container.align_items()))
     } else {
         own
     };
@@ -4485,12 +4504,12 @@ fn cross_alignment(
             other => words.push(other),
         }
     }
-    if child.writing_mode != container.writing_mode {
+    if child.writing_mode() != container.writing_mode() {
         return None;
     }
     // `self-start`/`self-end` follow the child's own direction, which only
     // matters when the cross axis is the inline axis.
-    let flipped_self = cross.inline && child.direction != container.direction;
+    let flipped_self = cross.inline && child.direction() != container.direction();
     Some(match words.as_slice() {
         // Physical sides; on a vertical cross axis they behave as start.
         ["left"] => (
@@ -4557,21 +4576,23 @@ mod tests {
     }
 
     fn block_box(width: Option<f32>, height: Option<f32>) -> Style {
-        Style {
-            display: Display::Block,
-            width: width.map(Dimension::Px).unwrap_or(Dimension::Auto),
-            height: height.map(Dimension::Px).unwrap_or(Dimension::Auto),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = width.map(Dimension::Px).unwrap_or(Dimension::Auto);
+            __style.height = height.map(Dimension::Px).unwrap_or(Dimension::Auto);
+            __style
         }
     }
 
     fn flex_style(direction: FlexDirection, width: f32, height: Option<f32>) -> Style {
-        Style {
-            display: Display::Flex,
-            flex_direction: direction,
-            width: Dimension::Px(width),
-            height: height.map(Dimension::Px).unwrap_or(Dimension::Auto),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(direction);
+            __style.width = Dimension::Px(width);
+            __style.height = height.map(Dimension::Px).unwrap_or(Dimension::Auto);
+            __style
         }
     }
 
@@ -4628,8 +4649,8 @@ mod tests {
         );
 
         let mut grow = block_box(None, Some(40.0));
-        grow.flex_grow = 1.0;
-        grow.flex_basis = Dimension::Percent(0.0);
+        grow.set_flex_grow(1.0);
+        grow.set_flex_basis(Dimension::Percent(0.0));
         let grown = row_of(
             300.0,
             None,
@@ -4645,7 +4666,7 @@ mod tests {
         );
 
         let mut centered = flex_style(FlexDirection::Row, 300.0, None);
-        centered.justify_content = JustifyContent::Center;
+        centered.set_justify_content(JustifyContent::Center);
         expect(
             &Component::boxed(
                 centered,
@@ -4658,7 +4679,7 @@ mod tests {
         );
 
         let mut between = flex_style(FlexDirection::Row, 300.0, None);
-        between.justify_content = JustifyContent::SpaceBetween;
+        between.set_justify_content(JustifyContent::SpaceBetween);
         expect(
             &Component::boxed(
                 between,
@@ -4676,8 +4697,8 @@ mod tests {
         );
 
         let mut gapped = flex_style(FlexDirection::Row, 300.0, None);
-        gapped.gap = 10.0;
-        gapped.justify_content = JustifyContent::SpaceBetween;
+        gapped.set_gap(10.0);
+        gapped.set_justify_content(JustifyContent::SpaceBetween);
         expect(
             &Component::boxed(
                 gapped,
@@ -4695,7 +4716,7 @@ mod tests {
         );
 
         let mut around = flex_style(FlexDirection::Row, 300.0, None);
-        around.justify_content = JustifyContent::SpaceAround;
+        around.set_justify_content(JustifyContent::SpaceAround);
         expect(
             &Component::boxed(
                 around,
@@ -4708,7 +4729,7 @@ mod tests {
         );
 
         let mut evenly = flex_style(FlexDirection::Row, 300.0, None);
-        evenly.justify_content = JustifyContent::SpaceEvenly;
+        evenly.set_justify_content(JustifyContent::SpaceEvenly);
         expect(
             &Component::boxed(
                 evenly,
@@ -4724,7 +4745,7 @@ mod tests {
         );
 
         let mut end = flex_style(FlexDirection::Row, 300.0, None);
-        end.justify_content = JustifyContent::FlexEnd;
+        end.set_justify_content(JustifyContent::FlexEnd);
         expect(
             &Component::boxed(
                 end,
@@ -4740,19 +4761,19 @@ mod tests {
     #[test]
     fn chrome_shrink_grow_min_and_order() {
         let mut basis = block_box(None, Some(20.0));
-        basis.flex_grow = 0.0;
-        basis.flex_shrink = 1.0;
-        basis.flex_basis = Dimension::Px(150.0);
+        basis.set_flex_grow(0.0);
+        basis.set_flex_shrink(1.0);
+        basis.set_flex_basis(Dimension::Px(150.0));
         expect(
             &row_of(200.0, None, vec![leaf(basis.clone()), leaf(basis)]),
             &[(1, [0.0, 0.0, 100.0, 20.0]), (2, [100.0, 0.0, 100.0, 20.0])],
         );
 
         let mut flexible = block_box(None, Some(20.0));
-        flexible.flex_grow = 1.0;
-        flexible.flex_shrink = 1.0;
-        flexible.flex_basis = Dimension::Px(80.0);
-        flexible.min_width = Dimension::Px(60.0);
+        flexible.set_flex_grow(1.0);
+        flexible.set_flex_shrink(1.0);
+        flexible.set_flex_basis(Dimension::Px(80.0));
+        flexible.set_min_width(Dimension::Px(60.0));
         expect(
             &row_of(
                 100.0,
@@ -4768,7 +4789,7 @@ mod tests {
             ],
         );
 
-        flexible.min_width = Dimension::Px(70.0);
+        flexible.set_min_width(Dimension::Px(70.0));
         expect(
             &row_of(
                 100.0,
@@ -4781,28 +4802,28 @@ mod tests {
         // min-width above the flex base freezes that item; the other grows
         // from its own base (80 and 20, not 85 and 15).
         let mut above = block_box(None, Some(20.0));
-        above.flex_grow = 1.0;
-        above.flex_shrink = 1.0;
-        above.flex_basis = Dimension::Px(10.0);
+        above.set_flex_grow(1.0);
+        above.set_flex_shrink(1.0);
+        above.set_flex_basis(Dimension::Px(10.0));
         let mut floored = above.clone();
-        floored.min_width = Dimension::Px(80.0);
+        floored.set_min_width(Dimension::Px(80.0));
         expect(
             &row_of(100.0, None, vec![leaf(floored), leaf(above)]),
             &[(1, [0.0, 0.0, 80.0, 20.0]), (2, [80.0, 0.0, 20.0, 20.0])],
         );
 
         let mut one = block_box(None, Some(20.0));
-        one.flex_grow = 1.0;
-        one.flex_basis = Dimension::Percent(0.0);
+        one.set_flex_grow(1.0);
+        one.set_flex_basis(Dimension::Percent(0.0));
         let mut two = one.clone();
-        two.flex_grow = 2.0;
+        two.set_flex_grow(2.0);
         expect(
             &row_of(300.0, None, vec![leaf(one), leaf(two)]),
             &[(1, [0.0, 0.0, 100.0, 20.0]), (2, [100.0, 0.0, 200.0, 20.0])],
         );
 
         let mut later = block_box(Some(40.0), Some(20.0));
-        later.order = 1;
+        later.set_order(1);
         expect(
             &row_of(
                 300.0,
@@ -4816,7 +4837,7 @@ mod tests {
     #[test]
     fn chrome_alignment_reverse_margins_and_column() {
         let mut center = flex_style(FlexDirection::Row, 200.0, Some(100.0));
-        center.align_items = AlignItems::Center;
+        center.set_align_items(AlignItems::Center);
         expect(
             &Component::boxed(
                 center,
@@ -4829,7 +4850,7 @@ mod tests {
         );
 
         let mut end = flex_style(FlexDirection::Row, 200.0, Some(100.0));
-        end.align_items = AlignItems::FlexEnd;
+        end.set_align_items(AlignItems::FlexEnd);
         expect(
             &Component::boxed(
                 end,
@@ -4886,18 +4907,18 @@ mod tests {
         );
 
         let mut padded = flex_style(FlexDirection::Row, 300.0, Some(80.0));
-        padded.box_sizing = BoxSizing::BorderBox;
+        padded.set_box_sizing(BoxSizing::BorderBox);
         padded.padding = edges(10.0, 10.0, 10.0, 10.0);
-        padded.border_width = 5.0;
+        padded.set_border_width(5.0);
         expect(
             &Component::boxed(padded, vec![leaf(block_box(Some(40.0), Some(20.0)))]),
             &[(0, [0.0, 0.0, 300.0, 80.0]), (1, [15.0, 15.0, 40.0, 20.0])],
         );
 
         let mut border_box = block_box(Some(100.0), Some(40.0));
-        border_box.box_sizing = BoxSizing::BorderBox;
+        border_box.set_box_sizing(BoxSizing::BorderBox);
         border_box.padding = edges(10.0, 10.0, 10.0, 10.0);
-        border_box.border_width = 5.0;
+        border_box.set_border_width(5.0);
         expect(
             &row_of(
                 300.0,
@@ -4927,8 +4948,8 @@ mod tests {
         );
 
         let mut col_grow = block_box(None, None);
-        col_grow.flex_grow = 1.0;
-        col_grow.flex_basis = Dimension::Percent(0.0);
+        col_grow.set_flex_grow(1.0);
+        col_grow.set_flex_basis(Dimension::Percent(0.0));
         expect(
             &Component::boxed(
                 flex_style(FlexDirection::Column, 100.0, Some(200.0)),
@@ -5005,7 +5026,7 @@ mod tests {
     fn flex_factor_below_one_scales_free_space() {
         // CSS Flexbox §9.7.4. shrink 0.9 of (50 - 550) absorbs 450, not 500.
         let mut shrink = block_box(Some(550.0), Some(50.0));
-        shrink.flex_shrink = 0.9;
+        shrink.set_flex_shrink(0.9);
         expect(
             &row_of(50.0, None, vec![leaf(shrink)]),
             &[(1, [0.0, 0.0, 100.0, 50.0])],
@@ -5013,7 +5034,7 @@ mod tests {
 
         // grow 0.1 of (190 - 90) adds 10, not the whole 100.
         let mut grow = block_box(Some(90.0), Some(50.0));
-        grow.flex_grow = 0.1;
+        grow.set_flex_grow(0.1);
         expect(
             &row_of(190.0, None, vec![leaf(grow)]),
             &[(1, [0.0, 0.0, 100.0, 50.0])],
@@ -5022,7 +5043,7 @@ mod tests {
         // Two items, shrink 0.25 each, base 75, container 50.
         // Sum of factors 0.5 scales the -100 free space to -50.
         let mut half = block_box(Some(75.0), Some(50.0));
-        half.flex_shrink = 0.25;
+        half.set_flex_shrink(0.25);
         expect(
             &row_of(50.0, None, vec![leaf(half.clone()), leaf(half)]),
             &[(1, [0.0, 0.0, 50.0, 50.0]), (2, [50.0, 0.0, 50.0, 50.0])],
@@ -5032,7 +5053,7 @@ mod tests {
     #[test]
     fn column_stretch_obeys_max_width() {
         let mut item = block_box(None, Some(40.0));
-        item.max_width = Dimension::Px(50.0);
+        item.set_max_width(Dimension::Px(50.0));
         expect(
             &Component::boxed(
                 flex_style(FlexDirection::Column, 100.0, None),
@@ -5048,11 +5069,11 @@ mod tests {
         // of 60 in a 50px line. free = -130, center lead = -65, so the
         // border boxes sit at -55, 5 and 65.
         let mut container = flex_style(FlexDirection::Row, 50.0, Some(150.0));
-        container.justify_content = JustifyContent::Center;
+        container.set_justify_content(JustifyContent::Center);
         let mut item = block_box(None, Some(20.0));
-        item.flex_grow = 1.0;
-        item.flex_shrink = 0.0;
-        item.flex_basis = Dimension::Px(40.0);
+        item.set_flex_grow(1.0);
+        item.set_flex_shrink(0.0);
+        item.set_flex_basis(Dimension::Px(40.0));
         item.margin = edges(10.0, 10.0, 10.0, 10.0);
         expect(
             &Component::boxed(
@@ -5069,16 +5090,16 @@ mod tests {
         // flex-end overflow shifts the whole line to the start. A 45px
         // margin box in a 30px line starts at -15 (horiz-004, one item).
         let mut end = flex_style(FlexDirection::Row, 30.0, None);
-        end.justify_content = JustifyContent::FlexEnd;
+        end.set_justify_content(JustifyContent::FlexEnd);
         let mut wide = block_box(None, Some(10.0));
-        wide.flex_grow = 0.0;
-        wide.flex_shrink = 0.0;
-        wide.flex_basis = Dimension::Px(35.0);
+        wide.set_flex_grow(0.0);
+        wide.set_flex_shrink(0.0);
+        wide.set_flex_basis(Dimension::Px(35.0));
         wide.padding = edges(2.0, 2.0, 2.0, 2.0);
-        wide.border_left_width = Some(4.0);
-        wide.border_right_width = Some(2.0);
-        wide.border_top_width = Some(1.0);
-        wide.border_bottom_width = Some(3.0);
+        wide.set_border_left_width(Some(4.0));
+        wide.set_border_right_width(Some(2.0));
+        wide.set_border_top_width(Some(1.0));
+        wide.set_border_bottom_width(Some(3.0));
         expect(
             &Component::boxed(end, vec![leaf(wide)]),
             &[(1, [-15.0, 0.0, 45.0, 18.0])],
@@ -5087,11 +5108,11 @@ mod tests {
         // Distribution values with negative free space stay packed at the
         // start (horiz-004 reference), unlike center.
         let mut around = flex_style(FlexDirection::Row, 30.0, None);
-        around.justify_content = JustifyContent::SpaceAround;
+        around.set_justify_content(JustifyContent::SpaceAround);
         let mut piece = block_box(Some(40.0), Some(10.0));
-        piece.flex_grow = 0.0;
-        piece.flex_shrink = 0.0;
-        piece.flex_basis = Dimension::Px(40.0);
+        piece.set_flex_grow(0.0);
+        piece.set_flex_shrink(0.0);
+        piece.set_flex_basis(Dimension::Px(40.0));
         expect(
             &Component::boxed(around, vec![leaf(piece.clone()), leaf(piece)]),
             &[(1, [0.0, 0.0, 40.0, 10.0]), (2, [40.0, 0.0, 40.0, 10.0])],
@@ -5101,11 +5122,11 @@ mod tests {
     #[test]
     fn document_element_flex_stays_on_legacy() {
         let mut root = flex_style(FlexDirection::Row, 800.0, Some(600.0));
-        root.justify_content = JustifyContent::Center;
-        root.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        root.set_justify_content(JustifyContent::Center);
+        root.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-document-element".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let tree = Component::boxed(root, vec![leaf(block_box(Some(40.0), Some(20.0)))]);
         let flat = pre_flatten(&tree);
         assert!(super::super::layout_tree(&tree, &flat, 800.0, 600.0).is_none());
@@ -5116,9 +5137,9 @@ mod tests {
         // A nowrap column item that does not stretch is fit-content wide and
         // aligned in the container's inner width.
         let mut column = flex_style(FlexDirection::Column, 100.0, Some(80.0));
-        column.align_items = AlignItems::Center;
+        column.set_align_items(AlignItems::Center);
         let mut end = block_box(Some(40.0), Some(20.0));
-        end.align_self = AlignSelf::FlexEnd;
+        end.set_align_self(AlignSelf::FlexEnd);
         let root = Component::boxed(
             column,
             vec![
@@ -5143,9 +5164,9 @@ mod tests {
         // are not stored. An automatic column with a gap stays on legacy
         // so both sides of that reftest use the same engine.
         let mut gapped = flex_style(FlexDirection::Column, 100.0, None);
-        gapped.flex_wrap = FlexWrap::Wrap;
-        gapped.gap = 20.0;
-        gapped.row_gap = Some(20.0);
+        gapped.set_flex_wrap(FlexWrap::Wrap);
+        gapped.set_gap(20.0);
+        gapped.set_row_gap(Some(20.0));
         let root = Component::boxed(gapped, vec![leaf(block_box(Some(40.0), Some(40.0)))]);
         let flat = pre_flatten(&root);
         assert!(super::super::layout_tree(&root, &flat, 800.0, 600.0).is_none());
@@ -5158,7 +5179,7 @@ mod tests {
 
     fn baseline_row(width: f32, height: Option<f32>, children: Vec<Component>) -> Component {
         let mut container = flex_style(FlexDirection::Row, width, height);
-        container.align_items = AlignItems::Baseline;
+        container.set_align_items(AlignItems::Baseline);
         Component::boxed(container, children)
     }
 
@@ -5203,10 +5224,10 @@ mod tests {
         // shifted so its under edge meets the 50px sibling.
         let mut padded = block_box(Some(40.0), Some(10.0));
         padded.padding = edges(3.0, 3.0, 3.0, 3.0);
-        padded.border_top_width = Some(2.0);
-        padded.border_right_width = Some(2.0);
-        padded.border_bottom_width = Some(2.0);
-        padded.border_left_width = Some(2.0);
+        padded.set_border_top_width(Some(2.0));
+        padded.set_border_right_width(Some(2.0));
+        padded.set_border_bottom_width(Some(2.0));
+        padded.set_border_left_width(Some(2.0));
         expect(
             &baseline_row(
                 200.0,
@@ -5261,9 +5282,9 @@ mod tests {
         // align-items: flex-start, align-self: baseline only on the 30px
         // item. One participant, so both border boxes stay at the line start.
         let mut container = flex_style(FlexDirection::Row, 200.0, None);
-        container.align_items = AlignItems::FlexStart;
+        container.set_align_items(AlignItems::FlexStart);
         let mut tall = block_box(Some(40.0), Some(30.0));
-        tall.align_self = AlignSelf::Baseline;
+        tall.set_align_self(AlignSelf::Baseline);
         expect(
             &Component::boxed(
                 container,
@@ -5307,7 +5328,7 @@ mod tests {
         // that item's border-box under edge. A vertical container stays
         // on legacy.
         let mut column = flex_style(FlexDirection::Column, 100.0, Some(80.0));
-        column.align_items = AlignItems::Baseline;
+        column.set_align_items(AlignItems::Baseline);
         expect(
             &Component::boxed(
                 column.clone(),
@@ -5315,7 +5336,7 @@ mod tests {
             ),
             &[(0, [0.0, 0.0, 100.0, 80.0]), (1, [0.0, 0.0, 40.0, 10.0])],
         );
-        column.writing_mode = w3cos_std::style::WritingMode::VerticalLr;
+        column.set_writing_mode(w3cos_std::style::WritingMode::VerticalLr);
         stays_legacy(&Component::boxed(
             column,
             vec![leaf(block_box(Some(40.0), Some(10.0)))],
@@ -5323,7 +5344,7 @@ mod tests {
 
         // A multi-line column flex reports no baseline on NG yet.
         let mut column_wrap = flex_style(FlexDirection::Column, 40.0, Some(50.0));
-        column_wrap.flex_wrap = FlexWrap::Wrap;
+        column_wrap.set_flex_wrap(FlexWrap::Wrap);
         stays_legacy(&baseline_row(
             200.0,
             None,
@@ -5351,11 +5372,11 @@ mod tests {
         text.display = Display::Block;
         let mut nested = block_box(Some(40.0), Some(50.0));
         nested.display = Display::Flex;
-        nested.flex_direction = FlexDirection::Row;
+        nested.set_flex_direction(FlexDirection::Row);
         // A multi-line row aligns per line and exports its first baseline.
         let mut row_wrap = flex_style(FlexDirection::Row, 100.0, None);
-        row_wrap.align_items = AlignItems::Baseline;
-        row_wrap.flex_wrap = FlexWrap::Wrap;
+        row_wrap.set_align_items(AlignItems::Baseline);
+        row_wrap.set_flex_wrap(FlexWrap::Wrap);
         for root in [
             baseline_row(200.0, None, vec![leaf(block_box(Some(40.0), None))]),
             baseline_row(
@@ -5397,12 +5418,12 @@ mod tests {
 
     fn rtl_style(direction: FlexDirection, justify: Option<&str>) -> Style {
         let mut style = flex_style(direction, 100.0, None);
-        style.direction = TextDirection::Rtl;
+        style.set_direction(TextDirection::Rtl);
         if let Some(justify) = justify {
-            style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+            style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-justify-content".to_string(),
                 justify.to_string(),
-            )]));
+            )])));
         }
         style
     }
@@ -5454,9 +5475,9 @@ mod tests {
         let item = |vertical: bool| {
             let mut style = Style::default();
             style.padding = edges(5.0, 7.0, 5.0, 7.0);
-            style.border_width = 1.0;
+            style.set_border_width(1.0);
             if vertical {
-                style.writing_mode = w3cos_std::style::WritingMode::VerticalRl;
+                style.set_writing_mode(w3cos_std::style::WritingMode::VerticalRl);
             }
             Component::text("ab", style)
         };
@@ -5488,7 +5509,7 @@ mod tests {
         ] {
             let mut style = rtl_style(FlexDirection::RowReverse, Some(keyword));
             if !rtl {
-                style.direction = TextDirection::Ltr;
+                style.set_direction(TextDirection::Ltr);
             }
             let root = Component::boxed(
                 style,
@@ -5518,7 +5539,7 @@ mod tests {
             ("end", 70.0, 80.0),
         ] {
             let mut style = rtl_style(FlexDirection::Row, Some(keyword));
-            style.direction = TextDirection::Ltr;
+            style.set_direction(TextDirection::Ltr);
             let root = Component::boxed(
                 style,
                 vec![
@@ -5555,12 +5576,14 @@ mod tests {
             for rtl in [false, true] {
                 let mut style = flex_style(direction, 100.0, Some(60.0));
                 if rtl {
-                    style.direction = TextDirection::Rtl;
+                    style.set_direction(TextDirection::Rtl);
                 }
-                style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-justify-content".to_string(),
-                    keyword.to_string(),
-                )]));
+                style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
+                    (
+                        "--w3cos-internal-justify-content".to_string(),
+                        keyword.to_string(),
+                    ),
+                ])));
                 let root = Component::boxed(
                     style,
                     vec![
@@ -5585,14 +5608,14 @@ mod tests {
         rtl: bool,
     ) -> Component {
         let mut style = flex_style(direction, 100.0, Some(60.0));
-        style.writing_mode = mode;
+        style.set_writing_mode(mode);
         if rtl {
-            style.direction = TextDirection::Rtl;
+            style.set_direction(TextDirection::Rtl);
         }
         let mut items = Vec::new();
         for (width, height) in [(10.0, 10.0), (20.0, 10.0)] {
             let mut item = block_box(Some(width), Some(height));
-            item.writing_mode = mode;
+            item.set_writing_mode(mode);
             items.push(leaf(item));
         }
         Component::boxed(style, items)
@@ -5662,8 +5685,8 @@ mod tests {
         let container = |justify: JustifyContent| {
             let mut style = flex_style(FlexDirection::Row, 100.0, Some(50.0));
             style.position = Position::Relative;
-            style.direction = TextDirection::Rtl;
-            style.justify_content = justify;
+            style.set_direction(TextDirection::Rtl);
+            style.set_justify_content(justify);
             // An ltr block hosts the container (a root would sit at the right).
             Component::boxed(
                 block_box(None, None),
@@ -5689,11 +5712,11 @@ mod tests {
     fn vertical_flex_item_may_be_a_sized_vertical_container() {
         use w3cos_std::style::WritingMode::VerticalLr;
         let mut inner = flex_style(FlexDirection::Row, 30.0, Some(30.0));
-        inner.writing_mode = VerticalLr;
+        inner.set_writing_mode(VerticalLr);
         let mut leaf_style = block_box(Some(10.0), Some(10.0));
-        leaf_style.writing_mode = VerticalLr;
+        leaf_style.set_writing_mode(VerticalLr);
         let mut style = flex_style(FlexDirection::Row, 100.0, Some(60.0));
-        style.writing_mode = VerticalLr;
+        style.set_writing_mode(VerticalLr);
         expect(
             &Component::boxed(style, vec![Component::boxed(inner, vec![leaf(leaf_style)])]),
             &[(1, [0.0, 0.0, 30.0, 30.0]), (2, [0.0, 0.0, 10.0, 10.0])],
@@ -5702,9 +5725,9 @@ mod tests {
 
     fn fixed_item(width: f32, height: f32) -> Style {
         let mut style = block_box(Some(width), Some(height));
-        style.flex_grow = 0.0;
-        style.flex_shrink = 0.0;
-        style.flex_basis = Dimension::Px(width);
+        style.set_flex_grow(0.0);
+        style.set_flex_shrink(0.0);
+        style.set_flex_basis(Dimension::Px(width));
         style
     }
 
@@ -5715,14 +5738,14 @@ mod tests {
         // auto-height items stretch to 30px (align-content: stretch,
         // align-items: stretch).
         let mut container = flex_style(FlexDirection::Row, 100.0, Some(100.0));
-        container.flex_wrap = FlexWrap::Wrap;
-        container.row_gap = Some(40.0);
-        container.column_gap = Some(20.0);
+        container.set_flex_wrap(FlexWrap::Wrap);
+        container.set_row_gap(Some(40.0));
+        container.set_column_gap(Some(20.0));
         let item = || {
             let mut style = block_box(Some(40.0), None);
-            style.flex_grow = 0.0;
-            style.flex_shrink = 0.0;
-            style.flex_basis = Dimension::Px(40.0);
+            style.set_flex_grow(0.0);
+            style.set_flex_shrink(0.0);
+            style.set_flex_basis(Dimension::Px(40.0));
             leaf(style)
         };
         expect(
@@ -5742,18 +5765,18 @@ mod tests {
         // (two lines). The even split is [30,20] [20,30] (sizes 60/60);
         // each line flexes (grow 1) against the real 100px: 50/40, 40/50.
         let mut container = flex_style(FlexDirection::Row, 100.0, Some(30.0));
-        container.flex_wrap = FlexWrap::Wrap;
-        container.gap = 10.0;
-        container.row_gap = Some(10.0);
-        container.column_gap = Some(10.0);
+        container.set_flex_wrap(FlexWrap::Wrap);
+        container.set_gap(10.0);
+        container.set_row_gap(Some(10.0));
+        container.set_column_gap(Some(10.0));
         let mut props = w3cos_std::style::CustomProperties::default();
         props.insert(BALANCE_MARKER.to_string(), "1".to_string());
-        container.custom_properties = Some(props);
+        container.set_custom_properties(Some(props));
         let item = |width: f32| {
             let mut style = block_box(Some(width), Some(10.0));
-            style.flex_grow = 1.0;
-            style.flex_shrink = 0.0;
-            style.flex_basis = Dimension::Px(width);
+            style.set_flex_grow(1.0);
+            style.set_flex_shrink(0.0);
+            style.set_flex_basis(Dimension::Px(width));
             leaf(style)
         };
         expect(
@@ -5771,13 +5794,13 @@ mod tests {
     }
 
     fn balanced(mut style: Style, line_count: Option<u32>) -> Style {
-        style.flex_wrap = FlexWrap::Wrap;
+        style.set_flex_wrap(FlexWrap::Wrap);
         let mut props = w3cos_std::style::CustomProperties::default();
         props.insert(BALANCE_MARKER.to_string(), "1".to_string());
         if let Some(count) = line_count {
             props.insert(FLEX_LINE_COUNT.to_string(), count.to_string());
         }
-        style.custom_properties = Some(props);
+        style.set_custom_properties(Some(props));
         style
     }
 
@@ -5805,8 +5828,8 @@ mod tests {
         // Three 40px items with a 20px gap fit one line of 200px; a
         // minimum flex line count of 2 balances them as [40,40] [40].
         let mut container = balanced(flex_style(FlexDirection::Row, 200.0, None), Some(2));
-        container.column_gap = Some(20.0);
-        container.row_gap = Some(0.0);
+        container.set_column_gap(Some(20.0));
+        container.set_row_gap(Some(0.0));
         let item = || leaf(fixed_item(40.0, 10.0));
         expect(
             &Component::boxed(container, vec![item(), item(), item()]),
@@ -5818,8 +5841,8 @@ mod tests {
         );
         // Without the count the same row stays on one line.
         let mut one = balanced(flex_style(FlexDirection::Row, 200.0, None), None);
-        one.column_gap = Some(20.0);
-        one.row_gap = Some(0.0);
+        one.set_column_gap(Some(20.0));
+        one.set_row_gap(Some(0.0));
         expect(
             &Component::boxed(one, vec![item(), item(), item()]),
             &[(3, [120.0, 0.0, 40.0, 10.0])],
@@ -5832,7 +5855,7 @@ mod tests {
         // let the 150px item and it share a line.
         let container = balanced(flex_style(FlexDirection::Row, 100.0, None), None);
         let mut first = fixed_item(150.0, 20.0);
-        first.flex_grow = 0.0;
+        first.set_flex_grow(0.0);
         let mut second = fixed_item(0.0, 20.0);
         second.margin = edges(0.0, -50.0, 0.0, -50.0);
         expect(
@@ -5846,9 +5869,9 @@ mod tests {
         // 40px items, 20px gap, two lines: [40,40] [40]. The automatic
         // block size is the largest line, 100px.
         let mut container = balanced(flex_style(FlexDirection::Column, 300.0, None), Some(2));
-        container.gap = 20.0;
-        container.row_gap = Some(20.0);
-        container.column_gap = Some(20.0);
+        container.set_gap(20.0);
+        container.set_row_gap(Some(20.0));
+        container.set_column_gap(Some(20.0));
         let item = || leaf(fixed_item(40.0, 40.0));
         let out = lay(&Component::boxed(container, vec![item(), item(), item()]));
         assert_eq!(rect(&out, 0)[3], 100.0);
@@ -5864,7 +5887,7 @@ mod tests {
         // Auto height: container 100×20, first line at the bottom
         // (0,10), (40,10), second line (0,0).
         let mut container = flex_style(FlexDirection::Row, 100.0, None);
-        container.flex_wrap = FlexWrap::WrapReverse;
+        container.set_flex_wrap(FlexWrap::WrapReverse);
         expect(
             &Component::boxed(
                 container,
@@ -5888,8 +5911,8 @@ mod tests {
         // align-content: flex-start, height 50. Lines stay 10px and sit
         // at the bottom: (0,40), (40,40), (0,30).
         let mut container = flex_style(FlexDirection::Row, 100.0, Some(50.0));
-        container.flex_wrap = FlexWrap::WrapReverse;
-        container.align_content = AlignContent::FlexStart;
+        container.set_flex_wrap(FlexWrap::WrapReverse);
+        container.set_align_content(AlignContent::FlexStart);
         expect(
             &Component::boxed(
                 container,
@@ -5914,7 +5937,7 @@ mod tests {
         // 50px height. Definite 10px items stay on the cross-start
         // (the bottom of each line): (0,40), (40,40), (0,15).
         let mut container = flex_style(FlexDirection::Row, 100.0, Some(50.0));
-        container.flex_wrap = FlexWrap::WrapReverse;
+        container.set_flex_wrap(FlexWrap::WrapReverse);
         expect(
             &Component::boxed(
                 container,
@@ -5939,8 +5962,8 @@ mod tests {
         // line (13 and 27). align-items: flex-end is the cross-end, the
         // top of the line: (0,27,60,10) and (0,0,60,24).
         let mut container = flex_style(FlexDirection::Row, 100.0, Some(40.0));
-        container.flex_wrap = FlexWrap::WrapReverse;
-        container.align_items = AlignItems::FlexEnd;
+        container.set_flex_wrap(FlexWrap::WrapReverse);
+        container.set_align_items(AlignItems::FlexEnd);
         expect(
             &Component::boxed(
                 container,
@@ -5961,7 +5984,7 @@ mod tests {
         // the line grows to 40. Cross-start is the bottom, so the 8px
         // margin sits there and the border box is at y=22.
         let mut container = flex_style(FlexDirection::Row, 100.0, Some(40.0));
-        container.flex_wrap = FlexWrap::WrapReverse;
+        container.set_flex_wrap(FlexWrap::WrapReverse);
         let mut item = fixed_item(40.0, 10.0);
         item.margin = edges(2.0, 0.0, 8.0, 0.0);
         expect(
@@ -5977,11 +6000,11 @@ mod tests {
         // border box (0,0,100,100), overflowing the end edges. Headless
         // Chrome matches that for flexbox-safe-overflow-position-002.
         let mut container = flex_style(FlexDirection::Row, 90.0, Some(90.0));
-        container.flex_wrap = FlexWrap::WrapReverse;
-        container.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        container.set_flex_wrap(FlexWrap::WrapReverse);
+        container.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-safe-align-content".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         expect(
             &Component::boxed(container, vec![leaf(fixed_item(100.0, 100.0))]),
             &[(0, [0.0, 0.0, 90.0, 90.0]), (1, [0.0, 0.0, 100.0, 100.0])],
@@ -5994,8 +6017,8 @@ mod tests {
         // Free cross space is 60px.
         let lines = |kind: AlignContent, wrap: FlexWrap| {
             let mut container = flex_style(FlexDirection::Row, 60.0, Some(100.0));
-            container.flex_wrap = wrap;
-            container.align_content = kind;
+            container.set_flex_wrap(wrap);
+            container.set_align_content(kind);
             let root = Component::boxed(
                 container,
                 vec![leaf(fixed_item(40.0, 20.0)), leaf(fixed_item(40.0, 20.0))],
@@ -6030,10 +6053,10 @@ mod tests {
         // 100px item overflows a 90px line, so it aligns as `start`: the
         // left edge, overflowing on the right.
         let mut container = flex_style(FlexDirection::RowReverse, 90.0, Some(90.0));
-        container.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        container.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-justify-content".to_string(),
             "safe flex-start".to_string(),
-        )]));
+        )])));
         expect(
             &Component::boxed(container, vec![leaf(fixed_item(100.0, 100.0))]),
             &[(1, [0.0, 0.0, 100.0, 100.0])],
@@ -6046,7 +6069,7 @@ mod tests {
         // the bottom, packed to the right: (60,10), (20,10). The single
         // item on the next line is (60,0).
         let mut container = flex_style(FlexDirection::RowReverse, 100.0, None);
-        container.flex_wrap = FlexWrap::WrapReverse;
+        container.set_flex_wrap(FlexWrap::WrapReverse);
         expect(
             &Component::boxed(
                 container,
@@ -6072,7 +6095,7 @@ mod tests {
         // border boxes, body margin 0: container 100×20, items at
         // (0,0,40,10), (40,0,40,10), (0,10,40,10).
         let mut container = flex_style(FlexDirection::Row, 100.0, None);
-        container.flex_wrap = FlexWrap::Wrap;
+        container.set_flex_wrap(FlexWrap::Wrap);
         let root = Component::boxed(
             container,
             vec![
@@ -6099,10 +6122,10 @@ mod tests {
         // Headless Chrome: container 100×26, items (0,0,50,10),
         // (50,0,50,10), (0,16,100,10).
         let mut item = fixed_item(40.0, 10.0);
-        item.flex_grow = 1.0;
+        item.set_flex_grow(1.0);
         let mut container = flex_style(FlexDirection::Row, 100.0, None);
-        container.flex_wrap = FlexWrap::Wrap;
-        container.row_gap = Some(6.0);
+        container.set_flex_wrap(FlexWrap::Wrap);
+        container.set_row_gap(Some(6.0));
         expect(
             &Component::boxed(
                 container,
@@ -6120,7 +6143,7 @@ mod tests {
     #[test]
     fn row_wrap_that_fits_matches_a_single_line() {
         let mut wrapped = flex_style(FlexDirection::Row, 100.0, None);
-        wrapped.flex_wrap = FlexWrap::Wrap;
+        wrapped.set_flex_wrap(FlexWrap::Wrap);
         let children = vec![leaf(fixed_item(30.0, 12.0)), leaf(fixed_item(30.0, 12.0))];
         let expected = [(1, [0.0, 0.0, 30.0, 12.0]), (2, [30.0, 0.0, 30.0, 12.0])];
         expect(&Component::boxed(wrapped, children.clone()), &expected);
@@ -6144,7 +6167,7 @@ mod tests {
         // falls back instead of placing them in a row.
         let mut marked = flex_style(FlexDirection::Row, 100.0, None);
         marked
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(super::super::inline::IFC_MARKER.into(), "1".into());
         let root = Component::boxed(marked, children);
@@ -6154,15 +6177,15 @@ mod tests {
 
     fn column_box(width: f32, height: f32) -> Style {
         let mut style = block_box(Some(width), Some(height));
-        style.flex_grow = 0.0;
-        style.flex_shrink = 0.0;
-        style.flex_basis = Dimension::Px(height);
+        style.set_flex_grow(0.0);
+        style.set_flex_shrink(0.0);
+        style.set_flex_basis(Dimension::Px(height));
         style
     }
 
     fn column_flow(direction: FlexDirection, wrap: FlexWrap, width: f32, height: f32) -> Style {
         let mut style = flex_style(direction, width, Some(height));
-        style.flex_wrap = wrap;
+        style.set_flex_wrap(wrap);
         style
     }
 
@@ -6252,7 +6275,7 @@ mod tests {
         // definite items on the cross-start. center uses the midpoint.
         let items = || vec![leaf(column_box(40.0, 40.0)); 4];
         let mut start = column_flow(FlexDirection::Column, FlexWrap::Wrap, 200.0, 120.0);
-        start.align_content = AlignContent::FlexStart;
+        start.set_align_content(AlignContent::FlexStart);
         expect(
             &Component::boxed(start, items()),
             &[
@@ -6270,13 +6293,13 @@ mod tests {
             &[(1, [0.0, 0.0, 40.0, 40.0]), (4, [100.0, 0.0, 40.0, 40.0])],
         );
         let mut center = column_flow(FlexDirection::Column, FlexWrap::Wrap, 200.0, 120.0);
-        center.align_items = AlignItems::Center;
+        center.set_align_items(AlignItems::Center);
         expect(
             &Component::boxed(center, items()),
             &[(1, [30.0, 0.0, 40.0, 40.0]), (4, [130.0, 0.0, 40.0, 40.0])],
         );
         let mut reverse = column_flow(FlexDirection::Column, FlexWrap::WrapReverse, 200.0, 120.0);
-        reverse.align_content = AlignContent::FlexStart;
+        reverse.set_align_content(AlignContent::FlexStart);
         expect(
             &Component::boxed(reverse, items()),
             &[(1, [160.0, 0.0, 40.0, 40.0]), (4, [120.0, 0.0, 40.0, 40.0])],
@@ -6296,8 +6319,8 @@ mod tests {
         // 5px to each 40px column; the second column starts after the gap
         // at x=55. Headless Chrome.
         let mut gapped = column_flow(FlexDirection::Column, FlexWrap::Wrap, 100.0, 100.0);
-        gapped.row_gap = Some(10.0);
-        gapped.column_gap = Some(10.0);
+        gapped.set_row_gap(Some(10.0));
+        gapped.set_column_gap(Some(10.0));
         expect(
             &Component::boxed(
                 gapped,
@@ -6315,10 +6338,10 @@ mod tests {
         );
 
         let mut safe = column_flow(FlexDirection::Column, FlexWrap::WrapReverse, 90.0, 90.0);
-        safe.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        safe.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-safe-align-content".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         expect(
             &Component::boxed(safe, vec![leaf(column_box(100.0, 100.0))]),
             &[(0, [0.0, 0.0, 90.0, 90.0]), (1, [0.0, 0.0, 100.0, 100.0])],
@@ -6346,10 +6369,10 @@ mod tests {
         // 38px content + 1px border is a 40px border box. Same grid as
         // the content-box 40px items (flexbox-flex-direction-column).
         let mut bordered = column_box(38.0, 38.0);
-        bordered.border_top_width = Some(1.0);
-        bordered.border_right_width = Some(1.0);
-        bordered.border_bottom_width = Some(1.0);
-        bordered.border_left_width = Some(1.0);
+        bordered.set_border_top_width(Some(1.0));
+        bordered.set_border_right_width(Some(1.0));
+        bordered.set_border_bottom_width(Some(1.0));
+        bordered.set_border_left_width(Some(1.0));
         expect(
             &Component::boxed(
                 column_flow(FlexDirection::Column, FlexWrap::Wrap, 120.0, 120.0),
@@ -6368,8 +6391,8 @@ mod tests {
     fn column_wrap_grows_items_on_each_line() {
         // Two flex:1 1 30px items fit on one column and grow to 50.
         let mut item = column_box(40.0, 30.0);
-        item.flex_grow = 1.0;
-        item.flex_shrink = 1.0;
+        item.set_flex_grow(1.0);
+        item.set_flex_shrink(1.0);
         expect(
             &Component::boxed(
                 column_flow(FlexDirection::Column, FlexWrap::Wrap, 80.0, 100.0),
@@ -6385,7 +6408,7 @@ mod tests {
 
     fn auto_column(width: f32) -> Style {
         let mut style = flex_style(FlexDirection::Column, width, None);
-        style.flex_wrap = FlexWrap::Wrap;
+        style.set_flex_wrap(FlexWrap::Wrap);
         style
     }
 
@@ -6411,7 +6434,7 @@ mod tests {
             ],
         );
         let mut reverse = auto_column(120.0);
-        reverse.flex_wrap = FlexWrap::WrapReverse;
+        reverse.set_flex_wrap(FlexWrap::WrapReverse);
         expect(
             &Component::boxed(reverse, items()),
             &[
@@ -6430,7 +6453,7 @@ mod tests {
         // the first column at the right. flex-grow fills the limit, so
         // that container is 100×100.
         let mut limited = auto_column(120.0);
-        limited.max_height = Dimension::Px(50.0);
+        limited.set_max_height(Dimension::Px(50.0));
         let items = vec![
             leaf(column_box(40.0, 40.0)),
             leaf(column_box(40.0, 40.0)),
@@ -6446,8 +6469,8 @@ mod tests {
             ],
         );
         let mut reverse = auto_column(120.0);
-        reverse.flex_wrap = FlexWrap::WrapReverse;
-        reverse.max_height = Dimension::Px(50.0);
+        reverse.set_flex_wrap(FlexWrap::WrapReverse);
+        reverse.set_max_height(Dimension::Px(50.0));
         expect(
             &Component::boxed(reverse, items),
             &[
@@ -6459,9 +6482,9 @@ mod tests {
         );
 
         let mut grow = column_box(50.0, 50.0);
-        grow.flex_grow = 1.0;
+        grow.set_flex_grow(1.0);
         let mut filled = auto_column(100.0);
-        filled.max_height = Dimension::Px(100.0);
+        filled.set_max_height(Dimension::Px(100.0));
         expect(
             &Component::boxed(filled, vec![leaf(grow), leaf(column_box(50.0, 100.0))]),
             &[
@@ -6477,11 +6500,11 @@ mod tests {
         // Headless Chrome. width 100 and aspect-ratio 1/1 wrap two 50×100
         // items into a 100×100 square.
         let mut container = auto_column(100.0);
-        container.min_height = Dimension::Px(0.0);
-        container.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
+        container.set_min_height(Dimension::Px(0.0));
+        container.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-aspect-ratio".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         expect(
             &Component::boxed(
                 container,
@@ -6497,9 +6520,9 @@ mod tests {
 
     fn width_content(width: f32, height: f32) -> Component {
         let mut item = block_box(None, Some(height));
-        item.flex_grow = 0.0;
-        item.flex_shrink = 0.0;
-        item.flex_basis = Dimension::Px(height);
+        item.set_flex_grow(0.0);
+        item.set_flex_shrink(0.0);
+        item.set_flex_basis(Dimension::Px(height));
         Component::boxed(item, vec![leaf(block_box(Some(width), Some(10.0)))])
     }
 
@@ -6523,14 +6546,15 @@ mod tests {
 
         let inline_blocks = |item_height: f32, piece: f32| {
             let mut item = block_box(None, Some(item_height));
-            item.flex_grow = 0.0;
-            item.flex_shrink = 0.0;
-            item.flex_basis = Dimension::Px(item_height);
-            let piece = Style {
-                display: Display::InlineBlock,
-                width: Dimension::Px(piece),
-                height: Dimension::Px(0.0),
-                ..Style::default()
+            item.set_flex_grow(0.0);
+            item.set_flex_shrink(0.0);
+            item.set_flex_basis(Dimension::Px(item_height));
+            let piece = {
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style.width = Dimension::Px(piece);
+                __style.height = Dimension::Px(0.0);
+                __style
             };
             Component::boxed(item, vec![leaf(piece); 5])
         };
@@ -6546,15 +6570,16 @@ mod tests {
             ],
         );
         let mut margined = block_box(None, Some(100.0));
-        margined.flex_grow = 0.0;
-        margined.flex_shrink = 0.0;
-        margined.flex_basis = Dimension::Px(100.0);
+        margined.set_flex_grow(0.0);
+        margined.set_flex_shrink(0.0);
+        margined.set_flex_basis(Dimension::Px(100.0));
         margined.margin.right = px(25.0);
-        let piece = Style {
-            display: Display::InlineBlock,
-            width: Dimension::Px(50.0),
-            height: Dimension::Px(0.0),
-            ..Style::default()
+        let piece = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style.width = Dimension::Px(50.0);
+            __style.height = Dimension::Px(0.0);
+            __style
         };
         expect(
             &Component::boxed(
@@ -6571,13 +6596,14 @@ mod tests {
         // Three 20px inline-blocks sit on one line, so it is 60px wide, not
         // the width of the widest child (flexbox-mbp-horiz-001).
         let mut item = block_box(None, Some(10.0));
-        item.flex_grow = 0.0;
-        item.flex_shrink = 0.0;
-        let piece = Style {
-            display: Display::InlineBlock,
-            width: Dimension::Px(20.0),
-            height: Dimension::Px(10.0),
-            ..Style::default()
+        item.set_flex_grow(0.0);
+        item.set_flex_shrink(0.0);
+        let piece = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style.width = Dimension::Px(20.0);
+            __style.height = Dimension::Px(10.0);
+            __style
         };
         expect(
             &row_of(
@@ -6592,10 +6618,12 @@ mod tests {
     fn safe_justify(direction: FlexDirection, safe: bool) -> Style {
         let mut container = flex_style(direction, 90.0, Some(90.0));
         if safe {
-            container.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-                "--w3cos-internal-justify-content".to_string(),
-                "safe flex-start".to_string(),
-            )]));
+            container.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
+                (
+                    "--w3cos-internal-justify-content".to_string(),
+                    "safe flex-start".to_string(),
+                ),
+            ])));
         }
         container
     }
@@ -6632,7 +6660,7 @@ mod tests {
         let nested = |gap: f32, widths: [f32; 2]| {
             let mut inner = column_flow(FlexDirection::Column, FlexWrap::Wrap, 0.0, 100.0);
             inner.width = Dimension::Auto;
-            inner.column_gap = Some(gap);
+            inner.set_column_gap(Some(gap));
             let items = widths.iter().map(|w| leaf(column_box(*w, 100.0))).collect();
             Component::boxed(
                 flex_style(FlexDirection::Row, 400.0, Some(100.0)),

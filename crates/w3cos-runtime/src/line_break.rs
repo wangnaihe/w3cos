@@ -107,7 +107,7 @@ impl BreakMode {
     /// NGLineBreaker for a text run of `style`.
     pub fn of(style: &Style) -> Self {
         let lang = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .and_then(|p| p.get("--w3cos-internal-text-language"))
             .map(|v| v.trim().to_ascii_lowercase())
@@ -117,18 +117,18 @@ impl BreakMode {
         // An element language (even an empty, unknown one) makes Blink add
         // the `@lb` keyword; without any language `line-break` has no effect.
         let has_lang = style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|p| p.contains_key("--w3cos-internal-text-language"));
         // ComputedStyle::GetLineBreakType: line-break: anywhere wins over
         // word-break.
-        let kind = match (style.line_break, style.word_break) {
+        let kind = match (style.line_break(), style.word_break()) {
             (CssLineBreak::Anywhere, _) => LineBreakType::BreakCharacter,
             (_, WordBreak::BreakAll) => LineBreakType::BreakAll,
             (_, WordBreak::KeepAll) => LineBreakType::KeepAll,
             (_, WordBreak::Normal | WordBreak::BreakWord) => LineBreakType::Normal,
         };
-        let strictness = match style.line_break {
+        let strictness = match style.line_break() {
             CssLineBreak::Auto | CssLineBreak::Anywhere => Strictness::Default,
             CssLineBreak::Loose => Strictness::Loose,
             CssLineBreak::Normal => Strictness::Normal,
@@ -140,14 +140,14 @@ impl BreakMode {
             cj,
             ja,
             has_lang,
-            break_anywhere_if_overflow: style.word_break == WordBreak::BreakWord,
-            break_space: if style.break_spaces {
+            break_anywhere_if_overflow: style.word_break() == WordBreak::BreakWord,
+            break_space: if style.break_spaces() {
                 BreakSpace::AfterEverySpace
             } else {
                 BreakSpace::AfterSpaceRun
             },
             disable_soft_hyphen: true,
-            hang_last_punctuation: style.hanging_punctuation_last,
+            hang_last_punctuation: style.hanging_punctuation_last(),
         }
     }
 

@@ -962,6 +962,14 @@ impl ArrayStorage {
         &self.allocation
     }
 
+    pub(crate) fn binary_cache_dirty(&self) -> bool {
+        self.allocation.cache_dirty()
+    }
+
+    pub(crate) fn mark_binary_cache_synced(&self) {
+        self.allocation.set_cache_dirty(false);
+    }
+
     pub(crate) fn refresh_heap_accounting(&self) {
         let raw = unsafe { *self.buf.get() };
         self.allocation
@@ -1113,6 +1121,7 @@ impl ArrayStorage {
             if index >= (*hdr).len as usize {
                 return;
             }
+            self.allocation.set_cache_dirty(true);
             let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
             if wide {
                 *buf_val_ptr(hdr).add(index) = value;
@@ -1140,6 +1149,7 @@ impl ArrayStorage {
         let len = self.len();
         let is_wide_val = !matches!(value, Value::Imm(_));
         let hdr = self.ensure_cap(len + 1, is_wide_val);
+        self.allocation.set_cache_dirty(true);
         unsafe {
             let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
             if wide {
@@ -1166,6 +1176,7 @@ impl ArrayStorage {
             len + 1
         };
         let hdr = self.ensure_cap(target, is_wide_val);
+        self.allocation.set_cache_dirty(true);
         unsafe {
             let wide = ((*hdr).cap & ARRAY_BUF_WIDE_BIT) != 0;
             if wide {
@@ -1186,6 +1197,7 @@ impl ArrayStorage {
         if hdr.is_null() {
             return None;
         }
+        self.allocation.set_cache_dirty(true);
         unsafe {
             let len = (*hdr).len as usize;
             if len == 0 {
@@ -1229,6 +1241,7 @@ impl ArrayStorage {
 
     pub(crate) fn remove(&mut self, index: usize) -> Value {
         let hdr = self.materialize();
+        self.allocation.set_cache_dirty(true);
         assert!(!hdr.is_null(), "remove index out of bounds");
         unsafe {
             let len = (*hdr).len as usize;
@@ -1255,6 +1268,7 @@ impl ArrayStorage {
 
     pub(crate) fn split_off(&mut self, at: usize) -> Vec<Value> {
         let hdr = self.materialize();
+        self.allocation.set_cache_dirty(true);
         if hdr.is_null() {
             assert_eq!(at, 0, "split_off index out of bounds");
             return Vec::new();
@@ -1281,6 +1295,7 @@ impl ArrayStorage {
     }
 
     pub(crate) fn resize_with(&mut self, new_len: usize, mut f: impl FnMut() -> Value) {
+        self.allocation.set_cache_dirty(true);
         let len = self.len();
         if new_len <= len {
             self.truncate(new_len);
@@ -1298,6 +1313,7 @@ impl ArrayStorage {
         if raw.is_null() {
             return;
         }
+        self.allocation.set_cache_dirty(true);
         if (raw as usize) & ARRAY_PTR_LAZY_BIT != 0 {
             *self.buf.get_mut() = std::ptr::null_mut();
             let lazy_ptr = ((raw as usize) & !ARRAY_PTR_LAZY_BIT) as *mut LazyElements;
@@ -1310,6 +1326,7 @@ impl ArrayStorage {
 
     pub(crate) fn reverse(&mut self) {
         let hdr = self.materialize();
+        self.allocation.set_cache_dirty(true);
         if hdr.is_null() {
             return;
         }
@@ -1374,6 +1391,7 @@ impl DoubleEndedIterator for ArrayStorageIter<'_> {
 
 impl Extend<Value> for ArrayStorage {
     fn extend<T: IntoIterator<Item = Value>>(&mut self, iter: T) {
+        self.allocation.set_cache_dirty(true);
         let iter = iter.into_iter();
         let (lower, _) = iter.size_hint();
         if lower > 0 {
@@ -3089,7 +3107,7 @@ impl AotCaptureMap {
     /// Entries up to this count grow the buffer by exactly one slot.
     const EXACT_GROWTH: usize = 4;
 
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self { buf: None }
     }
 
@@ -4134,12 +4152,58 @@ impl Clone for JsFunction {
     }
 }
 
+thread_local! {
+    /// AOT code entries recorded on host wrappers (`set_code_entry`), keyed by
+    /// the address of their `FunctionData`.
+    static HOST_CODE_ENTRIES: RefCell<crate::fast_hash::FastMap<usize, usize>> =
+        RefCell::new(crate::fast_hash::FastMap::default());
+}
+
+fn host_code_entry(addr: usize) -> Option<usize> {
+    HOST_CODE_ENTRIES
+        .try_with(|entries| entries.borrow().get(&addr).copied())
+        .ok()
+        .flatten()
+}
+
+fn set_host_code_entry(addr: usize, entry: usize) {
+    HOST_CODE_ENTRIES.with(|entries| {
+        entries.borrow_mut().insert(addr, entry);
+    });
+}
+
 impl JsFunction {
     pub fn aot_factory_address(&self) -> Option<usize> {
         match self.data().body_ref() {
             FunctionBodyRef::Aot { factory, .. } => Some(factory as usize),
-            _ => None,
+            _ => host_code_entry(std::ptr::from_ref(self.data()) as usize),
         }
+    }
+
+    /// Install the own `name` / `length` (SetFunctionName / SetFunctionLength).
+    /// They stay non-writable, non-enumerable and configurable.
+    pub fn set_name_and_length(&self, name: &'static str, length: u32) {
+        let function = self.as_value();
+        for (key, value) in [
+            ("name", Value::string(name)),
+            ("length", Value::Number(f64::from(length))),
+        ] {
+            crate::class::define_property(
+                &function,
+                key,
+                &Value::object(HashMap::from([
+                    ("value".into(), value),
+                    ("writable".into(), Value::Bool(false)),
+                    ("enumerable".into(), Value::Bool(false)),
+                    ("configurable".into(), Value::Bool(true)),
+                ])),
+            );
+        }
+    }
+
+    /// Record the compiled code entry a host wrapper forwards to.
+    pub fn set_code_entry(&self, entry: usize) {
+        set_host_code_entry(std::ptr::from_ref(self.data()) as usize, entry);
     }
 
     #[inline]
@@ -4667,6 +4731,10 @@ impl Value {
             };
         }
         Value::Bool(false)
+    }
+
+    pub fn get_property_completion(&self, key: &str) -> crate::Completion {
+        crate::catch_js(|| self.get_property(key))
     }
 
     /// Property access: `obj[key]` or `obj.key`.
@@ -5369,6 +5437,11 @@ impl Value {
         Self::arena_function(FunctionData::new(f))
     }
 
+    /// Create a host callable whose implementation borrows its arguments.
+    pub fn function_slice(f: impl Fn(Value, &[Value]) -> Value + 'static) -> Self {
+        Self::function(move |this, args| f(this, &args))
+    }
+
     /// Intern an AOT `CreateClosure` body without boxing a `dyn Fn`.
     ///
     /// Host / DOM sites should keep using [`Value::function`] / [`Value::callable`].
@@ -5438,6 +5511,13 @@ impl Value {
             }
             _ => Value::Undefined,
         }
+    }
+
+    /// Call as a completion: the catch_unwind closure lives here once instead
+    /// of at every generated captured-binding getter/setter site.
+    #[inline(never)]
+    pub fn call_slice_completion(&self, this: Value, args: &[Value]) -> crate::Completion {
+        crate::catch_js(|| self.call_slice(this, args))
     }
 
     /// Invoke a property as a method while preserving the JavaScript receiver.
@@ -6225,6 +6305,13 @@ impl Value {
         self.call_method(key, args.to_vec())
     }
 
+    /// Method call on a borrowed argument slice, as a completion: the
+    /// catch_unwind closure lives here once instead of at every generated call site.
+    #[inline(never)]
+    pub fn call_method_slice_completion(&self, key: &str, args: &[Value]) -> crate::Completion {
+        crate::catch_js(|| self.call_method_slice(key, args))
+    }
+
     pub fn is_iterable(&self) -> bool {
         if !self.get_property("__w3cos_symbol_iterator").is_undefined() {
             return true;
@@ -6879,20 +6966,35 @@ fn array_call_method(
             acc
         }
         "sort" => {
-            let comparator = args.first().cloned();
-            let mut sorted = values.borrow().to_vec();
-            sorted.sort_by(|left, right| match &comparator {
-                _ if is_array_hole(left) && is_array_hole(right) => std::cmp::Ordering::Equal,
-                _ if is_array_hole(left) => std::cmp::Ordering::Greater,
-                _ if is_array_hole(right) => std::cmp::Ordering::Less,
-                Some(f) if !f.is_undefined() => {
-                    let order = f
-                        .call(Value::Undefined, vec![left.clone(), right.clone()])
-                        .to_number();
-                    order.total_cmp(&0.0)
+            let comparator = args.first().cloned().unwrap_or(Value::Undefined);
+            if !comparator.is_undefined() && !comparator.is_callable() {
+                throw_value(crate::intrinsics::type_error(
+                    "the comparison function must be either a function or undefined",
+                ));
+            }
+            // Holes are not part of the sorted items and undefined elements sort
+            // after every defined one; neither is passed to the comparator.
+            let mut sorted = Vec::new();
+            let mut undefined = Vec::new();
+            let mut holes = 0;
+            for value in values.borrow().to_vec() {
+                if is_array_hole(&value) {
+                    holes += 1;
+                } else if value.is_undefined() {
+                    undefined.push(value);
+                } else {
+                    sorted.push(value);
                 }
-                _ => left.to_js_string().cmp(&right.to_js_string()),
-            });
+            }
+            if comparator.is_undefined() {
+                crate::js_sort::sort_by(&mut sorted, |left, right| {
+                    crate::js_sort::compare_utf16(&left.to_js_string(), &right.to_js_string())
+                });
+            } else {
+                crate::js_sort::sort_with_comparefn(&mut sorted, &comparator);
+            }
+            sorted.append(&mut undefined);
+            sorted.extend(std::iter::repeat_with(array_hole).take(holes));
             let mut values = values.borrow_mut();
             values.replace_values(sorted);
             values.refresh_heap_accounting();
@@ -10378,5 +10480,211 @@ pub(crate) mod leak_edges {
                 format!("{kind} {name}")
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod js_sort_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn show(array: &Value) -> String {
+        array
+            .as_array()
+            .unwrap()
+            .borrow()
+            .to_vec()
+            .iter()
+            .map(|value| {
+                if is_array_hole(value) {
+                    "<hole>".to_string()
+                } else if value
+                    .as_number()
+                    .is_some_and(|n| n == 0.0 && n.is_sign_negative())
+                {
+                    "-0".to_string()
+                } else {
+                    value.to_js_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn numbers(values: &[f64]) -> Value {
+        Value::array(values.iter().map(|&n| Value::Number(n)).collect())
+    }
+
+    fn strings(values: &[&str]) -> Value {
+        Value::array(values.iter().map(|&s| Value::from(s)).collect())
+    }
+
+    fn random_comparator() -> Value {
+        let seed = Rc::new(Cell::new(12345_u64));
+        Value::function(move |_, _| {
+            let mut s = seed.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            seed.set(s);
+            Value::Number((s % 3) as f64 - 1.0)
+        })
+    }
+
+    fn descending(a: &Value, b: &Value) -> Value {
+        Value::Number(b.to_number() - a.to_number())
+    }
+
+    #[test]
+    fn inconsistent_comparator_never_panics() {
+        for len in [2, 10, 23, 64, 100, 257, 1000] {
+            let input: Vec<f64> = (0..len).map(|i| ((i * 37) % len) as f64).collect();
+            let array = numbers(&input);
+            array.call_method("sort", vec![random_comparator()]);
+            let mut result: Vec<i64> = array
+                .as_array()
+                .unwrap()
+                .borrow()
+                .to_vec()
+                .iter()
+                .map(|v| v.to_number() as i64)
+                .collect();
+            result.sort_unstable();
+            assert_eq!(result, (0..len as i64).collect::<Vec<_>>(), "len {len}");
+        }
+    }
+
+    #[test]
+    fn nan_and_negative_zero_comparator_results_mean_equal() {
+        for result in [f64::NAN, -0.0, 0.0] {
+            let array = numbers(&[3.0, 1.0, 2.0, 1.0]);
+            array.call_method(
+                "sort",
+                vec![Value::function(move |_, _| Value::Number(result))],
+            );
+            assert_eq!(show(&array), "3,1,2,1");
+        }
+        // A comparator returning undefined gives ToNumber NaN.
+        let array = numbers(&[3.0, 1.0, 2.0]);
+        array.call_method("sort", vec![Value::function(|_, _| Value::Undefined)]);
+        assert_eq!(show(&array), "3,1,2");
+    }
+
+    #[test]
+    fn sort_is_stable() {
+        let items: Vec<Value> = [(2, "a"), (1, "b"), (2, "c"), (1, "d"), (2, "e"), (0, "f")]
+            .iter()
+            .map(|&(key, tag)| {
+                Value::object(HashMap::from([
+                    ("key".into(), Value::Number(key as f64)),
+                    ("tag".into(), Value::from(tag)),
+                ]))
+            })
+            .collect();
+        let array = Value::array(items);
+        array.call_method(
+            "sort",
+            vec![Value::function(|_, args| {
+                Value::Number(
+                    args[0].get_property("key").to_number()
+                        - args[1].get_property("key").to_number(),
+                )
+            })],
+        );
+        let tags: Vec<String> = array
+            .as_array()
+            .unwrap()
+            .borrow()
+            .to_vec()
+            .iter()
+            .map(|v| v.get_property("tag").to_js_string())
+            .collect();
+        assert_eq!(tags, ["f", "b", "d", "a", "c", "e"]);
+    }
+
+    #[test]
+    fn undefined_and_holes_sort_last_without_calling_the_comparator() {
+        let array = Value::array(vec![
+            Value::Number(3.0),
+            Value::Undefined,
+            array_hole(),
+            Value::Number(1.0),
+            Value::Undefined,
+            array_hole(),
+            Value::Number(2.0),
+        ]);
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let seen = calls.clone();
+        array.call_method(
+            "sort",
+            vec![Value::function(move |_, args| {
+                seen.borrow_mut()
+                    .push((args[0].to_js_string(), args[1].to_js_string()));
+                descending(&args[0], &args[1])
+            })],
+        );
+        assert_eq!(show(&array), "3,2,1,undefined,undefined,<hole>,<hole>");
+        assert!(!calls.borrow().is_empty());
+        for (left, right) in calls.borrow().iter() {
+            assert!(
+                left != "undefined" && right != "undefined",
+                "{left} {right}"
+            );
+            assert!(left != "[object Object]" && right != "[object Object]");
+        }
+
+        let array = Value::array(vec![
+            Value::from("z"),
+            Value::Undefined,
+            array_hole(),
+            Value::from("undefined!"),
+        ]);
+        array.call_method("sort", vec![]);
+        assert_eq!(show(&array), "undefined!,z,undefined,<hole>");
+    }
+
+    #[test]
+    fn default_sort_uses_utf16_code_unit_order() {
+        let array = numbers(&[10.0, 9.0, 1.0, 100.0]);
+        array.call_method("sort", vec![]);
+        assert_eq!(show(&array), "1,10,100,9");
+        let array = strings(&["b", "\u{10000}", "a", "\u{F900}", "B"]);
+        array.call_method("sort", vec![]);
+        assert_eq!(show(&array), "B,a,b,\u{10000},\u{F900}");
+        let array = numbers(&[2.0, 1.0]);
+        array.call_method("sort", vec![Value::Undefined]);
+        assert_eq!(show(&array), "1,2");
+    }
+
+    #[test]
+    fn non_callable_comparator_throws_type_error() {
+        let array = numbers(&[2.0, 1.0]);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            array.call_method("sort", vec![Value::Number(5.0)])
+        }));
+        let payload = outcome.expect_err("non-callable comparator must throw");
+        let thrown = payload.downcast::<PanicValue>().expect("JS throw");
+        assert_eq!(thrown.0.get_property("name").to_js_string(), "TypeError");
+        assert_eq!(show(&array), "2,1");
+    }
+
+    #[test]
+    fn throwing_comparator_propagates_and_leaves_the_array_unchanged() {
+        let array = numbers(&[3.0, 1.0, 2.0]);
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            array.call_method(
+                "sort",
+                vec![Value::function(|_, _| {
+                    throw_value(crate::intrinsics::type_error("stop"))
+                })],
+            )
+        }));
+        let thrown = outcome
+            .expect_err("comparator throw must propagate")
+            .downcast::<PanicValue>()
+            .expect("JS throw");
+        assert_eq!(thrown.0.get_property("message").to_js_string(), "stop");
+        assert_eq!(show(&array), "3,1,2");
     }
 }

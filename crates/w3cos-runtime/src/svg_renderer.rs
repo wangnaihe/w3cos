@@ -157,10 +157,10 @@ pub(crate) fn content_box(
     style: &w3cos_std::Style,
 ) -> crate::layout::LayoutRect {
     let padding = style.padding_lengths();
-    let left = padding.left + style.border_left_width.unwrap_or(style.border_width);
-    let right = padding.right + style.border_right_width.unwrap_or(style.border_width);
-    let top = padding.top + style.border_top_width.unwrap_or(style.border_width);
-    let bottom = padding.bottom + style.border_bottom_width.unwrap_or(style.border_width);
+    let left = padding.left + style.border_left_width().unwrap_or(style.border_width());
+    let right = padding.right + style.border_right_width().unwrap_or(style.border_width());
+    let top = padding.top + style.border_top_width().unwrap_or(style.border_width());
+    let bottom = padding.bottom + style.border_bottom_width().unwrap_or(style.border_width());
     crate::layout::LayoutRect {
         x: rect.x + left,
         y: rect.y + top,
@@ -1851,13 +1851,14 @@ mod tests {
 
     #[test]
     fn inline_svg_content_viewport_respects_individual_border_edges() {
-        let style = w3cos_std::Style {
-            border_width: 10.0,
-            border_top_width: Some(2.0),
-            border_right_width: Some(3.0),
-            border_bottom_width: Some(4.0),
-            border_left_width: Some(5.0),
-            ..w3cos_std::Style::default()
+        let style = {
+            let mut __style = w3cos_std::Style::default();
+            __style.set_border_width(10.0);
+            __style.set_border_top_width(Some(2.0));
+            __style.set_border_right_width(Some(3.0));
+            __style.set_border_bottom_width(Some(4.0));
+            __style.set_border_left_width(Some(5.0));
+            __style
         };
         let rect = crate::layout::LayoutRect {
             x: 7.0,
