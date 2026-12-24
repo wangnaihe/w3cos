@@ -1875,10 +1875,27 @@ fn draw_rect(
                     clip_mask,
                 );
             }
+        } else if sk_rect.left().fract() != 0.0 && sk_rect.right().fract() != 0.0 {
+            // tiny-skia's anti-aliased rect scan converter debug-asserts when
+            // both horizontal edges are fractional and the rect covers no whole
+            // pixel column (e.g. x = 0.5..1.2). Filling the equivalent path
+            // gives the same coverage without that assertion.
+            fill_rect_as_path(pixmap, sk_rect, &paint, clip_mask);
         } else {
             pixmap.fill_rect(sk_rect, &paint, Transform::identity(), clip_mask);
         }
     }
+}
+
+fn fill_rect_as_path(pixmap: &mut Pixmap, rect: Rect, paint: &Paint, clip_mask: Option<&Mask>) {
+    let path = PathBuilder::from_rect(rect);
+    pixmap.fill_path(
+        &path,
+        paint,
+        FillRule::Winding,
+        Transform::identity(),
+        clip_mask,
+    );
 }
 
 fn draw_border(
