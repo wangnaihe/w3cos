@@ -858,6 +858,11 @@ fn render_node(
     if style.opacity <= 0.0 {
         return;
     }
+    // `visibility: hidden` keeps layout but paints nothing for this box;
+    // descendants carry their own (inherited or overridden) computed value.
+    if style.visibility() == w3cos_std::style::Visibility::Hidden {
+        return;
+    }
     // Apply transform offset
     let tx = style.transform().translate_x;
     let ty = style.transform().translate_y;
@@ -1184,7 +1189,38 @@ fn render_node(
         }
         ComponentKind::Button { label } => {
             if text_color.a > 0 {
-                draw_text_centered_in_rect(pixmap, rect, label, style, text_color, font, clip_mask);
+                let single_line_width = crate::layout::text_intrinsic_size(label, style).0;
+                if crate::layout::button_label_can_wrap(label, style)
+                    && single_line_width > rect.width
+                {
+                    // Wrapped label: centered lines, like a block of text.
+                    let mut wrapped = style.clone();
+                    wrapped.set_text_align(TextAlign::Center);
+                    draw_text_in_rect(pixmap, rect, label, &wrapped, text_color, font, clip_mask);
+                } else {
+                    draw_text_centered_in_rect(
+                        pixmap, rect, label, style, text_color, font, clip_mask,
+                    );
+                }
+            }
+        }
+        ComponentKind::Canvas { .. } => {
+            // aot-port #315: canvases published per flat paint index (the
+            // paint loop records it with `canvas2d::set_paint_client`).
+            if let Some(snapshot) =
+                crate::canvas2d::surface_snapshot(crate::canvas2d::paint_client())
+            {
+                draw_image_pixels(
+                    pixmap,
+                    text_content_box(rect, style),
+                    snapshot.width,
+                    snapshot.height,
+                    &snapshot.pixels,
+                    opacity,
+                    clip_mask,
+                    None,
+                    crate::background_image::BackgroundBlendMode::Normal,
+                );
             }
         }
         ComponentKind::Image { src } => {
@@ -2017,7 +2053,7 @@ fn font_is_ahem(style: &Style) -> bool {
     })
 }
 
-fn single_line_h_align(style: &Style, box_w: f32, ink_w: f32) -> TextAlign {
+fn single_line_h_align(style: &Style, _box_w: f32, _ink_w: f32) -> TextAlign {
     // Inline fragments are already placed by layout. Ahem's `width: 100%`
     // line box is the exception Skia honors, so a pre-wrap run and its
     // `<br>` reference share one alignment. Other inline text stays put.
@@ -2042,14 +2078,6 @@ fn single_line_h_align(style: &Style, box_w: f32, ink_w: f32) -> TextAlign {
     };
     match text_align {
         TextAlign::Center | TextAlign::Right => style.text_align(),
-        TextAlign::Left
-            if matches!(
-                style.white_space(),
-                w3cos_std::style::WhiteSpace::NoWrap | w3cos_std::style::WhiteSpace::Pre
-            ) && box_w > ink_w + 1.5 =>
-        {
-            TextAlign::Center
-        }
         TextAlign::Left | TextAlign::Justify | TextAlign::Start | TextAlign::End => TextAlign::Left,
     }
 }
@@ -3838,6 +3866,40 @@ mod font_cjk_tests {
         assert!(
             !super::rects_intersect(super::paint_influence_bounds(filter_rect, &filtered), clip),
             "the filter box itself is outside the clip; the escape check keeps it"
+        );
+    }
+
+    #[test]
+    fn fractional_rect_spanning_two_partial_pixels_does_not_trip_tiny_skia() {
+        let mut pixmap = Pixmap::new(8, 8).unwrap();
+        let rect = LayoutRect {
+            x: 0.5,
+            y: 2.0,
+            width: 0.7,
+            height: 3.0,
+        };
+        super::draw_rect(&mut pixmap, rect, Color::rgb(255, 0, 0), 0.0, None);
+        assert!(pixmap.pixel(0, 3).unwrap().red() > 0);
+        assert!(pixmap.pixel(1, 3).unwrap().red() > 0);
+        assert_eq!(pixmap.pixel(2, 3).unwrap().red(), 0);
+    }
+
+    #[test]
+    fn nowrap_and_pre_block_text_is_not_centered_by_default() {
+        for white_space in [
+            w3cos_std::style::WhiteSpace::NoWrap,
+            w3cos_std::style::WhiteSpace::Pre,
+        ] {
+            let mut style = Style::default();
+            style.set_white_space(white_space);
+            assert_eq!(single_line_h_align(&style, 500.0, 100.0), TextAlign::Left);
+        }
+        let mut centered = Style::default();
+        centered.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+        centered.set_text_align(TextAlign::Center);
+        assert_eq!(
+            single_line_h_align(&centered, 500.0, 100.0),
+            TextAlign::Center
         );
     }
 }
