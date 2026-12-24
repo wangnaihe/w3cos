@@ -1195,47 +1195,74 @@ thread_local! {
 }
 
 pub fn char_advance(ch: char, font_size: f32, font: &fontdue::Font) -> f32 {
+    ASCII_ADVANCE.with(|slot| char_advance_cached(ch, font_size, font, &mut slot.borrow_mut()))
+}
+
+type AsciiAdvanceCache = (Option<GlyphMetricKey>, [f32; 128]);
+
+/// [`char_advance`] against an already borrowed ASCII cache.
+///
+/// A positive slot under the *primary* font's key was stored only after that
+/// font itself was found to contain the glyph (the store uses the effective
+/// font's key, and a fallback font never shares the primary key unless it has
+/// the same content and settings, hence the same coverage). So an ASCII hit
+/// here returns exactly what the full path below would compute, without the
+/// coverage lookups or fallback resolution.
+#[inline]
+fn char_advance_cached(
+    ch: char,
+    font_size: f32,
+    font: &fontdue::Font,
+    cache: &mut AsciiAdvanceCache,
+) -> f32 {
     if is_non_rendering_format_character(ch) {
         return 0.0;
     }
-    let ch = font_glyph_character(ch);
-    let fallback = if font.chars().contains_key(&ch) {
+    let glyph = font_glyph_character(ch);
+    let mut primary_key = None;
+    if (glyph as u32) < 128 {
+        let key = GlyphMetricKey::new(font, font_size);
+        if cache.0 == Some(key) {
+            let advance = cache.1[glyph as usize];
+            if advance > 0.0 {
+                return advance;
+            }
+        }
+        primary_key = Some(key);
+    }
+    let fallback = if font.chars().contains_key(&glyph) {
         None
     } else {
-        crate::font_face::parsed_fallback(ch)
+        crate::font_face::parsed_fallback(glyph)
     };
     let font = fallback.as_deref().unwrap_or(font);
-    if !font.chars().contains_key(&ch) {
-        return estimated_char_width(ch, font_size);
+    if !font.chars().contains_key(&glyph) {
+        return estimated_char_width(glyph, font_size);
     }
-    let ascii = (ch as u32) < 128;
-    let key = GlyphMetricKey::new(font, font_size);
-    if ascii {
-        let cached = ASCII_ADVANCE.with(|slot| {
-            let slot = slot.borrow();
-            (slot.0 == Some(key))
-                .then(|| slot.1[ch as usize])
-                .filter(|advance| *advance > 0.0)
-        });
-        if let Some(advance) = cached {
+    let ascii = (glyph as u32) < 128;
+    let key = if fallback.is_none() {
+        primary_key.unwrap_or_else(|| GlyphMetricKey::new(font, font_size))
+    } else {
+        GlyphMetricKey::new(font, font_size)
+    };
+    if ascii && fallback.is_some() && cache.0 == Some(key) {
+        let advance = cache.1[glyph as usize];
+        if advance > 0.0 {
             return advance;
         }
     }
-    let advance = font.metrics(ch, font_size).advance_width;
+    let advance = font.metrics(glyph, font_size).advance_width;
     let advance = if advance > 0.0 {
         advance
     } else {
-        estimated_char_width(ch, font_size)
+        estimated_char_width(glyph, font_size)
     };
-    let advance = snapped_glyph_advance(ch, advance, font_size);
+    let advance = snapped_glyph_advance(glyph, advance, font_size);
     if ascii && advance > 0.0 {
-        ASCII_ADVANCE.with(|slot| {
-            let mut slot = slot.borrow_mut();
-            if slot.0 != Some(key) {
-                *slot = (Some(key), [0.0; 128]);
-            }
-            slot.1[ch as usize] = advance;
-        });
+        if cache.0 != Some(key) {
+            *cache = (Some(key), [0.0; 128]);
+        }
+        cache.1[glyph as usize] = advance;
     }
     advance
 }
@@ -1736,9 +1763,13 @@ pub fn split_preedit_suffix<'a>(display: &'a str, suffix: &str) -> Option<(&'a s
 }
 
 pub fn measure_text_width_font(text: &str, font_size: f32, font: &fontdue::Font) -> f32 {
-    text.chars()
-        .map(|ch| char_advance(ch, font_size, font))
-        .sum()
+    // Borrow the ASCII advance cache once per string instead of once per char.
+    ASCII_ADVANCE.with(|slot| {
+        let mut cache = slot.borrow_mut();
+        text.chars()
+            .map(|ch| char_advance_cached(ch, font_size, font, &mut cache))
+            .sum()
+    })
 }
 
 /// Pixel origin for a glyph — shared by ink measurement and CPU paint.
@@ -3697,5 +3728,101 @@ mod tests {
         assert!(widths.certainly_fits(1, 5, 100.0));
         assert!(!widths.certainly_fits(0, 5, 30.0));
         assert!(ParagraphWidths::new(&[(1, 1.0), (0, 1.0)], 2, 0.0).is_none());
+    }
+
+    fn reference_char_advance(ch: char, font_size: f32, font: &fontdue::Font) -> f32 {
+        // Pre-optimization `char_advance`, kept verbatim as an oracle.
+        if is_non_rendering_format_character(ch) {
+            return 0.0;
+        }
+        let ch = font_glyph_character(ch);
+        let fallback = if font.chars().contains_key(&ch) {
+            None
+        } else {
+            crate::font_face::parsed_fallback(ch)
+        };
+        let font = fallback.as_deref().unwrap_or(font);
+        if !font.chars().contains_key(&ch) {
+            return estimated_char_width(ch, font_size);
+        }
+        let advance = font.metrics(ch, font_size).advance_width;
+        let advance = if advance > 0.0 {
+            advance
+        } else {
+            estimated_char_width(ch, font_size)
+        };
+        snapped_glyph_advance(ch, advance, font_size)
+    }
+
+    #[test]
+    fn char_advance_ascii_fast_path_matches_reference_across_fonts() {
+        let parse = |bytes: &[u8]| {
+            fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).unwrap()
+        };
+        let fonts = [
+            inter_font(),
+            parse(include_bytes!("../assets/test-fonts/Arimo-Regular.ttf")),
+            parse(include_bytes!("../assets/test-fonts/Cousine-Regular.ttf")),
+            parse(include_bytes!("../assets/CJK-Subset.ttf")),
+        ];
+        let chars: Vec<char> = (0u32..0x300)
+            .filter_map(char::from_u32)
+            .chain(['\u{200b}', '\u{feff}', '\u{200e}', '\u{4e2d}', '\u{ff21}'])
+            .collect();
+        for size in [12.0f32, 16.0, 32.0] {
+            for font in &fonts {
+                // Cold and warm passes, alternating fonts so the single-slot
+                // cache is repeatedly replaced.
+                for _ in 0..2 {
+                    for &ch in &chars {
+                        let expected = reference_char_advance(ch, size, font);
+                        let actual = char_advance(ch, size, font);
+                        assert_eq!(
+                            actual.to_bits(),
+                            expected.to_bits(),
+                            "char {ch:?} size {size}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn measure_text_width_font_matches_per_char_advance() {
+        let cjk = fontdue::Font::from_bytes(
+            include_bytes!("../assets/CJK-Subset.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        let inter = inter_font();
+        let samples = [
+            "",
+            "Hello, world! 0123",
+            "a\u{200b}b\u{feff}c",
+            "nbsp\u{00a0}space",
+            "ASCII then \u{4e2d}\u{6587} mixed",
+            "\t\n control",
+        ];
+        for font in [&inter, &cjk] {
+            for text in samples {
+                for size in [14.0f32, 20.0] {
+                    let measured = measure_text_width_font(text, size, font);
+                    let per_char: f32 = text.chars().map(|ch| char_advance(ch, size, font)).sum();
+                    let reference: f32 = text
+                        .chars()
+                        .map(|ch| reference_char_advance(ch, size, font))
+                        .sum();
+                    assert_eq!(measured.to_bits(), per_char.to_bits(), "{text:?}");
+                    assert_eq!(measured.to_bits(), reference.to_bits(), "{text:?}");
+                }
+            }
+        }
+        // Non-rendering format characters contribute nothing.
+        assert_eq!(char_advance('\u{200b}', 20.0, &inter), 0.0);
+        assert_eq!(
+            measure_text_width_font("ab\u{200b}", 20.0, &inter).to_bits(),
+            measure_text_width_font("ab", 20.0, &inter).to_bits()
+        );
     }
 }
