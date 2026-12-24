@@ -5169,6 +5169,9 @@ pub(super) fn layout_block_in(
     let mut last_baseline = LastBaseline::NoLines;
     let mut first_baseline = LastBaseline::NoLines;
     let mut oof_candidates: Vec<OofCandidate> = Vec::new();
+    // Whether this box lays out an inline formatting context; computed at
+    // most once and reused below to skip the children of such a box.
+    let mut inline_container: Option<bool> = None;
 
     if let Some((_, height)) = image_size {
         // The replaced content is the in-flow block size. No line box, so
@@ -5214,7 +5217,7 @@ pub(super) fn layout_block_in(
             first_baseline = last_baseline;
         }
         at_top = false;
-    } else if inline::is_inline_container(flat, index) {
+    } else if *inline_container.get_or_insert_with(|| inline::is_inline_container(flat, index)) {
         // NGLineLayoutOpportunity: line boxes avoid the BFC's floats.
         let floats = (!exclusions.is_empty()).then_some(inline::LineFloats {
             exclusions: &*exclusions,
@@ -5241,6 +5244,16 @@ pub(super) fn layout_block_in(
             // fragments are this box's children as they are (Blink keeps
             // the line box fragments of a reused NGInlineNode layout).
             ifc_children = Some(result.children);
+        } else if children.is_empty() {
+            // `children` is still empty here, so take the line boxes over
+            // (moving them when unshared) and offset them in place instead of
+            // copying them into a second Vec.
+            let mut owned = result.children.into_vec();
+            for placed in &mut owned {
+                placed.0 += dx;
+                placed.1 += dy;
+            }
+            children = owned;
         } else {
             children.extend(
                 result
@@ -5250,7 +5263,9 @@ pub(super) fn layout_block_in(
             );
         }
     }
-    let mut child = if image_size.is_some() || inline::is_inline_container(flat, index) {
+    let mut child = if image_size.is_some()
+        || inline_container.unwrap_or_else(|| inline::is_inline_container(flat, index))
+    {
         info.subtree_end
     } else {
         index + 1
@@ -6253,7 +6268,12 @@ pub(super) fn layout_block_in(
                 Some(shared) if children.is_empty() => shared,
                 shared => {
                     own_ifc_children(&mut children, &mut { shared });
-                    children.into()
+                    if children.is_empty() {
+                        // Leaves share one empty list instead of allocating an Rc.
+                        Default::default()
+                    } else {
+                        children.into()
+                    }
                 }
             },
         },
