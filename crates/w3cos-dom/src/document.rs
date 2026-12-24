@@ -1062,6 +1062,9 @@ pub struct Document {
     /// does not re-run selector matching for descendants' rule sets).
     matched_rules_cache: RefCell<Vec<Option<(u64, u64, Vec<u32>)>>>,
     style_revisions: Vec<u64>,
+    /// Scratch stack reused by `invalidate_style_subtree` (avoids a
+    /// thread-local borrow and allocation on every invalidation).
+    invalidate_scratch: Vec<NodeId>,
     focused_node: Option<NodeId>,
     focus_visible: bool,
     /// Active `<a href="#...">` markers of `scroll-target-group` containers
@@ -1343,6 +1346,7 @@ impl Document {
             last_match_change: 0,
             matched_rules_cache: RefCell::new(Vec::new()),
             style_revisions: Vec::new(),
+            invalidate_scratch: Vec::new(),
             focused_node: None,
             target_current: Vec::new(),
             focus_visible: false,
@@ -3679,16 +3683,7 @@ impl Document {
         self.style_revision_clock = self.style_revision_clock.wrapping_add(1);
         self.last_match_change = self.style_revision_clock;
         let revision = self.style_revision_clock;
-        thread_local! {
-            static INVALIDATE_STACK: std::cell::RefCell<Vec<NodeId>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let mut owned = INVALIDATE_STACK.with(|slot| {
-            slot.try_borrow_mut()
-                .ok()
-                .map(|mut pending| std::mem::take(&mut *pending))
-        });
-        let pending = owned.get_or_insert_with(Vec::new);
+        let mut pending = std::mem::take(&mut self.invalidate_scratch);
         pending.clear();
         pending.push(root);
         while let Some(id) = pending.pop() {
@@ -3709,13 +3704,7 @@ impl Document {
                     .and_then(|node| crate::node::sib(node.next_sibling));
             }
         }
-        if let Some(pending) = owned {
-            INVALIDATE_STACK.with(|slot| {
-                if let Ok(mut scratch) = slot.try_borrow_mut() {
-                    *scratch = pending;
-                }
-            });
-        }
+        self.invalidate_scratch = pending;
     }
 
     // -----------------------------------------------------------------------
@@ -10430,12 +10419,19 @@ impl Document {
                 // nowrap inline text's intrinsic width without making it an
                 // atomic inline-block, whose baseline differs from an
                 // anonymous glyph run beside decorated inline boxes.
-                style.display = w3cos_std::style::Display::Inline;
+                if style.display != w3cos_std::style::Display::Inline {
+                    style.display = w3cos_std::style::Display::Inline;
+                }
                 // An anonymous text run paints its immediate element's
                 // decoration. This is used-style lowering, not inheritance
                 // of the non-inherited property between CSS element boxes.
                 if let Some(parent) = inherited {
-                    w3cos_std::inline_text::copy_used_decoration(&mut style, parent);
+                    // `&mut style` would unshare the style `Arc` through
+                    // `DerefMut` before the callee can check whether anything
+                    // changes; only take the mutable borrow when it does.
+                    if used_decoration_differs(&style, parent) {
+                        w3cos_std::inline_text::copy_used_decoration(style.make_mut(), parent);
+                    }
                 }
                 // Text nodes inherit computed table properties from their
                 // element parent, but those properties do not apply to the
@@ -10449,7 +10445,7 @@ impl Document {
                 }
                 let text = preserved_authored_text(text, style.white_space());
                 let mut component = w3cos_std::Component::text_shared(text.as_ref(), style);
-                component.set_source_run(format!("text:{}", id.as_u32()));
+                component.set_source_run(text_source_run_id(id.as_u32()));
                 component
             }
             NodeType::Comment | NodeType::DocumentType => {
@@ -10753,7 +10749,7 @@ impl Document {
                             // belong to the one original DOM text node. Retain
                             // that identity for shaping/decoration; never join
                             // independently authored nodes under one source.
-                            component.set_source_run(format!("text:{}", child_ids[0].as_u32()));
+                            component.set_source_run(text_source_run_id(child_ids[0].as_u32()));
                         }
                         return self.attach_native_host(id, component);
                     }
@@ -12764,7 +12760,7 @@ impl Document {
                                     .get_or_insert_with(Default::default)
                                     .insert(
                                         "--w3cos-internal-positioned-inline-owner".into(),
-                                        format!("inline:{}", id.as_u32()),
+                                        prefixed_node_id("inline:", id.as_u32()),
                                     );
                             }
                             if child.style.float != w3cos_std::style::Float::None {
@@ -34532,6 +34528,51 @@ mod extent_cache_tests {
         // box is ordinary overflow of that ancestor's scrollers.
         assert_eq!(fixed_child_scroll_width(true), (1568.0, 1200.0));
     }
+}
+
+/// `format!("{prefix}{id}")` without the formatting machinery.
+fn prefixed_node_id(prefix: &str, id: u32) -> String {
+    let mut digits = [0u8; 10];
+    let mut start = digits.len();
+    let mut value = id;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(prefix.len() + digits.len() - start);
+    out.push_str(prefix);
+    // The digits are ASCII.
+    out.push_str(std::str::from_utf8(&digits[start..]).unwrap_or(""));
+    out
+}
+
+/// Source-run marker of a lowered text node (`text:<node id>`).
+fn text_source_run_id(id: u32) -> String {
+    prefixed_node_id("text:", id)
+}
+
+/// Whether `copy_used_decoration(style, owner)` would change `style`.
+fn used_decoration_differs(
+    style: &w3cos_std::style::Style,
+    owner: &w3cos_std::style::Style,
+) -> bool {
+    const DECORATION_COLOR: &str = w3cos_std::inline_text::DECORATION_COLOR;
+    if style.text_decoration() != owner.text_decoration() {
+        return true;
+    }
+    let current = style
+        .custom_properties()
+        .as_ref()
+        .and_then(|p| p.get(DECORATION_COLOR));
+    let value = owner
+        .custom_properties()
+        .as_ref()
+        .and_then(|p| p.get(DECORATION_COLOR));
+    current != value
 }
 
 /// The local name of a possibly prefixed tag (`svg:a` → `a`).
