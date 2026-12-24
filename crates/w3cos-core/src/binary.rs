@@ -1290,22 +1290,16 @@ pub(crate) fn typed_array_call_method(value: &Value, key: &str, args: Vec<Value>
         "sort" => {
             let comparator = args.first().cloned().unwrap_or(Value::Undefined);
             let mut snapshot = values();
-            snapshot.sort_by(|left, right| {
-                if comparator.is_function() {
-                    let result = comparator
-                        .call(Value::Undefined, vec![left.clone(), right.clone()])
-                        .to_number();
-                    if result.is_nan() || result == 0.0 {
-                        std::cmp::Ordering::Equal
-                    } else if result < 0.0 {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                } else {
-                    typed_array_sort_order(left, right)
-                }
-            });
+            if comparator.is_undefined() {
+                crate::js_sort::sort_by(&mut snapshot, typed_array_sort_order);
+            } else if comparator.is_callable() {
+                crate::js_sort::sort_with_comparefn(&mut snapshot, &comparator);
+            } else {
+                binary_error(
+                    "TypeError",
+                    "the comparison function must be either a function or undefined",
+                );
+            }
             for (index, item) in snapshot.into_iter().enumerate() {
                 set_typed_array_index(value, index, item);
             }
@@ -1357,22 +1351,16 @@ pub(crate) fn typed_array_call_method(value: &Value, key: &str, args: Vec<Value>
         "toSorted" => {
             let comparator = args.first().cloned().unwrap_or(Value::Undefined);
             let mut snapshot = values();
-            snapshot.sort_by(|left, right| {
-                if comparator.is_function() {
-                    let result = comparator
-                        .call(Value::Undefined, vec![left.clone(), right.clone()])
-                        .to_number();
-                    if result.is_nan() || result == 0.0 {
-                        std::cmp::Ordering::Equal
-                    } else if result < 0.0 {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                } else {
-                    typed_array_sort_order(left, right)
-                }
-            });
+            if comparator.is_undefined() {
+                crate::js_sort::sort_by(&mut snapshot, typed_array_sort_order);
+            } else if comparator.is_callable() {
+                crate::js_sort::sort_with_comparefn(&mut snapshot, &comparator);
+            } else {
+                binary_error(
+                    "TypeError",
+                    "the comparison function must be either a function or undefined",
+                );
+            }
             typed_array_from_values(kind, snapshot)
         }
         "with" => {
@@ -2868,5 +2856,151 @@ mod tests {
             .downcast::<PanicValue>()
             .expect("exception should contain a JavaScript value");
         assert_eq!(error.0.get_property("name").to_js_string(), "TypeError");
+    }
+}
+
+#[cfg(test)]
+mod js_sort_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    fn show(array: &Value) -> String {
+        typed_array_values(array)
+            .unwrap()
+            .iter()
+            .map(|value| {
+                if value
+                    .as_number()
+                    .is_some_and(|n| n == 0.0 && n.is_sign_negative())
+                {
+                    "-0".to_string()
+                } else {
+                    value.to_js_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn random_comparator() -> Value {
+        let seed = Rc::new(Cell::new(12345_u64));
+        Value::function(move |_, _| {
+            let mut s = seed.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            seed.set(s);
+            Value::Number((s % 3) as f64 - 1.0)
+        })
+    }
+
+    fn sorted_copy(array: &Value) -> Vec<i64> {
+        let mut result: Vec<i64> = typed_array_values(array)
+            .unwrap()
+            .iter()
+            .map(|v| v.to_number() as i64)
+            .collect();
+        result.sort_unstable();
+        result
+    }
+
+    #[test]
+    fn inconsistent_comparator_never_panics() {
+        for len in [2, 10, 23, 64, 100, 257, 1000] {
+            for method in ["sort", "toSorted"] {
+                let input: Vec<Value> = (0..len)
+                    .map(|i| Value::Number(((i * 37) % len) as f64))
+                    .collect();
+                let array = construct_typed_array(Kind::Uint32, &[Value::array(input)]);
+                let result = array.call_method(method, vec![random_comparator()]);
+                let checked = if method == "sort" { array } else { result };
+                assert_eq!(
+                    sorted_copy(&checked),
+                    (0..len as i64).collect::<Vec<_>>(),
+                    "{method} len {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nan_comparator_result_means_equal_and_sort_is_stable() {
+        let array = typed_array_value(vec![Value::from(3), Value::from(1), Value::from(2)]);
+        array.call_method(
+            "sort",
+            vec![Value::function(|_, _| Value::Number(f64::NAN))],
+        );
+        assert_eq!(show(&array), "3,1,2");
+        let array = typed_array_value(vec![Value::from(3), Value::from(1), Value::from(2)]);
+        array.call_method("sort", vec![Value::function(|_, _| Value::Number(-0.0))]);
+        assert_eq!(show(&array), "3,1,2");
+
+        // Keys repeat, so stability shows in the original order of ties.
+        let array = typed_array_value(
+            [5, 4, 3, 2, 6, 1, 8]
+                .iter()
+                .map(|&n| Value::from(n))
+                .collect(),
+        );
+        let calls = Rc::new(Cell::new(0));
+        let counter = calls.clone();
+        let sorted = array.call_method(
+            "toSorted",
+            vec![Value::function(move |_, args| {
+                counter.set(counter.get() + 1);
+                // Compare by parity so even and odd values tie among themselves.
+                Value::Number((args[0].to_number() % 2.0) - (args[1].to_number() % 2.0))
+            })],
+        );
+        assert!(calls.get() > 0);
+        assert_eq!(show(&sorted), "4,2,6,8,5,3,1");
+        assert_eq!(show(&array), "5,4,3,2,6,1,8");
+    }
+
+    #[test]
+    fn default_sort_orders_numbers_bigints_and_negative_zero() {
+        let floats = construct_typed_array(
+            Kind::Float64,
+            &[Value::array(vec![
+                Value::Number(1.0),
+                Value::Number(0.0),
+                Value::Number(f64::NAN),
+                Value::Number(-0.0),
+                Value::Number(-1.0),
+                Value::Number(f64::INFINITY),
+            ])],
+        );
+        floats.call_method("sort", vec![]);
+        assert_eq!(show(&floats), "-1,-0,0,1,Infinity,NaN");
+        let sorted = floats.call_method("toSorted", vec![]);
+        assert_eq!(show(&sorted), "-1,-0,0,1,Infinity,NaN");
+
+        let big = construct_typed_array(
+            Kind::BigInt64,
+            &[Value::array(vec![
+                crate::bigint::parse("3"),
+                crate::bigint::parse("-1"),
+                crate::bigint::parse("2"),
+            ])],
+        );
+        big.call_method("sort", vec![]);
+        assert_eq!(show(&big), "-1,2,3");
+    }
+
+    #[test]
+    fn non_callable_comparator_throws_type_error() {
+        for method in ["sort", "toSorted"] {
+            let array = typed_array_value(vec![Value::from(2), Value::from(1)]);
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                array.call_method(method, vec![Value::Number(5.0)])
+            }));
+            let thrown = outcome
+                .expect_err("non-callable comparator must throw")
+                .downcast::<crate::PanicValue>()
+                .expect("JS throw");
+            assert_eq!(thrown.0.get_property("name").to_js_string(), "TypeError");
+            assert_eq!(show(&array), "2,1");
+        }
     }
 }
