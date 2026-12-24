@@ -34,6 +34,7 @@ mod exclusion;
 mod flex;
 mod grid;
 mod inline;
+mod marker_scan;
 mod oof;
 mod orthogonal;
 mod table;
