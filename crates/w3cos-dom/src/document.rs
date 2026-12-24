@@ -2576,15 +2576,48 @@ impl Document {
                 self.scroll_offsets[idx].1 = t;
             }
             if self.scroll_offsets[idx] != before {
-                self.record_layout_dirty(id);
-                if self.computed_style_for(id).scroll_marker_group()
-                    != w3cos_std::style::ScrollMarkerGroup::None
-                {
-                    // :target-current is a layout-time fact of the component tree.
-                    self.mark_dirty(id);
+                // Blink updates the paint offset and leaves layout clean.
+                // Used boxes, scrollWidth/scrollHeight, and sticky/fixed
+                // containing blocks do not depend on the scroll offset.
+                // `scroll-marker-group` and `scroll-target-group` are the
+                // exceptions: `:target-current` is a layout-time fact.
+                if self.scroll_invalidates_layout(id) {
+                    self.record_layout_dirty(id);
+                    if self.computed_style_for(id).scroll_marker_group()
+                        != w3cos_std::style::ScrollMarkerGroup::None
+                    {
+                        self.mark_dirty(id);
+                    }
                 }
             }
         }
+    }
+
+    /// Whether a scroll offset change can restyle or rebuild layout.
+    fn scroll_invalidates_layout(&self, id: NodeId) -> bool {
+        if self.computed_style_for(id).scroll_marker_group()
+            != w3cos_std::style::ScrollMarkerGroup::None
+        {
+            return true;
+        }
+        if self.has_target_current() {
+            return true;
+        }
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if self
+                .computed_style_for(node)
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key(crate::css_style::SCROLL_TARGET_GROUP_PROPERTY)
+                })
+            {
+                return true;
+            }
+            current = self.get_node(node).parent;
+        }
+        false
     }
 
     /// Extra scrollable overflow from NG overflow columns (paint-projected,
@@ -34355,6 +34388,29 @@ mod extent_cache_tests {
         rows[1].remove_child(&mut document, &inner);
         assert_eq!(scroller.scroll_height(&document), 210.0);
         assert_eq!(scroller.scroll_width(&document), 100.0);
+    }
+
+    #[test]
+    fn overflow_scroll_leaves_layout_clean() {
+        stylesheet::clear_rules();
+        let mut document = Document::new();
+        let body = document.body();
+        let scroller = document.create_element("div");
+        body.append_child(&mut document, scroller);
+        let row = document.create_element("div");
+        scroller.append_child(&mut document, row);
+        document.set_layout_rect(scroller.id, DOMRect::new(0.0, 0.0, 100.0, 40.0));
+        document.set_layout_rect(row.id, DOMRect::new(0.0, 0.0, 100.0, 200.0));
+        let _ = document.take_precise_dirty();
+        let epoch = document.geometry_epoch();
+        document.set_scroll(scroller.id, None, Some(80.0));
+        assert_eq!(document.get_scroll(scroller.id), (0.0, 80.0));
+        assert!(
+            !document.has_precise_dirty(),
+            "scrolling an overflow container must not dirty layout"
+        );
+        assert_eq!(document.geometry_epoch(), epoch);
+        assert_eq!(scroller.scroll_height(&document), 200.0);
     }
 
     fn fixed_child_scroll_width(transformed_body: bool) -> (f32, f32) {
