@@ -2249,7 +2249,7 @@ impl ScriptLoader {
                     .flatten()
             })
             .collect::<Vec<_>>();
-        files.sort_by(|left, right| {
+        w3cos_std::cold_sort::sort_by(&mut files, |left, right| {
             left.2
                 .cmp(&right.2)
                 .then_with(|| left.0.as_os_str().cmp(right.0.as_os_str()))
@@ -2628,7 +2628,7 @@ impl ScriptLoader {
                 .to_string();
             resolved_scopes.push((scope_url, normalize_import_entries(&base, entries)?));
         }
-        resolved_scopes.sort_by(|left, right| {
+        w3cos_std::cold_sort::sort_by(&mut resolved_scopes, |left, right| {
             right
                 .0
                 .len()
@@ -7482,7 +7482,7 @@ fn resolve_module_url_with_map(
 }
 
 fn sort_import_map_scopes(scopes: &mut [(String, ImportEntries)]) {
-    scopes.sort_by(|left, right| {
+    w3cos_std::cold_sort::sort_by(scopes, |left, right| {
         right
             .0
             .len()
@@ -8109,7 +8109,9 @@ impl ScriptLoader {
                     completions.push((completion_order, fetch_key, fetch, result));
                 }
             }
-            completions.sort_by_key(|(completion_order, _, _, _)| *completion_order);
+            w3cos_std::cold_sort::sort_by_key(&mut completions, |(completion_order, _, _, _)| {
+                *completion_order
+            });
             (retry_started, completions)
         };
         if retry_started > 0 {
@@ -8278,7 +8280,9 @@ impl ScriptLoader {
                     completions.push((completion_order, key, fetch, result));
                 }
             }
-            completions.sort_by_key(|(completion_order, _, _, _)| *completion_order);
+            w3cos_std::cold_sort::sort_by_key(&mut completions, |(completion_order, _, _, _)| {
+                *completion_order
+            });
             (retry_started, completions)
         };
         if retry_started > 0 {
@@ -9884,7 +9888,7 @@ fn select_srcset_candidate(
         })
         .filter(|(_, density)| density.is_finite() && *density > 0.0)
         .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| left.1.total_cmp(&right.1));
+    w3cos_std::cold_sort::sort_by(&mut candidates, |left, right| left.1.total_cmp(&right.1));
     let (source, density) = candidates
         .iter()
         .find(|(_, density)| *density >= dpr)
@@ -10131,7 +10135,7 @@ pub(crate) fn active_keyframe_property(
                     Some((stop.offset, value))
                 })
                 .collect::<Vec<_>>();
-            values.sort_by(|left, right| left.0.total_cmp(&right.0));
+            w3cos_std::cold_sort::sort_by(&mut values, |left, right| left.0.total_cmp(&right.0));
             if let (Some((_, from)), Some((_, to))) = (values.first(), values.last()) {
                 resolved = Some((from.clone(), to.clone()));
             }

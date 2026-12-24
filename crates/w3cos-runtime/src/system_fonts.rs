@@ -800,7 +800,10 @@ fn fontconfig_match_named(pattern: &str) -> Option<(std::path::PathBuf, u32)> {
     use std::sync::OnceLock;
 
     struct Fc {
-        init: unsafe extern "C" fn() -> *mut c_void,
+        // FcInit: FcBool FcInit(void). Initializes the process-wide current
+        // config once; later calls are cheap. Unlike
+        // FcInitLoadConfigAndFonts it returns no privately owned config.
+        init: unsafe extern "C" fn() -> c_int,
         name_parse: unsafe extern "C" fn(*const u8) -> *mut c_void,
         pattern_destroy: unsafe extern "C" fn(*mut c_void),
         config_substitute: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
@@ -834,7 +837,7 @@ fn fontconfig_match_named(pattern: &str) -> Option<(std::path::PathBuf, u32)> {
                 }
             };
             Some(Fc {
-                init: std::mem::transmute(symbol(b"FcInitLoadConfigAndFonts")?),
+                init: std::mem::transmute(symbol(b"FcInit")?),
                 name_parse: std::mem::transmute(symbol(b"FcNameParse")?),
                 pattern_destroy: std::mem::transmute(symbol(b"FcPatternDestroy")?),
                 config_substitute: std::mem::transmute(symbol(b"FcConfigSubstitute")?),
@@ -849,7 +852,10 @@ fn fontconfig_match_named(pattern: &str) -> Option<(std::path::PathBuf, u32)> {
     let fc = library()?;
     let pattern_name = CString::new(pattern).ok()?;
     unsafe {
-        if (fc.init)().is_null() {
+        // Make sure the current config exists. Passing NULL to
+        // FcConfigSubstitute / FcFontMatch below then reuses it instead of
+        // building the font set a second time.
+        if (fc.init)() == 0 {
             return None;
         }
         let pattern = (fc.name_parse)(pattern_name.as_ptr() as *const u8);
@@ -893,7 +899,10 @@ fn fontconfig_match(character: char) -> Option<(std::path::PathBuf, u32)> {
     use std::sync::OnceLock;
 
     struct Fc {
-        init: unsafe extern "C" fn() -> *mut c_void,
+        // FcInit: FcBool FcInit(void). Initializes the process-wide current
+        // config once; later calls are cheap. Unlike
+        // FcInitLoadConfigAndFonts it returns no privately owned config.
+        init: unsafe extern "C" fn() -> c_int,
         pattern_create: unsafe extern "C" fn() -> *mut c_void,
         pattern_destroy: unsafe extern "C" fn(*mut c_void),
         charset_create: unsafe extern "C" fn() -> *mut c_void,
@@ -933,7 +942,7 @@ fn fontconfig_match(character: char) -> Option<(std::path::PathBuf, u32)> {
                 }
             };
             Some(Fc {
-                init: std::mem::transmute(symbol(b"FcInitLoadConfigAndFonts")?),
+                init: std::mem::transmute(symbol(b"FcInit")?),
                 pattern_create: std::mem::transmute(symbol(b"FcPatternCreate")?),
                 pattern_destroy: std::mem::transmute(symbol(b"FcPatternDestroy")?),
                 charset_create: std::mem::transmute(symbol(b"FcCharSetCreate")?),
@@ -953,7 +962,10 @@ fn fontconfig_match(character: char) -> Option<(std::path::PathBuf, u32)> {
     pin_test_fontconfig();
     let fc = library()?;
     unsafe {
-        if (fc.init)().is_null() {
+        // Make sure the current config exists. Passing NULL to
+        // FcConfigSubstitute / FcFontMatch below then reuses it instead of
+        // building the font set a second time.
+        if (fc.init)() == 0 {
             return None;
         }
         let pattern = (fc.pattern_create)();
@@ -1149,6 +1161,36 @@ mod tests {
                 // ink it, and DejaVu does not cover U+1F600, so no face is a
                 // valid fallback. That is reported rather than drawn as tofu.
             }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn fontconfig_matches_are_stable_across_repeated_calls() {
+        pin_test_fontconfig();
+        let pattern = "sans-serif:weight=regular:slant=0";
+        let named = fontconfig_match_named(pattern).expect("named fontconfig match");
+        for _ in 0..3 {
+            assert_eq!(fontconfig_match_named(pattern), Some(named.clone()));
+        }
+        for character in ['A', '中', '✓'] {
+            let first = fontconfig_match(character);
+            for _ in 0..3 {
+                assert_eq!(
+                    fontconfig_match(character),
+                    first,
+                    "U+{:04X}",
+                    character as u32
+                );
+            }
+            // Interleaving the named lookup must not change charset results.
+            assert_eq!(fontconfig_match_named(pattern), Some(named.clone()));
+            assert_eq!(
+                fontconfig_match(character),
+                first,
+                "U+{:04X}",
+                character as u32
+            );
         }
     }
 }

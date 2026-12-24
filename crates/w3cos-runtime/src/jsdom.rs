@@ -205,7 +205,7 @@ impl StyleCache {
             })
             .map(|((_, id), value)| (self.names[*id as usize].clone(), value.clone()))
             .collect::<Vec<_>>();
-        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        w3cos_std::cold_sort::sort_by(&mut pairs, |left, right| left.0.cmp(&right.0));
         pairs
     }
 
@@ -605,6 +605,9 @@ thread_local! {
     /// Active CSS animations/transitions sampled by CSSOM and geometry reads.
     /// The corresponding JS facades live in `animations_web::ANIMATIONS`.
     static CSS_MOTIONS: RefCell<Vec<CssMotion>> = const { RefCell::new(Vec::new()) };
+    /// Style stamp of the last `scan_css_animations` walk. Scroll-only frames
+    /// reuse it instead of resolving computed style for every node.
+    static CSS_ANIMATION_SCAN_STAMP: Cell<Option<(u64, u64, u64)>> = const { Cell::new(None) };
     static DISCRETE_CSS_TRANSITIONS: RefCell<Vec<DiscreteCssTransition>> = const { RefCell::new(Vec::new()) };
     /// JS event listener registry. Delivery for native events consults this
     /// at drain time; `dispatchEvent` consults it synchronously.
@@ -8830,7 +8833,7 @@ pub(crate) fn remove_author_stylesheet(node: u32) {
 pub(crate) fn order_author_stylesheets(nodes: &[u32]) {
     AUTHOR_STYLE_SHEETS.with(|sheets| {
         let mut sheets = sheets.borrow_mut();
-        sheets.sort_by_key(|sheet| {
+        w3cos_std::cold_sort::sort_by_key(&mut sheets, |sheet| {
             let owner = sheet.get_property("__w3cos_owner_node_id").to_u32();
             nodes
                 .iter()
@@ -9115,7 +9118,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
             (dom::node_type(node) == 1).then_some((index, node))
         })
         .collect::<Vec<_>>();
-    hits.sort_by(|(left, _), (right, _)| {
+    w3cos_std::cold_sort::sort_by(&mut hits, |(left, _), (right, _)| {
         artifact
             .paint_order_key(*left)
             .cmp(artifact.paint_order_key(*right))
@@ -14099,7 +14102,21 @@ fn start_changed_transitions(
     }
 }
 
+fn css_animation_scan_stamp() -> (u64, u64, u64) {
+    let (cascade, structure) = dom::with_document(|document| {
+        (
+            document.cascade_generation(),
+            document.structure_generation(),
+        )
+    });
+    (cascade, structure, w3cos_dom::stylesheet::generation())
+}
+
 fn scan_css_animations() {
+    let stamp = css_animation_scan_stamp();
+    if CSS_ANIMATION_SCAN_STAMP.with(|last| last.get()) == Some(stamp) {
+        return;
+    }
     for node in 0..dom::node_count() as u32 {
         if dom::node_type(node) != 1 || !dom::is_connected(node) {
             continue;
@@ -14163,6 +14180,7 @@ fn scan_css_animations() {
             property,
         );
     }
+    CSS_ANIMATION_SCAN_STAMP.with(|last| last.set(Some(stamp)));
 }
 
 fn dispatch_css_motion_event(node: u32, event_type: &str) {
@@ -24138,6 +24156,7 @@ pub fn reset_bridge() {
     HTML_CREATE_ELEMENT_FOLD.with(|fold| fold.set(None));
     FUSION_SNAPSHOT.with(|slot| slot.borrow_mut().take());
     CSS_MOTIONS.with(|motions| motions.borrow_mut().clear());
+    CSS_ANIMATION_SCAN_STAMP.with(|stamp| stamp.set(None));
     DISCRETE_CSS_TRANSITIONS.with(|motions| motions.borrow_mut().clear());
     LISTENERS.with(|l| l.borrow_mut().clear());
     NATIVELY_REGISTERED.with(|r| r.borrow_mut().clear());
@@ -36489,6 +36508,22 @@ try {
         div.set_property("scrollLeft", Value::Number(123_456.0));
         assert_eq!(div.get_property("scrollTop").to_number(), 300.0);
         assert_eq!(div.get_property("scrollLeft").to_number(), 200.0);
+
+        let _ = crate::incremental_layout::flush();
+        #[cfg(any(feature = "skia", feature = "cpu-render"))]
+        let _ = crate::headless::render_document_rgba(500, 500);
+        let before = crate::incremental_layout::last_flush_stats();
+        div.set_property("scrollTop", Value::Number(40.0));
+        assert_eq!(div.get_property("scrollTop").to_number(), 40.0);
+        assert_eq!(div.get_property("scrollHeight").to_number(), 400.0);
+        #[cfg(any(feature = "skia", feature = "cpu-render"))]
+        let _ = crate::headless::render_document_rgba(500, 500);
+        let after = crate::incremental_layout::last_flush_stats();
+        assert_eq!(
+            after.kind, before.kind,
+            "a scroll-only frame must reuse the previous layout"
+        );
+        assert_eq!(after.solved_nodes, before.solved_nodes);
     }
 
     #[test]

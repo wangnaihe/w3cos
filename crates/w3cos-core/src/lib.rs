@@ -12,6 +12,7 @@ pub mod host;
 pub mod host_modules;
 pub mod ic;
 pub mod intrinsics;
+pub mod js_sort;
 pub mod js_string;
 pub mod json;
 #[cfg(feature = "leak-detector")]

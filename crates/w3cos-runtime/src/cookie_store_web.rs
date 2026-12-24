@@ -693,7 +693,9 @@ fn matching_cookies(
         })
         .cloned()
         .collect::<Vec<_>>();
-    matches.sort_by(|left, right| right.path.len().cmp(&left.path.len()));
+    w3cos_std::cold_sort::sort_by(&mut matches, |left, right| {
+        right.path.len().cmp(&left.path.len())
+    });
     matches
 }
 

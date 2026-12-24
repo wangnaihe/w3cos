@@ -610,3 +610,19 @@ fn scroll_target_group_resolves_the_laid_out_element_for_a_reused_id() {
     document.update_target_current(&[group], &rects, 600.0);
     assert!(document.is_target_current(links[0].id));
 }
+
+#[test]
+fn scroll_target_group_scroll_still_dirties_layout() {
+    crate::stylesheet::clear_rules();
+    let mut document = Document::new();
+    let (_links, scroller, targets, group) = target_group_fixture(&mut document);
+    let rects = target_group_rects(scroller.id, &targets);
+    document.update_target_current(&[group], &rects, 600.0);
+    let _ = document.take_precise_dirty();
+    document.set_scroll(scroller.id, None, Some(90.0));
+    assert!(
+        document.has_precise_dirty(),
+        "scroll-target-group must refresh :target-current after a scroll"
+    );
+    crate::stylesheet::clear_rules();
+}

@@ -629,7 +629,7 @@ fn logical_paint_ordinals(nodes: &[PaintNode]) -> Vec<usize> {
     }
     for siblings in &mut children {
         if siblings.iter().all(|index| rank(*index).is_some()) {
-            siblings.sort_by_key(|index| rank(*index));
+            w3cos_std::cold_sort::sort_by_key(siblings, |index| rank(*index));
         }
     }
     let mut stack: Vec<_> = children[nodes.len()].iter().rev().copied().collect();
@@ -3202,7 +3202,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
     // Equal-width/color conflicts retain the higher-priority owner. Cells
     // already own their authored edges; resolve parts in CSS precedence
     // order, independently of their order in the flattened paint tree.
-    parts.sort_by_key(|index| match nodes[*index].style.display {
+    w3cos_std::cold_sort::sort_by_key(&mut parts, |index| match nodes[*index].style.display {
         Display::TableRow => 0,
         Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => 1,
         Display::TableColumn => 2,
@@ -3362,7 +3362,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
                 .filter(|cell| cell.row <= row_number && row_number < cell.row + cell.row_span)
                 .copied()
                 .collect::<Vec<_>>();
-            cells.sort_by_key(|cell| cell.column);
+            w3cos_std::cold_sort::sort_by_key(&mut cells, |cell| cell.column);
             occupied_rows.insert(*row, cells);
         }
     }
@@ -3737,7 +3737,7 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
     let indexed_lines: HashMap<_, _> = lines
         .into_iter()
         .map(|(key, mut segments)| {
-            segments.sort_by_key(|segment| segment.0);
+            w3cos_std::cold_sort::sort_by_key(&mut segments, |segment| segment.0);
             let mut maximum = i64::MIN;
             let maxima = segments
                 .iter()

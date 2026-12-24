@@ -719,7 +719,7 @@ fn snapshot_list() -> Value {
         if exposed.is_empty() {
             return Value::array(vec![]);
         }
-        exposed.sort_by_key(|(index, _)| *index);
+        w3cos_std::cold_sort::sort_by_key(&mut exposed, |(index, _)| *index);
         let max = exposed.last().map(|(index, _)| *index).unwrap_or(0);
         let mut values = vec![Value::Null; max as usize + 1];
         for (index, object) in exposed {

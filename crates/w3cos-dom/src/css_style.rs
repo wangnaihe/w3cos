@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use w3cos_std::color::Color;
 use w3cos_std::safe_area::SafeAreaEdge;
 use w3cos_std::style::{
@@ -508,6 +509,26 @@ pub struct CSSStyleDeclaration {
     pub(crate) shadow: Option<Box<CSSStyleDeclaration>>,
 }
 
+/// The CSS spelling of a camelCase CSSOM name (`flexGrow` → `flex-grow`), so
+/// the property tables list each property once. Kebab-case names and custom
+/// properties are returned as they are.
+fn css_property_name(name: &str) -> Cow<'_, str> {
+    if name == "cssFloat" {
+        return Cow::Borrowed("float");
+    }
+    if name.contains('-') || !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Cow::Borrowed(name);
+    }
+    let mut css = String::with_capacity(name.len() + 4);
+    for c in name.chars() {
+        if c.is_ascii_uppercase() {
+            css.push('-');
+        }
+        css.push(c.to_ascii_lowercase());
+    }
+    Cow::Owned(css)
+}
+
 /// CSSOM ignores a declaration whose value is not valid for the property.
 /// CSS-wide keywords stay valid so `inherit` / `unset` can still reset.
 fn invalid_cssom_declaration(name: &str, value: &str) -> bool {
@@ -519,18 +540,11 @@ fn invalid_cssom_declaration(name: &str, value: &str) -> bool {
         return false;
     }
     match name {
-        "border-top-style"
-        | "borderTopStyle"
-        | "border-right-style"
-        | "borderRightStyle"
-        | "border-bottom-style"
-        | "borderBottomStyle"
-        | "border-left-style"
-        | "borderLeftStyle" => parse_border_line_style(value).is_none(),
-        "text-decoration-color" | "textDecorationColor" => {
-            keyword != "currentcolor" && Color::from_css(value).is_none()
+        "border-top-style" | "border-right-style" | "border-bottom-style" | "border-left-style" => {
+            parse_border_line_style(value).is_none()
         }
-        "list-style" | "listStyle" => list_style_properties(value).is_none(),
+        "text-decoration-color" => keyword != "currentcolor" && Color::from_css(value).is_none(),
+        "list-style" => list_style_properties(value).is_none(),
         // A bare number is only a valid `flex-basis` when it is zero, so
         // `flex: 0 0 4` matches no branch of the grammar and is dropped
         // (flexbox_flex-*-unitless-basis WPT).
@@ -727,21 +741,17 @@ impl CSSStyleDeclaration {
         (overrides != w3cos_std::style::LogicalOverrides::default()).then_some(overrides)
     }
 
-    fn set_property_unshadowed(&mut self, name: &str, value: &str) {
+    fn set_property_unshadowed(&mut self, declared_name: &str, value: &str) {
+        let name = css_property_name(declared_name);
+        let name = name.as_ref();
         if matches!(
             name,
             "align-items"
-                | "alignItems"
                 | "align-self"
-                | "alignSelf"
                 | "justify-items"
-                | "justifyItems"
                 | "justify-self"
-                | "justifySelf"
                 | "place-items"
-                | "placeItems"
                 | "place-self"
-                | "placeSelf"
         ) && value
             .split_whitespace()
             .any(|token| matches!(token.to_ascii_lowercase().as_str(), "safe" | "unsafe"))
@@ -765,33 +775,23 @@ impl CSSStyleDeclaration {
                 | "border-right"
                 | "border-bottom"
                 | "border-left"
-                | "borderTop"
-                | "borderRight"
-                | "borderBottom"
-                | "borderLeft"
                 | "border-block"
                 | "border-inline"
-                | "borderBlock"
-                | "borderInline"
                 | "border-inline-start"
                 | "border-inline-end"
                 | "border-block-start"
                 | "border-block-end"
-                | "borderInlineStart"
-                | "borderInlineEnd"
-                | "borderBlockStart"
-                | "borderBlockEnd"
         ) && !valid_border_shorthand_source(value)
         {
             return;
         }
-        if matches!(name, "line-height" | "lineHeight") && !is_valid_line_height_value(value) {
+        if name == "line-height" && !is_valid_line_height_value(value) {
             return;
         }
         if !valid_multicol_declaration(name, value) {
             return;
         }
-        if matches!(name, "tab-size" | "tabSize") && !valid_tab_size_declaration(value) {
+        if name == "tab-size" && !valid_tab_size_declaration(value) {
             return;
         }
         if name == "resize"
@@ -831,12 +831,12 @@ impl CSSStyleDeclaration {
         if let Some(index) = self
             .inline_declarations
             .iter()
-            .position(|(existing, _)| existing == name)
+            .position(|(existing, _)| existing == declared_name)
         {
             self.inline_declarations[index].1 = raw_value.to_string();
             let mut kept = false;
             self.inline_declarations.retain(|(existing, _)| {
-                if existing != name {
+                if existing != declared_name {
                     return true;
                 }
                 if kept {
@@ -847,7 +847,7 @@ impl CSSStyleDeclaration {
             });
         } else {
             self.inline_declarations
-                .push((name.to_string(), raw_value.to_string()));
+                .push((declared_name.to_string(), raw_value.to_string()));
         }
         if name.starts_with("--") {
             self.inner
@@ -857,7 +857,7 @@ impl CSSStyleDeclaration {
             return;
         }
         match name {
-            "list-style-image" | "listStyleImage" => {
+            "list-style-image" => {
                 let value = value.trim();
                 if w3cos_std::background::split_top_level(value, ',').len() == 1
                     && w3cos_std::background::is_valid_image_list(value)
@@ -875,7 +875,7 @@ impl CSSStyleDeclaration {
                         );
                 }
             }
-            "list-style" | "listStyle" => {
+            "list-style" => {
                 if let Some((_, _, image)) = list_style_properties(value) {
                     self.inner
                         .custom_properties_mut()
@@ -935,13 +935,11 @@ impl CSSStyleDeclaration {
                 );
             }
             "position" => self.inner.position = parse_position(value),
-            "float" | "cssFloat" => self.inner.float = parse_float(value),
+            "float" => self.inner.float = parse_float(value),
             "clear" => self.inner.clear = parse_clear(value),
 
-            "flex-direction" | "flexDirection" => {
-                self.inner.set_flex_direction(parse_flex_direction(value))
-            }
-            "justify-content" | "justifyContent" => {
+            "flex-direction" => self.inner.set_flex_direction(parse_flex_direction(value)),
+            "justify-content" => {
                 self.inner.set_justify_content(parse_justify_content(value));
                 let keyword = value.trim().to_ascii_lowercase();
                 set_marker(
@@ -950,7 +948,7 @@ impl CSSStyleDeclaration {
                     (!css_wide_keyword(&keyword)).then_some(keyword),
                 );
             }
-            "align-items" | "alignItems" => {
+            "align-items" => {
                 self.inner.set_align_items(parse_align_items(value));
                 let keyword = value.trim().to_ascii_lowercase();
                 set_marker(
@@ -965,7 +963,7 @@ impl CSSStyleDeclaration {
                     (value.trim() == "stretch").then(|| "stretch".to_string()),
                 );
             }
-            "flex-wrap" | "flexWrap" => {
+            "flex-wrap" => {
                 // An invalid value is dropped at parse time.
                 if let Some(keyword) = normalize_flex_wrap(value) {
                     self.inner.set_flex_wrap(parse_flex_wrap(&keyword));
@@ -977,7 +975,7 @@ impl CSSStyleDeclaration {
                     );
                 }
             }
-            "flex-line-count" | "flexLineCount" => {
+            "flex-line-count" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 if css_wide_keyword(&keyword) {
                     set_marker(&mut self.inner, FLEX_LINE_COUNT_PROPERTY, None);
@@ -989,7 +987,7 @@ impl CSSStyleDeclaration {
                     );
                 }
             }
-            "flex-flow" | "flexFlow" => {
+            "flex-flow" => {
                 // `<'flex-direction'> || <'flex-wrap'>`; an omitted
                 // longhand resets to its initial value (row, nowrap).
                 if let Some((direction, wrap)) = parse_flex_flow(value) {
@@ -998,7 +996,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, UNRECOGNIZED_FLEX_WRAP_PROPERTY, None);
                 }
             }
-            "-webkit-box-orient" | "webkit-box-orient" | "webkitBoxOrient" => {
+            "-webkit-box-orient" | "webkit-box-orient" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 match keyword.as_str() {
                     "vertical" | "block-axis" => set_marker(
@@ -1017,7 +1015,7 @@ impl CSSStyleDeclaration {
                     _ => {}
                 }
             }
-            "-webkit-line-clamp" | "webkit-line-clamp" | "webkitLineClamp" => {
+            "-webkit-line-clamp" | "webkit-line-clamp" => {
                 // CSS Overflow 4: `-webkit-line-clamp` is a shorthand for
                 // `max-lines`, `block-ellipsis`, and `continue: -webkit-legacy`
                 // (clamps only on a vertical `-webkit-box`).
@@ -1043,7 +1041,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, CONTINUE_PROPERTY, None);
                 }
             }
-            "line-clamp" | "lineClamp" => {
+            "line-clamp" => {
                 // CSS Overflow 4: `line-clamp: <integer> | auto` is a
                 // shorthand for `max-lines`, `block-ellipsis: auto`, and
                 // `continue: collapse` (clamps any block container).
@@ -1061,12 +1059,12 @@ impl CSSStyleDeclaration {
                     set_line_clamp_longhands(&mut self.inner, marker, continue_mode);
                 }
             }
-            "flex-grow" | "flexGrow" => {
+            "flex-grow" => {
                 if let Ok(v) = value.parse() {
                     self.inner.set_flex_grow(v)
                 }
             }
-            "flex-shrink" | "flexShrink" => {
+            "flex-shrink" => {
                 if let Ok(v) = value.parse() {
                     self.inner.set_flex_shrink(v)
                 }
@@ -1087,7 +1085,7 @@ impl CSSStyleDeclaration {
             // `normal` / `initial` / `unset` clear to the initial `normal`
             // (stored as `None`). `inherit` is resolved against the parent in
             // document.rs (`inherit_gap`).
-            "gap" | "grid-gap" | "gridGap" => {
+            "gap" | "grid-gap" => {
                 let lower = value.trim().to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -1122,7 +1120,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "row-gap" | "rowGap" | "grid-row-gap" | "gridRowGap" => {
+            "row-gap" | "grid-row-gap" => {
                 let lower = value.trim().to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -1137,7 +1135,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_row_gap(parse_px(value));
                 }
             }
-            "column-gap" | "columnGap" | "grid-column-gap" | "gridColumnGap" => {
+            "column-gap" | "grid-column-gap" => {
                 let lower = value.trim().to_ascii_lowercase();
                 if matches!(
                     lower.as_str(),
@@ -1152,40 +1150,38 @@ impl CSSStyleDeclaration {
                     self.inner.set_column_gap(parse_px(value));
                 }
             }
-            "column-width" | "columnWidth" => {
+            "column-width" => {
                 if let Some(width) = parse_column_width(value) {
                     self.inner.set_column_width(width);
                 }
             }
-            "column-count" | "columnCount" => {
+            "column-count" => {
                 if let Some(count) = parse_column_count(value) {
                     self.inner.set_column_count(count);
                 }
             }
-            "column-fill" | "columnFill" => {
+            "column-fill" => {
                 if let Some(fill) = parse_column_fill(value) {
                     self.inner.set_column_fill(fill);
                 }
             }
-            "break-before" | "breakBefore" | "page-break-before" | "pageBreakBefore" => {
+            "break-before" | "page-break-before" => {
                 if let Some(keyword) = parse_break_before(value) {
                     set_marker(&mut self.inner, BREAK_BEFORE_PROPERTY, Some(keyword));
                 }
             }
-            "scroll-target-group" | "scrollTargetGroup" => {
-                match value.trim().to_ascii_lowercase().as_str() {
-                    "auto" => set_marker(
-                        &mut self.inner,
-                        SCROLL_TARGET_GROUP_PROPERTY,
-                        Some("auto".into()),
-                    ),
-                    "none" | "initial" | "unset" => {
-                        set_marker(&mut self.inner, SCROLL_TARGET_GROUP_PROPERTY, None)
-                    }
-                    _ => {}
+            "scroll-target-group" => match value.trim().to_ascii_lowercase().as_str() {
+                "auto" => set_marker(
+                    &mut self.inner,
+                    SCROLL_TARGET_GROUP_PROPERTY,
+                    Some("auto".into()),
+                ),
+                "none" | "initial" | "unset" => {
+                    set_marker(&mut self.inner, SCROLL_TARGET_GROUP_PROPERTY, None)
                 }
-            }
-            "scroll-marker-group" | "scrollMarkerGroup" => {
+                _ => {}
+            },
+            "scroll-marker-group" => {
                 if let Some(group) = parse_scroll_marker_group(value) {
                     self.inner.set_scroll_marker_group(group);
                 }
@@ -1198,12 +1194,12 @@ impl CSSStyleDeclaration {
                     // shorthand in its original slot would leave an earlier
                     // `column-count` winning when the cascade is replayed.
                     self.promote_shorthand(
-                        name,
+                        declared_name,
                         &["column-width", "columnWidth", "column-count", "columnCount"],
                     );
                 }
             }
-            "border-spacing" | "borderSpacing" => {
+            "border-spacing" => {
                 self.inner
                     .custom_properties_mut()
                     .get_or_insert_with(Default::default)
@@ -1225,19 +1221,19 @@ impl CSSStyleDeclaration {
                         .set_border_spacing_y(values.get(1).copied().unwrap_or(x));
                 }
             }
-            "border-collapse" | "borderCollapse" => {
+            "border-collapse" => {
                 self.inner
                     .set_border_collapse(value.trim().eq_ignore_ascii_case("collapse"));
             }
-            "table-layout" | "tableLayout" => {
+            "table-layout" => {
                 self.inner
                     .set_table_layout_fixed(value.trim().eq_ignore_ascii_case("fixed"));
             }
-            "empty-cells" | "emptyCells" => {
+            "empty-cells" => {
                 self.inner
                     .set_empty_cells_hide(value.trim().eq_ignore_ascii_case("hide"));
             }
-            "caption-side" | "captionSide" => {
+            "caption-side" => {
                 self.inner
                     .set_caption_side_bottom(value.trim().eq_ignore_ascii_case("bottom"));
             }
@@ -1246,27 +1242,27 @@ impl CSSStyleDeclaration {
                     self.inner.padding = edges
                 }
             }
-            "padding-top" | "paddingTop" => {
+            "padding-top" => {
                 if let Some(v) = parse_padding_spacing(value) {
                     self.inner.padding.top = v
                 }
             }
-            "padding-right" | "paddingRight" => {
+            "padding-right" => {
                 if let Some(v) = parse_padding_spacing(value) {
                     self.inner.padding.right = v
                 }
             }
-            "padding-bottom" | "paddingBottom" => {
+            "padding-bottom" => {
                 if let Some(v) = parse_padding_spacing(value) {
                     self.inner.padding.bottom = v
                 }
             }
-            "padding-left" | "paddingLeft" => {
+            "padding-left" => {
                 if let Some(v) = parse_padding_spacing(value) {
                     self.inner.padding.left = v
                 }
             }
-            "padding-inline" | "paddingInline" => {
+            "padding-inline" => {
                 let values = split_css_whitespace(value);
                 if let Some(start) = values
                     .first()
@@ -1280,17 +1276,17 @@ impl CSSStyleDeclaration {
                     self.inner.padding.right = end;
                 }
             }
-            "padding-inline-start" | "paddingInlineStart" => {
+            "padding-inline-start" => {
                 if let Some(v) = parse_padding_spacing(value) {
                     self.inner.padding.left = v
                 }
             }
-            "padding-inline-end" | "paddingInlineEnd" => {
+            "padding-inline-end" => {
                 if let Some(v) = parse_padding_spacing(value) {
                     self.inner.padding.right = v
                 }
             }
-            "padding-block" | "paddingBlock" => {
+            "padding-block" => {
                 let values = split_css_whitespace(value);
                 if let Some(start) = values
                     .first()
@@ -1309,27 +1305,27 @@ impl CSSStyleDeclaration {
                     self.inner.margin = edges
                 }
             }
-            "margin-top" | "marginTop" => {
+            "margin-top" => {
                 if let Some(v) = parse_margin_spacing(value) {
                     self.inner.margin.top = v
                 }
             }
-            "margin-right" | "marginRight" => {
+            "margin-right" => {
                 if let Some(v) = parse_margin_spacing(value) {
                     self.inner.margin.right = v
                 }
             }
-            "margin-bottom" | "marginBottom" => {
+            "margin-bottom" => {
                 if let Some(v) = parse_margin_spacing(value) {
                     self.inner.margin.bottom = v
                 }
             }
-            "margin-left" | "marginLeft" => {
+            "margin-left" => {
                 if let Some(v) = parse_margin_spacing(value) {
                     self.inner.margin.left = v
                 }
             }
-            "margin-inline" | "marginInline" => {
+            "margin-inline" => {
                 let values = split_css_whitespace(value);
                 if let Some(start) = values.first().and_then(|value| parse_margin_spacing(value)) {
                     let end = values
@@ -1340,12 +1336,12 @@ impl CSSStyleDeclaration {
                     self.inner.margin.right = end;
                 }
             }
-            "margin-inline-start" | "marginInlineStart" => {
+            "margin-inline-start" => {
                 if let Some(v) = parse_margin_spacing(value) {
                     self.inner.margin.left = v
                 }
             }
-            "margin-inline-end" | "marginInlineEnd" => {
+            "margin-inline-end" => {
                 if let Some(v) = parse_margin_spacing(value) {
                     self.inner.margin.right = v
                 }
@@ -1355,9 +1351,7 @@ impl CSSStyleDeclaration {
             // vertical-rl / sideways-rl and the left edge in vertical-lr /
             // sideways-lr. Layout only models the horizontal box, but the
             // edge sizes themselves are the same in every mode.
-            "margin-block-start" | "marginBlockStart"
-                if self.map_logical && self.map_block_axis =>
-            {
+            "margin-block-start" if self.map_logical && self.map_block_axis => {
                 if let Some(v) = parse_margin_spacing(value) {
                     match self.inner.writing_mode().block_start_side() {
                         PhysicalSide::Top => self.inner.margin.top = v,
@@ -1366,7 +1360,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "margin-block-end" | "marginBlockEnd" if self.map_logical && self.map_block_axis => {
+            "margin-block-end" if self.map_logical && self.map_block_axis => {
                 if let Some(v) = parse_margin_spacing(value) {
                     match self.inner.writing_mode().block_start_side() {
                         PhysicalSide::Top => self.inner.margin.bottom = v,
@@ -1375,9 +1369,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "padding-block-start" | "paddingBlockStart"
-                if self.map_logical && self.map_block_axis =>
-            {
+            "padding-block-start" if self.map_logical && self.map_block_axis => {
                 if let Some(v) = parse_padding_spacing(value) {
                     match self.inner.writing_mode().block_start_side() {
                         PhysicalSide::Top => self.inner.padding.top = v,
@@ -1386,7 +1378,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "padding-block-end" | "paddingBlockEnd" if self.map_logical && self.map_block_axis => {
+            "padding-block-end" if self.map_logical && self.map_block_axis => {
                 if let Some(v) = parse_padding_spacing(value) {
                     match self.inner.writing_mode().block_start_side() {
                         PhysicalSide::Top => self.inner.padding.bottom = v,
@@ -1395,7 +1387,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "margin-block" | "marginBlock" => {
+            "margin-block" => {
                 let values = split_css_whitespace(value);
                 if let Some(start) = values.first().and_then(|value| parse_margin_spacing(value)) {
                     let end = values
@@ -1407,16 +1399,13 @@ impl CSSStyleDeclaration {
                 }
             }
 
-            "box-sizing" | "boxSizing" => {
-                self.inner.set_box_sizing(if value.trim() == "border-box" {
-                    BoxSizing::BorderBox
-                } else {
-                    BoxSizing::ContentBox
-                })
-            }
-            "inline-size" | "inlineSize" | "min-inline-size" | "minInlineSize"
-            | "max-inline-size" | "maxInlineSize" | "block-size" | "blockSize"
-            | "min-block-size" | "minBlockSize" | "max-block-size" | "maxBlockSize" => {
+            "box-sizing" => self.inner.set_box_sizing(if value.trim() == "border-box" {
+                BoxSizing::BorderBox
+            } else {
+                BoxSizing::ContentBox
+            }),
+            "inline-size" | "min-inline-size" | "max-inline-size" | "block-size"
+            | "min-block-size" | "max-block-size" => {
                 // In horizontal-tb the logical axes are the physical ones
                 // (inline-size is width, block-size is height) and the
                 // property takes the physical value grammar, keywords
@@ -1425,19 +1414,9 @@ impl CSSStyleDeclaration {
                 // sized by something it ignores.
                 let horizontal = self.map_logical
                     && self.inner.writing_mode().is_horizontal()
-                    && (self.map_block_axis || !name.to_ascii_lowercase().contains("block"));
-                let css_name: String = name
-                    .chars()
-                    .flat_map(|c| {
-                        if c.is_ascii_uppercase() {
-                            vec!['-', c.to_ascii_lowercase()]
-                        } else {
-                            vec![c]
-                        }
-                    })
-                    .collect();
+                    && (self.map_block_axis || !name.contains("block"));
                 if horizontal {
-                    let physical = css_name
+                    let physical = name
                         .replace("inline-size", "width")
                         .replace("block-size", "height");
                     // The CSSOM declaration list keeps the logical name only:
@@ -1453,7 +1432,7 @@ impl CSSStyleDeclaration {
                 // on the physical width in horizontal-tb, which the width
                 // keyword path already resolves.
                 let intrinsic = is_intrinsic_size_keyword(&keyword);
-                let physical = css_name
+                let physical = name
                     .strip_suffix("inline-size")
                     .filter(|_| intrinsic)
                     .map(|prefix| format!("{prefix}width"));
@@ -1462,10 +1441,10 @@ impl CSSStyleDeclaration {
                 // what the unresolved block size already means here.
                 let initial =
                     matches!(keyword.as_str(), "" | "auto" | "none" | "initial" | "unset")
-                        || (intrinsic && css_name.ends_with("block-size"));
+                        || (intrinsic && name.ends_with("block-size"));
                 set_marker(
                     &mut self.inner,
-                    &format!("{LOGICAL_SIZE_PROPERTY_PREFIX}{css_name}"),
+                    &format!("{LOGICAL_SIZE_PROPERTY_PREFIX}{name}"),
                     (!initial && physical.is_none()).then(|| keyword.clone()),
                 );
                 if let Some(physical) = physical {
@@ -1515,7 +1494,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, HEIGHT_KEYWORD_PROPERTY, None);
                 }
             }
-            "min-width" | "minWidth" => {
+            "min-width" => {
                 if is_stretch_keyword(value) {
                     self.inner.set_min_width(Dimension::Auto);
                     set_marker(&mut self.inner, MIN_WIDTH_KEYWORD_PROPERTY, None);
@@ -1531,7 +1510,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, MIN_WIDTH_KEYWORD_PROPERTY, None);
                 }
             }
-            "min-height" | "minHeight" => {
+            "min-height" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 if is_stretch_keyword(value) {
                     self.inner.set_min_height(Dimension::Auto);
@@ -1547,7 +1526,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, MIN_HEIGHT_KEYWORD_PROPERTY, None);
                 }
             }
-            "max-width" | "maxWidth" => {
+            "max-width" => {
                 if is_stretch_keyword(value) {
                     self.inner.set_max_width(Dimension::Auto);
                     set_marker(&mut self.inner, MAX_WIDTH_KEYWORD_PROPERTY, None);
@@ -1565,7 +1544,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, MAX_WIDTH_KEYWORD_PROPERTY, None);
                 }
             }
-            "max-height" | "maxHeight" => {
+            "max-height" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 if is_stretch_keyword(value) {
                     self.inner.set_max_height(Dimension::Auto);
@@ -1584,7 +1563,7 @@ impl CSSStyleDeclaration {
                     set_marker(&mut self.inner, MAX_HEIGHT_KEYWORD_PROPERTY, None);
                 }
             }
-            "object-fit" | "objectFit" => {
+            "object-fit" => {
                 // Not painted yet; the marker lets layout keep the natural
                 // box of a fitted image instead of stretching it.
                 let keyword = value.trim().to_ascii_lowercase();
@@ -1595,7 +1574,7 @@ impl CSSStyleDeclaration {
                     fitted.then_some(keyword),
                 );
             }
-            "aspect-ratio" | "aspectRatio" => {
+            "aspect-ratio" => {
                 if let Some(ratio) = parse_aspect_ratio(value) {
                     set_marker(
                         &mut self.inner,
@@ -1632,7 +1611,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_left(left);
                 }
             }
-            "z-index" | "zIndex" => {
+            "z-index" => {
                 if value.trim().eq_ignore_ascii_case("auto") {
                     self.inner.set_z_index(0);
                     if let Some(properties) = self.inner.custom_properties_mut().as_mut() {
@@ -1695,26 +1674,26 @@ impl CSSStyleDeclaration {
                     self.inner.set_clip(clip);
                 }
             }
-            "overflow-x" | "overflowX" => {
+            "overflow-x" => {
                 let (overflow, clip) = parse_overflow_axis(value);
                 self.inner.set_overflow_x(Some(overflow));
                 self.inner.set_overflow_clip_x(clip);
             }
-            "overflow-y" | "overflowY" => {
+            "overflow-y" => {
                 let (overflow, clip) = parse_overflow_axis(value);
                 self.inner.set_overflow_y(Some(overflow));
                 self.inner.set_overflow_clip_y(clip);
             }
-            "overflow-anchor" | "overflowAnchor" => self
+            "overflow-anchor" => self
                 .inner
                 .set_overflow_anchor(!value.trim().eq_ignore_ascii_case("none")),
 
-            "background-color" | "backgroundColor" => {
+            "background-color" => {
                 if let Some(color) = Color::from_css(value) {
                     self.inner.background = color;
                 }
             }
-            "background-image" | "backgroundImage" => {
+            "background-image" => {
                 if value.trim().eq_ignore_ascii_case("none") {
                     self.inner.set_background_image(None);
                 } else if w3cos_std::background::is_valid_image_list(value) {
@@ -1722,25 +1701,25 @@ impl CSSStyleDeclaration {
                         .set_background_image(Some(value.trim().to_string()));
                 }
             }
-            "background-size" | "backgroundSize" => self
+            "background-size" => self
                 .inner
                 .set_background_size(css_background_value(value, "auto")),
-            "background-position" | "backgroundPosition" => self
+            "background-position" => self
                 .inner
                 .set_background_position(css_background_value(value, "0% 0%")),
-            "background-repeat" | "backgroundRepeat" => self
+            "background-repeat" => self
                 .inner
                 .set_background_repeat(css_background_value(value, "repeat")),
-            "background-origin" | "backgroundOrigin" => self
+            "background-origin" => self
                 .inner
                 .set_background_origin(css_background_value(value, "padding-box")),
-            "background-clip" | "backgroundClip" => self
+            "background-clip" => self
                 .inner
                 .set_background_clip(css_background_value(value, "border-box")),
-            "background-attachment" | "backgroundAttachment" => self
+            "background-attachment" => self
                 .inner
                 .set_background_attachment(css_background_value(value, "scroll")),
-            "background-blend-mode" | "backgroundBlendMode" => self
+            "background-blend-mode" => self
                 .inner
                 .set_background_blend_mode(css_background_value(value, "normal")),
             "background" => {
@@ -1752,7 +1731,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_color_rgba(Color::fractional_css_rgba(value));
                 }
             }
-            "font-size" | "fontSize" => {
+            "font-size" => {
                 // A negative size is invalid, so it is dropped and the previous
                 // declaration in the same rule survives (`font-size-123`).
                 if !is_negative_font_size_value(value)
@@ -1764,7 +1743,7 @@ impl CSSStyleDeclaration {
                 }
             }
             "font" => apply_font_shorthand(&mut self.inner, value),
-            "font-weight" | "fontWeight" => {
+            "font-weight" => {
                 // An out-of-range weight is invalid, so the declaration is
                 // dropped and the element inherits instead
                 // (`font-matching-rule-009`). `bolder` and `lighter` are
@@ -1786,7 +1765,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "border-radius" | "borderRadius" => {
+            "border-radius" => {
                 let values = split_css_whitespace(value)
                     .iter()
                     .filter_map(|part| parse_px(part))
@@ -1802,7 +1781,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_border_bottom_left_radius(Some(bottom_left));
                 }
             }
-            "border-width" | "borderWidth" => {
+            "border-width" => {
                 if let Some([top, right, bottom, left]) = parse_border_width_edges(value) {
                     self.inner.set_border_width(top);
                     self.inner.set_border_top_width(Some(top));
@@ -1811,40 +1790,36 @@ impl CSSStyleDeclaration {
                     self.inner.set_border_left_width(Some(left));
                 }
             }
-            "border-top-width" | "borderTopWidth" => {
+            "border-top-width" => {
                 if let Some(width) = parse_border_width(value) {
                     self.inner.set_border_top_width(Some(width));
                 }
             }
-            "border-right-width" | "borderRightWidth" => {
+            "border-right-width" => {
                 if let Some(width) = parse_border_width(value) {
                     self.inner.set_border_right_width(Some(width));
                 }
             }
-            "border-bottom-width" | "borderBottomWidth" => {
+            "border-bottom-width" => {
                 if let Some(width) = parse_border_width(value) {
                     self.inner.set_border_bottom_width(Some(width));
                 }
             }
-            "border-left-width" | "borderLeftWidth" => {
+            "border-left-width" => {
                 if let Some(width) = parse_border_width(value) {
                     self.inner.set_border_left_width(Some(width));
                 }
             }
             "border-top-style"
-            | "borderTopStyle"
             | "border-right-style"
-            | "borderRightStyle"
             | "border-bottom-style"
-            | "borderBottomStyle"
-            | "border-left-style"
-            | "borderLeftStyle" => {
+            | "border-left-style" => {
                 if let Some(visible) = parse_border_style_visibility(value) {
-                    let edge = if name.contains("top") || name.contains("Top") {
+                    let edge = if name.contains("top") {
                         0
-                    } else if name.contains("right") || name.contains("Right") {
+                    } else if name.contains("right") {
                         1
-                    } else if name.contains("bottom") || name.contains("Bottom") {
+                    } else if name.contains("bottom") {
                         2
                     } else {
                         3
@@ -1870,7 +1845,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "border-style" | "borderStyle" => {
+            "border-style" => {
                 if let Some(edges) = parse_border_style_edges(value) {
                     let widths: [f32; 4] = std::array::from_fn(|side| {
                         self.declared_side_border_width(side).unwrap_or(3.0)
@@ -1894,7 +1869,7 @@ impl CSSStyleDeclaration {
                         .set_border_left_width(Some(if edges[3] { widths[3] } else { 0.0 }));
                 }
             }
-            "border-inline-width" | "borderInlineWidth" => {
+            "border-inline-width" => {
                 let values = split_css_whitespace(value);
                 if let Some(start) = values.first().and_then(|value| parse_border_width(value)) {
                     self.inner.set_border_left_width(Some(start));
@@ -1906,7 +1881,7 @@ impl CSSStyleDeclaration {
                     ));
                 }
             }
-            "border-color" | "borderColor" => {
+            "border-color" => {
                 if let Some([top, right, bottom, left]) = parse_border_color_edges(value) {
                     self.inner.set_border_color(top);
                     self.inner.set_border_top_color(Some(top));
@@ -1915,51 +1890,39 @@ impl CSSStyleDeclaration {
                     self.inner.set_border_left_color(Some(left));
                 }
             }
-            "border-top-color" | "borderTopColor" => {
-                self.inner.set_border_top_color(Color::from_css(value))
-            }
-            "border-right-color" | "borderRightColor" => {
-                self.inner.set_border_right_color(Color::from_css(value))
-            }
-            "border-bottom-color" | "borderBottomColor" => {
-                self.inner.set_border_bottom_color(Color::from_css(value))
-            }
-            "border-left-color" | "borderLeftColor" => {
-                self.inner.set_border_left_color(Color::from_css(value))
-            }
+            "border-top-color" => self.inner.set_border_top_color(Color::from_css(value)),
+            "border-right-color" => self.inner.set_border_right_color(Color::from_css(value)),
+            "border-bottom-color" => self.inner.set_border_bottom_color(Color::from_css(value)),
+            "border-left-color" => self.inner.set_border_left_color(Color::from_css(value)),
             "border" => apply_border_shorthand(&mut self.inner, value),
-            "border-top" | "borderTop" => {
-                apply_border_side_shorthand(&mut self.inner, value, BorderSide::Top)
-            }
-            "border-right" | "borderRight" => {
+            "border-top" => apply_border_side_shorthand(&mut self.inner, value, BorderSide::Top),
+            "border-right" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Right)
             }
-            "border-bottom" | "borderBottom" => {
+            "border-bottom" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Bottom)
             }
-            "border-left" | "borderLeft" => {
-                apply_border_side_shorthand(&mut self.inner, value, BorderSide::Left)
-            }
+            "border-left" => apply_border_side_shorthand(&mut self.inner, value, BorderSide::Left),
             // The two-sided logical shorthands set both edges of the axis
             // (horizontal-tb mapping, like the -start/-end longhands).
-            "border-block" | "borderBlock" => {
+            "border-block" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Top);
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Bottom);
             }
-            "border-inline" | "borderInline" => {
+            "border-inline" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Left);
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Right);
             }
-            "border-inline-start" | "borderInlineStart" => {
+            "border-inline-start" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Left)
             }
-            "border-inline-end" | "borderInlineEnd" => {
+            "border-inline-end" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Right)
             }
-            "border-block-start" | "borderBlockStart" => {
+            "border-block-start" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Top)
             }
-            "border-block-end" | "borderBlockEnd" => {
+            "border-block-end" => {
                 apply_border_side_shorthand(&mut self.inner, value, BorderSide::Bottom)
             }
             "opacity" => {
@@ -1969,16 +1932,16 @@ impl CSSStyleDeclaration {
             }
 
             // Box shadow: "offsetX offsetY blur spread color", comma-separated.
-            "box-shadow" | "boxShadow" => {
+            "box-shadow" => {
                 let shadows = parse_box_shadow_list(value);
                 self.inner.set_box_shadow(shadows.first().copied());
                 self.inner
                     .set_box_shadows(shadows.get(1..).unwrap_or(&[]).to_vec());
             }
-            "backdrop-filter" | "backdropFilter" => {
+            "backdrop-filter" => {
                 self.inner.set_backdrop_blur(parse_backdrop_blur(value));
             }
-            "text-shadow" | "textShadow" => {
+            "text-shadow" => {
                 self.inner.set_text_shadows(parse_text_shadow_list(value));
             }
 
@@ -1994,7 +1957,7 @@ impl CSSStyleDeclaration {
             }
 
             // Compositor hints (standard CSS — UA picks GPU/CPU internally)
-            "will-change" | "willChange" => {
+            "will-change" => {
                 self.inner.set_will_change(WillChange::from_css(value));
             }
             "contain" => {
@@ -2008,7 +1971,7 @@ impl CSSStyleDeclaration {
                     size.then(|| "1".to_string()),
                 );
             }
-            "contain-intrinsic-size" | "containIntrinsicSize" => {
+            "contain-intrinsic-size" => {
                 let v = value.trim().to_ascii_lowercase();
                 // Split "[auto] <a> [auto] <b>" into per-axis values.
                 let mut axes = Vec::new();
@@ -2045,16 +2008,10 @@ impl CSSStyleDeclaration {
             }
             // The longhands. Logical names map to the physical axes of
             // horizontal-tb, the only writing mode the cascade models.
-            "contain-intrinsic-width"
-            | "containIntrinsicWidth"
-            | "contain-intrinsic-inline-size"
-            | "containIntrinsicInlineSize" => {
+            "contain-intrinsic-width" | "contain-intrinsic-inline-size" => {
                 set_contain_intrinsic_axis(&mut self.inner, 0, value);
             }
-            "contain-intrinsic-height"
-            | "containIntrinsicHeight"
-            | "contain-intrinsic-block-size"
-            | "containIntrinsicBlockSize" => {
+            "contain-intrinsic-height" | "contain-intrinsic-block-size" => {
                 set_contain_intrinsic_axis(&mut self.inner, 1, value);
             }
             "filter" => {
@@ -2071,7 +2028,7 @@ impl CSSStyleDeclaration {
                 self.inner.set_transition(parse_transition(value));
             }
 
-            "transition-delay" | "transitionDelay" => {
+            "transition-delay" => {
                 if let Some(transition) = self.inner.transition_mut().as_mut()
                     && let Some(delay_ms) = parse_time_ms(value)
                 {
@@ -2084,35 +2041,33 @@ impl CSSStyleDeclaration {
             // Longhands (CSS Animations 1 §4). A longhand without a prior
             // shorthand creates the animation with initial values; with a
             // name of `none` it stays inert.
-            "animation-delay" | "animationDelay" => {
+            "animation-delay" => {
                 if let Some(delay_ms) = parse_signed_time_ms(value) {
                     animation_longhand(&mut self.inner.animation_mut()).delay_ms = delay_ms;
                 }
             }
-            "animation-name" | "animationName" => {
+            "animation-name" => {
                 let name = value.trim();
                 if !name.is_empty() {
                     animation_longhand(&mut self.inner.animation_mut()).name = name.to_string();
                 }
             }
-            "animation-duration" | "animationDuration" => {
+            "animation-duration" => {
                 if let Some(duration_ms) = parse_time_ms(value) {
                     animation_longhand(&mut self.inner.animation_mut()).duration_ms = duration_ms;
                 }
             }
-            "animation-timing-function" | "animationTimingFunction" => {
+            "animation-timing-function" => {
                 if let Some(easing) = parse_easing(value.trim()) {
                     animation_longhand(&mut self.inner.animation_mut()).easing = easing;
                 }
             }
-            "animation-play-state" | "animationPlayState" => {
-                match value.trim().to_ascii_lowercase().as_str() {
-                    "paused" => animation_longhand(&mut self.inner.animation_mut()).paused = true,
-                    "running" => animation_longhand(&mut self.inner.animation_mut()).paused = false,
-                    _ => {}
-                }
-            }
-            "animation-fill-mode" | "animationFillMode" => {
+            "animation-play-state" => match value.trim().to_ascii_lowercase().as_str() {
+                "paused" => animation_longhand(&mut self.inner.animation_mut()).paused = true,
+                "running" => animation_longhand(&mut self.inner.animation_mut()).paused = false,
+                _ => {}
+            },
+            "animation-fill-mode" => {
                 use w3cos_std::style::AnimationFillMode;
                 let fill = match value.trim().to_ascii_lowercase().as_str() {
                     "none" => Some(AnimationFillMode::None),
@@ -2125,7 +2080,7 @@ impl CSSStyleDeclaration {
                     animation_longhand(&mut self.inner.animation_mut()).fill_mode = fill;
                 }
             }
-            "animation-direction" | "animationDirection" => {
+            "animation-direction" => {
                 use w3cos_std::style::AnimationDirection;
                 let direction = match value.trim().to_ascii_lowercase().as_str() {
                     "normal" => Some(AnimationDirection::Normal),
@@ -2138,7 +2093,7 @@ impl CSSStyleDeclaration {
                     animation_longhand(&mut self.inner.animation_mut()).direction = direction;
                 }
             }
-            "animation-iteration-count" | "animationIterationCount" => {
+            "animation-iteration-count" => {
                 use w3cos_std::style::AnimationIterationCount;
                 let value = value.trim();
                 let count = if value.eq_ignore_ascii_case("infinite") {
@@ -2162,8 +2117,8 @@ impl CSSStyleDeclaration {
             }
 
             // Text properties
-            "text-align" | "textAlign" => self.inner.set_text_align(parse_text_align(value)),
-            "text-align-last" | "textAlignLast" => {
+            "text-align" => self.inner.set_text_align(parse_text_align(value)),
+            "text-align-last" => {
                 self.inner
                     .custom_properties_mut()
                     .get_or_insert_with(Default::default)
@@ -2172,7 +2127,7 @@ impl CSSStyleDeclaration {
                         value.trim().to_ascii_lowercase(),
                     );
             }
-            "text-box-trim" | "textBoxTrim" => {
+            "text-box-trim" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 let keep = matches!(
                     keyword.as_str(),
@@ -2184,7 +2139,7 @@ impl CSSStyleDeclaration {
                     keep.then_some(keyword),
                 );
             }
-            "text-box-edge" | "textBoxEdge" => {
+            "text-box-edge" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 // Store the first token (`text`, `auto`, `cap`, …). Two-value
                 // forms (`text alphabetic`) keep the over edge for now.
@@ -2205,7 +2160,7 @@ impl CSSStyleDeclaration {
                     keep.then_some(over),
                 );
             }
-            "text-justify" | "textJustify" => {
+            "text-justify" => {
                 self.inner
                     .custom_properties_mut()
                     .get_or_insert_with(Default::default)
@@ -2214,7 +2169,7 @@ impl CSSStyleDeclaration {
                         value.trim().to_ascii_lowercase(),
                     );
             }
-            "tab-size" | "tabSize" => {
+            "tab-size" => {
                 let keyword = value.trim().to_ascii_lowercase();
                 let font_size = self.inner.font_size;
                 let properties = self
@@ -2227,7 +2182,7 @@ impl CSSStyleDeclaration {
                     properties.insert(TAB_SIZE_PROPERTY.to_string(), computed);
                 }
             }
-            "white-space" | "whiteSpace" => {
+            "white-space" => {
                 if value.trim().eq_ignore_ascii_case("break-spaces") {
                     // break-spaces preserves spaces and newlines and wraps
                     // like pre-wrap, with a break opportunity after every
@@ -2240,7 +2195,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_break_spaces(false);
                 }
             }
-            "line-height" | "lineHeight" => {
+            "line-height" => {
                 if let Some(line_height) = parse_font_line_height(value, self.inner.font_size) {
                     self.inner.line_height = line_height;
                     self.inner
@@ -2253,7 +2208,7 @@ impl CSSStyleDeclaration {
                         ));
                 }
             }
-            "text-indent" | "textIndent" => {
+            "text-indent" => {
                 let indent = value
                     .trim()
                     .strip_suffix("ex")
@@ -2266,12 +2221,12 @@ impl CSSStyleDeclaration {
                     self.inner.set_text_indent(indent);
                 }
             }
-            "text-transform" | "textTransform" => {
+            "text-transform" => {
                 if let Some(transform) = parse_text_transform(value) {
                     self.inner.set_text_transform(transform);
                 }
             }
-            "letter-spacing" | "letterSpacing" => {
+            "letter-spacing" => {
                 let value = value.trim();
                 let spacing = if value.eq_ignore_ascii_case("normal") {
                     Some(0.0)
@@ -2307,7 +2262,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_letter_spacing(spacing);
                 }
             }
-            "word-spacing" | "wordSpacing" => {
+            "word-spacing" => {
                 let value = value.trim();
                 let spacing = if value.eq_ignore_ascii_case("normal") {
                     Some(0.0)
@@ -2336,7 +2291,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_word_spacing(spacing);
                 }
             }
-            "text-decoration" | "textDecoration" => {
+            "text-decoration" => {
                 self.inner.set_text_decoration(parse_text_decoration(value));
                 if matches!(
                     value.trim(),
@@ -2348,7 +2303,7 @@ impl CSSStyleDeclaration {
                         .insert(TEXT_DECORATION_COLOR_PROPERTY.into(), "currentcolor".into());
                 }
             }
-            "text-decoration-color" | "textDecorationColor" => {
+            "text-decoration-color" => {
                 let value = value.trim();
                 let lower = value.to_ascii_lowercase();
                 if matches!(
@@ -2371,31 +2326,29 @@ impl CSSStyleDeclaration {
                         );
                 }
             }
-            "text-overflow" | "textOverflow" => {
-                self.inner.set_text_overflow(parse_text_overflow(value))
-            }
-            "font-family" | "fontFamily" => {
+            "text-overflow" => self.inner.set_text_overflow(parse_text_overflow(value)),
+            "font-family" => {
                 // An invalid family list invalidates the whole declaration, so
                 // the previous (inherited or less specific) value survives.
                 if is_valid_font_family_value(value) {
                     self.inner.font_family = Some(normalize_font_family_value(value));
                 }
             }
-            "font-style" | "fontStyle" => self.inner.font_style = parse_font_style(value),
-            "font-variant" | "fontVariant" => {
+            "font-style" => self.inner.font_style = parse_font_style(value),
+            "font-variant" => {
                 if let Some(variant) = parse_font_variant(value) {
                     self.inner.set_font_variant(variant);
                 }
             }
-            "font-kerning" | "fontKerning" => match value.trim().to_ascii_lowercase().as_str() {
+            "font-kerning" => match value.trim().to_ascii_lowercase().as_str() {
                 "none" => self.inner.font_kerning = false,
                 "auto" | "normal" => self.inner.font_kerning = true,
                 _ => {}
             },
-            "font-feature-settings" | "fontFeatureSettings" => {
+            "font-feature-settings" => {
                 self.inner.font_feature_kern = parse_kern_feature_override(value);
             }
-            "word-break" | "wordBreak" => {
+            "word-break" => {
                 self.inner.set_word_break(parse_word_break(value));
                 let auto_phrase = value.trim().eq_ignore_ascii_case("auto-phrase");
                 set_marker(
@@ -2404,14 +2357,14 @@ impl CSSStyleDeclaration {
                     auto_phrase.then(|| "1".to_string()),
                 );
             }
-            "hanging-punctuation" | "hangingPunctuation" => {
+            "hanging-punctuation" => {
                 self.inner.set_hanging_punctuation_last(
                     value
                         .split_ascii_whitespace()
                         .any(|token| token.eq_ignore_ascii_case("last")),
                 );
             }
-            "line-break" | "lineBreak" => {
+            "line-break" => {
                 use w3cos_std::style::LineBreak;
                 self.inner
                     .set_line_break(match value.trim().to_ascii_lowercase().as_str() {
@@ -2422,7 +2375,7 @@ impl CSSStyleDeclaration {
                         _ => LineBreak::Auto,
                     });
             }
-            "writing-mode" | "writingMode" => {
+            "writing-mode" => {
                 // `inherit` and `unset` are resolved against the parent by
                 // the cascade before the declarations are applied.
                 let value = value.trim().to_ascii_lowercase();
@@ -2440,7 +2393,7 @@ impl CSSStyleDeclaration {
                         TextDirection::Ltr
                     });
             }
-            "unicode-bidi" | "unicodeBidi" => {
+            "unicode-bidi" => {
                 self.inner
                     .set_unicode_bidi(match value.trim().to_ascii_lowercase().as_str() {
                         "embed" => UnicodeBidi::Embed,
@@ -2451,7 +2404,7 @@ impl CSSStyleDeclaration {
                         _ => UnicodeBidi::Normal,
                     });
             }
-            "overflow-wrap" | "overflowWrap" | "word-wrap" | "wordWrap" => {
+            "overflow-wrap" | "word-wrap" => {
                 // overflow-wrap and word-break share one field: `normal` must
                 // not undo `word-break: break-word / break-all / keep-all`.
                 let wrap = parse_overflow_wrap(value);
@@ -2464,16 +2417,14 @@ impl CSSStyleDeclaration {
 
             // Interaction
             "cursor" => self.inner.set_cursor(parse_cursor(value)),
-            "pointer-events" | "pointerEvents" => {
-                self.inner.set_pointer_events(parse_pointer_events(value))
-            }
-            "user-select" | "userSelect" => self.inner.set_user_select(parse_user_select(value)),
+            "pointer-events" => self.inner.set_pointer_events(parse_pointer_events(value)),
+            "user-select" => self.inner.set_user_select(parse_user_select(value)),
 
             // Visibility
             "visibility" => self.inner.set_visibility(parse_visibility(value)),
 
             // Flex extras
-            "flex-basis" | "flexBasis" => {
+            "flex-basis" => {
                 self.inner.set_flex_basis(parse_dimension(value));
                 set_marker(
                     &mut self.inner,
@@ -2486,7 +2437,7 @@ impl CSSStyleDeclaration {
                     self.inner.set_order(v)
                 }
             }
-            "align-self" | "alignSelf" => {
+            "align-self" => {
                 self.inner.set_align_self(parse_align_self(value));
                 let keyword = value.trim().to_ascii_lowercase();
                 set_marker(
@@ -2496,7 +2447,7 @@ impl CSSStyleDeclaration {
                 );
                 set_last_baseline(&mut self.inner, "align-self", value);
             }
-            "vertical-align" | "verticalAlign" => {
+            "vertical-align" => {
                 let value = value.trim();
                 const KEYWORD_MARKER: &str = "--w3cos-internal-vertical-align-keyword";
                 if let Some(properties) = self.inner.custom_properties_mut().as_mut() {
@@ -2541,7 +2492,7 @@ impl CSSStyleDeclaration {
                     }
                 }
             }
-            "align-content" | "alignContent" => {
+            "align-content" => {
                 self.inner.set_align_content(parse_align_content(value));
                 // `safe` changes overflow alignment (CSS Align §4.4). The
                 // used keyword stays the legacy parse; NG reads the marker.
@@ -2554,7 +2505,7 @@ impl CSSStyleDeclaration {
                     safe.then(|| "1".to_string()),
                 );
             }
-            "place-self" | "placeSelf" => {
+            "place-self" => {
                 // `<'align-self'> <'justify-self'>?`: one value sets both. A
                 // position or baseline prefix belongs to the keyword after it.
                 let mut groups: Vec<String> = Vec::new();
@@ -2581,7 +2532,7 @@ impl CSSStyleDeclaration {
                     self.set_property("justify-self", &justify);
                 }
             }
-            "justify-self" | "justifySelf" => {
+            "justify-self" => {
                 self.inner.set_justify_self(parse_align_self(value));
                 let keyword = value.trim().to_ascii_lowercase();
                 set_marker(
@@ -2591,7 +2542,7 @@ impl CSSStyleDeclaration {
                 );
                 set_last_baseline(&mut self.inner, "justify-self", value);
             }
-            "justify-items" | "justifyItems" => {
+            "justify-items" => {
                 self.inner.set_justify_items(parse_align_items(value));
                 set_last_baseline(&mut self.inner, "justify-items", value);
                 set_marker(
@@ -2600,7 +2551,7 @@ impl CSSStyleDeclaration {
                     (value.trim() == "stretch").then(|| "stretch".to_string()),
                 );
             }
-            "place-content" | "placeContent" => {
+            "place-content" => {
                 // `<'align-content'> <'justify-content'>?` (CSS Box Alignment).
                 // An overflow-position or baseline-position prefix belongs to
                 // the keyword after it. With one value, justify-content takes
@@ -2635,7 +2586,7 @@ impl CSSStyleDeclaration {
                     self.set_property("justify-content", &justify);
                 }
             }
-            "place-items" | "placeItems" => {
+            "place-items" => {
                 let mut values = value.split_whitespace();
                 if let Some(align) = values.next() {
                     self.inner.set_align_items(parse_align_items(align));
@@ -2643,54 +2594,48 @@ impl CSSStyleDeclaration {
                         .set_justify_items(parse_align_items(values.next().unwrap_or(align)));
                 }
             }
-            "grid-template-columns" | "gridTemplateColumns" => {
+            "grid-template-columns" => {
                 let value = value.trim().to_string();
                 self.inner.set_grid_template_columns(Some(value.clone()));
                 let ng = self.inner.grid_ng_mut();
                 ng.grid_columns_used = Some(value);
                 ng.grid_columns_cascaded = true;
             }
-            "grid-template-rows" | "gridTemplateRows" => {
+            "grid-template-rows" => {
                 self.inner.grid_ng_mut().grid_template_rows = Some(value.trim().to_string());
             }
-            "grid-column" | "gridColumn" => {
+            "grid-column" => {
                 remember_grid_placement(&mut self.inner);
                 let value = value.trim().to_string();
                 self.inner.set_grid_column(Some(value.clone()));
                 self.inner.grid_ng_mut().grid_column_used = Some(value);
             }
-            "grid-row" | "gridRow" => {
+            "grid-row" => {
                 remember_grid_placement(&mut self.inner);
                 let value = value.trim().to_string();
                 let ng = self.inner.grid_ng_mut();
                 ng.grid_row = Some(value.clone());
                 ng.grid_row_used = Some(value);
             }
-            "grid-template" | "gridTemplate" => apply_grid_template(&mut self.inner, value),
+            "grid-template" => apply_grid_template(&mut self.inner, value),
             "grid" => apply_grid_shorthand(&mut self.inner, value),
-            "grid-auto-flow" | "gridAutoFlow" => {
+            "grid-auto-flow" => {
                 self.inner.grid_ng_mut().grid_auto_flow = Some(value.trim().to_string());
             }
-            "grid-auto-rows" | "gridAutoRows" => {
+            "grid-auto-rows" => {
                 self.inner.grid_ng_mut().grid_auto_rows = Some(value.trim().to_string());
             }
-            "grid-auto-columns" | "gridAutoColumns" => {
+            "grid-auto-columns" => {
                 self.inner.grid_ng_mut().grid_auto_columns = Some(value.trim().to_string());
             }
-            "grid-template-areas" | "gridTemplateAreas" => {
+            "grid-template-areas" => {
                 self.inner.grid_ng_mut().grid_template_areas = Some(value.trim().to_string());
             }
-            "grid-area" | "gridArea" => apply_grid_area(&mut self.inner, value),
-            "grid-column-start" | "gridColumnStart" => {
-                apply_grid_line(&mut self.inner, false, false, value)
-            }
-            "grid-column-end" | "gridColumnEnd" => {
-                apply_grid_line(&mut self.inner, false, true, value)
-            }
-            "grid-row-start" | "gridRowStart" => {
-                apply_grid_line(&mut self.inner, true, false, value)
-            }
-            "grid-row-end" | "gridRowEnd" => apply_grid_line(&mut self.inner, true, true, value),
+            "grid-area" => apply_grid_area(&mut self.inner, value),
+            "grid-column-start" => apply_grid_line(&mut self.inner, false, false, value),
+            "grid-column-end" => apply_grid_line(&mut self.inner, false, true, value),
+            "grid-row-start" => apply_grid_line(&mut self.inner, true, false, value),
+            "grid-row-end" => apply_grid_line(&mut self.inner, true, true, value),
 
             // Outline
             "outline" => {
@@ -2728,19 +2673,17 @@ impl CSSStyleDeclaration {
                 self.inner
                     .set_outline_color(color.unwrap_or(self.inner.color));
             }
-            "outline-width" | "outlineWidth" => {
+            "outline-width" => {
                 if let Some(v) = parse_border_width(value) {
                     self.inner.set_outline_width(v)
                 }
             }
-            "outline-color" | "outlineColor" => {
+            "outline-color" => {
                 if let Some(color) = Color::from_css(value) {
                     self.inner.set_outline_color(color)
                 }
             }
-            "outline-style" | "outlineStyle" => {
-                self.inner.set_outline_style(parse_outline_style(value))
-            }
+            "outline-style" => self.inner.set_outline_style(parse_outline_style(value)),
 
             _ => {}
         }
@@ -2797,33 +2740,33 @@ impl CSSStyleDeclaration {
     }
 
     pub fn get_property(&self, name: &str) -> String {
-        match name {
-            "text-decoration-color" | "textDecorationColor" => self
+        match css_property_name(name).as_ref() {
+            "text-decoration-color" => self
                 .inner
                 .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get(TEXT_DECORATION_COLOR_PROPERTY))
                 .map(str::to_string)
                 .unwrap_or_else(|| "currentcolor".into()),
-            "column-width" | "columnWidth" => dimension_to_css(&self.inner.column_width()),
-            "column-count" | "columnCount" => self
+            "column-width" => dimension_to_css(&self.inner.column_width()),
+            "column-count" => self
                 .inner
                 .column_count()
                 .map_or_else(|| "auto".into(), |count| count.to_string()),
-            "column-fill" | "columnFill" => match self.inner.column_fill() {
+            "column-fill" => match self.inner.column_fill() {
                 ColumnFill::Auto => "auto",
                 ColumnFill::Balance => "balance",
                 ColumnFill::BalanceAll => "balance-all",
             }
             .into(),
-            "break-before" | "breakBefore" | "page-break-before" | "pageBreakBefore" => self
+            "break-before" | "page-break-before" => self
                 .inner
                 .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get(BREAK_BEFORE_PROPERTY))
                 .map(str::to_string)
                 .unwrap_or_else(|| "auto".to_string()),
-            "scroll-marker-group" | "scrollMarkerGroup" => match self.inner.scroll_marker_group() {
+            "scroll-marker-group" => match self.inner.scroll_marker_group() {
                 ScrollMarkerGroup::None => "none",
                 ScrollMarkerGroup::Before => "before",
                 ScrollMarkerGroup::After => "after",
@@ -2857,40 +2800,40 @@ impl CSSStyleDeclaration {
                 Display::None => "none".to_string(),
             },
             "position" => format!("{:?}", self.inner.position).to_lowercase(),
-            "border-spacing" | "borderSpacing" => format!(
+            "border-spacing" => format!(
                 "{}px {}px",
                 self.inner.border_spacing_x(),
                 self.inner.border_spacing_y()
             ),
-            "border-collapse" | "borderCollapse" => {
+            "border-collapse" => {
                 if self.inner.border_collapse() {
                     "collapse".to_string()
                 } else {
                     "separate".to_string()
                 }
             }
-            "table-layout" | "tableLayout" => {
+            "table-layout" => {
                 if self.inner.table_layout_fixed() {
                     "fixed".to_string()
                 } else {
                     "auto".to_string()
                 }
             }
-            "empty-cells" | "emptyCells" => {
+            "empty-cells" => {
                 if self.inner.empty_cells_hide() {
                     "hide".to_string()
                 } else {
                     "show".to_string()
                 }
             }
-            "caption-side" | "captionSide" => {
+            "caption-side" => {
                 if self.inner.caption_side_bottom() {
                     "bottom".to_string()
                 } else {
                     "top".to_string()
                 }
             }
-            "float" | "cssFloat" => match self.inner.float {
+            "float" => match self.inner.float {
                 Float::None => "none".to_string(),
                 Float::Left => "left".to_string(),
                 Float::Right => "right".to_string(),
@@ -2901,7 +2844,7 @@ impl CSSStyleDeclaration {
                 Clear::Right => "right".to_string(),
                 Clear::Both => "both".to_string(),
             },
-            "vertical-align" | "verticalAlign" => self
+            "vertical-align" => self
                 .inner
                 .custom_properties()
                 .as_ref()
@@ -2913,19 +2856,19 @@ impl CSSStyleDeclaration {
                     w3cos_std::style::AlignSelf::Center => "middle".to_string(),
                     _ => "baseline".to_string(),
                 }),
-            "font-size" | "fontSize" => format!("{}px", self.inner.font_size),
-            "font-variant" | "fontVariant" => match self.inner.font_variant() {
+            "font-size" => format!("{}px", self.inner.font_size),
+            "font-variant" => match self.inner.font_variant() {
                 w3cos_std::style::FontVariant::Normal => "normal".to_string(),
                 w3cos_std::style::FontVariant::SmallCaps => "small-caps".to_string(),
             },
-            "font-kerning" | "fontKerning" => {
+            "font-kerning" => {
                 if self.inner.font_kerning {
                     "auto".to_string()
                 } else {
                     "none".to_string()
                 }
             }
-            "font-feature-settings" | "fontFeatureSettings" => match self.inner.font_feature_kern {
+            "font-feature-settings" => match self.inner.font_feature_kern {
                 Some(true) => "\"kern\" on".to_string(),
                 Some(false) => "\"kern\" off".to_string(),
                 None => "normal".to_string(),
@@ -2934,53 +2877,53 @@ impl CSSStyleDeclaration {
                 "#{:02x}{:02x}{:02x}",
                 self.inner.color.r, self.inner.color.g, self.inner.color.b
             ),
-            "background-color" | "backgroundColor" => format!(
+            "background-color" => format!(
                 "#{:02x}{:02x}{:02x}",
                 self.inner.background.r, self.inner.background.g, self.inner.background.b
             ),
-            "background-image" | "backgroundImage" => self
+            "background-image" => self
                 .inner
                 .background_image()
                 .clone()
                 .unwrap_or_else(|| "none".to_string()),
-            "list-style-image" | "listStyleImage" => self
+            "list-style-image" => self
                 .inner
                 .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get(LIST_IMAGE_PROPERTY))
                 .map(str::to_string)
                 .unwrap_or_else(|| "none".into()),
-            "background-size" | "backgroundSize" => self
+            "background-size" => self
                 .inner
                 .background_size()
                 .clone()
                 .unwrap_or_else(|| "auto".to_string()),
-            "background-position" | "backgroundPosition" => self
+            "background-position" => self
                 .inner
                 .background_position()
                 .clone()
                 .unwrap_or_else(|| "0% 0%".to_string()),
-            "background-repeat" | "backgroundRepeat" => self
+            "background-repeat" => self
                 .inner
                 .background_repeat()
                 .clone()
                 .unwrap_or_else(|| "repeat".to_string()),
-            "background-origin" | "backgroundOrigin" => self
+            "background-origin" => self
                 .inner
                 .background_origin()
                 .clone()
                 .unwrap_or_else(|| "padding-box".to_string()),
-            "background-clip" | "backgroundClip" => self
+            "background-clip" => self
                 .inner
                 .background_clip()
                 .clone()
                 .unwrap_or_else(|| "border-box".to_string()),
-            "background-attachment" | "backgroundAttachment" => self
+            "background-attachment" => self
                 .inner
                 .background_attachment()
                 .clone()
                 .unwrap_or_else(|| "scroll".to_string()),
-            "background-blend-mode" | "backgroundBlendMode" => self
+            "background-blend-mode" => self
                 .inner
                 .background_blend_mode()
                 .clone()
@@ -3005,24 +2948,22 @@ impl CSSStyleDeclaration {
                 .unwrap_or_else(|| "none".to_string()),
             "width" => dimension_to_css(&self.inner.width),
             "height" => dimension_to_css(&self.inner.height),
-            "min-width" | "minWidth" => dimension_to_css(&self.inner.min_width()),
-            "min-height" | "minHeight" => dimension_to_css(&self.inner.min_height()),
-            "max-width" | "maxWidth" => dimension_to_css(&self.inner.max_width()),
-            "max-height" | "maxHeight" => dimension_to_css(&self.inner.max_height()),
-            "text-indent" | "textIndent" => dimension_to_css(&self.inner.text_indent()),
-            "text-transform" | "textTransform" => match self.inner.text_transform() {
+            "min-width" => dimension_to_css(&self.inner.min_width()),
+            "min-height" => dimension_to_css(&self.inner.min_height()),
+            "max-width" => dimension_to_css(&self.inner.max_width()),
+            "max-height" => dimension_to_css(&self.inner.max_height()),
+            "text-indent" => dimension_to_css(&self.inner.text_indent()),
+            "text-transform" => match self.inner.text_transform() {
                 w3cos_std::style::TextTransform::None => "none",
                 w3cos_std::style::TextTransform::Capitalize => "capitalize",
                 w3cos_std::style::TextTransform::Uppercase => "uppercase",
                 w3cos_std::style::TextTransform::Lowercase => "lowercase",
             }
             .to_string(),
-            "flex-grow" | "flexGrow" => format!("{}", self.inner.flex_grow()),
-            "flex-shrink" | "flexShrink" => format!("{}", self.inner.flex_shrink()),
-            "flex-direction" | "flexDirection" => {
-                format!("{:?}", self.inner.flex_direction()).to_lowercase()
-            }
-            "flex-wrap" | "flexWrap" => self
+            "flex-grow" => format!("{}", self.inner.flex_grow()),
+            "flex-shrink" => format!("{}", self.inner.flex_shrink()),
+            "flex-direction" => format!("{:?}", self.inner.flex_direction()).to_lowercase(),
+            "flex-wrap" => self
                 .inner
                 .custom_properties()
                 .as_ref()
@@ -3036,19 +2977,15 @@ impl CSSStyleDeclaration {
                     }
                     .to_string()
                 }),
-            "flex-line-count" | "flexLineCount" => self
+            "flex-line-count" => self
                 .inner
                 .custom_properties()
                 .as_ref()
                 .and_then(|properties| properties.get(FLEX_LINE_COUNT_PROPERTY))
                 .map(str::to_string)
                 .unwrap_or_else(|| "1".into()),
-            "justify-content" | "justifyContent" => {
-                format!("{:?}", self.inner.justify_content()).to_lowercase()
-            }
-            "align-items" | "alignItems" => {
-                format!("{:?}", self.inner.align_items()).to_lowercase()
-            }
+            "justify-content" => format!("{:?}", self.inner.justify_content()).to_lowercase(),
+            "align-items" => format!("{:?}", self.inner.align_items()).to_lowercase(),
             "overflow"
                 if self.inner.overflow_clip_x()
                     || self.inner.overflow_clip_y()
@@ -3068,7 +3005,7 @@ impl CSSStyleDeclaration {
                 .map(str::to_string)
                 .unwrap_or_else(|| "none".into()),
             // Computed tab-size: a number, or an absolute length in px.
-            "tab-size" | "tabSize" => self
+            "tab-size" => self
                 .inner
                 .custom_properties()
                 .as_ref()
@@ -3090,13 +3027,13 @@ impl CSSStyleDeclaration {
                     )
                 },
             ),
-            "overflow-x" | "overflowX" => self.overflow_axis_keyword(false),
-            "overflow-y" | "overflowY" => self.overflow_axis_keyword(true),
-            "box-sizing" | "boxSizing" => match self.inner.box_sizing() {
+            "overflow-x" => self.overflow_axis_keyword(false),
+            "overflow-y" => self.overflow_axis_keyword(true),
+            "box-sizing" => match self.inner.box_sizing() {
                 BoxSizing::ContentBox => "content-box".to_string(),
                 BoxSizing::BorderBox => "border-box".to_string(),
             },
-            "will-change" | "willChange" => will_change_to_css(&self.inner.will_change()),
+            "will-change" => will_change_to_css(&self.inner.will_change()),
             "contain" => contain_to_css(self.inner.contain()),
             "filter" => self
                 .inner
@@ -9913,4 +9850,91 @@ fn flex_flow_shorthand_expands_to_direction_and_wrap() {
     d.set_property("flex-direction", "column");
     assert_eq!(d.inner.flex_direction(), FlexDirection::Column);
     assert_eq!(d.inner.flex_wrap(), FlexWrap::Wrap);
+}
+
+/// Each camelCase CSSOM name sets and reads the property of its kebab-case
+/// name, and the declaration list keeps the name as it was written.
+#[cfg(test)]
+mod css_property_name_tests {
+    use super::{CSSStyleDeclaration, css_property_name};
+    use std::borrow::Cow;
+
+    #[test]
+    fn camel_case_names_become_kebab_case() {
+        for (name, css) in [
+            ("flexGrow", "flex-grow"),
+            ("borderTopLeftRadius", "border-top-left-radius"),
+            ("webkitLineClamp", "webkit-line-clamp"),
+            ("cssFloat", "float"),
+        ] {
+            assert_eq!(css_property_name(name), css);
+        }
+        for name in [
+            "color",
+            "flex-grow",
+            "-webkit-box-orient",
+            "--Brand",
+            "--myColor",
+        ] {
+            assert!(matches!(css_property_name(name), Cow::Borrowed(same) if same == name));
+        }
+    }
+
+    #[test]
+    fn camel_case_declarations_match_kebab_case_ones() {
+        for (camel, kebab, value) in [
+            ("alignSelf", "align-self", "safe center"),
+            ("animationDuration", "animation-duration", "2s"),
+            ("backgroundColor", "background-color", "red"),
+            ("borderBlock", "border-block", "2px solid red"),
+            ("borderInlineStart", "border-inline-start", "bogus"),
+            ("borderRightStyle", "border-right-style", "solid"),
+            ("borderBottomStyle", "border-bottom-style", "dashed"),
+            ("columnCount", "column-count", "3"),
+            ("cssFloat", "float", "left"),
+            ("fontSize", "font-size", "20px"),
+            ("gridRowStart", "grid-row-start", "2"),
+            ("lineHeight", "line-height", "-1"),
+            ("listStyle", "list-style", "none"),
+            ("maxBlockSize", "max-block-size", "10px"),
+            ("minInlineSize", "min-inline-size", "min-content"),
+            ("tabSize", "tab-size", "4"),
+            ("textDecorationColor", "text-decoration-color", "blue"),
+            ("webkitBoxOrient", "-webkit-box-orient", "vertical"),
+            ("webkitLineClamp", "-webkit-line-clamp", "2"),
+        ] {
+            for map_logical in [false, true] {
+                let [camel_style, kebab_style] = [camel, kebab].map(|name| {
+                    let mut style = CSSStyleDeclaration::new();
+                    style.map_logical = map_logical;
+                    style.map_block_axis = map_logical;
+                    style.set_property(name, value);
+                    style
+                });
+                assert_eq!(
+                    format!("{:?}", camel_style.to_style()),
+                    format!("{:?}", kebab_style.to_style()),
+                    "{camel}: {value}"
+                );
+                assert_eq!(
+                    camel_style.get_property(camel),
+                    kebab_style.get_property(kebab)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_declaration_list_keeps_the_written_name() {
+        let mut style = CSSStyleDeclaration::new();
+        style.set_property("flexGrow", "1");
+        style.set_property("flexGrow", "2");
+        style.set_property("--myColor", "red");
+        assert_eq!(
+            style.inline_declarations,
+            [("flexGrow", "2"), ("--myColor", "red")]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+        );
+        assert_eq!(style.inner.flex_grow(), 2.0);
+    }
 }
