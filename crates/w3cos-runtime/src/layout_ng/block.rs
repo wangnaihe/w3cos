@@ -78,12 +78,12 @@ pub(super) fn used_height(style: &Style, space: &ConstraintSpace) -> Dimension {
     style.height
 }
 
+// Inlined so that the key's bloom bit folds to a constant at the (constant
+// key) call sites and the call itself disappears; `get` repeats the same
+// `may_contain` check, so testing it here as well only duplicated it.
+#[inline(always)]
 pub(super) fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style
-        .custom_properties()
-        .as_ref()
-        .filter(|p| p.may_contain(key))
-        .and_then(|p| p.get(key))
+    style.custom_properties().as_ref().and_then(|p| p.get(key))
 }
 
 /// An HTML `<button>` (the DOM marks it; a collapsed `<select>` lowers to
