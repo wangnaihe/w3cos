@@ -3619,7 +3619,7 @@ impl Document {
             }
         }
         let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by(|&a, &b| positions[a].total_cmp(&positions[b]));
+        w3cos_std::cold_sort::sort_by(&mut order, |&a, &b| positions[a].total_cmp(&positions[b]));
         let mut before = order[0];
         let mut after: Option<usize> = None;
         for &index in &order[1..] {
@@ -11388,18 +11388,20 @@ impl Document {
                     // of DOM/pseudo source order: header groups precede row
                     // groups and footer groups follow them. Keep ordering
                     // stable within each group class.
-                    children.sort_by_key(|component| match component.style.display {
-                        w3cos_std::style::Display::TableCaption
-                            if !component.style.caption_side_bottom() =>
-                        {
-                            0
+                    w3cos_std::cold_sort::sort_by_key(&mut children, |component| {
+                        match component.style.display {
+                            w3cos_std::style::Display::TableCaption
+                                if !component.style.caption_side_bottom() =>
+                            {
+                                0
+                            }
+                            w3cos_std::style::Display::TableColumnGroup
+                            | w3cos_std::style::Display::TableColumn => 1,
+                            w3cos_std::style::Display::TableHeaderGroup => 2,
+                            w3cos_std::style::Display::TableFooterGroup => 4,
+                            w3cos_std::style::Display::TableCaption => 5,
+                            _ => 3,
                         }
-                        w3cos_std::style::Display::TableColumnGroup
-                        | w3cos_std::style::Display::TableColumn => 1,
-                        w3cos_std::style::Display::TableHeaderGroup => 2,
-                        w3cos_std::style::Display::TableFooterGroup => 4,
-                        w3cos_std::style::Display::TableCaption => 5,
-                        _ => 3,
                     });
                 }
                 if rendered_child_ids.is_empty()
@@ -20772,7 +20774,7 @@ fn anonymous_table_wrapper(
             grid_children.push(child);
         }
     }
-    grid_children.sort_by_key(|child| match child.style.display {
+    w3cos_std::cold_sort::sort_by_key(&mut grid_children, |child| match child.style.display {
         w3cos_std::style::Display::TableColumnGroup | w3cos_std::style::Display::TableColumn => 0,
         w3cos_std::style::Display::TableHeaderGroup => 1,
         w3cos_std::style::Display::TableFooterGroup => 3,
