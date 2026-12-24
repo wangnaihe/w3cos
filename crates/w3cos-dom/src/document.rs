@@ -8053,7 +8053,7 @@ impl Document {
         id: NodeId,
         pseudo_element: &str,
     ) -> Option<&'static str> {
-        if !self.get_node(id).tag.as_str().eq_ignore_ascii_case("q") {
+        if !self.get_node(id).tag.as_static().eq_ignore_ascii_case("q") {
             return None;
         }
         match pseudo_element {
@@ -10151,11 +10151,10 @@ impl Document {
             }
             style.set_logical_overrides(Some(overrides));
         }
-        let qualified_tag = node.tag.as_str();
-        let tag = qualified_tag.rsplit_once(':').map_or_else(
-            || qualified_tag.clone(),
-            |(_, local_name)| local_name.to_string(),
-        );
+        // Borrow the interned tag bytes: `Atom::as_str` allocates an owned
+        // `String`, and this runs once per lowered node.
+        let qualified_tag = node.tag.as_static();
+        let tag = local_tag_name(qualified_tag);
         // Native UA controls belong to the media host, not to its fallback
         // children. Internal paint metadata must not follow CSS inheritance.
         const VIDEO_CONTROLS: &str = "--w3cos-internal-video-controls";
@@ -10197,7 +10196,7 @@ impl Document {
             let source_pending = has_source(node)
                 || self.children_ids(id).iter().any(|child| {
                     let source = self.get_node(*child);
-                    source.tag.as_str() == "source" && has_source(source)
+                    source.tag.as_static() == "source" && has_source(source)
                 });
             style
                 .custom_properties_mut()
@@ -10250,7 +10249,7 @@ impl Document {
             }
         }
         if matches!(
-            tag.as_str(),
+            tag,
             "svg"
                 | "g"
                 | "defs"
@@ -10264,7 +10263,7 @@ impl Document {
                 | "text"
                 | "use"
         ) {
-            self.apply_svg_presentation_style(id, &tag, &mut style);
+            self.apply_svg_presentation_style(id, tag, &mut style);
         }
         if let Some(source) = style
             .custom_properties()
@@ -10301,21 +10300,19 @@ impl Document {
         // HTML §15.3.13: a fieldset's rendered legend is its first legend
         // element child.  Layout keeps it out of the content box's
         // baseline (Blink FieldsetLayoutAlgorithm), so mark it.
-        if tag.as_str() == "legend"
+        if tag == "legend"
             && let Some(parent) = node.parent
-            && local_tag_name(&self.get_node(parent).tag.as_str()) == "fieldset"
-            && self
-                .element_siblings_through(id)
-                .iter()
-                .find(|sibling| local_tag_name(&self.get_node(**sibling).tag.as_str()) == "legend")
-                == Some(&id)
+            && local_tag_name(self.get_node(parent).tag.as_static()) == "fieldset"
+            && self.element_siblings_through(id).iter().find(|sibling| {
+                local_tag_name(self.get_node(**sibling).tag.as_static()) == "legend"
+            }) == Some(&id)
         {
             style
                 .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert_shared("--w3cos-internal-rendered-legend", "1");
         }
-        if tag.as_str() == "table" {
+        if tag == "table" {
             style
                 .custom_properties_mut()
                 .get_or_insert_with(Default::default)
@@ -10341,7 +10338,7 @@ impl Document {
                 style.set_border_spacing_y(cell_spacing);
             }
         }
-        if matches!(tag.as_str(), "td" | "th") {
+        if matches!(tag, "td" | "th") {
             if let Some(row_span) = node
                 .attributes
                 .iter()
@@ -10386,7 +10383,7 @@ impl Document {
                 let mut ancestor = node.parent;
                 while let Some(ancestor_id) = ancestor {
                     let ancestor_node = self.get_node(ancestor_id);
-                    if ancestor_node.tag.as_str() == "table" {
+                    if ancestor_node.tag.as_static() == "table" {
                         if let Some(cell_padding) = ancestor_node
                             .attributes
                             .iter()
@@ -10574,7 +10571,7 @@ impl Document {
                         .find(|child_id| {
                             let child = self.get_node(*child_id);
                             child.node_type == NodeType::Element
-                                && child.tag.as_str().eq_ignore_ascii_case("summary")
+                                && child.tag.as_static().eq_ignore_ascii_case("summary")
                         })
                         .into_iter()
                         .collect();
@@ -10656,7 +10653,7 @@ impl Document {
                     }
                 }
                 if matches!(
-                    tag.as_str(),
+                    tag,
                     "abbr"
                         | "b"
                         | "button"
@@ -10734,7 +10731,7 @@ impl Document {
                                 &[(id.as_u32(), 0, text.len())],
                             );
                         }
-                        let mut component = match tag.as_str() {
+                        let mut component = match tag {
                             "button" => w3cos_std::Component::button_shared(text, style),
                             _ => w3cos_std::Component::text_shared(text, style),
                         };
@@ -10759,14 +10756,14 @@ impl Document {
                     // valid Text component invisible. Collapse a transparent
                     // one-child inline wrapper and use the innermost
                     // element's computed typography.
-                    let child_tag = child.tag.as_str();
+                    let child_tag = child.tag.as_static();
                     if child.node_type == NodeType::Element
                         // Only a transparent inline host can disappear into
                         // its child. A block paragraph still owns the line
                         // containing the span, even when its edges are zero.
                         && style.display == w3cos_std::style::Display::Inline
                         && matches!(
-                            child_tag.as_str(),
+                            child_tag,
                             "span" | "label" | "em" | "strong" | "code" | "small"
                         )
                         && principal_box_can_merge_generated_inline_text(&style)
@@ -11629,7 +11626,7 @@ impl Document {
                     && style.display == w3cos_std::style::Display::Inline
                     && principal_box_can_merge_generated_inline_text(&style)
                     && matches!(
-                        tag.as_str(),
+                        tag,
                         "abbr" | "a" | "span" | "label" | "em" | "i" | "strong" | "code" | "small"
                     )
                     && children.len() == 1
@@ -11764,7 +11761,7 @@ impl Document {
                                         w3cos_std::ComponentKind::Text { .. }
                                     ),
                                     NodeType::Element => {
-                                        child.tag.as_str().eq_ignore_ascii_case("br")
+                                        child.tag.as_static().eq_ignore_ascii_case("br")
                                             && matches!(&component.kind,
                                     w3cos_std::ComponentKind::Text { content }
                                         if content == "\u{2028}")
@@ -11783,7 +11780,7 @@ impl Document {
                     && rendered_child_ids.iter().any(|child_id| {
                         self.get_node(*child_id)
                             .tag
-                            .as_str()
+                            .as_static()
                             .eq_ignore_ascii_case("br")
                     })
                 {
@@ -12002,7 +11999,7 @@ impl Document {
 
                 if let Some(text) = &node.text_content {
                     if children.is_empty() {
-                        let component = match tag.as_str() {
+                        let component = match tag {
                             "button" => w3cos_std::Component::button_shared(text, style),
                             _ => w3cos_std::Component::text_shared(text, style),
                         };
@@ -13393,10 +13390,9 @@ impl Document {
                         | w3cos_std::style::FlexDirection::RowReverse
                 );
 
-                let mut component = match tag.as_str() {
+                let mut component = match tag {
                     "iframe" | "object"
-                        if tag.as_str() == "iframe"
-                            || self.embedded_document_hosts.contains(&id) =>
+                        if tag == "iframe" || self.embedded_document_hosts.contains(&id) =>
                     {
                         // An iframe is a replaced element: its nested browsing
                         // context never participates in the host document's
@@ -13453,7 +13449,7 @@ impl Document {
                         w3cos_std::Component::boxed_shared(style, children)
                     }
                     "polyline" | "polygon" | "path" => self
-                        .svg_path_component(id, &tag, (*style).clone())
+                        .svg_path_component(id, tag, (*style).clone())
                         .unwrap_or_else(|| w3cos_std::Component::boxed_shared(style, children)),
                     "text" => {
                         let text = self.descendant_text_content(id);
@@ -13567,7 +13563,7 @@ impl Document {
                         w3cos_std::Component::button_shared(&label, style)
                     }
                     "img" | "object"
-                        if tag.as_str() == "img"
+                        if tag == "img"
                             || (node.attributes.iter().any(|(key, value)| {
                                 key.as_str() == "type"
                                     && value
@@ -13580,11 +13576,7 @@ impl Document {
                                     key.as_str() == "data" && !value.as_str().trim().is_empty()
                                 }))) =>
                     {
-                        let source_attribute = if tag.as_str() == "object" {
-                            "data"
-                        } else {
-                            "src"
-                        };
+                        let source_attribute = if tag == "object" { "data" } else { "src" };
                         let src = self
                             .image_render_sources
                             .get(&id)
@@ -13600,7 +13592,7 @@ impl Document {
                         replaced_table::lower_image_style(&mut image_style);
                         // An `img` takes its dimension attributes through the
                         // cascade (presentational hints); `object` has none.
-                        if tag.as_str() == "object"
+                        if tag == "object"
                             && matches!(image_style.width, w3cos_std::style::Dimension::Auto)
                             && let Some(width) = node
                                 .attributes
@@ -13612,7 +13604,7 @@ impl Document {
                         {
                             image_style.width = width;
                         }
-                        if tag.as_str() == "object"
+                        if tag == "object"
                             && matches!(image_style.height, w3cos_std::style::Dimension::Auto)
                             && let Some(height) = node
                                 .attributes
@@ -13627,7 +13619,7 @@ impl Document {
                         w3cos_std::Component::image_shared(src, image_style)
                     }
                     "input" | "textarea" => {
-                        if tag.as_str() == "input" {
+                        if tag == "input" {
                             let size = node
                                 .get_attribute_ns(None, "size")
                                 .and_then(|value| value.trim().parse::<u32>().ok())
@@ -13638,7 +13630,7 @@ impl Document {
                                 .get_or_insert_with(Default::default)
                                 .insert("--w3cos-internal-input-size".into(), size.to_string());
                         }
-                        if tag.as_str() == "textarea" {
+                        if tag == "textarea" {
                             // HTML §4.10.11: `cols` / `rows` are limited to
                             // numbers greater than zero with fallback (rules
                             // for parsing non-negative integers, §2.3.4.1).
@@ -13666,7 +13658,7 @@ impl Document {
                             .find(|(key, _)| key.as_str() == "type")
                             .map(|(_, value)| value.as_str())
                             .unwrap_or("text");
-                        if tag.as_str() == "input" {
+                        if tag == "input" {
                             // HTML §4.10.5: the type attribute's state; an
                             // invalid or missing value is the Text state.
                             // Layout sizes only text fields from the size
@@ -13706,7 +13698,7 @@ impl Document {
                                 .get_or_insert_with(Default::default)
                                 .insert(crate::user_agent::INPUT_TYPE_PROPERTY.into(), state);
                         }
-                        if tag.as_str() == "input" && input_type.eq_ignore_ascii_case("file") {
+                        if tag == "input" && input_type.eq_ignore_ascii_case("file") {
                             let mut component = w3cos_std::Component::boxed_shared(style, children);
                             component.on_click = w3cos_std::EventAction::NativeHost {
                                 id: id.as_u32() as u64,
@@ -13734,8 +13726,7 @@ impl Document {
                             .map(|(_, v)| v.as_str())
                             .or(node.text_content.as_deref())
                             .unwrap_or("");
-                        let secure =
-                            tag.as_str() == "input" && input_type.eq_ignore_ascii_case("password");
+                        let secure = tag == "input" && input_type.eq_ignore_ascii_case("password");
                         let mut component = if secure {
                             w3cos_std::Component::secure_text_input_shared(
                                 value,
@@ -21182,6 +21173,19 @@ fn fixup_css_table_children(
                         | Display::TableColumnGroup
                 )
             };
+            // Without a table-internal child (or a replaced element that keeps
+            // its table-cell role) no whitespace is a table separator here:
+            // `tabular_container` is false, so the nearest non-whitespace
+            // sibling on either side is never a table box. Only `display: none`
+            // children are dropped, so skip the four temporary vectors.
+            if !children.iter().any(|child| {
+                is_table_internal(child.style.display)
+                    || replaced_table::separator_role(child).is_some()
+            }) {
+                let mut children = children;
+                children.retain(|child| child.style.display != Display::None);
+                return children;
+            }
             let mut fixed = Vec::with_capacity(children.len());
             let children = remove_table_separator_boxes(children, is_table_internal, false);
             let mut table_run = Vec::new();
@@ -30252,6 +30256,69 @@ mod image_component_tests {
             );
             assert_eq!(children.len(), 1, "{display:?} edge whitespace");
             assert_eq!(children[0].style.display, Display::TableRow);
+        }
+    }
+
+    #[test]
+    fn non_table_parent_fixup_only_drops_display_none_without_table_children() {
+        use w3cos_std::style::Display;
+        let text = |content: &str, display: Display| {
+            let style = w3cos_std::style::Style {
+                display,
+                ..Default::default()
+            };
+            w3cos_std::Component::text(content, style)
+        };
+        for parent_display in [
+            Display::Block,
+            Display::Inline,
+            Display::Flex,
+            Display::Grid,
+        ] {
+            let parent = w3cos_std::style::Style {
+                display: parent_display,
+                ..Default::default()
+            };
+            // Whitespace between ordinary siblings is not a table separator.
+            let children = vec![
+                text("a", Display::Inline),
+                text(" ", Display::Inline),
+                text("b", Display::Inline),
+                text("hidden", Display::None),
+                text("\n", Display::Inline),
+            ];
+            let fixed = fixup_css_table_children(&parent, children);
+            let contents = fixed
+                .iter()
+                .map(|child| match &child.kind {
+                    w3cos_std::ComponentKind::Text { content } => content.as_str(),
+                    _ => "<box>",
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(contents, ["a", " ", "b", "\n"], "{parent_display:?}");
+
+            // A table-internal child still gets the anonymous table wrapper,
+            // and whitespace beside it is still removed as a separator.
+            let cell = w3cos_std::style::Style {
+                display: Display::TableCell,
+                ..Default::default()
+            };
+            let fixed = fixup_css_table_children(
+                &parent,
+                vec![
+                    text(" ", Display::Inline),
+                    w3cos_std::Component::boxed(cell, Vec::new()),
+                    text(" ", Display::Inline),
+                ],
+            );
+            // Edge whitespace has no table box on its outer side, so it stays;
+            // the lone cell is wrapped in an anonymous table.
+            assert_eq!(fixed.len(), 3, "{parent_display:?}");
+            assert!(matches!(
+                fixed[1].style.display,
+                Display::Table | Display::InlineTable
+            ));
+            assert!(!fixed[1].children.is_empty());
         }
     }
 
