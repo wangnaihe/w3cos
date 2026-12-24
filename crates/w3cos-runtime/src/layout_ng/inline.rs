@@ -4456,7 +4456,7 @@ fn verify_retained_lines(index: usize, hit: &(InlineResult, bool), fresh: &(Inli
     }
 }
 
-/// `W3COS_LINE_VEC_REUSE` (`0` off, `1` on, `verify`): the line breaker keeps
+/// `W3COS_LINE_VEC_REUSE` (default on; `0`/`false` off, `verify`): the line breaker keeps
 /// the `current` buffer's capacity across lines.  `lines.push(mem::take(&mut
 /// current))` leaves `current` empty with no capacity, so every line grows
 /// its own `Vec` from scratch.  With the switch on, a finished line is copied
@@ -4466,11 +4466,13 @@ fn verify_retained_lines(index: usize, hit: &(InlineResult, bool), fresh: &(Inli
 /// baseline's, and no buffer is kept between layout calls.
 fn line_vec_reuse_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("W3COS_LINE_VEC_REUSE").as_deref() {
-        Ok("1" | "true") => 1,
-        Ok("verify") => 2,
-        _ => 0,
-    })
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_LINE_VEC_REUSE").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
 }
 
 fn layout_lines_uncached(
