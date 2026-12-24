@@ -1734,6 +1734,7 @@ fn flatten_reusing(
 
 /// Verify mode: compare NG output with the legacy engine's.  Returns the
 /// number of differing entries and logs the first few.
+#[cfg(debug_assertions)]
 pub(crate) fn verify(
     flat: &[FlatNodeInfo],
     legacy: &[(LayoutRect, usize)],

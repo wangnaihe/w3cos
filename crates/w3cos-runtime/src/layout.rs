@@ -5535,6 +5535,10 @@ impl LayoutEngine {
             }
             Mode::Verify => {
                 let legacy = self.compute_legacy(root, flat, viewport_w, viewport_h)?;
+                // Release builds drop the comparison's Debug logging of
+                // node kinds and rects, so verify mode only returns the
+                // legacy result there.
+                #[cfg(debug_assertions)]
                 if let Some((ng, _)) =
                     crate::layout_ng::layout_tree_with_text(root, flat, viewport_w, viewport_h)
                 {
