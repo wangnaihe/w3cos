@@ -190,7 +190,7 @@ impl StyleCache {
             .filter(|((candidate, _), value)| *candidate == node && !value.is_empty())
             .map(|((_, id), value)| (self.names[*id as usize].clone(), value.clone()))
             .collect::<Vec<_>>();
-        pairs.sort_by(|left, right| left.0.cmp(&right.0));
+        w3cos_std::cold_sort::sort_by(&mut pairs, |left, right| left.0.cmp(&right.0));
         pairs
     }
 
@@ -8624,7 +8624,7 @@ pub(crate) fn remove_author_stylesheet(node: u32) {
 pub(crate) fn order_author_stylesheets(nodes: &[u32]) {
     AUTHOR_STYLE_SHEETS.with(|sheets| {
         let mut sheets = sheets.borrow_mut();
-        sheets.sort_by_key(|sheet| {
+        w3cos_std::cold_sort::sort_by_key(&mut sheets, |sheet| {
             let owner = sheet.get_property("__w3cos_owner_node_id").to_u32();
             nodes
                 .iter()
@@ -8901,7 +8901,7 @@ fn elements_at_point(x: f32, y: f32) -> Vec<u32> {
             (dom::node_type(node) == 1).then_some((index, node))
         })
         .collect::<Vec<_>>();
-    hits.sort_by(|(left, _), (right, _)| {
+    w3cos_std::cold_sort::sort_by(&mut hits, |(left, _), (right, _)| {
         artifact
             .paint_order_key(*left)
             .cmp(artifact.paint_order_key(*right))

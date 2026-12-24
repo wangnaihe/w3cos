@@ -128,7 +128,7 @@ pub fn canvas_gradient_class() -> Value {
                 ("offset".into(), Value::Number(offset)),
                 ("color".into(), Value::string(&color)),
             ])));
-            stops.sort_by(|left, right| {
+            w3cos_std::cold_sort::sort_by(&mut stops, |left, right| {
                 left.get_property("offset")
                     .to_number()
                     .total_cmp(&right.get_property("offset").to_number())
