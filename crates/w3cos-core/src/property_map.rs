@@ -108,7 +108,7 @@ impl PropertyMap {
             // Match prior `from_interned_map` behavior: sorted key order when
             // building from an unordered HashMap (object literals with known
             // keys still go through set_direct / insertion order elsewhere).
-            order.sort();
+            crate::js_sort::sort_by(&mut order, |left, right| left.cmp(right));
             let mut entries: [(JsString, Value); INLINE_CAP] =
                 std::array::from_fn(|_| (JsString::intern(""), Value::Undefined));
             let len = order.len() as u8;
@@ -121,7 +121,7 @@ impl PropertyMap {
             };
         }
         let mut order: Vec<JsString> = map.keys().cloned().collect();
-        order.sort();
+        crate::js_sort::sort_by(&mut order, |left, right| left.cmp(right));
         let map: SpillMap = map.into_iter().collect();
         Self {
             inner: Some(Box::new(PropertyStore::Map { map, order })),

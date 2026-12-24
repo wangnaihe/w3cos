@@ -9,6 +9,7 @@ pub mod heap;
 pub mod host;
 pub mod host_modules;
 pub mod intrinsics;
+pub mod js_sort;
 pub mod js_string;
 pub mod json;
 pub mod module_registry;
