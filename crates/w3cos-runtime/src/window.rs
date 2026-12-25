@@ -2927,16 +2927,12 @@ impl App {
         self.ensure_layout_pass(0);
     }
 
-    fn note_first_frame_presented(&mut self) {
-        if self.first_frame_presented {
+    fn replay_deferred_pre_paint_pointer(&mut self) {
+        if !self.deferred_pre_paint_pointer {
             return;
         }
-        self.first_frame_presented = true;
-        eprintln!("[W3C OS] first frame presented");
-        if self.deferred_pre_paint_pointer {
-            self.deferred_pre_paint_pointer = false;
-            self.dispatch_cursor_moved_hover();
-        }
+        self.deferred_pre_paint_pointer = false;
+        self.dispatch_cursor_moved_hover();
     }
 
     fn dispatch_cursor_moved_hover(&mut self) {
@@ -4408,6 +4404,7 @@ impl App {
         }
 
         // GPU submit
+        let mut replay_deferred_pointer = false;
         let GpuState::Active { surface, .. } = &self.gpu_state else {
             return;
         };
@@ -4466,7 +4463,11 @@ impl App {
             render_gpu::present_swapchain(&device_handle.queue, encoder, surface_texture);
             presented = true;
             if !self.first_frame_presented {
-                self.note_first_frame_presented();
+                // Keep this as field writes: `surface` still borrows `gpu_state`.
+                self.first_frame_presented = true;
+                eprintln!("[W3C OS] first frame presented");
+                replay_deferred_pointer = self.deferred_pre_paint_pointer;
+                self.deferred_pre_paint_pointer = false;
             }
             if plan.copy_framebuffer_to_cpu {
                 if let Some(rgba) = render_gpu::copy_texture_view_to_cpu(
@@ -4483,6 +4484,9 @@ impl App {
         }
         if presented {
             self.complete_compositor_tiles(&tile_requests);
+        }
+        if replay_deferred_pointer {
+            self.replay_deferred_pre_paint_pointer();
         }
         crate::perf::record_paint(paint_started.elapsed());
     }
@@ -5153,15 +5157,24 @@ impl App {
         #[cfg(feature = "cpu-render")]
         let dump_exit = Self::maybe_dump_cpu_frame(&pixmap);
         #[cfg(feature = "cpu-render")]
+        let mut replay_deferred_pointer = false;
+        #[cfg(feature = "cpu-render")]
         if let Some(cpu) = self.cpu.as_mut() {
             if !painted_with_skia_metal && !painted_with_skia_vulkan {
                 cpu.present(&pixmap, w, h, softbuffer_damage);
             }
             cpu.framebuffer = (!direct_skia_present).then_some(pixmap);
             if !self.first_frame_presented {
-                self.note_first_frame_presented();
+                self.first_frame_presented = true;
+                eprintln!("[W3C OS] first frame presented");
+                replay_deferred_pointer = self.deferred_pre_paint_pointer;
+                self.deferred_pre_paint_pointer = false;
                 self.dump_retained_memory();
             }
+        }
+        #[cfg(feature = "cpu-render")]
+        if replay_deferred_pointer {
+            self.replay_deferred_pre_paint_pointer();
         }
         #[cfg(feature = "cpu-render")]
         if dump_exit {
@@ -5175,7 +5188,9 @@ impl App {
         {
             if painted_with_skia_metal || painted_with_skia_vulkan {
                 if !self.first_frame_presented {
-                    self.note_first_frame_presented();
+                    self.first_frame_presented = true;
+                    eprintln!("[W3C OS] first frame presented");
+                    self.replay_deferred_pre_paint_pointer();
                 }
             } else {
                 eprintln!(
