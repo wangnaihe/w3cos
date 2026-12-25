@@ -18326,3 +18326,197 @@ fn sole_ascii_text_inline_min_max_matches_text_measure() {
         assert!(sizes.min.is_some(), "{content:?} {sizes:?}");
     }
 }
+
+fn md_text(document: &mut w3cos_dom::Document, parent: w3cos_dom::Element, s: &str) {
+    let node = document.create_text_node(s);
+    parent.append_child(document, node);
+}
+
+fn md_marker<'a>(flat: &'a [crate::layout::FlatNodeInfo<'a>], kind: &str) -> usize {
+    flat.iter()
+        .position(|node| {
+            node.style
+                .custom_properties()
+                .as_ref()
+                .and_then(|p| p.get("--w3cos-internal-outside-list-marker"))
+                == Some(kind)
+        })
+        .unwrap_or_else(|| panic!("missing outside list marker {kind}"))
+}
+
+/// Multi-word `<code>` with a background is split into fragments that carry
+/// `--w3cos-internal-inline-background-group`. That marker is paint-only:
+/// LayoutNG keeps the tree and matches legacy geometry.
+#[test]
+fn inline_background_group_code_stays_on_layout_ng() {
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    w3cos_dom::stylesheet::register_rule("code", &[("background", "#eee")]);
+    w3cos_dom::stylesheet::register_rule("p", &[("margin", "4px 0")]);
+    let mut document = w3cos_dom::Document::new();
+    let p = document.create_element("p");
+    md_text(&mut document, p, "hello ");
+    let code = document.create_element("code");
+    md_text(&mut document, code, "inline code here");
+    p.append_child(&mut document, code);
+    md_text(&mut document, p, " world");
+    document.body().append_child(&mut document, p);
+    let tree = document.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let flat = pre_flatten(&tree);
+    let grouped: Vec<_> = flat
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|props| props.contains_key("--w3cos-internal-inline-background-group"))
+        })
+        .collect();
+    assert!(
+        grouped.len() >= 2,
+        "expected split inline background fragments, got {}",
+        grouped.len()
+    );
+    for (_, node) in &grouped {
+        assert_eq!(
+            node.style.background,
+            w3cos_std::Color::rgb(0xee, 0xee, 0xee),
+            "grouped fragment keeps the authored code background"
+        );
+    }
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "inline background group must stay on LayoutNG"
+    );
+    let ng = layout_tree(&tree, &flat, 800.0, 600.0).expect("ng layout");
+    let legacy = crate::layout::legacy_layout_rects(&tree, 800.0, 600.0).expect("legacy layout");
+    assert_eq!(
+        verify(&flat, &legacy, &ng),
+        0,
+        "legacy {legacy:#?}\nng {ng:#?}"
+    );
+}
+
+/// `<ol>` outside decimal `::marker` is `display:inline; position:absolute;
+/// white-space:pre` inside a normal `<li>` IFC. LayoutNG accepts that
+/// marker, keeps it out of the inline items, and `list_marker::project`
+/// places it on the first line.
+#[test]
+fn ol_outside_decimal_marker_stays_on_layout_ng() {
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    let mut document = w3cos_dom::Document::new();
+    let ol = document.create_element("ol");
+    for label in ["decimal item", "second item"] {
+        let li = document.create_element("li");
+        md_text(&mut document, li, label);
+        ol.append_child(&mut document, li);
+    }
+    document.body().append_child(&mut document, ol);
+    let tree = document.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let flat = pre_flatten(&tree);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "ol outside markers must stay on LayoutNG"
+    );
+    let marker = md_marker(&flat, "decimal");
+    assert_eq!(flat[marker].style.display, Display::Inline);
+    assert_eq!(
+        flat[marker].style.position,
+        w3cos_std::style::Position::Absolute
+    );
+    let ng = layout_tree(&tree, &flat, 800.0, 600.0).expect("ng layout");
+    let legacy = crate::layout::legacy_layout_rects(&tree, 800.0, 600.0).expect("legacy layout");
+    assert_eq!(
+        verify(&flat, &legacy, &ng),
+        0,
+        "legacy {legacy:#?}\nng {ng:#?}"
+    );
+    let marker_rect = rect(&ng, marker);
+    let item = flat[marker].parent.expect("marker parent");
+    let item_rect = rect(&ng, item);
+    let content = (marker + 1..flat[item].subtree_end)
+        .find(|&i| {
+            matches!(flat[i].kind, w3cos_std::ComponentKind::Text { content } if !content.is_empty())
+                && flat[i].style.position == w3cos_std::style::Position::Static
+        })
+        .expect("list item text");
+    let content_rect = rect(&ng, content);
+    assert!(
+        marker_rect.0 + marker_rect.2 <= content_rect.0 + 0.5,
+        "decimal marker {marker_rect:?} should sit outside item text {content_rect:?}"
+    );
+    assert!(
+        (marker_rect.1 - content_rect.1).abs() < 4.0,
+        "decimal marker {marker_rect:?} should share the first line with {content_rect:?}"
+    );
+    assert!(
+        marker_rect.0 < item_rect.0,
+        "outside marker {marker_rect:?} should sit before the item {item_rect:?}"
+    );
+
+    // Authored abspos inlines inside an IFC stay unimplemented.
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    let mut authored = w3cos_dom::Document::new();
+    let p = authored.create_element("p");
+    md_text(&mut authored, p, "hello ");
+    let span = authored.create_element("span");
+    span.style_mut(&mut authored)
+        .set_property("position", "absolute");
+    md_text(&mut authored, span, "abs");
+    p.append_child(&mut authored, span);
+    authored.body().append_child(&mut authored, p);
+    let authored_tree = authored.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let authored_flat = pre_flatten(&authored_tree);
+    let reasons = block::unsupported_reasons(&authored_flat);
+    assert!(
+        reasons.iter().any(|reason| reason == "position:inline"),
+        "authored abspos inline must stay off LayoutNG, got {reasons:?}"
+    );
+}
+
+/// A markdown chat message (inline code background, ordered and unordered
+/// lists) stays on LayoutNG.
+#[test]
+fn markdown_chat_message_stays_on_layout_ng() {
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    w3cos_dom::stylesheet::register_rule("code", &[("background", "#eee")]);
+    w3cos_dom::stylesheet::register_rule("p", &[("margin", "4px 0")]);
+    let mut document = w3cos_dom::Document::new();
+    let msg = document.create_element("div");
+    let p = document.create_element("p");
+    md_text(&mut document, p, "with ");
+    let code = document.create_element("code");
+    md_text(&mut document, code, "inline code");
+    p.append_child(&mut document, code);
+    md_text(&mut document, p, " and more");
+    msg.append_child(&mut document, p);
+    let ol = document.create_element("ol");
+    let li = document.create_element("li");
+    md_text(&mut document, li, "ordered item");
+    ol.append_child(&mut document, li);
+    msg.append_child(&mut document, ol);
+    let ul = document.create_element("ul");
+    let li = document.create_element("li");
+    md_text(&mut document, li, "bullet item");
+    ul.append_child(&mut document, li);
+    msg.append_child(&mut document, ul);
+    document.body().append_child(&mut document, msg);
+    let tree = document.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let flat = pre_flatten(&tree);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "markdown chat constructs must stay on LayoutNG"
+    );
+    assert!(layout_tree(&tree, &flat, 800.0, 600.0).is_some());
+}

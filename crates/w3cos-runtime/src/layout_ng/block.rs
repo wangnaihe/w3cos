@@ -191,6 +191,10 @@ pub(super) fn is_value_carrier_marker(key: &str) -> bool {
             // the item's first line), on NG as on legacy.
             | "list-item"
             | "outside-list-marker"
+            // Paint-only: groups the fragments of one inline background
+            // (`<code>` / `::first-line`) so paint draws the fill before
+            // the glyphs. Layout does not read it.
+            | "inline-background-group"
             // `text-box-trim` / `text-box-edge`: IFC line boxes trim
             // half-leading at the first/last formatted line (CSS Inline 3).
             | "text-box-trim"
@@ -785,6 +789,16 @@ fn position_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> 
         }
         Position::Relative => None,
         Position::Absolute | Position::Fixed if inline_level_oof(flat, index) => {
+            // Outside `::marker` boxes (`<ol>` decimal / string) are
+            // inline-level abspos, but they are not IFC items: the IFC
+            // skips them and the block records them as OOF candidates.
+            // `list_marker::project` places them on the first line.
+            if inline::is_inline_outside_list_marker(flat, index) {
+                if style.position == Position::Fixed {
+                    return oof::fixed_reason(flat, index);
+                }
+                return None;
+            }
             // Blockified (CSS2 9.7) and laid out like a block box; its
             // static position is still inline-level (`inline_static_offset`).
             // In an IFC it would be an OOF inline item: legacy.
@@ -5188,6 +5202,14 @@ pub(super) fn layout_block_in(
     } else if let ComponentKind::Text { content } = info.kind {
         // Block-level text leaf: in-flow content of its own.
         let (height, baseline) = inline::block_text_layout(content, metrics.content_width, style);
+        // An outside decimal/string `::marker` is a text leaf. Its used
+        // box is the CSS line-height (legacy 16px * 1.2), not the font's
+        // `normal` line spacing that `paragraph_height` reports under Skia.
+        let height = if marker(style, inline::OUTSIDE_LIST_MARKER).is_some() {
+            crate::layout::inline_style_line_height(style)
+        } else {
+            height
+        };
         cursor = height;
         last_baseline = baseline.offset(content_top);
         first_baseline = last_baseline;
@@ -5249,6 +5271,38 @@ pub(super) fn layout_block_in(
                     .into_iter()
                     .map(|(x, y, fragment)| (dx + x, dy + y, fragment)),
             );
+        }
+    }
+    // Inline-level outside list markers are not IFC items. Record them
+    // after line layout at the first-line static position; `list_marker::project`
+    // then places the used box against that line.
+    if inline_container.unwrap_or(false) {
+        for marker in inline::rendered_children(flat, index) {
+            if !inline::is_inline_outside_list_marker(flat, marker) {
+                continue;
+            }
+            let block = 0.0;
+            let content_width = metrics.content_width;
+            let inline_offset = inline_static_offset(
+                info.style,
+                exclusions,
+                (bfc_x + bl + pl, bfc_y + bt + pt),
+                block,
+                content_width,
+                child_space.rtl,
+            )
+            .why("oof:inline-static-offset")?;
+            oof_candidates.push(OofCandidate {
+                index: marker,
+                static_inline: if child_space.rtl {
+                    bl + pl + content_width - inline_offset
+                } else {
+                    bl + pl + inline_offset
+                },
+                static_block: bt + pt + block,
+                static_rtl: child_space.rtl,
+                ..OofCandidate::default()
+            });
         }
     }
     let mut child = if image_size.is_some()

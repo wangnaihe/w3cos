@@ -49,6 +49,8 @@ fn has_marker(style: &Style, key: &str) -> bool {
 }
 
 pub(super) const IFC_MARKER: &str = "--w3cos-internal-inline-formatting-context";
+/// Outside `::marker` lowered to an abspos box of its list item.
+pub(super) const OUTSIDE_LIST_MARKER: &str = "--w3cos-internal-outside-list-marker";
 /// Anonymous block box wrapping an inline run between block siblings
 /// (CSS 2.1 9.2.1.1, Blink LayoutBlockFlow::CreateAnonymousBlock): default
 /// box style with inherited text properties, no percentage containing block.
@@ -1272,6 +1274,16 @@ pub(super) fn is_atomic_inline(flat: &[FlatNodeInfo], index: usize) -> bool {
         && !super::block::inline_level_oof(flat, index)
 }
 
+/// An outside list marker whose used display is inline-level (`<ol>`
+/// decimal / string `::marker`). Disc / circle / square markers are
+/// `display:block` and stay on the block OOF path.
+pub(super) fn is_inline_outside_list_marker(flat: &[FlatNodeInfo], index: usize) -> bool {
+    has_marker(flat[index].style, OUTSIDE_LIST_MARKER)
+        && super::oof::is_out_of_flow(flat[index].style)
+        && (flat[index].style.display == Display::Inline
+            || super::block::inline_level_oof(flat, index))
+}
+
 fn inline_level_child(flat: &[FlatNodeInfo], child: usize) -> bool {
     // A floated inline-block is a block box (CSS 2.1 §9.7). Counting it
     // as an atomic inline would make its block parent an IFC and send
@@ -1290,11 +1302,20 @@ fn inline_level_child(flat: &[FlatNodeInfo], child: usize) -> bool {
 }
 
 /// True when the block container's rendered children are inline content.
+/// Rendered children that participate in this box's IFC. Inline-level
+/// outside list markers are out of flow and placed after layout.
+fn ifc_rendered_children<'a>(
+    flat: &'a [FlatNodeInfo<'a>],
+    index: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    rendered_children(flat, index).filter(move |&child| !is_inline_outside_list_marker(flat, child))
+}
+
 pub(super) fn is_inline_container(flat: &[FlatNodeInfo], index: usize) -> bool {
     if is_inline_box(flat, index) {
         return false;
     }
-    let mut children = rendered_children(flat, index);
+    let mut children = ifc_rendered_children(flat, index);
     let Some(first) = children.next() else {
         return false;
     };
@@ -1304,7 +1325,8 @@ pub(super) fn is_inline_container(flat: &[FlatNodeInfo], index: usize) -> bool {
     // Only out-of-flow boxes: no line box is made (an empty line is not
     // laid out), so the box is a block container whose OOF children have
     // the static position of a zero-sized line.
-    if rendered_children(flat, index).all(|child| super::oof::is_out_of_flow(flat[child].style)) {
+    if ifc_rendered_children(flat, index).all(|child| super::oof::is_out_of_flow(flat[child].style))
+    {
         return false;
     }
     // A table cell whose later child is a block (or a nested table) is a
@@ -1355,6 +1377,9 @@ enum InlineEntry {
 fn collect_inlines(flat: &[FlatNodeInfo], index: usize) -> Vec<InlineEntry> {
     fn walk(flat: &[FlatNodeInfo], index: usize, out: &mut Vec<InlineEntry>) {
         for child in rendered_children(flat, index) {
+            if is_inline_outside_list_marker(flat, child) {
+                continue;
+            }
             if is_inline_box(flat, child) {
                 out.push(InlineEntry::Open(child));
                 walk(flat, child, out);
@@ -1499,7 +1524,7 @@ fn container_reason_uncached(flat: &[FlatNodeInfo], index: usize) -> Option<&'st
     // (main 7f1c12d / flexbox-baseline-multi-item-horiz-001 ref: unmarked
     // inline-block with a bigFont inline child must stay on NG.)
     if !has_marker(style, IFC_MARKER)
-        && rendered_children(flat, index).any(|child| {
+        && ifc_rendered_children(flat, index).any(|child| {
             matches!(flat[child].kind, ComponentKind::Text { .. })
                 && !same_text_font(flat[child].style, style)
         })
