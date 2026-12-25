@@ -3924,6 +3924,10 @@ impl Document {
     pub fn to_component_subtree(&self, id: NodeId) -> w3cos_std::Component {
         VIRTUAL_WORDS_NOW.with(|now| now.set(self.marks_virtual_words()));
         let _counter_memo = CounterMemoScope::enter(self as *const Document);
+        // Memoize ancestor blooms per parent for this lowering: the tree is
+        // only read here, so each element's ancestor filter is built once
+        // instead of walking to the root for every styled node.
+        let _filter = stylesheet::StyleRecalcScope::enter(self);
         let mut lineage = Vec::new();
         let mut current = self.get_node(id).parent;
         while let Some(parent) = current {
