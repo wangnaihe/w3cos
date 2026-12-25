@@ -10218,7 +10218,7 @@ fn fragment_advances_cursor_mode() -> u8 {
     })
 }
 
-/// `W3COS_FRAGMENT_ADVANCES_CACHE` (default off; `1`/`true` on, `verify`):
+/// `W3COS_FRAGMENT_ADVANCES_CACHE` (default on; `0`/`false` off, `verify`):
 /// the per-fragment advances of a shaping group depend only on the
 /// fragment texts, the style and the registered fonts, not on the
 /// available width, so a group measured again after a class toggle or a
@@ -10230,9 +10230,9 @@ fn fragment_advances_cache_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_FRAGMENT_ADVANCES_CACHE").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
