@@ -2167,7 +2167,7 @@ fn children_splice_flags_baseline(
     (skip, measure)
 }
 
-/// `W3COS_SPLICE_NO_MOVE_CHILDREN` (default off; `1`/`true` on, `verify`):
+/// `W3COS_SPLICE_NO_MOVE_CHILDREN` (default on; `0`/`false` off, `verify`):
 /// a tail or child-list splice derives the engine flags (`skip_projections`,
 /// `measure_text`) of the spliced tree from the unspliced child list plus the
 /// inserted items, instead of moving the tail / following children out with
@@ -2182,9 +2182,9 @@ fn splice_no_move_children_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_SPLICE_NO_MOVE_CHILDREN").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
