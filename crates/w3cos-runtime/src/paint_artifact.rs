@@ -629,7 +629,7 @@ fn logical_paint_ordinals(nodes: &[PaintNode]) -> Vec<usize> {
     }
     for siblings in &mut children {
         if siblings.iter().all(|index| rank(*index).is_some()) {
-            siblings.sort_by_key(|index| rank(*index));
+            w3cos_std::cold_sort::sort_by_key(siblings, |index| rank(*index));
         }
     }
     let mut stack: Vec<_> = children[nodes.len()].iter().rev().copied().collect();
@@ -1347,6 +1347,7 @@ fn persistent_nodes_plan<'a>(
     })
 }
 
+#[cfg(debug_assertions)]
 type AdjustedNodes = (
     Vec<PaintNode>,
     Vec<Option<LayoutRect>>,
@@ -1363,6 +1364,7 @@ type AdjustedNodes = (
 );
 
 /// `=verify`: the persistent build equals the full one.
+#[cfg(debug_assertions)]
 fn persistent_nodes_same(fast: &AdjustedNodes, full: &AdjustedNodes) -> bool {
     let nodes = fast.0.len() == full.0.len()
         && fast.0.iter().zip(&full.0).all(|(a, b)| {
@@ -3200,7 +3202,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
     // Equal-width/color conflicts retain the higher-priority owner. Cells
     // already own their authored edges; resolve parts in CSS precedence
     // order, independently of their order in the flattened paint tree.
-    parts.sort_by_key(|index| match nodes[*index].style.display {
+    w3cos_std::cold_sort::sort_by_key(&mut parts, |index| match nodes[*index].style.display {
         Display::TableRow => 0,
         Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup => 1,
         Display::TableColumn => 2,
@@ -3360,7 +3362,7 @@ fn resolve_collapsed_cell_border_conflicts(nodes: &mut [PaintNode]) {
                 .filter(|cell| cell.row <= row_number && row_number < cell.row + cell.row_span)
                 .copied()
                 .collect::<Vec<_>>();
-            cells.sort_by_key(|cell| cell.column);
+            w3cos_std::cold_sort::sort_by_key(&mut cells, |cell| cell.column);
             occupied_rows.insert(*row, cells);
         }
     }
@@ -3735,7 +3737,7 @@ fn annotate_collapsed_border_joints(nodes: &mut [PaintNode], rects: &[Option<Lay
     let indexed_lines: HashMap<_, _> = lines
         .into_iter()
         .map(|(key, mut segments)| {
-            segments.sort_by_key(|segment| segment.0);
+            w3cos_std::cold_sort::sort_by_key(&mut segments, |segment| segment.0);
             let mut maximum = i64::MIN;
             let maxima = segments
                 .iter()
@@ -5965,7 +5967,12 @@ impl PaintArtifact {
                 has_percentage_padding,
             )
         };
+        // The verify comparison formats adjusted styles (Debug), so release
+        // builds keep the persistent result without comparing it.
+        #[cfg(debug_assertions)]
         let verify = persist_mode == 2 || persist_inplace_mode() == 2;
+        #[cfg(not(debug_assertions))]
+        let verify = false;
         let source_nodes = (verify && plan.is_some()).then(|| {
             let mut source = nodes.clone();
             // The full build starts from flat-tree nodes, not recycled ones.
@@ -5993,7 +6000,8 @@ impl PaintArtifact {
             has_percentage_padding,
         ) = {
             let fast = adjust(nodes, plan.as_ref());
-            match source_nodes {
+            #[cfg(debug_assertions)]
+            let fast = match source_nodes {
                 Some(source) => {
                     w3cos_dom::verify_hit!("W3COS_PAINT_PERSIST_INPLACE");
                     w3cos_dom::verify_hit!("W3COS_PAINT_PERSISTENT_NODES");
@@ -6014,7 +6022,10 @@ impl PaintArtifact {
                     }
                 }
                 None => fast,
-            }
+            };
+            #[cfg(not(debug_assertions))]
+            let _ = source_nodes;
+            fast
         };
         if let Some(plan) = plan.as_ref() {
             PERSISTENT_NODES_STATS.with(|stats| {

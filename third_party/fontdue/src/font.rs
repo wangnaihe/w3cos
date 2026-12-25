@@ -10,9 +10,9 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::*;
 use core::hash::{Hash, Hasher};
-use core::mem;
 use core::num::NonZeroU16;
 use core::ops::Deref;
+use core::sync::atomic::{AtomicU16, Ordering};
 use std::sync::OnceLock;
 use ttf_parser::{Face, FaceParsingError, GlyphId, Tag};
 
@@ -261,7 +261,13 @@ pub struct Font {
     /// [`Font::from_shared`]. Glyph outlines are rebuilt from these on demand.
     bytes: FontBytes,
     glyphs: SparseGlyphs,
-    char_to_glyph: HashMap<char, NonZeroU16>,
+    /// Byte range of the `cmap` table inside [`Font::bytes`], if the face has
+    /// one. Character lookups read the subtables directly instead of building
+    /// a map of every codepoint when the font loads.
+    cmap: Option<(u32, u32)>,
+    /// ASCII glyph indexes plus one, filled on first lookup (0 = not looked
+    /// up yet). Relaxed atomics only ever store the same value for a slot.
+    ascii_glyphs: [AtomicU16; 128],
     horizontal_line_metrics: Option<LineMetrics>,
     horizontal_kern: Option<HashMap<u32, i16>>,
     vertical_line_metrics: Option<LineMetrics>,
@@ -277,7 +283,10 @@ impl Clone for Font {
             units_per_em: self.units_per_em,
             bytes: self.bytes.clone(),
             glyphs,
-            char_to_glyph: self.char_to_glyph.clone(),
+            cmap: self.cmap,
+            ascii_glyphs: core::array::from_fn(|i| {
+                AtomicU16::new(self.ascii_glyphs[i].load(Ordering::Relaxed))
+            }),
             horizontal_line_metrics: self.horizontal_line_metrics,
             horizontal_kern: self.horizontal_kern.clone(),
             vertical_line_metrics: self.vertical_line_metrics,
@@ -381,25 +390,25 @@ impl Font {
             Some(table.horizontal_mappings)
         })();
 
-        // Collect codepoint mappings. Outlines stay unbuilt until a glyph is
-        // measured or rasterized; substitution glyphs compile the same way
-        // when an indexed call asks for them.
+        // Remember where the cmap table lives. Outlines stay unbuilt until a
+        // glyph is measured or rasterized; substitution glyphs compile the
+        // same way when an indexed call asks for them. Codepoint mappings are
+        // resolved from the cmap on lookup (see `lookup_glyph_index`).
         let glyph_count = face.number_of_glyphs();
-        let mut char_to_glyph = HashMap::with_capacity(glyph_count as usize);
-        if let Some(subtable) = face.tables().cmap {
-            for subtable in subtable.subtables {
-                subtable.codepoints(|codepoint| {
-                    if let Some(mapping) = subtable.glyph_index(codepoint) {
-                        if let Some(mapping) = NonZeroU16::new(mapping.0) {
-                            // Invalid indicies are ignored.
-                            if let Some(c) = char::from_u32(codepoint) {
-                                char_to_glyph.insert(c, mapping);
-                            }
-                        }
-                    }
-                })
-            }
-        }
+        let cmap = face
+            .raw_face()
+            .table(Tag::from_bytes(b"cmap"))
+            .and_then(|table| {
+                let start = (table.as_ptr() as usize).checked_sub(data.as_ptr() as usize)?;
+                let end = start.checked_add(table.len())?;
+                if end > data.len() {
+                    return None;
+                }
+                if start > u32::MAX as usize || table.len() > u32::MAX as usize {
+                    return None;
+                }
+                Some((start as u32, table.len() as u32))
+            });
         let _ = settings.load_substitutions;
 
         let units_per_em = face.units_per_em() as f32;
@@ -424,7 +433,8 @@ impl Font {
             name,
             bytes,
             glyphs,
-            char_to_glyph,
+            cmap,
+            ascii_glyphs: [const { AtomicU16::new(0) }; 128],
             units_per_em,
             horizontal_line_metrics,
             horizontal_kern,
@@ -458,8 +468,8 @@ impl Font {
     /// Returns all valid unicode codepoints that have mappings to glyph geometry in the font, along
     /// with their associated index. This does not include grapheme cluster mappings. The mapped
     /// NonZeroU16 index can be used in the _indexed font functions.
-    pub fn chars(&self) -> &HashMap<char, NonZeroU16> {
-        &self.char_to_glyph
+    pub fn chars(&self) -> CharMap<'_> {
+        CharMap { font: self }
     }
 
     /// Returns the immutable parsing and geometry settings used for this font.
@@ -748,14 +758,273 @@ impl Font {
     /// the font then 0 is returned.
     #[inline]
     pub fn lookup_glyph_index(&self, character: char) -> u16 {
-        // This is safe, Option<NonZeroU16> is documented to have the same layout as u16.
-        unsafe {
-            mem::transmute::<Option<NonZeroU16>, u16>(self.char_to_glyph.get(&character).copied())
+        let codepoint = character as u32;
+        if codepoint < 128 {
+            let cached = self.ascii_glyphs[codepoint as usize].load(Ordering::Relaxed);
+            if cached != 0 {
+                return cached - 1;
+            }
+            let glyph = self.lookup_glyph_index_uncached(character);
+            if let Some(tag) = glyph.checked_add(1) {
+                self.ascii_glyphs[codepoint as usize].store(tag, Ordering::Relaxed);
+            }
+            return glyph;
         }
+        let font = self as *const Font as usize;
+        let hash = self.hash;
+        let slot = lookup_cache_slot(font, codepoint);
+        let hit = LOOKUP_CACHE.with(|cache| {
+            let entry = cache.borrow()[slot];
+            (entry.font == font && entry.hash == hash && entry.codepoint == codepoint)
+                .then_some(entry.glyph)
+        });
+        if let Some(glyph) = hit {
+            return glyph;
+        }
+        let glyph = self.lookup_glyph_index_uncached(character);
+        LOOKUP_CACHE.with(|cache| {
+            cache.borrow_mut()[slot] = LookupCacheEntry {
+                font,
+                hash,
+                codepoint,
+                glyph,
+            };
+        });
+        glyph
     }
 
+    fn lookup_glyph_index_uncached(&self, character: char) -> u16 {
+        // Every cmap subtable is consulted in table order, and the last subtable
+        // that maps the character to a non-zero glyph wins, matching the map that
+        // earlier versions built eagerly while loading the font.
+        let Some((start, len)) = self.cmap else {
+            return 0;
+        };
+        let data = self.bytes();
+        let start = start as usize;
+        let Some(table) = start
+            .checked_add(len as usize)
+            .and_then(|end| data.get(start..end))
+        else {
+            return 0;
+        };
+        let Some(cmap) = ttf_parser::cmap::Table::parse(table) else {
+            return 0;
+        };
+        let codepoint = character as u32;
+        let mut found = 0;
+        for subtable in cmap.subtables {
+            if let Some(glyph) = subtable.glyph_index(codepoint) {
+                if glyph.0 != 0 {
+                    found = glyph.0;
+                }
+            }
+        }
+        found
+    }
+}
+
+/// View over the characters a [`Font`] maps to a non-zero glyph.
+///
+/// Returned by [`Font::chars`]. Membership is resolved from the font's cmap on
+/// each query, so no per-font map is allocated.
+#[derive(Clone, Copy, Debug)]
+pub struct CharMap<'a> {
+    font: &'a Font,
+}
+
+impl CharMap<'_> {
+    /// Returns `true` when the font maps `character` to a non-zero glyph.
+    #[inline]
+    pub fn contains_key(&self, character: &char) -> bool {
+        self.font.has_glyph(*character)
+    }
+
+    /// Returns the glyph index mapped to `character`, if the font maps it to a
+    /// non-zero glyph.
+    #[inline]
+    pub fn get(&self, character: &char) -> Option<NonZeroU16> {
+        NonZeroU16::new(self.font.lookup_glyph_index(*character))
+    }
+}
+
+impl Font {
     /// Gets the total glyphs in the font.
     pub fn glyph_count(&self) -> u16 {
         self.glyphs.len
     }
+}
+
+#[cfg(test)]
+mod cmap_lookup_tests {
+    use super::*;
+    use crate::HashMap;
+
+    /// The eager map earlier versions built while loading the font.
+    fn eager_map(bytes: &[u8], collection_index: u32) -> HashMap<char, NonZeroU16> {
+        let face = Face::parse(bytes, collection_index).unwrap();
+        let mut map = HashMap::new();
+        if let Some(cmap) = face.tables().cmap {
+            for subtable in cmap.subtables {
+                subtable.codepoints(|codepoint| {
+                    if let Some(mapping) = subtable.glyph_index(codepoint) {
+                        if let Some(mapping) = NonZeroU16::new(mapping.0) {
+                            if let Some(c) = char::from_u32(codepoint) {
+                                map.insert(c, mapping);
+                            }
+                        }
+                    }
+                })
+            }
+        }
+        map
+    }
+
+    fn check_font(path: &str, collection_index: u32) -> (usize, Vec<u16>) {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(_) => panic!("cannot read test font {}", path),
+        };
+        let settings = FontSettings {
+            collection_index,
+            ..FontSettings::default()
+        };
+        let font = Font::from_bytes(&bytes[..], settings).unwrap();
+        let eager = eager_map(&bytes, collection_index);
+        let mut formats = Vec::new();
+        let face = Face::parse(&bytes, collection_index).unwrap();
+        if let Some(cmap) = face.tables().cmap {
+            for subtable in cmap.subtables {
+                formats.push(match subtable.format {
+                    ttf_parser::cmap::Format::ByteEncodingTable(_) => 0,
+                    ttf_parser::cmap::Format::HighByteMappingThroughTable(_) => 2,
+                    ttf_parser::cmap::Format::SegmentMappingToDeltaValues(_) => 4,
+                    ttf_parser::cmap::Format::TrimmedTableMapping(_) => 6,
+                    ttf_parser::cmap::Format::TrimmedArray(_) => 10,
+                    ttf_parser::cmap::Format::SegmentedCoverage(_) => 12,
+                    ttf_parser::cmap::Format::ManyToOneRangeMappings(_) => 13,
+                    ttf_parser::cmap::Format::UnicodeVariationSequences(_) => 14,
+                    ttf_parser::cmap::Format::MixedCoverage => 8,
+                });
+            }
+        }
+        let mut probes: Vec<u32> = (0..=0x3000).collect();
+        probes.extend(0x3000..=0xA000);
+        probes.extend([
+            0xA000, 0xFDFF, 0xFE0E, 0xFE0F, 0xFEFF, 0xFFFD, 0xFFFF, 0x10000, 0x1F600, 0x1F601,
+            0x1F680, 0x1F9FF, 0x20000, 0x2A6DF, 0xE0001, 0xE0100, 0x10FFFF,
+        ]);
+        probes.extend((0xF900..=0xFFFF).step_by(1));
+        probes.extend((0x10000..0x11000).step_by(1));
+        probes.extend((0x1F000..0x20000).step_by(1));
+        probes.extend(eager.keys().map(|c| *c as u32));
+        // Every mapped char must agree, and sampled unmapped ones too.
+        for (c, g) in eager.iter() {
+            assert_eq!(
+                font.lookup_glyph_index(*c),
+                g.get(),
+                "{path}: U+{:04X}",
+                *c as u32
+            );
+            assert!(font.chars().contains_key(c), "{path}: U+{:04X}", *c as u32);
+        }
+        for cp in probes {
+            let Some(c) = char::from_u32(cp) else {
+                continue;
+            };
+            let expected = eager.get(&c).map(|g| g.get()).unwrap_or(0);
+            assert_eq!(font.lookup_glyph_index(c), expected, "{path}: U+{cp:04X}");
+            assert_eq!(
+                font.chars().contains_key(&c),
+                eager.contains_key(&c),
+                "{path}: U+{cp:04X}"
+            );
+            assert_eq!(
+                font.has_glyph(c),
+                eager.contains_key(&c),
+                "{path}: U+{cp:04X}"
+            );
+            assert_eq!(
+                font.chars().get(&c).map(|g| g.get()).unwrap_or(0),
+                expected,
+                "{path}: U+{cp:04X}"
+            );
+        }
+        (eager.len(), formats)
+    }
+
+    #[test]
+    fn direct_cmap_lookup_matches_eager_map() {
+        let manifest = env!("CARGO_MANIFEST_DIR");
+        let root = format!("{manifest}/../../");
+        let mut fonts: Vec<(String, u32)> = [
+            "crates/w3cos-runtime/assets/Inter-Regular.ttf",
+            "crates/w3cos-runtime/assets/CJK-Subset.ttf",
+            "crates/w3cos-runtime/assets/test-fonts/Arimo-Regular.ttf",
+            "crates/w3cos-runtime/assets/test-fonts/NotoSans-Regular.ttf",
+            "crates/w3cos-runtime/assets/test-fonts/NotoSerif-BoldItalic.ttf",
+            "crates/w3cos-runtime/assets/test-fonts/Tinos-Italic.ttf",
+            "crates/w3cos-runtime/assets/test-fonts/Cousine-Bold.ttf",
+            "crates/w3cos-runtime/src/layout_ng/testdata/Ahem.ttf",
+            "system/rootfs_overlay/usr/share/fonts/truetype/w3cos/DroidSansFallback.ttf",
+        ]
+        .iter()
+        .map(|p| (format!("{root}{p}"), 0))
+        .collect();
+        if let Ok(extra) = std::env::var("FONTDUE_CMAP_TEST_FONTS") {
+            for p in extra.split(':').filter(|p| !p.is_empty()) {
+                fonts.push((p.to_string(), 0));
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut checked = 0;
+        for (path, index) in fonts {
+            let (mapped, formats) = check_font(&path, index);
+            eprintln!("{path}: {mapped} mapped, cmap formats {formats:?}");
+            seen.extend(formats);
+            checked += 1;
+        }
+        assert!(checked >= 9, "too few fonts checked");
+        assert!(
+            seen.contains(&4),
+            "no format 4 font checked: {:?} was seen",
+            seen
+        );
+        assert!(
+            seen.contains(&12),
+            "no format 12 font checked: {:?} was seen",
+            seen
+        );
+    }
+}
+
+/// Direct-mapped per-thread cache of recent non-ASCII glyph lookups.
+#[derive(Clone, Copy)]
+struct LookupCacheEntry {
+    font: usize,
+    hash: usize,
+    codepoint: u32,
+    glyph: u16,
+}
+
+const LOOKUP_CACHE_SLOTS: usize = 1024;
+
+std::thread_local! {
+    static LOOKUP_CACHE: core::cell::RefCell<[LookupCacheEntry; LOOKUP_CACHE_SLOTS]> =
+        const {
+            core::cell::RefCell::new(
+                [LookupCacheEntry {
+                    font: 0,
+                    hash: 0,
+                    codepoint: 0,
+                    glyph: 0,
+                }; LOOKUP_CACHE_SLOTS],
+            )
+        };
+}
+
+#[inline]
+fn lookup_cache_slot(font: usize, codepoint: u32) -> usize {
+    let mixed = (font >> 4) as u32 ^ codepoint.wrapping_mul(0x9E37_79B1);
+    (mixed as usize) & (LOOKUP_CACHE_SLOTS - 1)
 }

@@ -18293,3 +18293,36 @@ fn nested_flex_work() {
         "depth 48 took {elapsed:?}"
     );
 }
+
+/// A sole printable-ASCII text leaf's inline min/max-content sizes are
+/// measured as text (`text_min_max`) instead of by two line layouts, and
+/// agree with the text measure bit for bit. Tabs keep the line layouts.
+#[test]
+fn sole_ascii_text_inline_min_max_matches_text_measure() {
+    for content in ["Item 12", "alpha beta gamma", "one", "  padded  words "] {
+        let root = node(
+            block(),
+            vec![Component::text(
+                content,
+                Style {
+                    display: Display::Inline,
+                    ..Style::default()
+                },
+            )],
+        );
+        let flat = pre_flatten(&root);
+        let sizes = inline::inline_min_max(&flat, 0, &wide_space()).expect("inline min/max");
+        let leaf = flat
+            .iter()
+            .position(|n| matches!(n.kind, w3cos_std::ComponentKind::Text { .. }))
+            .expect("text leaf");
+        let text = inline::text_min_max(content, flat[leaf].style);
+        assert_eq!(
+            sizes.min.map(f32::to_bits),
+            text.min.map(f32::to_bits),
+            "{content:?}"
+        );
+        assert_eq!(sizes.max.to_bits(), text.max.to_bits(), "{content:?}");
+        assert!(sizes.min.is_some(), "{content:?} {sizes:?}");
+    }
+}

@@ -78,12 +78,12 @@ pub(super) fn used_height(style: &Style, space: &ConstraintSpace) -> Dimension {
     style.height
 }
 
+// Inlined so that the key's bloom bit folds to a constant at the (constant
+// key) call sites and the call itself disappears; `get` repeats the same
+// `may_contain` check, so testing it here as well only duplicated it.
+#[inline(always)]
 pub(super) fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style
-        .custom_properties()
-        .as_ref()
-        .filter(|p| p.may_contain(key))
-        .and_then(|p| p.get(key))
+    style.custom_properties().as_ref().and_then(|p| p.get(key))
 }
 
 /// An HTML `<button>` (the DOM marks it; a collapsed `<select>` lowers to
@@ -396,10 +396,28 @@ pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'st
         .custom_properties()
         .as_ref()
         .is_some_and(|props| {
-            props.keys().any(|key| {
-                key.starts_with("--w3cos-internal")
+            // The candidate keys depend only on the map, so they are
+            // collected once per map (marker_scan) instead of rescanning
+            // every key of a shared map for every box and pass.
+            if let Some(hit) = super::marker_scan::unsupported_marker_hit(
+                props,
+                allowed,
+                unsupported_marker_candidate,
+            ) {
+                return hit;
+            }
+            props
+                .keys()
+                .any(|key| unsupported_marker_candidate(key) && !allowed.contains(&key))
+        })
+        .then_some("internal-marker")
+}
+
+/// A `--w3cos-internal*` key that `unsupported_marker` rejects unless the
+/// stage allows it.
+fn unsupported_marker_candidate(key: &str) -> bool {
+    key.starts_with("--w3cos-internal")
                     && !is_value_carrier_marker(key)
-                    && !allowed.contains(&key)
                     // Intrinsic width keywords: in-flow blocks resolve
                     // them (keyword_inline_size), flex containers through
                     // apply_width_keywords.
@@ -418,9 +436,6 @@ pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'st
                     && key != MAX_WIDTH_KEYWORD
                     && key != MIN_HEIGHT_KEYWORD
                     && key != MAX_HEIGHT_KEYWORD
-            })
-        })
-        .then_some("internal-marker")
 }
 
 /// `vertical-align` applies to inline-level boxes and table cells only
@@ -5142,6 +5157,9 @@ pub(super) fn layout_block_in(
     let mut last_baseline = LastBaseline::NoLines;
     let mut first_baseline = LastBaseline::NoLines;
     let mut oof_candidates: Vec<OofCandidate> = Vec::new();
+    // Whether this box lays out an inline formatting context; computed at
+    // most once and reused below to skip the children of such a box.
+    let mut inline_container: Option<bool> = None;
 
     if let Some((_, height)) = image_size {
         // The replaced content is the in-flow block size. No line box, so
@@ -5187,7 +5205,7 @@ pub(super) fn layout_block_in(
             first_baseline = last_baseline;
         }
         at_top = false;
-    } else if inline::is_inline_container(flat, index) {
+    } else if *inline_container.get_or_insert_with(|| inline::is_inline_container(flat, index)) {
         // NGLineLayoutOpportunity: line boxes avoid the BFC's floats.
         let floats = (!exclusions.is_empty()).then_some(inline::LineFloats {
             exclusions: &*exclusions,
@@ -5214,6 +5232,16 @@ pub(super) fn layout_block_in(
             // fragments are this box's children as they are (Blink keeps
             // the line box fragments of a reused NGInlineNode layout).
             ifc_children = Some(result.children);
+        } else if children.is_empty() {
+            // `children` is still empty here, so take the line boxes over
+            // (moving them when unshared) and offset them in place instead of
+            // copying them into a second Vec.
+            let mut owned = result.children.into_vec();
+            for placed in &mut owned {
+                placed.0 += dx;
+                placed.1 += dy;
+            }
+            children = owned;
         } else {
             children.extend(
                 result
@@ -5223,7 +5251,9 @@ pub(super) fn layout_block_in(
             );
         }
     }
-    let mut child = if image_size.is_some() || inline::is_inline_container(flat, index) {
+    let mut child = if image_size.is_some()
+        || inline_container.unwrap_or_else(|| inline::is_inline_container(flat, index))
+    {
         info.subtree_end
     } else {
         index + 1
@@ -6226,7 +6256,12 @@ pub(super) fn layout_block_in(
                 Some(shared) if children.is_empty() => shared,
                 shared => {
                     own_ifc_children(&mut children, &mut { shared });
-                    children.into()
+                    if children.is_empty() {
+                        // Leaves share one empty list instead of allocating an Rc.
+                        Default::default()
+                    } else {
+                        children.into()
+                    }
                 }
             },
         },

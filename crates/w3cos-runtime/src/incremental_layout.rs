@@ -2212,7 +2212,7 @@ fn collect_virtual_dom_rects(texts: &[crate::layout_ng::TextFragment]) -> Option
     if !rects.windows(2).all(|pair| pair[0].0 < pair[1].0) {
         // Out of order: a stable sort keeps each leaf's pieces in order, and
         // the last piece's rect wins.
-        rects.sort_by_key(|entry| entry.0);
+        w3cos_std::cold_sort::sort_by_key(&mut rects, |entry| entry.0);
         rects.dedup_by(|later, earlier| {
             let same = later.0 == earlier.0;
             if same {

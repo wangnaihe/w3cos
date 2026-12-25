@@ -517,7 +517,7 @@ pub fn export_names(specifier: &str, include_default: bool) -> Vec<String> {
             .filter(|name| include_default || name.as_str() != "default")
             .cloned()
             .collect::<Vec<_>>();
-        names.sort();
+        crate::js_sort::sort_by(&mut names, |left, right| left.cmp(right));
         names
     })
 }
@@ -536,7 +536,7 @@ pub fn namespace(specifier: &str) -> Option<Value> {
             .iter()
             .map(|(name, binding)| (name.clone(), binding.clone()))
             .collect();
-        exports.sort_by(|(left, _), (right, _)| left.cmp(right));
+        crate::js_sort::sort_by(&mut exports, |(left, _), (right, _)| left.cmp(right));
         for (name, binding) in exports {
             namespace.set_property(
                 &format!("__w3cos_getter_{name}"),

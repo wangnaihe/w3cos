@@ -82,8 +82,8 @@ struct Pass {
 /// that moved (a streamed message pushes later ones down) still hits.
 #[derive(Default)]
 struct Retained {
-    layouts: std::collections::HashMap<u64, (usize, Vec<LayoutEntry>)>,
-    min_max: std::collections::HashMap<u64, Vec<MinMaxEntry>>,
+    layouts: w3cos_std::fxhash::FxHashMap<u64, (usize, Vec<LayoutEntry>)>,
+    min_max: w3cos_std::fxhash::FxHashMap<u64, Vec<MinMaxEntry>>,
     /// Flat length of the pass that last replaced the kept results.
     tree_len: usize,
 }
@@ -957,10 +957,12 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
         spacing_ok(e.top) && spacing_ok(e.right) && spacing_ok(e.bottom) && spacing_ok(e.left)
     };
     let markers_ok = style.custom_properties().as_ref().is_none_or(|props| {
-        props.keys().all(|key| {
-            !key.starts_with("--w3cos-internal")
-                || SIZE_FREE_MARKERS.contains(&key)
-                || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+        super::marker_scan::size_free_markers(props, vwords, false, || {
+            props.keys().all(|key| {
+                !key.starts_with("--w3cos-internal")
+                    || SIZE_FREE_MARKERS.contains(&key)
+                    || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+            })
         })
     });
     let rest = !markers_ok
@@ -1002,11 +1004,13 @@ fn percent_dependence(info: &FlatNodeInfo, tables: bool, vwords: bool) -> (bool,
     // The table markers carry no percentage block size either.
     let table_markers_ok = table_free
         && style.custom_properties().as_ref().is_none_or(|props| {
-            props.keys().all(|key| {
-                !key.starts_with("--w3cos-internal")
-                    || SIZE_FREE_MARKERS.contains(&key)
-                    || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
-                    || super::table::TABLE_MARKERS.contains(&key)
+            super::marker_scan::size_free_markers(props, vwords, true, || {
+                props.keys().all(|key| {
+                    !key.starts_with("--w3cos-internal")
+                        || SIZE_FREE_MARKERS.contains(&key)
+                        || (vwords && key == w3cos_dom::document::VIRTUAL_WORDS)
+                        || super::table::TABLE_MARKERS.contains(&key)
+                })
             })
         });
     let rest_block = (!markers_ok && !table_markers_ok)
@@ -1178,8 +1182,8 @@ fn shift_indices(result: &mut LayoutResult, delta: isize) {
 
 /// Keep the results this top-level pass used for the next pass.
 fn retain(pass: &mut Pass) {
-    let mut layouts = std::collections::HashMap::new();
-    let mut min_max = std::collections::HashMap::new();
+    let mut layouts = w3cos_std::fxhash::FxHashMap::default();
+    let mut min_max = w3cos_std::fxhash::FxHashMap::default();
     // In index order, as a scan of every box would insert them (a later
     // box with the same fingerprint replaces an earlier one).
     let mut touched = pass.touched.clone();
@@ -1801,7 +1805,8 @@ thread_local! {
     static LAST_FP: RefCell<Option<(usize, usize, Vec<u64>)>> = const { RefCell::new(None) };
     /// Fingerprints of block-level subtrees the last fully supported
     /// eligibility walk accepted.
-    static SUPPORTED: RefCell<std::collections::HashSet<u64>> = RefCell::new(Default::default());
+    static SUPPORTED: RefCell<std::collections::HashSet<u64, w3cos_std::fxhash::FxBuildHasher>> =
+        RefCell::new(Default::default());
 }
 
 /// Drop fingerprints a walk left for a pass that never began (a flat tree

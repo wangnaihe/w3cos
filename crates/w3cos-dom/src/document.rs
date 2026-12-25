@@ -503,12 +503,14 @@ pub(crate) fn set_class_invalidation_mode_for_test(mode: Option<u8>) {
     CLASS_INVALIDATION_OVERRIDE.with(|cell| cell.set(mode));
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     static CLASS_INVALIDATION_MISMATCHES: Cell<usize> = const { Cell::new(0) };
     static CLASS_INVALIDATION_KEPT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// (mismatches, nodes the narrow walk kept) since the thread started.
+#[cfg(debug_assertions)]
 pub fn class_invalidation_verify_counts() -> (usize, usize) {
     (
         CLASS_INVALIDATION_MISMATCHES.with(Cell::get),
@@ -1060,12 +1062,16 @@ pub struct Document {
     /// does not re-run selector matching for descendants' rule sets).
     matched_rules_cache: RefCell<Vec<Option<(u64, u64, Vec<u32>)>>>,
     style_revisions: Vec<u64>,
+    /// Scratch stack reused by `invalidate_style_subtree` (avoids a
+    /// thread-local borrow and allocation on every invalidation).
+    invalidate_scratch: Vec<NodeId>,
     focused_node: Option<NodeId>,
     focus_visible: bool,
     /// Active `<a href="#...">` markers of `scroll-target-group` containers
     /// (`:target-current`), sorted. Re-chosen after every layout.
     target_current: Vec<NodeId>,
-    computed_style_cache: RefCell<HashMap<NodeId, CachedComputedStyle>>,
+    /// FxHash: keyed by internal node ids, private to the document.
+    computed_style_cache: RefCell<w3cos_std::fxhash::FxHashMap<NodeId, CachedComputedStyle>>,
     /// `computed_style_for` results keyed by (style clock, stylesheet
     /// generation, style-write epoch). Any style-affecting mutation moves one
     /// of them, so within an unchanged document the ancestor chain is
@@ -1340,10 +1346,11 @@ impl Document {
             last_match_change: 0,
             matched_rules_cache: RefCell::new(Vec::new()),
             style_revisions: Vec::new(),
+            invalidate_scratch: Vec::new(),
             focused_node: None,
             target_current: Vec::new(),
             focus_visible: false,
-            computed_style_cache: RefCell::new(HashMap::new()),
+            computed_style_cache: RefCell::new(Default::default()),
             style_for_memo: RefCell::new(StyleForMemo::default()),
             matched_properties_cache: RefCell::new(MatchedPropertiesCache::default()),
             style_write_epoch: 0,
@@ -2576,15 +2583,48 @@ impl Document {
                 self.scroll_offsets[idx].1 = t;
             }
             if self.scroll_offsets[idx] != before {
-                self.record_layout_dirty(id);
-                if self.computed_style_for(id).scroll_marker_group()
-                    != w3cos_std::style::ScrollMarkerGroup::None
-                {
-                    // :target-current is a layout-time fact of the component tree.
-                    self.mark_dirty(id);
+                // Blink updates the paint offset and leaves layout clean.
+                // Used boxes, scrollWidth/scrollHeight, and sticky/fixed
+                // containing blocks do not depend on the scroll offset.
+                // `scroll-marker-group` and `scroll-target-group` are the
+                // exceptions: `:target-current` is a layout-time fact.
+                if self.scroll_invalidates_layout(id) {
+                    self.record_layout_dirty(id);
+                    if self.computed_style_for(id).scroll_marker_group()
+                        != w3cos_std::style::ScrollMarkerGroup::None
+                    {
+                        self.mark_dirty(id);
+                    }
                 }
             }
         }
+    }
+
+    /// Whether a scroll offset change can restyle or rebuild layout.
+    fn scroll_invalidates_layout(&self, id: NodeId) -> bool {
+        if self.computed_style_for(id).scroll_marker_group()
+            != w3cos_std::style::ScrollMarkerGroup::None
+        {
+            return true;
+        }
+        if self.has_target_current() {
+            return true;
+        }
+        let mut current = Some(id);
+        while let Some(node) = current {
+            if self
+                .computed_style_for(node)
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|properties| {
+                    properties.contains_key(crate::css_style::SCROLL_TARGET_GROUP_PROPERTY)
+                })
+            {
+                return true;
+            }
+            current = self.get_node(node).parent;
+        }
+        false
     }
 
     /// Extra scrollable overflow from NG overflow columns (paint-projected,
@@ -2965,8 +3005,16 @@ impl Document {
             return;
         }
         if mode == 2 {
-            crate::verify_hit!("W3COS_CLASS_INVALIDATION");
-            self.verify_class_restyle(id, class);
+            // Verify restyles the whole subtree like the default (off)
+            // path; release builds, which drop the Debug comparison, do
+            // the same.
+            #[cfg(debug_assertions)]
+            {
+                crate::verify_hit!("W3COS_CLASS_INVALIDATION");
+                self.verify_class_restyle(id, class);
+            }
+            #[cfg(not(debug_assertions))]
+            self.mark_selector_change(id, Some(RelationalChange::Classes(tokens)));
         } else {
             self.narrow_class_restyle(id);
         }
@@ -3049,6 +3097,7 @@ impl Document {
 
     /// Verify mode: run the narrow walk, then invalidate the whole subtree as
     /// the default does and compare every node the walk kept.
+    #[cfg(debug_assertions)]
     fn verify_class_restyle(&mut self, id: NodeId, class: &str) {
         let mut subtree = Vec::new();
         self.collect_subtree(id, &mut subtree);
@@ -3586,7 +3635,7 @@ impl Document {
             }
         }
         let mut order: Vec<usize> = (0..candidates.len()).collect();
-        order.sort_by(|&a, &b| positions[a].total_cmp(&positions[b]));
+        w3cos_std::cold_sort::sort_by(&mut order, |&a, &b| positions[a].total_cmp(&positions[b]));
         let mut before = order[0];
         let mut after: Option<usize> = None;
         for &index in &order[1..] {
@@ -3634,16 +3683,7 @@ impl Document {
         self.style_revision_clock = self.style_revision_clock.wrapping_add(1);
         self.last_match_change = self.style_revision_clock;
         let revision = self.style_revision_clock;
-        thread_local! {
-            static INVALIDATE_STACK: std::cell::RefCell<Vec<NodeId>> =
-                const { std::cell::RefCell::new(Vec::new()) };
-        }
-        let mut owned = INVALIDATE_STACK.with(|slot| {
-            slot.try_borrow_mut()
-                .ok()
-                .map(|mut pending| std::mem::take(&mut *pending))
-        });
-        let pending = owned.get_or_insert_with(Vec::new);
+        let mut pending = std::mem::take(&mut self.invalidate_scratch);
         pending.clear();
         pending.push(root);
         while let Some(id) = pending.pop() {
@@ -3664,13 +3704,7 @@ impl Document {
                     .and_then(|node| crate::node::sib(node.next_sibling));
             }
         }
-        if let Some(pending) = owned {
-            INVALIDATE_STACK.with(|slot| {
-                if let Ok(mut scratch) = slot.try_borrow_mut() {
-                    *scratch = pending;
-                }
-            });
-        }
+        self.invalidate_scratch = pending;
     }
 
     // -----------------------------------------------------------------------
@@ -3890,6 +3924,10 @@ impl Document {
     pub fn to_component_subtree(&self, id: NodeId) -> w3cos_std::Component {
         VIRTUAL_WORDS_NOW.with(|now| now.set(self.marks_virtual_words()));
         let _counter_memo = CounterMemoScope::enter(self as *const Document);
+        // Memoize ancestor blooms per parent for this lowering: the tree is
+        // only read here, so each element's ancestor filter is built once
+        // instead of walking to the root for every styled node.
+        let _filter = stylesheet::StyleRecalcScope::enter(self);
         let mut lineage = Vec::new();
         let mut current = self.get_node(id).parent;
         while let Some(parent) = current {
@@ -8020,7 +8058,7 @@ impl Document {
         id: NodeId,
         pseudo_element: &str,
     ) -> Option<&'static str> {
-        if !self.get_node(id).tag.as_str().eq_ignore_ascii_case("q") {
+        if !self.get_node(id).tag.as_static().eq_ignore_ascii_case("q") {
             return None;
         }
         match pseudo_element {
@@ -10118,11 +10156,10 @@ impl Document {
             }
             style.set_logical_overrides(Some(overrides));
         }
-        let qualified_tag = node.tag.as_str();
-        let tag = qualified_tag.rsplit_once(':').map_or_else(
-            || qualified_tag.clone(),
-            |(_, local_name)| local_name.to_string(),
-        );
+        // Borrow the interned tag bytes: `Atom::as_str` allocates an owned
+        // `String`, and this runs once per lowered node.
+        let qualified_tag = node.tag.as_static();
+        let tag = local_tag_name(qualified_tag);
         // Native UA controls belong to the media host, not to its fallback
         // children. Internal paint metadata must not follow CSS inheritance.
         const VIDEO_CONTROLS: &str = "--w3cos-internal-video-controls";
@@ -10164,7 +10201,7 @@ impl Document {
             let source_pending = has_source(node)
                 || self.children_ids(id).iter().any(|child| {
                     let source = self.get_node(*child);
-                    source.tag.as_str() == "source" && has_source(source)
+                    source.tag.as_static() == "source" && has_source(source)
                 });
             style
                 .custom_properties_mut()
@@ -10217,7 +10254,7 @@ impl Document {
             }
         }
         if matches!(
-            tag.as_str(),
+            tag,
             "svg"
                 | "g"
                 | "defs"
@@ -10231,7 +10268,7 @@ impl Document {
                 | "text"
                 | "use"
         ) {
-            self.apply_svg_presentation_style(id, &tag, &mut style);
+            self.apply_svg_presentation_style(id, tag, &mut style);
         }
         if let Some(source) = style
             .custom_properties()
@@ -10268,21 +10305,19 @@ impl Document {
         // HTML §15.3.13: a fieldset's rendered legend is its first legend
         // element child.  Layout keeps it out of the content box's
         // baseline (Blink FieldsetLayoutAlgorithm), so mark it.
-        if tag.as_str() == "legend"
+        if tag == "legend"
             && let Some(parent) = node.parent
-            && local_tag_name(&self.get_node(parent).tag.as_str()) == "fieldset"
-            && self
-                .element_siblings_through(id)
-                .iter()
-                .find(|sibling| local_tag_name(&self.get_node(**sibling).tag.as_str()) == "legend")
-                == Some(&id)
+            && local_tag_name(self.get_node(parent).tag.as_static()) == "fieldset"
+            && self.element_siblings_through(id).iter().find(|sibling| {
+                local_tag_name(self.get_node(**sibling).tag.as_static()) == "legend"
+            }) == Some(&id)
         {
             style
                 .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert_shared("--w3cos-internal-rendered-legend", "1");
         }
-        if tag.as_str() == "table" {
+        if tag == "table" {
             style
                 .custom_properties_mut()
                 .get_or_insert_with(Default::default)
@@ -10308,7 +10343,7 @@ impl Document {
                 style.set_border_spacing_y(cell_spacing);
             }
         }
-        if matches!(tag.as_str(), "td" | "th") {
+        if matches!(tag, "td" | "th") {
             if let Some(row_span) = node
                 .attributes
                 .iter()
@@ -10353,7 +10388,7 @@ impl Document {
                 let mut ancestor = node.parent;
                 while let Some(ancestor_id) = ancestor {
                     let ancestor_node = self.get_node(ancestor_id);
-                    if ancestor_node.tag.as_str() == "table" {
+                    if ancestor_node.tag.as_static() == "table" {
                         if let Some(cell_padding) = ancestor_node
                             .attributes
                             .iter()
@@ -10388,12 +10423,19 @@ impl Document {
                 // nowrap inline text's intrinsic width without making it an
                 // atomic inline-block, whose baseline differs from an
                 // anonymous glyph run beside decorated inline boxes.
-                style.display = w3cos_std::style::Display::Inline;
+                if style.display != w3cos_std::style::Display::Inline {
+                    style.display = w3cos_std::style::Display::Inline;
+                }
                 // An anonymous text run paints its immediate element's
                 // decoration. This is used-style lowering, not inheritance
                 // of the non-inherited property between CSS element boxes.
                 if let Some(parent) = inherited {
-                    w3cos_std::inline_text::copy_used_decoration(&mut style, parent);
+                    // `&mut style` would unshare the style `Arc` through
+                    // `DerefMut` before the callee can check whether anything
+                    // changes; only take the mutable borrow when it does.
+                    if used_decoration_differs(&style, parent) {
+                        w3cos_std::inline_text::copy_used_decoration(style.make_mut(), parent);
+                    }
                 }
                 // Text nodes inherit computed table properties from their
                 // element parent, but those properties do not apply to the
@@ -10407,7 +10449,7 @@ impl Document {
                 }
                 let text = preserved_authored_text(text, style.white_space());
                 let mut component = w3cos_std::Component::text_shared(text.as_ref(), style);
-                component.set_source_run(format!("text:{}", id.as_u32()));
+                component.set_source_run(text_source_run_id(id.as_u32()));
                 component
             }
             NodeType::Comment | NodeType::DocumentType => {
@@ -10541,7 +10583,7 @@ impl Document {
                         .find(|child_id| {
                             let child = self.get_node(*child_id);
                             child.node_type == NodeType::Element
-                                && child.tag.as_str().eq_ignore_ascii_case("summary")
+                                && child.tag.as_static().eq_ignore_ascii_case("summary")
                         })
                         .into_iter()
                         .collect();
@@ -10623,7 +10665,7 @@ impl Document {
                     }
                 }
                 if matches!(
-                    tag.as_str(),
+                    tag,
                     "abbr"
                         | "b"
                         | "button"
@@ -10701,7 +10743,7 @@ impl Document {
                                 &[(id.as_u32(), 0, text.len())],
                             );
                         }
-                        let mut component = match tag.as_str() {
+                        let mut component = match tag {
                             "button" => w3cos_std::Component::button_shared(text, style),
                             _ => w3cos_std::Component::text_shared(text, style),
                         };
@@ -10711,7 +10753,7 @@ impl Document {
                             // belong to the one original DOM text node. Retain
                             // that identity for shaping/decoration; never join
                             // independently authored nodes under one source.
-                            component.set_source_run(format!("text:{}", child_ids[0].as_u32()));
+                            component.set_source_run(text_source_run_id(child_ids[0].as_u32()));
                         }
                         return self.attach_native_host(id, component);
                     }
@@ -10726,14 +10768,14 @@ impl Document {
                     // valid Text component invisible. Collapse a transparent
                     // one-child inline wrapper and use the innermost
                     // element's computed typography.
-                    let child_tag = child.tag.as_str();
+                    let child_tag = child.tag.as_static();
                     if child.node_type == NodeType::Element
                         // Only a transparent inline host can disappear into
                         // its child. A block paragraph still owns the line
                         // containing the span, even when its edges are zero.
                         && style.display == w3cos_std::style::Display::Inline
                         && matches!(
-                            child_tag.as_str(),
+                            child_tag,
                             "span" | "label" | "em" | "strong" | "code" | "small"
                         )
                         && principal_box_can_merge_generated_inline_text(&style)
@@ -11358,18 +11400,20 @@ impl Document {
                     // of DOM/pseudo source order: header groups precede row
                     // groups and footer groups follow them. Keep ordering
                     // stable within each group class.
-                    children.sort_by_key(|component| match component.style.display {
-                        w3cos_std::style::Display::TableCaption
-                            if !component.style.caption_side_bottom() =>
-                        {
-                            0
+                    w3cos_std::cold_sort::sort_by_key(&mut children, |component| {
+                        match component.style.display {
+                            w3cos_std::style::Display::TableCaption
+                                if !component.style.caption_side_bottom() =>
+                            {
+                                0
+                            }
+                            w3cos_std::style::Display::TableColumnGroup
+                            | w3cos_std::style::Display::TableColumn => 1,
+                            w3cos_std::style::Display::TableHeaderGroup => 2,
+                            w3cos_std::style::Display::TableFooterGroup => 4,
+                            w3cos_std::style::Display::TableCaption => 5,
+                            _ => 3,
                         }
-                        w3cos_std::style::Display::TableColumnGroup
-                        | w3cos_std::style::Display::TableColumn => 1,
-                        w3cos_std::style::Display::TableHeaderGroup => 2,
-                        w3cos_std::style::Display::TableFooterGroup => 4,
-                        w3cos_std::style::Display::TableCaption => 5,
-                        _ => 3,
                     });
                 }
                 if rendered_child_ids.is_empty()
@@ -11596,7 +11640,7 @@ impl Document {
                     && style.display == w3cos_std::style::Display::Inline
                     && principal_box_can_merge_generated_inline_text(&style)
                     && matches!(
-                        tag.as_str(),
+                        tag,
                         "abbr" | "a" | "span" | "label" | "em" | "i" | "strong" | "code" | "small"
                     )
                     && children.len() == 1
@@ -11731,7 +11775,7 @@ impl Document {
                                         w3cos_std::ComponentKind::Text { .. }
                                     ),
                                     NodeType::Element => {
-                                        child.tag.as_str().eq_ignore_ascii_case("br")
+                                        child.tag.as_static().eq_ignore_ascii_case("br")
                                             && matches!(&component.kind,
                                     w3cos_std::ComponentKind::Text { content }
                                         if content == "\u{2028}")
@@ -11750,7 +11794,7 @@ impl Document {
                     && rendered_child_ids.iter().any(|child_id| {
                         self.get_node(*child_id)
                             .tag
-                            .as_str()
+                            .as_static()
                             .eq_ignore_ascii_case("br")
                     })
                 {
@@ -11969,7 +12013,7 @@ impl Document {
 
                 if let Some(text) = &node.text_content {
                     if children.is_empty() {
-                        let component = match tag.as_str() {
+                        let component = match tag {
                             "button" => w3cos_std::Component::button_shared(text, style),
                             _ => w3cos_std::Component::text_shared(text, style),
                         };
@@ -12720,7 +12764,7 @@ impl Document {
                                     .get_or_insert_with(Default::default)
                                     .insert(
                                         "--w3cos-internal-positioned-inline-owner".into(),
-                                        format!("inline:{}", id.as_u32()),
+                                        prefixed_node_id("inline:", id.as_u32()),
                                     );
                             }
                             if child.style.float != w3cos_std::style::Float::None {
@@ -13360,10 +13404,9 @@ impl Document {
                         | w3cos_std::style::FlexDirection::RowReverse
                 );
 
-                let mut component = match tag.as_str() {
+                let mut component = match tag {
                     "iframe" | "object"
-                        if tag.as_str() == "iframe"
-                            || self.embedded_document_hosts.contains(&id) =>
+                        if tag == "iframe" || self.embedded_document_hosts.contains(&id) =>
                     {
                         // An iframe is a replaced element: its nested browsing
                         // context never participates in the host document's
@@ -13420,7 +13463,7 @@ impl Document {
                         w3cos_std::Component::boxed_shared(style, children)
                     }
                     "polyline" | "polygon" | "path" => self
-                        .svg_path_component(id, &tag, (*style).clone())
+                        .svg_path_component(id, tag, (*style).clone())
                         .unwrap_or_else(|| w3cos_std::Component::boxed_shared(style, children)),
                     "text" => {
                         let text = self.descendant_text_content(id);
@@ -13534,7 +13577,7 @@ impl Document {
                         w3cos_std::Component::button_shared(&label, style)
                     }
                     "img" | "object"
-                        if tag.as_str() == "img"
+                        if tag == "img"
                             || (node.attributes.iter().any(|(key, value)| {
                                 key.as_str() == "type"
                                     && value
@@ -13547,11 +13590,7 @@ impl Document {
                                     key.as_str() == "data" && !value.as_str().trim().is_empty()
                                 }))) =>
                     {
-                        let source_attribute = if tag.as_str() == "object" {
-                            "data"
-                        } else {
-                            "src"
-                        };
+                        let source_attribute = if tag == "object" { "data" } else { "src" };
                         let src = self
                             .image_render_sources
                             .get(&id)
@@ -13567,7 +13606,7 @@ impl Document {
                         replaced_table::lower_image_style(&mut image_style);
                         // An `img` takes its dimension attributes through the
                         // cascade (presentational hints); `object` has none.
-                        if tag.as_str() == "object"
+                        if tag == "object"
                             && matches!(image_style.width, w3cos_std::style::Dimension::Auto)
                             && let Some(width) = node
                                 .attributes
@@ -13579,7 +13618,7 @@ impl Document {
                         {
                             image_style.width = width;
                         }
-                        if tag.as_str() == "object"
+                        if tag == "object"
                             && matches!(image_style.height, w3cos_std::style::Dimension::Auto)
                             && let Some(height) = node
                                 .attributes
@@ -13594,7 +13633,7 @@ impl Document {
                         w3cos_std::Component::image_shared(src, image_style)
                     }
                     "input" | "textarea" => {
-                        if tag.as_str() == "input" {
+                        if tag == "input" {
                             let size = node
                                 .get_attribute_ns(None, "size")
                                 .and_then(|value| value.trim().parse::<u32>().ok())
@@ -13605,7 +13644,7 @@ impl Document {
                                 .get_or_insert_with(Default::default)
                                 .insert("--w3cos-internal-input-size".into(), size.to_string());
                         }
-                        if tag.as_str() == "textarea" {
+                        if tag == "textarea" {
                             // HTML §4.10.11: `cols` / `rows` are limited to
                             // numbers greater than zero with fallback (rules
                             // for parsing non-negative integers, §2.3.4.1).
@@ -13633,7 +13672,7 @@ impl Document {
                             .find(|(key, _)| key.as_str() == "type")
                             .map(|(_, value)| value.as_str())
                             .unwrap_or("text");
-                        if tag.as_str() == "input" {
+                        if tag == "input" {
                             // HTML §4.10.5: the type attribute's state; an
                             // invalid or missing value is the Text state.
                             // Layout sizes only text fields from the size
@@ -13673,7 +13712,7 @@ impl Document {
                                 .get_or_insert_with(Default::default)
                                 .insert(crate::user_agent::INPUT_TYPE_PROPERTY.into(), state);
                         }
-                        if tag.as_str() == "input" && input_type.eq_ignore_ascii_case("file") {
+                        if tag == "input" && input_type.eq_ignore_ascii_case("file") {
                             let mut component = w3cos_std::Component::boxed_shared(style, children);
                             component.on_click = w3cos_std::EventAction::NativeHost {
                                 id: id.as_u32() as u64,
@@ -13701,8 +13740,7 @@ impl Document {
                             .map(|(_, v)| v.as_str())
                             .or(node.text_content.as_deref())
                             .unwrap_or("");
-                        let secure =
-                            tag.as_str() == "input" && input_type.eq_ignore_ascii_case("password");
+                        let secure = tag == "input" && input_type.eq_ignore_ascii_case("password");
                         let mut component = if secure {
                             w3cos_std::Component::secure_text_input_shared(
                                 value,
@@ -14366,7 +14404,8 @@ impl Document {
     /// `background` strings. The first write copies the UA declaration; later
     /// identical records can reuse one immutable `Arc` until a node mutates.
     pub fn intern_shared_inline_styles(&mut self) {
-        let mut pool: HashMap<u64, Vec<Arc<CSSStyleDeclaration>>> = HashMap::new();
+        let mut pool: w3cos_std::fxhash::FxHashMap<u64, Vec<Arc<CSSStyleDeclaration>>> =
+            Default::default();
         for slot in &mut self.styles {
             let style = slot.as_ref();
             if style.inline_declarations.is_empty() || style.shadow.is_some() {
@@ -17238,6 +17277,7 @@ fn subtree_needs_bidi(component: &w3cos_std::Component) -> bool {
     false
 }
 
+#[cfg(debug_assertions)]
 thread_local! {
     static BIDI_FAST_STATS: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
@@ -17248,12 +17288,16 @@ fn reorder_bidi_for_lowering(component: &mut w3cos_std::Component) {
         reorder_explicit_bidi_inline_rows(component);
         return;
     }
+    // The verify comparison formats whole component trees (Debug), so
+    // release builds skip it and keep the fast pass.
+    #[cfg(debug_assertions)]
     let full = (mode == 2).then(|| {
         let mut full = component.clone();
         reorder_explicit_bidi_inline_rows(&mut full);
         full
     });
     reorder_bidi_rows(component, false);
+    #[cfg(debug_assertions)]
     if let Some(full) = full {
         let same = format!("{full:?}") == format!("{component:?}");
         BIDI_FAST_STATS.with(|stats| {
@@ -19625,17 +19669,23 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                 }
         )
     };
-    let children = std::mem::take(&mut component.children);
-    let mut coalesced: Vec<w3cos_std::Component> = Vec::with_capacity(children.len());
-    for mut fragment in children {
+    // Compact in place: the children buffer is reused instead of moving every
+    // surviving fragment into a freshly allocated Vec. `kept` counts the
+    // fragments already written to `children[..kept]`; every read index is
+    // >= `kept`, so a kept fragment is never overwritten before it is read.
+    let parent_style = &component.style;
+    let children = &mut component.children;
+    let mut kept = 0usize;
+    for read in 0..children.len() {
+        let fragment = &mut children[read];
         if fragment.style.display == w3cos_std::style::Display::None {
             continue;
         }
-        if empty_inline_box_has_no_area(&fragment, &component.style) {
+        if empty_inline_box_has_no_area(fragment, parent_style) {
             continue;
         }
-        if let Some(text) = plain_anonymous_inline_table_text(&fragment) {
-            fragment = text;
+        if let Some(text) = plain_anonymous_inline_table_text(fragment) {
+            *fragment = text;
         }
         loop {
             // The style comparison clones both styles, so it runs only once
@@ -19687,25 +19737,32 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                     );
                 }
             }
-            fragment = child;
+            *fragment = child;
         }
-        let merged = coalesced.last_mut().is_some_and(|previous| {
-            if [&previous.style, &fragment.style].iter().any(|style|
-                style.custom_properties().as_ref().is_some_and(|p|
-                    p.contains_key("--w3cos-internal-generated-quote"))) {
-                return false;
-            }
-            let is_inline_text = |display| {
-                matches!(
-                    display,
-                    w3cos_std::style::Display::Inline
-                        | w3cos_std::style::Display::InlineBlock
-                        | w3cos_std::style::Display::InlineFlex
-                        | w3cos_std::style::Display::InlineTable
-                )
-            };
-            let transparent_text_styles_match =
-                principal_box_can_merge_generated_inline_text(&previous.style)
+        let merged = kept > 0
+            && (read > kept - 1)
+            && 'merge: {
+                let (done, rest) = children.split_at_mut(read);
+                let previous = &mut done[kept - 1];
+                let fragment = &mut rest[0];
+                if [&previous.style, &fragment.style].iter().any(|style| {
+                    style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|p| p.contains_key("--w3cos-internal-generated-quote"))
+                }) {
+                    break 'merge false;
+                }
+                let is_inline_text = |display| {
+                    matches!(
+                        display,
+                        w3cos_std::style::Display::Inline
+                            | w3cos_std::style::Display::InlineBlock
+                            | w3cos_std::style::Display::InlineFlex
+                            | w3cos_std::style::Display::InlineTable
+                    )
+                };
+                let transparent_text_styles_match = principal_box_can_merge_generated_inline_text(&previous.style)
                     && principal_box_can_merge_generated_inline_text(&fragment.style)
                     && previous.style.position == w3cos_std::style::Position::Static
                     && fragment.style.position == w3cos_std::style::Position::Static
@@ -19720,77 +19777,106 @@ fn coalesce_passive_inline_text_children(component: &mut w3cos_std::Component) {
                             == fragment.style.custom_properties().as_ref().and_then(|p| p.get(*key))
                     })
                     && equivalent_text_paint_style(&previous.style, &fragment.style);
-            if !is_inline_text(previous.style.display)
-                || !is_inline_text(fragment.style.display)
-                || (!equivalent_text_style(&previous.style, &fragment.style)
-                    && !transparent_text_styles_match)
-                || !passive_host(&previous.on_click)
-                || !passive_host(&fragment.on_click)
-                || !(principal_box_can_merge_generated_inline_text(&previous.style)
-                    || painted_inline_text_box_can_merge(&previous.style))
-            {
-                return false;
-            }
-            let previous_run = previous.text_source_run().map(str::to_string);
-            let fragment_run = fragment.text_source_run().map(str::to_string);
-            let ComponentKind::Text {
-                content: previous_content,
-            } = &mut previous.kind
-            else {
-                return false;
+                if !is_inline_text(previous.style.display)
+                    || !is_inline_text(fragment.style.display)
+                    || (!equivalent_text_style(&previous.style, &fragment.style)
+                        && !transparent_text_styles_match)
+                    || !passive_host(&previous.on_click)
+                    || !passive_host(&fragment.on_click)
+                    || !(principal_box_can_merge_generated_inline_text(&previous.style)
+                        || painted_inline_text_box_can_merge(&previous.style))
+                {
+                    break 'merge false;
+                }
+                let previous_run = previous.text_source_run().map(str::to_string);
+                let fragment_run = fragment.text_source_run().map(str::to_string);
+                let ComponentKind::Text {
+                    content: previous_content,
+                } = &mut previous.kind
+                else {
+                    break 'merge false;
+                };
+                let ComponentKind::Text { content } = &mut fragment.kind else {
+                    break 'merge false;
+                };
+                let previous_len = previous_content.len();
+                let mut owner_ranges =
+                    w3cos_std::inline_text::cssom_owner_ranges(previous_content, &previous.style);
+                owner_ranges.extend(
+                    w3cos_std::inline_text::cssom_owner_ranges(content, &fragment.style)
+                        .into_iter()
+                        .map(|(owner, start, end)| {
+                            (owner, previous_len + start, previous_len + end)
+                        }),
+                );
+                let mut ends = Vec::new();
+                let mut previous_source = None;
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
+                    &mut ends,
+                    0,
+                    previous_content,
+                    &previous.style,
+                    previous_run.as_deref(),
+                    &mut previous_source,
+                );
+                // A bidi segment boundary is a used glyph origin even when both
+                // segments came from the same authored text node. Source identity
+                // must not erase that boundary while sharing visual text storage.
+                let bidi_level = |style: &w3cos_std::Style| {
+                    style
+                        .custom_properties()
+                        .as_ref()
+                        .and_then(|properties| {
+                            properties.get("--w3cos-internal-bidi-resolved-level")
+                        })
+                        .and_then(|value| value.parse::<u8>().ok())
+                };
+                if bidi_level(&previous.style).map(|level| level % 2)
+                    != bidi_level(&fragment.style).map(|level| level % 2)
+                {
+                    previous_source = None;
+                }
+                w3cos_std::inline_text::append_source_fragment_ends_for_run(
+                    &mut ends,
+                    previous_content.len(),
+                    content,
+                    &fragment.style,
+                    fragment_run.as_deref(),
+                    &mut previous_source,
+                );
+                previous_content.push_str(content);
+                w3cos_std::inline_text::set_fragment_ends(
+                    &mut previous.style,
+                    previous_content,
+                    &ends,
+                );
+                if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style)
+                    .is_some()
+                    || previous_run != fragment_run
+                {
+                    previous.source_run = None;
+                }
+                w3cos_std::inline_text::set_cssom_owner_ranges(
+                    &mut previous.style,
+                    previous_content,
+                    &owner_ranges,
+                );
+                // hanging-punctuation: last concerns the paragraph's final
+                // character, which now comes from this fragment.
+                previous
+                    .style
+                    .set_hanging_punctuation_last(fragment.style.hanging_punctuation_last());
+                previous.on_click = w3cos_std::EventAction::None;
+                true
             };
-            let ComponentKind::Text { content } = &mut fragment.kind else {
-                return false;
-            };
-            let previous_len = previous_content.len();
-            let mut owner_ranges = w3cos_std::inline_text::cssom_owner_ranges(
-                previous_content,
-                &previous.style,
-            );
-            owner_ranges.extend(
-                w3cos_std::inline_text::cssom_owner_ranges(content, &fragment.style)
-                    .into_iter()
-                    .map(|(owner, start, end)| {
-                        (owner, previous_len + start, previous_len + end)
-                    }),
-            );
-            let mut ends = Vec::new();
-            let mut previous_source = None;
-            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, 0, previous_content, &previous.style, previous_run.as_deref(), &mut previous_source);
-            // A bidi segment boundary is a used glyph origin even when both
-            // segments came from the same authored text node. Source identity
-            // must not erase that boundary while sharing visual text storage.
-            let bidi_level = |style: &w3cos_std::Style| style.custom_properties().as_ref()
-                .and_then(|properties| properties.get("--w3cos-internal-bidi-resolved-level"))
-                .and_then(|value| value.parse::<u8>().ok());
-            if bidi_level(&previous.style).map(|level| level % 2)
-                != bidi_level(&fragment.style).map(|level| level % 2) {
-                previous_source = None;
-            }
-            w3cos_std::inline_text::append_source_fragment_ends_for_run(&mut ends, previous_content.len(), content, &fragment.style, fragment_run.as_deref(), &mut previous_source);
-            previous_content.push_str(content);
-            w3cos_std::inline_text::set_fragment_ends(&mut previous.style, previous_content, &ends);
-            if w3cos_std::inline_text::fragment_ends(previous_content, &previous.style).is_some()
-                || previous_run != fragment_run
-            {
-                previous.source_run = None;
-            }
-            w3cos_std::inline_text::set_cssom_owner_ranges(
-                &mut previous.style,
-                previous_content,
-                &owner_ranges,
-            );
-            // hanging-punctuation: last concerns the paragraph's final
-            // character, which now comes from this fragment.
-            previous.style.set_hanging_punctuation_last(fragment.style.hanging_punctuation_last());
-            previous.on_click = w3cos_std::EventAction::None;
-            true
-        });
         if !merged {
-            coalesced.push(fragment);
+            if read != kept {
+                children.swap(read, kept);
+            }
+            kept += 1;
         }
     }
-    component.children = coalesced;
+    children.truncate(kept);
 }
 
 fn relative_border_width_px(value: &str, style: &w3cos_std::style::Style) -> Option<f32> {
@@ -20748,7 +20834,7 @@ fn anonymous_table_wrapper(
             grid_children.push(child);
         }
     }
-    grid_children.sort_by_key(|child| match child.style.display {
+    w3cos_std::cold_sort::sort_by_key(&mut grid_children, |child| match child.style.display {
         w3cos_std::style::Display::TableColumnGroup | w3cos_std::style::Display::TableColumn => 0,
         w3cos_std::style::Display::TableHeaderGroup => 1,
         w3cos_std::style::Display::TableFooterGroup => 3,
@@ -21149,6 +21235,19 @@ fn fixup_css_table_children(
                         | Display::TableColumnGroup
                 )
             };
+            // Without a table-internal child (or a replaced element that keeps
+            // its table-cell role) no whitespace is a table separator here:
+            // `tabular_container` is false, so the nearest non-whitespace
+            // sibling on either side is never a table box. Only `display: none`
+            // children are dropped, so skip the four temporary vectors.
+            if !children.iter().any(|child| {
+                is_table_internal(child.style.display)
+                    || replaced_table::separator_role(child).is_some()
+            }) {
+                let mut children = children;
+                children.retain(|child| child.style.display != Display::None);
+                return children;
+            }
             let mut fixed = Vec::with_capacity(children.len());
             let children = remove_table_separator_boxes(children, is_table_internal, false);
             let mut table_run = Vec::new();
@@ -30223,6 +30322,69 @@ mod image_component_tests {
     }
 
     #[test]
+    fn non_table_parent_fixup_only_drops_display_none_without_table_children() {
+        use w3cos_std::style::Display;
+        let text = |content: &str, display: Display| {
+            let style = w3cos_std::style::Style {
+                display,
+                ..Default::default()
+            };
+            w3cos_std::Component::text(content, style)
+        };
+        for parent_display in [
+            Display::Block,
+            Display::Inline,
+            Display::Flex,
+            Display::Grid,
+        ] {
+            let parent = w3cos_std::style::Style {
+                display: parent_display,
+                ..Default::default()
+            };
+            // Whitespace between ordinary siblings is not a table separator.
+            let children = vec![
+                text("a", Display::Inline),
+                text(" ", Display::Inline),
+                text("b", Display::Inline),
+                text("hidden", Display::None),
+                text("\n", Display::Inline),
+            ];
+            let fixed = fixup_css_table_children(&parent, children);
+            let contents = fixed
+                .iter()
+                .map(|child| match &child.kind {
+                    w3cos_std::ComponentKind::Text { content } => content.as_str(),
+                    _ => "<box>",
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(contents, ["a", " ", "b", "\n"], "{parent_display:?}");
+
+            // A table-internal child still gets the anonymous table wrapper,
+            // and whitespace beside it is still removed as a separator.
+            let cell = w3cos_std::style::Style {
+                display: Display::TableCell,
+                ..Default::default()
+            };
+            let fixed = fixup_css_table_children(
+                &parent,
+                vec![
+                    text(" ", Display::Inline),
+                    w3cos_std::Component::boxed(cell, Vec::new()),
+                    text(" ", Display::Inline),
+                ],
+            );
+            // Edge whitespace has no table box on its outer side, so it stays;
+            // the lone cell is wrapped in an anonymous table.
+            assert_eq!(fixed.len(), 3, "{parent_display:?}");
+            assert!(matches!(
+                fixed[1].style.display,
+                Display::Table | Display::InlineTable
+            ));
+            assert!(!fixed[1].children.is_empty());
+        }
+    }
+
+    #[test]
     fn preformatted_anonymous_cell_preserves_spaces_around_improper_inline_element() {
         // Reconstruct the independently retained strict table-199 content
         // oracle. This is not an alias of the significant-text-node control:
@@ -34357,6 +34519,29 @@ mod extent_cache_tests {
         assert_eq!(scroller.scroll_width(&document), 100.0);
     }
 
+    #[test]
+    fn overflow_scroll_leaves_layout_clean() {
+        stylesheet::clear_rules();
+        let mut document = Document::new();
+        let body = document.body();
+        let scroller = document.create_element("div");
+        body.append_child(&mut document, scroller);
+        let row = document.create_element("div");
+        scroller.append_child(&mut document, row);
+        document.set_layout_rect(scroller.id, DOMRect::new(0.0, 0.0, 100.0, 40.0));
+        document.set_layout_rect(row.id, DOMRect::new(0.0, 0.0, 100.0, 200.0));
+        let _ = document.take_precise_dirty();
+        let epoch = document.geometry_epoch();
+        document.set_scroll(scroller.id, None, Some(80.0));
+        assert_eq!(document.get_scroll(scroller.id), (0.0, 80.0));
+        assert!(
+            !document.has_precise_dirty(),
+            "scrolling an overflow container must not dirty layout"
+        );
+        assert_eq!(document.geometry_epoch(), epoch);
+        assert_eq!(scroller.scroll_height(&document), 200.0);
+    }
+
     fn fixed_child_scroll_width(transformed_body: bool) -> (f32, f32) {
         let mut document = Document::new();
         let body = document.body();
@@ -34389,6 +34574,51 @@ mod extent_cache_tests {
         // box is ordinary overflow of that ancestor's scrollers.
         assert_eq!(fixed_child_scroll_width(true), (1568.0, 1200.0));
     }
+}
+
+/// `format!("{prefix}{id}")` without the formatting machinery.
+fn prefixed_node_id(prefix: &str, id: u32) -> String {
+    let mut digits = [0u8; 10];
+    let mut start = digits.len();
+    let mut value = id;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    let mut out = String::with_capacity(prefix.len() + digits.len() - start);
+    out.push_str(prefix);
+    // The digits are ASCII.
+    out.push_str(std::str::from_utf8(&digits[start..]).unwrap_or(""));
+    out
+}
+
+/// Source-run marker of a lowered text node (`text:<node id>`).
+fn text_source_run_id(id: u32) -> String {
+    prefixed_node_id("text:", id)
+}
+
+/// Whether `copy_used_decoration(style, owner)` would change `style`.
+fn used_decoration_differs(
+    style: &w3cos_std::style::Style,
+    owner: &w3cos_std::style::Style,
+) -> bool {
+    const DECORATION_COLOR: &str = w3cos_std::inline_text::DECORATION_COLOR;
+    if style.text_decoration() != owner.text_decoration() {
+        return true;
+    }
+    let current = style
+        .custom_properties()
+        .as_ref()
+        .and_then(|p| p.get(DECORATION_COLOR));
+    let value = owner
+        .custom_properties()
+        .as_ref()
+        .and_then(|p| p.get(DECORATION_COLOR));
+    current != value
 }
 
 /// The local name of a possibly prefixed tag (`svg:a` → `a`).

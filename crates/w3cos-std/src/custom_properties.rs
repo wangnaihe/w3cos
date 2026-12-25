@@ -884,6 +884,7 @@ impl CustomProperties {
             .collect()
     }
 
+    #[inline]
     pub fn get(&self, property: &str) -> Option<&str> {
         if !self.may_contain(property) {
             return None;
@@ -897,6 +898,7 @@ impl CustomProperties {
             .map(|(key, value)| (&**key, &**value))
     }
 
+    #[inline]
     pub fn contains_key(&self, property: &str) -> bool {
         self.may_contain(property) && self.0.get_entry(property).is_some()
     }
@@ -1585,5 +1587,129 @@ mod tests {
         }));
         assert_eq!(rebuilt.0.fingerprint(), walked_fingerprint(&fresh));
         assert_eq!(rebuilt, fresh);
+    }
+
+    /// `get` / `contains_key` answer exactly what a scan of the entries
+    /// answers, for internal `--w3cos-internal-*` markers and ordinary
+    /// properties alike, across every mutation path (flat maps, overlays on
+    /// large shared maps, shared-edit memoization, clones, serde).
+    #[test]
+    fn lookups_match_a_scan_after_every_kind_of_mutation() {
+        const KEYS: [&str; 8] = [
+            "--w3cos-internal-vertical-align-keyword",
+            "--w3cos-internal-vertical-align-length",
+            "--w3cos-internal-inline-formatting-context",
+            "--w3cos-internal-stretch",
+            "--theme-3",
+            "--theme-150",
+            "--marker",
+            "--missing",
+        ];
+        fn check(map: &CustomProperties, model: &HashMap<String, String>) {
+            assert_eq!(map.len(), model.len());
+            assert_eq!(map.is_empty(), model.is_empty());
+            for key in KEYS.iter().copied().chain(model.keys().map(String::as_str)) {
+                let expected = model.get(key).map(String::as_str);
+                assert_eq!(map.get(key), expected, "get {key}");
+                assert_eq!(
+                    map.contains_key(key),
+                    expected.is_some(),
+                    "contains_key {key}"
+                );
+            }
+        }
+        fn model_of(map: &CustomProperties) -> HashMap<String, String> {
+            map.iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        }
+        // Empty map.
+        let mut map = CustomProperties::new();
+        let mut model = HashMap::new();
+        check(&map, &model);
+        // Ordinary custom properties only, then internal markers stamped,
+        // overwritten, removed and cleared.
+        for i in 0..6 {
+            let (k, v) = (format!("--theme-{i}"), i.to_string());
+            map.insert(k.clone(), v.clone());
+            model.insert(k, v);
+        }
+        check(&map, &model);
+        for (k, v) in [
+            ("--w3cos-internal-vertical-align-keyword", "middle"),
+            ("--w3cos-internal-vertical-align-length", "4px"),
+            ("--w3cos-internal-vertical-align-keyword", "top"),
+        ] {
+            map.insert(k.into(), v.into());
+            model.insert(k.into(), v.into());
+            check(&map, &model);
+        }
+        let snapshot = map.clone();
+        let snapshot_model = model.clone();
+        map.remove("--w3cos-internal-vertical-align-length");
+        model.remove("--w3cos-internal-vertical-align-length");
+        check(&map, &model);
+        map.retain(|key, _| !key.starts_with("--w3cos-internal-"));
+        model.retain(|key, _| !key.starts_with("--w3cos-internal-"));
+        check(&map, &model);
+        // The clone kept its own entries.
+        check(&snapshot, &snapshot_model);
+        map.extend([("--w3cos-internal-stretch".to_string(), "1".to_string())]);
+        model.insert("--w3cos-internal-stretch".into(), "1".into());
+        check(&map, &model);
+        let json = serde_json::to_string(&map).unwrap();
+        let decoded: CustomProperties = serde_json::from_str(&json).unwrap();
+        check(&decoded, &model);
+        map.clear();
+        model.clear();
+        check(&map, &model);
+        check(&snapshot, &snapshot_model);
+
+        // A large shared theme: writes overlay it, and `insert_shared` /
+        // `remove_shared` go through the shared-edit memo.
+        let theme: CustomProperties = (0..200)
+            .map(|i| (format!("--theme-{i}"), i.to_string()))
+            .collect();
+        let theme_model = model_of(&theme);
+        check(&theme, &theme_model);
+        for _ in 0..2 {
+            let mut stamped = theme.clone();
+            stamped.insert_shared("--w3cos-internal-inline-formatting-context", "1");
+            let mut stamped_model = theme_model.clone();
+            stamped_model.insert(
+                "--w3cos-internal-inline-formatting-context".into(),
+                "1".into(),
+            );
+            check(&stamped, &stamped_model);
+            stamped.insert(
+                "--w3cos-internal-vertical-align-keyword".into(),
+                "sub".into(),
+            );
+            stamped_model.insert(
+                "--w3cos-internal-vertical-align-keyword".into(),
+                "sub".into(),
+            );
+            check(&stamped, &stamped_model);
+            let merged = stamped.clone();
+            stamped.remove_shared("--w3cos-internal-inline-formatting-context");
+            stamped_model.remove("--w3cos-internal-inline-formatting-context");
+            check(&stamped, &stamped_model);
+            stamped.remove("--w3cos-internal-vertical-align-keyword");
+            stamped_model.remove("--w3cos-internal-vertical-align-keyword");
+            check(&stamped, &stamped_model);
+            check(&merged, &{
+                let mut m = stamped_model.clone();
+                m.insert(
+                    "--w3cos-internal-inline-formatting-context".into(),
+                    "1".into(),
+                );
+                m.insert(
+                    "--w3cos-internal-vertical-align-keyword".into(),
+                    "sub".into(),
+                );
+                m
+            });
+            check(&theme, &theme_model);
+        }
     }
 }
