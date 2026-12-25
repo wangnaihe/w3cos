@@ -14,6 +14,454 @@ use crate::filter::{self, CssFilter};
 use crate::layout::LayoutRect;
 use crate::text_layout;
 
+/// Pixel-exact fast path for axis-aligned solid rectangles.
+///
+/// tiny-skia's anti-aliased rectangle and path scan converters feed a scalar
+/// raster pipeline that is very slow in debug builds. For `draw_rect` with no
+/// corner radius the result only depends on per-pixel coverage and a solid
+/// source-over blend, so the coverage rules of both scan converters are
+/// reproduced here and applied directly to the premultiplied RGBA bytes.
+mod rect_fast {
+    use tiny_skia::{Mask, Pixmap};
+    use w3cos_std::color::Color;
+
+    #[inline(always)]
+    fn div255(v: u32) -> u32 {
+        (v + 255) >> 8
+    }
+
+    #[inline(always)]
+    fn fdot16(v: f32) -> i32 {
+        (v * 65536.0) as i32
+    }
+
+    #[inline(always)]
+    fn fdot8(v: i32) -> i32 {
+        (v + 0x80) >> 8
+    }
+
+    /// Supersampled (4x) sample coordinate of a path edge.
+    #[inline(always)]
+    fn sample(v: f32) -> i32 {
+        (((v * 256.0) as i32) + 32) >> 6
+    }
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Edges {
+        pub l: f32,
+        pub t: f32,
+        pub r: f32,
+        pub b: f32,
+    }
+
+    /// Blends one pixel with coverage cov (nonzero), exactly as the
+    /// per-pixel loop of the previous version did.
+    #[inline(always)]
+    fn blend_px(p: &mut [u8], mask: Option<u8>, cov: u32, src: [u32; 4], opaque: bool) {
+        let mut s = src;
+        if let Some(mv) = mask {
+            let mv = u32::from(mv);
+            if mv == 0 {
+                return;
+            }
+            if mv != 255 {
+                for c in s.iter_mut() {
+                    *c = div255(*c * mv);
+                }
+            }
+            if cov == 255 && s[3] == 255 {
+                p[..4].copy_from_slice(&[s[0] as u8, s[1] as u8, s[2] as u8, 255]);
+                return;
+            }
+            if cov != 255 {
+                for c in s.iter_mut() {
+                    *c = div255(*c * cov);
+                }
+            }
+            let inv = 255 - s[3];
+            for ch in 0..4 {
+                p[ch] = (s[ch] + div255(u32::from(p[ch]) * inv)) as u8;
+            }
+        } else if opaque {
+            if cov == 255 {
+                p[..4].copy_from_slice(&[s[0] as u8, s[1] as u8, s[2] as u8, 255]);
+                return;
+            }
+            // Opaque source without a clip is blended as Source: lerp.
+            for ch in 0..4 {
+                p[ch] = div255(u32::from(p[ch]) * (255 - cov) + s[ch] * cov) as u8;
+            }
+        } else {
+            if cov != 255 {
+                for c in s.iter_mut() {
+                    *c = div255(*c * cov);
+                }
+            }
+            let inv = 255 - s[3];
+            for ch in 0..4 {
+                p[ch] = (s[ch] + div255(u32::from(p[ch]) * inv)) as u8;
+            }
+        }
+    }
+
+    /// Blends columns xa..xb of row with one constant coverage cov.
+    #[inline(always)]
+    fn blend_span(
+        row: &mut [u8],
+        mask_row: Option<&[u8]>,
+        xa: i32,
+        xb: i32,
+        cov: u32,
+        src: [u32; 4],
+        opaque: bool,
+    ) {
+        if cov == 0 || xb <= xa {
+            return;
+        }
+        let (xa, xb) = (xa as usize, xb as usize);
+        let px = &mut row[xa * 4..xb * 4];
+        match mask_row {
+            None if opaque && cov == 255 => {
+                let c = [src[0] as u8, src[1] as u8, src[2] as u8, 255];
+                for p in px.as_chunks_mut::<4>().0 {
+                    *p = c;
+                }
+            }
+            None if opaque => {
+                let inv = 255 - cov;
+                for p in px.as_chunks_mut::<4>().0 {
+                    for ch in 0..4 {
+                        p[ch] = div255(u32::from(p[ch]) * inv + src[ch] * cov) as u8;
+                    }
+                }
+            }
+            None => {
+                let mut s = src;
+                if cov != 255 {
+                    for c in s.iter_mut() {
+                        *c = div255(*c * cov);
+                    }
+                }
+                let inv = 255 - s[3];
+                for p in px.as_chunks_mut::<4>().0 {
+                    for ch in 0..4 {
+                        p[ch] = (s[ch] + div255(u32::from(p[ch]) * inv)) as u8;
+                    }
+                }
+            }
+            Some(mask_row) => {
+                for (p, &mv) in px.as_chunks_mut::<4>().0.iter_mut().zip(&mask_row[xa..xb]) {
+                    blend_px(p, Some(mv), cov, src, opaque);
+                }
+            }
+        }
+    }
+
+    /// Blends a single (edge) column x of row with coverage cov.
+    #[inline(always)]
+    fn blend_col(
+        row: &mut [u8],
+        mask_row: Option<&[u8]>,
+        x: i32,
+        cov: u32,
+        src: [u32; 4],
+        opaque: bool,
+    ) {
+        if cov == 0 {
+            return;
+        }
+        let xu = x as usize;
+        let mv = mask_row.map(|m| m[xu]);
+        blend_px(&mut row[xu * 4..xu * 4 + 4], mv, cov, src, opaque);
+    }
+
+    fn source_color(color: Color) -> [u32; 4] {
+        let conv = |c: u8| -> u32 {
+            let cf = f32::from(c) / 255.0;
+            let af = f32::from(color.a) / 255.0;
+            let p = if color.a == 255 {
+                cf
+            } else {
+                (cf * af).clamp(0.0, 1.0)
+            };
+            (p * 255.0 + 0.5) as u32
+        };
+        [
+            conv(color.r),
+            conv(color.g),
+            conv(color.b),
+            u32::from(color.a),
+        ]
+    }
+
+    fn coords_ok(e: Edges) -> bool {
+        [e.l, e.t, e.r, e.b]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() < 8000.0)
+    }
+
+    /// Fills an axis-aligned rectangle exactly like tiny-skia's anti-aliased
+    /// `fill_rect` (`use_path == false`) or like an anti-aliased `fill_path`
+    /// of the same rectangle (`use_path == true`).
+    /// Returns `false` when the caller must fall back to tiny-skia.
+    pub(super) fn fill(
+        pixmap: &mut Pixmap,
+        e: Edges,
+        color: Color,
+        clip_mask: Option<&Mask>,
+        use_path: bool,
+    ) -> bool {
+        if !coords_ok(e) {
+            return false;
+        }
+        let w = pixmap.width() as i32;
+        let h = pixmap.height() as i32;
+        if let Some(mask) = clip_mask
+            && (mask.width() != pixmap.width() || mask.height() != pixmap.height())
+        {
+            // tiny-skia refuses mismatched masks and draws nothing.
+            return true;
+        }
+        if color.a == 0 {
+            return true;
+        }
+        let src = source_color(color);
+        let opaque = color.a == 255;
+        let stride = pixmap.width() as usize;
+        let mask_data = clip_mask.map(|m| m.data());
+        let data = pixmap.data_mut();
+
+        if use_path {
+            let (sl, sr, st, sb) = (sample(e.l), sample(e.r), sample(e.t), sample(e.b));
+            if sr <= sl || sb <= st {
+                return true;
+            }
+            let x0 = (sl >> 2).max(0);
+            let x1 = ((sr + 3) >> 2).min(w);
+            let y0 = (st >> 2).max(0);
+            let y1 = ((sb + 3) >> 2).min(h);
+            if x1 <= x0 || y1 <= y0 {
+                return true;
+            }
+            // Horizontal coverage depends only on the column: partial where a
+            // vertical edge crosses the column, full (255) in between.
+            let hcov = |x: i32| -> u32 {
+                let a0 = sl.max(4 * x);
+                let a1 = sr.min(4 * x + 4);
+                if a1 <= a0 {
+                    0
+                } else {
+                    let c = 64 * (a1 - a0) as u32;
+                    c - (c >> 8)
+                }
+            };
+            let full_x0 = if sl <= 0 { 0 } else { (sl + 3) >> 2 }.max(x0);
+            let full_x1 = (sr >> 2).min(x1);
+            let (full_x0, full_x1) = if full_x0 < full_x1 {
+                (full_x0, full_x1)
+            } else {
+                (x0, x0)
+            };
+            for y in y0..y1 {
+                let mut cy = 0u32;
+                for k in 4 * y..4 * y + 4 {
+                    if k >= st && k < sb {
+                        cy += if k & 3 == 3 { 63 } else { 64 };
+                    }
+                }
+                if cy == 0 {
+                    continue;
+                }
+                let start = y as usize * stride;
+                let mask_row = mask_data.map(|m| &m[start..start + stride]);
+                let row = &mut data[start * 4..start * 4 + stride * 4];
+                for x in x0..full_x0 {
+                    blend_col(row, mask_row, x, div255(hcov(x) * cy), src, opaque);
+                }
+                blend_span(
+                    row,
+                    mask_row,
+                    full_x0,
+                    full_x1,
+                    div255(255 * cy),
+                    src,
+                    opaque,
+                );
+                for x in full_x1.max(full_x0)..x1 {
+                    if x < full_x0 {
+                        continue;
+                    }
+                    blend_col(row, mask_row, x, div255(hcov(x) * cy), src, opaque);
+                }
+            }
+            return true;
+        }
+
+        // tiny-skia rect scan converter, clipped to the pixmap.
+        let l = e.l.max(0.0);
+        let t = e.t.max(0.0);
+        let r = e.r.min(w as f32);
+        let b = e.b.min(h as f32);
+        if !(l < r && t < b) {
+            return true;
+        }
+        let (l, t, r, b) = (
+            fdot8(fdot16(l)),
+            fdot8(fdot16(t)),
+            fdot8(fdot16(r)),
+            fdot8(fdot16(b)),
+        );
+        if l >= r || t >= b {
+            return true;
+        }
+        let top = t >> 8;
+        let one_col = (l >> 8) == ((r - 1) >> 8);
+        let xl = l >> 8;
+        let xr = r >> 8;
+        let x0 = xl.max(0);
+        let x1 = (if one_col {
+            xl + 1
+        } else {
+            xr + i32::from(r & 0xFF != 0)
+        })
+        .min(w);
+        if x1 <= x0 {
+            return true;
+        }
+        // Per-column (mid, part) coverage factors, as in the scan converter.
+        let col = |x: i32| -> (u32, u32) {
+            let (m, p) = if one_col {
+                if x == xl {
+                    ((r - l - 1) as u32, (r - l) as u32)
+                } else {
+                    (0, 0)
+                }
+            } else if x == xl && l & 0xFF != 0 {
+                ((256 - (l & 0xFF)) as u32, (256 - (l & 0xFF)) as u32)
+            } else if x == xr && r & 0xFF != 0 {
+                ((r & 0xFF) as u32, (r & 0xFF) as u32)
+            } else {
+                let inner_left = if l & 0xFF != 0 { xl + 1 } else { xl };
+                if x >= inner_left && x < xr {
+                    (255, 256)
+                } else {
+                    (0, 0)
+                }
+            };
+            (m.min(255), p.min(256))
+        };
+        // Columns are: optional partial left edge, full interior, optional
+        // partial right edge.
+        let (full_x0, full_x1) = if one_col {
+            (x0, x0)
+        } else {
+            let inner_left = if l & 0xFF != 0 { xl + 1 } else { xl };
+            let a = inner_left.max(x0);
+            let bcol = xr.min(x1);
+            if a < bcol { (a, bcol) } else { (x0, x0) }
+        };
+        let single_row = top == ((b - 1) >> 8);
+        let y_start = top.max(0);
+        let y_end = (((b - 1) >> 8) + 1).min(h);
+        for y in y_start..y_end {
+            let (row_alpha, middle) = if single_row {
+                ((b - t - 1) as u32, false)
+            } else {
+                let top_partial = t & 0xFF != 0;
+                let mid_top = if top_partial { top + 1 } else { top };
+                let bottom = b >> 8;
+                if top_partial && y == top {
+                    ((256 - (t & 0xFF)) as u32, false)
+                } else if y >= mid_top && y < bottom {
+                    (255, true)
+                } else if b & 0xFF != 0 && y == bottom {
+                    ((b & 0xFF) as u32, false)
+                } else {
+                    continue;
+                }
+            };
+            let cov_of = |x: i32| -> u32 {
+                let (m, p) = col(x);
+                if middle { m } else { (row_alpha * p) >> 8 }
+            };
+            let interior_cov = if middle { 255 } else { row_alpha };
+            let start = y as usize * stride;
+            let mask_row = mask_data.map(|m| &m[start..start + stride]);
+            let row = &mut data[start * 4..start * 4 + stride * 4];
+            for x in x0..full_x0 {
+                blend_col(row, mask_row, x, cov_of(x), src, opaque);
+            }
+            blend_span(row, mask_row, full_x0, full_x1, interior_cov, src, opaque);
+            for x in full_x1..x1 {
+                blend_col(row, mask_row, x, cov_of(x), src, opaque);
+            }
+        }
+        true
+    }
+
+    /// Writes the anti-aliased path coverage of an axis-aligned rectangle into
+    /// a freshly zeroed mask, exactly like `Mask::fill_path` of the rectangle.
+    pub(super) fn fill_mask(mask: &mut Mask, e: Edges) -> bool {
+        if !coords_ok(e) {
+            return false;
+        }
+        let w = mask.width() as i32;
+        let h = mask.height() as i32;
+        let (sl, sr, st, sb) = (sample(e.l), sample(e.r), sample(e.t), sample(e.b));
+        if sr <= sl || sb <= st {
+            return true;
+        }
+        let x0 = (sl >> 2).max(0);
+        let x1 = ((sr + 3) >> 2).min(w);
+        let y0 = (st >> 2).max(0);
+        let y1 = ((sb + 3) >> 2).min(h);
+        if x1 <= x0 || y1 <= y0 {
+            return true;
+        }
+        let hcov = |x: i32| -> u32 {
+            let a0 = sl.max(4 * x);
+            let a1 = sr.min(4 * x + 4);
+            if a1 <= a0 {
+                0
+            } else {
+                let c = 64 * (a1 - a0) as u32;
+                c - (c >> 8)
+            }
+        };
+        let full_x0 = if sl <= 0 { 0 } else { (sl + 3) >> 2 }.max(x0);
+        let full_x1 = (sr >> 2).min(x1);
+        let (full_x0, full_x1) = if full_x0 < full_x1 {
+            (full_x0, full_x1)
+        } else {
+            (x0, x0)
+        };
+        let stride = w as usize;
+        let data = mask.data_mut();
+        for y in y0..y1 {
+            let mut cy = 0u32;
+            for k in 4 * y..4 * y + 4 {
+                if k >= st && k < sb {
+                    cy += if k & 3 == 3 { 63 } else { 64 };
+                }
+            }
+            if cy == 0 {
+                continue;
+            }
+            let base = y as usize * stride;
+            for x in x0..full_x0 {
+                data[base + x as usize] = div255(hcov(x) * cy) as u8;
+            }
+            if full_x1 > full_x0 {
+                data[base + full_x0 as usize..base + full_x1 as usize].fill(div255(255 * cy) as u8);
+            }
+            for x in full_x1..x1 {
+                data[base + x as usize] = div255(hcov(x) * cy) as u8;
+            }
+        }
+        true
+    }
+}
+
 fn page_bg() -> SkColor {
     SkColor::from_rgba8(11, 18, 32, 255)
 }
@@ -1524,6 +1972,24 @@ fn render_node_layer_blur(
 fn make_clip_mask(pixmap: &Pixmap, rect: LayoutRect) -> Option<Mask> {
     let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
     let path = rounded_rect_path(rect.x, rect.y, rect.width, rect.height, 0.0)?;
+    // The radius-0 rounded rectangle is an axis-aligned rectangle; write the
+    // path scan converter's coverage directly instead of running it.
+    let bounds = path.bounds();
+    // Negative sizes invert the radius-0 corner math; keep tiny-skia there.
+    if rect.width >= 0.0
+        && rect.height >= 0.0
+        && rect_fast::fill_mask(
+            &mut mask,
+            rect_fast::Edges {
+                l: bounds.left(),
+                t: bounds.top(),
+                r: bounds.right(),
+                b: bounds.bottom(),
+            },
+        )
+    {
+        return Some(mask);
+    }
     mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
     Some(mask)
 }
@@ -1890,6 +2356,46 @@ fn draw_ime_preedit_underline(
 }
 
 fn draw_rect(
+    pixmap: &mut Pixmap,
+    r: LayoutRect,
+    color: Color,
+    radius: f32,
+    clip_mask: Option<&Mask>,
+) {
+    if let Some(sk_rect) = Rect::from_xywh(r.x, r.y, r.width, r.height) {
+        if radius > 0.0 {
+            let mut paint = Paint::default();
+            paint.set_color(SkColor::from_rgba8(color.r, color.g, color.b, color.a));
+            paint.anti_alias = true;
+            if let Some(path) = rounded_rect_path(r.x, r.y, r.width, r.height, radius) {
+                pixmap.fill_path(
+                    &path,
+                    &paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    clip_mask,
+                );
+            }
+            return;
+        }
+        // Rectangles whose left and right edges are both fractional are filled
+        // as a path (tiny-skia's rect scan converter debug-asserts on some of
+        // them); the path scan converter has different edge coverage.
+        let use_path = sk_rect.left().fract() != 0.0 && sk_rect.right().fract() != 0.0;
+        let edges = rect_fast::Edges {
+            l: sk_rect.left(),
+            t: sk_rect.top(),
+            r: sk_rect.right(),
+            b: sk_rect.bottom(),
+        };
+        if rect_fast::fill(pixmap, edges, color, clip_mask, use_path) {
+            return;
+        }
+    }
+    draw_rect_tiny_skia(pixmap, r, color, radius, clip_mask);
+}
+
+fn draw_rect_tiny_skia(
     pixmap: &mut Pixmap,
     r: LayoutRect,
     color: Color,
@@ -4208,5 +4714,414 @@ mod glyph_paint_span_tests {
             };
         }
         mask
+    }
+}
+
+#[cfg(test)]
+mod rect_fast_tests {
+    use super::*;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) as u32
+        }
+        fn f(&mut self, scale: f32) -> f32 {
+            (self.next() as f32 / (1u64 << 31) as f32) * scale
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() & 0xFF) as u8
+        }
+    }
+
+    fn background(w: u32, h: u32, rng: &mut Rng, opaque: bool) -> Pixmap {
+        let mut p = Pixmap::new(w, h).unwrap();
+        for px in p.data_mut().chunks_exact_mut(4) {
+            let a = if opaque { 255 } else { rng.byte() };
+            for c in px.iter_mut().take(3) {
+                *c = ((u32::from(rng.byte()) * u32::from(a) + 127) / 255) as u8;
+            }
+            px[3] = a;
+        }
+        p
+    }
+
+    fn clip(w: u32, h: u32, rng: &mut Rng) -> Mask {
+        let mut m = Mask::new(w, h).unwrap();
+        let rect = LayoutRect {
+            x: rng.f(w as f32 + 4.0) - 2.0,
+            y: rng.f(h as f32 + 4.0) - 2.0,
+            width: rng.f(w as f32),
+            height: rng.f(h as f32),
+        };
+        if let Some(path) = rounded_rect_path(rect.x, rect.y, rect.width, rect.height, 0.0) {
+            m.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        }
+        m
+    }
+
+    fn reference_clip_mask(pixmap: &Pixmap, rect: LayoutRect) -> Option<Mask> {
+        let mut mask = Mask::new(pixmap.width(), pixmap.height())?;
+        let path = rounded_rect_path(rect.x, rect.y, rect.width, rect.height, 0.0)?;
+        mask.fill_path(&path, FillRule::Winding, true, Transform::identity());
+        Some(mask)
+    }
+
+    fn check_rect(
+        case: &str,
+        base: &Pixmap,
+        rect: LayoutRect,
+        color: Color,
+        radius: f32,
+        mask: Option<&Mask>,
+    ) {
+        let mut fast = base.clone();
+        let mut reference = base.clone();
+        draw_rect(&mut fast, rect, color, radius, mask);
+        let ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            draw_rect_tiny_skia(&mut reference, rect, color, radius, mask);
+        }))
+        .is_ok();
+        if !ok {
+            // tiny-skia's debug-only assertion on some fractional rects; the
+            // release-mode output is checked by the release test run.
+            return;
+        }
+        assert!(
+            fast.data() == reference.data(),
+            "{case}: rect {rect:?} color {color:?} radius {radius} mask {} differs",
+            mask.is_some()
+        );
+    }
+
+    #[test]
+    fn draw_rect_fast_path_matches_tiny_skia_pixel_for_pixel() {
+        let mut rng = Rng(0x5eed_1234);
+        let (w, h) = (37u32, 29u32);
+        for i in 0..20000 {
+            let base = background(w, h, &mut rng, i % 4 == 0);
+            let (rw, rh) = match i % 7 {
+                0 => (rng.f(1.5), rng.f(1.5)),
+                1 => (rng.f(0.9), rng.f(9.0)),
+                2 => (rng.f(9.0), rng.f(0.9)),
+                3 => (rng.f(12.0).floor(), rng.f(12.0).floor()),
+                4 => (-rng.f(3.0), rng.f(3.0)),
+                5 => (0.0, rng.f(5.0)),
+                _ => (rng.f(30.0), rng.f(25.0)),
+            };
+            let mut rect = LayoutRect {
+                x: rng.f(w as f32 + 8.0) - 4.0,
+                y: rng.f(h as f32 + 8.0) - 4.0,
+                width: rw,
+                height: rh,
+            };
+            if i % 11 == 0 {
+                rect.x = rect.x.round();
+                rect.y = rect.y.round();
+                rect.width = rect.width.round();
+                rect.height = rect.height.round();
+            }
+            let color = Color::rgba(
+                rng.byte(),
+                rng.byte(),
+                rng.byte(),
+                match i % 5 {
+                    0 => 255,
+                    1 => 0,
+                    _ => rng.byte(),
+                },
+            );
+            let radius = if i % 13 == 0 { rng.f(6.0) } else { 0.0 };
+            let mask = if i % 3 == 0 {
+                Some(clip(w, h, &mut rng))
+            } else {
+                None
+            };
+            check_rect("random", &base, rect, color, radius, mask.as_ref());
+        }
+    }
+
+    #[test]
+    fn draw_rect_fast_path_matches_tiny_skia_on_edge_cases() {
+        let mut rng = Rng(99);
+        let (w, h) = (16u32, 12u32);
+        let rects = [
+            (0.0, 0.0, 16.0, 12.0),
+            (0.5, 1.0, 0.7, 3.0),
+            (0.5, 1.5, 0.7, 0.6),
+            (2.0, 2.0, 4.0, 3.0),
+            (2.3, 2.0, 4.0, 3.0),
+            (2.0, 2.4, 4.0, 3.0),
+            (2.3, 2.4, 3.2, 2.1),
+            (-3.5, -2.25, 6.0, 5.0),
+            (-3.0, 2.0, 3.0, 3.0),
+            (14.5, 10.5, 5.0, 5.0),
+            (20.0, 2.0, 3.0, 3.0),
+            (2.0, 20.0, 3.0, 3.0),
+            (3.0, 3.0, 0.0, 4.0),
+            (3.0, 3.0, 4.0, 0.0),
+            (3.0, 3.0, -2.0, 4.0),
+            (3.0, 3.0, 0.001, 4.0),
+            (3.0, 3.0, 4.0, 0.001),
+            (1.9999, 2.0001, 3.0002, 2.9998),
+            (0.0, 0.0, 1.0, 1.0),
+            (15.0, 11.0, 1.0, 1.0),
+            (-0.5, 0.0, 17.0, 12.0),
+            (4.25, 4.25, 0.5, 0.5),
+        ];
+        let colors = [
+            Color::rgba(255, 0, 0, 255),
+            Color::rgba(10, 200, 30, 128),
+            Color::rgba(0, 0, 0, 1),
+            Color::rgba(255, 255, 255, 0),
+            Color::rgba(37, 91, 143, 254),
+        ];
+        for &(x, y, rw, rh) in &rects {
+            for &color in &colors {
+                for use_mask in [false, true] {
+                    for opaque_bg in [false, true] {
+                        let base = background(w, h, &mut rng, opaque_bg);
+                        let mask = use_mask.then(|| clip(w, h, &mut rng));
+                        let rect = LayoutRect {
+                            x,
+                            y,
+                            width: rw,
+                            height: rh,
+                        };
+                        check_rect("edge", &base, rect, color, 0.0, mask.as_ref());
+                        check_rect("edge-rounded", &base, rect, color, 3.0, mask.as_ref());
+                    }
+                }
+            }
+        }
+        // Mismatched mask size: tiny-skia draws nothing.
+        let base = background(w, h, &mut rng, true);
+        let wrong = clip(w - 3, h + 2, &mut rng);
+        check_rect(
+            "mismatched-mask",
+            &base,
+            LayoutRect {
+                x: 1.5,
+                y: 1.5,
+                width: 5.0,
+                height: 5.0,
+            },
+            Color::rgba(1, 2, 3, 200),
+            0.0,
+            Some(&wrong),
+        );
+        // Large coordinates fall back to tiny-skia.
+        check_rect(
+            "large",
+            &base,
+            LayoutRect {
+                x: -20000.0,
+                y: 1.0,
+                width: 20010.5,
+                height: 3.5,
+            },
+            Color::rgba(1, 2, 3, 200),
+            0.0,
+            None,
+        );
+    }
+
+    #[test]
+    fn clip_mask_fast_path_matches_tiny_skia() {
+        let mut rng = Rng(7);
+        for i in 0..3000 {
+            let (w, h) = (1 + rng.next() % 64, 1 + rng.next() % 48);
+            let pixmap = Pixmap::new(w, h).unwrap();
+            let mut rect = LayoutRect {
+                x: rng.f(w as f32 + 8.0) - 4.0,
+                y: rng.f(h as f32 + 8.0) - 4.0,
+                width: rng.f(w as f32 + 4.0) - if i % 9 == 0 { 2.0 } else { 0.0 },
+                height: rng.f(h as f32 + 4.0) - if i % 10 == 0 { 2.0 } else { 0.0 },
+            };
+            if i % 6 == 0 {
+                rect.x = rect.x.round();
+                rect.y = rect.y.round();
+                rect.width = rect.width.round();
+                rect.height = rect.height.round();
+            }
+            let fast = make_clip_mask(&pixmap, rect);
+            let reference = reference_clip_mask(&pixmap, rect);
+            assert_eq!(fast.is_some(), reference.is_some(), "rect {rect:?}");
+            if let (Some(f), Some(r)) = (fast, reference) {
+                assert!(
+                    f.data() == r.data(),
+                    "clip mask {rect:?} on {w}x{h} differs"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod paint_microbench {
+    use super::*;
+    use std::time::Instant;
+
+    struct Rng(u64);
+    impl Rng {
+        fn f(&mut self, scale: f32) -> f32 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((self.0 >> 33) as f32 / (1u64 << 31) as f32) * scale
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct Op {
+        rect: LayoutRect,
+        color: Color,
+        radius: f32,
+        clip: Option<usize>,
+    }
+
+    /// Code-OSS-like frame: UI rects, fractional scroll offsets, clipped
+    /// scroll containers, a few rounded rects.
+    fn scene(fractional: bool) -> (Vec<Op>, Vec<LayoutRect>) {
+        let mut rng = Rng(42);
+        let snap = |v: f32| if fractional { v } else { v.round() };
+        let clips: Vec<LayoutRect> = (0..6)
+            .map(|i| LayoutRect {
+                x: snap(40.0 + i as f32 * 190.0 + rng.f(0.9)),
+                y: snap(30.0 + rng.f(20.0)),
+                width: snap(180.0 + rng.f(10.0)),
+                height: snap(700.0 + rng.f(40.0)),
+            })
+            .collect();
+        let mut ops = Vec::new();
+        // full window background and large panels
+        for i in 0..12 {
+            ops.push(Op {
+                rect: LayoutRect {
+                    x: snap(rng.f(200.0)),
+                    y: snap(i as f32 * 60.0),
+                    width: snap(1280.0 - rng.f(200.0)),
+                    height: snap(20.0 + rng.f(40.0)),
+                },
+                color: Color::rgba(30, 30, 30, 255),
+                radius: 0.0,
+                clip: None,
+            });
+        }
+        for i in 0..700 {
+            let clip = if i % 3 == 0 {
+                Some((i / 3) % clips.len())
+            } else {
+                None
+            };
+            let scroll = if clip.is_some() { rng.f(1.0) } else { 0.0 };
+            let rounded = i % 50 == 0;
+            ops.push(Op {
+                rect: LayoutRect {
+                    x: snap(rng.f(1240.0) + scroll),
+                    y: snap(rng.f(780.0) - scroll),
+                    width: snap(4.0 + rng.f(if i % 10 == 0 { 400.0 } else { 120.0 })),
+                    height: snap(2.0 + rng.f(if i % 10 == 0 { 300.0 } else { 24.0 })),
+                },
+                color: if i % 4 == 0 {
+                    Color::rgba(80, 120, 200, 90)
+                } else {
+                    Color::rgba(200, 200, 200, 255)
+                },
+                radius: if rounded { 4.0 } else { 0.0 },
+                clip,
+            });
+        }
+        (ops, clips)
+    }
+
+    fn median(mut v: Vec<f64>) -> f64 {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        v[v.len() / 2]
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_paint_frame() {
+        for fractional in [false, true] {
+            let (ops, clip_rects) = scene(fractional);
+            let mut before = Vec::new();
+            let mut after = Vec::new();
+            let mut checksum = [0u64; 2];
+            for _ in 0..5 {
+                for (which, times) in [(0, &mut before), (1, &mut after)] {
+                    let mut pixmap = Pixmap::new(1280, 800).unwrap();
+                    pixmap.fill(tiny_skia::Color::WHITE);
+                    let masks: Vec<Mask> = clip_rects
+                        .iter()
+                        .map(|&c| {
+                            if which == 0 {
+                                let mut m = Mask::new(1280, 800).unwrap();
+                                let p =
+                                    rounded_rect_path(c.x, c.y, c.width, c.height, 0.0).unwrap();
+                                m.fill_path(&p, FillRule::Winding, true, Transform::identity());
+                                m
+                            } else {
+                                make_clip_mask(&pixmap, c).unwrap()
+                            }
+                        })
+                        .collect();
+                    let start = Instant::now();
+                    for _frame in 0..20 {
+                        // clip masks are rebuilt per frame like uncached clips
+                        let masks: Vec<Mask> = if _frame == 0 {
+                            masks.iter().cloned().collect()
+                        } else {
+                            clip_rects
+                                .iter()
+                                .map(|&c| {
+                                    if which == 0 {
+                                        let mut m = Mask::new(1280, 800).unwrap();
+                                        let p = rounded_rect_path(c.x, c.y, c.width, c.height, 0.0)
+                                            .unwrap();
+                                        m.fill_path(
+                                            &p,
+                                            FillRule::Winding,
+                                            true,
+                                            Transform::identity(),
+                                        );
+                                        m
+                                    } else {
+                                        make_clip_mask(&pixmap, c).unwrap()
+                                    }
+                                })
+                                .collect()
+                        };
+                        for op in &ops {
+                            let mask = op.clip.map(|i| &masks[i]);
+                            if which == 0 {
+                                draw_rect_tiny_skia(
+                                    &mut pixmap,
+                                    op.rect,
+                                    op.color,
+                                    op.radius,
+                                    mask,
+                                );
+                            } else {
+                                draw_rect(&mut pixmap, op.rect, op.color, op.radius, mask);
+                            }
+                        }
+                    }
+                    times.push(start.elapsed().as_secs_f64() * 1000.0 / 20.0);
+                    checksum[which] = pixmap.data().iter().map(|&b| u64::from(b)).sum();
+                }
+            }
+            println!(
+                "fractional={fractional} before {:.3} ms/frame after {:.3} ms/frame checksum {:?}",
+                median(before),
+                median(after),
+                checksum
+            );
+        }
     }
 }
