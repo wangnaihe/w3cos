@@ -10218,7 +10218,227 @@ fn fragment_advances_cursor_mode() -> u8 {
     })
 }
 
+/// `W3COS_FRAGMENT_ADVANCES_CACHE` (default off; `1`/`true` on, `verify`):
+/// the per-fragment advances of a shaping group depend only on the
+/// fragment texts, the style and the registered fonts, not on the
+/// available width, so a group measured again after a class toggle or a
+/// resize reuses the advances computed the first time instead of joining,
+/// splitting into font runs and shaping the group again. Entries are kept
+/// per font-registry revision and compared exactly (fragments, whole
+/// style, crossing-cluster rule).
+fn fragment_advances_cache_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_FRAGMENT_ADVANCES_CACHE").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+struct FragmentAdvancesEntry {
+    revision: u64,
+    crossing: bool,
+    style: Style,
+    fragments: Vec<Box<str>>,
+    result: Option<Vec<f32>>,
+}
+
+#[derive(Default)]
+struct FragmentAdvancesCache {
+    entries: usize,
+    map: w3cos_std::fxhash::FxHashMap<u64, Vec<FragmentAdvancesEntry>>,
+}
+
+const FRAGMENT_ADVANCES_CACHE_MAX: usize = 16_384;
+
+thread_local! {
+    static FRAGMENT_ADVANCES_CACHE: std::cell::RefCell<FragmentAdvancesCache> =
+        std::cell::RefCell::new(FragmentAdvancesCache::default());
+}
+
+fn fragment_advances_cache_hash(fragments: &[&str], style: &Style, crossing: bool) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = w3cos_std::fxhash::FxHasher::default();
+    hasher.write_usize(fragments.len());
+    for fragment in fragments {
+        hasher.write_usize(fragment.len());
+        hasher.write(fragment.as_bytes());
+    }
+    hasher.write_u32(style.font_size.to_bits());
+    hasher.write_u8(u8::from(crossing));
+    hasher.finish()
+}
+
+fn fragment_advances_cache_lookup(
+    hash: u64,
+    fragments: &[&str],
+    style: &Style,
+    crossing: bool,
+    revision: u64,
+) -> Option<Option<Vec<f32>>> {
+    FRAGMENT_ADVANCES_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .map
+            .get(&hash)?
+            .iter()
+            .find(|entry| {
+                entry.revision == revision
+                    && entry.crossing == crossing
+                    && entry.fragments.len() == fragments.len()
+                    && entry
+                        .fragments
+                        .iter()
+                        .zip(fragments)
+                        .all(|(cached, fragment)| &**cached == *fragment)
+                    && entry.style == *style
+            })
+            .map(|entry| entry.result.clone())
+    })
+}
+
+fn fragment_advances_cache_store(
+    hash: u64,
+    fragments: &[&str],
+    style: &Style,
+    crossing: bool,
+    revision: u64,
+    result: &Option<Vec<f32>>,
+) {
+    FRAGMENT_ADVANCES_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.entries >= FRAGMENT_ADVANCES_CACHE_MAX {
+            cache.map.clear();
+            cache.entries = 0;
+        }
+        let bucket = cache.map.entry(hash).or_default();
+        // A stale-revision entry for the same group is replaced.
+        if let Some(stale) = bucket.iter_mut().find(|entry| {
+            entry.crossing == crossing
+                && entry.fragments.len() == fragments.len()
+                && entry
+                    .fragments
+                    .iter()
+                    .zip(fragments)
+                    .all(|(cached, fragment)| &**cached == *fragment)
+                && entry.style == *style
+        }) {
+            stale.revision = revision;
+            stale.result = result.clone();
+            return;
+        }
+        bucket.push(FragmentAdvancesEntry {
+            revision,
+            crossing,
+            style: style.clone(),
+            fragments: fragments
+                .iter()
+                .map(|fragment| Box::from(*fragment))
+                .collect(),
+            result: result.clone(),
+        });
+        cache.entries += 1;
+    });
+}
+
+fn fragment_advances_same(a: &Option<Vec<f32>>, b: &Option<Vec<f32>>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 fn measure_skia_fragment_advances(
+    fragments: &[&str],
+    style: &Style,
+    assign_crossing_cluster_to_start: bool,
+) -> Option<Vec<f32>> {
+    match fragment_advances_cache_mode() {
+        0 => measure_skia_fragment_advances_uncached(
+            fragments,
+            style,
+            assign_crossing_cluster_to_start,
+        ),
+        1 => {
+            let revision = crate::font_face::FontRegistry::global().revision();
+            let hash =
+                fragment_advances_cache_hash(fragments, style, assign_crossing_cluster_to_start);
+            if let Some(hit) = fragment_advances_cache_lookup(
+                hash,
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+                revision,
+            ) {
+                return hit;
+            }
+            let result = measure_skia_fragment_advances_uncached(
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+            );
+            fragment_advances_cache_store(
+                hash,
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+                revision,
+                &result,
+            );
+            result
+        }
+        _ => {
+            w3cos_dom::verify_hit!("W3COS_FRAGMENT_ADVANCES_CACHE");
+            let fresh = measure_skia_fragment_advances_uncached(
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+            );
+            let revision = crate::font_face::FontRegistry::global().revision();
+            let hash =
+                fragment_advances_cache_hash(fragments, style, assign_crossing_cluster_to_start);
+            match fragment_advances_cache_lookup(
+                hash,
+                fragments,
+                style,
+                assign_crossing_cluster_to_start,
+                revision,
+            ) {
+                Some(hit) => {
+                    if !fragment_advances_same(&hit, &fresh) {
+                        eprintln!(
+                            "[fragment-advances-cache-verify] mismatch cached={hit:?} fresh={fresh:?} fragments={fragments:?}"
+                        );
+                        fragment_advances_cache_store(
+                            hash,
+                            fragments,
+                            style,
+                            assign_crossing_cluster_to_start,
+                            revision,
+                            &fresh,
+                        );
+                    }
+                }
+                None => fragment_advances_cache_store(
+                    hash,
+                    fragments,
+                    style,
+                    assign_crossing_cluster_to_start,
+                    revision,
+                    &fresh,
+                ),
+            }
+            fresh
+        }
+    }
+}
+
+fn measure_skia_fragment_advances_uncached(
     fragments: &[&str],
     style: &Style,
     assign_crossing_cluster_to_start: bool,
