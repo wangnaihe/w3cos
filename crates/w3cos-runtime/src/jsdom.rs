@@ -9742,8 +9742,62 @@ thread_local! {
     static SCROLL_SIZES: RefCell<Vec<ScrollSizeEntry>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Blink `PaintLayerScrollableArea` keeps the scroll clamp (`max_scroll_*`)
+/// until layout, viewport, or the scrollport box changes. Keyed by
+/// `geometry_epoch` so a dirty layout cannot reuse a stale maximum.
+struct ScrollClampEntry {
+    node: u32,
+    epoch: u64,
+    max_left: f32,
+    max_top: f32,
+}
+
+thread_local! {
+    static SCROLL_CLAMPS: RefCell<Vec<ScrollClampEntry>> = const { RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn invalidate_scroll_size_cache() {
     SCROLL_SIZES.with(|cache| cache.borrow_mut().clear());
+    SCROLL_CLAMPS.with(|cache| cache.borrow_mut().clear());
+}
+
+fn cached_scroll_clamp(node: u32) -> Option<(f32, f32)> {
+    if dom::is_document_dirty() {
+        return None;
+    }
+    let epoch = dom::with_document(|document| document.geometry_epoch());
+    SCROLL_CLAMPS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|entry| entry.node == node && entry.epoch == epoch)
+            .map(|entry| (entry.max_left, entry.max_top))
+    })
+}
+
+fn store_scroll_clamp(node: u32, max_left: f32, max_top: f32) {
+    let epoch = dom::with_document(|document| document.geometry_epoch());
+    SCROLL_CLAMPS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter_mut().find(|entry| entry.node == node) {
+            *entry = ScrollClampEntry {
+                node,
+                epoch,
+                max_left,
+                max_top,
+            };
+        } else {
+            if cache.len() == 8 {
+                cache.remove(0);
+            }
+            cache.push(ScrollClampEntry {
+                node,
+                epoch,
+                max_left,
+                max_top,
+            });
+        }
+    });
 }
 
 fn forced_scroll_size(node: u32) -> (f64, f64) {
@@ -9801,10 +9855,18 @@ fn forced_scroll_size(node: u32) -> (f64, f64) {
 }
 
 fn set_element_scroll_offset(node: u32, left: Option<f32>, top: Option<f32>) {
-    let (scroll_width, scroll_height) = forced_scroll_size(node);
-    let client = forced_bounding_rect(node);
-    let max_left = (scroll_width as f32 - client.width).max(0.0);
-    let max_top = (scroll_height as f32 - client.height).max(0.0);
+    let (max_left, max_top) = if let Some(cached) = cached_scroll_clamp(node) {
+        cached
+    } else {
+        let (scroll_width, scroll_height) = forced_scroll_size(node);
+        let client = forced_bounding_rect(node);
+        let max_left = (scroll_width as f32 - client.width).max(0.0);
+        let max_top = (scroll_height as f32 - client.height).max(0.0);
+        if !dom::is_document_dirty() {
+            store_scroll_clamp(node, max_left, max_top);
+        }
+        (max_left, max_top)
+    };
     let clamp = |value: f32, maximum: f32| {
         if value.is_finite() {
             value.clamp(0.0, maximum)
@@ -34959,6 +35021,37 @@ try {
             "a scroll-only frame must reuse the previous layout"
         );
         assert_eq!(after.solved_nodes, before.solved_nodes);
+    }
+
+    #[test]
+    fn cached_scroll_top_clamp_invalidates_when_layout_dirties() {
+        setup();
+        set_viewport(500.0, 500.0);
+        invalidate_scroll_size_cache();
+        let div = create_in_body("div");
+        let style = div.get_property("style");
+        style.set_property("width", Value::string("100px"));
+        style.set_property("height", Value::string("100px"));
+        style.set_property("overflow", Value::string("auto"));
+        let child = document_value().call_method("createElement", vec![Value::string("div")]);
+        let child_style = child.get_property("style");
+        child_style.set_property("width", Value::string("100px"));
+        child_style.set_property("height", Value::string("250px"));
+        div.call_method("appendChild", vec![child.clone()]);
+
+        div.set_property("scrollTop", Value::Number(10_000.0));
+        assert_eq!(div.get_property("scrollTop").to_number(), 150.0);
+        // Clean layout: a second write reuses the cached clamp.
+        div.set_property("scrollTop", Value::Number(10_000.0));
+        assert_eq!(div.get_property("scrollTop").to_number(), 150.0);
+
+        child_style.set_property("height", Value::string("400px"));
+        div.set_property("scrollTop", Value::Number(10_000.0));
+        assert_eq!(
+            div.get_property("scrollTop").to_number(),
+            300.0,
+            "a dirty layout must drop the cached scroll clamp"
+        );
     }
 
     #[test]

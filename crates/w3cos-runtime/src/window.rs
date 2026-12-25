@@ -1702,6 +1702,9 @@ struct App {
     /// frames and rebuilt only when the component tree is walked again, so
     /// scroll and hit-testing do not re-flatten a large document.
     flat_actions: Vec<EventAction>,
+    /// Blink maps layout objects to paint/scroll nodes once. Rebuilt with
+    /// `flat_actions` and reused on every programmatic scroll frame.
+    host_indices: HashMap<u64, usize>,
     paint_artifact: PaintArtifact,
     retained_layers: RetainedLayerTree,
     #[cfg(feature = "gpu")]
@@ -1867,6 +1870,7 @@ impl App {
             scroll_ancestor: Vec::new(),
             flat_parents: Vec::new(),
             flat_actions: Vec::new(),
+            host_indices: HashMap::new(),
             paint_artifact: PaintArtifact::default(),
             retained_layers: RetainedLayerTree::default(),
             #[cfg(feature = "gpu")]
@@ -2427,6 +2431,7 @@ impl App {
         if self.dom_mode {
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
+            self.host_indices.clear();
             self.needs_layout = true;
             self.needs_tree_rebuild = true;
             self.repaint_mode = RepaintMode::Full;
@@ -2443,6 +2448,7 @@ impl App {
             let new_flat = layout::pre_flatten(&self.root);
             self.flat_actions = new_flat.iter().map(|node| node.on_click.clone()).collect();
             self.flat_parents = new_flat.iter().map(|node| node.parent).collect();
+            self.host_indices = host_indices_from_actions(&self.flat_actions);
             let visual_output_changed =
                 host_dirty && host_tree_rebuild_changes_visual_output(&old_flat, &new_flat);
             let stable_index_remap = build_stable_index_remap(&old_flat, &new_flat);
@@ -3086,11 +3092,19 @@ impl App {
             && (self.paint_artifact.nodes.is_empty()
                 || self.flat_actions.len() <= self.paint_artifact.nodes.len())
         {
+            if self.host_indices.is_empty() {
+                self.rebuild_host_indices();
+            }
             return;
         }
         let flat = layout::pre_flatten(&self.root);
         self.flat_actions = flat.iter().map(|node| node.on_click.clone()).collect();
         self.flat_parents = flat.iter().map(|node| node.parent).collect();
+        self.rebuild_host_indices();
+    }
+
+    fn rebuild_host_indices(&mut self) {
+        self.host_indices = host_indices_from_actions(&self.flat_actions);
     }
 
     fn flat_action(&self, index: usize) -> Option<&EventAction> {
@@ -3178,7 +3192,23 @@ impl App {
         {
             return;
         }
-        let paint_nodes = self.paint_artifact.nodes.clone();
+        // CPU raster walks layout boxes and live scroll offsets. Blink moves
+        // the CullRect / overflow interest rect without rebuilding every
+        // paint node when only the scroll position changed on a clean layout.
+        if !self.window_cull_rebuild_needs_display_items() {
+            refresh_retained_cull_state(
+                &mut self.paint_artifact,
+                &self.scroll_ancestor,
+                &scroller_y,
+                scroll.1,
+                self.viewport.layout_h,
+            );
+            return;
+        }
+        // GPU / Skia retained layers paint from display items, so a band
+        // move still rebuilds the artifact. Move the kept nodes instead of
+        // cloning the whole 75k list.
+        let paint_nodes = std::mem::take(&mut self.paint_artifact.nodes);
         let canvas_body_index = self.paint_artifact.body_index;
         let width = self.viewport.layout_w;
         let height = self.viewport.layout_h;
@@ -3193,6 +3223,25 @@ impl App {
         );
         self.paint_artifact.text_fragments = prev_texts;
         self.retained_layers.invalidate_recordings();
+    }
+
+    fn window_cull_rebuild_needs_display_items(&self) -> bool {
+        #[cfg(feature = "skia")]
+        if skia_backend_requested() {
+            return true;
+        }
+        #[cfg(all(feature = "gpu", feature = "cpu-render"))]
+        {
+            return self.using_gpu;
+        }
+        #[cfg(all(feature = "gpu", not(feature = "cpu-render")))]
+        {
+            return true;
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
     }
 
     fn action_at(&self, index: usize) -> &EventAction {
@@ -3447,6 +3496,7 @@ impl App {
         if let Some(flat) = walked_flat.as_ref() {
             self.flat_actions = flat.iter().map(|node| node.on_click.clone()).collect();
             self.flat_parents = flat.iter().map(|node| node.parent).collect();
+            self.host_indices = host_indices_from_actions(&self.flat_actions);
         }
         let flat: &[layout::FlatNodeInfo<'_>] = retained_flat
             .as_deref()
@@ -3482,6 +3532,7 @@ impl App {
             self.viewport = previous_viewport;
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
+            self.host_indices.clear();
             self.needs_tree_rebuild = true;
             self.needs_layout = true;
             return self.ensure_layout_pass(measurement_pass);
@@ -3515,6 +3566,12 @@ impl App {
         }
         self.clip_only_nodes = results.clip_only_nodes;
         self.scroll_ancestor = results.scroll_ancestor;
+        publish_scroll_tree_clips(
+            &self.scroll_ancestor,
+            &self.scrollable_nodes,
+            &self.clip_only_nodes,
+            flat,
+        );
         if self.flat_parents.len() != flat.len() {
             self.flat_parents = flat.iter().map(|n| n.parent).collect();
         }
@@ -3658,6 +3715,7 @@ impl App {
             self.paint_artifact = previous_artifact;
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
+            self.host_indices.clear();
             self.needs_layout = true;
             self.needs_tree_rebuild = true;
             self.ensure_layout_pass(measurement_pass + 1);
@@ -5732,19 +5790,10 @@ impl App {
         }
         self.ensure_layout();
         self.ensure_flat_index();
-        let host_indices: HashMap<u64, usize> = self
-            .flat_actions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, action)| match action {
-                EventAction::NativeHost { id, .. } => Some((*id, index)),
-                _ => None,
-            })
-            .collect();
         let mut changed = false;
         let mut virtual_window_changed = false;
         for (host_id, requested_x, requested_y) in requests {
-            let Some(index) = host_indices.get(&host_id).copied() else {
+            let Some(index) = self.host_indices.get(&host_id).copied() else {
                 continue;
             };
             let Some((_, viewport, extent)) = self
@@ -5797,6 +5846,7 @@ impl App {
                     // sees those styles, then lay out again.
                     self.root = crate::dom::to_component_tree();
                     self.flat_actions.clear();
+                    self.host_indices.clear();
                     self.needs_tree_rebuild = true;
                     crate::dom::with_document_mut(|document| {
                         let _ = document.take_dirty();
@@ -5937,25 +5987,16 @@ impl App {
             return;
         }
         self.ensure_flat_index();
-        let host_indices: HashMap<u64, usize> = self
-            .flat_actions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, action)| match action {
-                EventAction::NativeHost { id, .. } => Some((*id, index)),
-                _ => None,
-            })
-            .collect();
         let rects: HashMap<usize, LayoutRect> = self
             .layout_cache
             .iter()
             .map(|&(rect, index)| (index, rect))
             .collect();
         for anchor in anchors {
-            let Some(scroll_index) = host_indices.get(&anchor.scroll_host_id).copied() else {
+            let Some(scroll_index) = self.host_indices.get(&anchor.scroll_host_id).copied() else {
                 continue;
             };
-            let Some(anchor_index) = host_indices.get(&anchor.anchor_host_id).copied() else {
+            let Some(anchor_index) = self.host_indices.get(&anchor.anchor_host_id).copied() else {
                 continue;
             };
             let Some(anchor_rect) = rects.get(&anchor_index) else {
@@ -7999,6 +8040,114 @@ fn topmost_scroll_node_at(
     (!blocked).then(|| candidate.map(|(_, idx)| idx)).flatten()
 }
 
+fn host_indices_from_actions(actions: &[EventAction]) -> HashMap<u64, usize> {
+    actions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, action)| match action {
+            EventAction::NativeHost { id, .. } => Some((*id, index)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Per-scroller clip rects and membership, rebuilt on layout like Blink's
+/// `ScrollTree`. Scroll frames reuse the clips and only apply live offsets.
+struct ScrollTreeClips {
+    node_len: usize,
+    scrollable: Vec<(usize, LayoutRect)>,
+    clip_only: Vec<(usize, LayoutRect)>,
+    scrollable_rect: HashMap<usize, LayoutRect>,
+    clip_only_rect: HashMap<usize, LayoutRect>,
+}
+
+thread_local! {
+    static SCROLL_TREE_CLIPS: std::cell::RefCell<Option<ScrollTreeClips>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn publish_scroll_tree_clips<T: PaintNodeView>(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+    flat: &[T],
+) {
+    let scrollable_rect = scrollable
+        .iter()
+        .map(|(i, r, _)| {
+            (
+                *i,
+                flat.get(*i).map_or(*r, |node| {
+                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                }),
+            )
+        })
+        .collect();
+    let clip_only_rect = clip_only
+        .iter()
+        .map(|(i, r)| {
+            (
+                *i,
+                flat.get(*i).map_or(*r, |node| {
+                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                }),
+            )
+        })
+        .collect();
+    SCROLL_TREE_CLIPS.with(|slot| {
+        *slot.borrow_mut() = Some(ScrollTreeClips {
+            node_len: scroll_ancestor.len(),
+            scrollable: scrollable
+                .iter()
+                .map(|(index, rect, _)| (*index, *rect))
+                .collect(),
+            clip_only: clip_only.to_vec(),
+            scrollable_rect,
+            clip_only_rect,
+        });
+    });
+}
+
+fn cached_scroll_tree_clips(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+) -> Option<(HashMap<usize, LayoutRect>, HashMap<usize, LayoutRect>)> {
+    SCROLL_TREE_CLIPS.with(|slot| {
+        let cache = slot.borrow();
+        let cache = cache.as_ref()?;
+        let same_scrollable = cache.scrollable.len() == scrollable.len()
+            && cache
+                .scrollable
+                .iter()
+                .zip(scrollable)
+                .all(|(kept, now)| kept.0 == now.0 && kept.1 == now.1);
+        (cache.node_len == scroll_ancestor.len() && same_scrollable && cache.clip_only == clip_only)
+            .then(|| (cache.scrollable_rect.clone(), cache.clip_only_rect.clone()))
+    })
+}
+
+/// Move a retained artifact's CullRect / overflow interest rect to the
+/// current scroll without cloning paint nodes or rebuilding the artifact.
+pub(crate) fn refresh_retained_cull_state(
+    artifact: &mut PaintArtifact,
+    scroll_ancestor: &[Option<usize>],
+    scroller_y: &[(u32, f32)],
+    scroll_y: f32,
+    height: f32,
+) {
+    let kept = artifact.cull_band;
+    artifact.cull_band = Some(crate::paint_artifact::cull_band_for_viewport(
+        kept, scroll_y, height,
+    ));
+    let (shift_y, in_scroller, scroller_y) =
+        crate::paint_artifact::overflow_cull_state(scroll_ancestor, scroller_y);
+    artifact.cull_shift_y = shift_y;
+    artifact.cull_in_scroller = in_scroller;
+    artifact.cull_scroller_y = scroller_y;
+    artifact.viewport_scroll.1 = scroll_y;
+}
+
 fn direct_scroll_chain_parent(
     idx: usize,
     scroll_ancestor: &[Option<usize>],
@@ -8024,6 +8173,30 @@ pub(crate) fn build_headless_scroll_info(
     viewport_w: f32,
     viewport_h: f32,
 ) -> Vec<Option<(f32, f32, LayoutRect)>> {
+    build_headless_scroll_info_with_prepaint(
+        scroll_ancestor,
+        scrollable,
+        clip_only,
+        offsets,
+        layouts,
+        flat,
+        None,
+        viewport_w,
+        viewport_h,
+    )
+}
+
+pub(crate) fn build_headless_scroll_info_with_prepaint<T: PaintNodeView>(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+    offsets: &HashMap<usize, (f32, f32)>,
+    layouts: &[(LayoutRect, usize)],
+    flat: &[T],
+    retained_prepaint: Option<(&[Option<usize>], &[Option<LayoutRect>])>,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Vec<Option<(f32, f32, LayoutRect)>> {
     build_scroll_info_fast(
         scroll_ancestor,
         scrollable,
@@ -8032,7 +8205,7 @@ pub(crate) fn build_headless_scroll_info(
         &HashMap::new(),
         layouts,
         flat,
-        None,
+        retained_prepaint,
         viewport_w,
         viewport_h,
     )
@@ -8090,29 +8263,39 @@ fn build_scroll_info_fast<T: PaintNodeView>(
 
     // Layout retains border boxes for hit testing and scroll extent. The
     // compositor's visual overflow clip, like PaintArtifact's clip node, is
-    // the padding box (CSS 2.1 11.1.1).
-    let scrollable_rect: HashMap<usize, LayoutRect> = scrollable
-        .iter()
-        .map(|(i, r, _)| {
-            (
-                *i,
-                flat.get(*i).map_or(*r, |node| {
-                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
-                }),
-            )
-        })
-        .collect();
-    let clip_only_rect: HashMap<usize, LayoutRect> = clip_only
-        .iter()
-        .map(|(i, r)| {
-            (
-                *i,
-                flat.get(*i).map_or(*r, |node| {
-                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
-                }),
-            )
-        })
-        .collect();
+    // the padding box (CSS 2.1 11.1.1). Reuse the layout-time ScrollTree
+    // clips when the scrollers have not changed.
+    let (scrollable_rect, clip_only_rect) =
+        if let Some(cached) = cached_scroll_tree_clips(scroll_ancestor, scrollable, clip_only) {
+            cached
+        } else {
+            publish_scroll_tree_clips(scroll_ancestor, scrollable, clip_only, flat);
+            cached_scroll_tree_clips(scroll_ancestor, scrollable, clip_only).unwrap_or_else(|| {
+                let scrollable_rect = scrollable
+                    .iter()
+                    .map(|(i, r, _)| {
+                        (
+                            *i,
+                            flat.get(*i).map_or(*r, |node| {
+                                crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                            }),
+                        )
+                    })
+                    .collect();
+                let clip_only_rect = clip_only
+                    .iter()
+                    .map(|(i, r)| {
+                        (
+                            *i,
+                            flat.get(*i).map_or(*r, |node| {
+                                crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                            }),
+                        )
+                    })
+                    .collect();
+                (scrollable_rect, clip_only_rect)
+            })
+        };
     let shared = scroll_info_shared_mode();
     // The shared path without retained PrePaint data finds a box's sticky
     // owner by walking up from it, only for boxes under a scroll or clip
@@ -12806,5 +12989,71 @@ mod uitest_target_tests {
     fn cursor_moved_layout_waits_for_first_painted_frame() {
         assert!(!cursor_moved_needs_layout(false));
         assert!(cursor_moved_needs_layout(true));
+    }
+
+    #[test]
+    fn cached_host_indices_rebuild_when_flat_actions_change() {
+        let first = [
+            EventAction::None,
+            EventAction::NativeHost {
+                id: 11,
+                click: false,
+                scroll: true,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+            EventAction::NativeHost {
+                id: 22,
+                click: false,
+                scroll: false,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+        ];
+        let cached = host_indices_from_actions(&first);
+        assert_eq!(cached.get(&11), Some(&1));
+        assert_eq!(cached.get(&22), Some(&2));
+
+        let rebuilt = [
+            EventAction::NativeHost {
+                id: 22,
+                click: false,
+                scroll: false,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+            EventAction::None,
+            EventAction::NativeHost {
+                id: 11,
+                click: false,
+                scroll: true,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+        ];
+        let next = host_indices_from_actions(&rebuilt);
+        assert_ne!(
+            cached, next,
+            "a flat-tree rebuild must drop stale host indices"
+        );
+        assert_eq!(next.get(&22), Some(&0));
+        assert_eq!(next.get(&11), Some(&2));
+        assert_eq!(next.get(&33), None);
     }
 }
