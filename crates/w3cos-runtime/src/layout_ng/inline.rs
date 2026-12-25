@@ -4081,8 +4081,27 @@ fn layout_lines(
             is_atomic_inline(flat, fragment.index) || holds_atomic(flat, &fragment.children)
         })
     }
+    let holds = if key.is_some() {
+        match holds_atomic_fast_mode() {
+            0 => holds_atomic(flat, &result.children),
+            1 => HOLDS_ATOMIC_LAST.with(std::cell::Cell::get),
+            _ => {
+                let walked = holds_atomic(flat, &result.children);
+                let fast = HOLDS_ATOMIC_LAST.with(std::cell::Cell::get);
+                w3cos_dom::verify_hit!("W3COS_HOLDS_ATOMIC_FAST");
+                if walked != fast {
+                    eprintln!(
+                        "[holds-atomic-fast-verify] mismatch index {index} walked {walked} fast {fast}"
+                    );
+                }
+                walked
+            }
+        }
+    } else {
+        true
+    };
     if let Some(key) = key
-        && !holds_atomic(flat, &result.children)
+        && !holds
     {
         let pass0_fp = if retain != 0 && !active && floats.is_none() {
             lowered_lines_key(flat, index, space, key.2)
@@ -4510,12 +4529,69 @@ fn line_vec_reuse_mode() -> u8 {
     })
 }
 
+/// `W3COS_HOLDS_ATOMIC_FAST` (default off; `1`/`true` on, `verify`): whether
+/// an IFC's line layout holds an atomic inline is recorded while its
+/// fragments are emitted, instead of `layout_lines` walking every emitted
+/// fragment (and its descendants) afterwards to decide whether the result
+/// may enter `LINES`.  The emitted fragments are flat apart from the atomic
+/// inlines' own fragments, whose index is the atomic inline, so the recorded
+/// flag equals the walk's answer.
+fn holds_atomic_fast_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_HOLDS_ATOMIC_FAST").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+thread_local! {
+    /// One entry per active `layout_lines_uncached` call that records the
+    /// flag (nested calls, e.g. an IFC inside an atomic inline, push their
+    /// own entry); the finished call's flag.
+    static HOLDS_ATOMIC_STACK: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HOLDS_ATOMIC_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Pushes this call's flag on creation and moves it to `HOLDS_ATOMIC_LAST`
+/// when the call returns (on every path).
+struct HoldsAtomicFrame;
+
+impl HoldsAtomicFrame {
+    fn enter(track: bool) -> Option<Self> {
+        track.then(|| {
+            HOLDS_ATOMIC_STACK.with(|stack| stack.borrow_mut().push(false));
+            Self
+        })
+    }
+}
+
+impl Drop for HoldsAtomicFrame {
+    fn drop(&mut self) {
+        let seen = HOLDS_ATOMIC_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or(false));
+        HOLDS_ATOMIC_LAST.with(|last| last.set(seen));
+    }
+}
+
+#[inline(always)]
+fn holds_atomic_mark() {
+    HOLDS_ATOMIC_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            *top = true;
+        }
+    });
+}
+
 fn layout_lines_uncached(
     flat: &[FlatNodeInfo],
     index: usize,
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<InlineResult> {
+    let _holds_atomic_frame = HoldsAtomicFrame::enter(holds_atomic_fast_mode() != 0);
+    let holds_atomic_track = _holds_atomic_frame.is_some();
     // `W3COS_TEXT_RUNS`: the last text item and its run-shared values, and
     // the last single-item shaping run with its run's measure key.
     let runs = super::text_runs::mode();
@@ -5847,6 +5923,9 @@ fn layout_lines_uncached(
             // enclosing boxes stay on the unshifted one).
             let baseline = baseline + item.shift;
             if let Some((fragment, margin_start, margin_top)) = item.atomic.as_deref() {
+                if holds_atomic_track {
+                    holds_atomic_mark();
+                }
                 out.push((
                     offset + x + item.box_start + margin_start,
                     baseline - item.ascent + margin_top,
@@ -5915,6 +5994,9 @@ fn layout_lines_uncached(
         top += line.ascent + line.descent;
     }
     for k in dropped {
+        if holds_atomic_track && items[k].atomic.is_some() {
+            holds_atomic_mark();
+        }
         let index = items[k].index;
         if out.iter().all(|(_, _, f)| f.index != index) {
             out.push((
