@@ -4529,7 +4529,7 @@ fn line_vec_reuse_mode() -> u8 {
     })
 }
 
-/// `W3COS_HOLDS_ATOMIC_FAST` (default off; `1`/`true` on, `verify`): whether
+/// `W3COS_HOLDS_ATOMIC_FAST` (default on; `0`/`false` off, `verify`): whether
 /// an IFC's line layout holds an atomic inline is recorded while its
 /// fragments are emitted, instead of `layout_lines` walking every emitted
 /// fragment (and its descendants) afterwards to decide whether the result
@@ -4540,9 +4540,9 @@ fn holds_atomic_fast_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_HOLDS_ATOMIC_FAST").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
