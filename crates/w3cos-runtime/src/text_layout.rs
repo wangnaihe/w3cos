@@ -1824,6 +1824,29 @@ pub fn measure_text_width_font(text: &str, font_size: f32, font: &fontdue::Font)
     // Borrow the ASCII advance cache once per string instead of once per char.
     ASCII_ADVANCE.with(|slot| {
         let mut cache = slot.borrow_mut();
+        let bytes = text.as_bytes();
+        if bytes.iter().all(u8::is_ascii) {
+            // ASCII has no non-rendering format characters and no
+            // `font_glyph_character` remapping. The font and size are fixed
+            // for the string, so resolve the cache key once.
+            let key = GlyphMetricKey::new(font, font_size);
+            if cache.0 == Some(key) {
+                let mut sum = 0.0f32;
+                let mut complete = true;
+                for &byte in bytes {
+                    let advance = cache.1[byte as usize];
+                    if advance > 0.0 {
+                        sum += advance;
+                    } else {
+                        complete = false;
+                        break;
+                    }
+                }
+                if complete {
+                    return sum;
+                }
+            }
+        }
         text.chars()
             .map(|ch| char_advance_cached(ch, font_size, font, &mut cache))
             .sum()
