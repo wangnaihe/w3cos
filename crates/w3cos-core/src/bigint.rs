@@ -2,13 +2,21 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 
 use num_bigint::BigInt;
 use num_traits::{ToPrimitive, Zero};
 
 use crate::Value;
 
-const VALUE: &str = "__w3cos_bigint_value";
+pub(crate) const VALUE: &str = "__w3cos_bigint_value";
+
+static ANY_BIGINT_CREATED: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn note_bigint_created() {
+    ANY_BIGINT_CREATED.store(true, AtomicOrdering::Relaxed);
+}
 
 fn error(name: &str, message: &str) -> Value {
     Value::object(HashMap::from([
@@ -48,20 +56,56 @@ pub fn parse(input: &str) -> Value {
     })
 }
 
+#[inline]
 pub fn get(value: &Value) -> Option<BigInt> {
+    if !ANY_BIGINT_CREATED.load(AtomicOrdering::Relaxed) {
+        return None;
+    }
+    get_slow(value)
+}
+
+#[cold]
+#[inline(never)]
+fn get_slow(value: &Value) -> Option<BigInt> {
     let Some(object) = value.as_object() else {
         return None;
     };
-    // `from_bigint` stores the encoded text as an *own* property, so look at
-    // the object's own properties only. `get` runs on every `===`, SameValueZero
-    // and primitive conversion of an object; `get_direct` would walk the whole
-    // prototype chain (and check accessors) on each of those misses.
-    let encoded = object.borrow().properties.get(VALUE).cloned()?;
+    let borrowed = object.borrow();
+    if !borrowed.has_bigint_value() {
+        return None;
+    }
+    let encoded = borrowed.properties.get(VALUE).cloned()?;
+    drop(borrowed);
     if encoded.is_undefined() {
         None
     } else {
         parse_text(&encoded.to_js_string())
     }
+}
+
+#[inline]
+pub fn is_bigint(value: &Value) -> bool {
+    if !ANY_BIGINT_CREATED.load(AtomicOrdering::Relaxed) {
+        return false;
+    }
+    is_bigint_slow(value)
+}
+
+#[cold]
+#[inline(never)]
+fn is_bigint_slow(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    let borrowed = object.borrow();
+    if !borrowed.has_bigint_value() {
+        return false;
+    }
+    let Some(encoded) = borrowed.properties.get(VALUE).cloned() else {
+        return false;
+    };
+    drop(borrowed);
+    !encoded.is_undefined() && parse_text(&encoded.to_js_string()).is_some()
 }
 
 fn from_bigint(value: BigInt) -> Value {
@@ -310,5 +354,53 @@ mod tests {
             .downcast_ref::<crate::PanicValue>()
             .expect("BigInt uses the JavaScript exception channel");
         assert_eq!(error.0.get_property("name").to_js_string(), "TypeError");
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn ordinary_objects_do_not_set_bigint_aux_flag() {
+        let obj = Value::object(HashMap::from([("x".into(), Value::Number(1.0))]));
+        assert!(!obj.as_object().unwrap().borrow().has_bigint_value());
+        assert!(get(&obj).is_none());
+        assert!(!is_bigint(&obj));
+        assert!(obj.is_object());
+    }
+
+    #[test]
+    fn bigint_aux_flag_tracks_create_set_delete_and_clone() {
+        let bi = parse("123456789012345678901234567890");
+        assert!(bi.as_object().unwrap().borrow().has_bigint_value());
+        assert!(is_bigint(&bi));
+        assert!(!bi.is_object());
+        assert_eq!(bi.type_of(), "bigint");
+
+        let copied = Value::object(HashMap::new());
+        assert!(
+            copied
+                .as_object()
+                .unwrap()
+                .borrow_mut()
+                .copy_properties_from(&bi.as_object().unwrap().borrow())
+        );
+        assert!(copied.as_object().unwrap().borrow().has_bigint_value());
+        assert_eq!(get(&copied), get(&bi));
+
+        let plain = Value::object(HashMap::new());
+        plain
+            .as_object()
+            .unwrap()
+            .borrow_mut()
+            .set_direct(VALUE, Value::from("42"));
+        assert!(plain.as_object().unwrap().borrow().has_bigint_value());
+        assert_eq!(get(&plain), Some(BigInt::from(42)));
+
+        plain.as_object().unwrap().borrow_mut().delete(VALUE);
+        assert!(!plain.as_object().unwrap().borrow().has_bigint_value());
+        assert!(get(&plain).is_none());
+        assert!(plain.is_object());
     }
 }

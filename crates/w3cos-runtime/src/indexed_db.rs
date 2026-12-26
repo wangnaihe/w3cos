@@ -1067,7 +1067,7 @@ impl ObjectStore {
                     }
                 }
             }
-            entries.sort_by(|left, right| {
+            w3cos_std::cold_sort::sort_by(&mut entries, |left, right| {
                 left.0.cmp(&right.0).then_with(|| {
                     canonicalize_key(&left.2)
                         .unwrap_or_default()

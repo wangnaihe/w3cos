@@ -8,7 +8,7 @@ use w3cos_std::style::{Display, Float, Position, TextDirection};
 use w3cos_std::{ComponentKind, Style};
 
 fn property<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style.custom_properties.as_ref()?.get(key)
+    style.custom_properties().as_ref()?.get(key)
 }
 
 pub(crate) fn inside_kind(style: &Style) -> Option<&str> {
@@ -68,7 +68,7 @@ fn in_flow_descendant(flat: &[FlatNodeInfo<'_>], mut index: usize, owner: usize)
 
 fn flow_translation(
     flat: &[FlatNodeInfo<'_>],
-    positions: &Positions,
+    positions: &Positions<'_>,
     layouts: &[(LayoutRect, usize)],
     mut index: usize,
     context: usize,
@@ -80,11 +80,11 @@ fn flow_translation(
         let Some(parent) = flat[index].parent else {
             break;
         };
-        if let Some(position) = positions.get(&parent) {
+        if let Some(position) = positions.get(parent) {
             let offset = relative_flow_offset(
                 flat[index].style,
                 flat[parent].style,
-                layouts[*position].0,
+                layouts[position].0,
                 viewport_w,
                 viewport_h,
             );
@@ -97,24 +97,21 @@ fn flow_translation(
 }
 
 /// Flat index -> position in `layouts` (a dense table: every flushed box
-/// has at most one layout entry).
-struct Positions(Vec<usize>);
+/// has at most one layout entry), built here or handed in by the flush.
+struct Positions<'a>(std::borrow::Cow<'a, [u32]>);
 
-impl Positions {
+impl Positions<'_> {
     fn new(layouts: &[(LayoutRect, usize)], len: usize) -> Self {
-        let mut table = vec![usize::MAX; len];
-        for (position, (_, index)) in layouts.iter().enumerate() {
-            if let Some(slot) = table.get_mut(*index) {
-                *slot = position;
-            }
-        }
-        Self(table)
+        Self(std::borrow::Cow::Owned(crate::layout::layout_slots(
+            layouts, len,
+        )))
     }
 
-    fn get(&self, index: &usize) -> Option<&usize> {
+    fn get(&self, index: usize) -> Option<usize> {
         self.0
-            .get(*index)
-            .filter(|position| **position != usize::MAX)
+            .get(index)
+            .filter(|position| **position != u32::MAX)
+            .map(|position| *position as usize)
     }
 }
 
@@ -145,7 +142,15 @@ pub(crate) fn project(
         }
     }
     place(
-        layouts, flat, viewport_w, viewport_h, &markers, &contexts, &floats,
+        layouts,
+        flat,
+        viewport_w,
+        viewport_h,
+        &markers,
+        &contexts,
+        &floats,
+        None,
+        |index| property(flat[index].style, "--w3cos-internal-list-item").is_some(),
     );
 }
 
@@ -163,12 +168,17 @@ fn place(
     markers: &[(usize, &str)],
     contexts: &[usize],
     float_boxes: &[usize],
+    slots: Option<&[u32]>,
+    list_item: impl Fn(usize) -> bool,
 ) {
-    let positions = Positions::new(layouts, flat.len());
+    let positions = match slots {
+        Some(slots) => Positions(std::borrow::Cow::Borrowed(slots)),
+        None => Positions::new(layouts, flat.len()),
+    };
     let mut floats = Vec::new();
     for &index in float_boxes {
         let node = &flat[index];
-        let (Some(parent), Some(position)) = (node.parent, positions.get(&index)) else {
+        let (Some(parent), Some(position)) = (node.parent, positions.get(index)) else {
             continue;
         };
         let mut containing = parent;
@@ -179,11 +189,11 @@ fn place(
             containing = ancestor;
         }
         let basis = positions
-            .get(&containing)
-            .map_or(viewport_w, |position| layouts[*position].0.width);
+            .get(containing)
+            .map_or(viewport_w, |position| layouts[position].0.width);
         let spacing =
             |value| resolve_spacing_for_layout(value, basis, node.style, viewport_w, viewport_h);
-        let rect = layouts[*position].0;
+        let rect = layouts[position].0;
         let margin = node.style.margin;
         let ml = spacing(margin.left);
         let mr = spacing(margin.right);
@@ -214,12 +224,12 @@ fn place(
     }
     for &(index, kind) in markers {
         let marker = &flat[index];
-        let Some(&position) = positions.get(&index) else {
+        let Some(position) = positions.get(index) else {
             continue;
         };
         let mut owner = marker.parent;
         while let Some(parent) = owner {
-            if property(flat[parent].style, "--w3cos-internal-list-item").is_some() {
+            if list_item(parent) {
                 break;
             }
             owner = flat[parent].parent;
@@ -227,7 +237,7 @@ fn place(
         let Some(owner) = owner else {
             continue;
         };
-        let Some(&owner_position) = positions.get(&owner) else {
+        let Some(owner_position) = positions.get(owner) else {
             continue;
         };
         let item = &flat[owner];
@@ -243,8 +253,8 @@ fn place(
             })
             .find_map(|child| {
                 positions
-                    .get(&child)
-                    .map(|position| (child, layouts[*position].0))
+                    .get(child)
+                    .map(|position| (child, layouts[position].0))
             });
         let baseline = first_text
             .map(|(child, rect)| {
@@ -257,8 +267,8 @@ fn place(
                     + item.style.padding_lengths().top
                     + item
                         .style
-                        .border_top_width
-                        .unwrap_or(item.style.border_width)
+                        .border_top_width()
+                        .unwrap_or(item.style.border_width())
                     + (item.style.font_size * item.style.line_height
                         - inline_font_height(item.style))
                         * 0.5
@@ -301,7 +311,7 @@ fn place(
             let offset = ascent * 2 / 3;
             let width = ((offset + 1) / 2) as f32;
             let top = (baseline - ascent as f32).round() + (3 * (ascent - offset) / 2) as f32;
-            let x = match item.style.direction {
+            let x = match item.style.direction() {
                 TextDirection::Ltr => start - offset as f32 - 7.0,
                 TextDirection::Rtl => end + offset as f32 + 7.0 - width,
             }
@@ -316,7 +326,7 @@ fn place(
                 height: width + stroke * 2.0,
             };
         } else if matches!(kind, "decimal" | "string") {
-            used.x = if item.style.direction == TextDirection::Ltr {
+            used.x = if item.style.direction() == TextDirection::Ltr {
                 start - used.width
             } else {
                 end
@@ -326,7 +336,7 @@ fn place(
             // Blink ListMarker::InlineMarginsForOutside gives images a 7px
             // inline-end gap. Replaced image content exports its bottom edge
             // as the baseline instead of a text ascent.
-            used.x = if item.style.direction == TextDirection::Ltr {
+            used.x = if item.style.direction() == TextDirection::Ltr {
                 start - used.width - 7.0
             } else {
                 end + 7.0
@@ -353,6 +363,11 @@ struct RetainedMarkers {
     markers: Vec<(usize, &'static str)>,
     contexts: Vec<usize>,
     floats: Vec<usize>,
+    /// (DOM id, box) for every box whose `host` or `owner` is that id,
+    /// sorted: built on the second refresh (one refresh is not worth a
+    /// sort); empty means scan every box.
+    by_id: Vec<(u32, u32)>,
+    refreshes: u32,
 }
 
 thread_local! {
@@ -447,6 +462,8 @@ fn retain_markers(flat: &[FlatNodeInfo<'_>], key: (u64, u64)) -> RetainedMarkers
         markers,
         contexts,
         floats,
+        by_id: Vec::new(),
+        refreshes: 0,
     }
 }
 
@@ -454,7 +471,7 @@ fn retain_markers(flat: &[FlatNodeInfo<'_>], key: (u64, u64)) -> RetainedMarkers
 /// lowering produced below them); `None` when a role changed.
 fn refresh_markers(
     flat: &[FlatNodeInfo<'_>],
-    retained: RetainedMarkers,
+    mut retained: RetainedMarkers,
     ids: &[u32],
 ) -> Option<RetainedMarkers> {
     if ids.is_empty() {
@@ -463,8 +480,12 @@ fn refresh_markers(
     if ids.len() > 8 {
         return None;
     }
+    if retained.by_id.is_empty() && retained.refreshes > 0 {
+        retained.by_id = ids_index(&retained.host, &retained.owner);
+    }
+    retained.refreshes = retained.refreshes.saturating_add(1);
     let mut dirty = Vec::new();
-    for index in 0..flat.len() {
+    let visit = |index: usize, dirty: &mut Vec<usize>| {
         if retained.owner[index].is_some_and(|id| ids.contains(&id)) {
             dirty.push(index);
         }
@@ -481,6 +502,37 @@ fn refresh_markers(
                 }
             }
         }
+    };
+    if retained.by_id.is_empty() {
+        for index in 0..flat.len() {
+            visit(index, &mut dirty);
+        }
+    } else {
+        // Only boxes whose host or owner is restyled add anything to the
+        // scan; visit them in its order.
+        let mut boxes = Vec::new();
+        for &id in ids {
+            let start = retained.by_id.partition_point(|&(key, _)| key < id);
+            boxes.extend(
+                retained.by_id[start..]
+                    .iter()
+                    .take_while(|&&(key, _)| key == id)
+                    .map(|&(_, index)| index as usize),
+            );
+        }
+        boxes.sort_unstable();
+        boxes.dedup();
+        for index in boxes {
+            visit(index, &mut dirty);
+        }
+        #[cfg(debug_assertions)]
+        {
+            let mut scan = Vec::new();
+            for index in 0..flat.len() {
+                visit(index, &mut scan);
+            }
+            debug_assert_eq!(dirty, scan);
+        }
     }
     for index in dirty {
         let node = &flat[index];
@@ -491,11 +543,31 @@ fn refresh_markers(
     Some(retained)
 }
 
+/// `RetainedMarkers::by_id` for these per-box ids.
+fn ids_index(host: &[Option<u32>], owner: &[Option<u32>]) -> Vec<(u32, u32)> {
+    let mut by_id = Vec::with_capacity(host.len());
+    for (index, (host, owner)) in host.iter().zip(owner).enumerate() {
+        let index = index as u32;
+        if let Some(id) = *host {
+            by_id.push((id, index));
+        }
+        if let Some(id) = *owner
+            && *owner != *host
+        {
+            by_id.push((id, index));
+        }
+    }
+    by_id.sort_unstable();
+    by_id
+}
+
 /// [`project`] for the LayoutNG flush, reusing the retained marker roles on
-/// a patch flush in box-tree mode.
+/// a patch flush in box-tree mode. `slots` is `layouts`' dense flat index ->
+/// position table ([`crate::layout::layout_slots`]).
 pub(crate) fn project_retained(
     layouts: &mut [(LayoutRect, usize)],
     flat: &[FlatNodeInfo<'_>],
+    slots: &[u32],
     viewport_w: f32,
     viewport_h: f32,
 ) {
@@ -517,6 +589,8 @@ pub(crate) fn project_retained(
             &retained.markers,
             &retained.contexts,
             &retained.floats,
+            Some(slots),
+            |index| retained.roles[index] & 1 << 3 != 0,
         );
     }
     RETAINED.with(|slot| *slot.borrow_mut() = Some(retained));
@@ -529,18 +603,19 @@ mod tests {
 
     #[test]
     fn outside_string_marker_uses_text_advance_and_first_line_baseline() {
-        let item = Style {
-            display: Display::Block,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        let item = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-list-item".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let mut marker = item.clone();
         marker.display = Display::Inline;
         marker.position = Position::Absolute;
-        marker.custom_properties.as_mut().unwrap().insert(
+        marker.custom_properties_mut().as_mut().unwrap().insert(
             "--w3cos-internal-outside-list-marker".into(),
             "string".into(),
         );
@@ -548,13 +623,11 @@ mod tests {
             item.clone(),
             vec![
                 w3cos_std::Component::text("•", marker),
-                w3cos_std::Component::text(
-                    "PASS",
-                    Style {
-                        display: Display::Inline,
-                        ..item
-                    },
-                ),
+                w3cos_std::Component::text("PASS", {
+                    let mut __style = item;
+                    __style.display = Display::Inline;
+                    __style
+                }),
             ],
         );
         let flat = pre_flatten(&tree);
@@ -610,32 +683,36 @@ mod tests {
                 "relative-float",
                 "relative-item",
             ] {
-                let root_style = Style {
-                    display: Display::Block,
-                    ..Style::default()
+                let root_style = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style
                 };
-                let mut item = Style {
-                    display: Display::Block,
-                    font_family: Some("Ahem".into()),
-                    font_size: 16.0,
-                    line_height: 1.0,
-                    direction,
-                    custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                        "--w3cos-internal-list-item".into(),
-                        "1".into(),
-                    )])),
-                    ..Style::default()
+                let mut item = {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.font_family = Some("Ahem".into());
+                    __style.font_size = 16.0;
+                    __style.line_height = 1.0;
+                    __style.set_direction(direction);
+                    __style.set_custom_properties(Some(
+                        w3cos_std::style::CustomProperties::from_iter([(
+                            "--w3cos-internal-list-item".into(),
+                            "1".into(),
+                        )]),
+                    ));
+                    __style
                 };
                 if scenario == "isolated" {
-                    item.overflow = Overflow::Hidden;
+                    item.set_overflow(Overflow::Hidden);
                 }
                 if scenario == "relative-item" {
                     item.position = Position::Relative;
-                    item.left = w3cos_std::style::Dimension::Px(40.0);
+                    item.set_left(w3cos_std::style::Dimension::Px(40.0));
                 }
                 let mut symbol = item.clone();
                 symbol.position = Position::Absolute;
-                symbol.custom_properties.as_mut().unwrap().insert(
+                symbol.custom_properties_mut().as_mut().unwrap().insert(
                     "--w3cos-internal-outside-list-marker".into(),
                     "square".into(),
                 );
@@ -655,20 +732,18 @@ mod tests {
                 }
                 if scenario == "relative-float" {
                     float_style.position = Position::Relative;
-                    float_style.left = w3cos_std::style::Dimension::Px(40.0);
+                    float_style.set_left(w3cos_std::style::Dimension::Px(40.0));
                 }
                 let floating = w3cos_std::Component::boxed(float_style, vec![]);
                 let content = w3cos_std::Component::boxed(
                     item.clone(),
                     vec![
                         w3cos_std::Component::boxed(symbol, vec![]),
-                        w3cos_std::Component::text(
-                            "X",
-                            Style {
-                                display: Display::Inline,
-                                ..item
-                            },
-                        ),
+                        w3cos_std::Component::text("X", {
+                            let mut __style = item;
+                            __style.display = Display::Inline;
+                            __style
+                        }),
                     ],
                 );
                 let content = if scenario == "nested" {
@@ -882,20 +957,20 @@ mod tests {
     #[test]
     fn outside_image_uses_replaced_baseline_and_directional_seven_pixel_gap() {
         for direction in [TextDirection::Ltr, TextDirection::Rtl] {
-            let item = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 20.0,
-                line_height: 1.0,
-                direction,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-list-item".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            let item = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 20.0;
+                __style.line_height = 1.0;
+                __style.set_direction(direction);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [("--w3cos-internal-list-item".into(), "1".into())],
+                )));
+                __style
             };
             let mut image = item.clone();
             image.position = Position::Absolute;
-            image.custom_properties.as_mut().unwrap().insert(
+            image.custom_properties_mut().as_mut().unwrap().insert(
                 "--w3cos-internal-outside-list-marker".into(),
                 "image".into(),
             );
@@ -958,24 +1033,29 @@ mod tests {
         let mut item_style = w3cos_dom::user_agent::html_default_style("html");
         item_style.font_size = 24.0;
         item_style.line_height = 1.375;
-        item_style.border_left_width = Some(1.0);
+        item_style.set_border_left_width(Some(1.0));
         item_style
-            .custom_properties
+            .custom_properties_mut()
             .as_mut()
             .unwrap()
             .insert("--w3cos-internal-list-item".into(), "1".into());
         let mut symbol_style = item_style.clone();
         symbol_style.position = Position::Absolute;
-        symbol_style.custom_properties.as_mut().unwrap().insert(
-            "--w3cos-internal-outside-list-marker".into(),
-            "square".into(),
-        );
-        let text_style = Style {
-            display: Display::Inline,
-            font_size: 16.08,
-            line_height: 22.0 / 16.08,
-            align_self: w3cos_std::style::AlignSelf::Center,
-            ..item_style.clone()
+        symbol_style
+            .custom_properties_mut()
+            .as_mut()
+            .unwrap()
+            .insert(
+                "--w3cos-internal-outside-list-marker".into(),
+                "square".into(),
+            );
+        let text_style = {
+            let mut __style = item_style.clone();
+            __style.display = Display::Inline;
+            __style.font_size = 16.08;
+            __style.line_height = 22.0 / 16.08;
+            __style.set_align_self(w3cos_std::style::AlignSelf::Center);
+            __style
         };
         let root = w3cos_std::Component::row(
             item_style,
@@ -1110,14 +1190,14 @@ mod tests {
     #[test]
     fn inside_symbol_advance_uses_font_metrics_not_bullet_glyph() {
         for kind in ["disc", "circle", "square"] {
-            let style = Style {
-                font_family: Some("Ahem".into()),
-                font_size: 16.0,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inside-list-marker".into(),
-                    kind.into(),
-                )])),
-                ..Style::default()
+            let style = {
+                let mut __style = Style::default();
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 16.0;
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [("--w3cos-internal-inside-list-marker".into(), kind.into())],
+                )));
+                __style
             };
             assert_eq!(
                 crate::layout::text_intrinsic_size("•", &style).0,

@@ -19,6 +19,7 @@ pub(super) struct RuleSet {
     has_match_volatile_rules: bool,
     /// Some rule declares `transition*`.
     has_transition_rules: bool,
+    has_counter_rules: bool,
     /// Bits of pseudo-elements that have at least one rule.
     /// `::before` = 1, `::after` = 2, `::first-line` = 4,
     /// `::first-letter` = 8, anything else = 16.
@@ -83,6 +84,7 @@ impl RuleSet {
         self.has_structural_dependencies = false;
         self.has_match_volatile_rules = false;
         self.has_transition_rules = false;
+        self.has_counter_rules = false;
         self.pseudo_kinds = 0;
         for index in 0..self.rules.len() {
             self.index_rule(index);
@@ -115,13 +117,17 @@ impl RuleSet {
             .declarations
             .iter()
             .any(|(property, _)| property.starts_with("transition"));
+        self.has_counter_rules |= self.rules[index]
+            .declarations
+            .iter()
+            .any(|(property, value)| declaration_uses_counters(property, value));
         if let Some(pseudo) = &self.rules[index].pseudo_element {
             self.pseudo_kinds |= pseudo_kind_bit(pseudo);
         }
         self.has_match_volatile_rules |= self.rules[index]
             .declarations
             .iter()
-            .any(|(property, _)| property == super::CONTAINER_QUERY_MARKER)
+            .any(|(property, _)| property.as_ref() == super::CONTAINER_QUERY_MARKER)
             || self.rules[index].chain.iter().any(|compound| {
                 compound
                     .attributes
@@ -167,23 +173,23 @@ impl RuleSet {
 
     pub(super) fn candidate_indices_for_context(&self, ctx: &SelectorContext) -> Vec<usize> {
         let mut candidates = self.universal_rules.clone();
+        let mut seen = SeenBuckets::new();
         if let Some(id) = &ctx.id
             && let Some(indices) = self.id_rules.get(id)
         {
-            candidates.extend(indices);
+            seen.extend_unique(&mut candidates, indices);
         }
         for class in &ctx.classes {
             if let Some(indices) = self.class_rules.get(class) {
-                candidates.extend(indices);
+                seen.extend_unique(&mut candidates, indices);
             }
         }
         for (name, _) in &ctx.attributes {
             if let Some(indices) = self.attribute_rules.get(&attribute_index_key(name)) {
-                candidates.extend(indices);
+                seen.extend_unique(&mut candidates, indices);
             }
         }
-        append_tag_candidates(&self.tag_rules, &ctx.tag, &mut candidates);
-        normalize_candidates(&mut candidates);
+        append_tag_candidates(&self.tag_rules, &ctx.tag, &mut candidates, &mut seen);
         candidates
     }
 
@@ -194,17 +200,18 @@ impl RuleSet {
     ) -> Vec<usize> {
         let node = document.get_node(node);
         let mut candidates = self.universal_rules.clone();
+        let mut seen = SeenBuckets::new();
         if let Some((_, id)) = node
             .attributes
             .iter()
             .find(|(name, _)| name.as_static() == "id")
             && let Some(indices) = self.id_rules.get(id.as_str())
         {
-            candidates.extend(indices);
+            seen.extend_unique(&mut candidates, indices);
         }
         for class in &node.class_list {
             if let Some(indices) = self.class_rules.get(class.as_static()) {
-                candidates.extend(indices);
+                seen.extend_unique(&mut candidates, indices);
             }
         }
         if !self.attribute_rules.is_empty() {
@@ -213,14 +220,18 @@ impl RuleSet {
                     .attribute_rules
                     .get(&attribute_index_key(name.as_static()))
                 {
-                    candidates.extend(indices);
+                    seen.extend_unique(&mut candidates, indices);
                 }
             }
         }
         if !self.tag_rules.is_empty() {
-            append_tag_candidates(&self.tag_rules, node.tag.as_static(), &mut candidates);
+            append_tag_candidates(
+                &self.tag_rules,
+                node.tag.as_static(),
+                &mut candidates,
+                &mut seen,
+            );
         }
-        normalize_candidates(&mut candidates);
         candidates
     }
 
@@ -303,6 +314,10 @@ impl RuleSet {
         self.has_transition_rules
     }
 
+    pub(super) fn has_counter_rules(&self) -> bool {
+        self.has_counter_rules
+    }
+
     pub(super) fn has_match_volatile_rules(&self) -> bool {
         self.has_match_volatile_rules
     }
@@ -314,6 +329,26 @@ impl RuleSet {
     pub(super) fn has_structural_dependencies(&self) -> bool {
         self.has_structural_dependencies
     }
+}
+
+/// A declaration that creates, changes, or reads a CSS counter or the quote
+/// depth: lowering a box then depends on the boxes before it in tree order.
+pub(super) fn declaration_uses_counters(property: &str, value: &str) -> bool {
+    let property = property.trim();
+    if property
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("counter-"))
+    {
+        return true;
+    }
+    if property.eq_ignore_ascii_case("quotes") {
+        return true;
+    }
+    if property.eq_ignore_ascii_case("content") {
+        let value = value.to_ascii_lowercase();
+        return value.contains("counter") || value.contains("quote");
+    }
+    false
 }
 
 fn pseudo_has_sibling_dependency(pseudo: &super::PseudoClass) -> bool {
@@ -417,6 +452,7 @@ fn append_tag_candidates(
     tag_rules: &HashMap<String, Vec<usize>>,
     tag: &str,
     candidates: &mut Vec<usize>,
+    seen: &mut SeenBuckets,
 ) {
     let lowered;
     let tag = if tag.bytes().any(|byte| byte.is_ascii_uppercase()) {
@@ -426,16 +462,60 @@ fn append_tag_candidates(
         tag
     };
     if let Some(indices) = tag_rules.get(tag) {
-        candidates.extend(indices);
+        seen.extend_unique(candidates, indices);
     }
     if let Some((_, local_name)) = tag.rsplit_once(':')
         && let Some(indices) = tag_rules.get(local_name)
     {
-        candidates.extend(indices);
+        seen.extend_unique(candidates, indices);
     }
 }
 
-fn normalize_candidates(candidates: &mut Vec<usize>) {
-    candidates.sort_unstable();
-    candidates.dedup();
+/// Buckets already appended to the candidate list being collected.
+///
+/// A rule lives in exactly one bucket, and the universal prefix is disjoint
+/// from every keyed bucket, so a candidate index can only repeat when the
+/// same bucket is reached twice: a repeated class token, or attribute names
+/// that share one index key (case or namespace variants). Remembering the
+/// buckets appended so far and skipping a repeated one therefore yields the
+/// same set as sorting and deduplicating the tail, without the sort. The
+/// order differs from the sorted order, which is unspecified: every caller
+/// re-sorts matched rules by specificity and rule order.
+struct SeenBuckets {
+    inline: [*const usize; 16],
+    len: usize,
+    spill: Vec<*const usize>,
+}
+
+impl SeenBuckets {
+    fn new() -> Self {
+        Self {
+            inline: [std::ptr::null(); 16],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    /// Appends `bucket` unless an identical bucket was already appended.
+    fn extend_unique(&mut self, candidates: &mut Vec<usize>, bucket: &[usize]) {
+        if bucket.is_empty() {
+            return;
+        }
+        let ptr = bucket.as_ptr();
+        let seen = if self.len <= self.inline.len() {
+            self.inline[..self.len].contains(&ptr)
+        } else {
+            self.inline.contains(&ptr) || self.spill.contains(&ptr)
+        };
+        if seen {
+            return;
+        }
+        if self.len < self.inline.len() {
+            self.inline[self.len] = ptr;
+        } else {
+            self.spill.push(ptr);
+        }
+        self.len += 1;
+        candidates.extend_from_slice(bucket);
+    }
 }

@@ -100,12 +100,11 @@ fn load_by_id(id: fontdb::ID) -> Option<LoadedFont> {
         fontdb::Style::Oblique => FontFaceStyle::Oblique,
     };
     let is_monospace = info.monospaced;
-    let (data, index) =
-        database.with_face_data(id, |data, index| (Arc::new(data.to_vec()), index))?;
+    let (data, index) = face_bytes(&database, id)?;
     drop(database);
     let parsed = Arc::new(
-        fontdue::Font::from_bytes(
-            data.as_slice(),
+        fontdue::Font::from_shared(
+            Arc::clone(&data) as super::FontBytes,
             fontdue::FontSettings {
                 collection_index: index,
                 ..fontdue::FontSettings::default()
@@ -114,7 +113,7 @@ fn load_by_id(id: fontdb::ID) -> Option<LoadedFont> {
         .ok()?,
     );
     let mut hasher = DefaultHasher::new();
-    data.hash(&mut hasher);
+    data.as_ref().as_ref().hash(&mut hasher);
     index.hash(&mut hasher);
     family.hash(&mut hasher);
     weight.hash(&mut hasher);
@@ -136,7 +135,9 @@ fn load_by_id(id: fontdb::ID) -> Option<LoadedFont> {
                     },
                 ),
             )
-            .or_else(|| FontMgr::default().new_from_data(data.as_slice(), Some(index as usize)));
+            .or_else(|| {
+                FontMgr::default().new_from_data(data.as_ref().as_ref(), Some(index as usize))
+            });
         let cell = OnceLock::new();
         let _ = cell.set(face);
         Arc::new(cell)
@@ -232,9 +233,9 @@ pub(super) fn bundled_cjk_face() -> Option<LoadedFont> {
     .clone()
 }
 
-fn loaded_from_bytes(family: String, data: Arc<Vec<u8>>, index: u32) -> Option<LoadedFont> {
-    let parsed = fontdue::Font::from_bytes(
-        data.as_slice(),
+fn loaded_from_bytes(family: String, data: super::FontBytes, index: u32) -> Option<LoadedFont> {
+    let parsed = fontdue::Font::from_shared(
+        Arc::clone(&data) as super::FontBytes,
         fontdue::FontSettings {
             collection_index: index,
             ..fontdue::FontSettings::default()
@@ -242,7 +243,7 @@ fn loaded_from_bytes(family: String, data: Arc<Vec<u8>>, index: u32) -> Option<L
     )
     .ok()?;
     let mut hasher = DefaultHasher::new();
-    data.hash(&mut hasher);
+    data.as_ref().as_ref().hash(&mut hasher);
     index.hash(&mut hasher);
     Some(LoadedFont {
         family,
@@ -259,8 +260,36 @@ fn loaded_from_bytes(family: String, data: Arc<Vec<u8>>, index: u32) -> Option<L
     })
 }
 
+/// Bytes of an installed face: the file mapped read-only when the face lives
+/// in a plain sfnt file, otherwise an owned copy of the database data.
+fn face_bytes(database: &fontdb::Database, id: fontdb::ID) -> Option<(super::FontBytes, u32)> {
+    let index = database.face(id)?.index;
+    if let Some(mapped) = map_face_file(database, id)
+        && !matches!((*mapped).as_ref().get(..4), Some(b"wOFF" | b"wOF2"))
+    {
+        return Some((mapped, index));
+    }
+    database.with_face_data(id, |data, index| {
+        (Arc::new(data.to_vec()) as super::FontBytes, index)
+    })
+}
+
+/// Maps the file backing `id` when the database knows it as a file path.
+pub(super) fn map_face_file(
+    database: &fontdb::Database,
+    id: fontdb::ID,
+) -> Option<super::FontBytes> {
+    match &database.face(id)?.source {
+        fontdb::Source::File(path) => map_font_file(path),
+        _ => None,
+    }
+}
+
 fn load_file_covering(path: &std::path::Path, character: char) -> Option<LoadedFont> {
-    let bytes = Arc::new(std::fs::read(path).ok()?);
+    let bytes: super::FontBytes = match map_font_file(path) {
+        Some(mapped) => mapped,
+        None => Arc::new(std::fs::read(path).ok()?),
+    };
     let family = path
         .file_stem()
         .and_then(|name| name.to_str())
@@ -720,7 +749,7 @@ fn single_file_host_face(paths: &[std::path::PathBuf]) -> Option<PreferredHostFa
     all(target_os = "linux", not(target_env = "ohos")),
     target_os = "macos"
 ))]
-fn map_font_file(path: &std::path::Path) -> Option<super::FontBytes> {
+pub(super) fn map_font_file(path: &std::path::Path) -> Option<super::FontBytes> {
     let file = std::fs::File::open(path).ok()?;
     // SAFETY: installed system font files are read-only to this process and
     // are not truncated while it runs; fontdb's `memmap` source relies on
@@ -730,6 +759,14 @@ fn map_font_file(path: &std::path::Path) -> Option<super::FontBytes> {
         return None;
     }
     Some(Arc::new(map))
+}
+
+#[cfg(not(any(
+    all(target_os = "linux", not(target_env = "ohos")),
+    target_os = "macos"
+)))]
+pub(super) fn map_font_file(_path: &std::path::Path) -> Option<super::FontBytes> {
+    None
 }
 
 fn fontconfig_fallback(character: char) -> Option<LoadedFont> {
@@ -763,7 +800,10 @@ fn fontconfig_match_named(pattern: &str) -> Option<(std::path::PathBuf, u32)> {
     use std::sync::OnceLock;
 
     struct Fc {
-        init: unsafe extern "C" fn() -> *mut c_void,
+        // FcInit: FcBool FcInit(void). Initializes the process-wide current
+        // config once; later calls are cheap. Unlike
+        // FcInitLoadConfigAndFonts it returns no privately owned config.
+        init: unsafe extern "C" fn() -> c_int,
         name_parse: unsafe extern "C" fn(*const u8) -> *mut c_void,
         pattern_destroy: unsafe extern "C" fn(*mut c_void),
         config_substitute: unsafe extern "C" fn(*mut c_void, *mut c_void, c_int) -> c_int,
@@ -797,7 +837,7 @@ fn fontconfig_match_named(pattern: &str) -> Option<(std::path::PathBuf, u32)> {
                 }
             };
             Some(Fc {
-                init: std::mem::transmute(symbol(b"FcInitLoadConfigAndFonts")?),
+                init: std::mem::transmute(symbol(b"FcInit")?),
                 name_parse: std::mem::transmute(symbol(b"FcNameParse")?),
                 pattern_destroy: std::mem::transmute(symbol(b"FcPatternDestroy")?),
                 config_substitute: std::mem::transmute(symbol(b"FcConfigSubstitute")?),
@@ -812,7 +852,10 @@ fn fontconfig_match_named(pattern: &str) -> Option<(std::path::PathBuf, u32)> {
     let fc = library()?;
     let pattern_name = CString::new(pattern).ok()?;
     unsafe {
-        if (fc.init)().is_null() {
+        // Make sure the current config exists. Passing NULL to
+        // FcConfigSubstitute / FcFontMatch below then reuses it instead of
+        // building the font set a second time.
+        if (fc.init)() == 0 {
             return None;
         }
         let pattern = (fc.name_parse)(pattern_name.as_ptr() as *const u8);
@@ -856,7 +899,10 @@ fn fontconfig_match(character: char) -> Option<(std::path::PathBuf, u32)> {
     use std::sync::OnceLock;
 
     struct Fc {
-        init: unsafe extern "C" fn() -> *mut c_void,
+        // FcInit: FcBool FcInit(void). Initializes the process-wide current
+        // config once; later calls are cheap. Unlike
+        // FcInitLoadConfigAndFonts it returns no privately owned config.
+        init: unsafe extern "C" fn() -> c_int,
         pattern_create: unsafe extern "C" fn() -> *mut c_void,
         pattern_destroy: unsafe extern "C" fn(*mut c_void),
         charset_create: unsafe extern "C" fn() -> *mut c_void,
@@ -896,7 +942,7 @@ fn fontconfig_match(character: char) -> Option<(std::path::PathBuf, u32)> {
                 }
             };
             Some(Fc {
-                init: std::mem::transmute(symbol(b"FcInitLoadConfigAndFonts")?),
+                init: std::mem::transmute(symbol(b"FcInit")?),
                 pattern_create: std::mem::transmute(symbol(b"FcPatternCreate")?),
                 pattern_destroy: std::mem::transmute(symbol(b"FcPatternDestroy")?),
                 charset_create: std::mem::transmute(symbol(b"FcCharSetCreate")?),
@@ -916,7 +962,10 @@ fn fontconfig_match(character: char) -> Option<(std::path::PathBuf, u32)> {
     pin_test_fontconfig();
     let fc = library()?;
     unsafe {
-        if (fc.init)().is_null() {
+        // Make sure the current config exists. Passing NULL to
+        // FcConfigSubstitute / FcFontMatch below then reuses it instead of
+        // building the font set a second time.
+        if (fc.init)() == 0 {
             return None;
         }
         let pattern = (fc.pattern_create)();
@@ -1112,6 +1161,36 @@ mod tests {
                 // ink it, and DejaVu does not cover U+1F600, so no face is a
                 // valid fallback. That is reported rather than drawn as tofu.
             }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[test]
+    fn fontconfig_matches_are_stable_across_repeated_calls() {
+        pin_test_fontconfig();
+        let pattern = "sans-serif:weight=regular:slant=0";
+        let named = fontconfig_match_named(pattern).expect("named fontconfig match");
+        for _ in 0..3 {
+            assert_eq!(fontconfig_match_named(pattern), Some(named.clone()));
+        }
+        for character in ['A', '中', '✓'] {
+            let first = fontconfig_match(character);
+            for _ in 0..3 {
+                assert_eq!(
+                    fontconfig_match(character),
+                    first,
+                    "U+{:04X}",
+                    character as u32
+                );
+            }
+            // Interleaving the named lookup must not change charset results.
+            assert_eq!(fontconfig_match_named(pattern), Some(named.clone()));
+            assert_eq!(
+                fontconfig_match(character),
+                first,
+                "U+{:04X}",
+                character as u32
+            );
         }
     }
 }

@@ -67,20 +67,20 @@ fn from_units(v: i64) -> f32 {
 
 fn has_marker(style: &Style, key: &str) -> bool {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.contains_key(key))
 }
 
 fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get(key))
 }
 
 fn to_content(style: &Style, edges: f32, size: f32) -> f32 {
-    match style.box_sizing {
+    match style.box_sizing() {
         BoxSizing::BorderBox => (size - edges).max(0.0),
         BoxSizing::ContentBox => size.max(0.0),
     }
@@ -105,26 +105,26 @@ fn percent_height(style: &Style) -> bool {
 /// clamp is not modelled.
 fn percent_block(style: &Style) -> bool {
     matches!(
-        style.min_height,
+        style.min_height(),
         Dimension::Percent(_) | Dimension::Calc { .. }
     ) || matches!(
-        style.max_height,
+        style.max_height(),
         Dimension::Percent(_) | Dimension::Calc { .. }
     )
 }
 
 fn inset_set(style: &Style) -> bool {
-    !matches!(style.top, Dimension::Auto)
-        || !matches!(style.right, Dimension::Auto)
-        || !matches!(style.bottom, Dimension::Auto)
-        || !matches!(style.left, Dimension::Auto)
+    !matches!(style.top(), Dimension::Auto)
+        || !matches!(style.right(), Dimension::Auto)
+        || !matches!(style.bottom(), Dimension::Auto)
+        || !matches!(style.left(), Dimension::Auto)
 }
 
 fn columns_spec(style: &Style) -> Option<&str> {
     if style.grid_columns_cascaded() {
         style.grid_columns_used()
     } else {
-        style.grid_template_columns.as_deref()
+        style.grid_template_columns().as_deref()
     }
 }
 
@@ -138,7 +138,7 @@ fn placement<'a>(style: &'a Style, row: bool) -> Option<&'a str> {
     } else if row {
         style.grid_row_spec()
     } else {
-        style.grid_column.as_deref()
+        style.grid_column().as_deref()
     }
 }
 
@@ -154,7 +154,7 @@ enum Pack {
 }
 
 fn column_pack(style: &Style) -> Pack {
-    let keyword = marker(style, JUSTIFY_KEYWORD).unwrap_or(match style.justify_content {
+    let keyword = marker(style, JUSTIFY_KEYWORD).unwrap_or(match style.justify_content() {
         // The initial `normal` computes to stretch for grid. An authored
         // `start` stores the keyword, so a bare FlexStart is that initial.
         JustifyContent::FlexStart => "stretch",
@@ -164,11 +164,11 @@ fn column_pack(style: &Style) -> Pack {
         JustifyContent::SpaceAround => "space-around",
         JustifyContent::SpaceEvenly => "space-evenly",
     });
-    pack_keyword(keyword, style.direction == TextDirection::Rtl)
+    pack_keyword(keyword, style.direction() == TextDirection::Rtl)
 }
 
 fn row_pack(style: &Style) -> Pack {
-    match style.align_content {
+    match style.align_content() {
         AlignContent::FlexStart => Pack::Start,
         AlignContent::FlexEnd => Pack::End,
         AlignContent::Center => Pack::Center,
@@ -261,7 +261,7 @@ fn baseline_shape_supported(flat: &[FlatNodeInfo], container: usize, child: usiz
     // group with a synthesized under/over border edge (CSS Align 3 §9.1,
     // csswg #4675 / #1038, Blink GridLayoutAlgorithm). Auto block margins
     // and a percent height still keep the container on legacy.
-    style.writing_mode == WritingMode::HorizontalTb
+    style.writing_mode() == WritingMode::HorizontalTb
         && !has_marker(style, "--w3cos-internal-grid-lanes")
         && !subgrid(columns_spec(style))
         && !subgrid(style.grid_rows())
@@ -280,8 +280,8 @@ fn baseline_shape_supported(flat: &[FlatNodeInfo], container: usize, child: usiz
 /// GridLayoutAlgorithm, BSD-style Chromium license).
 fn typographic_block_baseline(container: &Style, child: &Style) -> bool {
     use w3cos_std::style::WritingMode;
-    container.writing_mode == WritingMode::HorizontalTb
-        && child.writing_mode == WritingMode::HorizontalTb
+    container.writing_mode() == WritingMode::HorizontalTb
+        && child.writing_mode() == WritingMode::HorizontalTb
 }
 
 fn synthesized_block_baseline(last: bool, border_height: f32) -> f32 {
@@ -294,7 +294,7 @@ fn synthesized_block_baseline(last: bool, border_height: f32) -> f32 {
 /// tracks, flow, alignment, and auto placements).
 fn inline_baseline_container_ok(style: &Style) -> bool {
     use w3cos_std::style::WritingMode;
-    style.writing_mode == WritingMode::HorizontalTb || has_marker(style, VERTICAL_MARKER)
+    style.writing_mode() == WritingMode::HorizontalTb || has_marker(style, VERTICAL_MARKER)
 }
 
 /// A typographic first/last baseline is only valid in the grid's inline
@@ -306,17 +306,17 @@ fn inline_baseline_container_ok(style: &Style) -> bool {
 /// `GridLayoutAlgorithm`, BSD-style Chromium license). Opposite
 /// block-flow directions form separate sharing groups.
 pub(super) fn typographic_inline_baseline(child: &Style) -> bool {
-    !child.writing_mode.is_horizontal()
+    !child.writing_mode().is_horizontal()
 }
 
 /// `true` when the item's under edge for synthesized (or assumed)
 /// first-baseline alignment is the physical right border edge.
 pub(super) fn col_baseline_under_right(container: &Style, child: &Style) -> bool {
     use w3cos_std::style::WritingMode;
-    match child.writing_mode {
+    match child.writing_mode() {
         WritingMode::VerticalRl | WritingMode::SidewaysRl => true,
         WritingMode::VerticalLr | WritingMode::SidewaysLr => false,
-        WritingMode::HorizontalTb => container.direction == TextDirection::Rtl,
+        WritingMode::HorizontalTb => container.direction() == TextDirection::Rtl,
     }
 }
 
@@ -413,8 +413,11 @@ fn inline_baseline(container: &Style, child: &Style) -> Option<bool> {
     match keyword {
         Some(keyword) if keyword.contains("baseline") => Some(keyword.contains("last")),
         Some(_) => None,
-        None => is_baseline(used_item_align(container.justify_items, child.justify_self))
-            .then_some(false),
+        None => is_baseline(used_item_align(
+            container.justify_items(),
+            child.justify_self(),
+        ))
+        .then_some(false),
     }
 }
 
@@ -438,8 +441,8 @@ fn item_col_baseline(flat: &[FlatNodeInfo], container: usize, child: usize) -> O
 /// Only for a child in the container's own writing mode.
 fn abspos_keyword_pack(container: &Style, child: &Style, block: bool, rtl: bool) -> Option<Pack> {
     // The transposed vertical path patches its own markers.
-    if child.writing_mode != container.writing_mode
-        || container.writing_mode != w3cos_std::style::WritingMode::HorizontalTb
+    if child.writing_mode() != container.writing_mode()
+        || container.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb
     {
         return None;
     }
@@ -449,7 +452,7 @@ fn abspos_keyword_pack(container: &Style, child: &Style, block: bool, rtl: bool)
         "--w3cos-internal-justify-self"
     };
     let keyword = marker(child, key)?;
-    let child_rtl = child.direction == TextDirection::Rtl;
+    let child_rtl = child.direction() == TextDirection::Rtl;
     if keyword.contains("baseline") {
         return Some(if keyword.contains("last") {
             Pack::End
@@ -543,8 +546,8 @@ fn last_baseline(container: &Style, child: &Style, block: bool) -> bool {
     // static-position pages (grid-abspos-staticpos-*-vertWM-last-baseline-*)
     // match through the transposed path's own markers, not this fallback.
     use w3cos_std::style::WritingMode;
-    if container.writing_mode != WritingMode::HorizontalTb
-        || child.writing_mode != WritingMode::HorizontalTb
+    if container.writing_mode() != WritingMode::HorizontalTb
+        || child.writing_mode() != WritingMode::HorizontalTb
     {
         return false;
     }
@@ -554,9 +557,9 @@ fn last_baseline(container: &Style, child: &Style, block: bool) -> bool {
         ("justify-items", "justify-self")
     };
     let item_self = if block {
-        child.align_self
+        child.align_self()
     } else {
-        child.justify_self
+        child.justify_self()
     };
     let key = |name: &str| format!("{LAST_BASELINE_PREFIX}{name}");
     has_marker(child, &key(own))
@@ -567,7 +570,7 @@ fn last_baseline(container: &Style, child: &Style, block: bool) -> bool {
 /// vertical path rewrites: its keyword markers are patched for the swapped
 /// axes, while these are keyed by the authored (physical) properties.
 fn strip_last_baseline_markers(style: &mut Style) {
-    if let Some(props) = style.custom_properties.as_mut() {
+    if let Some(props) = style.custom_properties_mut().as_mut() {
         props.retain(|key, _| !key.starts_with(LAST_BASELINE_PREFIX));
     }
 }
@@ -586,9 +589,8 @@ fn block_baseline(container: &Style, child: &Style) -> Option<bool> {
     match keyword {
         Some(keyword) if keyword.contains("baseline") => Some(keyword.contains("last")),
         Some(_) => None,
-        None => {
-            is_baseline(used_item_align(container.align_items, child.align_self)).then_some(false)
-        }
+        None => is_baseline(used_item_align(container.align_items(), child.align_self()))
+            .then_some(false),
     }
 }
 
@@ -597,7 +599,7 @@ fn block_baseline(container: &Style, child: &Style) -> Option<bool> {
 /// path does not model that yet).
 fn container_wants_block_baseline(container: &Style) -> bool {
     marker(container, "--w3cos-internal-align-items").is_some_and(|k| k.contains("baseline"))
-        || is_baseline(container.align_items)
+        || is_baseline(container.align_items())
 }
 
 /// Why this grid container is outside the supported subset. `None` when
@@ -625,7 +627,7 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
     {
         return Some("grid:width-keyword");
     }
-    if is_baseline(style.justify_items) && !inline_baseline_container_ok(style) {
+    if is_baseline(style.justify_items()) && !inline_baseline_container_ok(style) {
         return Some("grid:baseline");
     }
     if let Some(reason) = subgrid_or_template(flat, index, false) {
@@ -678,7 +680,7 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         && style.grid_rows().is_some_and(rows_are_sized)
         && indefinite_block(style)
         && (has_marker(style, "--w3cos-internal-percent-gap")
-            || style.custom_properties.as_ref().is_some_and(|props| {
+            || style.custom_properties().as_ref().is_some_and(|props| {
                 props.keys().any(|key| {
                     key.starts_with("--w3cos-internal-logical-size-") && key.ends_with("block-size")
                 })
@@ -755,8 +757,8 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         // to start, and a shared typographic group bails where the items
         // are built (CSS Align 3 §9.3).
         if is_baseline(used_item_align(
-            style.justify_items,
-            child_style.justify_self,
+            style.justify_items(),
+            child_style.justify_self(),
         )) && !inline_baseline_container_ok(style)
         {
             return Some("grid:baseline");
@@ -764,7 +766,10 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         if !has_marker(style, VERTICAL_MARKER)
             && block_baseline(style, child_style).is_some()
             && !block_baseline_supported(flat, index, child)
-            && is_baseline(used_item_align(style.align_items, child_style.align_self))
+            && is_baseline(used_item_align(
+                style.align_items(),
+                child_style.align_self(),
+            ))
         {
             return Some("grid:baseline");
         }
@@ -778,10 +783,10 @@ pub(super) fn container_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'
         let inert_shrink = matches!(
             flat[child].kind,
             w3cos_std::ComponentKind::SvgDocument { .. }
-        ) && child_style.flex_shrink == 0.0;
-        if child_style.flex_grow != 0.0
-            || (child_style.flex_shrink != 1.0 && !inert_shrink)
-            || child_style.flex_basis != Dimension::Auto
+        ) && child_style.flex_shrink() == 0.0;
+        if child_style.flex_grow() != 0.0
+            || (child_style.flex_shrink() != 1.0 && !inert_shrink)
+            || child_style.flex_basis() != Dimension::Auto
         {
             return Some("grid:flex");
         }
@@ -976,7 +981,7 @@ fn subgrid_static_reason(flat: &[FlatNodeInfo], index: usize, rows: bool) -> Opt
     {
         return Some("grid:subgrid-sg-parent-kind");
     }
-    if style.direction == TextDirection::Rtl || parent_style.direction == TextDirection::Rtl {
+    if style.direction() == TextDirection::Rtl || parent_style.direction() == TextDirection::Rtl {
         return Some("grid:subgrid-sg-rtl");
     }
     // A subgrid in another writing mode maps its axes onto the parent's
@@ -986,7 +991,7 @@ fn subgrid_static_reason(flat: &[FlatNodeInfo], index: usize, rows: bool) -> Opt
     //
     // Only for the `repeat()` lists this pass newly accepts: the other
     // orthogonal tests already pass in their paired legacy rendering.
-    if style.writing_mode != parent_style.writing_mode
+    if style.writing_mode() != parent_style.writing_mode()
         && spec.is_some_and(|spec| spec.to_ascii_lowercase().contains("repeat("))
     {
         return Some("grid:subgrid-sg-orthogonal");
@@ -1035,11 +1040,11 @@ fn subgrid_static_reason(flat: &[FlatNodeInfo], index: usize, rows: bool) -> Opt
     // engine and ignored by the subgrid spec. Switching only this side
     // would split reftests that still pass on the legacy picture.
     let stretched = if rows {
-        used_item_align(parent_style.align_items, style.align_self) == AlignItems::Stretch
+        used_item_align(parent_style.align_items(), style.align_self()) == AlignItems::Stretch
             && matches!(style.height, Dimension::Auto)
             && !has_marker(style, HEIGHT_KEYWORD)
     } else {
-        used_item_align(parent_style.justify_items, style.justify_self) == AlignItems::Stretch
+        used_item_align(parent_style.justify_items(), style.justify_self()) == AlignItems::Stretch
             && matches!(style.width, Dimension::Auto)
             && !has_marker(style, "--w3cos-internal-width-keyword")
     };
@@ -1094,10 +1099,10 @@ fn subgrid_static_reason(flat: &[FlatNodeInfo], index: usize, rows: bool) -> Opt
         && let Some(template) = parse_template(spec, false)
         && let Some(sum) = fixed_px_sum(&template)
     {
-        let gaps = parent_style.column_gap.unwrap_or(parent_style.gap)
+        let gaps = parent_style.column_gap().unwrap_or(parent_style.gap())
             * template.tracks.len().saturating_sub(1) as f32;
-        let specified = style.column_gap.unwrap_or(style.gap);
-        let parent_gap = parent_style.column_gap.unwrap_or(parent_style.gap);
+        let specified = style.column_gap().unwrap_or(style.gap());
+        let parent_gap = parent_style.column_gap().unwrap_or(parent_style.gap());
         if sum + gaps > width + EPS && specified > parent_gap + EPS {
             return Some("grid:subgrid-overflow-tracks");
         }
@@ -1149,14 +1154,14 @@ fn subgrid_static_reason(flat: &[FlatNodeInfo], index: usize, rows: bool) -> Opt
     // plain subgrid in an inline-grid joins this algorithm.
     if parent_style.display != Display::Grid && !parent_lanes {
         let specified_gap = if rows {
-            style.row_gap
+            style.row_gap()
         } else {
-            style.column_gap
+            style.column_gap()
         };
         let parent_gap = if rows {
-            parent_style.row_gap.unwrap_or(parent_style.gap)
+            parent_style.row_gap().unwrap_or(parent_style.gap())
         } else {
-            parent_style.column_gap.unwrap_or(parent_style.gap)
+            parent_style.column_gap().unwrap_or(parent_style.gap())
         };
         let intrinsic_tracks = parent_spec.is_some_and(|spec| {
             let spec = spec.to_ascii_lowercase();
@@ -1187,8 +1192,8 @@ fn axis_edges_nonzero(style: &Style, rows: bool) -> bool {
             style.margin.bottom,
             style.padding.top,
             style.padding.bottom,
-            style.border_top_width.unwrap_or(style.border_width),
-            style.border_bottom_width.unwrap_or(style.border_width),
+            style.border_top_width().unwrap_or(style.border_width()),
+            style.border_bottom_width().unwrap_or(style.border_width()),
         )
     } else {
         (
@@ -1196,8 +1201,8 @@ fn axis_edges_nonzero(style: &Style, rows: bool) -> bool {
             style.margin.right,
             style.padding.left,
             style.padding.right,
-            style.border_left_width.unwrap_or(style.border_width),
-            style.border_right_width.unwrap_or(style.border_width),
+            style.border_left_width().unwrap_or(style.border_width()),
+            style.border_right_width().unwrap_or(style.border_width()),
         )
     };
     !spacing_is_zero(m1)
@@ -1258,7 +1263,7 @@ fn spacing_is_px(spacing: Spacing) -> bool {
 /// `fixed_track_inline_grid` (the border box is the sum of those tracks).
 /// Automatic boxes with non-fixed tracks use `intrinsic_track_inline_grid`.
 pub(super) fn definite_inline_grid(style: &Style) -> bool {
-    if style.direction == TextDirection::Rtl
+    if style.direction() == TextDirection::Rtl
         || style.float != Float::None
         || style.clear != Clear::None
         || style.position != Position::Static
@@ -1283,9 +1288,9 @@ pub(super) fn definite_inline_grid(style: &Style) -> bool {
     {
         return false;
     }
-    if style.align_items != AlignItems::Stretch
-        || style.justify_items != AlignItems::Stretch
-        || style.align_content != AlignContent::Stretch
+    if style.align_items() != AlignItems::Stretch
+        || style.justify_items() != AlignItems::Stretch
+        || style.align_content() != AlignContent::Stretch
     {
         return false;
     }
@@ -1293,7 +1298,7 @@ pub(super) fn definite_inline_grid(style: &Style) -> bool {
         if !matches!(keyword, "stretch" | "normal") {
             return false;
         }
-    } else if style.justify_content != JustifyContent::FlexStart {
+    } else if style.justify_content() != JustifyContent::FlexStart {
         return false;
     }
     if has_marker(style, "--w3cos-internal-grid-lanes")
@@ -1399,14 +1404,14 @@ fn inline_grid_tracks_for(
     }
     if intrinsic
         && style.position == Position::Static
-        && style.writing_mode != w3cos_std::style::WritingMode::HorizontalTb
+        && style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb
         && !block::border_widths(style)
             .iter()
             .all(|value| value.abs() <= EPS)
     {
         return false;
     }
-    if (style.direction == TextDirection::Rtl && intrinsic)
+    if (style.direction() == TextDirection::Rtl && intrinsic)
         || style.float != Float::None
         || style.clear != Clear::None
     {
@@ -1417,7 +1422,7 @@ fn inline_grid_tracks_for(
     // else would be laid out as a horizontal grid.
     if !intrinsic
         && !patching
-        && style.writing_mode != w3cos_std::style::WritingMode::HorizontalTb
+        && style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb
         && !has_marker(style, VERTICAL_MARKER)
         && rendered_children(flat, index).any(|child| oof::is_out_of_flow(flat[child].style))
     {
@@ -1433,10 +1438,10 @@ fn inline_grid_tracks_for(
         Dimension::Px(value) => !intrinsic && value.is_finite() && value >= 0.0,
         _ => false,
     };
-    if !size_limit_ok(style.min_width)
-        || !size_limit_ok(style.max_width)
-        || !size_limit_ok(style.min_height)
-        || !size_limit_ok(style.max_height)
+    if !size_limit_ok(style.min_width())
+        || !size_limit_ok(style.max_width())
+        || !size_limit_ok(style.min_height())
+        || !size_limit_ok(style.max_height())
     {
         return false;
     }
@@ -1600,10 +1605,10 @@ fn one_axis_px(style: &Style) -> bool {
         |dim: Dimension| matches!(dim, Dimension::Px(value) if value.is_finite() && value >= 0.0);
     let auto = |dim: Dimension| matches!(dim, Dimension::Auto);
     ((px(style.width) && auto(style.height)) || (auto(style.width) && px(style.height)))
-        && auto(style.min_width)
-        && auto(style.max_width)
-        && auto(style.min_height)
-        && auto(style.max_height)
+        && auto(style.min_width())
+        && auto(style.max_width())
+        && auto(style.min_height())
+        && auto(style.max_height())
 }
 
 /// `grid-template-columns` is only `min-content` (including `repeat()`),
@@ -1624,13 +1629,13 @@ pub(super) fn min_content_replaced_columns(flat: &[FlatNodeInfo], index: usize) 
         || has_marker(style, "--w3cos-internal-percent-gap")
         || style.float != Float::None
         || style.position != Position::Static
-        || style.gap != 0.0
-        || style.column_gap.is_some()
-        || style.row_gap.is_some()
-        || style.justify_content != JustifyContent::FlexStart
-        || style.align_items != AlignItems::Stretch
-        || style.justify_items != AlignItems::Stretch
-        || style.align_content != AlignContent::Stretch
+        || style.gap() != 0.0
+        || style.column_gap().is_some()
+        || style.row_gap().is_some()
+        || style.justify_content() != JustifyContent::FlexStart
+        || style.align_items() != AlignItems::Stretch
+        || style.justify_items() != AlignItems::Stretch
+        || style.align_content() != AlignContent::Stretch
         || !matches!(style.width, Dimension::Auto)
         || !matches!(style.height, Dimension::Auto)
         || !zero_box_edges(style)
@@ -1681,7 +1686,7 @@ pub(super) fn min_content_replaced_columns(flat: &[FlatNodeInfo], index: usize) 
         }
         if matches!(flat[child].kind, w3cos_std::ComponentKind::Image { .. }) {
             let ratio = child_style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .and_then(|props| props.get("--w3cos-internal-aspect-ratio"))
                 .and_then(|raw| raw.parse::<f32>().ok());
@@ -2140,7 +2145,7 @@ fn indefinite_block(style: &Style) -> bool {
     // Size containment gives the block size from contain-intrinsic-size.
     !block::size_contained(style)
         && matches!(style.height, Dimension::Auto)
-        && matches!(style.min_height, Dimension::Auto)
+        && matches!(style.min_height(), Dimension::Auto)
         && !has_marker(style, "--w3cos-internal-height-keyword")
 }
 
@@ -3349,7 +3354,7 @@ fn grow_for_spanning_items(
     gap: i64,
 ) {
     let mut order: Vec<&(usize, usize, i64)> = spanning.iter().collect();
-    order.sort_by_key(|(_, span, _)| *span);
+    w3cos_std::cold_sort::sort_by_key(&mut order, |(_, span, _)| *span);
     for &(start, span, size) in order {
         let end = (start + span).min(tracks.len());
         if start >= end || tracks[start..end].iter().any(|track| track.flex > 0.0) {
@@ -4341,7 +4346,7 @@ fn inline_minmax(
                     // its min-content contribution stays compressible
                     // (grid-aspect-ratio-027).
                     Some(inline)
-                        if style.min_width == Dimension::Auto
+                        if style.min_width() == Dimension::Auto
                             && block::non_visible_overflow(style) =>
                     {
                         MinMax {
@@ -4425,9 +4430,10 @@ fn inline_minimum(flat: &[FlatNodeInfo], index: usize, space: &ConstraintSpace) 
     if let Some(keyword) = min_width_keyword(flat, index, space)? {
         return Some(units((keyword + outer).max(0.0)));
     }
-    match style.min_width {
+    match style.min_width() {
         Dimension::Auto | Dimension::Percent(_) | Dimension::Calc { .. } => {
-            if !block::scrolls_in_axis(style, true) || !matches!(style.min_width, Dimension::Auto) {
+            if !block::scrolls_in_axis(style, true) || !matches!(style.min_width(), Dimension::Auto)
+            {
                 return None;
             }
             Some(units(outer.max(0.0)))
@@ -4612,7 +4618,7 @@ fn contribute_subgrid_columns(
     let style = flat[index].style;
     let names = merge_line_names(span_names, &local_subgrid_names(style, false, span), span);
     let (mbp_start, mbp_end) = axis_mbp(style, space, false);
-    let half = gap_half(style.column_gap, parent_gap);
+    let half = gap_half(style.column_gap(), parent_gap);
     let row_names = if style.grid_rows().is_some_and(is_subgrid_axis) {
         Vec::new()
     } else {
@@ -4634,7 +4640,7 @@ fn contribute_subgrid_columns(
             .clamp_start_to_subgrid();
         let row = resolve_axis(placement(child_style, true), &row_names, explicit_rows)
             .why("grid:row")?;
-        pending.push((Some(column), Some(row), child_style.order, child, ordinal));
+        pending.push((Some(column), Some(row), child_style.order(), child, ordinal));
     }
     sort_placement_order(&mut pending);
     let placed = place_items(&pending, span, explicit_rows, flow).why("grid:place")?;
@@ -4894,7 +4900,7 @@ fn layout_impl(
         )
         .or_else(|| super::bail("grid:width-keyword"))?;
         let mut definite = style.clone();
-        definite.width = Dimension::Px(match style.box_sizing {
+        definite.width = Dimension::Px(match style.box_sizing() {
             BoxSizing::BorderBox => content + edges,
             BoxSizing::ContentBox => content,
         });
@@ -4914,12 +4920,12 @@ fn layout_impl(
     // the tracks size into it as a definite height.
     let mut specified_height = specified_height
         .or_else(|| block::size_contained(style).then(|| block::contain_intrinsic_size(style).1));
-    let min_h = match style.min_height {
+    let min_h = match style.min_height() {
         Dimension::Auto => None,
         other => resolve_block(other, space.percentage_block, style, space, edges_v)
             .why("grid:percent")?,
     };
-    let max_h = match style.max_height {
+    let max_h = match style.max_height() {
         Dimension::Auto => None,
         other => resolve_block(other, space.percentage_block, style, space, edges_v)
             .why("grid:percent")?,
@@ -4953,7 +4959,7 @@ fn layout_impl(
                     && !block::is_inline_grid(style) =>
             {
                 let mut width = ratio.inline_from_block(clamp_block(height));
-                if style.min_width == Dimension::Auto && !block::non_visible_overflow(style) {
+                if style.min_width() == Dimension::Auto && !block::non_visible_overflow(style) {
                     let floor = min_max(flat, index, space)
                         .why("grid:ratio-min")?
                         .min
@@ -4963,9 +4969,9 @@ fn layout_impl(
                 width = block::clamp_inline_size(style, space, edges_h, width);
                 let mut definite = style.clone();
                 definite.width = Dimension::Px(width);
-                definite.min_width = Dimension::Auto;
-                definite.max_width = Dimension::Auto;
-                definite.box_sizing = BoxSizing::ContentBox;
+                definite.set_min_width(Dimension::Auto);
+                definite.set_max_width(Dimension::Auto);
+                definite.set_box_sizing(BoxSizing::ContentBox);
                 metrics = block::resolve_inline(&definite, space);
                 inner_width = metrics.content_width.max(0.0);
             }
@@ -4977,14 +4983,14 @@ fn layout_impl(
                 // The automatic minimum size floors it at the content height
                 // (grid-aspect-ratio-039).
                 ratio_block_floor =
-                    style.min_height == Dimension::Auto && !block::non_visible_overflow(style);
+                    style.min_height() == Dimension::Auto && !block::non_visible_overflow(style);
             }
             _ => {}
         }
     }
     let font = style.font_size.max(0.0);
-    let column_gap = style.column_gap.unwrap_or(style.gap).max(0.0);
-    let row_gap = style.row_gap.unwrap_or(style.gap).max(0.0);
+    let column_gap = style.column_gap().unwrap_or(style.gap()).max(0.0);
+    let row_gap = style.row_gap().unwrap_or(style.gap()).max(0.0);
     let column_sub = columns_spec(style).is_some_and(is_subgrid_axis);
     let row_sub = style.grid_rows().is_some_and(is_subgrid_axis);
     // `keyword` is cleared whenever measure is set (see above), so a
@@ -5129,13 +5135,13 @@ fn layout_impl(
     // has no basis and the grid stays on the legacy engine.
     let mut repeat_cap = None;
     if (measure || keyword.is_some()) && columns_template.auto_fit.is_some() {
-        let max = match style.max_width {
+        let max = match style.max_width() {
             Dimension::Px(value) => value,
             Dimension::Percent(percent) => space.available_inline * percent / 100.0,
             _ => return super::bail("grid:intrinsic-repeat"),
         };
         let edges = bl + br + pl + pr;
-        let content = match style.box_sizing {
+        let content = match style.box_sizing() {
             BoxSizing::BorderBox => (max - edges).max(0.0),
             BoxSizing::ContentBox => max,
         };
@@ -5179,14 +5185,14 @@ fn layout_impl(
             let gaps = sizing_gap * columns_template.tracks.len().saturating_sub(1) as f32;
             inner_width = sum + gaps;
             let edges = bl + br + pl + pr;
-            let to_content = |value: f32| match style.box_sizing {
+            let to_content = |value: f32| match style.box_sizing() {
                 BoxSizing::BorderBox => (value - edges).max(0.0),
                 BoxSizing::ContentBox => value,
             };
-            if let Dimension::Px(max) = style.max_width {
+            if let Dimension::Px(max) = style.max_width() {
                 inner_width = inner_width.min(to_content(max));
             }
-            if let Dimension::Px(min) = style.min_width {
+            if let Dimension::Px(min) = style.min_width() {
                 inner_width = inner_width.max(to_content(min));
             }
             if let Some(gap) = percent_gap(
@@ -5287,7 +5293,7 @@ fn layout_impl(
         if row_sub {
             row = row.clamp_start_to_subgrid();
         }
-        pending.push((Some(column), Some(row), child_style.order, child, ordinal));
+        pending.push((Some(column), Some(row), child_style.order(), child, ordinal));
     }
     sort_placement_order(&mut pending);
     let placed = place_items(&pending, explicit_cols, explicit_rows, flow).why("grid:place")?;
@@ -5384,8 +5390,8 @@ fn layout_impl(
             || !matches!(child_style.height, Dimension::Auto)
             || has_marker(child_style, HEIGHT_KEYWORD)
             || item_width_keyword(flat, item.index).is_some()
-            || !explicit_stretch(style, child_style.align_self, true)
-            || explicit_stretch(style, child_style.justify_self, false)
+            || !explicit_stretch(style, child_style.align_self(), true)
+            || explicit_stretch(style, child_style.justify_self(), false)
             || matches!(child_style.margin.top, Spacing::Auto)
             || matches!(child_style.margin.bottom, Spacing::Auto)
             || matches!(child_style.margin.left, Spacing::Auto)
@@ -5456,7 +5462,7 @@ fn layout_impl(
         // size depends on the containing block (or is auto) has an
         // automatic minimum clamped to that max.
         if item.col_span == 1
-            && matches!(child_style.min_width, Dimension::Auto)
+            && matches!(child_style.min_width(), Dimension::Auto)
             && !has_marker(child_style, "--w3cos-internal-width-keyword")
             && matches!(
                 child_style.width,
@@ -5644,10 +5650,13 @@ fn layout_impl(
         let area = inline_of(item);
         let replaced = block::is_replaced_item(flat, item.index);
         let mut justify = align_pack(used_item_align(
-            style.justify_items,
-            child_style.justify_self,
+            style.justify_items(),
+            child_style.justify_self(),
         ));
-        let mut align = align_pack(used_item_align(style.align_items, child_style.align_self));
+        let mut align = align_pack(used_item_align(
+            style.align_items(),
+            child_style.align_self(),
+        ));
         // An authored `first baseline` / `last baseline` keyword outside
         // the supported shapes keeps its earlier treatment (laid out as
         // stretch); only the plain `baseline` forms fall back there.
@@ -5684,8 +5693,8 @@ fn layout_impl(
             let block_stretch_wins = ratio_item
                 && !replaced
                 && align == Pack::Stretch
-                && explicit_stretch(style, child_style.align_self, true)
-                && !explicit_stretch(style, child_style.justify_self, false);
+                && explicit_stretch(style, child_style.align_self(), true)
+                && !explicit_stretch(style, child_style.justify_self(), false);
             let both_auto = ratio_item
                 && !replaced
                 && !block_stretch_wins
@@ -5695,11 +5704,11 @@ fn layout_impl(
                 && item_width_keyword(flat, item.index).is_none();
             if justify == Pack::Stretch
                 && !both_auto
-                && !explicit_stretch(style, child_style.justify_self, false)
+                && !explicit_stretch(style, child_style.justify_self(), false)
             {
                 justify = Pack::Start;
             }
-            if align == Pack::Stretch && !explicit_stretch(style, child_style.align_self, true) {
+            if align == Pack::Stretch && !explicit_stretch(style, child_style.align_self(), true) {
                 align = Pack::Start;
             }
         }
@@ -5716,7 +5725,7 @@ fn layout_impl(
         // Half of (subgrid gap − parent gap) sits on the side that faces a
         // gutter, so a stretched item shrinks and a definite item only shifts.
         if column_sub {
-            let half = from_units(gap_half(style.column_gap, column_gap_u));
+            let half = from_units(gap_half(style.column_gap(), column_gap_u));
             if item.col > 0 {
                 ml += half;
             }
@@ -5725,7 +5734,7 @@ fn layout_impl(
             }
         }
         if row_sub {
-            let half = from_units(gap_half(style.row_gap, row_gap_u));
+            let half = from_units(gap_half(style.row_gap(), row_gap_u));
             if item.row > 0 {
                 mt += half;
             }
@@ -5933,7 +5942,7 @@ fn layout_impl(
             // §6.6: no automatic minimum for a scroll container.
             let child_style = flat[item.index].style;
             let minimum = if block::scrolls_in_axis(child_style, false)
-                && matches!(child_style.min_height, Dimension::Auto)
+                && matches!(child_style.min_height(), Dimension::Auto)
             {
                 units(item.edges_v) + item.margin_u[0] + item.margin_u[2]
             } else {
@@ -6258,7 +6267,7 @@ fn layout_impl(
 
     let origin_x = units(bl + pl);
     let origin_y = units(bt + pt);
-    let rtl = style.direction == TextDirection::Rtl;
+    let rtl = style.direction() == TextDirection::Rtl;
     let flip_y = marker(style, VERTICAL_MARKER).is_some_and(|value| value.contains("flip-y"));
     let mut children = Vec::with_capacity(built.len());
     let mut pending_oof = Vec::new();
@@ -6472,8 +6481,8 @@ fn layout_impl(
                 Pack::End
             } else {
                 align_pack(used_item_align(
-                    style.justify_items,
-                    child_style.justify_self,
+                    style.justify_items(),
+                    child_style.justify_self(),
                 ))
             }
         });
@@ -6481,7 +6490,10 @@ fn layout_impl(
             if last_baseline(style, child_style, true) {
                 Pack::End
             } else {
-                align_pack(used_item_align(style.align_items, child_style.align_self))
+                align_pack(used_item_align(
+                    style.align_items(),
+                    child_style.align_self(),
+                ))
             }
         });
         let border_w = definite_border(
@@ -6799,7 +6811,7 @@ fn pack_content(pack: Pack) -> AlignContent {
 /// (percent gaps, intrinsic keywords, overflow alignment, ...) is not
 /// transposed, so that container keeps its previous behavior.
 fn vertical_container_markers_ok(style: &Style, inline_root: bool) -> bool {
-    style.custom_properties.as_ref().is_none_or(|props| {
+    style.custom_properties().as_ref().is_none_or(|props| {
         props.iter().all(|(key, value)| {
             if !key.starts_with("--w3cos-internal-") || vertical_inert_marker(key) {
                 return true;
@@ -6863,7 +6875,7 @@ fn abspos_alignment_unmodelled(container: &Style, _child: &Style) -> bool {
 /// vertical grid keeps the physical sides, so the insets resolve against the
 /// same grid area and the static position keeps the grid-area alignment.
 fn insets_auto_or_length(style: &Style) -> bool {
-    [style.top, style.right, style.bottom, style.left]
+    [style.top(), style.right(), style.bottom(), style.left()]
         .iter()
         .all(|inset| matches!(inset, Dimension::Auto | Dimension::Px(_)))
 }
@@ -6873,8 +6885,8 @@ fn insets_auto_or_length(style: &Style) -> bool {
 /// child's own writing mode and direction.
 fn self_start_sides(child: &Style) -> (bool, bool) {
     use w3cos_std::style::WritingMode;
-    let ltr = child.direction != TextDirection::Rtl;
-    match child.writing_mode {
+    let ltr = child.direction() != TextDirection::Rtl;
+    match child.writing_mode() {
         WritingMode::VerticalLr => (true, ltr),
         WritingMode::VerticalRl => (false, ltr),
         _ => (ltr, true),
@@ -6885,7 +6897,7 @@ fn self_start_sides(child: &Style) -> (bool, bool) {
 /// the ordinary path inside the transposed grid.
 fn horizontal_text_item(flat: &[FlatNodeInfo], child: usize) -> bool {
     use w3cos_std::style::WritingMode;
-    flat[child].style.writing_mode == WritingMode::HorizontalTb
+    flat[child].style.writing_mode() == WritingMode::HorizontalTb
         && flat[child].style.display == Display::Block
         && (child + 1..flat[child].subtree_end).all(|node| {
             matches!(flat[node].kind, w3cos_std::ComponentKind::Text { content }
@@ -6940,7 +6952,7 @@ fn authored_auto_places(
         }
         let column = resolve_axis(placement(child_style, false), &col_names, explicit_cols)?;
         let row = resolve_axis(placement(child_style, true), &row_names, explicit_rows)?;
-        pending.push((Some(column), Some(row), child_style.order, child, ordinal));
+        pending.push((Some(column), Some(row), child_style.order(), child, ordinal));
     }
     sort_placement_order(&mut pending);
     Some(
@@ -6969,7 +6981,7 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
     let mut patched = Vec::new();
     for (index, node) in flat.iter().enumerate() {
         let style = node.style;
-        let block_rl = match style.writing_mode {
+        let block_rl = match style.writing_mode() {
             WritingMode::VerticalRl => true,
             WritingMode::VerticalLr => false,
             _ => {
@@ -6989,8 +7001,8 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
         // First-baseline typographic groups are laid out after the
         // transpose. Last-baseline still stays on the previous path.
         let baseline_container = !last_baseline
-            && (is_baseline(style.align_items)
-                || is_baseline(style.justify_items)
+            && (is_baseline(style.align_items())
+                || is_baseline(style.justify_items())
                 || container_wants_block_baseline(style));
         let sized = |dim: Dimension| match dim {
             Dimension::Px(_) => true,
@@ -7000,10 +7012,10 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
         if !(style.display == Display::Grid || inline_root)
             || !sized(style.width)
             || !sized(style.height)
-            || !matches!(style.min_width, Dimension::Auto)
-            || !matches!(style.min_height, Dimension::Auto)
-            || !matches!(style.max_width, Dimension::Auto)
-            || !matches!(style.max_height, Dimension::Auto)
+            || !matches!(style.min_width(), Dimension::Auto)
+            || !matches!(style.min_height(), Dimension::Auto)
+            || !matches!(style.max_width(), Dimension::Auto)
+            || !matches!(style.max_height(), Dimension::Auto)
             || super::flex::percent_spacing(&style.margin)
             || super::flex::percent_spacing(&style.padding)
             || last_baseline
@@ -7019,7 +7031,7 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
         }
         let mut items = Vec::new();
         let mut simple = true;
-        let rtl = style.direction == TextDirection::Rtl;
+        let rtl = style.direction() == TextDirection::Rtl;
         // A scroll container paints its scrollbars in the physical frame the
         // transposed layout does not model (grid-container-scrollbar-vertical-*),
         // so static text items keep their previous path there.
@@ -7030,7 +7042,7 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
             // box of the transposed (physical) grid.
             let static_horizontal_text = static_text_ok
                 && child_style.position == Position::Static
-                && child_style.direction == TextDirection::Ltr
+                && child_style.direction() == TextDirection::Ltr
                 && flat[child].subtree_end > child + 1
                 && horizontal_text_item(flat, child);
             // Same or opposite vertical writing mode: typographic
@@ -7051,11 +7063,11 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                     && static_text_ok
                     && (super::orthogonal::grid_item_text_flow(flat, child).is_some()
                         || static_horizontal_text)))
-                || !(child_style.writing_mode == style.writing_mode
+                || !(child_style.writing_mode() == style.writing_mode()
                     || child_style.position == Position::Absolute
                     || static_horizontal_text
                     || typographic_vertical_text)
-                || !(child_style.direction == style.direction
+                || !(child_style.direction() == style.direction()
                     || child_style.position == Position::Absolute
                     || static_horizontal_text
                     || typographic_vertical_text)
@@ -7073,20 +7085,23 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                             .is_some_and(|keyword| keyword.contains("last"))))
                 || super::flex::percent_spacing(&child_style.margin)
                 || super::flex::percent_spacing(&child_style.padding)
-                || child_style.custom_properties.as_ref().is_some_and(|props| {
-                    props.keys().any(|key| {
-                        key.starts_with("--w3cos-internal-")
-                            && !vertical_inert_marker(key)
-                            && !(key == super::inline::IFC_MARKER
-                                && flat[child].subtree_end > child + 1)
-                            && !(child_style.position == Position::Absolute
-                                && key == "--w3cos-internal-overflow-alignment")
-                            && key != "--w3cos-internal-align-self"
-                            && key != "--w3cos-internal-justify-self"
-                            && key != "--w3cos-internal-align-items"
-                            && key != "--w3cos-internal-justify-items"
+                || child_style
+                    .custom_properties()
+                    .as_ref()
+                    .is_some_and(|props| {
+                        props.keys().any(|key| {
+                            key.starts_with("--w3cos-internal-")
+                                && !vertical_inert_marker(key)
+                                && !(key == super::inline::IFC_MARKER
+                                    && flat[child].subtree_end > child + 1)
+                                && !(child_style.position == Position::Absolute
+                                    && key == "--w3cos-internal-overflow-alignment")
+                                && key != "--w3cos-internal-align-self"
+                                && key != "--w3cos-internal-justify-self"
+                                && key != "--w3cos-internal-align-items"
+                                && key != "--w3cos-internal-justify-items"
+                        })
                     })
-                })
             {
                 simple = false;
                 break;
@@ -7132,15 +7147,15 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
             ng.grid_auto_flow = Some(flow);
             std::mem::swap(&mut ng.grid_auto_rows, &mut ng.grid_auto_columns);
         }
-        transposed.grid_template_columns = rows;
-        transposed.row_gap = Some(style.column_gap.unwrap_or(style.gap));
-        transposed.column_gap = Some(style.row_gap.unwrap_or(style.gap));
-        transposed.align_items = style.justify_items;
-        transposed.justify_items = style.align_items;
-        transposed.align_content = pack_content(column_pack(style));
-        transposed.direction = direction;
+        transposed.set_grid_template_columns(rows);
+        transposed.set_row_gap(Some(style.column_gap().unwrap_or(style.gap())));
+        transposed.set_column_gap(Some(style.row_gap().unwrap_or(style.gap())));
+        transposed.set_align_items(style.justify_items());
+        transposed.set_justify_items(style.align_items());
+        transposed.set_align_content(pack_content(column_pack(style)));
+        transposed.set_direction(direction);
         let props = transposed
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default);
         props.insert(
             JUSTIFY_KEYWORD.to_string(),
@@ -7180,8 +7195,8 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                     ng.grid_row_used = Some(line_range(*col, *col_span));
                 }
             }
-            item.align_self = child_style.justify_self;
-            item.justify_self = child_style.align_self;
+            item.set_align_self(child_style.justify_self());
+            item.set_justify_self(child_style.align_self());
             if child_style.position == Position::Absolute {
                 // The enum folds `self-start` / `self-end` into `auto`; the
                 // child shares the container's writing mode, so they are
@@ -7197,10 +7212,10 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                     (AlignSelf::FlexEnd, AlignSelf::FlexStart)
                 };
                 match marker(child_style, "--w3cos-internal-align-self") {
-                    Some("self-start") => item.justify_self = to_start,
-                    Some("self-end") => item.justify_self = to_end,
+                    Some("self-start") => item.set_justify_self(to_start),
+                    Some("self-end") => item.set_justify_self(to_end),
                     Some(keyword) if keyword.contains("last") => {
-                        item.justify_self = AlignSelf::FlexEnd;
+                        item.set_justify_self(AlignSelf::FlexEnd);
                     }
                     _ => {}
                 }
@@ -7208,24 +7223,20 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                 // top to bottom for an ltr container: `left` is its start
                 // (line-left is the top edge), `right` its end.
                 match marker(child_style, "--w3cos-internal-justify-self") {
-                    Some("left") => item.align_self = AlignSelf::FlexStart,
-                    Some("right") => item.align_self = AlignSelf::FlexEnd,
-                    Some("self-start") => {
-                        item.align_self = if top_start {
-                            AlignSelf::FlexStart
-                        } else {
-                            AlignSelf::FlexEnd
-                        }
-                    }
-                    Some("self-end") => {
-                        item.align_self = if top_start {
-                            AlignSelf::FlexEnd
-                        } else {
-                            AlignSelf::FlexStart
-                        }
-                    }
+                    Some("left") => item.set_align_self(AlignSelf::FlexStart),
+                    Some("right") => item.set_align_self(AlignSelf::FlexEnd),
+                    Some("self-start") => item.set_align_self(if top_start {
+                        AlignSelf::FlexStart
+                    } else {
+                        AlignSelf::FlexEnd
+                    }),
+                    Some("self-end") => item.set_align_self(if top_start {
+                        AlignSelf::FlexEnd
+                    } else {
+                        AlignSelf::FlexStart
+                    }),
                     Some(keyword) if keyword.contains("last") => {
-                        item.align_self = AlignSelf::FlexEnd;
+                        item.set_align_self(AlignSelf::FlexEnd);
                     }
                     _ => {}
                 }
@@ -7237,14 +7248,14 @@ pub(super) fn vertical_grid_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)>
                 // An item with text keeps its own (ltr) direction: its
                 // text is laid out by the orthogonal root path, which
                 // transposes it as ltr.
-                item.custom_properties
+                item.custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(
                         super::orthogonal::GRID_ITEM_MARKER.to_string(),
                         String::new(),
                     );
             } else {
-                item.direction = direction;
+                item.set_direction(direction);
             }
             patched.push((child, item));
         }
@@ -7359,21 +7370,23 @@ mod tests {
     }
 
     fn block_box(width: Option<f32>, height: Option<f32>) -> Style {
-        Style {
-            display: Display::Block,
-            width: width.map(Dimension::Px).unwrap_or(Dimension::Auto),
-            height: height.map(Dimension::Px).unwrap_or(Dimension::Auto),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = width.map(Dimension::Px).unwrap_or(Dimension::Auto);
+            __style.height = height.map(Dimension::Px).unwrap_or(Dimension::Auto);
+            __style
         }
     }
 
     fn grid_style(width: f32, height: Option<f32>, columns: Option<&str>) -> Style {
-        Style {
-            display: Display::Grid,
-            width: Dimension::Px(width),
-            height: height.map(Dimension::Px).unwrap_or(Dimension::Auto),
-            grid_template_columns: columns.map(str::to_string),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(width);
+            __style.height = height.map(Dimension::Px).unwrap_or(Dimension::Auto);
+            __style.set_grid_template_columns(columns.map(str::to_string));
+            __style
         }
     }
 
@@ -7410,10 +7423,10 @@ mod tests {
     }
 
     fn mark_justify(style: &mut Style, keyword: &str) {
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-justify-content".to_string(),
             keyword.to_string(),
-        )]));
+        )])));
     }
 
     #[test]
@@ -7492,8 +7505,8 @@ mod tests {
     #[test]
     fn fr_remainder_goes_to_the_last_flexible_tracks() {
         let mut container = grid_style(200.0, None, Some("40px 1fr 2fr"));
-        container.column_gap = Some(10.0);
-        container.row_gap = Some(6.0);
+        container.set_column_gap(Some(10.0));
+        container.set_row_gap(Some(6.0));
         expect(
             &Component::boxed(
                 container,
@@ -7582,7 +7595,7 @@ mod tests {
     #[test]
     fn auto_items_stretch_to_the_row() {
         let mut item = block_box(None, None);
-        item.min_height = Dimension::Px(10.0);
+        item.set_min_height(Dimension::Px(10.0));
         expect(
             &Component::boxed(
                 grid_style(200.0, Some(80.0), None),
@@ -7595,9 +7608,9 @@ mod tests {
             ],
         );
         let mut first = block_box(None, None);
-        first.min_height = Dimension::Px(18.0);
+        first.set_min_height(Dimension::Px(18.0));
         let mut columns = grid_style(200.0, None, Some("100px 1fr"));
-        columns.column_gap = Some(8.0);
+        columns.set_column_gap(Some(8.0));
         expect(
             &Component::boxed(
                 columns,
@@ -7640,7 +7653,7 @@ mod tests {
         let mut cell = block_box(None, None);
         cell.margin = edges(2.0, 2.0, 2.0, 2.0);
         cell.padding = edges(4.0, 4.0, 4.0, 4.0);
-        cell.min_height = Dimension::Px(18.0);
+        cell.set_min_height(Dimension::Px(18.0));
         expect(
             &Component::boxed(
                 grid_style(400.0, None, Some("1fr 1fr 1fr 1fr")),
@@ -7654,7 +7667,7 @@ mod tests {
     fn container_border_and_padding_offset_the_tracks() {
         let mut container = grid_style(200.0, None, Some("1fr 1fr"));
         container.padding = edges(5.0, 5.0, 5.0, 5.0);
-        container.border_width = 3.0;
+        container.set_border_width(3.0);
         expect(
             &Component::boxed(
                 container,
@@ -7675,7 +7688,7 @@ mod tests {
     fn percent_and_border_box_item_widths() {
         let mut border_box = block_box(None, Some(10.0));
         border_box.width = Dimension::Percent(50.0);
-        border_box.box_sizing = BoxSizing::BorderBox;
+        border_box.set_box_sizing(BoxSizing::BorderBox);
         border_box.padding = edges(4.0, 4.0, 4.0, 4.0);
         let mut content_box = block_box(None, Some(10.0));
         content_box.width = Dimension::Percent(50.0);
@@ -7750,7 +7763,7 @@ mod tests {
             &[(1, [0.0, 0.0, 100.0, 10.0]), (2, [100.0, 0.0, 100.0, 10.0])],
         );
         let mut center = grid_style(200.0, None, Some("80px 80px"));
-        center.justify_content = JustifyContent::Center;
+        center.set_justify_content(JustifyContent::Center);
         expect(
             &Component::boxed(
                 center,
@@ -7762,7 +7775,7 @@ mod tests {
             &[(1, [20.0, 0.0, 80.0, 10.0]), (2, [100.0, 0.0, 80.0, 10.0])],
         );
         let mut placed = block_box(None, Some(10.0));
-        placed.grid_column = Some("2".to_string());
+        placed.set_grid_column(Some("2".to_string()));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("100px 100px")),
@@ -7771,7 +7784,7 @@ mod tests {
             &[(1, [100.0, 0.0, 100.0, 10.0])],
         );
         let mut spanned = block_box(None, Some(10.0));
-        spanned.grid_column = Some("span 2".to_string());
+        spanned.set_grid_column(Some("span 2".to_string()));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("100px 100px")),
@@ -7800,7 +7813,7 @@ mod tests {
         // `repeat(auto-fit)` inside the subgrid keyword, and a specified
         // size on the subgridded axis, stay on the legacy engine.
         let mut repeated = subgrid_box(Some("subgrid repeat(auto-fit, [a])"), None);
-        repeated.grid_column = Some("1 / -1".to_string());
+        repeated.set_grid_column(Some("1 / -1".to_string()));
         falls_back(
             grid_style(200.0, None, Some("100px 100px")),
             vec![Component::boxed(
@@ -7810,7 +7823,7 @@ mod tests {
         );
         let mut sized = subgrid_box(Some("subgrid"), None);
         sized.width = Dimension::Px(50.0);
-        sized.grid_column = Some("1 / -1".to_string());
+        sized.set_grid_column(Some("1 / -1".to_string()));
         falls_back(
             grid_style(200.0, None, Some("100px 100px")),
             vec![Component::boxed(
@@ -7868,13 +7881,13 @@ mod tests {
                 Some(100.0),
                 Some("repeat(auto-fill, auto auto 100px)"),
             );
-            style.custom_properties = Some(CustomProperties::from_iter([(
+            style.set_custom_properties(Some(CustomProperties::from_iter([(
                 "--w3cos-internal-grid-lanes".to_string(),
                 "1".to_string(),
-            )]));
+            )])));
             let item = || {
                 let mut item = block_box(Some(30.0), Some(100.0));
-                item.grid_column = Some(span.to_string());
+                item.set_grid_column(Some(span.to_string()));
                 leaf(item)
             };
             Component::boxed(style, vec![item(), item(), item(), item()])
@@ -7925,7 +7938,7 @@ mod tests {
             ]
         };
         let mut sub = subgrid_box(Some("subgrid"), None);
-        sub.grid_column = Some("1 / -1".to_string());
+        sub.set_grid_column(Some("1 / -1".to_string()));
         expect(
             &Component::boxed(
                 grid_style(180.0, None, Some("40px 60px 80px")),
@@ -7938,7 +7951,7 @@ mod tests {
             ],
         );
         let mut gapped = grid_style(200.0, None, Some("40px 60px 80px"));
-        gapped.column_gap = Some(10.0);
+        gapped.set_column_gap(Some(10.0));
         expect(
             &Component::boxed(gapped, vec![Component::boxed(sub.clone(), items())]),
             &[
@@ -7948,9 +7961,9 @@ mod tests {
             ],
         );
         let mut span = subgrid_box(Some("subgrid"), None);
-        span.grid_column = Some("2 / span 2".to_string());
+        span.set_grid_column(Some("2 / span 2".to_string()));
         let mut parent = grid_style(200.0, None, Some("40px 60px 80px"));
-        parent.column_gap = Some(10.0);
+        parent.set_column_gap(Some(10.0));
         expect(
             &Component::boxed(
                 parent,
@@ -7969,7 +7982,7 @@ mod tests {
             ],
         );
         let mut edged = sub.clone();
-        edged.border_width = 2.0;
+        edged.set_border_width(2.0);
         edged.padding = edges(0.0, 4.0, 0.0, 4.0);
         expect(
             &Component::boxed(
@@ -8020,7 +8033,7 @@ mod tests {
     fn subgrid_contributes_auto_fr_minmax_and_intrinsic_tracks() {
         // Chrome, body margin 0. auto/auto in 200px splits the extra 130.
         let mut sub = subgrid_box(Some("subgrid"), None);
-        sub.grid_column = Some("1 / -1".to_string());
+        sub.set_grid_column(Some("1 / -1".to_string()));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("auto auto")),
@@ -8040,7 +8053,7 @@ mod tests {
         );
         // Subgrid column-gap 20, parent gap 0. Bases 50 and 40, item 2 at 115.
         let mut gapped = sub.clone();
-        gapped.column_gap = Some(20.0);
+        gapped.set_column_gap(Some(20.0));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("auto auto")),
@@ -8056,9 +8069,9 @@ mod tests {
         );
         // Parent gap 10, subgrid gap 30. Item 2 at 120.
         let mut parent_gap = grid_style(200.0, None, Some("auto auto"));
-        parent_gap.column_gap = Some(10.0);
+        parent_gap.set_column_gap(Some(10.0));
         let mut wider = sub.clone();
-        wider.column_gap = Some(30.0);
+        wider.set_column_gap(Some(30.0));
         expect(
             &Component::boxed(
                 parent_gap,
@@ -8074,8 +8087,8 @@ mod tests {
         );
         // Fixed tracks, subgrid gap 20. Stretch items shrink to a 20px gutter.
         let mut fixed_gap = subgrid_box(Some("subgrid"), None);
-        fixed_gap.grid_column = Some("1 / -1".to_string());
-        fixed_gap.column_gap = Some(20.0);
+        fixed_gap.set_grid_column(Some("1 / -1".to_string()));
+        fixed_gap.set_column_gap(Some(20.0));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("100px 100px")),
@@ -8146,9 +8159,9 @@ mod tests {
         // Parent [a] every other line. Child `span a / a -1` is the first
         // two tracks of a 3-track span (100px).
         let mut child = block_box(None, Some(10.0));
-        child.grid_column = Some("span a / a -1".to_string());
+        child.set_grid_column(Some("span a / a -1".to_string()));
         let mut sub = subgrid_box(Some("subgrid"), None);
-        sub.grid_column = Some("1 / span 3".to_string());
+        sub.set_grid_column(Some("1 / span 3".to_string()));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("[a] 50px 50px [a] 50px 50px [a]")),
@@ -8158,9 +8171,9 @@ mod tests {
         );
         // Own names: b is line 1, b 2 is line 3. 40px tracks, item at 40×80.
         let mut named_child = block_box(None, Some(10.0));
-        named_child.grid_column = Some("b / b 2".to_string());
+        named_child.set_grid_column(Some("b / b 2".to_string()));
         let mut own = subgrid_box(Some("subgrid [x] [b] [] [b]"), None);
-        own.grid_column = Some("1 / -1".to_string());
+        own.set_grid_column(Some("1 / -1".to_string()));
         expect(
             &Component::boxed(
                 grid_style(160.0, None, Some("40px 40px 40px 40px")),
@@ -8174,7 +8187,7 @@ mod tests {
     fn template_areas_name_implicit_start_and_end_lines() {
         let item = |column: &str, row: &str| {
             let mut style = block_box(None, None);
-            style.grid_column = Some(column.to_string());
+            style.set_grid_column(Some(column.to_string()));
             style.grid_ng_mut().grid_row = Some(row.to_string());
             leaf(style)
         };
@@ -8203,7 +8216,7 @@ mod tests {
         style.grid_ng_mut().grid_template_areas = Some("\"a b\" \"a b\"".to_string());
         style.grid_ng_mut().grid_auto_rows = Some("20px".to_string());
         let mut second = block_box(None, None);
-        second.grid_column = Some("b".to_string());
+        second.set_grid_column(Some("b".to_string()));
         second.grid_ng_mut().grid_row = Some("b".to_string());
         expect(
             &Component::boxed(style, vec![leaf(second)]),
@@ -8225,7 +8238,7 @@ mod tests {
         // Content 40+25+60+15 = 140. Extra 60 / 4 = 15.
         // Tracks 55, 40, 75, 30. Inner span is 95.
         let mut inner = subgrid_box(Some("subgrid"), None);
-        inner.grid_column = Some("span 2".to_string());
+        inner.set_grid_column(Some("span 2".to_string()));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("auto auto auto auto")),
@@ -8256,7 +8269,7 @@ mod tests {
         let mut parent = grid_style(120.0, Some(80.0), Some("40px 80px"));
         rows(&mut parent, "30px 50px");
         let mut sub = subgrid_box(Some("subgrid"), Some("subgrid"));
-        sub.grid_column = Some("1 / -1".to_string());
+        sub.set_grid_column(Some("1 / -1".to_string()));
         row_placement(&mut sub, "1 / -1");
         expect(
             &Component::boxed(
@@ -8311,8 +8324,8 @@ mod tests {
         row_placement(&mut sub, "1 / -1");
         sub.margin = edges(8.0, 0.0, 6.0, 0.0);
         sub.padding = edges(3.0, 0.0, 4.0, 0.0);
-        sub.border_top_width = Some(2.0);
-        sub.border_bottom_width = Some(1.0);
+        sub.set_border_top_width(Some(2.0));
+        sub.set_border_bottom_width(Some(1.0));
         expect(
             &Component::boxed(
                 parent,
@@ -8363,9 +8376,10 @@ mod tests {
         );
         // An empty grid has no implicit track, so grid-auto-columns does
         // not give it a max-content width (Chrome, abspos/empty-grid-001).
-        let mut empty = Style {
-            display: Display::Grid,
-            ..Style::default()
+        let mut empty = {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style
         };
         empty.grid_ng_mut().grid_auto_columns = Some("200px".to_string());
         let mut outer = grid_style(400.0, None, None);
@@ -8382,7 +8396,7 @@ mod tests {
         // is 90px and the 1fr 2fr rows split it (Chrome: 30px and 60px).
         let mut style = grid_style(200.0, None, Some("50px"));
         style.grid_ng_mut().grid_template_rows = Some("1fr 2fr".to_string());
-        style.custom_properties = Some(CustomProperties::from_iter([
+        style.set_custom_properties(Some(CustomProperties::from_iter([
             (
                 "--w3cos-internal-size-containment".to_string(),
                 "1".to_string(),
@@ -8391,7 +8405,7 @@ mod tests {
                 "--w3cos-internal-contain-intrinsic-size".to_string(),
                 "80 90".to_string(),
             ),
-        ]));
+        ])));
         let items = (0..2)
             .map(|_| leaf(block_box(None, None)))
             .collect::<Vec<_>>();
@@ -8413,7 +8427,7 @@ mod tests {
             let mut child = block_box(None, Some(10.0));
             child.position = Position::Absolute;
             child.width = Dimension::Percent(100.0);
-            child.grid_column = Some(column.to_string());
+            child.set_grid_column(Some(column.to_string()));
             leaf(child)
         };
         expect(
@@ -8429,17 +8443,18 @@ mod tests {
         // left margin stays on its physical left.
         let mut style = grid_style(200.0, None, Some("50px 50px"));
         style.display = Display::Flex;
-        style.direction = TextDirection::Rtl;
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_direction(TextDirection::Rtl);
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-grid-lanes".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let mut second = block_box(Some(20.0), Some(10.0));
         second.margin.left = Spacing::Px(5.0);
         let host = Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(
                 style,
@@ -8460,7 +8475,7 @@ mod tests {
         // size-contained case is on NG.
         let mut style = grid_style(200.0, None, None);
         style.grid_ng_mut().grid_template_rows = Some("30px 30px".to_string());
-        style.custom_properties = Some(CustomProperties::from_iter([
+        style.set_custom_properties(Some(CustomProperties::from_iter([
             ("--w3cos-internal-grid-lanes".to_string(), "1".to_string()),
             (
                 "--w3cos-internal-size-containment".to_string(),
@@ -8470,7 +8485,7 @@ mod tests {
                 "--w3cos-internal-contain-intrinsic-size".to_string(),
                 "200 60".to_string(),
             ),
-        ]));
+        ])));
         let items = (0..4)
             .map(|_| leaf(block_box(Some(20.0), None)))
             .collect::<Vec<_>>();
@@ -8491,16 +8506,18 @@ mod tests {
         // (plus the 5px gap for a two-row span) afterwards.
         let mut style = grid_style(200.0, None, Some("77px 88px"));
         style.grid_ng_mut().grid_template_rows = Some("55px 66px".to_string());
-        style.row_gap = Some(5.0);
+        style.set_row_gap(Some(5.0));
         let tall = || {
-            leaf(Style {
-                height: Dimension::Percent(100.0),
-                ..block_box(None, None)
+            leaf({
+                let mut __style = block_box(None, None);
+                __style.height = Dimension::Percent(100.0);
+                __style
             })
         };
-        let half = leaf(Style {
-            height: Dimension::Percent(50.0),
-            ..block_box(None, None)
+        let half = leaf({
+            let mut __style = block_box(None, None);
+            __style.height = Dimension::Percent(50.0);
+            __style
         });
         expect(
             &Component::boxed(style, vec![tall(), tall(), half]),
@@ -8519,7 +8536,7 @@ mod tests {
         // height the rows size with no gap (20px tall) and the gap is then
         // 10% of that, so the rows overflow.
         let gap = |style: &mut Style| {
-            style.custom_properties = Some(CustomProperties::from_iter([
+            style.set_custom_properties(Some(CustomProperties::from_iter([
                 (
                     "--w3cos-internal-column-gap-percent".to_string(),
                     "10 0".to_string(),
@@ -8528,7 +8545,7 @@ mod tests {
                     "--w3cos-internal-row-gap-percent".to_string(),
                     "10 0".to_string(),
                 ),
-            ]));
+            ])));
         };
         let items = || {
             (0..3)
@@ -8556,7 +8573,7 @@ mod tests {
         // bottom, so the shorter item sits on the taller one's bottom edge
         // and the row is as tall as the group (30px).
         let mut style = grid_style(100.0, Some(30.0), Some("50px 50px"));
-        style.align_items = AlignItems::Baseline;
+        style.set_align_items(AlignItems::Baseline);
         expect(
             &Component::boxed(
                 style,
@@ -8573,7 +8590,7 @@ mod tests {
         margined.margin = w3cos_std::style::Edges::default();
         margined.margin.top = Spacing::Px(4.0);
         let mut style = grid_style(100.0, Some(30.0), Some("50px 50px"));
-        style.align_items = AlignItems::Baseline;
+        style.set_align_items(AlignItems::Baseline);
         expect(
             &Component::boxed(
                 style,
@@ -8592,9 +8609,9 @@ mod tests {
         // the 10px horizontal box, 20px down in the 30px row.
         use w3cos_std::style::WritingMode;
         let mut style = grid_style(150.0, Some(30.0), Some("50px 50px 50px"));
-        style.align_items = AlignItems::Baseline;
+        style.set_align_items(AlignItems::Baseline);
         let mut orthogonal = block_box(Some(50.0), Some(10.0));
-        orthogonal.writing_mode = WritingMode::VerticalLr;
+        orthogonal.set_writing_mode(WritingMode::VerticalLr);
         expect(
             &Component::boxed(
                 style,
@@ -8616,7 +8633,7 @@ mod tests {
     fn auto_start_with_an_end_line_spans_one_track() {
         // `auto / 3` is span 1 ending at line 3: the second column.
         let mut placed = block_box(None, Some(10.0));
-        placed.grid_column = Some("auto / 3".to_string());
+        placed.set_grid_column(Some("auto / 3".to_string()));
         expect(
             &Component::boxed(
                 grid_style(100.0, None, Some("40px 60px")),
@@ -8660,21 +8677,22 @@ mod tests {
         // shift the border box. Chrome places the 40px item at x=160.
         let host = |grid: Style, children: Vec<Component>| {
             Component::boxed(
-                Style {
-                    display: Display::Block,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style
                 },
                 vec![Component::boxed(grid, children)],
             )
         };
         let mut container = grid_style(200.0, None, Some("1fr"));
-        container.direction = TextDirection::Rtl;
+        container.set_direction(TextDirection::Rtl);
         expect(
             &host(container, vec![leaf(block_box(Some(40.0), Some(10.0)))]),
             &[(2, [160.0, 0.0, 40.0, 10.0])],
         );
         let mut columns = grid_style(200.0, None, Some("100px 100px"));
-        columns.direction = TextDirection::Rtl;
+        columns.set_direction(TextDirection::Rtl);
         expect(
             &host(
                 columns,
@@ -8690,25 +8708,26 @@ mod tests {
     fn vertical_grid(mode: w3cos_std::style::WritingMode, rtl: bool) -> Component {
         let mut style = grid_style(300.0, Some(200.0), Some("100px 100px"));
         style.grid_ng_mut().grid_template_rows = Some("50px 50px".to_string());
-        style.writing_mode = mode;
+        style.set_writing_mode(mode);
         if rtl {
-            style.direction = TextDirection::Rtl;
+            style.set_direction(TextDirection::Rtl);
         }
         let mut items = Vec::new();
         for _ in 0..3 {
             let mut item = block_box(Some(20.0), Some(40.0));
-            item.writing_mode = mode;
+            item.set_writing_mode(mode);
             if rtl {
-                item.direction = TextDirection::Rtl;
+                item.set_direction(TextDirection::Rtl);
             }
             items.push(leaf(item));
         }
         // An ltr block hosts the grid so the patched rtl of a `vertical-rl`
         // container does not move the root's own border box.
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(style, items)],
         )
@@ -8754,18 +8773,18 @@ mod tests {
     ) -> Component {
         let mut style = grid_style(30.0, Some(22.0), Some("3px 14px 3px"));
         style.grid_ng_mut().grid_template_rows = Some("2px 20px 2px".to_string());
-        style.writing_mode = mode;
+        style.set_writing_mode(mode);
         style.position = position;
         style.padding = edges(2.0, 1.0, 2.0, 1.0);
         let mut abs = block_box(Some(6.0), Some(8.0));
-        abs.writing_mode = mode;
+        abs.set_writing_mode(mode);
         abs.position = Position::Absolute;
-        abs.grid_column = Some("2 / 3".to_string());
+        abs.set_grid_column(Some("2 / 3".to_string()));
         abs.grid_ng_mut().grid_row = Some("2 / 3".to_string());
-        abs.align_self = align;
+        abs.set_align_self(align);
         // Every styled element carries these cascade-only markers.
         for style in [&mut style, &mut abs] {
-            style.custom_properties = Some(CustomProperties::from_iter([
+            style.set_custom_properties(Some(CustomProperties::from_iter([
                 (
                     "--w3cos-internal-font-size-origin".to_string(),
                     "default".to_string(),
@@ -8774,12 +8793,13 @@ mod tests {
                     "--w3cos-internal-list-style-image".to_string(),
                     "none".to_string(),
                 ),
-            ]));
+            ])));
         }
         Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(style, vec![leaf(abs)])],
         )
@@ -8796,7 +8816,7 @@ mod tests {
             if let Some(keyword) = keyword {
                 grid.children[0].children[0]
                     .style
-                    .custom_properties
+                    .custom_properties_mut()
                     .as_mut()
                     .unwrap()
                     .insert(
@@ -8848,7 +8868,7 @@ mod tests {
         let mut self_end = vertical_abspos_grid(VerticalRl, Position::Relative, AlignSelf::Auto);
         self_end.children[0].children[0]
             .style
-            .custom_properties
+            .custom_properties_mut()
             .as_mut()
             .unwrap()
             .insert(
@@ -8867,7 +8887,7 @@ mod tests {
                 vertical_abspos_grid(VerticalRl, Position::Relative, AlignSelf::Auto);
             justified.children[0].children[0]
                 .style
-                .custom_properties
+                .custom_properties_mut()
                 .as_mut()
                 .unwrap()
                 .insert(
@@ -8884,15 +8904,17 @@ mod tests {
         // Chrome (grid-self-alignment-non-static-positioned-items-001): a
         // length inset places the box from the containing block's edge.
         let mut inset = vertical_abspos_grid(VerticalLr, Position::Relative, AlignSelf::Auto);
-        inset.children[0].children[0].style.left = Dimension::Px(4.0);
+        inset.children[0].children[0]
+            .style
+            .set_left(Dimension::Px(4.0));
         expect(&inset, &[(2, [7.0, 5.0, 6.0, 8.0])]);
         // `self-start` of the vertical inline axis is the bottom edge for an
         // rtl child (its own direction), the top edge for an ltr one.
         for (direction, y) in [(TextDirection::Rtl, 11.0), (TextDirection::Ltr, 5.0)] {
             let mut grid = vertical_abspos_grid(VerticalLr, Position::Relative, AlignSelf::Auto);
             let abs = &mut grid.children[0].children[0].style;
-            abs.direction = direction;
-            abs.custom_properties.as_mut().unwrap().insert(
+            abs.set_direction(direction);
+            abs.custom_properties_mut().as_mut().unwrap().insert(
                 "--w3cos-internal-justify-self".to_string(),
                 "self-start".to_string(),
             );
@@ -8905,14 +8927,15 @@ mod tests {
         // `justify-self: start` puts the item at the right under rtl, so the
         // left margin sits on its far side.
         let mut container = grid_style(200.0, Some(50.0), Some("100px"));
-        container.direction = TextDirection::Rtl;
+        container.set_direction(TextDirection::Rtl);
         let mut item = block_box(Some(20.0), Some(10.0));
         item.margin.left = Spacing::Px(30.0);
-        item.justify_self = AlignSelf::FlexStart;
+        item.set_justify_self(AlignSelf::FlexStart);
         let host = Component::boxed(
-            Style {
-                display: Display::Block,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
             },
             vec![Component::boxed(container, vec![leaf(item)])],
         );
@@ -8939,9 +8962,9 @@ mod tests {
     #[test]
     fn order_places_items_and_rows_use_the_template() {
         let mut later = block_box(None, Some(10.0));
-        later.order = 1;
+        later.set_order(1);
         let mut earlier = block_box(None, Some(20.0));
-        earlier.order = -1;
+        earlier.set_order(-1);
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("100px 100px")),
@@ -8958,9 +8981,9 @@ mod tests {
         // their original source order. Chrome border boxes: later x=100,
         // earlier x=0, despite the two intervening absolute boxes.
         let mut later = block_box(None, Some(10.0));
-        later.order = 1;
+        later.set_order(1);
         let mut earlier = block_box(None, Some(20.0));
-        earlier.order = -1;
+        earlier.set_order(-1);
         let mut abs = block_box(Some(30.0), Some(30.0));
         abs.position = Position::Absolute;
         let root = Component::boxed(
@@ -9011,7 +9034,7 @@ mod tests {
         let child = |own: Option<&str>| {
             let mut abs = block_box(Some(30.0), Some(20.0));
             abs.position = Position::Absolute;
-            abs.custom_properties = own.map(marker);
+            abs.set_custom_properties(own.map(marker));
             abs
         };
         let run = |container: Style, child: Style| {
@@ -9023,7 +9046,7 @@ mod tests {
         assert_eq!(run(grid(), child(Some("align-self"))), (0.0, 80.0));
         assert_eq!(run(grid(), child(Some("justify-self"))), (170.0, 0.0));
         let mut items = grid();
-        items.custom_properties = Some(CustomProperties::from_iter([
+        items.set_custom_properties(Some(CustomProperties::from_iter([
             (
                 format!("{LAST_BASELINE_PREFIX}align-items"),
                 "1".to_string(),
@@ -9032,14 +9055,14 @@ mod tests {
                 format!("{LAST_BASELINE_PREFIX}justify-items"),
                 "1".to_string(),
             ),
-        ]));
+        ])));
         assert_eq!(run(items.clone(), child(None)), (170.0, 80.0));
         let mut own_start = child(None);
-        own_start.align_self = AlignSelf::FlexStart;
+        own_start.set_align_self(AlignSelf::FlexStart);
         assert_eq!(run(items, own_start), (170.0, 0.0));
         let mut first = child(None);
-        first.align_self = AlignSelf::Baseline;
-        first.justify_self = AlignSelf::Baseline;
+        first.set_align_self(AlignSelf::Baseline);
+        first.set_justify_self(AlignSelf::Baseline);
         assert_eq!(run(grid(), first), (0.0, 0.0));
     }
 
@@ -9078,7 +9101,7 @@ mod tests {
             &[(1, [0.0, 0.0, 100.0, 10.0]), (2, [100.0, 0.0, 100.0, 10.0])],
         );
         let mut named = block_box(None, Some(10.0));
-        named.grid_column = Some("a / c".to_string());
+        named.set_grid_column(Some("a / c".to_string()));
         expect(
             &Component::boxed(
                 grid_style(200.0, None, Some("[a] 40px [b] 60px [c]")),
@@ -9111,9 +9134,9 @@ mod tests {
     #[test]
     fn alignment_offsets_items_inside_the_area() {
         let mut start = grid_style(200.0, Some(80.0), Some("100px 100px"));
-        start.align_items = AlignItems::FlexStart;
+        start.set_align_items(AlignItems::FlexStart);
         let mut auto = block_box(None, None);
-        auto.min_height = Dimension::Px(10.0);
+        auto.set_min_height(Dimension::Px(10.0));
         expect(
             &Component::boxed(start, vec![leaf(block_box(None, Some(10.0))), leaf(auto)]),
             &[
@@ -9123,19 +9146,19 @@ mod tests {
             ],
         );
         let mut center = grid_style(200.0, Some(80.0), None);
-        center.align_items = AlignItems::Center;
+        center.set_align_items(AlignItems::Center);
         expect(
             &Component::boxed(center, vec![leaf(block_box(None, Some(10.0)))]),
             &[(1, [0.0, 35.0, 200.0, 10.0])],
         );
         let mut end = grid_style(200.0, Some(80.0), None);
-        end.align_items = AlignItems::FlexEnd;
+        end.set_align_items(AlignItems::FlexEnd);
         expect(
             &Component::boxed(end, vec![leaf(block_box(None, Some(10.0)))]),
             &[(1, [0.0, 70.0, 200.0, 10.0])],
         );
         let mut items = grid_style(200.0, None, Some("100px 100px"));
-        items.justify_items = AlignItems::Center;
+        items.set_justify_items(AlignItems::Center);
         expect(
             &Component::boxed(
                 items,
@@ -9147,7 +9170,7 @@ mod tests {
             &[(1, [30.0, 0.0, 40.0, 10.0]), (2, [140.0, 0.0, 20.0, 10.0])],
         );
         let mut content = grid_style(200.0, Some(80.0), None);
-        content.align_content = AlignContent::FlexStart;
+        content.set_align_content(AlignContent::FlexStart);
         expect(
             &Component::boxed(
                 content,
@@ -9163,7 +9186,7 @@ mod tests {
             ],
         );
         let mut evenly = grid_style(200.0, None, Some("80px 80px"));
-        evenly.justify_content = JustifyContent::SpaceEvenly;
+        evenly.set_justify_content(JustifyContent::SpaceEvenly);
         expect(
             &Component::boxed(
                 evenly,
@@ -9219,11 +9242,11 @@ mod tests {
             ],
         );
         let mut keyword = block_box(None, None);
-        keyword.min_height = Dimension::Px(10.0);
-        keyword.custom_properties = Some(CustomProperties::from_iter([(
+        keyword.set_min_height(Dimension::Px(10.0));
+        keyword.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-height-keyword".to_string(),
             "max-content".to_string(),
-        )]));
+        )])));
         expect(
             &Component::boxed(grid_style(200.0, Some(80.0), None), vec![leaf(keyword)]),
             &[(0, [0.0, 0.0, 200.0, 80.0]), (1, [0.0, 0.0, 200.0, 10.0])],
@@ -9256,10 +9279,10 @@ mod tests {
         let mut lanes = grid_style(100.0, None, None);
         lanes.display = Display::Flex;
         lanes.grid_ng_mut().grid_template_rows = Some("30px 30px".to_string());
-        lanes.custom_properties = Some(CustomProperties::from_iter([(
+        lanes.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-grid-lanes".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let root = Component::boxed(lanes, vec![leaf(block_box(None, Some(10.0)))]);
         let flat = pre_flatten(&root);
         // Real grid-lanes sizes its lanes from the items, so an indefinite
@@ -9269,11 +9292,11 @@ mod tests {
         let mut gapped = grid_style(100.0, None, None);
         gapped.grid_ng_mut().grid_template_rows = Some("20px 20px".to_string());
         gapped.grid_ng_mut().grid_auto_flow = Some("column".to_string());
-        gapped.min_height = Dimension::Px(80.0);
-        gapped.custom_properties = Some(CustomProperties::from_iter([(
+        gapped.set_min_height(Dimension::Px(80.0));
+        gapped.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-percent-gap".to_string(),
             "row".to_string(),
-        )]));
+        )])));
         let root = Component::boxed(gapped, vec![leaf(block_box(None, Some(10.0)))]);
         let flat = pre_flatten(&root);
         assert!(super::super::layout_tree(&root, &flat, 800.0, 600.0).is_none());
@@ -9287,20 +9310,20 @@ mod tests {
         assert!(super::super::layout_tree(&root, &flat, 800.0, 600.0).is_some());
         // An unmapped logical block size is why the height is indefinite:
         // the box stays on legacy next to its lanes test.
-        host.custom_properties = Some(CustomProperties::from_iter([(
+        host.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-logical-size-block-size".to_string(),
             "100px".to_string(),
-        )]));
+        )])));
         let root = Component::boxed(host, vec![leaf(lane)]);
         let flat = pre_flatten(&root);
         assert!(super::super::layout_tree(&root, &flat, 800.0, 600.0).is_none());
 
         let mut plain = grid_style(100.0, None, None);
         plain.display = Display::Flex;
-        plain.custom_properties = Some(CustomProperties::from_iter([(
+        plain.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-grid-lanes".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         let root = Component::boxed(plain, vec![leaf(block_box(Some(50.0), Some(50.0)))]);
         let flat = pre_flatten(&root);
         assert!(super::super::layout_tree(&root, &flat, 800.0, 600.0).is_none());
@@ -9316,7 +9339,7 @@ mod tests {
         d.grid_ng_mut().grid_row = Some("1 / 3".to_string());
         let mut after = block_box(None, Some(10.0));
         after.grid_ng_mut().grid_row = Some("2".to_string());
-        after.grid_column = Some("3".to_string());
+        after.set_grid_column(Some("3".to_string()));
         expect(
             &Component::boxed(
                 grid_style(300.0, None, Some("100px 100px 100px")),
@@ -9375,11 +9398,11 @@ mod tests {
         let mut float = block_box(Some(40.0), Some(10.0));
         float.float = Float::Left;
         let mut spanner = block_box(None, None);
-        spanner.grid_column = Some("1 / -1".to_string());
+        spanner.set_grid_column(Some("1 / -1".to_string()));
         let mut first = block_box(None, Some(5.0));
-        first.grid_column = Some("1".to_string());
+        first.set_grid_column(Some("1".to_string()));
         let mut last = block_box(None, Some(5.0));
-        last.grid_column = Some("3".to_string());
+        last.set_grid_column(Some("3".to_string()));
         expect(
             &Component::boxed(
                 grid_style(100.0, None, Some("minmax(0px, auto) 5px minmax(0px, auto)")),
@@ -9409,17 +9432,17 @@ mod tests {
             Some("fit-content(100px) 5px minmax(0px, auto)"),
         );
         outer.position = Position::Relative;
-        outer.justify_items = AlignItems::FlexStart;
+        outer.set_justify_items(AlignItems::FlexStart);
         let mut float = block_box(Some(40.0), Some(10.0));
         float.float = Float::Left;
         let mut spanner = block_box(None, None);
-        spanner.min_width = Dimension::Px(15.0);
-        spanner.grid_column = Some("1 / -1".to_string());
+        spanner.set_min_width(Dimension::Px(15.0));
+        spanner.set_grid_column(Some("1 / -1".to_string()));
         let bar = |column: &str| {
             let mut bar = block_box(None, Some(5.0));
             bar.width = Dimension::Percent(100.0);
             bar.position = Position::Absolute;
-            bar.grid_column = Some(column.to_string());
+            bar.set_grid_column(Some(column.to_string()));
             leaf(bar)
         };
         let root = Component::boxed(
@@ -9447,20 +9470,20 @@ mod tests {
         use w3cos_std::style::CustomProperties;
         let mut outer = grid_style(100.0, None, Some("minmax(0px, min-content) 5px"));
         outer.position = Position::Relative;
-        outer.justify_items = AlignItems::FlexStart;
+        outer.set_justify_items(AlignItems::FlexStart);
         let mut float = block_box(Some(40.0), Some(10.0));
         float.float = Float::Left;
         let mut spanner = block_box(None, None);
-        spanner.grid_column = Some("1 / -1".to_string());
-        spanner.custom_properties = Some(CustomProperties::from_iter([(
+        spanner.set_grid_column(Some("1 / -1".to_string()));
+        spanner.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-min-width-keyword".to_string(),
             "max-content".to_string(),
-        )]));
+        )])));
         let bar = |column: &str| {
             let mut bar = block_box(None, Some(5.0));
             bar.width = Dimension::Percent(100.0);
             bar.position = Position::Absolute;
-            bar.grid_column = Some(column.to_string());
+            bar.set_grid_column(Some(column.to_string()));
             leaf(bar)
         };
         let root = Component::boxed(
@@ -9489,9 +9512,9 @@ mod tests {
         // CSS Grid 6.6: overflow-x hidden drops the 100px minimum in the
         // column axis; overflow-y hidden alone keeps it there.
         let mut x_scroller = block_box(None, None);
-        x_scroller.overflow_x = Some(w3cos_std::style::Overflow::Hidden);
+        x_scroller.set_overflow_x(Some(w3cos_std::style::Overflow::Hidden));
         let mut y_scroller = block_box(None, None);
-        y_scroller.overflow_y = Some(w3cos_std::style::Overflow::Hidden);
+        y_scroller.set_overflow_y(Some(w3cos_std::style::Overflow::Hidden));
         let content = || leaf(block_box(Some(100.0), Some(100.0)));
         expect(
             &Component::boxed(
@@ -9510,7 +9533,7 @@ mod tests {
         // A start-aligned item is as wide as its max-content contribution,
         // which already holds its padding: content 80, border box 90.
         let mut outer = grid_style(300.0, None, Some("200px"));
-        outer.justify_items = AlignItems::FlexStart;
+        outer.set_justify_items(AlignItems::FlexStart);
         let mut padded = block_box(None, None);
         padded.padding = edges(5.0, 5.0, 5.0, 5.0);
         expect(
@@ -9554,10 +9577,10 @@ mod tests {
     fn grid_lanes_marker_uses_the_grid_algorithm() {
         let mut lanes = grid_style(200.0, None, Some("100px"));
         lanes.display = Display::Flex;
-        lanes.custom_properties = Some(CustomProperties::from_iter([(
+        lanes.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-grid-lanes".to_string(),
             "1".to_string(),
-        )]));
+        )])));
         expect(
             &Component::boxed(
                 lanes,
@@ -9595,10 +9618,11 @@ mod tests {
         use w3cos_std::style::Overflow;
         let scroller = |padding: f32, width: f32| {
             Component::boxed(
-                Style {
-                    overflow: Overflow::Hidden,
-                    padding: edges(0.0, padding, 0.0, padding),
-                    ..block_box(None, None)
+                {
+                    let mut __style = block_box(None, None);
+                    __style.set_overflow(Overflow::Hidden);
+                    __style.padding = edges(0.0, padding, 0.0, padding);
+                    __style
                 },
                 vec![leaf(block_box(Some(width), Some(10.0)))],
             )

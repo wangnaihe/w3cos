@@ -8,7 +8,7 @@ fn video_controls_paint_state_tracks_boolean_attribute_without_inheriting() {
     fn state(tree: &w3cos_std::Component, id: u64) -> Option<&str> {
         if matches!(tree.on_click, w3cos_std::EventAction::NativeHost { id: host, .. } if host == id)
         {
-            return tree.style.custom_properties.as_ref()?.get(MARKER);
+            return tree.style.custom_properties().as_ref()?.get(MARKER);
         }
         tree.children.iter().find_map(|child| state(child, id))
     }
@@ -82,7 +82,7 @@ fn html_control_auto_appearance_yields_to_author_decoration() {
             let style = document.computed_style_for(control.id);
             assert_eq!(
                 style
-                    .custom_properties
+                    .custom_properties()
                     .as_ref()
                     .and_then(|p| p.get("--w3cos-internal-html-control-appearance")),
                 Some(expected),
@@ -103,17 +103,17 @@ fn ua_field_border_color_is_not_replaced_by_initial_currentcolor() {
         document.body().append_child(&mut document, control);
         let style = document.computed_style_for(control.id);
         assert_eq!(
-            style.border_color,
+            style.border_color(),
             w3cos_std::Color::rgb(118, 118, 118),
             "{tag}"
         );
-        assert_eq!(style.border_current_color, Some([false; 4]), "{tag}");
+        assert_eq!(style.border_current_color(), Some([false; 4]), "{tag}");
         control
             .style_mut(&mut document)
             .set_property("border-color", "currentcolor");
         let style = document.computed_style_for(control.id);
-        assert_eq!(style.border_color, style.color, "{tag}");
-        assert_eq!(style.border_current_color, Some([true; 4]), "{tag}");
+        assert_eq!(style.border_color(), style.color, "{tag}");
+        assert_eq!(style.border_current_color(), Some([true; 4]), "{tag}");
     }
 }
 
@@ -144,7 +144,7 @@ fn controls_keep_ua_font_unless_author_explicitly_inherits() {
             w3cos_std::style::FontStyle::Normal,
             "{tag}"
         );
-        assert!(style.line_height_is_normal, "{tag}");
+        assert!(style.line_height_is_normal(), "{tag}");
         assert!(style.font_size < 14.0, "{tag}");
         control
             .style_mut(&mut document)
@@ -181,7 +181,7 @@ fn interactive_atomic_control_keeps_shared_inline_word_breaks() {
         assert!(
             component
                 .style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|properties| properties
                     .contains_key("--w3cos-internal-inline-formatting-context")),

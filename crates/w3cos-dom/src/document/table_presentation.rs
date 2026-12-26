@@ -7,12 +7,12 @@ pub(super) fn inherit_section_colors(tag: &str, style: &mut Style, parent: Optio
     if matches!(tag, "thead" | "tbody" | "tfoot" | "tr")
         && let Some(parent) = parent
     {
-        style.border_color = parent.border_color;
-        style.border_top_color = parent.border_top_color;
-        style.border_right_color = parent.border_right_color;
-        style.border_bottom_color = parent.border_bottom_color;
-        style.border_left_color = parent.border_left_color;
-        style.border_current_color = parent.border_current_color;
+        style.set_border_color(parent.border_color());
+        style.set_border_top_color(parent.border_top_color());
+        style.set_border_right_color(parent.border_right_color());
+        style.set_border_bottom_color(parent.border_bottom_color());
+        style.set_border_left_color(parent.border_left_color());
+        style.set_border_current_color(parent.border_current_color());
     }
 }
 
@@ -83,15 +83,15 @@ mod tests {
             table.append_child(&mut document, body);
             document.body().append_child(&mut document, table);
             let style = document.computed_style_for(table.id);
-            assert_eq!(style.box_sizing, BoxSizing::BorderBox);
-            assert_eq!(style.border_width, width, "border={attribute:?}");
-            assert_eq!(style.border_color, Color::BLACK);
+            assert_eq!(style.box_sizing(), BoxSizing::BorderBox);
+            assert_eq!(style.border_width(), width, "border={attribute:?}");
+            assert_eq!(style.border_color(), Color::BLACK);
             let cell = document.computed_style_for(cell.id);
-            assert_eq!(cell.border_width, if width > 0.0 { 1.0 } else { 0.0 });
+            assert_eq!(cell.border_width(), if width > 0.0 { 1.0 } else { 0.0 });
             if width > 0.0 {
-                assert_eq!(style.border_styles, [Some(BorderLineStyle::Outset); 4]);
-                assert_eq!(cell.border_styles, [Some(BorderLineStyle::Inset); 4]);
-                assert_eq!(cell.border_color, Color::BLACK);
+                assert_eq!(style.border_styles(), [Some(BorderLineStyle::Outset); 4]);
+                assert_eq!(cell.border_styles(), [Some(BorderLineStyle::Inset); 4]);
+                assert_eq!(cell.border_color(), Color::BLACK);
             }
         }
     }
@@ -110,7 +110,7 @@ mod tests {
         table.append_child(&mut document, row);
         document.body().append_child(&mut document, table);
         assert_eq!(
-            document.computed_style_for(cell.id).border_color,
+            document.computed_style_for(cell.id).border_color(),
             Color::rgb(255, 0, 0)
         );
         cell.style_mut(&mut document)
@@ -120,9 +120,12 @@ mod tests {
             .set_property("border", "none");
         let table_style = document.computed_style_for(table.id);
         let cell_style = document.computed_style_for(cell.id);
-        assert_eq!(table_style.border_width, 0.0);
-        assert_eq!(cell_style.border_width, 2.0);
-        assert_eq!(cell_style.border_styles, [Some(BorderLineStyle::Solid); 4]);
-        assert_eq!(cell_style.border_color, Color::rgb(0, 0, 255));
+        assert_eq!(table_style.border_width(), 0.0);
+        assert_eq!(cell_style.border_width(), 2.0);
+        assert_eq!(
+            cell_style.border_styles(),
+            [Some(BorderLineStyle::Solid); 4]
+        );
+        assert_eq!(cell_style.border_color(), Color::rgb(0, 0, 255));
     }
 }

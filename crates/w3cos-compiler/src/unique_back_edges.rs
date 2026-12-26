@@ -412,8 +412,8 @@ mod tests {
     }
 
     fn is_rewritten(generated: &str) -> bool {
-        generated.contains("w3cos_core::weak::weak_ref_class")
-            && generated.contains("call_method(\"deref\"")
+        generated.contains("w3cos_core::aot_slots::nest_capture(")
+            && (generated.contains(", true, true);") || generated.contains(", false, true);"))
     }
 
     #[test]

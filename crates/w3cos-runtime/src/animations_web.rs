@@ -753,7 +753,7 @@ pub(crate) fn keyframes_from_js(value: &Value) -> Vec<w3cos_dom::animation::Keyf
                 }
             }
         }
-        merged.sort_by(|a, b| a.0.total_cmp(&b.0));
+        w3cos_std::cold_sort::sort_by(&mut merged, |a, b| a.0.total_cmp(&b.0));
         return merged
             .into_iter()
             .map(|(offset, declarations)| Keyframe {

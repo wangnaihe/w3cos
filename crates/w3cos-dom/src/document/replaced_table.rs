@@ -21,7 +21,7 @@ pub(super) fn lower_image_style(style: &mut Style) {
     if style.display == Display::TableCell {
         style.display = Display::Block;
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(CELL_ROLE.into(), "1".into());
     }
@@ -30,7 +30,7 @@ pub(super) fn lower_image_style(style: &mut Style) {
 pub(super) fn is_replaced_table_cell(component: &Component) -> bool {
     component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(CELL_ROLE))
         .is_some_and(|value| value == "1")
@@ -39,7 +39,7 @@ pub(super) fn is_replaced_table_cell(component: &Component) -> bool {
 pub(super) fn separator_role(component: &Component) -> Option<Display> {
     component
         .style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(CELL_ROLE))
         .is_some_and(|value| value == "1")

@@ -6,9 +6,10 @@ use crate::layout::pre_flatten;
 use w3cos_std::style::{BoxSizing, Dimension, Display, Edges, FlexDirection, Spacing, Style};
 
 fn block() -> Style {
-    Style {
-        display: Display::Block,
-        ..Style::default()
+    {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style
     }
 }
 
@@ -30,9 +31,10 @@ fn margins(t: f32, r: f32, b: f32, l: f32) -> Edges {
 }
 
 fn sized(h: f32) -> Style {
-    Style {
-        height: Dimension::Px(h),
-        ..block()
+    {
+        let mut __style = block();
+        __style.height = Dimension::Px(h);
+        __style
     }
 }
 
@@ -56,13 +58,15 @@ fn rect(out: &[(LayoutRect, usize)], index: usize) -> (f32, f32, f32, f32) {
 
 #[test]
 fn sibling_margins_collapse_to_the_larger() {
-    let a = Style {
-        margin: margins(10.0, 0.0, 30.0, 0.0),
-        ..sized(50.0)
+    let a = {
+        let mut __style = sized(50.0);
+        __style.margin = margins(10.0, 0.0, 30.0, 0.0);
+        __style
     };
-    let b = Style {
-        margin: margins(20.0, 0.0, 0.0, 0.0),
-        ..sized(40.0)
+    let b = {
+        let mut __style = sized(40.0);
+        __style.margin = margins(20.0, 0.0, 0.0, 0.0);
+        __style
     };
     let root = node(
         block(),
@@ -75,15 +79,17 @@ fn sibling_margins_collapse_to_the_larger() {
 
 #[test]
 fn first_child_margin_collapses_through_parent_unless_bordered() {
-    let child = Style {
-        margin: margins(25.0, 0.0, 0.0, 0.0),
-        ..sized(10.0)
+    let child = {
+        let mut __style = sized(10.0);
+        __style.margin = margins(25.0, 0.0, 0.0, 0.0);
+        __style
     };
     let open = node(block(), vec![node(child.clone(), vec![])]);
     let bordered = node(
-        Style {
-            border_width: 1.0,
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_border_width(1.0);
+            __style
         },
         vec![node(child, vec![])],
     );
@@ -93,9 +99,10 @@ fn first_child_margin_collapses_through_parent_unless_bordered() {
 
 #[test]
 fn empty_block_collapses_through_between_siblings() {
-    let empty = Style {
-        margin: margins(15.0, 0.0, 35.0, 0.0),
-        ..block()
+    let empty = {
+        let mut __style = block();
+        __style.margin = margins(15.0, 0.0, 35.0, 0.0);
+        __style
     };
     let root = node(
         block(),
@@ -110,13 +117,15 @@ fn empty_block_collapses_through_between_siblings() {
 
 #[test]
 fn negative_margins_sum_with_positive() {
-    let a = Style {
-        margin: margins(0.0, 0.0, 30.0, 0.0),
-        ..sized(20.0)
+    let a = {
+        let mut __style = sized(20.0);
+        __style.margin = margins(0.0, 0.0, 30.0, 0.0);
+        __style
     };
-    let b = Style {
-        margin: margins(-10.0, 0.0, 0.0, 0.0),
-        ..sized(20.0)
+    let b = {
+        let mut __style = sized(20.0);
+        __style.margin = margins(-10.0, 0.0, 0.0, 0.0);
+        __style
     };
     let root = node(block(), vec![node(a, vec![]), node(b, vec![])]);
     parity(&root);
@@ -124,33 +133,38 @@ fn negative_margins_sum_with_positive() {
 
 #[test]
 fn widths_auto_fixed_percent_border_box_and_auto_margins() {
-    let auto_padded = Style {
-        padding: margins(0.0, 7.0, 0.0, 9.0),
-        border_width: 2.0,
-        ..sized(10.0)
+    let auto_padded = {
+        let mut __style = sized(10.0);
+        __style.padding = margins(0.0, 7.0, 0.0, 9.0);
+        __style.set_border_width(2.0);
+        __style
     };
-    let centered = Style {
-        width: Dimension::Px(300.0),
-        margin: Edges {
+    let centered = {
+        let mut __style = sized(10.0);
+        __style.width = Dimension::Px(300.0);
+        __style.margin = Edges {
             left: Spacing::Auto,
             right: Spacing::Auto,
             ..margins(0.0, 0.0, 0.0, 0.0)
-        },
-        ..sized(10.0)
+        };
+        __style
     };
-    let percent = Style {
-        width: Dimension::Percent(25.0),
-        ..sized(10.0)
+    let percent = {
+        let mut __style = sized(10.0);
+        __style.width = Dimension::Percent(25.0);
+        __style
     };
-    let border_box = Style {
-        width: Dimension::Px(200.0),
-        padding: margins(5.0, 5.0, 5.0, 5.0),
-        box_sizing: BoxSizing::BorderBox,
-        ..sized(50.0)
+    let border_box = {
+        let mut __style = sized(50.0);
+        __style.width = Dimension::Px(200.0);
+        __style.padding = margins(5.0, 5.0, 5.0, 5.0);
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style
     };
-    let capped = Style {
-        max_width: Dimension::Px(120.0),
-        ..sized(10.0)
+    let capped = {
+        let mut __style = sized(10.0);
+        __style.set_max_width(Dimension::Px(120.0));
+        __style
     };
     let root = node(
         block(),
@@ -169,17 +183,20 @@ fn widths_auto_fixed_percent_border_box_and_auto_margins() {
 
 #[test]
 fn percent_height_resolves_against_definite_parent() {
-    let parent = Style {
-        height: Dimension::Px(200.0),
-        ..block()
+    let parent = {
+        let mut __style = block();
+        __style.height = Dimension::Px(200.0);
+        __style
     };
-    let child = Style {
-        height: Dimension::Percent(50.0),
-        ..block()
+    let child = {
+        let mut __style = block();
+        __style.height = Dimension::Percent(50.0);
+        __style
     };
-    let auto_parent_child = Style {
-        height: Dimension::Percent(50.0),
-        ..block()
+    let auto_parent_child = {
+        let mut __style = block();
+        __style.height = Dimension::Percent(50.0);
+        __style
     };
     let root = node(
         block(),
@@ -198,10 +215,10 @@ fn percent_height_resolves_against_definite_parent() {
 fn unresolved_logical_sizes_stay_on_ng() {
     use w3cos_std::style::CustomProperties;
     let mut sized = block();
-    sized.custom_properties = Some(CustomProperties::from_iter([(
+    sized.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-logical-size-inline-size".to_string(),
         "max-content".to_string(),
-    )]));
+    )])));
     let root = node(
         block(),
         vec![node(sized, vec![Component::text("x", Style::default())])],
@@ -215,10 +232,11 @@ fn unresolved_logical_sizes_stay_on_ng() {
 fn unsupported_trees_fall_back() {
     // An empty grid with no template is S5. `subgrid` stays on legacy.
     let grid_root = node(
-        Style {
-            display: Display::Grid,
-            grid_template_columns: Some("subgrid".to_string()),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.set_grid_template_columns(Some("subgrid".to_string()));
+            __style
         },
         vec![],
     );
@@ -230,17 +248,20 @@ fn unsupported_trees_fall_back() {
 fn self_collapsing_siblings_before_first_content_escape_with_it() {
     // Chrome: the min-height box sits at its parent's top; all leading
     // margins (12, -8, -8, -8, 5) collapse through the parent.
-    let m = |t, b| Style {
-        margin: margins(t, 0.0, b, 0.0),
-        ..block()
+    let m = |t, b| {
+        let mut __style = block();
+        __style.margin = margins(t, 0.0, b, 0.0);
+        __style
     };
-    let tall = Style {
-        min_height: Dimension::Px(15.0),
-        ..m(-8.0, 5.0)
+    let tall = {
+        let mut __style = m(-8.0, 5.0);
+        __style.set_min_height(Dimension::Px(15.0));
+        __style
     };
-    let inner = Style {
-        min_height: Dimension::Px(15.0),
-        ..m(5.0, 30.0)
+    let inner = {
+        let mut __style = m(5.0, 30.0);
+        __style.set_min_height(Dimension::Px(15.0));
+        __style
     };
     let root = node(
         block(),
@@ -249,9 +270,10 @@ fn self_collapsing_siblings_before_first_content_escape_with_it() {
             vec![
                 node(m(-8.0, 0.0), vec![]),
                 node(
-                    Style {
-                        height: Dimension::Px(0.0),
-                        ..m(-8.0, -8.0)
+                    {
+                        let mut __style = m(-8.0, -8.0);
+                        __style.height = Dimension::Px(0.0);
+                        __style
                     },
                     vec![],
                 ),
@@ -305,7 +327,7 @@ fn random_style(rng: &mut Rng) -> Style {
         );
     }
     if rng.pick(4) == 0 {
-        style.border_width = rng.length(&[1.0, 4.0]);
+        style.set_border_width(rng.length(&[1.0, 4.0]));
     }
     style.height = match rng.pick(6) {
         0 => Dimension::Px(rng.length(&[0.0, 20.0, 45.0])),
@@ -322,10 +344,10 @@ fn random_style(rng: &mut Rng) -> Style {
         style.margin.right = Spacing::Auto;
     }
     if rng.pick(8) == 0 {
-        style.min_height = Dimension::Px(15.0);
+        style.set_min_height(Dimension::Px(15.0));
     }
     if rng.pick(8) == 0 {
-        style.box_sizing = BoxSizing::BorderBox;
+        style.set_box_sizing(BoxSizing::BorderBox);
     }
     if rng.pick(10) == 0 {
         style.display = Display::FlowRoot;
@@ -376,10 +398,10 @@ fn dump_case(
             "<div id=n{i} style=\"display:{display};width:{};height:{};min-height:{};max-height:{};min-width:{};max-width:{};margin:{} {} {} {};padding:{} {} {} {};border:{}px solid black;box-sizing:{}\">",
             css_dim(s.width),
             css_dim(s.height),
-            if s.min_height == Dimension::Auto { "auto".into() } else { css_dim(s.min_height) },
-            if s.max_height == Dimension::Auto { "none".into() } else { css_dim(s.max_height) },
-            if s.min_width == Dimension::Auto { "auto".into() } else { css_dim(s.min_width) },
-            if s.max_width == Dimension::Auto { "none".into() } else { css_dim(s.max_width) },
+            if s.min_height() == Dimension::Auto { "auto".into() } else { css_dim(s.min_height()) },
+            if s.max_height() == Dimension::Auto { "none".into() } else { css_dim(s.max_height()) },
+            if s.min_width() == Dimension::Auto { "auto".into() } else { css_dim(s.min_width()) },
+            if s.max_width() == Dimension::Auto { "none".into() } else { css_dim(s.max_width()) },
             css_spacing(s.margin.top),
             css_spacing(s.margin.right),
             css_spacing(s.margin.bottom),
@@ -388,8 +410,8 @@ fn dump_case(
             css_spacing(s.padding.right),
             css_spacing(s.padding.bottom),
             css_spacing(s.padding.left),
-            s.border_width,
-            if s.box_sizing == BoxSizing::BorderBox { "border-box" } else { "content-box" },
+            s.border_width(),
+            if s.box_sizing() == BoxSizing::BorderBox { "border-box" } else { "content-box" },
         ));
         let mut child = i + 1;
         while child < flat[i].subtree_end {
@@ -465,7 +487,7 @@ fn dump(flat: &[crate::layout::FlatNodeInfo]) {
             s.display,
             s.width,
             s.height,
-            s.min_height,
+            s.min_height(),
             s.margin.top,
             s.margin.right,
             s.margin.bottom,
@@ -474,8 +496,8 @@ fn dump(flat: &[crate::layout::FlatNodeInfo]) {
             s.padding.right,
             s.padding.bottom,
             s.padding.left,
-            s.border_width,
-            s.box_sizing,
+            s.border_width(),
+            s.box_sizing(),
             indent = depth * 2
         );
     }
@@ -557,11 +579,11 @@ fn probe_html() {
                 mar.right,
                 mar.bottom,
                 mar.left,
-                n.style.border_width,
-                n.style.border_top_width,
-                n.style.border_right_width,
-                n.style.border_bottom_width,
-                n.style.border_left_width
+                n.style.border_width(),
+                n.style.border_top_width(),
+                n.style.border_right_width(),
+                n.style.border_bottom_width(),
+                n.style.border_left_width()
             );
         }
         println!(
@@ -570,20 +592,20 @@ fn probe_html() {
             "  ".repeat(depth[i]),
             kind,
             n.style.display,
-            n.style.white_space,
+            n.style.white_space(),
             n.style.line_height,
-            n.style.line_height_is_normal,
-            n.style.line_height_computed_px,
+            n.style.line_height_is_normal(),
+            n.style.line_height_computed_px(),
             n.style.font_size,
-            n.style.text_align,
+            n.style.text_align(),
             n.style.height,
-            n.style.min_height,
+            n.style.min_height(),
             r.map(|r| (r.x, r.y, r.width, r.height)),
             ng.as_ref()
                 .and_then(|ng| ng.iter().find(|(_, j)| *j == i))
                 .map(|(r, _)| (r.x, r.y, r.width, r.height)),
             n.style
-                .custom_properties
+                .custom_properties()
                 .iter()
                 .flat_map(|p| p.keys())
                 .filter(|k| k.starts_with("--w3cos-internal"))
@@ -601,13 +623,14 @@ fn probe_html() {
 fn zero_used_height_collapses_through() {
     use w3cos_std::style::{Dimension, Display, Edges, Spacing, Style};
     let block = |height: f32, max: Option<f32>, bottom: f32| {
-        let mut style = Style {
-            display: Display::Block,
-            height: Dimension::Px(height),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.height = Dimension::Px(height);
+            __style
         };
         if let Some(max) = max {
-            style.max_height = Dimension::Px(max);
+            style.set_max_height(Dimension::Px(max));
         }
         style.margin = Edges {
             top: Spacing::Px(0.0),
@@ -618,16 +641,18 @@ fn zero_used_height_collapses_through() {
         Component::boxed(style, Vec::new())
     };
     let body = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![block(18.0, None, 16.0), block(100.0, Some(0.0), 0.0)],
     );
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![body],
     );
@@ -646,11 +671,12 @@ fn zero_used_height_collapses_through() {
 /// block (width 50 + margin-right 75 > 100) resolves to 0, not -25.
 #[test]
 fn auto_start_margin_does_not_go_negative() {
-    let mut test = Style {
-        display: Display::Block,
-        width: Dimension::Px(50.0),
-        height: Dimension::Px(5.0),
-        ..Style::default()
+    let mut test = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(50.0);
+        __style.height = Dimension::Px(5.0);
+        __style
     };
     test.margin = Edges {
         top: Spacing::Px(0.0),
@@ -658,15 +684,17 @@ fn auto_start_margin_does_not_go_negative() {
         bottom: Spacing::Px(0.0),
         left: Spacing::Auto,
     };
-    let wrapper = Style {
-        display: Display::Block,
-        width: Dimension::Px(100.0),
-        ..Style::default()
+    let wrapper = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(100.0);
+        __style
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![Component::boxed(
             wrapper,
@@ -688,19 +716,20 @@ fn auto_start_margin_does_not_go_negative() {
 fn positioned_boxes_match_chrome() {
     use w3cos_std::style::{Dimension as D, Display, Edges, Position, Spacing as S, Style};
     let px = D::Px;
-    let block = |position: Position, w: D, h: D| Style {
-        display: Display::Block,
-        position,
-        width: w,
-        height: h,
-        ..Style::default()
+    let block = |position: Position, w: D, h: D| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.position = position;
+        __style.width = w;
+        __style.height = h;
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let inset = |mut s: Style, l: D, t: D, r: D, b: D| {
-        s.left = l;
-        s.top = t;
-        s.right = r;
-        s.bottom = b;
+        s.set_left(l);
+        s.set_top(t);
+        s.set_right(r);
+        s.set_bottom(b);
         s
     };
     let margin = |mut s: Style, top: S, right: S, bottom: S, left: S| {
@@ -716,7 +745,7 @@ fn positioned_boxes_match_chrome() {
     let auto = D::Auto;
     let z = S::Px(0.0);
     let mut cb = margin(block(rel, px(200.0), px(100.0)), S::Px(10.0), z, z, z);
-    cb.border_width = 1.0;
+    cb.set_border_width(1.0);
     cb.padding = Edges {
         top: S::Px(5.0),
         right: S::Px(5.0),
@@ -724,9 +753,10 @@ fn positioned_boxes_match_chrome() {
         left: S::Px(5.0),
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
             leaf(inset(
@@ -869,28 +899,30 @@ fn floats_and_clearance_match_chrome() {
     use w3cos_std::style::{Clear, Dimension as D, Display, Edges, Float, Spacing as S, Style};
     let px = D::Px;
     let z = S::Px(0.0);
-    let block = |w: D, h: f32, float: Float, clear: Clear, mt: f32, mb: f32| Style {
-        display: Display::Block,
-        width: w,
-        height: px(h),
-        float,
-        clear,
-        margin: Edges {
+    let block = |w: D, h: f32, float: Float, clear: Clear, mt: f32, mb: f32| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = w;
+        __style.height = px(h);
+        __style.float = float;
+        __style.clear = clear;
+        __style.margin = Edges {
             top: S::Px(mt),
             right: z,
             bottom: S::Px(mb),
             left: z,
-        },
-        ..Style::default()
+        };
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let (n, l, r) = (Float::None, Float::Left, Float::Right);
     let auto = D::Auto;
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            width: px(300.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = px(300.0);
+            __style
         },
         vec![
             leaf(block(auto, 10.0, n, Clear::None, 0.0, 20.0)),
@@ -944,18 +976,20 @@ fn floats_and_clearance_match_chrome() {
 #[test]
 fn floated_inline_block_and_list_item_match_chrome() {
     use w3cos_std::style::{Clear, Float};
-    let float = |display: Display, w: f32, h: f32, clear: Clear| Style {
-        display,
-        width: Dimension::Px(w),
-        height: Dimension::Px(h),
-        float: Float::Left,
-        clear,
-        ..Style::default()
+    let float = |display: Display, w: f32, h: f32, clear: Clear| {
+        let mut __style = Style::default();
+        __style.display = display;
+        __style.width = Dimension::Px(w);
+        __style.height = Dimension::Px(h);
+        __style.float = Float::Left;
+        __style.clear = clear;
+        __style
     };
     let root = node(
-        Style {
-            width: Dimension::Px(200.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![
             node(float(Display::InlineBlock, 40.0, 20.0, Clear::None), vec![]),
@@ -963,26 +997,29 @@ fn floated_inline_block_and_list_item_match_chrome() {
             node(float(Display::ListItem, 40.0, 20.0, Clear::Left), vec![]),
             node(float(Display::ListItem, 40.0, 20.0, Clear::Left), vec![]),
             node(
-                Style {
-                    display: Display::InlineBlock,
-                    float: Float::Left,
-                    clear: Clear::Left,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.float = Float::Left;
+                    __style.clear = Clear::Left;
+                    __style
                 },
                 vec![node(
-                    Style {
-                        width: Dimension::Px(30.0),
-                        height: Dimension::Px(10.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(30.0);
+                        __style.height = Dimension::Px(10.0);
+                        __style
                     },
                     vec![],
                 )],
             ),
             node(
-                Style {
-                    height: Dimension::Px(10.0),
-                    clear: Clear::Both,
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.height = Dimension::Px(10.0);
+                    __style.clear = Clear::Both;
+                    __style
                 },
                 vec![],
             ),
@@ -1009,37 +1046,41 @@ fn floated_inline_block_and_list_item_match_chrome() {
     // auto-width flex float is its max-content width: 30 + 5 gap + 20.
     let item = |w: f32, h: f32| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                height: Dimension::Px(h),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(h);
+                __style
             },
             vec![],
         )
     };
     let floats = node(
-        Style {
-            width: Dimension::Px(200.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    display: Display::Flex,
-                    flex_direction: w3cos_std::style::FlexDirection::Row,
-                    float: Float::Left,
-                    column_gap: Some(5.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Flex;
+                    __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                    __style.float = Float::Left;
+                    __style.set_column_gap(Some(5.0));
+                    __style
                 },
                 vec![item(30.0, 10.0), item(20.0, 15.0)],
             ),
             node(
-                Style {
-                    display: Display::Grid,
-                    float: Float::Left,
-                    width: Dimension::Px(40.0),
-                    height: Dimension::Px(20.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Grid;
+                    __style.float = Float::Left;
+                    __style.width = Dimension::Px(40.0);
+                    __style.height = Dimension::Px(20.0);
+                    __style
                 },
                 vec![],
             ),
@@ -1059,13 +1100,11 @@ fn floated_inline_block_and_list_item_match_chrome() {
     let inline_parent = node(
         block(),
         vec![
-            Component::text(
-                "hi",
-                Style {
-                    display: Display::Inline,
-                    ..Style::default()
-                },
-            ),
+            Component::text("hi", {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
+            }),
             node(float(Display::InlineBlock, 40.0, 20.0, Clear::None), vec![]),
         ],
     );
@@ -1085,12 +1124,13 @@ fn float_rule3_and_collapsed_clearance_match_chrome() {
     use w3cos_std::style::{Clear, Dimension as D, Display, Edges, Float, Spacing as S, Style};
     let px = D::Px;
     let z = S::Px(0.0);
-    let block = |w: D, h: D, float: Float| Style {
-        display: Display::Block,
-        width: w,
-        height: h,
-        float,
-        ..Style::default()
+    let block = |w: D, h: D, float: Float| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = w;
+        __style.height = h;
+        __style.float = float;
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let check = |root: &Component, expected: &[(usize, [f32; 4])]| {
@@ -1167,38 +1207,41 @@ fn float_rule3_and_collapsed_clearance_match_chrome() {
 fn float_group_rows_are_transparent() {
     use w3cos_std::style::{Clear, Dimension as D, Display, Float, Style};
     let px = D::Px;
-    let block = |w: D, h: f32, float: Float, clear: Clear| Style {
-        display: Display::Block,
-        width: w,
-        height: px(h),
-        float,
-        clear,
-        ..Style::default()
+    let block = |w: D, h: f32, float: Float, clear: Clear| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = w;
+        __style.height = px(h);
+        __style.float = float;
+        __style.clear = clear;
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let row = |marker: &str, float: Float, clear: Clear| {
-        let mut style = Style {
-            display: Display::Flex,
-            width: if float == Float::None {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.width = if float == Float::None {
                 D::Percent(100.0)
             } else {
                 D::Auto
-            },
-            float,
-            clear,
-            ..Style::default()
+            };
+            __style.float = float;
+            __style.clear = clear;
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(marker.into(), "1".into());
         style
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            width: px(300.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = px(300.0);
+            __style
         },
         vec![
             leaf(block(D::Auto, 10.0, Float::None, Clear::None)),
@@ -1251,24 +1294,26 @@ fn float_group_rows_are_transparent() {
 fn negative_margin_float_fits_beside_floats() {
     use w3cos_std::style::{Dimension as D, Display, Edges, Float, Spacing as S, Style};
     let px = D::Px;
-    let float = |ml: f32, mr: f32| Style {
-        display: Display::Block,
-        width: px(50.0),
-        height: px(100.0),
-        float: Float::Left,
-        margin: Edges {
+    let float = |ml: f32, mr: f32| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = px(50.0);
+        __style.height = px(100.0);
+        __style.float = Float::Left;
+        __style.margin = Edges {
             top: S::Px(0.0),
             right: S::Px(mr),
             bottom: S::Px(0.0),
             left: S::Px(ml),
-        },
-        ..Style::default()
+        };
+        __style
     };
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            width: px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = px(100.0);
+            __style
         },
         vec![
             Component::boxed(float(50.0, 50.0), vec![]),
@@ -1294,28 +1339,30 @@ fn bfc_roots_avoid_floats() {
     use w3cos_std::style::{Dimension as D, Display, Edges, Float, Spacing as S, Style};
     let px = D::Px;
     let z = S::Px(0.0);
-    let boxed = |display: Display, float: Float, w: D, h: f32, margin: [f32; 4]| Style {
-        display,
-        float,
-        width: w,
-        height: px(h),
-        margin: Edges {
+    let boxed = |display: Display, float: Float, w: D, h: f32, margin: [f32; 4]| {
+        let mut __style = Style::default();
+        __style.display = display;
+        __style.float = float;
+        __style.width = w;
+        __style.height = px(h);
+        __style.margin = Edges {
             top: S::Px(margin[0]),
             right: S::Px(margin[1]),
             bottom: z,
             left: S::Px(margin[3]),
-        },
-        ..Style::default()
+        };
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let (fr, b) = (Display::FlowRoot, Display::Block);
     let mut a = boxed(fr, Float::None, D::Auto, 10.0, [0.0, 10.0, 0.0, 20.0]);
-    a.border_width = 1.0;
+    a.set_border_width(1.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            width: px(200.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = px(200.0);
+            __style
         },
         vec![
             leaf(boxed(b, Float::Left, px(50.0), 30.0, [0.0; 4])),
@@ -1366,33 +1413,37 @@ fn bfc_roots_avoid_floats() {
 fn first_children_beside_floats_match_chrome() {
     use w3cos_std::style::{Clear, Dimension as D, Display, Float, Spacing as S, Style};
     let px = D::Px;
-    let float = |float: Float| Style {
-        display: Display::Block,
-        float,
-        width: px(250.0),
-        height: px(100.0),
-        ..Style::default()
+    let float = |float: Float| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.float = float;
+        __style.width = px(250.0);
+        __style.height = px(100.0);
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![Component::boxed(
-            Style {
-                display: Display::Block,
-                width: px(400.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = px(400.0);
+                __style
             },
             vec![
                 leaf(float(Float::Right)),
                 leaf(float(Float::Left)),
-                leaf(Style {
-                    display: Display::FlowRoot,
-                    width: px(0.0),
-                    height: px(200.0),
-                    ..Style::default()
+                leaf({
+                    let mut __style = Style::default();
+                    __style.display = Display::FlowRoot;
+                    __style.width = px(0.0);
+                    __style.height = px(200.0);
+                    __style
                 }),
             ],
         )],
@@ -1409,37 +1460,42 @@ fn first_children_beside_floats_match_chrome() {
     assert_eq!(rect(3), [0.0, 100.0, 250.0, 100.0]);
     assert_eq!(rect(4), [250.0, 100.0, 0.0, 200.0]);
 
-    let mut cleared = Style {
-        display: Display::Block,
-        height: px(18.0),
-        clear: Clear::Left,
-        ..Style::default()
+    let mut cleared = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.height = px(18.0);
+        __style.clear = Clear::Left;
+        __style
     };
     cleared.margin.top = S::Px(150.0);
-    let mut padded = Style {
-        display: Display::Block,
-        ..Style::default()
+    let mut padded = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style
     };
     padded.padding.top = S::Px(1.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
-            leaf(Style {
-                display: Display::Block,
-                float: Float::Left,
-                width: px(100.0),
-                height: px(100.0),
-                ..Style::default()
+            leaf({
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.float = Float::Left;
+                __style.width = px(100.0);
+                __style.height = px(100.0);
+                __style
             }),
             Component::boxed(
                 padded,
                 vec![Component::boxed(
-                    Style {
-                        display: Display::Block,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style
                     },
                     vec![Component::boxed(cleared, vec![])],
                 )],
@@ -1457,36 +1513,41 @@ fn first_children_beside_floats_match_chrome() {
 
     // adjoining-float-before-clearance: the float sits at the unresolved
     // position the cleared box's margin would collapse through.
-    let mut cleared = Style {
-        display: Display::Block,
-        height: px(50.0),
-        clear: Clear::Left,
-        ..Style::default()
+    let mut cleared = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.height = px(50.0);
+        __style.clear = Clear::Left;
+        __style
     };
     cleared.margin.top = S::Px(400.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![Component::boxed(
-            Style {
-                display: Display::Block,
-                width: px(100.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = px(100.0);
+                __style
             },
             vec![
                 Component::boxed(
-                    Style {
-                        display: Display::Block,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style
                     },
-                    vec![leaf(Style {
-                        display: Display::Block,
-                        float: Float::Left,
-                        width: px(100.0),
-                        height: px(50.0),
-                        ..Style::default()
+                    vec![leaf({
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.float = Float::Left;
+                        __style.width = px(100.0);
+                        __style.height = px(50.0);
+                        __style
                     })],
                 ),
                 Component::boxed(cleared, vec![]),
@@ -1508,39 +1569,44 @@ fn first_children_beside_floats_match_chrome() {
     // margin-collapse-039 shape: past clearance (ForcedBfcBlockOffset) the
     // first child's margin no longer collapses through the cleared box, so
     // a float inside it sits at the cleared border edge, below the float.
-    let mut first = Style {
-        display: Display::Block,
-        height: px(10.0),
-        ..Style::default()
+    let mut first = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.height = px(10.0);
+        __style
     };
     first.margin.top = S::Px(50.0);
     let root = Component::boxed(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![
-            leaf(Style {
-                display: Display::Block,
-                float: Float::Left,
-                width: px(100.0),
-                height: px(100.0),
-                ..Style::default()
+            leaf({
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.float = Float::Left;
+                __style.width = px(100.0);
+                __style.height = px(100.0);
+                __style
             }),
             Component::boxed(
-                Style {
-                    display: Display::Block,
-                    clear: Clear::Left,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.clear = Clear::Left;
+                    __style
                 },
                 vec![Component::boxed(
                     first,
-                    vec![leaf(Style {
-                        display: Display::Block,
-                        float: Float::Left,
-                        width: px(30.0),
-                        height: px(30.0),
-                        ..Style::default()
+                    vec![leaf({
+                        let mut __style = Style::default();
+                        __style.display = Display::Block;
+                        __style.float = Float::Left;
+                        __style.width = px(30.0);
+                        __style.height = px(30.0);
+                        __style
                     })],
                 )],
             ),
@@ -1560,38 +1626,42 @@ fn first_children_beside_floats_match_chrome() {
     // BFC offset is unresolved adjoin (the left float precedes the chain,
     // the adjoining one is on the other side), so the 150px margin takes
     // the box past the left float without clearance.
-    let block = || Style {
-        display: Display::Block,
-        ..Style::default()
+    let block = || {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style
     };
-    let mut cleared = Style {
-        display: Display::Block,
-        clear: Clear::Left,
-        height: px(10.0),
-        ..Style::default()
+    let mut cleared = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.clear = Clear::Left;
+        __style.height = px(10.0);
+        __style
     };
     cleared.margin.top = S::Px(150.0);
     let root = Component::boxed(
         block(),
         vec![
-            leaf(Style {
-                display: Display::Block,
-                float: Float::Left,
-                width: px(10.0),
-                height: px(100.0),
-                ..Style::default()
+            leaf({
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.float = Float::Left;
+                __style.width = px(10.0);
+                __style.height = px(100.0);
+                __style
             }),
             Component::boxed(
                 block(),
                 vec![
                     Component::boxed(
                         block(),
-                        vec![leaf(Style {
-                            display: Display::Block,
-                            float: Float::Right,
-                            width: px(10.0),
-                            height: px(200.0),
-                            ..Style::default()
+                        vec![leaf({
+                            let mut __style = Style::default();
+                            __style.display = Display::Block;
+                            __style.float = Float::Right;
+                            __style.width = px(10.0);
+                            __style.height = px(200.0);
+                            __style
                         })],
                     ),
                     Component::boxed(block(), vec![Component::boxed(cleared, vec![])]),
@@ -1619,19 +1689,20 @@ fn clearance_past_adjoining_floats_matches_blink() {
     use w3cos_std::style::{Clear, Dimension as D, Display, Edges, Float, Spacing as S, Style};
     let px = D::Px;
     let z = S::Px(0.0);
-    let block = |w: D, h: D, float: Float, clear: Clear, mt: f32| Style {
-        display: Display::Block,
-        width: w,
-        height: h,
-        float,
-        clear,
-        margin: Edges {
+    let block = |w: D, h: D, float: Float, clear: Clear, mt: f32| {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = w;
+        __style.height = h;
+        __style.float = float;
+        __style.clear = clear;
+        __style.margin = Edges {
             top: S::Px(mt),
             right: z,
             bottom: z,
             left: z,
-        },
-        ..Style::default()
+        };
+        __style
     };
     let leaf = |style: Style| Component::boxed(style, vec![]);
     let (n, l, auto) = (Float::None, Float::Left, D::Auto);
@@ -1654,10 +1725,11 @@ fn clearance_past_adjoining_floats_matches_blink() {
     // Through a non-BFC wrapper with its own top margin: the wrapper (and
     // the float) resolve at that margin; the cleared child goes below.
     let outer = Component::boxed(
-        Style {
-            display: Display::FlowRoot,
-            width: px(200.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::FlowRoot;
+            __style.width = px(200.0);
+            __style
         },
         vec![Component::boxed(
             block(auto, auto, n, Clear::None, 10.0),
@@ -1680,10 +1752,11 @@ fn clearance_past_adjoining_floats_matches_blink() {
     // box sits at the clearance offset and its margin is kept inside the
     // parent (Blink ComputeInflowPosition / FinishLayout).
     let negative = Component::boxed(
-        Style {
-            display: Display::FlowRoot,
-            width: px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::FlowRoot;
+            __style.width = px(100.0);
+            __style
         },
         vec![
             Component::boxed(
@@ -1709,10 +1782,11 @@ fn clearance_past_adjoining_floats_matches_blink() {
     // margin-collapse-033: the flag survives a following self-collapsing
     // sibling, whose margin then stays inside the parent (1 + 99).
     let sibling = Component::boxed(
-        Style {
-            display: Display::FlowRoot,
-            width: px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::FlowRoot;
+            __style.width = px(100.0);
+            __style
         },
         vec![Component::boxed(
             block(auto, auto, n, Clear::None, 0.0),
@@ -1738,12 +1812,13 @@ fn clearance_past_adjoining_floats_matches_blink() {
     let mut sib = block(auto, auto, n, Clear::None, 0.0);
     sib.margin.bottom = S::Px(140.0);
     let mut parent = block(px(200.0), auto, n, Clear::None, 0.0);
-    parent.border_top_width = Some(1.0);
+    parent.set_border_top_width(Some(1.0));
     let clear012 = Component::boxed(
-        Style {
-            display: Display::FlowRoot,
-            width: px(400.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::FlowRoot;
+            __style.width = px(400.0);
+            __style
         },
         vec![Component::boxed(
             parent,
@@ -1766,7 +1841,9 @@ fn size_containment_uses_contain_intrinsic_size() {
     // contain-intrinsic-size: 111px 222px` lays out as a 111x222 content box
     // whatever its children (Blink ShouldApplySizeContainment).
     let mark = |style: &mut Style, pairs: &[(&str, &str)]| {
-        let props = style.custom_properties.get_or_insert_with(Default::default);
+        let props = style
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default);
         for (k, v) in pairs {
             props.insert((*k).into(), (*v).into());
         }
@@ -1812,9 +1889,10 @@ fn size_containment_uses_contain_intrinsic_size() {
         mark(&mut keyword, &[("--w3cos-internal-width-keyword", word)]);
         let child = |w: f32| {
             node(
-                Style {
-                    width: Dimension::Px(w),
-                    ..sized(10.0)
+                {
+                    let mut __style = sized(10.0);
+                    __style.width = Dimension::Px(w);
+                    __style
                 },
                 vec![],
             )
@@ -1845,24 +1923,28 @@ fn size_containment_uses_contain_intrinsic_size() {
 #[test]
 fn width_limit_keywords_and_fit_content_function() {
     let mark = |style: &mut Style, pairs: &[(&str, &str)]| {
-        let props = style.custom_properties.get_or_insert_with(Default::default);
+        let props = style
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default);
         for (k, v) in pairs {
             props.insert((*k).into(), (*v).into());
         }
     };
     let child = |w: f32| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                ..sized(10.0)
+            {
+                let mut __style = sized(10.0);
+                __style.width = Dimension::Px(w);
+                __style
             },
             vec![],
         )
     };
     let boxed = |style: Style, marks: &[(&str, &str)]| {
-        let mut style = Style {
-            display: Display::Block,
-            ..style
+        let mut style = {
+            let mut __style = style;
+            __style.display = Display::Block;
+            __style
         };
         mark(&mut style, marks);
         node(style, vec![child(40.0), child(60.0)])
@@ -1874,17 +1956,19 @@ fn width_limit_keywords_and_fit_content_function() {
             60.0,
         ),
         (
-            Style {
-                width: Dimension::Px(10.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(10.0);
+                __style
             },
             vec![("--w3cos-internal-min-width-keyword", "max-content")],
             60.0,
         ),
         (
-            Style {
-                width: Dimension::Px(200.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(200.0);
+                __style
             },
             vec![("--w3cos-internal-max-width-keyword", "fit-content(30%)")],
             60.0,
@@ -1940,9 +2024,10 @@ fn width_limit_keywords_and_fit_content_function() {
             &[("--w3cos-internal-width-keyword", "min-content")],
         );
         let inner = boxed(
-            Style {
-                width: Dimension::Px(width),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(width);
+                __style
             },
             &[marks],
         );
@@ -1958,25 +2043,28 @@ fn width_limit_keywords_and_fit_content_function() {
 /// `columns` until NGColumnLayoutAlgorithm lands.
 #[test]
 fn flex_and_grid_ignore_column_properties() {
-    let flex = Style {
-        display: Display::Flex,
-        column_count: Some(2),
-        column_width: Dimension::Px(50.0),
-        width: Dimension::Px(100.0),
-        ..sized(20.0)
+    let flex = {
+        let mut __style = sized(20.0);
+        __style.display = Display::Flex;
+        __style.set_column_count(Some(2));
+        __style.set_column_width(Dimension::Px(50.0));
+        __style.width = Dimension::Px(100.0);
+        __style
     };
-    let grid = Style {
-        display: Display::Grid,
-        column_count: Some(2),
-        column_width: Dimension::Px(50.0),
-        grid_template_columns: Some("100px".to_string()),
-        width: Dimension::Px(100.0),
-        ..sized(20.0)
+    let grid = {
+        let mut __style = sized(20.0);
+        __style.display = Display::Grid;
+        __style.set_column_count(Some(2));
+        __style.set_column_width(Dimension::Px(50.0));
+        __style.set_grid_template_columns(Some("100px".to_string()));
+        __style.width = Dimension::Px(100.0);
+        __style
     };
-    let block_multicol = Style {
-        column_count: Some(2),
-        width: Dimension::Px(100.0),
-        ..sized(20.0)
+    let block_multicol = {
+        let mut __style = sized(20.0);
+        __style.set_column_count(Some(2));
+        __style.width = Dimension::Px(100.0);
+        __style
     };
     let root_flex = node(block(), vec![node(flex, vec![])]);
     let root_grid = node(block(), vec![node(grid, vec![])]);
@@ -2004,19 +2092,21 @@ fn flex_and_grid_ignore_column_properties() {
 #[test]
 fn multicol_children_use_column_width_continuous_flow() {
     let root = node(
-        Style {
-            column_width: Dimension::Px(100.0),
-            column_gap: Some(0.0),
-            column_count: Some(3),
-            width: Dimension::Px(300.0),
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_column_width(Dimension::Px(100.0));
+            __style.set_column_gap(Some(0.0));
+            __style.set_column_count(Some(3));
+            __style.width = Dimension::Px(300.0);
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![node(
-            Style {
-                width: Dimension::Percent(100.0),
-                height: Dimension::Px(250.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Percent(100.0);
+                __style.height = Dimension::Px(250.0);
+                __style
             },
             vec![],
         )],
@@ -2044,23 +2134,26 @@ fn multicol_children_use_column_width_continuous_flow() {
 #[test]
 fn multicol_auto_size_uses_column_count_under_definite_cb() {
     let root = node(
-        Style {
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![node(
-            Style {
-                column_count: Some(4),
-                column_gap: Some(0.0),
-                column_fill: w3cos_std::style::ColumnFill::Auto,
-                ..block()
+            {
+                let mut __style = block();
+                __style.set_column_count(Some(4));
+                __style.set_column_gap(Some(0.0));
+                __style.set_column_fill(w3cos_std::style::ColumnFill::Auto);
+                __style
             },
             vec![node(
-                Style {
-                    width: Dimension::Percent(100.0),
-                    height: Dimension::Px(40.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Percent(100.0);
+                    __style.height = Dimension::Px(40.0);
+                    __style
                 },
                 vec![],
             )],
@@ -2084,19 +2177,21 @@ fn multicol_auto_size_uses_column_count_under_definite_cb() {
 fn multicol_with_float_child_stays_on_ng() {
     use w3cos_std::style::Float;
     let root = node(
-        Style {
-            column_count: Some(2),
-            column_gap: Some(0.0),
-            width: Dimension::Px(200.0),
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_column_count(Some(2));
+            __style.set_column_gap(Some(0.0));
+            __style.width = Dimension::Px(200.0);
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![node(
-            Style {
-                float: Float::Left,
-                width: Dimension::Px(40.0),
-                height: Dimension::Px(40.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.float = Float::Left;
+                __style.width = Dimension::Px(40.0);
+                __style.height = Dimension::Px(40.0);
+                __style
             },
             vec![],
         )],
@@ -2113,26 +2208,29 @@ fn multicol_with_float_child_stays_on_ng() {
 #[test]
 fn nested_multicol_stays_on_ng() {
     let root = node(
-        Style {
-            column_count: Some(2),
-            column_gap: Some(0.0),
-            width: Dimension::Px(200.0),
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_column_count(Some(2));
+            __style.set_column_gap(Some(0.0));
+            __style.width = Dimension::Px(200.0);
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![node(
-            Style {
-                column_count: Some(2),
-                column_gap: Some(0.0),
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(80.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.set_column_count(Some(2));
+                __style.set_column_gap(Some(0.0));
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(80.0);
+                __style
             },
             vec![node(
-                Style {
-                    width: Dimension::Percent(100.0),
-                    height: Dimension::Px(40.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Percent(100.0);
+                    __style.height = Dimension::Px(40.0);
+                    __style
                 },
                 vec![],
             )],
@@ -2157,20 +2255,22 @@ fn nested_multicol_stays_on_ng() {
 fn multicol_with_abspos_child_stays_on_ng() {
     use w3cos_std::style::Position;
     let root = node(
-        Style {
-            column_count: Some(2),
-            column_gap: Some(0.0),
-            width: Dimension::Px(200.0),
-            height: Dimension::Px(100.0),
-            position: Position::Relative,
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_column_count(Some(2));
+            __style.set_column_gap(Some(0.0));
+            __style.width = Dimension::Px(200.0);
+            __style.height = Dimension::Px(100.0);
+            __style.position = Position::Relative;
+            __style
         },
         vec![node(
-            Style {
-                position: Position::Absolute,
-                width: Dimension::Px(40.0),
-                height: Dimension::Px(20.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Absolute;
+                __style.width = Dimension::Px(40.0);
+                __style.height = Dimension::Px(20.0);
+                __style
             },
             vec![],
         )],
@@ -2187,17 +2287,18 @@ fn multicol_with_abspos_child_stays_on_ng() {
 fn multicol_auto_height_text_align_last_stays_on_ng() {
     use w3cos_std::style::CustomProperties;
     let mut child = block();
-    child.custom_properties = Some(CustomProperties::from_iter([(
+    child.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-text-align-last".into(),
         "end".into(),
-    )]));
+    )])));
     let root = node(
-        Style {
-            column_count: Some(2),
-            column_gap: Some(0.0),
-            width: Dimension::Px(200.0),
-            height: Dimension::Auto,
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_column_count(Some(2));
+            __style.set_column_gap(Some(0.0));
+            __style.width = Dimension::Px(200.0);
+            __style.height = Dimension::Auto;
+            __style
         },
         vec![node(child, vec![])],
     );
@@ -2217,43 +2318,47 @@ fn multicol_auto_height_text_align_last_stays_on_ng() {
 #[test]
 fn multicol_auto_auto_under_flex_stays_on_ng_but_not_grid() {
     use w3cos_std::style::CustomProperties;
-    let multicol = Style {
-        column_count: Some(3),
-        column_gap: None, // normal → 1em at used-value time
-        width: Dimension::Auto,
-        height: Dimension::Auto,
-        ..block()
+    let multicol = {
+        let mut __style = block();
+        __style.set_column_count(Some(3));
+        __style.set_column_gap(None);
+        __style.width = Dimension::Auto;
+        __style.height = Dimension::Auto;
+        __style
     };
-    let flex_parent = Style {
-        display: Display::Flex,
-        width: Dimension::Px(300.0),
-        height: Dimension::Px(200.0),
-        ..block()
+    let flex_parent = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(300.0);
+        __style.height = Dimension::Px(200.0);
+        __style
     };
     let root = node(flex_parent, vec![node(multicol.clone(), vec![])]);
     let flat = pre_flatten(&root);
     assert!(super::columns::eligible(&flat, 1));
 
-    let grid_parent = Style {
-        display: Display::Grid,
-        width: Dimension::Px(300.0),
-        height: Dimension::Px(200.0),
-        ..block()
+    let grid_parent = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(300.0);
+        __style.height = Dimension::Px(200.0);
+        __style
     };
     let root = node(grid_parent, vec![node(multicol.clone(), vec![])]);
     let flat = pre_flatten(&root);
     assert!(!super::columns::eligible(&flat, 1));
 
-    let mut lanes = Style {
-        display: Display::Flex,
-        width: Dimension::Px(300.0),
-        height: Dimension::Px(200.0),
-        ..block()
+    let mut lanes = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(300.0);
+        __style.height = Dimension::Px(200.0);
+        __style
     };
-    lanes.custom_properties = Some(CustomProperties::from_iter([(
+    lanes.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-grid-lanes".into(),
         "1".into(),
-    )]));
+    )])));
     let root = node(lanes, vec![node(multicol, vec![])]);
     let flat = pre_flatten(&root);
     assert!(!super::columns::eligible(&flat, 1));
@@ -2264,30 +2369,32 @@ fn multicol_auto_auto_under_flex_stays_on_ng_but_not_grid() {
 fn text_box_trim_both_removes_half_leading_on_ifc() {
     use w3cos_std::style::CustomProperties;
     let font = |trim: bool| {
-        let mut style = Style {
-            display: Display::Block,
-            width: Dimension::Px(400.0),
-            font_family: Some("Ahem".into()),
-            font_size: 40.0,
-            line_height: 2.0,
-            line_height_is_normal: false,
-            ..block()
+        let mut style = {
+            let mut __style = block();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(400.0);
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = 40.0;
+            __style.line_height = 2.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
         if trim {
-            style.custom_properties = Some(CustomProperties::from_iter([
+            style.set_custom_properties(Some(CustomProperties::from_iter([
                 ("--w3cos-internal-text-box-trim".into(), "trim-both".into()),
                 ("--w3cos-internal-text-box-edge".into(), "text".into()),
-            ]));
+            ])));
         }
         style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        font_family: Some("Ahem".into()),
-        font_size: 40.0,
-        line_height: 2.0,
-        line_height_is_normal: false,
-        ..Style::default()
+    let text_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 40.0;
+        __style.line_height = 2.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let height = |trim: bool| {
         let root = node(
@@ -2312,25 +2419,28 @@ fn text_box_trim_both_removes_half_leading_on_ifc() {
 #[test]
 fn flex_auto_min_width_respects_max_width_and_child_keywords() {
     use w3cos_std::style::FlexDirection;
-    let flex = || Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        width: Dimension::Px(1.0),
-        ..sized(10.0)
+    let flex = || {
+        let mut __style = sized(10.0);
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.width = Dimension::Px(1.0);
+        __style
     };
     let content = |w: f32| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                ..sized(10.0)
+            {
+                let mut __style = sized(10.0);
+                __style.width = Dimension::Px(w);
+                __style
             },
             vec![],
         )
     };
-    let item = Style {
-        width: Dimension::Px(100.0),
-        max_width: Dimension::Px(50.0),
-        ..Style::default()
+    let item = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(100.0);
+        __style.set_max_width(Dimension::Px(50.0));
+        __style
     };
     let root = node(
         block(),
@@ -2341,13 +2451,14 @@ fn flex_auto_min_width_respects_max_width_and_child_keywords() {
     let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
     assert_eq!(rect(&ng, 2).2, 50.0);
 
-    let mut inner = Style {
-        width: Dimension::Px(30.0),
-        ..sized(10.0)
+    let mut inner = {
+        let mut __style = sized(10.0);
+        __style.width = Dimension::Px(30.0);
+        __style
     };
     inner.width = Dimension::Auto;
     inner
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-min-width-keyword".into(),
@@ -2370,21 +2481,23 @@ fn flex_auto_min_width_respects_max_width_and_child_keywords() {
 #[test]
 fn flex_item_percent_margin_is_zero_in_min_content() {
     use w3cos_std::style::FlexDirection;
-    let mut flex = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        ..sized(100.0)
+    let mut flex = {
+        let mut __style = sized(100.0);
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style
     };
     flex.width = Dimension::Auto;
-    flex.custom_properties
+    flex.custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-width-keyword".into(),
             "min-content".into(),
         );
-    let mut item = Style {
-        width: Dimension::Px(100.0),
-        ..Style::default()
+    let mut item = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(100.0);
+        __style
     };
     item.margin.left = Spacing::Percent(50.0);
     let root = node(block(), vec![node(flex, vec![node(item, vec![])])]);
@@ -2401,16 +2514,19 @@ fn flex_item_percent_margin_is_zero_in_min_content() {
 #[test]
 fn width_keywords_on_flex_containers_and_grid_items() {
     let mark = |style: &mut Style, pairs: &[(&str, &str)]| {
-        let props = style.custom_properties.get_or_insert_with(Default::default);
+        let props = style
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default);
         for (k, v) in pairs {
             props.insert((*k).into(), (*v).into());
         }
     };
     let child = |w: f32| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                ..sized(10.0)
+            {
+                let mut __style = sized(10.0);
+                __style.width = Dimension::Px(w);
+                __style
             },
             vec![],
         )
@@ -2425,11 +2541,12 @@ fn width_keywords_on_flex_containers_and_grid_items() {
         ("fit-content", FlexWrap::NoWrap, 100.0),
         ("fit-content(80px)", FlexWrap::Wrap, 80.0),
     ] {
-        let mut flex = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: wrap,
-            ..Style::default()
+        let mut flex = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_flex_wrap(wrap);
+            __style
         };
         mark(&mut flex, &[("--w3cos-internal-width-keyword", word)]);
         let root = node(block(), vec![node(flex, vec![child(40.0), child(60.0)])]);
@@ -2445,12 +2562,13 @@ fn width_keywords_on_flex_containers_and_grid_items() {
     // A column-wrap container's max-content width sums its flex lines,
     // broken at its max-height (col-wrap-002).
     {
-        let mut flex = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            flex_wrap: FlexWrap::Wrap,
-            max_height: Dimension::Px(100.0),
-            ..Style::default()
+        let mut flex = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Column);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.set_max_height(Dimension::Px(100.0));
+            __style
         };
         mark(
             &mut flex,
@@ -2458,14 +2576,15 @@ fn width_keywords_on_flex_containers_and_grid_items() {
         );
         let item = || {
             node(
-                Style {
-                    width: Dimension::Px(50.0),
-                    height: Dimension::Auto,
-                    min_height: Dimension::Px(0.0),
-                    flex_grow: 0.0,
-                    flex_shrink: 0.0,
-                    flex_basis: Dimension::Px(100.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.width = Dimension::Px(50.0);
+                    __style.height = Dimension::Auto;
+                    __style.set_min_height(Dimension::Px(0.0));
+                    __style.set_flex_grow(0.0);
+                    __style.set_flex_shrink(0.0);
+                    __style.set_flex_basis(Dimension::Px(100.0));
+                    __style
                 },
                 vec![],
             )
@@ -2481,11 +2600,12 @@ fn width_keywords_on_flex_containers_and_grid_items() {
         ("min-content", 60.0),
         ("fit-content(30px)", 60.0),
     ] {
-        let grid = Style {
-            display: Display::Grid,
-            width: Dimension::Px(300.0),
-            grid_template_columns: Some("200px".to_string()),
-            ..Style::default()
+        let grid = {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(300.0);
+            __style.set_grid_template_columns(Some("200px".to_string()));
+            __style
         };
         let mut item = block();
         mark(&mut item, &[("--w3cos-internal-width-keyword", word)]);
@@ -2510,24 +2630,27 @@ fn width_keywords_on_flex_containers_and_grid_items() {
 #[test]
 fn overflow_hidden_is_a_bfc_like_legacy() {
     use w3cos_std::style::{Dimension as D, Display, Float, Overflow};
-    let float = Style {
-        display: Display::Block,
-        width: D::Px(40.0),
-        height: D::Px(30.0),
-        float: Float::Left,
-        ..Style::default()
+    let float = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = D::Px(40.0);
+        __style.height = D::Px(30.0);
+        __style.float = Float::Left;
+        __style
     };
-    let beside = Style {
-        display: Display::Block,
-        height: D::Px(20.0),
-        overflow: Overflow::Hidden,
-        ..Style::default()
+    let beside = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.height = D::Px(20.0);
+        __style.set_overflow(Overflow::Hidden);
+        __style
     };
     let root = node(
-        Style {
-            display: Display::Block,
-            width: D::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = D::Px(100.0);
+            __style
         },
         vec![node(float, vec![]), node(beside.clone(), vec![])],
     );
@@ -2536,20 +2659,22 @@ fn overflow_hidden_is_a_bfc_like_legacy() {
     assert_eq!(rect(&out, 2), (40.0, 0.0, 60.0, 20.0));
     // The float's margin stays inside the overflow box.
     let contained = node(
-        Style {
-            display: Display::Block,
-            width: D::Px(100.0),
-            overflow: Overflow::Hidden,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = D::Px(100.0);
+            __style.set_overflow(Overflow::Hidden);
+            __style
         },
         vec![node(
-            Style {
-                display: Display::Block,
-                width: D::Px(40.0),
-                height: D::Px(30.0),
-                float: Float::Left,
-                margin: margins(10.0, 0.0, 0.0, 0.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = D::Px(40.0);
+                __style.height = D::Px(30.0);
+                __style.float = Float::Left;
+                __style.margin = margins(10.0, 0.0, 0.0, 0.0);
+                __style
             },
             vec![],
         )],
@@ -2565,24 +2690,27 @@ fn overflow_hidden_is_a_bfc_like_legacy() {
 #[test]
 fn scroll_container_is_a_bfc_and_overflowing_one_falls_back() {
     use w3cos_std::style::{Dimension as D, Display, Float, Overflow};
-    let float = Style {
-        display: Display::Block,
-        width: D::Px(40.0),
-        height: D::Px(30.0),
-        float: Float::Left,
-        ..Style::default()
+    let float = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = D::Px(40.0);
+        __style.height = D::Px(30.0);
+        __style.float = Float::Left;
+        __style
     };
-    let beside = Style {
-        display: Display::Block,
-        height: D::Px(20.0),
-        overflow: Overflow::Auto,
-        ..Style::default()
+    let beside = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.height = D::Px(20.0);
+        __style.set_overflow(Overflow::Auto);
+        __style
     };
     let root = node(
-        Style {
-            display: Display::Block,
-            width: D::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = D::Px(100.0);
+            __style
         },
         vec![node(float, vec![]), node(beside, vec![])],
     );
@@ -2591,18 +2719,20 @@ fn scroll_container_is_a_bfc_and_overflowing_one_falls_back() {
     assert_eq!(rect(&out, 2), (40.0, 0.0, 60.0, 20.0));
 
     let clamped = node(
-        Style {
-            display: Display::Block,
-            width: D::Px(100.0),
-            max_height: D::Px(50.0),
-            overflow: Overflow::Scroll,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = D::Px(100.0);
+            __style.set_max_height(D::Px(50.0));
+            __style.set_overflow(Overflow::Scroll);
+            __style
         },
         vec![node(
-            Style {
-                display: Display::Block,
-                height: D::Px(80.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.height = D::Px(80.0);
+                __style
             },
             vec![],
         )],
@@ -2646,51 +2776,56 @@ fn table_border_boxes_match_chrome() {
     };
     let cell = |width: f32, height: f32| {
         node(
-            Style {
-                display: Display::TableCell,
-                width: Dimension::Px(width),
-                height: Dimension::Px(height),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.width = Dimension::Px(width);
+                __style.height = Dimension::Px(height);
+                __style
             },
             vec![],
         )
     };
     let auto_cell = |height: f32| {
         node(
-            Style {
-                display: Display::TableCell,
-                height: Dimension::Px(height),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.height = Dimension::Px(height);
+                __style
             },
             vec![],
         )
     };
     let row = |cells: Vec<Component>| {
         node(
-            Style {
-                display: Display::TableRow,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableRow;
+                __style
             },
             cells,
         )
     };
     let wrap = |table: Component| {
         node(
-            Style {
-                display: Display::Block,
-                width: Dimension::Px(400.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Block;
+                __style.width = Dimension::Px(400.0);
+                __style
             },
             vec![table],
         )
     };
     let span = |width: f32, height: f32, columns: usize, rows: usize| {
         node(
-            Style {
-                display: Display::TableCell,
-                width: Dimension::Px(width),
-                height: Dimension::Px(height),
-                custom_properties: Some(CustomProperties::from_iter([
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.width = Dimension::Px(width);
+                __style.height = Dimension::Px(height);
+                __style.set_custom_properties(Some(CustomProperties::from_iter([
                     (
                         "--w3cos-internal-table-column-span".to_string(),
                         columns.to_string(),
@@ -2699,8 +2834,8 @@ fn table_border_boxes_match_chrome() {
                         "--w3cos-internal-table-row-span".to_string(),
                         rows.to_string(),
                     ),
-                ])),
-                ..Style::default()
+                ])));
+                __style
             },
             vec![],
         )
@@ -2708,11 +2843,12 @@ fn table_border_boxes_match_chrome() {
 
     // Separated. The short cell stretches to the row.
     let spaced = wrap(node(
-        Style {
-            display: Display::Table,
-            border_spacing_x: 2.0,
-            border_spacing_y: 2.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.set_border_spacing_x(2.0);
+            __style.set_border_spacing_y(2.0);
+            __style
         },
         vec![
             row(vec![cell(40.0, 20.0), cell(60.0, 20.0)]),
@@ -2728,18 +2864,20 @@ fn table_border_boxes_match_chrome() {
 
     // Fixed: specified columns keep their size; the auto column takes the rest.
     let fixed = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(200.0),
-            table_layout_fixed: true,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(200.0);
+            __style.set_table_layout_fixed(true);
+            __style
         },
         vec![
             node(
-                Style {
-                    display: Display::TableColumn,
-                    width: Dimension::Px(50.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableColumn;
+                    __style.width = Dimension::Px(50.0);
+                    __style
                 },
                 vec![],
             ),
@@ -2754,11 +2892,12 @@ fn table_border_boxes_match_chrome() {
 
     // Fixed, three unspecified columns share the table.
     let equal = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(90.0),
-            table_layout_fixed: true,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(90.0);
+            __style.set_table_layout_fixed(true);
+            __style
         },
         vec![row(vec![auto_cell(8.0), auto_cell(8.0), auto_cell(8.0)])],
     ));
@@ -2770,11 +2909,12 @@ fn table_border_boxes_match_chrome() {
 
     // Fixed and narrower than the specified columns: the table grows, auto is 0.
     let narrow = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(100.0),
-            table_layout_fixed: true,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(100.0);
+            __style.set_table_layout_fixed(true);
+            __style
         },
         vec![row(vec![cell(50.0, 8.0), cell(80.0, 8.0), auto_cell(8.0)])],
     ));
@@ -2787,11 +2927,12 @@ fn table_border_boxes_match_chrome() {
     // Fixed, every column specified: extra width is proportional. LayoutUnit
     // truncates 51.42857 to 51.421875.
     let proportional = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(120.0),
-            table_layout_fixed: true,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(120.0);
+            __style.set_table_layout_fixed(true);
+            __style
         },
         vec![row(vec![cell(30.0, 8.0), cell(20.0, 8.0), cell(20.0, 8.0)])],
     ));
@@ -2802,18 +2943,20 @@ fn table_border_boxes_match_chrome() {
 
     // Percent of a definite table, then a length, then auto.
     let percent = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(200.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![row(vec![
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Percent(50.0),
-                    height: Dimension::Px(10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Percent(50.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             ),
@@ -2828,17 +2971,19 @@ fn table_border_boxes_match_chrome() {
 
     // Percent of an auto table: 40 / (1 - 0.5) = 80.
     let auto_percent = wrap(node(
-        Style {
-            display: Display::Table,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style
         },
         vec![row(vec![
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Percent(50.0),
-                    height: Dimension::Px(10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Percent(50.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             ),
@@ -2852,11 +2997,12 @@ fn table_border_boxes_match_chrome() {
 
     // Colspan width includes the internal spacing. 100 - 2 distributed over two 40s.
     let colspan = wrap(node(
-        Style {
-            display: Display::Table,
-            border_spacing_x: 2.0,
-            border_spacing_y: 2.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.set_border_spacing_x(2.0);
+            __style.set_border_spacing_y(2.0);
+            __style
         },
         vec![
             row(vec![span(100.0, 12.0, 2, 1), cell(20.0, 12.0)]),
@@ -2872,9 +3018,10 @@ fn table_border_boxes_match_chrome() {
 
     // Rowspan extra height is split equally.
     let rowspan = wrap(node(
-        Style {
-            display: Display::Table,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style
         },
         vec![
             row(vec![span(20.0, 40.0, 1, 2), cell(30.0, 10.0)]),
@@ -2888,30 +3035,33 @@ fn table_border_boxes_match_chrome() {
 
     // Collapsed grid lines: max width, cell boxes from center to center.
     let collapsed = wrap(node(
-        Style {
-            display: Display::Table,
-            border_collapse: true,
-            border_width: 4.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.set_border_collapse(true);
+            __style.set_border_width(4.0);
+            __style
         },
         vec![row(vec![
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Px(40.0),
-                    height: Dimension::Px(16.0),
-                    border_width: 2.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Px(40.0);
+                    __style.height = Dimension::Px(16.0);
+                    __style.set_border_width(2.0);
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Px(20.0),
-                    height: Dimension::Px(16.0),
-                    border_width: 6.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Px(20.0);
+                    __style.height = Dimension::Px(16.0);
+                    __style.set_border_width(6.0);
+                    __style
                 },
                 vec![],
             ),
@@ -2926,31 +3076,34 @@ fn table_border_boxes_match_chrome() {
     let mut hidden_border = [None; 4];
     hidden_border[1] = Some(BorderLineStyle::Hidden);
     let hidden = wrap(node(
-        Style {
-            display: Display::Table,
-            border_collapse: true,
-            border_width: 5.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.set_border_collapse(true);
+            __style.set_border_width(5.0);
+            __style
         },
         vec![row(vec![
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Px(20.0),
-                    height: Dimension::Px(10.0),
-                    border_width: 4.0,
-                    border_styles: hidden_border,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Px(20.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style.set_border_width(4.0);
+                    __style.set_border_styles(hidden_border);
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Px(20.0),
-                    height: Dimension::Px(10.0),
-                    border_width: 8.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Px(20.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style.set_border_width(8.0);
+                    __style
                 },
                 vec![],
             ),
@@ -2964,25 +3117,28 @@ fn table_border_boxes_match_chrome() {
     // vertical-align. Baseline meets the content bottom of an empty div.
     let aligned = |align: AlignSelf, height: f32| {
         node(
-            Style {
-                display: Display::TableCell,
-                width: Dimension::Px(20.0),
-                align_self: align,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.width = Dimension::Px(20.0);
+                __style.set_align_self(align);
+                __style
             },
             vec![node(
-                Style {
-                    height: Dimension::Px(height),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.height = Dimension::Px(height);
+                    __style
                 },
                 vec![],
             )],
         )
     };
     let valign = wrap(node(
-        Style {
-            display: Display::Table,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style
         },
         vec![row(vec![
             aligned(AlignSelf::Baseline, 10.0),
@@ -3007,18 +3163,20 @@ fn table_border_boxes_match_chrome() {
     // Caption is inside the table border box and outside the grid.
     let caption = |bottom: bool| {
         wrap(node(
-            Style {
-                display: Display::Table,
-                width: Dimension::Px(80.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Table;
+                __style.width = Dimension::Px(80.0);
+                __style
             },
             vec![
                 node(
-                    Style {
-                        display: Display::TableCaption,
-                        height: Dimension::Px(20.0),
-                        caption_side_bottom: bottom,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::TableCaption;
+                        __style.height = Dimension::Px(20.0);
+                        __style.set_caption_side_bottom(bottom);
+                        __style
                     },
                     vec![],
                 ),
@@ -3037,17 +3195,19 @@ fn table_border_boxes_match_chrome() {
     // Header, body, footer order, even when the footer is first in the tree.
     let section = |display: Display, height: f32| {
         node(
-            Style {
-                display,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style
             },
             vec![row(vec![cell(40.0, height)])],
         )
     };
     let groups = wrap(node(
-        Style {
-            display: Display::Table,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style
         },
         vec![
             section(Display::TableFooterGroup, 4.0),
@@ -3066,11 +3226,12 @@ fn table_border_boxes_match_chrome() {
 
     // RTL mirrors columns inside the table border box. Extra width is proportional.
     let rtl = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(100.0),
-            direction: TextDirection::Rtl,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(100.0);
+            __style.set_direction(TextDirection::Rtl);
+            __style
         },
         vec![row(vec![cell(30.0, 10.0), cell(50.0, 10.0)])],
     ));
@@ -3080,20 +3241,22 @@ fn table_border_boxes_match_chrome() {
 
     // max-width caps the used column; min-width does not raise it above the cap.
     let capped = wrap(node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         vec![row(vec![
             node(
-                Style {
-                    display: Display::TableCell,
-                    width: Dimension::Px(80.0),
-                    min_width: Dimension::Px(20.0),
-                    max_width: Dimension::Px(40.0),
-                    height: Dimension::Px(10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::TableCell;
+                    __style.width = Dimension::Px(80.0);
+                    __style.set_min_width(Dimension::Px(20.0));
+                    __style.set_max_width(Dimension::Px(40.0));
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             ),
@@ -3106,21 +3269,23 @@ fn table_border_boxes_match_chrome() {
 
     // Auto margins of a shrink-to-fit table are solved from the used width.
     let centered = node(
-        Style {
-            display: Display::Block,
-            width: Dimension::Px(400.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(400.0);
+            __style
         },
         vec![node(
-            Style {
-                display: Display::Table,
-                margin: Edges {
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Table;
+                __style.margin = Edges {
                     top: px(0.0),
                     right: Spacing::Auto,
                     bottom: px(0.0),
                     left: Spacing::Auto,
-                },
-                ..Style::default()
+                };
+                __style
             },
             vec![row(vec![cell(40.0, 10.0), cell(60.0, 10.0)])],
         )],
@@ -3130,26 +3295,29 @@ fn table_border_boxes_match_chrome() {
 
     // A float beside the table: the table shrinks to fit in the opportunity.
     let beside = node(
-        Style {
-            display: Display::Block,
-            width: Dimension::Px(200.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    display: Display::Block,
-                    width: Dimension::Px(40.0),
-                    height: Dimension::Px(30.0),
-                    float: Float::Left,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.width = Dimension::Px(40.0);
+                    __style.height = Dimension::Px(30.0);
+                    __style.float = Float::Left;
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    display: Display::Table,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style
                 },
                 vec![row(vec![cell(50.0, 10.0)])],
             ),
@@ -3165,9 +3333,10 @@ fn table_border_boxes_match_chrome() {
     let inline_table = node(
         block(),
         vec![node(
-            Style {
-                display: Display::InlineTable,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::InlineTable;
+                __style
             },
             vec![row(vec![cell(40.0, 10.0)])],
         )],
@@ -3180,16 +3349,18 @@ fn table_border_boxes_match_chrome() {
     let flex_item = node(
         block(),
         vec![node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                width: Dimension::Px(200.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Row);
+                __style.width = Dimension::Px(200.0);
+                __style
             },
             vec![node(
-                Style {
-                    display: Display::Table,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style
                 },
                 vec![row(vec![cell(40.0, 10.0), cell(60.0, 10.0)])],
             )],
@@ -3201,22 +3372,22 @@ fn table_border_boxes_match_chrome() {
 
     // A text cell lays out. Its width follows this engine's font, not Chrome's.
     let text_cell = node(
-        Style {
-            display: Display::TableCell,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::TableCell;
+            __style
         },
-        vec![w3cos_std::Component::text(
-            "hi",
-            Style {
-                display: Display::Inline,
-                ..Style::default()
-            },
-        )],
+        vec![w3cos_std::Component::text("hi", {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
+        })],
     );
     let text_table = node(
-        Style {
-            display: Display::Table,
-            ..block()
+        {
+            let mut __style = block();
+            __style.display = Display::Table;
+            __style
         },
         vec![row(vec![text_cell])],
     );
@@ -3230,22 +3401,24 @@ fn table_border_boxes_match_chrome() {
 #[test]
 fn inline_grid_is_a_grid_and_webkit_box_stays_legacy() {
     use w3cos_std::style::CustomProperties;
-    let mut grid = Style {
-        display: Display::Flex,
-        width: Dimension::Px(100.0),
-        grid_template_columns: Some("40px 60px".to_string()),
-        ..Style::default()
+    let mut grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(100.0);
+        __style.set_grid_template_columns(Some("40px 60px".to_string()));
+        __style
     };
-    grid.custom_properties = Some(CustomProperties::from_iter([(
+    grid.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-unrecognized-display".to_string(),
         "inline-grid".to_string(),
-    )]));
+    )])));
     let cell = |w| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                height: Dimension::Px(10.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(10.0);
+                __style
             },
             vec![],
         )
@@ -3259,10 +3432,11 @@ fn inline_grid_is_a_grid_and_webkit_box_stays_legacy() {
         "{:?}",
         block::unsupported_reasons(&lone)
     );
-    let flex = Style {
-        display: Display::Flex,
-        width: Dimension::Px(100.0),
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -3283,15 +3457,16 @@ fn inline_grid_is_a_grid_and_webkit_box_stays_legacy() {
     assert_eq!(at(3), (0.0, 0.0, 40.0, 10.0));
     assert_eq!(at(4), (40.0, 0.0, 60.0, 10.0));
 
-    let mut webkit = Style {
-        display: Display::Flex,
-        width: Dimension::Px(100.0),
-        ..block()
+    let mut webkit = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(100.0);
+        __style
     };
-    webkit.custom_properties = Some(CustomProperties::from_iter([(
+    webkit.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-unrecognized-display".to_string(),
         "-webkit-box".to_string(),
-    )]));
+    )])));
     let webkit_root = node(
         block(),
         vec![node(
@@ -3310,16 +3485,17 @@ fn inline_grid_is_a_grid_and_webkit_box_stays_legacy() {
 
     // `display: run-in` stays `flex` for legacy. A definite box is that
     // flex box on NG, which is what the applies-to references paint.
-    let mut run_in = Style {
-        display: Display::Flex,
-        width: Dimension::Px(96.0),
-        height: Dimension::Px(96.0),
-        ..block()
+    let mut run_in = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(96.0);
+        __style.height = Dimension::Px(96.0);
+        __style
     };
-    run_in.custom_properties = Some(CustomProperties::from_iter([(
+    run_in.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-unrecognized-display".to_string(),
         "run-in".to_string(),
-    )]));
+    )])));
     let run_root = node(block(), vec![node(run_in, vec![])]);
     let run_flat = pre_flatten(&run_root);
     assert!(
@@ -3361,22 +3537,25 @@ fn run_in_over_block_lays_out_as_that_block() {
         if prior_block {
             markers.push(("--w3cos-internal-run-in-block".to_string(), "1".to_string()));
         }
-        Style {
-            display: Display::Flex,
-            custom_properties: Some(CustomProperties::from_iter(markers)),
-            ..style
+        {
+            let mut __style = style;
+            __style.display = Display::Flex;
+            __style.set_custom_properties(Some(CustomProperties::from_iter(markers)));
+            __style
         }
     };
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style
     };
     let ng = |root: &Component| {
         let flat = pre_flatten(root);
@@ -3402,17 +3581,20 @@ fn run_in_over_block_lays_out_as_that_block() {
     assert_eq!(rect(&out, 3), (0.0, 10.0, 800.0, 5.0));
 
     // 0 root, 1 run-in, 2 and 3 children: stacked, not a flex row.
-    let padded = Style {
-        padding: margins(4.0, 4.0, 4.0, 4.0),
-        ..block()
+    let padded = {
+        let mut __style = block();
+        __style.padding = margins(4.0, 4.0, 4.0, 4.0);
+        __style
     };
-    let first = Style {
-        margin: margins(0.0, 0.0, 8.0, 0.0),
-        ..sized(10.0)
+    let first = {
+        let mut __style = sized(10.0);
+        __style.margin = margins(0.0, 0.0, 8.0, 0.0);
+        __style
     };
-    let second = Style {
-        margin: margins(12.0, 0.0, 0.0, 0.0),
-        ..sized(10.0)
+    let second = {
+        let mut __style = sized(10.0);
+        __style.margin = margins(12.0, 0.0, 0.0, 0.0);
+        __style
     };
     let root = node(
         block(),
@@ -3427,17 +3609,20 @@ fn run_in_over_block_lays_out_as_that_block() {
     assert_eq!(rect(&out, 3), (4.0, 26.0, 792.0, 10.0));
 
     // 0 root, 1 parent, 2 run-in, 3 next block.
-    let parent = Style {
-        margin: margins(10.0, 0.0, 0.0, 0.0),
-        ..block()
+    let parent = {
+        let mut __style = block();
+        __style.margin = margins(10.0, 0.0, 0.0, 0.0);
+        __style
     };
-    let collapsing = Style {
-        margin: margins(20.0, 0.0, 20.0, 0.0),
-        ..sized(5.0)
+    let collapsing = {
+        let mut __style = sized(5.0);
+        __style.margin = margins(20.0, 0.0, 20.0, 0.0);
+        __style
     };
-    let next = Style {
-        margin: margins(30.0, 0.0, 0.0, 0.0),
-        ..sized(5.0)
+    let next = {
+        let mut __style = sized(5.0);
+        __style.margin = margins(30.0, 0.0, 0.0, 0.0);
+        __style
     };
     let root = node(
         block(),
@@ -3451,10 +3636,11 @@ fn run_in_over_block_lays_out_as_that_block() {
     assert_eq!(rect(&out, 2), (0.0, 20.0, 800.0, 5.0));
     assert_eq!(rect(&out, 3), (0.0, 55.0, 800.0, 5.0));
 
-    let bordered = Style {
-        border_width: 3.0,
-        padding: margins(2.0, 2.0, 2.0, 2.0),
-        ..block()
+    let bordered = {
+        let mut __style = block();
+        __style.set_border_width(3.0);
+        __style.padding = margins(2.0, 2.0, 2.0, 2.0);
+        __style
     };
     let root = node(
         block(),
@@ -3493,13 +3679,15 @@ fn run_in_over_block_lays_out_as_that_block() {
     // run-in-table-row-between: a text-only `display: table-row` span in
     // an anonymous table has no cell for its line, so the page stays on
     // legacy (which paints the row) rather than dropping the text.
-    let table = Style {
-        display: Display::Table,
-        ..Style::default()
+    let table = {
+        let mut __style = Style::default();
+        __style.display = Display::Table;
+        __style
     };
-    let row_text = Style {
-        display: Display::TableRow,
-        ..text_style.clone()
+    let row_text = {
+        let mut __style = text_style.clone();
+        __style.display = Display::TableRow;
+        __style
     };
     let root = node(
         block(),
@@ -3523,25 +3711,27 @@ fn run_in_over_block_lays_out_as_that_block() {
 fn top_level_definite_inline_grid_shares_a_line() {
     use w3cos_std::style::CustomProperties;
     let mark = |mut style: Style| {
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )]));
+        )])));
         style
     };
-    let grid = mark(Style {
-        display: Display::Flex,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(20.0),
-        grid_template_columns: Some("40px 60px".to_string()),
-        ..Style::default()
+    let grid = mark({
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(20.0);
+        __style.set_grid_template_columns(Some("40px 60px".to_string()));
+        __style
     });
     let cell = |w| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                height: Dimension::Px(10.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(10.0);
+                __style
             },
             vec![],
         )
@@ -3565,11 +3755,12 @@ fn top_level_definite_inline_grid_shares_a_line() {
 
     let square = || {
         node(
-            mark(Style {
-                display: Display::Flex,
-                width: Dimension::Px(50.0),
-                height: Dimension::Px(100.0),
-                ..Style::default()
+            mark({
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.width = Dimension::Px(50.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             }),
             vec![],
         )
@@ -3589,12 +3780,13 @@ fn top_level_definite_inline_grid_shares_a_line() {
     let auto = node(
         block(),
         vec![node(
-            mark(Style {
-                display: Display::Flex,
-                width: Dimension::Auto,
-                height: Dimension::Px(20.0),
-                grid_template_columns: Some("40px 60px".to_string()),
-                ..Style::default()
+            mark({
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.width = Dimension::Auto;
+                __style.height = Dimension::Px(20.0);
+                __style.set_grid_template_columns(Some("40px 60px".to_string()));
+                __style
             }),
             vec![],
         )],
@@ -3621,19 +3813,20 @@ fn top_level_definite_inline_grid_shares_a_line() {
 fn auto_sized_fixed_track_inline_grid_shrinks_to_its_tracks() {
     use w3cos_std::style::{AlignItems, CustomProperties, Position};
     let mark = |mut style: Style| {
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )]));
+        )])));
         style
     };
     let grid = |columns: &str, rows: &str, align| {
-        let mut style = mark(Style {
-            display: Display::Flex,
-            position: Position::Relative,
-            align_items: align,
-            grid_template_columns: Some(columns.to_string()),
-            ..Style::default()
+        let mut style = mark({
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.position = Position::Relative;
+            __style.set_align_items(align);
+            __style.set_grid_template_columns(Some(columns.to_string()));
+            __style
         });
         style.grid_ng_mut().grid_template_rows = Some(rows.to_string());
         style
@@ -3665,10 +3858,11 @@ fn auto_sized_fixed_track_inline_grid_shrinks_to_its_tracks() {
         vec![node(
             grid("100px", "200px", AlignItems::FlexStart),
             vec![node(
-                Style {
-                    width: Dimension::Px(20.0),
-                    height: Dimension::Px(10.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(20.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             )],
@@ -3685,7 +3879,7 @@ fn auto_sized_fixed_track_inline_grid_shrinks_to_its_tracks() {
     assert_eq!(at(&started_out, 2), (0.0, 0.0, 20.0, 10.0));
 
     let mut gapped = grid("100px 150px", "40px", AlignItems::Stretch);
-    gapped.column_gap = Some(10.0);
+    gapped.set_column_gap(Some(10.0));
     let gap_root = node(block(), vec![node(gapped, vec![])]);
     let gap_flat = pre_flatten(&gap_root);
     assert!(
@@ -3697,8 +3891,8 @@ fn auto_sized_fixed_track_inline_grid_shrinks_to_its_tracks() {
     assert_eq!(at(&gap_out, 1), (0.0, 0.0, 260.0, 40.0));
 
     let mut shifted = grid("100px", "40px", AlignItems::Stretch);
-    shifted.left = Dimension::Px(8.0);
-    shifted.top = Dimension::Px(4.0);
+    shifted.set_left(Dimension::Px(8.0));
+    shifted.set_top(Dimension::Px(4.0));
     let shift_root = node(block(), vec![node(shifted, vec![])]);
     let shift_flat = pre_flatten(&shift_root);
     let shift_out = layout_tree(&shift_root, &shift_flat, 800.0, 600.0).expect("relative");
@@ -3775,19 +3969,20 @@ fn auto_sized_fixed_track_inline_grid_shrinks_to_its_tracks() {
 fn fixed_track_inline_grid_supports_rtl_and_vertical_writing_modes() {
     use w3cos_std::style::{CustomProperties, Position, TextDirection, WritingMode};
     let grid = |mode: WritingMode, direction: TextDirection| {
-        let mut style = Style {
-            display: Display::Flex,
-            position: Position::Relative,
-            writing_mode: mode,
-            direction,
-            grid_template_columns: Some("100px 150px".to_string()),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.position = Position::Relative;
+            __style.set_writing_mode(mode);
+            __style.set_direction(direction);
+            __style.set_grid_template_columns(Some("100px 150px".to_string()));
+            __style
         };
         style.grid_ng_mut().grid_template_rows = Some("40px 60px".to_string());
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )]));
+        )])));
         style
     };
     let at = |out: &[(LayoutRect, usize)], index| {
@@ -3796,12 +3991,13 @@ fn fixed_track_inline_grid_supports_rtl_and_vertical_writing_modes() {
     };
     let item = |mode: WritingMode, direction: TextDirection| {
         node(
-            Style {
-                writing_mode: mode,
-                direction,
-                width: Dimension::Px(10.0),
-                height: Dimension::Px(20.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.set_writing_mode(mode);
+                __style.set_direction(direction);
+                __style.width = Dimension::Px(10.0);
+                __style.height = Dimension::Px(20.0);
+                __style
             },
             vec![],
         )
@@ -3872,23 +4068,25 @@ fn auto_sized_inline_grid_uses_intrinsic_non_fixed_tracks() {
     ] {
         let item = |width| {
             node(
-                Style {
-                    width: Dimension::Px(width),
-                    height: Dimension::Px(10.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(width);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             )
         };
-        let grid = Style {
-            display: Display::Flex,
-            grid_template_columns: Some(columns.to_string()),
-            column_gap: Some(gap),
-            custom_properties: Some(CustomProperties::from_iter([(
+        let grid = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_grid_template_columns(Some(columns.to_string()));
+            __style.set_column_gap(Some(gap));
+            __style.set_custom_properties(Some(CustomProperties::from_iter([(
                 "--w3cos-internal-unrecognized-display".to_string(),
                 "inline-grid".to_string(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let root = node(block(), vec![node(grid, vec![item(40.0), item(second)])]);
         let flat = pre_flatten(&root);
@@ -3915,14 +4113,15 @@ fn auto_sized_inline_grid_uses_intrinsic_non_fixed_tracks() {
 #[test]
 fn intrinsic_inline_grid_keeps_split_first_letter_text_on_legacy() {
     use w3cos_std::style::CustomProperties;
-    let grid = Style {
-        display: Display::Flex,
-        grid_template_columns: Some("auto".to_string()),
-        custom_properties: Some(CustomProperties::from_iter([(
+    let grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_grid_template_columns(Some("auto".to_string()));
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
     let mut item = sized(10.0);
     item.width = Dimension::Px(40.0);
@@ -3931,10 +4130,10 @@ fn intrinsic_inline_grid_keeps_split_first_letter_text_on_legacy() {
         vec![node(grid.clone(), vec![node(item.clone(), vec![])])],
     );
     assert!(block::supports_tree(&pre_flatten(&plain)));
-    item.custom_properties = Some(CustomProperties::from_iter([(
+    item.set_custom_properties(Some(CustomProperties::from_iter([(
         w3cos_dom::document::FIRST_LETTER_STYLE_MARKER.to_string(),
         "1".to_string(),
-    )]));
+    )])));
     let split = node(block(), vec![node(grid, vec![node(item, vec![])])]);
     let flat = pre_flatten(&split);
     assert!(!block::supports_tree(&flat));
@@ -3957,25 +4156,27 @@ fn intrinsic_inline_grid_border_boxes_include_padding_and_border() {
         (Dimension::Px(100.0), Position::Static, 100.0, 55.0),
         (Dimension::Px(100.0), Position::Relative, 100.0, 55.0),
     ] {
-        let grid = Style {
-            display: Display::Flex,
-            position,
-            width,
-            box_sizing: BoxSizing::BorderBox,
-            padding: margins(3.0, 3.0, 3.0, 3.0),
-            border_width: 2.0,
-            grid_template_columns: Some("auto auto".to_string()),
-            custom_properties: Some(CustomProperties::from_iter([(
+        let grid = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.position = position;
+            __style.width = width;
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = margins(3.0, 3.0, 3.0, 3.0);
+            __style.set_border_width(2.0);
+            __style.set_grid_template_columns(Some("auto auto".to_string()));
+            __style.set_custom_properties(Some(CustomProperties::from_iter([(
                 "--w3cos-internal-unrecognized-display".to_string(),
                 "inline-grid".to_string(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         let item = |width| {
             node(
-                Style {
-                    width: Dimension::Px(width),
-                    ..sized(10.0)
+                {
+                    let mut __style = sized(10.0);
+                    __style.width = Dimension::Px(width);
+                    __style
                 },
                 vec![],
             )
@@ -4001,14 +4202,15 @@ fn auto_sized_inline_grid_resolves_flexible_and_percent_rows() {
     // Indefinite flex rows preserve their 1:2 ratio; percentages resolve
     // after the automatic height has been measured with auto tracks.
     for (rows, height, second_y) in [("1fr 2fr", 120.0, 40.0), ("25% 75%", 70.0, 17.5)] {
-        let mut grid = Style {
-            display: Display::Flex,
-            grid_template_columns: Some("40px".to_string()),
-            custom_properties: Some(CustomProperties::from_iter([(
+        let mut grid = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_grid_template_columns(Some("40px".to_string()));
+            __style.set_custom_properties(Some(CustomProperties::from_iter([(
                 "--w3cos-internal-unrecognized-display".to_string(),
                 "inline-grid".to_string(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         };
         grid.grid_ng_mut().grid_template_rows = Some(rows.to_string());
         let root = node(
@@ -4035,21 +4237,23 @@ fn auto_sized_inline_grid_resolves_flexible_and_percent_rows() {
 fn auto_sized_inline_grid_shrinks_and_wraps_auto_track_text() {
     use w3cos_std::style::CustomProperties;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let grid = Style {
-        display: Display::Flex,
-        grid_template_columns: Some("auto auto".to_string()),
-        custom_properties: Some(CustomProperties::from_iter([(
+    let grid = {
+        let mut __style = font.clone();
+        __style.display = Display::Flex;
+        __style.set_grid_template_columns(Some("auto auto".to_string()));
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )])),
-        ..font.clone()
+        )])));
+        __style
     };
     let item = |text: &str| node(font.clone(), vec![Component::text(text, font.clone())]);
     let root = node(block(), vec![node(grid, vec![item("XX XX"), item("X X")])]);
@@ -4075,23 +4279,25 @@ fn auto_sized_inline_grid_shrinks_and_wraps_auto_track_text() {
 #[test]
 fn baseline_aligned_fixed_track_inline_grid_lays_out_items() {
     use w3cos_std::style::{AlignItems, CustomProperties, Position};
-    let mut style = Style {
-        display: Display::Flex,
-        position: Position::Relative,
-        align_items: AlignItems::Baseline,
-        grid_template_columns: Some("50px 50px 50px".to_string()),
-        ..Style::default()
+    let mut style = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.position = Position::Relative;
+        __style.set_align_items(AlignItems::Baseline);
+        __style.set_grid_template_columns(Some("50px 50px 50px".to_string()));
+        __style
     };
-    style.custom_properties = Some(CustomProperties::from_iter([(
+    style.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-unrecognized-display".to_string(),
         "inline-grid".to_string(),
-    )]));
+    )])));
     style.grid_ng_mut().grid_template_rows = Some("100px".to_string());
     let item = |height: f32| {
         node(
-            Style {
-                height: Dimension::Px(height),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Px(height);
+                __style
             },
             vec![],
         )
@@ -4131,19 +4337,20 @@ fn baseline_aligned_fixed_track_inline_grid_lays_out_items() {
 fn top_level_inline_grid_non_fixed_tracks_share_a_baseline() {
     use w3cos_std::style::CustomProperties;
     let mark = |mut style: Style| {
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )]));
+        )])));
         style
     };
     let grid = |w, h, columns: Option<&str>| {
-        mark(Style {
-            display: Display::Flex,
-            width: Dimension::Px(w),
-            height: Dimension::Px(h),
-            grid_template_columns: columns.map(str::to_string),
-            ..Style::default()
+        mark({
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.width = Dimension::Px(w);
+            __style.height = Dimension::Px(h);
+            __style.set_grid_template_columns(columns.map(str::to_string));
+            __style
         })
     };
     let at = |out: &[(LayoutRect, usize)], index| {
@@ -4152,10 +4359,11 @@ fn top_level_inline_grid_non_fixed_tracks_share_a_baseline() {
     };
     let box10 = |w| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                height: Dimension::Px(10.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(10.0);
+                __style
             },
             vec![],
         )
@@ -4217,9 +4425,10 @@ fn top_level_inline_grid_non_fixed_tracks_share_a_baseline() {
     assert_eq!(at(&auto_out, 3), (105.0, 0.0, 30.0, 10.0));
 
     let bar = node(
-        Style {
-            height: Dimension::Px(10.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.height = Dimension::Px(10.0);
+            __style
         },
         vec![],
     );
@@ -4284,12 +4493,13 @@ fn top_level_inline_grid_non_fixed_tracks_share_a_baseline() {
     let ordinary = node(
         block(),
         vec![node(
-            Style {
-                display: Display::Grid,
-                width: Dimension::Px(300.0),
-                height: Dimension::Px(20.0),
-                grid_template_columns: Some("min-content max-content".to_string()),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Grid;
+                __style.width = Dimension::Px(300.0);
+                __style.height = Dimension::Px(20.0);
+                __style.set_grid_template_columns(Some("min-content max-content".to_string()));
+                __style
             },
             vec![box10(40.0)],
         )],
@@ -4314,24 +4524,26 @@ fn legacy_webkit_box_matches_a_horizontal_flex_row() {
     // The UA sheet sets `flex-direction: row`. `Style::default()` is column,
     // which is not the used value of an element.
     let mark = |value: &str| {
-        let mut style = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.width = Dimension::Px(100.0);
+            __style
         };
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             value.to_string(),
-        )]));
+        )])));
         style
     };
     let child = |w| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                height: Dimension::Px(10.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(10.0);
+                __style
             },
             vec![],
         )
@@ -4366,36 +4578,36 @@ fn legacy_webkit_box_matches_a_horizontal_flex_row() {
 fn replaced_content_box_matches_legacy() {
     use w3cos_std::style::{Dimension as D, Display, Spacing};
     let image = |display, margin_left, margin_right| {
-        Component::image(
-            "missing.png",
-            Style {
-                display,
-                width: D::Px(80.0),
-                height: D::Px(40.0),
-                margin: Edges {
-                    top: Spacing::Px(0.0),
-                    right: margin_right,
-                    bottom: Spacing::Px(0.0),
-                    left: margin_left,
-                },
-                ..Style::default()
-            },
-        )
+        Component::image("missing.png", {
+            let mut __style = Style::default();
+            __style.display = display;
+            __style.width = D::Px(80.0);
+            __style.height = D::Px(40.0);
+            __style.margin = Edges {
+                top: Spacing::Px(0.0),
+                right: margin_right,
+                bottom: Spacing::Px(0.0),
+                left: margin_left,
+            };
+            __style
+        })
     };
     let block_image = node(
-        Style {
-            display: Display::Block,
-            width: D::Px(200.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = D::Px(200.0);
+            __style
         },
         vec![image(Display::Block, Spacing::Auto, Spacing::Auto)],
     );
     let out = parity(&block_image);
     assert_eq!(rect(&out, 1), (60.0, 0.0, 80.0, 40.0));
     let inline_image = node(
-        Style {
-            display: Display::Block,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
         },
         vec![image(
             Display::InlineBlock,
@@ -4433,28 +4645,31 @@ fn replaced_min_max_matches_chrome() {
     let cases = [
         // min-width 150px beats max-width 80px.
         (
-            Style {
-                min_width: D::Px(150.0),
-                max_width: D::Px(80.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_min_width(D::Px(150.0));
+                __style.set_max_width(D::Px(80.0));
+                __style
             },
             (0.0, 0.0, 150.0, 75.0),
         ),
         // max-width 2.5em at font-size 20px.
         (
-            Style {
-                max_width: D::Em(2.5),
-                font_size: 20.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_max_width(D::Em(2.5));
+                __style.font_size = 20.0;
+                __style
             },
             (0.0, 0.0, 50.0, 25.0),
         ),
         // max-height 20px transfers 40px, then min-width 60px wins.
         (
-            Style {
-                max_height: D::Px(20.0),
-                min_width: D::Px(60.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_max_height(D::Px(20.0));
+                __style.set_min_width(D::Px(60.0));
+                __style
             },
             (0.0, 0.0, 60.0, 20.0),
         ),
@@ -4462,13 +4677,11 @@ fn replaced_min_max_matches_chrome() {
     for (extra, expected) in cases {
         let root = node(
             block(),
-            vec![Component::image(
-                source,
-                Style {
-                    display: Display::Block,
-                    ..extra
-                },
-            )],
+            vec![Component::image(source, {
+                let mut __style = extra;
+                __style.display = Display::Block;
+                __style
+            })],
         );
         let flat = pre_flatten(&root);
         assert!(
@@ -4490,14 +4703,11 @@ fn definite_canvas_matches_chrome() {
     use w3cos_std::style::CustomProperties;
     let canvas = |w: u32, h: u32, style: Style| Component::canvas(w, h, style);
     let block_canvas = |w: u32, h: u32, extra: Style| {
-        canvas(
-            w,
-            h,
-            Style {
-                display: Display::Block,
-                ..extra
-            },
-        )
+        canvas(w, h, {
+            let mut __style = extra;
+            __style.display = Display::Block;
+            __style
+        })
     };
     let lay = |child: Component| {
         let root = node(block(), vec![child]);
@@ -4520,120 +4730,94 @@ fn definite_canvas_matches_chrome() {
     assert_eq!(at(&out, 1), (0.0, 0.0, 300.0, 150.0));
 
     // width 40px on a 100×50 canvas: height follows the intrinsic ratio.
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            width: Dimension::Px(40.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(40.0);
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 40.0, 20.0));
 
     // height 20px: width follows the ratio.
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            height: Dimension::Px(20.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.height = Dimension::Px(20.0);
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 40.0, 20.0));
 
     // Both axes specified. The ratio does not override them.
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            width: Dimension::Px(40.0),
-            height: Dimension::Px(40.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(40.0);
+        __style.height = Dimension::Px(40.0);
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 40.0, 40.0));
 
     // min-width 200 scales 100×50 to 200×100. max-width 40 and max-height
     // 20 each scale it to 40×20.
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            min_width: Dimension::Px(200.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.set_min_width(Dimension::Px(200.0));
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 200.0, 100.0));
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            max_width: Dimension::Px(40.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.set_max_width(Dimension::Px(40.0));
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 40.0, 20.0));
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            max_height: Dimension::Px(20.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.set_max_height(Dimension::Px(20.0));
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 40.0, 20.0));
 
     // A specified width plus min-height grows only the height.
-    let out = lay(block_canvas(
-        100,
-        50,
-        Style {
-            width: Dimension::Px(40.0),
-            min_height: Dimension::Px(30.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(100, 50, {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(40.0);
+        __style.set_min_height(Dimension::Px(30.0));
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 40.0, 30.0));
 
     // aspect-ratio 5/1 replaces the 100×50 attribute ratio.
-    let mut ratio = Style {
-        width: Dimension::Px(100.0),
-        ..Style::default()
+    let mut ratio = {
+        let mut __style = Style::default();
+        __style.width = Dimension::Px(100.0);
+        __style
     };
-    ratio.custom_properties = Some(CustomProperties::from_iter([(
+    ratio.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-aspect-ratio".to_string(),
         "5".to_string(),
-    )]));
+    )])));
     let out = lay(block_canvas(100, 50, ratio));
     assert_eq!(at(&out, 1), (0.0, 0.0, 100.0, 20.0));
 
     // Content-box padding 3 and border 2 around an 80×40 canvas.
-    let out = lay(block_canvas(
-        80,
-        40,
-        Style {
-            padding: margins(3.0, 3.0, 3.0, 3.0),
-            border_top_width: Some(2.0),
-            border_right_width: Some(2.0),
-            border_bottom_width: Some(2.0),
-            border_left_width: Some(2.0),
-            ..Style::default()
-        },
-    ));
+    let out = lay(block_canvas(80, 40, {
+        let mut __style = Style::default();
+        __style.padding = margins(3.0, 3.0, 3.0, 3.0);
+        __style.set_border_top_width(Some(2.0));
+        __style.set_border_right_width(Some(2.0));
+        __style.set_border_bottom_width(Some(2.0));
+        __style.set_border_left_width(Some(2.0));
+        __style
+    }));
     assert_eq!(at(&out, 1), (0.0, 0.0, 90.0, 50.0));
 
     // An inline-block canvas is an atomic inline on the first line
     // (CSS 2.1 10.8.1).
     let inline = node(
         block(),
-        vec![canvas(
-            40,
-            20,
-            Style {
-                display: Display::InlineBlock,
-                ..Style::default()
-            },
-        )],
+        vec![canvas(40, 20, {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style
+        })],
     );
     let flat = pre_flatten(&inline);
     assert!(block::unsupported_reasons(&flat).is_empty());
@@ -4649,36 +4833,33 @@ fn definite_canvas_matches_chrome() {
 fn inline_canvases_match_chrome() {
     use w3cos_std::style::{AlignSelf, CustomProperties};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style
     };
     let cv = |w: u32, h: u32, extra: Style| {
-        Component::canvas(
-            w,
-            h,
-            Style {
-                // The default display (flex) means "the UA's inline-block";
-                // a case that passes its own display keeps it.
-                display: if extra.display == Display::Flex {
-                    Display::InlineBlock
-                } else {
-                    extra.display
-                },
-                font_family: font.font_family.clone(),
-                font_size: 20.0,
-                line_height: 1.0,
-                line_height_is_normal: false,
-                ..extra
-            },
-        )
+        Component::canvas(w, h, {
+            let mut __style = extra.clone();
+            __style.display = if extra.display == Display::Flex {
+                Display::InlineBlock
+            } else {
+                extra.display
+            };
+            __style.font_family = font.font_family.clone();
+            __style.font_size = 20.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style
+        })
     };
     let top = || {
         Some(CustomProperties::from_iter([(
@@ -4687,9 +4868,10 @@ fn inline_canvases_match_chrome() {
         )]))
     };
     let run = |n: usize, width: f32, children: Vec<Component>| {
-        let parent = Style {
-            width: Dimension::Px(width),
-            ..font.clone()
+        let parent = {
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(width);
+            __style
         };
         let root = node(block(), vec![node(parent, children)]);
         let flat = pre_flatten(&root);
@@ -4715,14 +4897,11 @@ fn inline_canvases_match_chrome() {
         300.0,
         vec![
             xx(),
-            cv(
-                30,
-                40,
-                Style {
-                    align_self: AlignSelf::Center,
-                    ..Style::default()
-                },
-            ),
+            cv(30, 40, {
+                let mut __style = Style::default();
+                __style.set_align_self(AlignSelf::Center);
+                __style
+            }),
             xx(),
         ],
     );
@@ -4732,14 +4911,11 @@ fn inline_canvases_match_chrome() {
     let r = run(
         3,
         300.0,
-        vec![cv(
-            30,
-            10,
-            Style {
-                margin: margins(5.0, 3.0, 5.0, 3.0),
-                ..Style::default()
-            },
-        )],
+        vec![cv(30, 10, {
+            let mut __style = Style::default();
+            __style.margin = margins(5.0, 3.0, 5.0, 3.0);
+            __style
+        })],
     );
     assert_eq!(rect(&r, 1), (0.0, 0.0, 300.0, 24.0));
     assert_eq!(rect(&r, 2), (3.0, 5.0, 30.0, 10.0));
@@ -4749,24 +4925,18 @@ fn inline_canvases_match_chrome() {
         300.0,
         vec![
             xx(),
-            cv(
-                100,
-                20,
-                Style {
-                    max_width: px(60.0),
-                    ..Style::default()
-                },
-            ),
+            cv(100, 20, {
+                let mut __style = Style::default();
+                __style.set_max_width(px(60.0));
+                __style
+            }),
             xx(),
-            cv(
-                10,
-                10,
-                Style {
-                    align_self: AlignSelf::FlexStart,
-                    custom_properties: top(),
-                    ..Style::default()
-                },
-            ),
+            cv(10, 10, {
+                let mut __style = Style::default();
+                __style.set_align_self(AlignSelf::FlexStart);
+                __style.set_custom_properties(top());
+                __style
+            }),
         ],
     );
     assert_eq!(rect(&r, 1), (0.0, 0.0, 300.0, 20.0));
@@ -4778,14 +4948,11 @@ fn inline_canvases_match_chrome() {
         300.0,
         vec![
             xx(),
-            cv(
-                60,
-                30,
-                Style {
-                    width: px(30.0),
-                    ..Style::default()
-                },
-            ),
+            cv(60, 30, {
+                let mut __style = Style::default();
+                __style.width = px(30.0);
+                __style
+            }),
             xx(),
         ],
     );
@@ -4797,14 +4964,11 @@ fn inline_canvases_match_chrome() {
         300.0,
         vec![
             xx(),
-            cv(
-                30,
-                20,
-                Style {
-                    display: Display::Inline,
-                    ..Style::default()
-                },
-            ),
+            cv(30, 20, {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
+            }),
             xx(),
         ],
     );
@@ -4821,63 +4985,67 @@ fn colspan_percent_auto_matches_percent_pair() {
     use w3cos_std::style::{CustomProperties, WhiteSpace};
     let cell = |width: Dimension, children: Vec<Component>| {
         node(
-            Style {
-                display: Display::TableCell,
-                width,
-                border_width: 1.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style.width = width;
+                __style.set_border_width(1.0);
+                __style
             },
             children,
         )
     };
     let marker = node(
-        Style {
-            display: Display::Block,
-            width: Dimension::Percent(100.0),
-            height: Dimension::Px(20.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Percent(100.0);
+            __style.height = Dimension::Px(20.0);
+            __style
         },
         vec![],
     );
-    let words = Component::text(
-        "Lorem ipsum dolor sit amet consectetuer adipiscing",
-        Style {
-            white_space: WhiteSpace::NoWrap,
-            ..Style::default()
-        },
-    );
+    let words = Component::text("Lorem ipsum dolor sit amet consectetuer adipiscing", {
+        let mut __style = Style::default();
+        __style.set_white_space(WhiteSpace::NoWrap);
+        __style
+    });
     let span_cell = node(
-        Style {
-            display: Display::TableCell,
-            white_space: WhiteSpace::NoWrap,
-            border_width: 1.0,
-            custom_properties: Some(CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::TableCell;
+            __style.set_white_space(WhiteSpace::NoWrap);
+            __style.set_border_width(1.0);
+            __style.set_custom_properties(Some(CustomProperties::from_iter([(
                 "--w3cos-internal-table-column-span".to_string(),
                 "2".to_string(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         },
         vec![words],
     );
     let table = |second: Dimension| {
         node(
-            Style {
-                display: Display::Block,
-                width: Dimension::Px(800.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Block;
+                __style.width = Dimension::Px(800.0);
+                __style
             },
             vec![node(
-                Style {
-                    display: Display::Table,
-                    width: Dimension::Px(400.0),
-                    border_collapse: true,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style.width = Dimension::Px(400.0);
+                    __style.set_border_collapse(true);
+                    __style
                 },
                 vec![
                     node(
-                        Style {
-                            display: Display::TableRow,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.display = Display::TableRow;
+                            __style
                         },
                         vec![
                             cell(Dimension::Percent(90.0), vec![marker.clone()]),
@@ -4885,9 +5053,10 @@ fn colspan_percent_auto_matches_percent_pair() {
                         ],
                     ),
                     node(
-                        Style {
-                            display: Display::TableRow,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.display = Display::TableRow;
+                            __style
                         },
                         vec![span_cell.clone()],
                     ),
@@ -4912,41 +5081,42 @@ fn text_leaf_cell_contributes_its_inline_size() {
     use w3cos_std::style::CustomProperties;
     // HTML `td` padding is 1px and the UA marker adds another 1px on an
     // auto width. The leaf and the boxed cell must still share a column.
-    let cell_style = Style {
-        display: Display::TableCell,
-        padding: margins(1.0, 1.0, 1.0, 1.0),
-        custom_properties: Some(CustomProperties::from_iter([(
+    let cell_style = {
+        let mut __style = Style::default();
+        __style.display = Display::TableCell;
+        __style.padding = margins(1.0, 1.0, 1.0, 1.0);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-table-cell-ua-padding".to_string(),
             "1".to_string(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
     let leaf = |text: &str| Component::text(text, cell_style.clone());
     let boxed = |text: &str| {
         node(
             cell_style.clone(),
-            vec![Component::text(
-                text,
-                Style {
-                    display: Display::Inline,
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text(text, {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
+            })],
         )
     };
     let table = |cells: Vec<Component>| {
         node(
             block(),
             vec![node(
-                Style {
-                    display: Display::Table,
-                    border_collapse: true,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style.set_border_collapse(true);
+                    __style
                 },
                 vec![node(
-                    Style {
-                        display: Display::TableRow,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::TableRow;
+                        __style
                     },
                     cells,
                 )],
@@ -4994,19 +5164,18 @@ fn text_leaf_cell_contributes_its_inline_size() {
 fn inline_block_leading_block_shares_the_line_baseline() {
     use w3cos_std::style::AlignSelf;
     let text = |content: &str| {
-        Component::text(
-            content,
-            Style {
-                display: Display::Inline,
-                ..Style::default()
-            },
-        )
+        Component::text(content, {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
+        })
     };
     let paragraph = |children: Vec<Component>| {
         node(
-            Style {
-                margin: margins(16.0, 0.0, 16.0, 0.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.margin = margins(16.0, 0.0, 16.0, 0.0);
+                __style
             },
             children,
         )
@@ -5015,22 +5184,25 @@ fn inline_block_leading_block_shares_the_line_baseline() {
         node(
             block(),
             vec![node(
-                Style {
-                    display: Display::Table,
-                    height: Dimension::Px(200.0),
-                    box_sizing: BoxSizing::BorderBox,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Table;
+                    __style.height = Dimension::Px(200.0);
+                    __style.set_box_sizing(BoxSizing::BorderBox);
+                    __style
                 },
                 vec![node(
-                    Style {
-                        display: Display::TableRow,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::TableRow;
+                        __style
                     },
                     vec![node(
-                        Style {
-                            display: Display::TableCell,
-                            align_self: AlignSelf::FlexEnd,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.display = Display::TableCell;
+                            __style.set_align_self(AlignSelf::FlexEnd);
+                            __style
                         },
                         vec![paragraph(children)],
                     )],
@@ -5042,18 +5214,17 @@ fn inline_block_leading_block_shares_the_line_baseline() {
     let mixed = page(vec![
         text("a"),
         node(
-            Style {
-                display: Display::InlineBlock,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style
             },
             vec![
-                Component::text(
-                    "x",
-                    Style {
-                        display: Display::Block,
-                        ..Style::default()
-                    },
-                ),
+                Component::text("x", {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style
+                }),
                 text("bcd"),
             ],
         ),
@@ -5092,35 +5263,38 @@ fn inline_block_leading_block_shares_the_line_baseline() {
 fn centered_flex_item_overflows_its_line_unsafely() {
     use w3cos_std::style::{AlignItems, FlexDirection, Float};
     let big = node(
-        Style {
-            height: Dimension::Px(10.0),
-            border_width: 2.0,
-            border_top_width: Some(50.0),
-            border_bottom_width: Some(50.0),
-            flex_grow: 3.0,
-            flex_basis: Dimension::Px(0.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.height = Dimension::Px(10.0);
+            __style.set_border_width(2.0);
+            __style.set_border_top_width(Some(50.0));
+            __style.set_border_bottom_width(Some(50.0));
+            __style.set_flex_grow(3.0);
+            __style.set_flex_basis(Dimension::Px(0.0));
+            __style
         },
         vec![],
     );
     let small = node(
-        Style {
-            height: Dimension::Px(20.0),
-            flex_grow: 1.0,
-            flex_basis: Dimension::Px(0.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.height = Dimension::Px(20.0);
+            __style.set_flex_grow(1.0);
+            __style.set_flex_basis(Dimension::Px(0.0));
+            __style
         },
         vec![],
     );
     let fc = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: AlignItems::Center,
-            width: Dimension::Px(70.0),
-            height: Dimension::Px(70.0),
-            float: Float::Left,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_align_items(AlignItems::Center);
+            __style.width = Dimension::Px(70.0);
+            __style.height = Dimension::Px(70.0);
+            __style.float = Float::Left;
+            __style
         },
         vec![big, small],
     );
@@ -5146,29 +5320,32 @@ fn scroll_container_flex_item_has_no_automatic_minimum() {
     use w3cos_std::style::{FlexDirection, Overflow};
     let sized = |width: f32, height: f32| {
         node(
-            Style {
-                width: Dimension::Px(width),
-                height: Dimension::Px(height),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(width);
+                __style.height = Dimension::Px(height);
+                __style
             },
             vec![],
         )
     };
     let clipped = node(
-        Style {
-            overflow: Overflow::Hidden,
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_overflow(Overflow::Hidden);
+            __style
         },
         vec![sized(150.0, 10.0)],
     );
     let plain = node(block(), vec![sized(30.0, 10.0)]);
     let row = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(40.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(40.0);
+            __style
         },
         vec![clipped, plain],
     );
@@ -5190,21 +5367,23 @@ fn scroll_container_flex_item_has_no_automatic_minimum() {
 /// Rects from Chrome.
 #[test]
 fn flex_row_baseline_alignment_matches_chrome() {
-    let flex = |height: Dimension| Style {
-        display: Display::Flex,
-        flex_direction: w3cos_std::style::FlexDirection::Row,
-        align_items: AlignItems::Baseline,
-        width: Dimension::Px(300.0),
-        height,
-        ..block()
+    let flex = |height: Dimension| {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+        __style.set_align_items(AlignItems::Baseline);
+        __style.width = Dimension::Px(300.0);
+        __style.height = height;
+        __style
     };
     use w3cos_std::style::{AlignItems, AlignSelf};
-    let item = |height: Dimension, margin: Edges, align_self: AlignSelf| Style {
-        width: Dimension::Px(40.0),
-        height,
-        margin,
-        align_self,
-        ..block()
+    let item = |height: Dimension, margin: Edges, align_self: AlignSelf| {
+        let mut __style = block();
+        __style.width = Dimension::Px(40.0);
+        __style.height = height;
+        __style.margin = margin;
+        __style.set_align_self(align_self);
+        __style
     };
     let root = node(
         block(),
@@ -5285,19 +5464,21 @@ fn flex_row_baseline_alignment_matches_chrome() {
 fn flex_column_baseline_groups_match_chrome() {
     use w3cos_std::style::{AlignItems, FlexDirection, FlexWrap, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let column = |wrap: FlexWrap| Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        flex_wrap: wrap,
-        align_items: AlignItems::Baseline,
-        width: Dimension::Px(200.0),
-        ..block()
+    let column = |wrap: FlexWrap| {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.set_flex_wrap(wrap);
+        __style.set_align_items(AlignItems::Baseline);
+        __style.width = Dimension::Px(200.0);
+        __style
     };
-    let box_item = |h: f32| Style {
-        width: Dimension::Px(40.0),
-        height: Dimension::Px(h),
-        margin: margins(0.0, 0.0, 0.0, 11.0),
-        ..block()
+    let box_item = |h: f32| {
+        let mut __style = block();
+        __style.width = Dimension::Px(40.0);
+        __style.height = Dimension::Px(h);
+        __style.margin = margins(0.0, 0.0, 0.0, 11.0);
+        __style
     };
     let start = node(
         block(),
@@ -5341,13 +5522,14 @@ fn flex_column_baseline_groups_match_chrome() {
     );
 
     let text_item = |size: f32, mode: WritingMode| {
-        let style = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            ..block()
+        let style = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style
         };
         node(style.clone(), vec![Component::text("X", style)])
     };
@@ -5423,11 +5605,12 @@ fn flex_column_baseline_margins_match_chrome() {
                 let width = if size == 20.0 { 40.0 } else { 30.0 };
                 return (
                     node(
-                        Style {
-                            width: Dimension::Px(width),
-                            height: Dimension::Px(20.0),
-                            margin,
-                            ..block()
+                        {
+                            let mut __style = block();
+                            __style.width = Dimension::Px(width);
+                            __style.height = Dimension::Px(20.0);
+                            __style.margin = margin;
+                            __style
                         },
                         vec![],
                     ),
@@ -5435,19 +5618,21 @@ fn flex_column_baseline_margins_match_chrome() {
                 );
             }
         };
-        let text = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            ..block()
+        let text = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style
         };
         (
             node(
-                Style {
-                    margin,
-                    ..text.clone()
+                {
+                    let mut __style = text.clone();
+                    __style.margin = margin;
+                    __style
                 },
                 vec![Component::text("X", text)],
             ),
@@ -6110,13 +6295,14 @@ fn flex_column_baseline_margins_match_chrome() {
         let tree = node(
             block(),
             vec![node(
-                Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Column,
-                    flex_wrap: wrap,
-                    align_items: AlignItems::Baseline,
-                    width: Dimension::Px(200.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.display = Display::Flex;
+                    __style.set_flex_direction(FlexDirection::Column);
+                    __style.set_flex_wrap(wrap);
+                    __style.set_align_items(AlignItems::Baseline);
+                    __style.width = Dimension::Px(200.0);
+                    __style
                 },
                 vec![first, second],
             )],
@@ -6138,22 +6324,24 @@ fn flex_row_last_baseline_group_matches_chrome() {
     use w3cos_std::style::AlignSelf;
     let flex = |height: Dimension| {
         with_markers(
-            Style {
-                display: Display::Flex,
-                flex_direction: w3cos_std::style::FlexDirection::Row,
-                width: Dimension::Px(300.0),
-                height,
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+                __style.width = Dimension::Px(300.0);
+                __style.height = height;
+                __style
             },
             &[("--w3cos-internal-last-baseline-align-items", "1")],
         )
     };
-    let item = |height: f32, margin: Edges, align_self: AlignSelf| Style {
-        width: Dimension::Px(40.0),
-        height: Dimension::Px(height),
-        margin,
-        align_self,
-        ..block()
+    let item = |height: f32, margin: Edges, align_self: AlignSelf| {
+        let mut __style = block();
+        __style.width = Dimension::Px(40.0);
+        __style.height = Dimension::Px(height);
+        __style.margin = margin;
+        __style.set_align_self(align_self);
+        __style
     };
     let items = || {
         vec![
@@ -6197,33 +6385,37 @@ fn flex_row_last_baseline_group_matches_chrome() {
 #[test]
 fn block_grid_exports_first_and_last_baseline() {
     let build = |markers: &[(&str, &str)]| {
-        let grid = Style {
-            display: Display::Grid,
-            width: Dimension::Px(100.0),
-            grid_template_columns: Some("50px 50px".to_string()),
-            ..block()
+        let grid = {
+            let mut __style = block();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(100.0);
+            __style.set_grid_template_columns(Some("50px 50px".to_string()));
+            __style
         };
         let cell = |height: f32| {
             node(
-                Style {
-                    height: Dimension::Px(height),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.height = Dimension::Px(height);
+                    __style
                 },
                 vec![],
             )
         };
-        let sibling = Style {
-            width: Dimension::Px(40.0),
-            height: Dimension::Px(10.0),
-            ..block()
+        let sibling = {
+            let mut __style = block();
+            __style.width = Dimension::Px(40.0);
+            __style.height = Dimension::Px(10.0);
+            __style
         };
         let outer = with_markers(
-            Style {
-                display: Display::Grid,
-                align_items: w3cos_std::style::AlignItems::Baseline,
-                width: Dimension::Px(300.0),
-                grid_template_columns: Some("100px 100px".to_string()),
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Grid;
+                __style.set_align_items(w3cos_std::style::AlignItems::Baseline);
+                __style.width = Dimension::Px(300.0);
+                __style.set_grid_template_columns(Some("100px 100px".to_string()));
+                __style
             },
             markers,
         );
@@ -6268,9 +6460,10 @@ fn block_grid_exports_first_and_last_baseline() {
 fn flex_text_item_is_an_anonymous_block() {
     use w3cos_std::style::FlexDirection;
     let words = "Several short words wrap here";
-    let text_style = Style {
-        display: Display::Inline,
-        ..Style::default()
+    let text_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style
     };
     let sizes = inline::text_min_max(words, &text_style);
     let min = sizes.min.expect("min-content");
@@ -6278,12 +6471,13 @@ fn flex_text_item_is_an_anonymous_block() {
     let one_line = inline::block_text_layout(words, sizes.max, &text_style).0;
     let flex = |width: f32, direction: FlexDirection, height: Dimension, items: Vec<Component>| {
         node(
-            Style {
-                display: Display::Flex,
-                flex_direction: direction,
-                width: Dimension::Px(width),
-                height,
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(direction);
+                __style.width = Dimension::Px(width);
+                __style.height = height;
+                __style
             },
             items,
         )
@@ -6297,10 +6491,11 @@ fn flex_text_item_is_an_anonymous_block() {
         (0.0, y, width, height)
     };
     let fixed = node(
-        Style {
-            width: Dimension::Px(30.0),
-            height: Dimension::Px(10.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(30.0);
+            __style.height = Dimension::Px(10.0);
+            __style
         },
         vec![],
     );
@@ -6373,31 +6568,34 @@ fn flex_text_item_is_an_anonymous_block() {
 #[test]
 fn flex_wrap_baseline_groups_match_chrome() {
     use w3cos_std::style::{AlignItems, AlignSelf, FlexDirection, FlexWrap};
-    let wrap = |flex_wrap: FlexWrap, align_items: AlignItems, height: Dimension| Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        flex_wrap,
-        align_items,
-        width: Dimension::Px(100.0),
-        height,
-        ..block()
+    let wrap = |flex_wrap: FlexWrap, align_items: AlignItems, height: Dimension| {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.set_flex_wrap(flex_wrap);
+        __style.set_align_items(align_items);
+        __style.width = Dimension::Px(100.0);
+        __style.height = height;
+        __style
     };
-    let outer = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        align_items: AlignItems::Baseline,
-        width: Dimension::Px(300.0),
-        ..block()
+    let outer = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.set_align_items(AlignItems::Baseline);
+        __style.width = Dimension::Px(300.0);
+        __style
     };
     let item = |width: f32, height: f32, margin: Edges, align_self: AlignSelf| {
         node(
-            Style {
-                width: Dimension::Px(width),
-                height: Dimension::Px(height),
-                margin,
-                align_self,
-                flex_shrink: 0.0,
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(width);
+                __style.height = Dimension::Px(height);
+                __style.margin = margin;
+                __style.set_align_self(align_self);
+                __style.set_flex_shrink(0.0);
+                __style
             },
             vec![],
         )
@@ -6511,39 +6709,39 @@ fn flex_image_item_matches_chrome() {
         node(
             block(),
             vec![node(
-                Style {
-                    display: Display::Flex,
-                    ..container
+                {
+                    let mut __style = container;
+                    __style.display = Display::Flex;
+                    __style
                 },
-                vec![Component::image(
-                    source,
-                    Style {
-                        // An `<img>` is inline-level; as a flex item it is
-                        // blockified (CSS Display §2.7).
-                        display: Display::InlineBlock,
-                        ..item
-                    },
-                )],
+                vec![Component::image(source, {
+                    let mut __style = item;
+                    __style.display = Display::InlineBlock;
+                    __style
+                })],
             )],
         )
     };
     // The CSS initial `flex-direction: row` (w3cos defaults to column).
-    let row = || Style {
-        flex_direction: FlexDirection::Row,
-        ..block()
+    let row = || {
+        let mut __style = block();
+        __style.set_flex_direction(FlexDirection::Row);
+        __style
     };
-    let grow = Style {
-        flex_grow: 1.0,
-        flex_shrink: 1.0,
-        flex_basis: D::Px(0.0),
-        ..Style::default()
+    let grow = {
+        let mut __style = Style::default();
+        __style.set_flex_grow(1.0);
+        __style.set_flex_shrink(1.0);
+        __style.set_flex_basis(D::Px(0.0));
+        __style
     };
     let cases = [
         // A: natural size, the line is the image's.
         (
-            Style {
-                width: D::Px(400.0),
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(400.0);
+                __style
             },
             Style::default(),
             (400.0, 50.0),
@@ -6551,10 +6749,11 @@ fn flex_image_item_matches_chrome() {
         ),
         // B: the definite stretched cross size 120 transfers to 240.
         (
-            Style {
-                width: D::Px(400.0),
-                height: D::Px(120.0),
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(400.0);
+                __style.height = D::Px(120.0);
+                __style
             },
             Style::default(),
             (400.0, 120.0),
@@ -6562,9 +6761,10 @@ fn flex_image_item_matches_chrome() {
         ),
         // C: the automatic minimum keeps the natural width.
         (
-            Style {
-                width: D::Px(60.0),
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(60.0);
+                __style
             },
             Style::default(),
             (60.0, 50.0),
@@ -6572,10 +6772,11 @@ fn flex_image_item_matches_chrome() {
         ),
         // D: a column stretches the width; the height transfers.
         (
-            Style {
-                width: D::Px(300.0),
-                flex_direction: FlexDirection::Column,
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(300.0);
+                __style.set_flex_direction(FlexDirection::Column);
+                __style
             },
             Style::default(),
             (300.0, 150.0),
@@ -6583,9 +6784,10 @@ fn flex_image_item_matches_chrome() {
         ),
         // F: flexed to 400, the cross size transfers to 200.
         (
-            Style {
-                width: D::Px(400.0),
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(400.0);
+                __style
             },
             grow.clone(),
             (400.0, 200.0),
@@ -6593,11 +6795,12 @@ fn flex_image_item_matches_chrome() {
         ),
         // H: not stretched, natural size in a 120px line.
         (
-            Style {
-                width: D::Px(400.0),
-                height: D::Px(120.0),
-                align_items: AlignItems::FlexStart,
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(400.0);
+                __style.height = D::Px(120.0);
+                __style.set_align_items(AlignItems::FlexStart);
+                __style
             },
             Style::default(),
             (400.0, 120.0),
@@ -6605,11 +6808,12 @@ fn flex_image_item_matches_chrome() {
         ),
         // I: a column's automatic minimum keeps the transferred height.
         (
-            Style {
-                width: D::Px(300.0),
-                height: D::Px(40.0),
-                flex_direction: FlexDirection::Column,
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(300.0);
+                __style.height = D::Px(40.0);
+                __style.set_flex_direction(FlexDirection::Column);
+                __style
             },
             Style::default(),
             (300.0, 40.0),
@@ -6617,14 +6821,16 @@ fn flex_image_item_matches_chrome() {
         ),
         // J: min-width 0 shrinks it to 60; the height transfers to 30.
         (
-            Style {
-                width: D::Px(60.0),
-                align_items: AlignItems::FlexStart,
-                ..row()
+            {
+                let mut __style = row();
+                __style.width = D::Px(60.0);
+                __style.set_align_items(AlignItems::FlexStart);
+                __style
             },
-            Style {
-                min_width: D::Px(0.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.set_min_width(D::Px(0.0));
+                __style
             },
             (60.0, 30.0),
             (0.0, 0.0, 60.0, 30.0),
@@ -6672,19 +6878,21 @@ fn abspos_flex_row_transfers_inset_height_to_image() {
     };
     let holder = |inset: f32, item: Style| {
         node(
-            Style {
-                position: Position::Relative,
-                height: D::Px(200.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Relative;
+                __style.height = D::Px(200.0);
+                __style
             },
             vec![node(
-                Style {
-                    display: Display::Flex,
-                    flex_direction: FlexDirection::Row,
-                    position: Position::Absolute,
-                    top: D::Px(inset),
-                    bottom: D::Px(inset),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Flex;
+                    __style.set_flex_direction(FlexDirection::Row);
+                    __style.position = Position::Absolute;
+                    __style.set_top(D::Px(inset));
+                    __style.set_bottom(D::Px(inset));
+                    __style
                 },
                 vec![Component::image(source, item)],
             )],
@@ -6693,22 +6901,18 @@ fn abspos_flex_row_transfers_inset_height_to_image() {
     let root = node(
         block(),
         vec![
-            holder(
-                0.0,
-                Style {
-                    display: Display::InlineBlock,
-                    ..Style::default()
-                },
-            ),
-            holder(
-                10.0,
-                Style {
-                    margin: edges(5.0),
-                    padding: edges(3.0),
-                    display: Display::InlineBlock,
-                    ..Style::default()
-                },
-            ),
+            holder(0.0, {
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style
+            }),
+            holder(10.0, {
+                let mut __style = Style::default();
+                __style.margin = edges(5.0);
+                __style.padding = edges(3.0);
+                __style.display = Display::InlineBlock;
+                __style
+            }),
         ],
     );
     let flat = pre_flatten(&root);
@@ -6741,21 +6945,20 @@ fn flex_column_image_cross_honors_min_width() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                height: D::Px(0.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Column);
+                __style.height = D::Px(0.0);
+                __style
             },
-            vec![Component::image(
-                source,
-                Style {
-                    display: Display::InlineBlock,
-                    width: D::Px(0.0),
-                    min_width: D::Px(100.0),
-                    ..Style::default()
-                },
-            )],
+            vec![Component::image(source, {
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style.width = D::Px(0.0);
+                __style.set_min_width(D::Px(100.0));
+                __style
+            })],
         )],
     );
     let flat = pre_flatten(&root);
@@ -6776,20 +6979,18 @@ fn flex_column_image_cross_honors_min_width() {
 /// ratio turns `height: 100%` into a 100px intrinsic width.
 #[test]
 fn float_min_max_resolves_child_percent_height() {
-    let canvas = Component::canvas(
-        10,
-        10,
-        Style {
-            display: Display::Block,
-            height: Dimension::Percent(100.0),
-            ..Style::default()
-        },
-    );
+    let canvas = Component::canvas(10, 10, {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.height = Dimension::Percent(100.0);
+        __style
+    });
     let float = node(
-        Style {
-            float: w3cos_std::style::Float::Left,
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.float = w3cos_std::style::Float::Left;
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![canvas],
     );
@@ -6811,24 +7012,22 @@ fn float_min_max_resolves_child_percent_height() {
 #[test]
 fn flex_stretched_replaced_auto_min_ignores_specified_width() {
     use w3cos_std::style::{Dimension as D, FlexDirection};
-    let item = Component::canvas(
-        300,
-        150,
-        Style {
-            display: Display::Block,
-            width: D::Px(999.0),
-            ..Style::default()
-        },
-    );
+    let item = Component::canvas(300, 150, {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = D::Px(999.0);
+        __style
+    });
     let root = node(
         block(),
         vec![node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                width: D::Px(0.0),
-                height: D::Px(50.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Row);
+                __style.width = D::Px(0.0);
+                __style.height = D::Px(50.0);
+                __style
             },
             vec![item],
         )],
@@ -6848,30 +7047,29 @@ fn flex_stretched_replaced_auto_min_ignores_specified_width() {
 fn flex_canvas_item_matches_chrome() {
     use w3cos_std::style::{AlignSelf, Dimension as D, FlexDirection};
     let canvas = |align_self: AlignSelf| {
-        Component::canvas(
-            40,
-            20,
-            Style {
-                display: Display::Block,
-                align_self,
-                ..Style::default()
-            },
-        )
+        Component::canvas(40, 20, {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_align_self(align_self);
+            __style
+        })
     };
     let flex = |style: Style, items: Vec<Component>| {
         node(
-            Style {
-                display: Display::Flex,
-                ..style
+            {
+                let mut __style = style;
+                __style.display = Display::Flex;
+                __style
             },
             items,
         )
     };
-    let row = |width: f32, height: D| Style {
-        flex_direction: FlexDirection::Row,
-        width: D::Px(width),
-        height,
-        ..block()
+    let row = |width: f32, height: D| {
+        let mut __style = block();
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.width = D::Px(width);
+        __style.height = height;
+        __style
     };
     let root = node(
         block(),
@@ -6881,10 +7079,11 @@ fn flex_canvas_item_matches_chrome() {
                 vec![canvas(AlignSelf::Auto), canvas(AlignSelf::FlexStart)],
             ),
             flex(
-                Style {
-                    flex_direction: FlexDirection::Column,
-                    width: D::Px(100.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.set_flex_direction(FlexDirection::Column);
+                    __style.width = D::Px(100.0);
+                    __style
                 },
                 vec![canvas(AlignSelf::Auto)],
             ),
@@ -7745,38 +7944,43 @@ fn percent_widths_do_not_size_a_shrink_to_fit_float() {
     use w3cos_std::style::Float;
     let fixed = |w: f32, h: f32| {
         node(
-            Style {
-                width: Dimension::Px(w),
-                height: Dimension::Px(h),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(w);
+                __style.height = Dimension::Px(h);
+                __style
             },
             vec![],
         )
     };
     let root = node(
-        Style {
-            width: Dimension::Px(200.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![node(
-            Style {
-                float: Float::Left,
-                ..block()
+            {
+                let mut __style = block();
+                __style.float = Float::Left;
+                __style
             },
             vec![
                 node(
-                    Style {
-                        width: Dimension::Percent(50.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Percent(50.0);
+                        __style
                     },
                     vec![fixed(30.0, 10.0)],
                 ),
                 node(
-                    Style {
-                        width: Dimension::Px(40.0),
-                        min_width: Dimension::Percent(200.0),
-                        height: Dimension::Px(10.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(40.0);
+                        __style.set_min_width(Dimension::Percent(200.0));
+                        __style.height = Dimension::Px(10.0);
+                        __style
                     },
                     vec![],
                 ),
@@ -7799,27 +8003,27 @@ fn inline_min_max_ignores_text_and_inline_box_widths() {
     use w3cos_std::style::Float;
     let float_with = |width: Dimension| {
         let text = |content: &str| {
-            Component::text(
-                content,
-                Style {
-                    display: Display::Inline,
-                    width,
-                    ..Style::default()
-                },
-            )
+            Component::text(content, {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.width = width;
+                __style
+            })
         };
         let span = node(
-            Style {
-                display: Display::Inline,
-                width,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.width = width;
+                __style
             },
             vec![text("ab cd")],
         );
         let float = node(
-            Style {
-                float: Float::Left,
-                ..block()
+            {
+                let mut __style = block();
+                __style.float = Float::Left;
+                __style
             },
             vec![text("hi "), span],
         );
@@ -7923,7 +8127,7 @@ fn wpt_prewrap_align_pages_match_their_references() {
                             node.style.ch_advance(),
                             node.style.font_size,
                             node.style.font_family,
-                            node.style.white_space
+                            node.style.white_space()
                         )
                     })
                     .unwrap_or_else(|| "no 15ch box".into());
@@ -8161,21 +8365,20 @@ fn rtl_prewrap_trailing_spaces_hang_and_do_not_affect_alignment() {
 #[test]
 fn rtl_prewrap_without_a_line_estimate_stays_on_legacy() {
     use w3cos_std::style::{TextDirection, WhiteSpace};
-    let text = Component::text(
-        "one two three four",
-        Style {
-            display: Display::Inline,
-            white_space: WhiteSpace::PreWrap,
-            direction: TextDirection::Rtl,
-            ..Style::default()
-        },
-    );
+    let text = Component::text("one two three four", {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::PreWrap);
+        __style.set_direction(TextDirection::Rtl);
+        __style
+    });
     let root = node(
-        Style {
-            direction: TextDirection::Rtl,
-            white_space: WhiteSpace::PreWrap,
-            width: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_direction(TextDirection::Rtl);
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         vec![text],
     );
@@ -8184,21 +8387,23 @@ fn rtl_prewrap_without_a_line_estimate_stays_on_legacy() {
         block::unsupported_reasons(&flat),
         vec!["bidi:white-space".to_string()]
     );
-    let spaces = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::PreWrap,
-        direction: TextDirection::Rtl,
-        break_spaces: true,
-        ..Style::default()
+    let spaces = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::PreWrap);
+        __style.set_direction(TextDirection::Rtl);
+        __style.set_break_spaces(true);
+        __style
     };
     let text = Component::text("one two", spaces);
     let root = node(
-        Style {
-            direction: TextDirection::Rtl,
-            white_space: WhiteSpace::PreWrap,
-            break_spaces: true,
-            width: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_direction(TextDirection::Rtl);
+            __style.set_white_space(WhiteSpace::PreWrap);
+            __style.set_break_spaces(true);
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         vec![text],
     );
@@ -8219,19 +8424,18 @@ fn rtl_prewrap_without_a_line_estimate_stays_on_legacy() {
 fn pre_wrap_float_shrink_to_fit_counts_trailing_preserved_spaces() {
     use w3cos_std::style::{Float, WhiteSpace};
     let float_width = |white_space: WhiteSpace, content: &str| {
-        let text = Component::text(
-            content,
-            Style {
-                display: Display::Inline,
-                white_space,
-                ..Style::default()
-            },
-        );
+        let text = Component::text(content, {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(white_space);
+            __style
+        });
         let float = node(
-            Style {
-                float: Float::Left,
-                white_space,
-                ..block()
+            {
+                let mut __style = block();
+                __style.float = Float::Left;
+                __style.set_white_space(white_space);
+                __style
             },
             vec![text],
         );
@@ -8253,28 +8457,28 @@ fn relative_inline_moves_its_fragments_only() {
     use w3cos_std::style::Position;
     let tree = |position: Position| {
         let text = |content: &str| {
-            Component::text(
-                content,
-                Style {
-                    display: Display::Inline,
-                    ..Style::default()
-                },
-            )
+            Component::text(content, {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
+            })
         };
         let span = node(
-            Style {
-                display: Display::Inline,
-                position,
-                left: Dimension::Px(10.0),
-                top: Dimension::Px(5.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.position = position;
+                __style.set_left(Dimension::Px(10.0));
+                __style.set_top(Dimension::Px(5.0));
+                __style
             },
             vec![text("bb")],
         );
         node(
-            Style {
-                width: Dimension::Px(300.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(300.0);
+                __style
             },
             vec![text("aa "), span],
         )
@@ -8300,34 +8504,37 @@ fn inline_level_abspos_static_position_follows_floats_and_text_align() {
     use w3cos_std::style::{Float, Position, TextAlign, TextDirection};
     let case = |direction: TextDirection, text_align: TextAlign, float: Float| {
         let container = node(
-            Style {
-                position: Position::Relative,
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                direction,
-                text_align,
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Relative;
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style.set_direction(direction);
+                __style.set_text_align(text_align);
+                __style
             },
             vec![
                 node(sized(50.0), vec![]),
                 node(
-                    Style {
-                        float,
-                        width: Dimension::Px(50.0),
-                        height: Dimension::Px(50.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.float = float;
+                        __style.width = Dimension::Px(50.0);
+                        __style.height = Dimension::Px(50.0);
+                        __style
                     },
                     vec![],
                 ),
                 node(
-                    Style {
-                        display: Display::Inline,
-                        position: Position::Absolute,
-                        width: Dimension::Px(20.0),
-                        height: Dimension::Px(20.0),
-                        direction,
-                        text_align,
-                        ..Style::default()
+                    {
+                        let mut __style = Style::default();
+                        __style.display = Display::Inline;
+                        __style.position = Position::Absolute;
+                        __style.width = Dimension::Px(20.0);
+                        __style.height = Dimension::Px(20.0);
+                        __style.set_direction(direction);
+                        __style.set_text_align(text_align);
+                        __style
                     },
                     vec![],
                 ),
@@ -8361,36 +8568,38 @@ fn abspos_aspect_ratio_sizes_the_auto_axis() {
     use w3cos_std::style::{CustomProperties, Position};
     let abs = |ratio: &str, style: Style| {
         node(
-            Style {
-                position: Position::Absolute,
-                custom_properties: Some(CustomProperties::from_iter([(
+            {
+                let mut __style = style;
+                __style.position = Position::Absolute;
+                __style.set_custom_properties(Some(CustomProperties::from_iter([(
                     "--w3cos-internal-aspect-ratio".to_string(),
                     ratio.to_string(),
-                )])),
-                ..style
+                )])));
+                __style
             },
             vec![],
         )
     };
     let holder = |width: f32, height: Dimension, inner: Component| {
         node(
-            Style {
-                position: Position::Relative,
-                width: Dimension::Px(width),
-                height,
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Relative;
+                __style.width = Dimension::Px(width);
+                __style.height = height;
+                __style
             },
             vec![inner],
         )
     };
     let zero = Dimension::Px(0.0);
-    let insets =
-        |left: Option<Dimension>, top: Option<Dimension>, bottom: Option<Dimension>| Style {
-            left: left.unwrap_or(Dimension::Auto),
-            top: top.unwrap_or(Dimension::Auto),
-            bottom: bottom.unwrap_or(Dimension::Auto),
-            ..block()
-        };
+    let insets = |left: Option<Dimension>, top: Option<Dimension>, bottom: Option<Dimension>| {
+        let mut __style = block();
+        __style.set_left(left.unwrap_or(Dimension::Auto));
+        __style.set_top(top.unwrap_or(Dimension::Auto));
+        __style.set_bottom(bottom.unwrap_or(Dimension::Auto));
+        __style
+    };
     let root = node(
         block(),
         vec![
@@ -8398,13 +8607,11 @@ fn abspos_aspect_ratio_sizes_the_auto_axis() {
             holder(
                 100.0,
                 Dimension::Px(500.0),
-                abs(
-                    "1",
-                    Style {
-                        right: zero,
-                        ..insets(Some(zero), Some(zero), Some(zero))
-                    },
-                ),
+                abs("1", {
+                    let mut __style = insets(Some(zero), Some(zero), Some(zero));
+                    __style.set_right(zero);
+                    __style
+                }),
             ),
             // Only the block insets set in a 300x50 box: height 50, width 100.
             holder(
@@ -8416,58 +8623,50 @@ fn abspos_aspect_ratio_sizes_the_auto_axis() {
             holder(
                 100.0,
                 Dimension::Px(500.0),
-                abs(
-                    "1",
-                    Style {
-                        width: Dimension::Px(100.0),
-                        right: zero,
-                        ..insets(Some(zero), Some(zero), Some(zero))
-                    },
-                ),
+                abs("1", {
+                    let mut __style = insets(Some(zero), Some(zero), Some(zero));
+                    __style.width = Dimension::Px(100.0);
+                    __style.set_right(zero);
+                    __style
+                }),
             ),
             // A specified height wins over stretching the width.
             holder(
                 500.0,
                 Dimension::Px(100.0),
-                abs(
-                    "1",
-                    Style {
-                        height: Dimension::Px(100.0),
-                        right: zero,
-                        ..insets(Some(zero), Some(zero), Some(zero))
-                    },
-                ),
+                abs("1", {
+                    let mut __style = insets(Some(zero), Some(zero), Some(zero));
+                    __style.height = Dimension::Px(100.0);
+                    __style.set_right(zero);
+                    __style
+                }),
             ),
             // Stretched width 200 limited by max-height 100 through the ratio.
             holder(
                 200.0,
                 Dimension::Auto,
-                abs(
-                    "1",
-                    Style {
-                        right: zero,
-                        max_height: Dimension::Px(100.0),
-                        ..insets(Some(zero), Some(zero), None)
-                    },
-                ),
+                abs("1", {
+                    let mut __style = insets(Some(zero), Some(zero), None);
+                    __style.set_right(zero);
+                    __style.set_max_height(Dimension::Px(100.0));
+                    __style
+                }),
             ),
             // Height 100 with 150px padding: content 100 -> 400 border box.
             holder(
                 800.0,
                 Dimension::Px(600.0),
-                abs(
-                    "1",
-                    Style {
-                        height: Dimension::Px(100.0),
-                        padding: Edges {
-                            top: px(150.0),
-                            right: px(150.0),
-                            bottom: px(150.0),
-                            left: px(150.0),
-                        },
-                        ..block()
-                    },
-                ),
+                abs("1", {
+                    let mut __style = block();
+                    __style.height = Dimension::Px(100.0);
+                    __style.padding = Edges {
+                        top: px(150.0),
+                        right: px(150.0),
+                        bottom: px(150.0),
+                        left: px(150.0),
+                    };
+                    __style
+                }),
             ),
             // Width 100, 2/1: ratio height 50 is floored by the 100px content
             // (automatic minimum size, abspos-012).
@@ -8475,19 +8674,21 @@ fn abspos_aspect_ratio_sizes_the_auto_axis() {
                 800.0,
                 Dimension::Px(600.0),
                 node(
-                    Style {
-                        position: Position::Absolute,
-                        width: Dimension::Px(100.0),
-                        custom_properties: Some(CustomProperties::from_iter([(
+                    {
+                        let mut __style = block();
+                        __style.position = Position::Absolute;
+                        __style.width = Dimension::Px(100.0);
+                        __style.set_custom_properties(Some(CustomProperties::from_iter([(
                             "--w3cos-internal-aspect-ratio".to_string(),
                             "2".to_string(),
-                        )])),
-                        ..block()
+                        )])));
+                        __style
                     },
                     vec![node(
-                        Style {
-                            height: Dimension::Px(100.0),
-                            ..block()
+                        {
+                            let mut __style = block();
+                            __style.height = Dimension::Px(100.0);
+                            __style
                         },
                         vec![],
                     )],
@@ -8524,7 +8725,7 @@ fn block_aspect_ratio_sizes_the_auto_axis() {
                 "1".to_string(),
             ));
         }
-        style.custom_properties = Some(CustomProperties::from_iter(props));
+        style.set_custom_properties(Some(CustomProperties::from_iter(props)));
         style
     }
     let lay = |root: &Component| {
@@ -8544,9 +8745,10 @@ fn block_aspect_ratio_sizes_the_auto_axis() {
             // Width 100, 1/1: height 100.
             node(
                 ratio(
-                    Style {
-                        width: Dimension::Px(100.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(100.0);
+                        __style
                     },
                     "1",
                     false,
@@ -8558,11 +8760,12 @@ fn block_aspect_ratio_sizes_the_auto_axis() {
             // Border-box 100 wide, 2/1: border-box height 50.
             node(
                 ratio(
-                    Style {
-                        width: Dimension::Px(100.0),
-                        padding: pad_left,
-                        box_sizing: BoxSizing::BorderBox,
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(100.0);
+                        __style.padding = pad_left;
+                        __style.set_box_sizing(BoxSizing::BorderBox);
+                        __style
                     },
                     "2",
                     false,
@@ -8572,11 +8775,12 @@ fn block_aspect_ratio_sizes_the_auto_axis() {
             // `auto 1/1` uses the 50px content box whatever box-sizing says.
             node(
                 ratio(
-                    Style {
-                        width: Dimension::Px(100.0),
-                        padding: pad_left,
-                        box_sizing: BoxSizing::BorderBox,
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(100.0);
+                        __style.padding = pad_left;
+                        __style.set_box_sizing(BoxSizing::BorderBox);
+                        __style
                     },
                     "1",
                     true,
@@ -8587,9 +8791,10 @@ fn block_aspect_ratio_sizes_the_auto_axis() {
             // minimum); min-height: 0 removes that floor.
             node(
                 ratio(
-                    Style {
-                        width: Dimension::Px(100.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(100.0);
+                        __style
                     },
                     "4",
                     false,
@@ -8599,9 +8804,10 @@ fn block_aspect_ratio_sizes_the_auto_axis() {
             // max-height 25 transfers a 100px max-width to a stretched box.
             node(
                 ratio(
-                    Style {
-                        max_height: Dimension::Px(25.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.set_max_height(Dimension::Px(25.0));
+                        __style
                     },
                     "4",
                     false,
@@ -8627,30 +8833,33 @@ fn flex_min_width_fit_content_uses_available_width() {
     use w3cos_std::style::{FlexDirection, FlexWrap};
     let child = || {
         node(
-            Style {
-                width: Dimension::Px(20.0),
-                ..sized(20.0)
+            {
+                let mut __style = sized(20.0);
+                __style.width = Dimension::Px(20.0);
+                __style
             },
             vec![],
         )
     };
     for (outer, expected) in [(800.0, 40.0), (30.0, 30.0), (10.0, 20.0)] {
-        let mut flex = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            width: Dimension::Px(10.0),
-            ..Style::default()
+        let mut flex = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.width = Dimension::Px(10.0);
+            __style
         };
-        flex.custom_properties
+        flex.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-min-width-keyword".into(),
                 "fit-content".into(),
             );
-        let wrapper = Style {
-            width: Dimension::Px(outer),
-            ..block()
+        let wrapper = {
+            let mut __style = block();
+            __style.width = Dimension::Px(outer);
+            __style
         };
         let root = node(
             block(),
@@ -8671,22 +8880,24 @@ fn flex_min_width_fit_content_uses_available_width() {
 fn flex_stretched_aspect_ratio_item_min_content_width() {
     use w3cos_std::style::{FlexDirection, FlexWrap};
     let mut item = Style::default();
-    item.custom_properties
+    item.custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert("--w3cos-internal-aspect-ratio".into(), "1".into());
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        flex_wrap: FlexWrap::NoWrap,
-        height: Dimension::Percent(100.0),
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.set_flex_wrap(FlexWrap::NoWrap);
+        __style.height = Dimension::Percent(100.0);
+        __style
     };
-    let mut wrapper = Style {
-        height: Dimension::Px(50.0),
-        ..block()
+    let mut wrapper = {
+        let mut __style = block();
+        __style.height = Dimension::Px(50.0);
+        __style
     };
     wrapper
-        .custom_properties
+        .custom_properties_mut()
         .get_or_insert_with(Default::default)
         .insert(
             "--w3cos-internal-width-keyword".into(),
@@ -8705,7 +8916,9 @@ fn flex_stretched_aspect_ratio_item_min_content_width() {
 }
 
 fn with_markers(mut style: Style, markers: &[(&str, &str)]) -> Style {
-    let props = style.custom_properties.get_or_insert_with(Default::default);
+    let props = style
+        .custom_properties_mut()
+        .get_or_insert_with(Default::default);
     for (key, value) in markers {
         props.insert((*key).into(), (*value).into());
     }
@@ -8721,9 +8934,10 @@ fn with_markers(mut style: Style, markers: &[(&str, &str)]) -> Style {
 fn block_min_content_uses_aspect_ratio_with_definite_height() {
     let ratio = |r: &str, height: f32| {
         with_markers(
-            Style {
-                height: Dimension::Px(height),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Px(height);
+                __style
             },
             &[("--w3cos-internal-aspect-ratio", r)],
         )
@@ -8732,10 +8946,11 @@ fn block_min_content_uses_aspect_ratio_with_definite_height() {
         |style: Style| with_markers(style, &[("--w3cos-internal-width-keyword", "min-content")]);
     let wide = || {
         node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(1.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(1.0);
+                __style
             },
             vec![],
         )
@@ -8745,9 +8960,10 @@ fn block_min_content_uses_aspect_ratio_with_definite_height() {
         vec![
             // 001: auto-width child, 100px tall, 1/1.
             node(
-                min_content(Style {
-                    height: Dimension::Px(100.0),
-                    ..block()
+                min_content({
+                    let mut __style = block();
+                    __style.height = Dimension::Px(100.0);
+                    __style
                 }),
                 vec![node(ratio("1", 100.0), vec![])],
             ),
@@ -8780,18 +8996,20 @@ fn block_min_content_uses_aspect_ratio_with_definite_height() {
 fn block_height_limited_by_intrinsic_min_max_height_keywords() {
     let tall = || {
         node(
-            Style {
-                height: Dimension::Px(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Px(100.0);
+                __style
             },
             vec![],
         )
     };
     let sized = |height: f32, key: &str| {
         with_markers(
-            Style {
-                height: Dimension::Px(height),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Px(height);
+                __style
             },
             &[(key, "max-content")],
         )
@@ -8824,21 +9042,23 @@ fn block_height_limited_by_intrinsic_min_max_height_keywords() {
 fn abspos_size_limited_by_intrinsic_min_max_keywords() {
     let square = || {
         node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             },
             vec![],
         )
     };
     let abspos = |size: f32, prefix: &str| {
         with_markers(
-            Style {
-                position: w3cos_std::style::Position::Absolute,
-                width: Dimension::Px(size),
-                height: Dimension::Px(size),
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = w3cos_std::style::Position::Absolute;
+                __style.width = Dimension::Px(size);
+                __style.height = Dimension::Px(size);
+                __style
             },
             &[
                 (
@@ -8879,11 +9099,12 @@ fn replaced_size_limited_by_intrinsic_min_max_keywords() {
             10,
             10,
             with_markers(
-                Style {
-                    display: Display::Block,
-                    width: Dimension::Px(width),
-                    height: Dimension::Px(height),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::Block;
+                    __style.width = Dimension::Px(width);
+                    __style.height = Dimension::Px(height);
+                    __style
                 },
                 &[(key, "min-content")],
             ),
@@ -8907,23 +9128,26 @@ fn replaced_size_limited_by_intrinsic_min_max_keywords() {
 /// at its content block size (css-flexbox flex-item-max-height-min-content).
 #[test]
 fn column_flex_item_max_height_keyword_caps_main_size() {
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: w3cos_std::style::FlexDirection::Column,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(200.0),
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(w3cos_std::style::FlexDirection::Column);
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(200.0);
+        __style
     };
     let item = with_markers(
-        Style {
-            flex_basis: Dimension::Px(200.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_flex_basis(Dimension::Px(200.0));
+            __style
         },
         &[("--w3cos-internal-max-height-keyword", "min-content")],
     );
-    let content = Style {
-        height: Dimension::Px(100.0),
-        ..Style::default()
+    let content = {
+        let mut __style = Style::default();
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -8944,19 +9168,21 @@ fn min_width_fit_content_contributes_max_content() {
     use w3cos_std::style::Float;
     let float = || {
         node(
-            Style {
-                width: Dimension::Px(50.0),
-                height: Dimension::Px(10.0),
-                float: Float::Left,
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(50.0);
+                __style.height = Dimension::Px(10.0);
+                __style.float = Float::Left;
+                __style
             },
             vec![],
         )
     };
     let inner = with_markers(
-        Style {
-            width: Dimension::Px(10.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(10.0);
+            __style
         },
         &[("--w3cos-internal-min-width-keyword", "fit-content")],
     );
@@ -8983,24 +9209,26 @@ fn min_width_fit_content_contributes_max_content() {
 fn abspos_height_keyword_is_content_height() {
     use w3cos_std::style::{Edges, Spacing};
     let abspos = with_markers(
-        Style {
-            position: w3cos_std::style::Position::Absolute,
-            top: Dimension::Percent(50.0),
-            bottom: Dimension::Px(0.0),
-            margin: Edges {
+        {
+            let mut __style = block();
+            __style.position = w3cos_std::style::Position::Absolute;
+            __style.set_top(Dimension::Percent(50.0));
+            __style.set_bottom(Dimension::Px(0.0));
+            __style.margin = Edges {
                 top: Spacing::Auto,
                 right: Spacing::Auto,
                 bottom: Spacing::Auto,
                 left: Spacing::Auto,
-            },
-            ..block()
+            };
+            __style
         },
         &[("--w3cos-internal-height-keyword", "fit-content")],
     );
-    let content = Style {
-        width: Dimension::Px(50.0),
-        height: Dimension::Px(540.0),
-        ..block()
+    let content = {
+        let mut __style = block();
+        __style.width = Dimension::Px(50.0);
+        __style.height = Dimension::Px(540.0);
+        __style
     };
     let root = node(block(), vec![node(abspos, vec![node(content, vec![])])]);
     let flat = pre_flatten(&root);
@@ -9016,16 +9244,17 @@ fn abspos_height_keyword_is_content_height() {
 fn max_width_keyword_uses_aspect_ratio_size() {
     use w3cos_std::style::{BoxSizing, Edges, Spacing};
     let item = with_markers(
-        Style {
-            height: Dimension::Px(500.0),
-            box_sizing: BoxSizing::BorderBox,
-            padding: Edges {
+        {
+            let mut __style = block();
+            __style.height = Dimension::Px(500.0);
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = Edges {
                 top: Spacing::Px(10.0),
                 right: Spacing::Px(20.0),
                 bottom: Spacing::Px(10.0),
                 left: Spacing::Px(20.0),
-            },
-            ..block()
+            };
+            __style
         },
         &[
             ("--w3cos-internal-aspect-ratio", "1"),
@@ -9051,25 +9280,28 @@ fn max_width_keyword_uses_aspect_ratio_size() {
 #[test]
 fn abspos_shrink_to_fit_around_percent_width_canvas() {
     use w3cos_std::style::Position;
-    let canvas = Style {
-        width: Dimension::Percent(100.0),
-        ..block()
+    let canvas = {
+        let mut __style = block();
+        __style.width = Dimension::Percent(100.0);
+        __style
     };
     let holder = |abs: Style| {
         node(
-            Style {
-                position: Position::Relative,
-                width: Dimension::Px(1000.0),
-                height: Dimension::Px(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Relative;
+                __style.width = Dimension::Px(1000.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             },
             vec![node(abs, vec![Component::canvas(300, 150, canvas.clone())])],
         )
     };
-    let abs = Style {
-        position: Position::Absolute,
-        left: Dimension::Px(0.0),
-        ..block()
+    let abs = {
+        let mut __style = block();
+        __style.position = Position::Absolute;
+        __style.set_left(Dimension::Px(0.0));
+        __style
     };
     let min = with_markers(
         abs.clone(),
@@ -9098,19 +9330,21 @@ fn abspos_stretched_height_is_percentage_basis_for_intrinsic_width() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                position: Position::Relative,
-                width: Dimension::Px(500.0),
-                height: Dimension::Px(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Relative;
+                __style.width = Dimension::Px(500.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             },
             vec![node(
-                Style {
-                    position: Position::Absolute,
-                    left: Dimension::Px(0.0),
-                    top: Dimension::Px(0.0),
-                    bottom: Dimension::Px(0.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.position = Position::Absolute;
+                    __style.set_left(Dimension::Px(0.0));
+                    __style.set_top(Dimension::Px(0.0));
+                    __style.set_bottom(Dimension::Px(0.0));
+                    __style
                 },
                 vec![Component::canvas(300, 150, canvas)],
             )],
@@ -9130,37 +9364,43 @@ fn abspos_stretched_height_is_percentage_basis_for_intrinsic_width() {
 fn calc_percent_plus_px_sizes() {
     use w3cos_std::style::Display;
     let calc = |percent: f32, px: f32| Dimension::Calc { percent, px };
-    let sized = Style {
-        width: calc(10.0, 50.0),
-        height: Dimension::Px(5.0),
-        ..block()
+    let sized = {
+        let mut __style = block();
+        __style.width = calc(10.0, 50.0);
+        __style.height = Dimension::Px(5.0);
+        __style
     };
-    let half = Style {
-        width: Dimension::Px(300.0),
-        max_width: calc(50.0, -10.0),
-        height: Dimension::Px(5.0),
-        ..block()
+    let half = {
+        let mut __style = block();
+        __style.width = Dimension::Px(300.0);
+        __style.set_max_width(calc(50.0, -10.0));
+        __style.height = Dimension::Px(5.0);
+        __style
     };
-    let item = Style {
-        flex_shrink: 1.0,
-        width: calc(10.0, 50.0),
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.set_flex_shrink(1.0);
+        __style.width = calc(10.0, 50.0);
+        __style
     };
-    let wide = Style {
-        width: Dimension::Px(80.0),
-        height: Dimension::Px(10.0),
-        ..block()
+    let wide = {
+        let mut __style = block();
+        __style.width = Dimension::Px(80.0);
+        __style.height = Dimension::Px(10.0);
+        __style
     };
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: w3cos_std::style::FlexDirection::Row,
-        width: Dimension::Px(1.0),
-        ..block()
+    let flex = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+        __style.width = Dimension::Px(1.0);
+        __style
     };
     let root = node(
-        Style {
-            width: Dimension::Px(400.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(400.0);
+            __style
         },
         vec![
             node(sized, vec![]),
@@ -9184,37 +9424,41 @@ fn calc_percent_plus_px_sizes() {
 fn floated_flex_row_uses_item_flex_base_sizes() {
     use w3cos_std::style::{Display, Float};
     let width_of = |grow: f32, shrink: f32, inner: Option<f32>, min_zero: bool| {
-        let mut item = Style {
-            flex_grow: grow,
-            flex_shrink: shrink,
-            flex_basis: Dimension::Px(100.0),
-            ..block()
+        let mut item = {
+            let mut __style = block();
+            __style.set_flex_grow(grow);
+            __style.set_flex_shrink(shrink);
+            __style.set_flex_basis(Dimension::Px(100.0));
+            __style
         };
         if min_zero {
-            item.min_width = Dimension::Px(0.0);
+            item.set_min_width(Dimension::Px(0.0));
         }
         let kids = inner
             .map(|w| {
                 vec![node(
-                    Style {
-                        width: Dimension::Px(w),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.width = Dimension::Px(w);
+                        __style
                     },
                     vec![],
                 )]
             })
             .unwrap_or_default();
-        let flex = Style {
-            display: Display::Flex,
-            flex_direction: w3cos_std::style::FlexDirection::Row,
-            float: Float::Left,
-            height: Dimension::Px(100.0),
-            ..block()
+        let flex = {
+            let mut __style = block();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+            __style.float = Float::Left;
+            __style.height = Dimension::Px(100.0);
+            __style
         };
         let root = node(
-            Style {
-                width: Dimension::Px(0.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(0.0);
+                __style
             },
             vec![node(flex, vec![node(item, kids)])],
         );
@@ -9234,14 +9478,17 @@ fn floated_flex_row_uses_item_flex_base_sizes() {
 #[test]
 fn size_contained_image_uses_contain_intrinsic_size() {
     let mark = |style: &mut Style, pairs: &[(&str, &str)]| {
-        let props = style.custom_properties.get_or_insert_with(Default::default);
+        let props = style
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default);
         for (k, v) in pairs {
             props.insert((*k).into(), (*v).into());
         }
     };
-    let mut auto = Style {
-        display: w3cos_std::style::Display::Block,
-        ..block()
+    let mut auto = {
+        let mut __style = block();
+        __style.display = w3cos_std::style::Display::Block;
+        __style
     };
     mark(
         &mut auto,
@@ -9278,40 +9525,46 @@ fn calc_margins_resolve_percent_and_zero_for_intrinsic() {
         percent: 10.0,
         px: 100.0,
     };
-    let mut fixed_child = Style {
-        height: Dimension::Px(5.0),
-        ..block()
+    let mut fixed_child = {
+        let mut __style = block();
+        __style.height = Dimension::Px(5.0);
+        __style
     };
     fixed_child.margin.left = calc;
     let mut shrink_child = fixed_child.clone();
     shrink_child.height = Dimension::Auto;
     let mark = |style: &mut Style, pairs: &[(&str, &str)]| {
-        let props = style.custom_properties.get_or_insert_with(Default::default);
+        let props = style
+            .custom_properties_mut()
+            .get_or_insert_with(Default::default);
         for (k, v) in pairs {
             props.insert((*k).into(), (*v).into());
         }
     };
-    let mut shrink = Style {
-        height: Dimension::Px(100.0),
-        ..block()
+    let mut shrink = {
+        let mut __style = block();
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     mark(
         &mut shrink,
         &[("--w3cos-internal-width-keyword", "min-content")],
     );
-    let mut flex = Style {
-        display: Display::Flex,
-        height: Dimension::Px(100.0),
-        ..block()
+    let mut flex = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     mark(
         &mut flex,
         &[("--w3cos-internal-width-keyword", "min-content")],
     );
     let root = node(
-        Style {
-            width: Dimension::Px(400.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(400.0);
+            __style
         },
         vec![
             node(block(), vec![node(fixed_child, vec![])]),
@@ -9333,17 +9586,19 @@ fn calc_margins_resolve_percent_and_zero_for_intrinsic() {
 #[test]
 fn flex_replaced_item_min_width_auto_ignores_its_width() {
     use w3cos_std::style::Display;
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: w3cos_std::style::FlexDirection::Row,
-        width: Dimension::Px(0.0),
-        ..block()
+    let flex = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+        __style.width = Dimension::Px(0.0);
+        __style
     };
-    let canvas = |width: f32| Style {
-        flex_shrink: 1.0,
-        width: Dimension::Px(width),
-        height: Dimension::Px(30.0),
-        ..block()
+    let canvas = |width: f32| {
+        let mut __style = block();
+        __style.set_flex_shrink(1.0);
+        __style.width = Dimension::Px(width);
+        __style.height = Dimension::Px(30.0);
+        __style
     };
     let root = node(
         block(),
@@ -9364,17 +9619,19 @@ fn flex_replaced_item_min_width_auto_ignores_its_width() {
 #[test]
 fn flex_replaced_item_min_height_auto_ignores_its_height() {
     use w3cos_std::style::Display;
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: w3cos_std::style::FlexDirection::Column,
-        height: Dimension::Px(1.0),
-        ..block()
+    let flex = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(w3cos_std::style::FlexDirection::Column);
+        __style.height = Dimension::Px(1.0);
+        __style
     };
-    let canvas = Style {
-        flex_shrink: 1.0,
-        width: Dimension::Px(30.0),
-        height: Dimension::Px(100.0),
-        ..block()
+    let canvas = {
+        let mut __style = block();
+        __style.set_flex_shrink(1.0);
+        __style.width = Dimension::Px(30.0);
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -9391,20 +9648,22 @@ fn flex_replaced_item_min_height_auto_ignores_its_height() {
 #[test]
 fn flex_container_with_logical_size_and_calc_items_stays_on_legacy() {
     use w3cos_std::style::{CustomProperties, Display};
-    let mut container = Style {
-        display: Display::Flex,
-        ..block()
+    let mut container = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style
     };
-    container.custom_properties = Some(CustomProperties::from_iter([(
+    container.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-logical-size-block-size".to_string(),
         "100px".to_string(),
-    )]));
-    let item = Style {
-        width: Dimension::Calc {
+    )])));
+    let item = {
+        let mut __style = block();
+        __style.width = Dimension::Calc {
             percent: 50.0,
             px: -10.0,
-        },
-        ..block()
+        };
+        __style
     };
     let root = node(container, vec![node(item, vec![])]);
     let flat = pre_flatten(&root);
@@ -9417,22 +9676,25 @@ fn flex_container_with_logical_size_and_calc_items_stays_on_legacy() {
 #[test]
 fn column_flex_percent_descendant_of_definite_item_stays_on_ng() {
     use w3cos_std::style::{Display, FlexDirection};
-    let col = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        width: Dimension::Px(100.0),
-        ..block()
+    let col = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.width = Dimension::Px(100.0);
+        __style
     };
-    let item = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(50.0),
-        min_height: Dimension::Px(100.0),
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(50.0);
+        __style.set_min_height(Dimension::Px(100.0));
+        __style
     };
-    let pct = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Percent(100.0),
-        ..block()
+    let pct = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Percent(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -9446,15 +9708,17 @@ fn column_flex_percent_descendant_of_definite_item_stays_on_ng() {
 #[test]
 fn column_flex_percent_item_stays_on_legacy() {
     use w3cos_std::style::{Display, FlexDirection};
-    let col = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        ..block()
+    let col = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style
     };
-    let item = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Percent(50.0),
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Percent(50.0);
+        __style
     };
     let root = node(block(), vec![node(col, vec![node(item, vec![])])]);
     let flat = pre_flatten(&root);
@@ -9467,27 +9731,31 @@ fn column_flex_percent_item_stays_on_legacy() {
 #[test]
 fn column_item_automatic_minimum_counts_child_min_height() {
     use w3cos_std::style::{Display, FlexDirection};
-    let item1 = Style {
-        flex_basis: Dimension::Px(100.0),
-        flex_shrink: 1.0,
-        ..block()
+    let item1 = {
+        let mut __style = block();
+        __style.set_flex_basis(Dimension::Px(100.0));
+        __style.set_flex_shrink(1.0);
+        __style
     };
-    let item2 = Style {
-        flex_grow: 1.0,
-        flex_shrink: 0.0,
-        flex_basis: Dimension::Px(30.0),
-        ..block()
+    let item2 = {
+        let mut __style = block();
+        __style.set_flex_grow(1.0);
+        __style.set_flex_shrink(0.0);
+        __style.set_flex_basis(Dimension::Px(30.0));
+        __style
     };
-    let inner = Style {
-        min_height: Dimension::Px(100.0),
-        ..block()
+    let inner = {
+        let mut __style = block();
+        __style.set_min_height(Dimension::Px(100.0));
+        __style
     };
-    let col = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(100.0),
-        ..block()
+    let col = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -9510,28 +9778,31 @@ fn column_item_automatic_minimum_counts_child_min_height() {
 #[test]
 fn border_box_image_sizes_include_border_and_padding() {
     use w3cos_std::style::{BoxSizing, Display, Spacing};
-    let base = Style {
-        display: Display::Block,
-        box_sizing: BoxSizing::BorderBox,
-        padding: w3cos_std::style::Edges {
+    let base = {
+        let mut __style = block();
+        __style.display = Display::Block;
+        __style.set_box_sizing(BoxSizing::BorderBox);
+        __style.padding = w3cos_std::style::Edges {
             top: Spacing::Px(5.0),
             right: Spacing::Px(5.0),
             bottom: Spacing::Px(5.0),
             left: Spacing::Px(5.0),
-        },
-        ..block()
+        };
+        __style
     };
-    let plain = Style {
-        width: Dimension::Px(150.0),
-        height: Dimension::Px(100.0),
-        ..base.clone()
+    let plain = {
+        let mut __style = base.clone();
+        __style.width = Dimension::Px(150.0);
+        __style.height = Dimension::Px(100.0);
+        __style
     };
-    let limited = Style {
-        width: Dimension::Px(150.0),
-        height: Dimension::Px(100.0),
-        max_width: Dimension::Px(60.0),
-        min_height: Dimension::Px(120.0),
-        ..base.clone()
+    let limited = {
+        let mut __style = base.clone();
+        __style.width = Dimension::Px(150.0);
+        __style.height = Dimension::Px(100.0);
+        __style.set_max_width(Dimension::Px(60.0));
+        __style.set_min_height(Dimension::Px(120.0));
+        __style
     };
     let root = node(
         block(),
@@ -9560,12 +9831,13 @@ fn border_box_image_sizes_include_border_and_padding() {
 fn webkit_box_vertical_clamps_lines() {
     use w3cos_std::style::{CustomProperties, WhiteSpace};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     // (content, pre, clamp, orient, Chrome height, kept pieces)
     let cases: [(&str, bool, Option<&str>, &str, f32, &[&str]); 7] = [
@@ -9628,17 +9900,19 @@ fn webkit_box_vertical_clamps_lines() {
         } else {
             WhiteSpace::Normal
         };
-        let boxed = Style {
-            display: Display::Flex,
-            width: Dimension::Px(240.0),
-            white_space,
-            custom_properties: Some(CustomProperties::from_iter(markers)),
-            ..font.clone()
+        let boxed = {
+            let mut __style = font.clone();
+            __style.display = Display::Flex;
+            __style.width = Dimension::Px(240.0);
+            __style.set_white_space(white_space);
+            __style.set_custom_properties(Some(CustomProperties::from_iter(markers)));
+            __style
         };
-        let text_style = Style {
-            display: Display::Inline,
-            white_space,
-            ..font.clone()
+        let text_style = {
+            let mut __style = font.clone();
+            __style.display = Display::Inline;
+            __style.set_white_space(white_space);
+            __style
         };
         // 0 root, 1 box, 2 text, 3 next block.
         let root = node(
@@ -9672,22 +9946,25 @@ fn webkit_box_vertical_clamps_lines() {
 fn line_clamp_collapse_clamps_a_block_pre_leaf() {
     use w3cos_std::style::{CustomProperties, WhiteSpace};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 20.0,
-        line_height_is_normal: true,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 20.0;
+        __style.set_line_height_is_normal(true);
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::Pre,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let clamped = |lines: &str, continue_mode: &str, width: f32| Style {
-        width: Dimension::Px(width),
-        white_space: WhiteSpace::Pre,
-        custom_properties: Some(CustomProperties::from_iter([
+    let clamped = |lines: &str, continue_mode: &str, width: f32| {
+        let mut __style = font.clone();
+        __style.width = Dimension::Px(width);
+        __style.set_white_space(WhiteSpace::Pre);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([
             ("--w3cos-internal-line-clamp".to_string(), lines.to_string()),
             (
                 "--w3cos-internal-webkit-line-clamp".to_string(),
@@ -9697,8 +9974,8 @@ fn line_clamp_collapse_clamps_a_block_pre_leaf() {
                 "--w3cos-internal-continue".to_string(),
                 continue_mode.to_string(),
             ),
-        ])),
-        ..font.clone()
+        ])));
+        __style
     };
     // 0 root, 1 box, 2 text.
     let layout = |style: Style, content: &str| {
@@ -9750,29 +10027,32 @@ fn line_clamp_collapse_clamps_a_block_pre_leaf() {
 fn line_clamp_collapse_trims_last_wrap_for_ellipsis() {
     use w3cos_std::style::{CustomProperties, WhiteSpace};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 20.0,
-        line_height_is_normal: true,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 20.0;
+        __style.set_line_height_is_normal(true);
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::Normal,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Normal);
+        __style
     };
-    let clamped = |lines: &str, width: f32| Style {
-        width: Dimension::Px(width),
-        white_space: WhiteSpace::Normal,
-        custom_properties: Some(CustomProperties::from_iter([
+    let clamped = |lines: &str, width: f32| {
+        let mut __style = font.clone();
+        __style.width = Dimension::Px(width);
+        __style.set_white_space(WhiteSpace::Normal);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([
             ("--w3cos-internal-line-clamp".to_string(), lines.to_string()),
             (
                 "--w3cos-internal-continue".to_string(),
                 "collapse".to_string(),
             ),
-        ])),
-        ..font.clone()
+        ])));
+        __style
     };
     let layout = |style: Style, content: &str| {
         let root = node(
@@ -9816,22 +10096,25 @@ fn line_clamp_collapse_trims_last_wrap_for_ellipsis() {
 fn line_clamp_auto_uses_definite_block_size() {
     use w3cos_std::style::{BoxSizing, CustomProperties, Edges, WhiteSpace};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 16.0,
-        line_height: 32.0,
-        line_height_is_normal: false,
-        line_height_computed_px: Some(32.0),
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 16.0;
+        __style.line_height = 32.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_line_height_computed_px(Some(32.0));
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::Pre,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let auto_clamp = |style: Style| Style {
-        white_space: WhiteSpace::Pre,
-        custom_properties: Some(CustomProperties::from_iter([
+    let auto_clamp = |style: Style| {
+        let mut __style = style;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([
             (
                 "--w3cos-internal-line-clamp".to_string(),
                 "auto".to_string(),
@@ -9840,8 +10123,8 @@ fn line_clamp_auto_uses_definite_block_size() {
                 "--w3cos-internal-continue".to_string(),
                 "collapse".to_string(),
             ),
-        ])),
-        ..style
+        ])));
+        __style
     };
     let layout = |style: Style, content: &str| {
         let root = node(
@@ -9858,10 +10141,11 @@ fn line_clamp_auto_uses_definite_block_size() {
 
     // max-height: 4lh keeps 4 of 6 lines with a block-ellipsis (auto-001).
     let some = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            max_height: Dimension::Lh(4.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_max_height(Dimension::Lh(4.0));
+            __style
         }),
         six,
     )
@@ -9872,10 +10156,11 @@ fn line_clamp_auto_uses_definite_block_size() {
 
     // max-height: 5lh with 5 lines does not clamp (auto-006).
     let five = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            max_height: Dimension::Lh(5.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_max_height(Dimension::Lh(5.0));
+            __style
         }),
         "A\nB\nC\nD\nE",
     )
@@ -9893,10 +10178,11 @@ fn line_clamp_auto_uses_definite_block_size() {
 
     // min-height alone does not clamp (auto-012).
     let min_only = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            min_height: Dimension::Lh(3.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_min_height(Dimension::Lh(3.0));
+            __style
         }),
         six,
     )
@@ -9909,10 +10195,11 @@ fn line_clamp_auto_uses_definite_block_size() {
 
     // height: 4.5lh clamps to 4 lines but keeps the used 4.5lh height (auto-005).
     let tall = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            height: Dimension::Lh(4.5),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.height = Dimension::Lh(4.5);
+            __style
         }),
         six,
     )
@@ -9928,14 +10215,15 @@ fn line_clamp_auto_uses_definite_block_size() {
     // border-box max-height 138px with 1px border + 4px padding is 128px
     // of content, 4 lines (auto-003).
     let boxed = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            max_height: Dimension::Px(138.0),
-            box_sizing: BoxSizing::BorderBox,
-            padding: Edges::all(4.0),
-            border_top_width: Some(1.0),
-            border_bottom_width: Some(1.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_max_height(Dimension::Px(138.0));
+            __style.set_box_sizing(BoxSizing::BorderBox);
+            __style.padding = Edges::all(4.0);
+            __style.set_border_top_width(Some(1.0));
+            __style.set_border_bottom_width(Some(1.0));
+            __style
         }),
         six,
     )
@@ -9945,11 +10233,12 @@ fn line_clamp_auto_uses_definite_block_size() {
 
     // min-height 4lh and max-height 3lh: used cap is 4lh (auto-014).
     let min_wins = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            min_height: Dimension::Lh(4.0),
-            max_height: Dimension::Lh(3.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_min_height(Dimension::Lh(4.0));
+            __style.set_max_height(Dimension::Lh(3.0));
+            __style
         }),
         six,
     )
@@ -9966,47 +10255,53 @@ fn line_clamp_auto_uses_definite_block_size() {
 fn line_clamp_counts_same_bfc_block_children() {
     use w3cos_std::style::{CustomProperties, Overflow, WhiteSpace};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 16.0,
-        line_height: 32.0,
-        line_height_is_normal: false,
-        line_height_computed_px: Some(32.0),
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 16.0;
+        __style.line_height = 32.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_line_height_computed_px(Some(32.0));
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::Pre,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let child_font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 24.0,
-        line_height: 48.0,
-        line_height_is_normal: false,
-        line_height_computed_px: Some(48.0),
-        white_space: WhiteSpace::Pre,
-        ..block()
+    let child_font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 24.0;
+        __style.line_height = 48.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_line_height_computed_px(Some(48.0));
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let child_text = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::Pre,
-        ..child_font.clone()
+    let child_text = {
+        let mut __style = child_font.clone();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let pre_block = Style {
-        white_space: WhiteSpace::Pre,
-        ..font.clone()
+    let pre_block = {
+        let mut __style = font.clone();
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let clamp_style = |lines: &str| Style {
-        white_space: WhiteSpace::Pre,
-        custom_properties: Some(CustomProperties::from_iter([
+    let clamp_style = |lines: &str| {
+        let mut __style = font.clone();
+        __style.set_white_space(WhiteSpace::Pre);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([
             ("--w3cos-internal-line-clamp".to_string(), lines.to_string()),
             (
                 "--w3cos-internal-continue".to_string(),
                 "collapse".to_string(),
             ),
-        ])),
-        ..font.clone()
+        ])));
+        __style
     };
     let leaf = |style: Style, text_style: Style, content: &str| {
         node(style, vec![Component::text(content, text_style)])
@@ -10044,7 +10339,7 @@ fn line_clamp_counts_same_bfc_block_children() {
 
     // An independent BFC child's lines do not count (line-clamp-007).
     let mut bfc_child = child_font.clone();
-    bfc_child.overflow = Overflow::Auto;
+    bfc_child.set_overflow(Overflow::Auto);
     bfc_child.display = Display::FlowRoot;
     let indep = layout(
         clamp_style("3"),
@@ -10095,14 +10390,15 @@ fn line_clamp_counts_same_bfc_block_children() {
     );
 
     // continue: collapse + max-height 3lh, no block-ellipsis (continue-001).
-    let collapse = Style {
-        white_space: WhiteSpace::Pre,
-        max_height: Dimension::Lh(3.0),
-        custom_properties: Some(CustomProperties::from_iter([(
+    let collapse = {
+        let mut __style = font.clone();
+        __style.set_white_space(WhiteSpace::Pre);
+        __style.set_max_height(Dimension::Lh(3.0));
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-continue".to_string(),
             "collapse".to_string(),
-        )])),
-        ..font.clone()
+        )])));
+        __style
     };
     let just = layout(
         collapse,
@@ -10121,25 +10417,29 @@ fn line_clamp_counts_same_bfc_block_children() {
 fn line_clamp_auto_uses_remaining_block_height() {
     use w3cos_std::style::{CustomProperties, Display, Edges, Overflow, WhiteSpace};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 16.0,
-        line_height: 32.0,
-        line_height_is_normal: false,
-        line_height_computed_px: Some(32.0),
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 16.0;
+        __style.line_height = 32.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_line_height_computed_px(Some(32.0));
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        white_space: WhiteSpace::Pre,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let pre_block = Style {
-        white_space: WhiteSpace::Pre,
-        ..font.clone()
+    let pre_block = {
+        let mut __style = font.clone();
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
     };
-    let auto_clamp = |style: Style| Style {
-        custom_properties: Some(CustomProperties::from_iter([
+    let auto_clamp = |style: Style| {
+        let mut __style = style;
+        __style.set_custom_properties(Some(CustomProperties::from_iter([
             (
                 "--w3cos-internal-line-clamp".to_string(),
                 "auto".to_string(),
@@ -10148,8 +10448,8 @@ fn line_clamp_auto_uses_remaining_block_height() {
                 "--w3cos-internal-continue".to_string(),
                 "collapse".to_string(),
             ),
-        ])),
-        ..style
+        ])));
+        __style
     };
     let leaf = |box_style: Style, text_style: Style, content: &str| {
         node(box_style, vec![Component::text(content, text_style)])
@@ -10164,11 +10464,12 @@ fn line_clamp_auto_uses_remaining_block_height() {
     // Direct content, no descendant edges: 5lh keeps 5 of 6 lines
     // (auto-001 shape).
     let direct = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            max_height: Dimension::Lh(5.0),
-            white_space: WhiteSpace::Pre,
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_max_height(Dimension::Lh(5.0));
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
         }),
         vec![Component::text(six, text_style.clone())],
     )
@@ -10180,15 +10481,16 @@ fn line_clamp_auto_uses_remaining_block_height() {
     // 5 lines would overflow, so keep 4 + ellipsis (auto-018).
     let mut padded = pre_block.clone();
     padded.padding = Edges::all(2.0);
-    padded.border_top_width = Some(2.0);
-    padded.border_bottom_width = Some(2.0);
-    padded.border_left_width = Some(2.0);
-    padded.border_right_width = Some(2.0);
+    padded.set_border_top_width(Some(2.0));
+    padded.set_border_bottom_width(Some(2.0));
+    padded.set_border_left_width(Some(2.0));
+    padded.set_border_right_width(Some(2.0));
     let edged = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            max_height: Dimension::Lh(5.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_max_height(Dimension::Lh(5.0));
+            __style
         }),
         vec![leaf(padded, text_style.clone(), six)],
     )
@@ -10204,13 +10506,14 @@ fn line_clamp_auto_uses_remaining_block_height() {
     // Four lines then a 3-line independent BFC under max-height 6lh:
     // clamp before the BFC and ellipsize the fourth line (auto-033).
     let mut bfc = pre_block.clone();
-    bfc.overflow = Overflow::Auto;
+    bfc.set_overflow(Overflow::Auto);
     bfc.display = Display::FlowRoot;
     let before_bfc = layout(
-        auto_clamp(Style {
-            width: Dimension::Px(240.0),
-            max_height: Dimension::Lh(6.0),
-            ..font.clone()
+        auto_clamp({
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(240.0);
+            __style.set_max_height(Dimension::Lh(6.0));
+            __style
         }),
         vec![
             leaf(pre_block.clone(), text_style.clone(), "A\nB\nC\nD"),
@@ -10234,33 +10537,37 @@ fn line_clamp_auto_uses_remaining_block_height() {
 #[test]
 fn indefinite_column_item_children_percent_is_auto() {
     use w3cos_std::style::{Display, FlexDirection};
-    let item = Style {
-        height: Dimension::Px(100.0),
-        min_height: Dimension::Px(0.0),
-        custom_properties: Some(
+    let item = {
+        let mut __style = block();
+        __style.height = Dimension::Px(100.0);
+        __style.set_min_height(Dimension::Px(0.0));
+        __style.set_custom_properties(Some(
             [(
                 "--w3cos-internal-flex-basis-content".to_string(),
                 "1".to_string(),
             )]
             .into_iter()
             .collect(),
-        ),
-        ..block()
+        ));
+        __style
     };
-    let green = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(100.0),
-        ..block()
+    let green = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(100.0);
+        __style
     };
-    let red = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Percent(100.0),
-        ..block()
+    let red = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Percent(100.0);
+        __style
     };
-    let col = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        ..block()
+    let col = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style
     };
     let root = node(
         block(),
@@ -10284,12 +10591,13 @@ fn indefinite_column_item_children_percent_is_auto() {
 #[test]
 fn vertical_webkit_box_with_block_child_is_a_flow_root() {
     use w3cos_std::style::CustomProperties;
-    let mut boxed = Style {
-        display: Display::Flex,
-        width: Dimension::Px(200.0),
-        ..block()
+    let mut boxed = {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.width = Dimension::Px(200.0);
+        __style
     };
-    boxed.custom_properties = Some(CustomProperties::from_iter([
+    boxed.set_custom_properties(Some(CustomProperties::from_iter([
         (
             "--w3cos-internal-unrecognized-display".to_string(),
             "-webkit-box".to_string(),
@@ -10302,10 +10610,11 @@ fn vertical_webkit_box_with_block_child_is_a_flow_root() {
             "--w3cos-internal-webkit-line-clamp".to_string(),
             "5".to_string(),
         ),
-    ]));
-    let child = Style {
-        height: Dimension::Px(30.0),
-        ..block()
+    ])));
+    let child = {
+        let mut __style = block();
+        __style.height = Dimension::Px(30.0);
+        __style
     };
     let root = node(block(), vec![node(boxed, vec![node(child, vec![])])]);
     let flat = pre_flatten(&root);
@@ -10321,15 +10630,13 @@ fn vertical_webkit_box_with_block_child_is_a_flow_root() {
 fn column_item_min_content_counts_adjacent_text_nodes_as_one_line() {
     use w3cos_std::style::FlexDirection;
     let txt = |s: &str| {
-        Component::text(
-            s,
-            Style {
-                display: Display::Inline,
-                font_size: 18.0,
-                font_family: Some("serif".into()),
-                ..Style::default()
-            },
-        )
+        Component::text(s, {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.font_size = 18.0;
+            __style.font_family = Some("serif".into());
+            __style
+        })
     };
     let mk = |st: Style| {
         with_markers(
@@ -10337,19 +10644,21 @@ fn column_item_min_content_counts_adjacent_text_nodes_as_one_line() {
             &[("--w3cos-internal-inline-formatting-context", "true")],
         )
     };
-    let col = || Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        font_size: 18.0,
-        ..block()
+    let col = || {
+        let mut __style = block();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.font_size = 18.0;
+        __style
     };
-    let flex = Style {
-        flex_grow: 1.0,
-        flex_shrink: 1.0,
-        flex_basis: Dimension::Percent(0.0),
-        min_height: Dimension::Px(0.0),
-        font_size: 18.0,
-        ..block()
+    let flex = {
+        let mut __style = block();
+        __style.set_flex_grow(1.0);
+        __style.set_flex_shrink(1.0);
+        __style.set_flex_basis(Dimension::Percent(0.0));
+        __style.set_min_height(Dimension::Px(0.0));
+        __style.font_size = 18.0;
+        __style
     };
     let inner = node(
         col(),
@@ -10380,20 +10689,19 @@ fn stretch_sizes_block_children_against_the_content_box() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             },
-            vec![child(
-                "w,h",
-                Style {
-                    margin: margins(10.0, 20.0, 10.0, 10.0),
-                    border_width: 2.0,
-                    padding: margins(3.0, 3.0, 3.0, 3.0),
-                    ..block()
-                },
-            )],
+            vec![child("w,h", {
+                let mut __style = block();
+                __style.margin = margins(10.0, 20.0, 10.0, 10.0);
+                __style.set_border_width(2.0);
+                __style.padding = margins(3.0, 3.0, 3.0, 3.0);
+                __style
+            })],
         )],
     );
     let flat = pre_flatten(&root);
@@ -10406,19 +10714,18 @@ fn stretch_sizes_block_children_against_the_content_box() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                border_bottom_width: Some(5.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style.set_border_bottom_width(Some(5.0));
+                __style
             },
-            vec![child(
-                "h",
-                Style {
-                    margin: margins(10.0, 0.0, 10.0, 0.0),
-                    ..block()
-                },
-            )],
+            vec![child("h", {
+                let mut __style = block();
+                __style.margin = margins(10.0, 0.0, 10.0, 0.0);
+                __style
+            })],
         )],
     );
     let flat = pre_flatten(&root);
@@ -10427,9 +10734,10 @@ fn stretch_sizes_block_children_against_the_content_box() {
 
     // An indefinite containing block height leaves `height: stretch` auto.
     let root = node(
-        Style {
-            width: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         vec![node(stretch("h", block()), vec![node(sized(20.0), vec![])])],
     );
@@ -10439,18 +10747,17 @@ fn stretch_sizes_block_children_against_the_content_box() {
 
     // `min-width: stretch` beats a narrower `width`.
     let root = node(
-        Style {
-            width: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(100.0);
+            __style
         },
-        vec![child(
-            "minw",
-            Style {
-                width: Dimension::Px(50.0),
-                height: Dimension::Px(10.0),
-                ..block()
-            },
-        )],
+        vec![child("minw", {
+            let mut __style = block();
+            __style.width = Dimension::Px(50.0);
+            __style.height = Dimension::Px(10.0);
+            __style
+        })],
     );
     let flat = pre_flatten(&root);
     let out = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
@@ -10463,11 +10770,12 @@ fn stretch_sizes_block_children_against_the_content_box() {
 #[test]
 fn stretch_sizes_flex_items_and_boxes_beside_floats() {
     let root = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: w3cos_std::style::FlexDirection::Row,
-            width: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(w3cos_std::style::FlexDirection::Row);
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         vec![node(stretch("w", block()), vec![])],
     );
@@ -10477,30 +10785,30 @@ fn stretch_sizes_flex_items_and_boxes_beside_floats() {
 
     let beside = |axes: &str, width: Dimension| {
         node(
-            Style {
-                width: Dimension::Px(200.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(200.0);
+                __style
             },
             vec![
                 node(
-                    Style {
-                        float: w3cos_std::style::Float::Left,
-                        width: Dimension::Px(100.0),
-                        height: Dimension::Px(10.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.float = w3cos_std::style::Float::Left;
+                        __style.width = Dimension::Px(100.0);
+                        __style.height = Dimension::Px(10.0);
+                        __style
                     },
                     vec![],
                 ),
                 node(
-                    stretch(
-                        axes,
-                        Style {
-                            display: Display::FlowRoot,
-                            width,
-                            height: Dimension::Px(10.0),
-                            ..block()
-                        },
-                    ),
+                    stretch(axes, {
+                        let mut __style = block();
+                        __style.display = Display::FlowRoot;
+                        __style.width = width;
+                        __style.height = Dimension::Px(10.0);
+                        __style
+                    }),
                     vec![],
                 ),
             ],
@@ -10518,29 +10826,29 @@ fn stretch_sizes_flex_items_and_boxes_beside_floats() {
     }
 
     let root = node(
-        Style {
-            width: Dimension::Px(200.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    float: w3cos_std::style::Float::Left,
-                    width: Dimension::Px(100.0),
-                    height: Dimension::Px(100.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.float = w3cos_std::style::Float::Left;
+                    __style.width = Dimension::Px(100.0);
+                    __style.height = Dimension::Px(100.0);
+                    __style
                 },
                 vec![],
             ),
             node(
-                stretch(
-                    "w",
-                    Style {
-                        display: Display::FlowRoot,
-                        height: Dimension::Px(100.0),
-                        ..block()
-                    },
-                ),
+                stretch("w", {
+                    let mut __style = block();
+                    __style.display = Display::FlowRoot;
+                    __style.height = Dimension::Px(100.0);
+                    __style
+                }),
                 vec![],
             ),
         ],
@@ -10556,30 +10864,29 @@ fn stretch_sizes_flex_items_and_boxes_beside_floats() {
 fn stretch_fills_an_absolute_box_between_insets() {
     let abs = |style: Style| {
         node(
-            stretch(
-                "w",
-                Style {
-                    position: w3cos_std::style::Position::Absolute,
-                    height: Dimension::Px(10.0),
-                    margin: margins(0.0, 3.0, 0.0, 2.0),
-                    ..style
-                },
-            ),
+            stretch("w", {
+                let mut __style = style;
+                __style.position = w3cos_std::style::Position::Absolute;
+                __style.height = Dimension::Px(10.0);
+                __style.margin = margins(0.0, 3.0, 0.0, 2.0);
+                __style
+            }),
             vec![],
         )
     };
     let holder = |inner: Component| {
         node(
-            Style {
-                position: w3cos_std::style::Position::Relative,
-                width: Dimension::Px(50.0),
-                height: Dimension::Px(40.0),
-                padding: Edges {
+            {
+                let mut __style = block();
+                __style.position = w3cos_std::style::Position::Relative;
+                __style.width = Dimension::Px(50.0);
+                __style.height = Dimension::Px(40.0);
+                __style.padding = Edges {
                     left: px(5.0),
                     right: px(5.0),
                     ..margins(0.0, 0.0, 0.0, 0.0)
-                },
-                ..block()
+                };
+                __style
             },
             vec![inner],
         )
@@ -10587,15 +10894,17 @@ fn stretch_fills_an_absolute_box_between_insets() {
     let root = node(
         block(),
         vec![
-            holder(abs(Style {
-                left: Dimension::Px(0.0),
-                right: Dimension::Px(0.0),
-                ..block()
+            holder(abs({
+                let mut __style = block();
+                __style.set_left(Dimension::Px(0.0));
+                __style.set_right(Dimension::Px(0.0));
+                __style
             })),
             holder(abs(block())),
-            holder(abs(Style {
-                right: Dimension::Px(10.0),
-                ..block()
+            holder(abs({
+                let mut __style = block();
+                __style.set_right(Dimension::Px(10.0));
+                __style
             })),
         ],
     );
@@ -10617,9 +10926,10 @@ fn stretch_fills_an_absolute_box_between_insets() {
 #[test]
 fn inline_zero_percent_calc_edges_are_lengths_and_real_percentages_fall_back() {
     let inline_text = |left: Spacing, right: Spacing| {
-        let mut style = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         style.padding.left = left;
         style.margin.right = right;
@@ -10674,9 +10984,10 @@ fn calc_padding_resolves_percent_and_floors_at_zero() {
         px: 100.0,
     };
     let root = node(
-        Style {
-            width: Dimension::Px(400.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(400.0);
+            __style
         },
         vec![node(padded, vec![node(sized(20.0), vec![])])],
     );
@@ -10700,53 +11011,52 @@ fn abspos_replaced_canvas_sizes_and_stretch() {
     use w3cos_std::style::Position;
     let holder = |canvas_style: Style| {
         node(
-            Style {
-                position: Position::Relative,
-                width: Dimension::Px(200.0),
-                height: Dimension::Px(200.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.position = Position::Relative;
+                __style.width = Dimension::Px(200.0);
+                __style.height = Dimension::Px(200.0);
+                __style
             },
             vec![node(
-                Style {
-                    margin: w3cos_std::style::Edges {
+                {
+                    let mut __style = block();
+                    __style.margin = w3cos_std::style::Edges {
                         left: Spacing::Px(10.0),
                         top: Spacing::Px(20.0),
                         ..Default::default()
-                    },
-                    ..block()
+                    };
+                    __style
                 },
-                vec![Component::canvas(
-                    50,
-                    25,
-                    Style {
-                        position: Position::Absolute,
-                        display: Display::Inline,
-                        ..canvas_style
-                    },
-                )],
+                vec![Component::canvas(50, 25, {
+                    let mut __style = canvas_style;
+                    __style.position = Position::Absolute;
+                    __style.display = Display::Inline;
+                    __style
+                })],
             )],
         )
     };
     let natural = holder(block());
-    let both_insets = holder(Style {
-        left: Dimension::Px(5.0),
-        right: Dimension::Px(5.0),
-        ..block()
+    let both_insets = holder({
+        let mut __style = block();
+        __style.set_left(Dimension::Px(5.0));
+        __style.set_right(Dimension::Px(5.0));
+        __style
     });
-    let width_only = holder(Style {
-        width: Dimension::Px(100.0),
-        ..block()
+    let width_only = holder({
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style
     });
-    let stretched = holder(stretch(
-        "w,h",
-        Style {
-            left: Dimension::Px(50.0),
-            top: Dimension::Px(50.0),
-            right: Dimension::Px(50.0),
-            bottom: Dimension::Px(50.0),
-            ..block()
-        },
-    ));
+    let stretched = holder(stretch("w,h", {
+        let mut __style = block();
+        __style.set_left(Dimension::Px(50.0));
+        __style.set_top(Dimension::Px(50.0));
+        __style.set_right(Dimension::Px(50.0));
+        __style.set_bottom(Dimension::Px(50.0));
+        __style
+    }));
     let static_stretch = holder(stretch("w,h", block()));
     let root = node(
         block(),
@@ -10778,22 +11088,17 @@ fn abspos_replaced_canvas_beside_text_falls_back() {
         vec![node(
             block(),
             vec![
-                Component::text(
-                    "hi",
-                    Style {
-                        display: Display::Inline,
-                        ..Style::default()
-                    },
-                ),
-                Component::canvas(
-                    50,
-                    25,
-                    Style {
-                        position: Position::Absolute,
-                        display: Display::Inline,
-                        ..block()
-                    },
-                ),
+                Component::text("hi", {
+                    let mut __style = Style::default();
+                    __style.display = Display::Inline;
+                    __style
+                }),
+                Component::canvas(50, 25, {
+                    let mut __style = block();
+                    __style.position = Position::Absolute;
+                    __style.display = Display::Inline;
+                    __style
+                }),
             ],
         )],
     );
@@ -10810,31 +11115,34 @@ fn abspos_replaced_canvas_beside_text_falls_back() {
 fn flex_column_item_width_keywords_match_chrome() {
     use w3cos_std::style::AlignItems;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     for align in [AlignItems::FlexStart, AlignItems::Stretch] {
         let item = |word: &str, text: &str| {
-            let mut style = Style {
-                width: Dimension::Auto,
-                ..font.clone()
+            let mut style = {
+                let mut __style = font.clone();
+                __style.width = Dimension::Auto;
+                __style
             };
             style
-                .custom_properties
+                .custom_properties_mut()
                 .get_or_insert_with(Default::default)
                 .insert("--w3cos-internal-width-keyword".into(), word.into());
             node(style, vec![Component::text(text, font.clone())])
         };
-        let column = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            width: Dimension::Px(80.0),
-            align_items: align,
-            ..font.clone()
+        let column = {
+            let mut __style = font.clone();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Column);
+            __style.width = Dimension::Px(80.0);
+            __style.set_align_items(align);
+            __style
         };
         let root = node(
             block(),
@@ -10864,18 +11172,20 @@ fn flex_column_item_width_keywords_match_chrome() {
 #[test]
 fn flex_text_items_match_chrome() {
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let flex = |direction: FlexDirection, width: Option<f32>| Style {
-        display: Display::Flex,
-        flex_direction: direction,
-        width: width.map_or(Dimension::Auto, Dimension::Px),
-        ..font.clone()
+    let flex = |direction: FlexDirection, width: Option<f32>| {
+        let mut __style = font.clone();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(direction);
+        __style.width = width.map_or(Dimension::Auto, Dimension::Px);
+        __style
     };
     let item = |mut style: Style| {
         style.display = Display::InlineBlock;
@@ -10899,17 +11209,19 @@ fn flex_text_items_match_chrome() {
     };
 
     // row-text: margins on a text item, then a sized one that overflows.
-    let a = item(Style {
-        margin: margins(0.0, 10.0, 0.0, 10.0),
-        ..font.clone()
+    let a = item({
+        let mut __style = font.clone();
+        __style.margin = margins(0.0, 10.0, 0.0, 10.0);
+        __style
     });
-    let b = item(Style {
-        width: Dimension::Px(60.0),
-        margin: Edges {
+    let b = item({
+        let mut __style = font.clone();
+        __style.width = Dimension::Px(60.0);
+        __style.margin = Edges {
             left: px(5.0),
             ..margins(0.0, 0.0, 0.0, 0.0)
-        },
-        ..font.clone()
+        };
+        __style
     });
     let rects = run(node(
         block(),
@@ -10948,11 +11260,12 @@ fn flex_text_items_match_chrome() {
     );
 
     // row-grow: flex 1 and flex 2 over auto bases.
-    let grow = |factor: f32| Style {
-        flex_grow: factor,
-        flex_shrink: 1.0,
-        flex_basis: Dimension::Px(0.0),
-        ..item(font.clone())
+    let grow = |factor: f32| {
+        let mut __style = item(font.clone());
+        __style.set_flex_grow(factor);
+        __style.set_flex_shrink(1.0);
+        __style.set_flex_basis(Dimension::Px(0.0));
+        __style
     };
     let rects = run(node(
         block(),
@@ -10960,7 +11273,7 @@ fn flex_text_items_match_chrome() {
             flex(FlexDirection::Row, Some(300.0)),
             vec![
                 Component::text("XX", grow(1.0)),
-                Component::text("Y", Style { ..grow(2.0) }),
+                Component::text("Y", grow(2.0)),
             ],
         )],
     ));
@@ -10982,10 +11295,11 @@ fn flex_text_items_match_chrome() {
                 Component::text("XX XX", item(font.clone())),
                 Component::text(
                     "YYYYYY",
-                    item(Style {
-                        width: Dimension::Px(80.0),
-                        height: Dimension::Px(50.0),
-                        ..font.clone()
+                    item({
+                        let mut __style = font.clone();
+                        __style.width = Dimension::Px(80.0);
+                        __style.height = Dimension::Px(50.0);
+                        __style
                     }),
                 ),
             ],
@@ -11003,16 +11317,18 @@ fn flex_text_items_match_chrome() {
     // nested: a row container that is itself a flex item sizes to the SUM
     // of its items' margin boxes (342 = 2 + 2 * (160 + 10)), not the widest.
     let wide = |_: ()| {
-        item(Style {
-            width: Dimension::Em(8.0),
-            height: Dimension::Em(1.2),
-            margin: margins(5.0, 5.0, 5.0, 5.0),
-            ..font.clone()
+        item({
+            let mut __style = font.clone();
+            __style.width = Dimension::Em(8.0);
+            __style.height = Dimension::Em(1.2);
+            __style.margin = margins(5.0, 5.0, 5.0, 5.0);
+            __style
         })
     };
-    let inner = Style {
-        border_width: 1.0,
-        ..flex(FlexDirection::Row, None)
+    let inner = {
+        let mut __style = flex(FlexDirection::Row, None);
+        __style.set_border_width(1.0);
+        __style
     };
     let rects = run(node(
         block(),
@@ -11038,9 +11354,10 @@ fn flex_text_items_match_chrome() {
     );
 
     // nested-auto: gap included; the sibling text item follows the row.
-    let inner = Style {
-        gap: 7.0,
-        ..flex(FlexDirection::Row, None)
+    let inner = {
+        let mut __style = flex(FlexDirection::Row, None);
+        __style.set_gap(7.0);
+        __style
     };
     let rects = run(node(
         block(),
@@ -11069,9 +11386,10 @@ fn flex_text_items_match_chrome() {
     );
 
     // A text item with padding keeps it around the text.
-    let padded = Style {
-        padding: margins(0.0, 5.0, 0.0, 5.0),
-        ..item(font.clone())
+    let padded = {
+        let mut __style = item(font.clone());
+        __style.padding = margins(0.0, 5.0, 0.0, 5.0);
+        __style
     };
     let rects = run(node(
         block(),
@@ -11086,10 +11404,11 @@ fn flex_text_items_match_chrome() {
     // single line's node takes the font-content-box rect an IFC line would
     // (half-leading above the glyphs): 20px Ahem in a 40px line sits at y=10
     // (`flex::text_item_paint_box`; the paint-rect convention of this branch).
-    let normal = Style {
-        line_height: 2.0,
-        display: Display::Inline,
-        ..font.clone()
+    let normal = {
+        let mut __style = font.clone();
+        __style.line_height = 2.0;
+        __style.display = Display::Inline;
+        __style
     };
     let root = node(
         block(),
@@ -11114,15 +11433,17 @@ fn flex_text_items_match_chrome() {
 fn scroll_containers_match_chrome() {
     use crate::layout::scroll_containers_from_layout;
     use w3cos_std::style::{Float, Overflow, Position};
-    let scroller = |overflow: Overflow, width: f32, height: Option<f32>| Style {
-        width: Dimension::Px(width),
-        height: height.map_or(Dimension::Auto, Dimension::Px),
-        overflow,
-        ..block()
+    let scroller = |overflow: Overflow, width: f32, height: Option<f32>| {
+        let mut __style = block();
+        __style.width = Dimension::Px(width);
+        __style.height = height.map_or(Dimension::Auto, Dimension::Px);
+        __style.set_overflow(overflow);
+        __style
     };
-    let boxed = |width: f32, height: f32| Style {
-        width: Dimension::Px(width),
-        ..sized(height)
+    let boxed = |width: f32, height: f32| {
+        let mut __style = sized(height);
+        __style.width = Dimension::Px(width);
+        __style
     };
     let extents = |root: &Component| {
         let flat = pre_flatten(root);
@@ -11159,9 +11480,10 @@ fn scroll_containers_match_chrome() {
     assert_eq!(ancestor, vec![None, None, Some(1), None]);
 
     // scroll-both: overflow in both axes.
-    let tall_gap = Style {
-        margin: margins(20.0, 0.0, 0.0, 0.0),
-        ..sized(10.0)
+    let tall_gap = {
+        let mut __style = sized(10.0);
+        __style.margin = margins(20.0, 0.0, 0.0, 0.0);
+        __style
     };
     let root = node(
         block(),
@@ -11181,23 +11503,26 @@ fn scroll_containers_match_chrome() {
     assert_eq!(extents(&root).0, vec![(1, 200.0, 10.0)]);
 
     // scroll-auto-height: a BFC beside a float takes the remaining width.
-    let float = Style {
-        float: Float::Left,
-        ..boxed(60.0, 40.0)
+    let float = {
+        let mut __style = boxed(60.0, 40.0);
+        __style.float = Float::Left;
+        __style
     };
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: Dimension::Px(200.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(200.0);
+                __style
             },
             vec![
                 node(float, vec![]),
                 node(
-                    Style {
-                        overflow: Overflow::Auto,
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.set_overflow(Overflow::Auto);
+                        __style
                     },
                     vec![node(sized(20.0), vec![])],
                 ),
@@ -11213,19 +11538,21 @@ fn scroll_containers_match_chrome() {
     assert_eq!(clip_only, vec![3]);
 
     // scroll-abs: the scroller is the containing block of the absolute box.
-    let corner = |position: Position, left: f32, top: f32, width: f32, height: f32| Style {
-        position,
-        left: Dimension::Px(left),
-        top: Dimension::Px(top),
-        ..boxed(width, height)
+    let corner = |position: Position, left: f32, top: f32, width: f32, height: f32| {
+        let mut __style = boxed(width, height);
+        __style.position = position;
+        __style.set_left(Dimension::Px(left));
+        __style.set_top(Dimension::Px(top));
+        __style
     };
     let root = node(
         block(),
         vec![
             node(
-                Style {
-                    position: Position::Relative,
-                    ..scroller(Overflow::Auto, 100.0, Some(50.0))
+                {
+                    let mut __style = scroller(Overflow::Auto, 100.0, Some(50.0));
+                    __style.position = Position::Relative;
+                    __style
                 },
                 vec![
                     node(corner(Position::Absolute, 0.0, 0.0, 20.0, 300.0), vec![]),
@@ -11245,9 +11572,10 @@ fn scroll_containers_match_chrome() {
     assert_eq!(ancestor, vec![None, None, Some(1), Some(1), None]);
 
     // scroll-nested: the inner scroller keeps its own overflow.
-    let inner = Style {
-        margin: margins(4.0, 4.0, 4.0, 4.0),
-        ..scroller(Overflow::Auto, 60.0, Some(40.0))
+    let inner = {
+        let mut __style = scroller(Overflow::Auto, 60.0, Some(40.0));
+        __style.margin = margins(4.0, 4.0, 4.0, 4.0);
+        __style
     };
     let root = node(
         block(),
@@ -11272,10 +11600,11 @@ fn scroll_containers_match_chrome() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                overflow: Overflow::Visible,
-                overflow_x: Some(Overflow::Auto),
-                ..scroller(Overflow::Visible, 100.0, None)
+            {
+                let mut __style = scroller(Overflow::Visible, 100.0, None);
+                __style.set_overflow(Overflow::Visible);
+                __style.set_overflow_x(Some(Overflow::Auto));
+                __style
             },
             vec![node(boxed(300.0, 20.0), vec![]), node(sized(15.0), vec![])],
         )],
@@ -11288,12 +11617,13 @@ fn scroll_containers_match_chrome() {
     // scroll-transform: scrollable overflow is measured on the transformed
     // boxes (Chrome: b (40,0,100,30), c (-150,30,200,10)). b pushes the
     // overflow 40px right; c is moved back inside and adds none.
-    let shifted = |dx: f32, width: f32, height: f32| Style {
-        transform: w3cos_std::style::Transform2D {
+    let shifted = |dx: f32, width: f32, height: f32| {
+        let mut __style = boxed(width, height);
+        __style.set_transform(w3cos_std::style::Transform2D {
             translate_x: dx,
             ..w3cos_std::style::Transform2D::IDENTITY
-        },
-        ..boxed(width, height)
+        });
+        __style
     };
     let root = node(
         block(),
@@ -11321,9 +11651,10 @@ fn scroll_containers_match_chrome() {
 fn sticky_keeps_static_position_like_chrome() {
     use crate::layout::scroll_containers_from_layout;
     use w3cos_std::style::{Overflow, Position};
-    let sticky = |style: Style| Style {
-        position: Position::Sticky,
-        ..style
+    let sticky = |style: Style| {
+        let mut __style = style;
+        __style.position = Position::Sticky;
+        __style
     };
 
     // sticky-top: top/left insets do not move the box; its scroll ancestor
@@ -11331,19 +11662,21 @@ fn sticky_keeps_static_position_like_chrome() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(50.0),
-                overflow: Overflow::Auto,
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(50.0);
+                __style.set_overflow(Overflow::Auto);
+                __style
             },
             vec![
                 node(sized(20.0), vec![]),
                 node(
-                    sticky(Style {
-                        top: Dimension::Px(10.0),
-                        left: Dimension::Px(5.0),
-                        ..sized(20.0)
+                    sticky({
+                        let mut __style = sized(20.0);
+                        __style.set_top(Dimension::Px(10.0));
+                        __style.set_left(Dimension::Px(5.0));
+                        __style
                     }),
                     vec![],
                 ),
@@ -11366,11 +11699,12 @@ fn sticky_keeps_static_position_like_chrome() {
         vec![
             node(sized(10.0), vec![]),
             node(
-                sticky(Style {
-                    top: Dimension::Px(0.0),
-                    width: Dimension::Px(60.0),
-                    margin: margins(0.0, 0.0, 0.0, 15.0),
-                    ..sized(20.0)
+                sticky({
+                    let mut __style = sized(20.0);
+                    __style.set_top(Dimension::Px(0.0));
+                    __style.width = Dimension::Px(60.0);
+                    __style.margin = margins(0.0, 0.0, 0.0, 15.0);
+                    __style
                 }),
                 vec![node(sized(5.0), vec![])],
             ),
@@ -11386,17 +11720,19 @@ fn sticky_keeps_static_position_like_chrome() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(30.0),
-                overflow: Overflow::Auto,
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(30.0);
+                __style.set_overflow(Overflow::Auto);
+                __style
             },
             vec![
                 node(
-                    sticky(Style {
-                        bottom: Dimension::Px(0.0),
-                        ..sized(20.0)
+                    sticky({
+                        let mut __style = sized(20.0);
+                        __style.set_bottom(Dimension::Px(0.0));
+                        __style
                     }),
                     vec![],
                 ),
@@ -11415,16 +11751,18 @@ fn sticky_keeps_static_position_like_chrome() {
 #[test]
 fn floated_flex_and_grid_containers_match_chrome() {
     use w3cos_std::style::{Clear, FlexDirection, Float};
-    let sized = |w: f32, h: f32| Style {
-        width: Dimension::Px(w),
-        height: Dimension::Px(h),
-        ..block()
+    let sized = |w: f32, h: f32| {
+        let mut __style = block();
+        __style.width = Dimension::Px(w);
+        __style.height = Dimension::Px(h);
+        __style
     };
-    let flex_float = |float: Float| Style {
-        display: Display::Flex,
-        float,
-        flex_direction: FlexDirection::Row,
-        ..Style::default()
+    let flex_float = |float: Float| {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.float = float;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style
     };
     let run = |root: Component| {
         let flat = pre_flatten(&root);
@@ -11442,16 +11780,18 @@ fn floated_flex_and_grid_containers_match_chrome() {
 
     // fl-row: padded, bordered, margined float with two items, a second
     // float beside it, and a clearing block.
-    let a = Style {
-        margin: margins(3.0, 3.0, 3.0, 3.0),
-        padding: margins(2.0, 2.0, 2.0, 2.0),
-        border_width: 1.0,
-        ..flex_float(Float::Left)
+    let a = {
+        let mut __style = flex_float(Float::Left);
+        __style.margin = margins(3.0, 3.0, 3.0, 3.0);
+        __style.padding = margins(2.0, 2.0, 2.0, 2.0);
+        __style.set_border_width(1.0);
+        __style
     };
     let rects = run(node(
-        Style {
-            width: Dimension::Px(700.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(700.0);
+            __style
         },
         vec![
             node(
@@ -11459,26 +11799,29 @@ fn floated_flex_and_grid_containers_match_chrome() {
                 vec![
                     node(sized(30.0, 10.0), vec![]),
                     node(
-                        Style {
-                            margin: margins(0.0, 0.0, 0.0, 4.0),
-                            ..sized(50.0, 20.0)
+                        {
+                            let mut __style = sized(50.0, 20.0);
+                            __style.margin = margins(0.0, 0.0, 0.0, 4.0);
+                            __style
                         },
                         vec![],
                     ),
                 ],
             ),
             node(
-                Style {
-                    height: Dimension::Px(15.0),
-                    ..flex_float(Float::Left)
+                {
+                    let mut __style = flex_float(Float::Left);
+                    __style.height = Dimension::Px(15.0);
+                    __style
                 },
                 vec![node(sized(40.0, 5.0), vec![])],
             ),
             node(
-                Style {
-                    clear: Clear::Both,
-                    height: Dimension::Px(7.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.clear = Clear::Both;
+                    __style.height = Dimension::Px(7.0);
+                    __style
                 },
                 vec![],
             ),
@@ -11500,15 +11843,17 @@ fn floated_flex_and_grid_containers_match_chrome() {
     // fl-col-right: a column flex float on the right shrink-wraps to its
     // widest item.
     let rects = run(node(
-        Style {
-            width: Dimension::Px(500.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(500.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    flex_direction: FlexDirection::Column,
-                    ..flex_float(Float::Right)
+                {
+                    let mut __style = flex_float(Float::Right);
+                    __style.set_flex_direction(FlexDirection::Column);
+                    __style
                 },
                 vec![
                     node(sized(20.0, 10.0), vec![]),
@@ -11516,9 +11861,10 @@ fn floated_flex_and_grid_containers_match_chrome() {
                 ],
             ),
             node(
-                Style {
-                    height: Dimension::Px(30.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.height = Dimension::Px(30.0);
+                    __style
                 },
                 vec![],
             ),
@@ -11536,24 +11882,27 @@ fn floated_flex_and_grid_containers_match_chrome() {
 
     // fl-wrap: two floats that do not fit side by side stack.
     let rects = run(node(
-        Style {
-            width: Dimension::Px(800.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(800.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    width: Dimension::Px(450.0),
-                    height: Dimension::Px(10.0),
-                    ..flex_float(Float::Left)
+                {
+                    let mut __style = flex_float(Float::Left);
+                    __style.width = Dimension::Px(450.0);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    width: Dimension::Px(400.0),
-                    height: Dimension::Px(12.0),
-                    ..flex_float(Float::Left)
+                {
+                    let mut __style = flex_float(Float::Left);
+                    __style.width = Dimension::Px(400.0);
+                    __style.height = Dimension::Px(12.0);
+                    __style
                 },
                 vec![],
             ),
@@ -11565,18 +11914,20 @@ fn floated_flex_and_grid_containers_match_chrome() {
     );
 
     // fl-grid: a definite-width floated grid.
-    let mut grid = Style {
-        display: Display::Grid,
-        float: Float::Left,
-        width: Dimension::Px(100.0),
-        grid_template_columns: Some("40px 1fr".to_string()),
-        ..Style::default()
+    let mut grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.float = Float::Left;
+        __style.width = Dimension::Px(100.0);
+        __style.set_grid_template_columns(Some("40px 1fr".to_string()));
+        __style
     };
     grid.grid_ng_mut().grid_template_rows = Some("10px 20px".to_string());
     let rects = run(node(
-        Style {
-            width: Dimension::Px(500.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(500.0);
+            __style
         },
         vec![
             node(
@@ -11588,10 +11939,11 @@ fn floated_flex_and_grid_containers_match_chrome() {
                 ],
             ),
             node(
-                Style {
-                    clear: Clear::Left,
-                    height: Dimension::Px(5.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.clear = Clear::Left;
+                    __style.height = Dimension::Px(5.0);
+                    __style
                 },
                 vec![],
             ),
@@ -11617,28 +11969,31 @@ fn floated_flex_and_grid_containers_match_chrome() {
 fn cross_alignment_overflow_is_unsafe_like_chrome() {
     use w3cos_std::style::{AlignItems, FlexDirection, Overflow};
     let run = |align: AlignItems, overflow: Overflow| {
-        let container = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            align_items: align,
-            width: Dimension::Px(70.0),
-            height: Dimension::Px(70.0),
-            overflow,
-            ..Style::default()
+        let container = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_align_items(align);
+            __style.width = Dimension::Px(70.0);
+            __style.height = Dimension::Px(70.0);
+            __style.set_overflow(overflow);
+            __style
         };
-        let big = Style {
-            flex_grow: 3.0,
-            flex_shrink: 1.0,
-            flex_basis: Dimension::Px(0.0),
-            height: Dimension::Px(110.0),
-            ..block()
+        let big = {
+            let mut __style = block();
+            __style.set_flex_grow(3.0);
+            __style.set_flex_shrink(1.0);
+            __style.set_flex_basis(Dimension::Px(0.0));
+            __style.height = Dimension::Px(110.0);
+            __style
         };
-        let small = Style {
-            flex_grow: 1.0,
-            flex_shrink: 1.0,
-            flex_basis: Dimension::Px(0.0),
-            height: Dimension::Px(20.0),
-            ..block()
+        let small = {
+            let mut __style = block();
+            __style.set_flex_grow(1.0);
+            __style.set_flex_shrink(1.0);
+            __style.set_flex_basis(Dimension::Px(0.0));
+            __style.height = Dimension::Px(20.0);
+            __style
         };
         let root = node(
             block(),
@@ -11666,25 +12021,25 @@ fn cross_alignment_overflow_is_unsafe_like_chrome() {
 fn inline_images_match_chrome() {
     use w3cos_std::style::CustomProperties;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style
     };
     let img = |extra: Style| {
-        Component::image(
-            "missing.png",
-            Style {
-                display: Display::Inline,
-                ..extra
-            },
-        )
+        Component::image("missing.png", {
+            let mut __style = extra;
+            __style.display = Display::Inline;
+            __style
+        })
     };
     let px = Dimension::Px;
     // (vertical-align: middle is the align_self Center cascade form with no
@@ -11695,15 +12050,17 @@ fn inline_images_match_chrome() {
             "top".to_string(),
         )]))
     };
-    let sized_img = |w: f32, h: f32| Style {
-        width: px(w),
-        height: px(h),
-        ..font.clone()
+    let sized_img = |w: f32, h: f32| {
+        let mut __style = font.clone();
+        __style.width = px(w);
+        __style.height = px(h);
+        __style
     };
     let run = |n: usize, children: Vec<Component>| {
-        let parent = Style {
-            width: px(300.0),
-            ..font.clone()
+        let parent = {
+            let mut __style = font.clone();
+            __style.width = px(300.0);
+            __style
         };
         let root = node(block(), vec![node(parent, children)]);
         let flat = pre_flatten(&root);
@@ -11731,9 +12088,10 @@ fn inline_images_match_chrome() {
         3,
         vec![
             xx(),
-            img(Style {
-                align_self: w3cos_std::style::AlignSelf::Center,
-                ..sized_img(30.0, 40.0)
+            img({
+                let mut __style = sized_img(30.0, 40.0);
+                __style.set_align_self(w3cos_std::style::AlignSelf::Center);
+                __style
             }),
             xx(),
         ],
@@ -11745,10 +12103,11 @@ fn inline_images_match_chrome() {
         4,
         vec![
             xx(),
-            img(Style {
-                display: Display::InlineBlock,
-                margin: margins(5.0, 3.0, 5.0, 3.0),
-                ..sized_img(30.0, 20.0)
+            img({
+                let mut __style = sized_img(30.0, 20.0);
+                __style.display = Display::InlineBlock;
+                __style.margin = margins(5.0, 3.0, 5.0, 3.0);
+                __style
             }),
             xx(),
         ],
@@ -11764,9 +12123,10 @@ fn inline_images_match_chrome() {
         6,
         vec![
             xx(),
-            img(Style {
-                max_width: px(60.0),
-                ..sized_img(100.0, 20.0)
+            img({
+                let mut __style = sized_img(100.0, 20.0);
+                __style.set_max_width(px(60.0));
+                __style
             }),
             xx(),
         ],
@@ -11778,10 +12138,11 @@ fn inline_images_match_chrome() {
         7,
         vec![
             xx(),
-            img(Style {
-                min_height: px(30.0),
-                min_width: Dimension::Em(3.0),
-                ..sized_img(20.0, 10.0)
+            img({
+                let mut __style = sized_img(20.0, 10.0);
+                __style.set_min_height(px(30.0));
+                __style.set_min_width(Dimension::Em(3.0));
+                __style
             }),
             xx(),
         ],
@@ -11793,15 +12154,17 @@ fn inline_images_match_chrome() {
         8,
         vec![
             xx(),
-            img(Style {
-                max_width: Dimension::Em(2.0),
-                ..sized_img(100.0, 20.0)
+            img({
+                let mut __style = sized_img(100.0, 20.0);
+                __style.set_max_width(Dimension::Em(2.0));
+                __style
             }),
             xx(),
-            img(Style {
-                custom_properties: top(),
-                align_self: w3cos_std::style::AlignSelf::FlexStart,
-                ..sized_img(10.0, 10.0)
+            img({
+                let mut __style = sized_img(10.0, 10.0);
+                __style.set_custom_properties(top());
+                __style.set_align_self(w3cos_std::style::AlignSelf::FlexStart);
+                __style
             }),
         ],
     );
@@ -11819,19 +12182,18 @@ fn replaced_min_over_max_keeps_min() {
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: Dimension::Px(0.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(0.0);
+                __style
             },
-            vec![Component::image(
-                "missing.png",
-                Style {
-                    display: Display::Block,
-                    min_width: Dimension::Px(100.0),
-                    max_width: Dimension::Percent(1.0),
-                    ..Style::default()
-                },
-            )],
+            vec![Component::image("missing.png", {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.set_min_width(Dimension::Px(100.0));
+                __style.set_max_width(Dimension::Percent(1.0));
+                __style
+            })],
         )],
     );
     let out = ng_rects(&root);
@@ -11847,21 +12209,23 @@ fn replaced_min_over_max_keeps_min() {
 fn inline_svgs_match_chrome() {
     use w3cos_std::style::{AlignSelf, CustomProperties, Spacing};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let text_style = Style {
-        display: Display::Inline,
-        ..font.clone()
+    let text_style = {
+        let mut __style = font.clone();
+        __style.display = Display::Inline;
+        __style
     };
     let svg = |w: u32, h: u32, extra: Style| {
         // The DOM keeps the written width / height as markers (the source
         // alone cannot tell an authored size from a rasterization size).
-        let mut custom = extra.custom_properties.clone().unwrap_or_default();
+        let mut custom = extra.custom_properties().clone().unwrap_or_default();
         custom.insert("--w3cos-internal-svg-width".to_string(), w.to_string());
         custom.insert("--w3cos-internal-svg-height".to_string(), h.to_string());
         Component::svg_document(
@@ -11870,29 +12234,29 @@ fn inline_svgs_match_chrome() {
             ),
             w,
             h,
-            Style {
-                // The default display (flex) means "the UA's inline".
-                display: if extra.display == Display::Flex {
+            {
+                let mut __style = extra.clone();
+                __style.display = if extra.display == Display::Flex {
                     Display::Inline
                 } else {
                     extra.display
-                },
-                font_family: font.font_family.clone(),
-                font_size: 20.0,
-                line_height: 1.0,
-                line_height_is_normal: false,
-                width: if extra.width == Dimension::Auto {
+                };
+                __style.font_family = font.font_family.clone();
+                __style.font_size = 20.0;
+                __style.line_height = 1.0;
+                __style.set_line_height_is_normal(false);
+                __style.width = if extra.width == Dimension::Auto {
                     Dimension::Px(w as f32)
                 } else {
                     extra.width
-                },
-                height: if extra.height == Dimension::Auto {
+                };
+                __style.height = if extra.height == Dimension::Auto {
                     Dimension::Px(h as f32)
                 } else {
                     extra.height
-                },
-                custom_properties: Some(custom),
-                ..extra
+                };
+                __style.set_custom_properties(Some(custom));
+                __style
             },
         )
     };
@@ -11903,9 +12267,10 @@ fn inline_svgs_match_chrome() {
         )]))
     };
     let run = |n: usize, width: f32, children: Vec<Component>| {
-        let parent = Style {
-            width: Dimension::Px(width),
-            ..font.clone()
+        let parent = {
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(width);
+            __style
         };
         let root = node(block(), vec![node(parent, children)]);
         let flat = pre_flatten(&root);
@@ -11931,14 +12296,11 @@ fn inline_svgs_match_chrome() {
         300.0,
         vec![
             xx(),
-            svg(
-                30,
-                40,
-                Style {
-                    align_self: AlignSelf::Center,
-                    ..Style::default()
-                },
-            ),
+            svg(30, 40, {
+                let mut __style = Style::default();
+                __style.set_align_self(AlignSelf::Center);
+                __style
+            }),
             xx(),
         ],
     );
@@ -11948,14 +12310,11 @@ fn inline_svgs_match_chrome() {
     let r = run(
         3,
         300.0,
-        vec![svg(
-            30,
-            10,
-            Style {
-                margin: margins(5.0, 3.0, 5.0, 3.0),
-                ..Style::default()
-            },
-        )],
+        vec![svg(30, 10, {
+            let mut __style = Style::default();
+            __style.margin = margins(5.0, 3.0, 5.0, 3.0);
+            __style
+        })],
     );
     assert_eq!(rect(&r, 1), (0.0, 0.0, 300.0, 24.0));
     assert_eq!(rect(&r, 2), (3.0, 5.0, 30.0, 10.0));
@@ -11966,24 +12325,18 @@ fn inline_svgs_match_chrome() {
         300.0,
         vec![
             xx(),
-            svg(
-                100,
-                20,
-                Style {
-                    max_width: px(60.0),
-                    ..Style::default()
-                },
-            ),
+            svg(100, 20, {
+                let mut __style = Style::default();
+                __style.set_max_width(px(60.0));
+                __style
+            }),
             xx(),
-            svg(
-                10,
-                10,
-                Style {
-                    align_self: AlignSelf::FlexStart,
-                    custom_properties: top(),
-                    ..Style::default()
-                },
-            ),
+            svg(10, 10, {
+                let mut __style = Style::default();
+                __style.set_align_self(AlignSelf::FlexStart);
+                __style.set_custom_properties(top());
+                __style
+            }),
         ],
     );
     assert_eq!(rect(&r, 1), (0.0, 0.0, 300.0, 24.0));
@@ -11995,14 +12348,11 @@ fn inline_svgs_match_chrome() {
         300.0,
         vec![
             xx(),
-            svg(
-                60,
-                30,
-                Style {
-                    width: px(30.0),
-                    ..Style::default()
-                },
-            ),
+            svg(60, 30, {
+                let mut __style = Style::default();
+                __style.width = px(30.0);
+                __style
+            }),
             xx(),
         ],
     );
@@ -12018,23 +12368,21 @@ fn inline_svgs_match_chrome() {
         300.0,
         vec![
             xx(),
-            svg(
-                30,
-                20,
-                Style {
-                    display: Display::InlineBlock,
-                    ..Style::default()
-                },
-            ),
+            svg(30, 20, {
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style
+            }),
             xx(),
         ],
     );
     assert_eq!(rect(&r, 1), (0.0, 0.0, 300.0, 24.0));
     assert_eq!(rect(&r, 3), (40.0, 0.0, 30.0, 20.0));
     // sv8: a block svg with auto side margins is centered.
-    let mut centered = Style {
-        display: Display::Block,
-        ..Style::default()
+    let mut centered = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style
     };
     centered.margin.left = Spacing::Auto;
     centered.margin.right = Spacing::Auto;
@@ -12047,14 +12395,11 @@ fn inline_svgs_match_chrome() {
         300.0,
         vec![
             xx(),
-            svg(
-                60,
-                30,
-                Style {
-                    min_width: px(90.0),
-                    ..Style::default()
-                },
-            ),
+            svg(60, 30, {
+                let mut __style = Style::default();
+                __style.set_min_width(px(90.0));
+                __style
+            }),
             xx(),
         ],
     );
@@ -12068,18 +12413,20 @@ fn inline_svgs_match_chrome() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"30\" viewBox=\"0 0 60 30\"></svg>",
         60,
         30,
-        Style {
-            display: Display::Inline,
-            height: px(20.0),
-            ..font.clone()
+        {
+            let mut __style = font.clone();
+            __style.display = Display::Inline;
+            __style.height = px(20.0);
+            __style
         },
     );
     let root = node(
         block(),
         vec![node(
-            Style {
-                width: px(300.0),
-                ..font.clone()
+            {
+                let mut __style = font.clone();
+                __style.width = px(300.0);
+                __style
             },
             vec![xx(), viewbox, xx()],
         )],
@@ -12091,11 +12438,12 @@ fn inline_svgs_match_chrome() {
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"50%\" height=\"30\"></svg>",
         150,
         30,
-        Style {
-            display: Display::Inline,
-            width: Dimension::Percent(50.0),
-            height: Dimension::Px(30.0),
-            custom_properties: Some(
+        {
+            let mut __style = font.clone();
+            __style.display = Display::Inline;
+            __style.width = Dimension::Percent(50.0);
+            __style.height = Dimension::Px(30.0);
+            __style.set_custom_properties(Some(
                 [
                     ("--w3cos-internal-svg-width", "50%"),
                     ("--w3cos-internal-svg-height", "30"),
@@ -12103,8 +12451,8 @@ fn inline_svgs_match_chrome() {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect(),
-            ),
-            ..font.clone()
+            ));
+            __style
         },
     );
     let root = node(block(), vec![node(font.clone(), vec![xx(), percent, xx()])]);
@@ -12117,14 +12465,11 @@ fn inline_svgs_match_chrome() {
         .find(|(_, i)| *i == 3)
         .map(|(r, _)| (r.width, r.height));
     assert_eq!(svg_box, Some((400.0, 30.0)));
-    let floated = svg(
-        30,
-        20,
-        Style {
-            float: w3cos_std::style::Float::Left,
-            ..Style::default()
-        },
-    );
+    let floated = svg(30, 20, {
+        let mut __style = Style::default();
+        __style.float = w3cos_std::style::Float::Left;
+        __style
+    });
     let root = node(block(), vec![node(font.clone(), vec![floated])]);
     let flat = pre_flatten(&root);
     assert!(!block::unsupported_reasons(&flat).is_empty());
@@ -12150,13 +12495,11 @@ fn replaced_flex_grid_items_match_chrome() {
     crate::image_loader::decode_and_install(&src, PNG).expect("decode png");
     // The UA display of an <img> is inline; the item is blockified.
     let img = |extra: Style| {
-        Component::image(
-            src.clone(),
-            Style {
-                display: Display::Inline,
-                ..extra
-            },
-        )
+        Component::image(src.clone(), {
+            let mut __style = extra;
+            __style.display = Display::Inline;
+            __style
+        })
     };
     let run = |name: &str, container: Style, children: Vec<Component>| {
         let root = node(block(), vec![node(container, children)]);
@@ -12168,12 +12511,13 @@ fn replaced_flex_grid_items_match_chrome() {
         );
         layout_tree(&root, &flat, 800.0, 600.0).unwrap_or_else(|| panic!("{name} stays on NG"))
     };
-    let flex = |direction, width, height: Option<f32>| Style {
-        display: Display::Flex,
-        flex_direction: direction,
-        width: Dimension::Px(width),
-        height: height.map_or(Dimension::Auto, Dimension::Px),
-        ..Style::default()
+    let flex = |direction, width, height: Option<f32>| {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(direction);
+        __style.width = Dimension::Px(width);
+        __style.height = height.map_or(Dimension::Auto, Dimension::Px);
+        __style
     };
     // 0 root, 1 container, 2 image.
     let r = run(
@@ -12186,17 +12530,19 @@ fn replaced_flex_grid_items_match_chrome() {
         "fr-grow",
         flex(FlexDirection::Row, 200.0, None),
         vec![
-            img(Style {
-                flex_grow: 1.0,
-                flex_shrink: 0.0,
-                ..Style::default()
+            img({
+                let mut __style = Style::default();
+                __style.set_flex_grow(1.0);
+                __style.set_flex_shrink(0.0);
+                __style
             }),
             node(
-                Style {
-                    flex_grow: 1.0,
-                    flex_shrink: 0.0,
-                    flex_basis: Dimension::Px(1.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.set_flex_grow(1.0);
+                    __style.set_flex_shrink(0.0);
+                    __style.set_flex_basis(Dimension::Px(1.0));
+                    __style
                 },
                 vec![],
             ),
@@ -12224,21 +12570,22 @@ fn replaced_flex_grid_items_match_chrome() {
     assert_eq!(rect(&r, 2), (0.0, 0.0, 100.0, 50.0));
 
     let grid = |align: AlignItems, markers: &[&str]| {
-        let mut style = Style {
-            display: Display::Grid,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(100.0),
-            align_items: align,
-            grid_template_columns: Some("100px".to_string()),
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(100.0);
+            __style.set_align_items(align);
+            __style.set_grid_template_columns(Some("100px".to_string()));
+            __style
         };
         style.grid_ng_mut().grid_template_rows = Some("100px".to_string());
         if !markers.is_empty() {
-            style.custom_properties = Some(CustomProperties::from_iter(
+            style.set_custom_properties(Some(CustomProperties::from_iter(
                 markers
                     .iter()
                     .map(|key| (key.to_string(), "stretch".to_string())),
-            ));
+            )));
         }
         style
     };
@@ -12253,28 +12600,31 @@ fn replaced_flex_grid_items_match_chrome() {
     let r = run(
         "g-both",
         grid(AlignItems::Stretch, &[]),
-        vec![img(Style {
-            align_self: AlignSelf::Stretch,
-            justify_self: AlignSelf::Stretch,
-            ..Style::default()
+        vec![img({
+            let mut __style = Style::default();
+            __style.set_align_self(AlignSelf::Stretch);
+            __style.set_justify_self(AlignSelf::Stretch);
+            __style
         })],
     );
     assert_eq!(rect(&r, 2), (0.0, 0.0, 100.0, 100.0));
     let r = run(
         "g-inline",
         grid(AlignItems::Stretch, &[]),
-        vec![img(Style {
-            justify_self: AlignSelf::Stretch,
-            ..Style::default()
+        vec![img({
+            let mut __style = Style::default();
+            __style.set_justify_self(AlignSelf::Stretch);
+            __style
         })],
     );
     assert_eq!(rect(&r, 2), (0.0, 0.0, 100.0, 50.0));
     let r = run(
         "g-block",
         grid(AlignItems::Stretch, &[]),
-        vec![img(Style {
-            align_self: AlignSelf::Stretch,
-            ..Style::default()
+        vec![img({
+            let mut __style = Style::default();
+            __style.set_align_self(AlignSelf::Stretch);
+            __style
         })],
     );
     assert_eq!(rect(&r, 2), (0.0, 0.0, 200.0, 100.0));
@@ -12296,21 +12646,23 @@ fn replaced_flex_grid_items_match_chrome() {
     let r = run(
         "col-max-width",
         flex(FlexDirection::Column, 100.0, None),
-        vec![img(Style {
-            width: Dimension::Px(500.0),
-            max_width: Dimension::Percent(100.0),
-            min_height: Dimension::Px(0.0),
-            ..Style::default()
+        vec![img({
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(500.0);
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style.set_min_height(Dimension::Px(0.0));
+            __style
         })],
     );
     assert_eq!(rect(&r, 2), (0.0, 0.0, 100.0, 50.0));
     let r = run(
         "col-min-width",
         flex(FlexDirection::Column, 100.0, Some(0.0)),
-        vec![img(Style {
-            width: Dimension::Px(0.0),
-            min_width: Dimension::Px(100.0),
-            ..Style::default()
+        vec![img({
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(0.0);
+            __style.set_min_width(Dimension::Px(100.0));
+            __style
         })],
     );
     assert_eq!(rect(&r, 2), (0.0, 0.0, 100.0, 50.0));
@@ -12319,15 +12671,17 @@ fn replaced_flex_grid_items_match_chrome() {
     // item's ratio: abspos_flex_row_transfers_inset_height_to_image).
     for (name, container, child) in [(
         "grid-max-width",
-        Style {
-            display: Display::Grid,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(100.0);
+            __style
         },
-        img(Style {
-            width: Dimension::Px(200.0),
-            max_width: Dimension::Percent(100.0),
-            ..Style::default()
+        img({
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(200.0);
+            __style.set_max_width(Dimension::Percent(100.0));
+            __style
         }),
     )] {
         let root = node(block(), vec![node(container, vec![child])]);
@@ -12344,12 +12698,13 @@ fn replaced_flex_grid_items_match_chrome() {
 fn scroll_container_baseline_is_the_margin_edge_like_chrome() {
     use w3cos_std::style::Overflow;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     // (name, inner display, inner text, inner margin-bottom, outer rect,
     //  inner rect, trailing text y)
@@ -12402,29 +12757,29 @@ fn scroll_container_baseline_is_the_margin_edge_like_chrome() {
     ];
     let mut bad = Vec::new();
     for (name, display, text, margin_bottom, want_outer, want_inner, want_y) in cases {
-        let inner_style = Style {
-            display,
-            width: Dimension::Px(30.0),
-            height: Dimension::Px(30.0),
-            overflow: Overflow::Hidden,
-            margin: margins(0.0, 0.0, margin_bottom, 0.0),
-            ..font.clone()
+        let inner_style = {
+            let mut __style = font.clone();
+            __style.display = display;
+            __style.width = Dimension::Px(30.0);
+            __style.height = Dimension::Px(30.0);
+            __style.set_overflow(Overflow::Hidden);
+            __style.margin = margins(0.0, 0.0, margin_bottom, 0.0);
+            __style
         };
         let inner_children = if text.is_empty() {
             vec![]
         } else {
-            vec![Component::text(
-                text,
-                Style {
-                    display: Display::Inline,
-                    ..font.clone()
-                },
-            )]
+            vec![Component::text(text, {
+                let mut __style = font.clone();
+                __style.display = Display::Inline;
+                __style
+            })]
         };
-        let outer_style = Style {
-            display: Display::InlineBlock,
-            padding: margins(0.0, 0.0, 20.0, 0.0),
-            ..font.clone()
+        let outer_style = {
+            let mut __style = font.clone();
+            __style.display = Display::InlineBlock;
+            __style.padding = margins(0.0, 0.0, 20.0, 0.0);
+            __style
         };
         let root = node(
             block(),
@@ -12432,13 +12787,11 @@ fn scroll_container_baseline_is_the_margin_edge_like_chrome() {
                 font.clone(),
                 vec![
                     node(outer_style, vec![node(inner_style, inner_children)]),
-                    Component::text(
-                        " XX",
-                        Style {
-                            display: Display::Inline,
-                            ..font.clone()
-                        },
-                    ),
+                    Component::text(" XX", {
+                        let mut __style = font.clone();
+                        __style.display = Display::Inline;
+                        __style
+                    }),
                 ],
             )],
         );
@@ -12474,30 +12827,34 @@ fn percentages_in_intrinsic_contributions_resolve_afterwards_like_chrome() {
     use w3cos_std::style::Float;
     // A shrink-to-fit inline-block whose child's `margin-right: -100%`
     // resolved against the indefinite probe would have shrunk it to nothing.
-    let ib = Style {
-        display: Display::InlineBlock,
-        line_height: 0.0,
-        ..block()
+    let ib = {
+        let mut __style = block();
+        __style.display = Display::InlineBlock;
+        __style.line_height = 0.0;
+        __style
     };
     let root = node(
-        Style {
-            line_height: 0.0,
-            ..block()
+        {
+            let mut __style = block();
+            __style.line_height = 0.0;
+            __style
         },
         vec![node(
-            Style {
-                border_width: 25.0,
-                ..ib.clone()
+            {
+                let mut __style = ib.clone();
+                __style.set_border_width(25.0);
+                __style
             },
             vec![node(
-                Style {
-                    width: Dimension::Px(50.0),
-                    height: Dimension::Px(50.0),
-                    margin: Edges {
+                {
+                    let mut __style = ib.clone();
+                    __style.width = Dimension::Px(50.0);
+                    __style.height = Dimension::Px(50.0);
+                    __style.margin = Edges {
                         right: Spacing::Percent(-100.0),
                         ..Edges::default()
-                    },
-                    ..ib.clone()
+                    };
+                    __style
                 },
                 vec![],
             )],
@@ -12511,48 +12868,53 @@ fn percentages_in_intrinsic_contributions_resolve_afterwards_like_chrome() {
     // contribution; it is 50% of the 300px cell afterwards.
     let table = |width: Dimension, rows: Vec<Component>| {
         node(
-            Style {
-                display: Display::Table,
-                width,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Table;
+                __style.width = width;
+                __style
             },
             rows,
         )
     };
     let row = |cells: Vec<Component>| {
         node(
-            Style {
-                display: Display::TableRow,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableRow;
+                __style
             },
             cells,
         )
     };
     let cell = |children: Vec<Component>| {
         node(
-            Style {
-                display: Display::TableCell,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::TableCell;
+                __style
             },
             children,
         )
     };
     let float = node(
-        Style {
-            display: Display::Block,
-            float: Float::Left,
-            width: Dimension::Px(200.0),
-            height: Dimension::Px(20.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.float = Float::Left;
+            __style.width = Dimension::Px(200.0);
+            __style.height = Dimension::Px(20.0);
+            __style
         },
         vec![],
     );
     let inner = node(
-        Style {
-            display: Display::Table,
-            width: Dimension::Percent(50.0),
-            height: Dimension::Px(20.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Table;
+            __style.width = Dimension::Percent(50.0);
+            __style.height = Dimension::Px(20.0);
+            __style
         },
         vec![row(vec![cell(vec![])])],
     );
@@ -12576,42 +12938,44 @@ fn percentages_in_intrinsic_contributions_resolve_afterwards_like_chrome() {
 #[test]
 fn collapsed_outer_borders_from_any_table_part_match_chrome() {
     use w3cos_std::style::BorderLineStyle;
-    let mix = |style: Style| Style {
-        border_top_width: Some(10.0),
-        border_bottom_width: Some(20.0),
-        border_left_width: Some(30.0),
-        border_right_width: Some(40.0),
-        border_styles: [Some(BorderLineStyle::Solid); 4],
-        ..style
+    let mix = |style: Style| {
+        let mut __style = style;
+        __style.set_border_top_width(Some(10.0));
+        __style.set_border_bottom_width(Some(20.0));
+        __style.set_border_left_width(Some(30.0));
+        __style.set_border_right_width(Some(40.0));
+        __style.set_border_styles([Some(BorderLineStyle::Solid); 4]);
+        __style
     };
-    let plain = |display: Display| Style {
-        display,
-        ..Style::default()
+    let plain = |display: Display| {
+        let mut __style = Style::default();
+        __style.display = display;
+        __style
     };
     let cell = |style: Style| {
         node(
-            Style {
-                display: Display::TableCell,
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                padding: margins(1.0, 1.0, 1.0, 1.0),
-                ..style
+            {
+                let mut __style = style;
+                __style.display = Display::TableCell;
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style.padding = margins(1.0, 1.0, 1.0, 1.0);
+                __style
             },
-            vec![Component::text(
-                "TABLE",
-                Style {
-                    display: Display::Inline,
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text("TABLE", {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
+            })],
         )
     };
     let table = |style: Style, children: Vec<Component>| {
         node(
-            Style {
-                display: Display::Table,
-                border_collapse: true,
-                ..style
+            {
+                let mut __style = style;
+                __style.display = Display::Table;
+                __style.set_border_collapse(true);
+                __style
             },
             children,
         )
@@ -12669,21 +13033,24 @@ fn collapsed_outer_borders_from_any_table_part_match_chrome() {
 #[test]
 fn unicode_breakable_spaces_in_text_match_chrome() {
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let build = |text: &str, width: f32| {
-        let inline_block = Style {
-            display: Display::InlineBlock,
-            ..font.clone()
+        let inline_block = {
+            let mut __style = font.clone();
+            __style.display = Display::InlineBlock;
+            __style
         };
-        let container = Style {
-            width: Dimension::Px(width),
-            ..font.clone()
+        let container = {
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(width);
+            __style
         };
         node(
             block(),
@@ -12691,13 +13058,11 @@ fn unicode_breakable_spaces_in_text_match_chrome() {
                 container,
                 vec![node(
                     inline_block,
-                    vec![Component::text(
-                        text,
-                        Style {
-                            display: Display::Inline,
-                            ..font.clone()
-                        },
-                    )],
+                    vec![Component::text(text, {
+                        let mut __style = font.clone();
+                        __style.display = Display::Inline;
+                        __style
+                    })],
                 )],
             )],
         )
@@ -12790,27 +13155,26 @@ fn intrinsic_width_keywords_match_chrome() {
     let _ahem = super::inline_tests::AhemGuard::new();
     let golden: serde_json::Value =
         serde_json::from_str(include_str!("testdata/chrome-width-keywords.json")).unwrap();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let text = |s: &str| {
-        Component::text(
-            s,
-            Style {
-                display: Display::Inline,
-                ..font.clone()
-            },
-        )
+        Component::text(s, {
+            let mut __style = font.clone();
+            __style.display = Display::Inline;
+            __style
+        })
     };
     let kw = |mut style: Style, word: &str| {
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-width-keyword".to_string(),
             word.to_string(),
-        )]));
+        )])));
         style
     };
     let boxed = |style: Style, kids: Vec<Component>| node(style, kids);
@@ -12823,22 +13187,25 @@ fn intrinsic_width_keywords_match_chrome() {
     };
     let wrap = |width: f32, inner: Component| {
         boxed(
-            Style {
-                width: Dimension::Px(width),
-                ..font.clone()
+            {
+                let mut __style = font.clone();
+                __style.width = Dimension::Px(width);
+                __style
             },
             vec![inner],
         )
     };
-    let flex = |direction| Style {
-        display: Display::Flex,
-        flex_direction: direction,
-        ..font.clone()
+    let flex = |direction| {
+        let mut __style = font.clone();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(direction);
+        __style
     };
-    let grid = |columns: &str| Style {
-        display: Display::Grid,
-        grid_template_columns: Some(columns.to_string()),
-        ..font.clone()
+    let grid = |columns: &str| {
+        let mut __style = font.clone();
+        __style.display = Display::Grid;
+        __style.set_grid_template_columns(Some(columns.to_string()));
+        __style
     };
     let a = |word: &str| boxed(kw(font.clone(), word), vec![text("XX XX")]);
     // (case, tree, [(flat index, Chrome id)])
@@ -12861,16 +13228,17 @@ fn intrinsic_width_keywords_match_chrome() {
                 200.0,
                 boxed(
                     kw(
-                        Style {
-                            margin: Edges {
+                        {
+                            let mut __style = font.clone();
+                            __style.margin = Edges {
                                 top: px(0.0),
                                 right: Spacing::Auto,
                                 bottom: px(0.0),
                                 left: Spacing::Auto,
-                            },
-                            padding: margins(5.0, 5.0, 5.0, 5.0),
-                            border_width: 2.0,
-                            ..font.clone()
+                            };
+                            __style.padding = margins(5.0, 5.0, 5.0, 5.0);
+                            __style.set_border_width(2.0);
+                            __style
                         },
                         "max-content",
                     ),
@@ -12883,10 +13251,11 @@ fn intrinsic_width_keywords_match_chrome() {
             "border-box",
             boxed(
                 kw(
-                    Style {
-                        box_sizing: BoxSizing::BorderBox,
-                        padding: margins(5.0, 5.0, 5.0, 5.0),
-                        ..font.clone()
+                    {
+                        let mut __style = font.clone();
+                        __style.set_box_sizing(BoxSizing::BorderBox);
+                        __style.padding = margins(5.0, 5.0, 5.0, 5.0);
+                        __style
                     },
                     "min-content",
                 ),
@@ -12898,9 +13267,10 @@ fn intrinsic_width_keywords_match_chrome() {
             "clamped",
             boxed(
                 kw(
-                    Style {
-                        max_width: Dimension::Px(30.0),
-                        ..font.clone()
+                    {
+                        let mut __style = font.clone();
+                        __style.set_max_width(Dimension::Px(30.0));
+                        __style
                     },
                     "max-content",
                 ),
@@ -12912,26 +13282,29 @@ fn intrinsic_width_keywords_match_chrome() {
             "flex-row-max",
             boxed(
                 kw(
-                    Style {
-                        gap: 5.0,
-                        ..flex(FlexDirection::Row)
+                    {
+                        let mut __style = flex(FlexDirection::Row);
+                        __style.set_gap(5.0);
+                        __style
                     },
                     "max-content",
                 ),
                 vec![
                     boxed(
-                        Style {
-                            width: Dimension::Px(30.0),
-                            height: Dimension::Px(10.0),
-                            ..font.clone()
+                        {
+                            let mut __style = font.clone();
+                            __style.width = Dimension::Px(30.0);
+                            __style.height = Dimension::Px(10.0);
+                            __style
                         },
                         vec![],
                     ),
                     boxed(
-                        Style {
-                            width: Dimension::Px(20.0),
-                            height: Dimension::Px(10.0),
-                            ..font.clone()
+                        {
+                            let mut __style = font.clone();
+                            __style.width = Dimension::Px(20.0);
+                            __style.height = Dimension::Px(10.0);
+                            __style
                         },
                         vec![],
                     ),
@@ -13029,12 +13402,13 @@ fn grid_lanes_matches_chrome() {
     let _ahem = super::inline_tests::AhemGuard::new();
     let golden: serde_json::Value =
         serde_json::from_str(include_str!("testdata/chrome-grid-lanes.json")).unwrap();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let mut bad = Vec::new();
     for (name, case) in golden["cases"].as_object().unwrap() {
@@ -13097,40 +13471,41 @@ fn grid_lanes_matches_chrome() {
                 word.to_string(),
             ));
         }
-        let mut style = Style {
-            display: Display::Flex,
-            width: if container["kw"].is_string() {
+        let mut style = {
+            let mut __style = font.clone();
+            __style.display = Display::Flex;
+            __style.width = if container["kw"].is_string() {
                 Dimension::Auto
             } else {
                 Dimension::Px(number(&container["width"]).unwrap_or(200.0))
-            },
-            height: number(&container["height"])
+            };
+            __style.height = number(&container["height"])
                 .map(Dimension::Px)
-                .unwrap_or(Dimension::Auto),
-            custom_properties: Some(CustomProperties::from_iter(markers)),
-            position: if container["position"].as_str() == Some("static") {
+                .unwrap_or(Dimension::Auto);
+            __style.set_custom_properties(Some(CustomProperties::from_iter(markers)));
+            __style.position = if container["position"].as_str() == Some("static") {
                 w3cos_std::style::Position::Static
             } else {
                 w3cos_std::style::Position::Relative
-            },
-            ..font.clone()
+            };
+            __style
         };
         if let Some(value) = container["align"].as_str() {
             if rows_axis {
-                style.justify_items = align_items(value);
+                style.set_justify_items(align_items(value));
             } else {
-                style.align_items = align_items(value);
+                style.set_align_items(align_items(value));
             }
         }
         if let Some(value) = container["justify"].as_str() {
             if rows_axis {
-                style.align_items = align_items(value);
+                style.set_align_items(align_items(value));
             } else {
-                style.justify_items = align_items(value);
+                style.set_justify_items(align_items(value));
             }
         }
         if let (Some(value), false) = (container["content"].as_str(), rows_axis) {
-            style.align_content = match value {
+            style.set_align_content(match value {
                 "start" => w3cos_std::style::AlignContent::FlexStart,
                 "center" => w3cos_std::style::AlignContent::Center,
                 "end" => w3cos_std::style::AlignContent::FlexEnd,
@@ -13138,43 +13513,44 @@ fn grid_lanes_matches_chrome() {
                 "space-around" => w3cos_std::style::AlignContent::SpaceAround,
                 "space-evenly" => w3cos_std::style::AlignContent::SpaceEvenly,
                 _ => w3cos_std::style::AlignContent::Stretch,
-            };
+            });
         }
         if let Some(pad) = number(&container["pad"]) {
             style.padding = margins(pad, 0.0, 0.0, 0.0);
-            style.border_width = 2.0;
+            style.set_border_width(2.0);
         }
         if let Some(gap) = container["gap"].as_array() {
-            style.row_gap = number(&gap[0]);
-            style.column_gap = number(&gap[1]);
+            style.set_row_gap(number(&gap[0]));
+            style.set_column_gap(number(&gap[1]));
         }
         if rows_axis {
             style.grid_ng_mut().grid_template_rows = Some(template);
         } else {
-            style.grid_template_columns = Some(template);
+            style.set_grid_template_columns(Some(template));
         }
         let mut ids = vec![(1, name.clone())];
         let mut next = 2;
         let mut kids = Vec::new();
         for item in spec["items"].as_array().unwrap() {
-            let mut item_style = Style {
-                width: number(&item["w"])
+            let mut item_style = {
+                let mut __style = font.clone();
+                __style.width = number(&item["w"])
                     .map(Dimension::Px)
-                    .unwrap_or(Dimension::Auto),
-                height: number(&item["h"])
+                    .unwrap_or(Dimension::Auto);
+                __style.height = number(&item["h"])
                     .map(Dimension::Px)
-                    .unwrap_or(Dimension::Auto),
-                order: item["order"].as_i64().unwrap_or(0) as i32,
-                ..font.clone()
+                    .unwrap_or(Dimension::Auto);
+                __style.set_order(item["order"].as_i64().unwrap_or(0) as i32);
+                __style
             };
             if let Some(min) = number(&item["min_w"]) {
-                item_style.min_width = Dimension::Px(min);
+                item_style.set_min_width(Dimension::Px(min));
             }
             if let Some(value) = item["self"].as_str() {
                 if rows_axis {
-                    item_style.justify_self = align_self(value);
+                    item_style.set_justify_self(align_self(value));
                 } else {
-                    item_style.align_self = align_self(value);
+                    item_style.set_align_self(align_self(value));
                 }
             }
             if let Some(offsets) = item["abs"].as_object() {
@@ -13190,36 +13566,34 @@ fn grid_lanes_matches_chrome() {
                     match side.as_str() {
                         "width" => item_style.width = value,
                         "height" => item_style.height = value,
-                        "left" => item_style.left = value,
-                        "top" => item_style.top = value,
-                        "right" => item_style.right = value,
-                        _ => item_style.bottom = value,
+                        "left" => item_style.set_left(value),
+                        "top" => item_style.set_top(value),
+                        "right" => item_style.set_right(value),
+                        _ => item_style.set_bottom(value),
                     }
                 }
             }
             if let Some(margin) = number(&item["margin"]) {
                 item_style.margin = margins(margin, margin, margin, margin);
                 item_style.padding = margins(2.0, 2.0, 2.0, 2.0);
-                item_style.border_width = 1.0;
+                item_style.set_border_width(1.0);
             }
             if let Some(place) = item["place"].as_str() {
                 if rows_axis {
                     item_style.grid_ng_mut().grid_row = Some(place.to_string());
                 } else {
-                    item_style.grid_column = Some(place.to_string());
+                    item_style.set_grid_column(Some(place.to_string()));
                 }
             }
             ids.push((next, format!("{name}-{}", item["id"].as_str().unwrap())));
             let children = match item["text"].as_str() {
                 Some(text) => {
                     next += 2;
-                    vec![Component::text(
-                        text,
-                        Style {
-                            display: Display::Inline,
-                            ..font.clone()
-                        },
-                    )]
+                    vec![Component::text(text, {
+                        let mut __style = font.clone();
+                        __style.display = Display::Inline;
+                        __style
+                    })]
                 }
                 None => {
                     next += 1;
@@ -13265,37 +13639,41 @@ fn grid_lanes_matches_chrome() {
 fn clamped_inflexible_item_leaves_free_space_to_fractional_grow() {
     use w3cos_std::style::{FlexDirection, Overflow, Position};
     let col1 = node(
-        Style {
-            width: Dimension::Px(800.0),
-            max_width: Dimension::Px(150.0),
-            overflow: Overflow::Auto,
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(800.0);
+            __style.set_max_width(Dimension::Px(150.0));
+            __style.set_overflow(Overflow::Auto);
+            __style
         },
         vec![Component::text("Column 1", Style::default())],
     );
     let col2 = node(
-        Style {
-            flex_grow: 0.8,
-            flex_shrink: 0.0,
-            flex_basis: Dimension::Px(0.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.set_flex_grow(0.8);
+            __style.set_flex_shrink(0.0);
+            __style.set_flex_basis(Dimension::Px(0.0));
+            __style
         },
         // Its automatic minimum (60px) must not enter the initial free
         // space, which counts flex base sizes (CSS Flexbox 9.7.3).
         vec![node(
-            Style {
-                width: Dimension::Px(60.0),
-                ..sized(10.0)
+            {
+                let mut __style = sized(10.0);
+                __style.width = Dimension::Px(60.0);
+                __style
             },
             vec![],
         )],
     );
     let red = node(
-        Style {
-            position: Position::Absolute,
-            width: Dimension::Px(510.0),
-            height: Dimension::Px(10.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.position = Position::Absolute;
+            __style.width = Dimension::Px(510.0);
+            __style.height = Dimension::Px(10.0);
+            __style
         },
         vec![],
     );
@@ -13305,11 +13683,12 @@ fn clamped_inflexible_item_leaves_free_space_to_fractional_grow() {
             kids.insert(0, red.clone());
         }
         let fc = node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                width: Dimension::Px(800.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Row);
+                __style.width = Dimension::Px(800.0);
+                __style
             },
             kids,
         );
@@ -13335,37 +13714,37 @@ fn clamped_inflexible_item_leaves_free_space_to_fractional_grow() {
 fn orthogonal_vertical_blocks_match_chrome() {
     use w3cos_std::style::WritingMode;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let vertical = |mode: WritingMode, height: Option<f32>, width: Option<f32>| {
-        let style = Style {
-            writing_mode: mode,
-            border_width: 2.0,
-            padding: margins(3.0, 1.0, 4.0, 5.0),
-            margin: margins(7.0, 3.0, 2.0, 6.0),
-            height: height.map_or(Dimension::Auto, Dimension::Px),
-            width: width.map_or(Dimension::Auto, Dimension::Px),
-            ..font.clone()
+        let style = {
+            let mut __style = font.clone();
+            __style.set_writing_mode(mode);
+            __style.set_border_width(2.0);
+            __style.padding = margins(3.0, 1.0, 4.0, 5.0);
+            __style.margin = margins(7.0, 3.0, 2.0, 6.0);
+            __style.height = height.map_or(Dimension::Auto, Dimension::Px);
+            __style.width = width.map_or(Dimension::Auto, Dimension::Px);
+            __style
         };
         node(
             style,
-            vec![Component::text(
-                "XXX XX",
-                Style {
-                    display: Display::Inline,
-                    writing_mode: mode,
-                    ..font.clone()
-                },
-            )],
+            vec![Component::text("XXX XX", {
+                let mut __style = font.clone();
+                __style.display = Display::Inline;
+                __style.set_writing_mode(mode);
+                __style
+            })],
         )
     };
     let root = node(
-        Style { ..font.clone() },
+        font.clone(),
         vec![
             vertical(WritingMode::VerticalRl, None, None),
             vertical(WritingMode::VerticalRl, Some(30.0), None),
@@ -13413,37 +13792,41 @@ fn orthogonal_vertical_blocks_match_chrome() {
 fn orthogonal_roots_accept_cascade_only_markers() {
     use w3cos_std::style::{CustomProperties, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let marked = |style: Style, keys: &[&str]| Style {
-        custom_properties: Some(CustomProperties::from_iter(
+    let marked = |style: Style, keys: &[&str]| {
+        let mut __style = style;
+        __style.set_custom_properties(Some(CustomProperties::from_iter(
             keys.iter()
                 .map(|k| (format!("--w3cos-internal-{k}"), "none".to_string())),
-        )),
-        ..style
+        )));
+        __style
     };
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let root = node(
         marked(font.clone(), &["list-style-image"]),
         vec![node(
             marked(
-                Style {
-                    writing_mode: WritingMode::VerticalLr,
-                    ..font.clone()
+                {
+                    let mut __style = font.clone();
+                    __style.set_writing_mode(WritingMode::VerticalLr);
+                    __style
                 },
                 &["list-style-image", "font-size-origin"],
             ),
             vec![Component::text(
                 "XXXX XXX",
                 marked(
-                    Style {
-                        display: Display::Inline,
-                        writing_mode: WritingMode::VerticalLr,
-                        ..font.clone()
+                    {
+                        let mut __style = font.clone();
+                        __style.display = Display::Inline;
+                        __style.set_writing_mode(WritingMode::VerticalLr);
+                        __style
                     },
                     &["list-style-image", "text-source-run"],
                 ),
@@ -13468,41 +13851,44 @@ fn vertical_ifc_typographic_inline_blocks_share_first_baseline() {
     use w3cos_std::style::{Float, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
     let item = |size: f32, pad_l: f32| {
-        let font = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: WritingMode::VerticalLr,
-            ..block()
+        let font = {
+            let mut __style = block();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(WritingMode::VerticalLr);
+            __style
         };
-        let wrap = Style {
-            display: Display::InlineBlock,
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: WritingMode::VerticalLr,
-            padding: Edges {
+        let wrap = {
+            let mut __style = block();
+            __style.display = Display::InlineBlock;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(WritingMode::VerticalLr);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(0.0),
                 bottom: Spacing::Px(0.0),
                 left: Spacing::Px(pad_l),
-            },
-            ..block()
+            };
+            __style
         };
         node(wrap, vec![Component::text("É", font)])
     };
-    let ifc = Style {
-        display: Display::Block,
-        float: Float::Left,
-        writing_mode: WritingMode::VerticalLr,
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let ifc = {
+        let mut __style = block();
+        __style.display = Display::Block;
+        __style.float = Float::Left;
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let root = node(
         block(),
@@ -13542,34 +13928,37 @@ fn vertical_ifc_typographic_inline_blocks_share_first_baseline() {
 fn vertical_grid_abspos_items_with_text_are_orthogonal_roots() {
     use w3cos_std::style::{CustomProperties, Position, TextDirection, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let marked = |style: Style, keys: &[&str]| Style {
-        custom_properties: Some(CustomProperties::from_iter(
+    let marked = |style: Style, keys: &[&str]| {
+        let mut __style = style;
+        __style.set_custom_properties(Some(CustomProperties::from_iter(
             keys.iter()
                 .map(|k| (format!("--w3cos-internal-{k}"), "none".to_string())),
-        )),
-        ..style
+        )));
+        __style
     };
     for mode in [WritingMode::VerticalLr, WritingMode::VerticalRl] {
         let mut grid = marked(
-            Style {
-                display: Display::Flex,
-                position: Position::Relative,
-                writing_mode: mode,
-                direction: TextDirection::Ltr,
-                grid_template_columns: Some("100px 150px".to_string()),
-                ..font.clone()
+            {
+                let mut __style = font.clone();
+                __style.display = Display::Flex;
+                __style.position = Position::Relative;
+                __style.set_writing_mode(mode);
+                __style.set_direction(TextDirection::Ltr);
+                __style.set_grid_template_columns(Some("100px 150px".to_string()));
+                __style
             },
             &["align-items"],
         );
         grid.grid_ng_mut().grid_template_rows = Some("40px 60px".to_string());
-        grid.custom_properties
+        grid.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-unrecognized-display".to_string(),
@@ -13579,24 +13968,23 @@ fn vertical_grid_abspos_items_with_text_are_orthogonal_roots() {
             Component::text(
                 s,
                 marked(
-                    Style {
-                        display: Display::Inline,
-                        writing_mode: mode,
-                        ..font.clone()
+                    {
+                        let mut __style = font.clone();
+                        __style.display = Display::Inline;
+                        __style.set_writing_mode(mode);
+                        __style
                     },
                     &["text-source-run"],
                 ),
             )
         };
-        let br = Component::text(
-            "\u{2028}",
-            Style {
-                display: Display::Inline,
-                writing_mode: mode,
-                height: Dimension::Px(10.0),
-                ..font.clone()
-            },
-        );
+        let br = Component::text("\u{2028}", {
+            let mut __style = font.clone();
+            __style.display = Display::Inline;
+            __style.set_writing_mode(mode);
+            __style.height = Dimension::Px(10.0);
+            __style
+        });
         let item = |children: Vec<Component>, ifc: bool| {
             let mut keys = vec!["justify-self"];
             if ifc {
@@ -13604,15 +13992,16 @@ fn vertical_grid_abspos_items_with_text_are_orthogonal_roots() {
             }
             node(
                 marked(
-                    Style {
-                        position: Position::Absolute,
-                        writing_mode: mode,
-                        min_height: if ifc {
+                    {
+                        let mut __style = font.clone();
+                        __style.position = Position::Absolute;
+                        __style.set_writing_mode(mode);
+                        __style.set_min_height(if ifc {
                             Dimension::Px(10.0)
                         } else {
                             Dimension::Auto
-                        },
-                        ..font.clone()
+                        });
+                        __style
                     },
                     &keys,
                 ),
@@ -13653,19 +14042,21 @@ fn vertical_grid_abspos_items_with_text_are_orthogonal_roots() {
 fn vertical_grid_static_text_items_stretch_and_align() {
     use w3cos_std::style::{AlignSelf, CustomProperties, Position, TextDirection, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let marked = |style: Style, keys: &[&str]| Style {
-        custom_properties: Some(CustomProperties::from_iter(
+    let marked = |style: Style, keys: &[&str]| {
+        let mut __style = style;
+        __style.set_custom_properties(Some(CustomProperties::from_iter(
             keys.iter()
                 .map(|k| (format!("--w3cos-internal-{k}"), "none".to_string())),
-        )),
-        ..style
+        )));
+        __style
     };
     // (row, column, justify-self, align-self)
     let cells = [
@@ -13696,18 +14087,19 @@ fn vertical_grid_static_text_items_stretch_and_align() {
     ];
     for (mode, rects_expected) in expected {
         let mut grid = marked(
-            Style {
-                display: Display::Flex,
-                position: Position::Relative,
-                writing_mode: mode,
-                direction: TextDirection::Ltr,
-                width: Dimension::Px(250.0),
-                height: Dimension::Px(250.0),
-                ..font.clone()
+            {
+                let mut __style = font.clone();
+                __style.display = Display::Flex;
+                __style.position = Position::Relative;
+                __style.set_writing_mode(mode);
+                __style.set_direction(TextDirection::Ltr);
+                __style.width = Dimension::Px(250.0);
+                __style.height = Dimension::Px(250.0);
+                __style
             },
             &["align-items"],
         );
-        grid.custom_properties
+        grid.custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 "--w3cos-internal-unrecognized-display".to_string(),
@@ -13717,12 +14109,13 @@ fn vertical_grid_static_text_items_stretch_and_align() {
             .iter()
             .map(|&(row, column, justify, align)| {
                 let mut style = marked(
-                    Style {
-                        writing_mode: mode,
-                        justify_self: justify,
-                        align_self: align,
-                        grid_column: Some(column.to_string()),
-                        ..font.clone()
+                    {
+                        let mut __style = font.clone();
+                        __style.set_writing_mode(mode);
+                        __style.set_justify_self(justify);
+                        __style.set_align_self(align);
+                        __style.set_grid_column(Some(column.to_string()));
+                        __style
                     },
                     &["justify-self"],
                 );
@@ -13732,10 +14125,11 @@ fn vertical_grid_static_text_items_stretch_and_align() {
                     vec![Component::text(
                         "XX X",
                         marked(
-                            Style {
-                                display: Display::Inline,
-                                writing_mode: mode,
-                                ..font.clone()
+                            {
+                                let mut __style = font.clone();
+                                __style.display = Display::Inline;
+                                __style.set_writing_mode(mode);
+                                __style
                             },
                             &["text-source-run"],
                         ),
@@ -13762,43 +14156,45 @@ fn vertical_grid_static_text_items_stretch_and_align() {
 fn orthogonal_nested_blocks_match_chrome() {
     use w3cos_std::style::WritingMode;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let text = |mode: WritingMode, s: &str| {
-        Component::text(
-            s,
-            Style {
-                display: Display::Inline,
-                writing_mode: mode,
-                ..font.clone()
-            },
-        )
+        Component::text(s, {
+            let mut __style = font.clone();
+            __style.display = Display::Inline;
+            __style.set_writing_mode(mode);
+            __style
+        })
     };
     let build = |mode: WritingMode, first: Style, second: Style, margin: Edges| {
         node(
-            Style {
-                writing_mode: mode,
-                height: Dimension::Px(100.0),
-                margin,
-                ..font.clone()
+            {
+                let mut __style = font.clone();
+                __style.set_writing_mode(mode);
+                __style.height = Dimension::Px(100.0);
+                __style.margin = margin;
+                __style
             },
             vec![
                 node(
-                    Style {
-                        writing_mode: mode,
-                        ..first
+                    {
+                        let mut __style = first;
+                        __style.set_writing_mode(mode);
+                        __style
                     },
                     vec![text(mode, "XXX")],
                 ),
                 node(
-                    Style {
-                        writing_mode: mode,
-                        ..second
+                    {
+                        let mut __style = second;
+                        __style.set_writing_mode(mode);
+                        __style
                     },
                     vec![text(mode, "XX XX")],
                 ),
@@ -13807,31 +14203,35 @@ fn orthogonal_nested_blocks_match_chrome() {
     };
     let rl = build(
         WritingMode::VerticalRl,
-        Style {
-            margin: margins(0.0, 4.0, 0.0, 6.0),
-            padding: margins(2.0, 3.0, 2.0, 3.0),
-            ..font.clone()
+        {
+            let mut __style = font.clone();
+            __style.margin = margins(0.0, 4.0, 0.0, 6.0);
+            __style.padding = margins(2.0, 3.0, 2.0, 3.0);
+            __style
         },
-        Style {
-            height: Dimension::Px(40.0),
-            margin: margins(0.0, 0.0, 0.0, 5.0),
-            border_width: 1.0,
-            ..font.clone()
+        {
+            let mut __style = font.clone();
+            __style.height = Dimension::Px(40.0);
+            __style.margin = margins(0.0, 0.0, 0.0, 5.0);
+            __style.set_border_width(1.0);
+            __style
         },
         margins(5.0, 0.0, 5.0, 0.0),
     );
     let lr = build(
         WritingMode::VerticalLr,
-        Style {
-            margin: margins(0.0, 4.0, 0.0, 6.0),
-            padding: margins(2.0, 3.0, 2.0, 3.0),
-            ..font.clone()
+        {
+            let mut __style = font.clone();
+            __style.margin = margins(0.0, 4.0, 0.0, 6.0);
+            __style.padding = margins(2.0, 3.0, 2.0, 3.0);
+            __style
         },
-        Style {
-            width: Dimension::Px(40.0),
-            margin: margins(5.0, 0.0, 0.0, 0.0),
-            border_width: 1.0,
-            ..font.clone()
+        {
+            let mut __style = font.clone();
+            __style.width = Dimension::Px(40.0);
+            __style.margin = margins(5.0, 0.0, 0.0, 0.0);
+            __style.set_border_width(1.0);
+            __style
         },
         margins(9.0, 0.0, 3.0, 0.0),
     );
@@ -13868,20 +14268,22 @@ fn orthogonal_nested_blocks_match_chrome() {
 fn grid_short_height_overflow_matches_chrome() {
     use w3cos_std::style::AlignContent;
     let run = |align: AlignContent, rows: &str| {
-        let mut grid = Style {
-            display: Display::Grid,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(50.0),
-            gap: 4.0,
-            align_content: align,
-            ..Style::default()
+        let mut grid = {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(50.0);
+            __style.set_gap(4.0);
+            __style.set_align_content(align);
+            __style
         };
         grid.grid_ng_mut().grid_template_rows = Some(rows.to_string());
         let item = || {
             node(
-                Style {
-                    height: Dimension::Px(40.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.height = Dimension::Px(40.0);
+                    __style
                 },
                 vec![],
             )
@@ -13921,19 +14323,22 @@ fn grid_short_height_overflow_matches_chrome() {
 /// nothing.
 #[test]
 fn empty_text_leaves_are_boxes_or_nothing() {
-    let sized = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(50.0),
-        border_width: 1.0,
-        ..block()
+    let sized = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(50.0);
+        __style.set_border_width(1.0);
+        __style
     };
-    let inline = Style {
-        display: Display::Inline,
-        ..block()
+    let inline = {
+        let mut __style = block();
+        __style.display = Display::Inline;
+        __style
     };
-    let tall = Style {
-        height: Dimension::Px(10.0),
-        ..block()
+    let tall = {
+        let mut __style = block();
+        __style.height = Dimension::Px(10.0);
+        __style
     };
     let root = node(
         block(),
@@ -13954,15 +14359,17 @@ fn empty_text_leaves_are_boxes_or_nothing() {
 /// on the legacy path: this engine stacks that break differently.
 #[test]
 fn empty_text_beside_a_break_after_a_box_stays_legacy() {
-    let atomic = Style {
-        display: Display::InlineBlock,
-        height: Dimension::Px(20.0),
-        width: Dimension::Px(40.0),
-        ..block()
+    let atomic = {
+        let mut __style = block();
+        __style.display = Display::InlineBlock;
+        __style.height = Dimension::Px(20.0);
+        __style.width = Dimension::Px(40.0);
+        __style
     };
-    let inline = Style {
-        display: Display::Inline,
-        ..block()
+    let inline = {
+        let mut __style = block();
+        __style.display = Display::Inline;
+        __style
     };
     let root = node(
         block(),
@@ -13985,18 +14392,20 @@ fn flex_row_item_transfers_width_from_definite_height() {
     use w3cos_std::style::{FlexDirection, FlexWrap};
     for (ratio, width) in [("1", 100.0), ("0.5", 50.0)] {
         let item = with_markers(
-            Style {
-                height: Dimension::Px(100.0),
-                min_width: Dimension::Px(0.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Px(100.0);
+                __style.set_min_width(Dimension::Px(0.0));
+                __style
             },
             &[("--w3cos-internal-aspect-ratio", ratio)],
         );
-        let flex = Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::NoWrap,
-            ..Style::default()
+        let flex = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_flex_wrap(FlexWrap::NoWrap);
+            __style
         };
         let root = node(block(), vec![node(flex, vec![node(item, vec![])])]);
         let flat = pre_flatten(&root);
@@ -14014,27 +14423,29 @@ fn flex_basis_content_uses_the_ratio_transferred_size() {
     use w3cos_std::style::{FlexDirection, FlexWrap};
     for column in [false, true] {
         let item = with_markers(
-            Style {
-                width: Dimension::Px(if column { 100.0 } else { 20.0 }),
-                height: Dimension::Px(if column { 20.0 } else { 100.0 }),
-                min_width: Dimension::Px(0.0),
-                min_height: Dimension::Px(0.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(if column { 100.0 } else { 20.0 });
+                __style.height = Dimension::Px(if column { 20.0 } else { 100.0 });
+                __style.set_min_width(Dimension::Px(0.0));
+                __style.set_min_height(Dimension::Px(0.0));
+                __style
             },
             &[
                 ("--w3cos-internal-aspect-ratio", "1"),
                 ("--w3cos-internal-flex-basis-content", "1"),
             ],
         );
-        let flex = Style {
-            display: Display::Flex,
-            flex_direction: if column {
+        let flex = {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(if column {
                 FlexDirection::Column
             } else {
                 FlexDirection::Row
-            },
-            flex_wrap: FlexWrap::NoWrap,
-            ..Style::default()
+            });
+            __style.set_flex_wrap(FlexWrap::NoWrap);
+            __style
         };
         let root = node(block(), vec![node(flex, vec![node(item, vec![])])]);
         let flat = pre_flatten(&root);
@@ -14052,13 +14463,14 @@ fn flex_basis_content_uses_the_ratio_transferred_size() {
 fn flex_column_item_min_auto_holds_the_transferred_block_size() {
     use w3cos_std::style::{FlexDirection, FlexWrap};
     let item = with_markers(Style::default(), &[("--w3cos-internal-aspect-ratio", "1")]);
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        flex_wrap: FlexWrap::NoWrap,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(0.0),
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.set_flex_wrap(FlexWrap::NoWrap);
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(0.0);
+        __style
     };
     let root = node(block(), vec![node(flex, vec![node(item, vec![])])]);
     let flat = pre_flatten(&root);
@@ -14074,19 +14486,21 @@ fn flex_column_item_min_auto_holds_the_transferred_block_size() {
 fn flex_row_item_percent_height_transfers_width() {
     use w3cos_std::style::{FlexDirection, FlexWrap};
     let item = with_markers(
-        Style {
-            height: Dimension::Percent(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.height = Dimension::Percent(100.0);
+            __style
         },
         &[("--w3cos-internal-aspect-ratio", "1")],
     );
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        flex_wrap: FlexWrap::NoWrap,
-        width: Dimension::Px(0.0),
-        height: Dimension::Px(100.0),
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.set_flex_wrap(FlexWrap::NoWrap);
+        __style.width = Dimension::Px(0.0);
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     let root = node(block(), vec![node(flex, vec![node(item, vec![])])]);
     let flat = pre_flatten(&root);
@@ -14112,9 +14526,10 @@ fn image_css_aspect_ratio_derives_the_auto_axis() {
         Component::image(
             source,
             with_markers(
-                Style {
-                    display: Display::Block,
-                    ..style
+                {
+                    let mut __style = style;
+                    __style.display = Display::Block;
+                    __style
                 },
                 &[("--w3cos-internal-aspect-ratio", "1")],
             ),
@@ -14122,27 +14537,30 @@ fn image_css_aspect_ratio_derives_the_auto_axis() {
     };
     let in_block = node(
         block(),
-        vec![marked(Style {
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        vec![marked({
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(100.0);
+            __style
         })],
     );
     let flat = pre_flatten(&in_block);
     let ng = layout_tree(&in_block, &flat, 800.0, 600.0).expect("ng");
     assert_eq!(rect(&ng, 1), (0.0, 0.0, 100.0, 100.0));
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Row,
-        flex_wrap: FlexWrap::NoWrap,
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Row);
+        __style.set_flex_wrap(FlexWrap::NoWrap);
+        __style
     };
     let in_flex = node(
         block(),
         vec![node(
             flex,
-            vec![marked(Style {
-                height: Dimension::Px(100.0),
-                ..Style::default()
+            vec![marked({
+                let mut __style = Style::default();
+                __style.height = Dimension::Px(100.0);
+                __style
             })],
         )],
     );
@@ -14159,10 +14577,11 @@ fn broken_image_ignores_css_aspect_ratio() {
     let image = Component::image(
         "missing-ratio.png",
         with_markers(
-            Style {
-                display: Display::Block,
-                width: Dimension::Px(100.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style.width = Dimension::Px(100.0);
+                __style
             },
             &[("--w3cos-internal-aspect-ratio", "0.2")],
         ),
@@ -14189,9 +14608,10 @@ fn image_ratio_without_authored_size_or_with_object_fit_keeps_natural_box() {
         let img = Component::image(
             source,
             with_markers(
-                Style {
-                    display: Display::Block,
-                    ..style
+                {
+                    let mut __style = style;
+                    __style.display = Display::Block;
+                    __style
                 },
                 markers,
             ),
@@ -14205,9 +14625,10 @@ fn image_ratio_without_authored_size_or_with_object_fit_keeps_natural_box() {
     let none = case(Style::default(), &[("--w3cos-internal-aspect-ratio", "2")]);
     assert_eq!((none.2, none.3), (8.0, 16.0));
     let fitted = case(
-        Style {
-            height: Dimension::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         &[
             ("--w3cos-internal-aspect-ratio", "3"),
@@ -14226,15 +14647,17 @@ fn image_ratio_without_authored_size_or_with_object_fit_keeps_natural_box() {
 fn grid_ratio_item_and_container_sizes() {
     use w3cos_std::style::Display;
     let ratio = [("--w3cos-internal-aspect-ratio", "1")];
-    let grid = |style: Style| Style {
-        display: Display::Grid,
-        ..style
+    let grid = |style: Style| {
+        let mut __style = style;
+        __style.display = Display::Grid;
+        __style
     };
     // Item: height 100 + ratio 1 in an auto grid is a 100x100 square.
     let item = with_markers(
-        Style {
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         &ratio,
     );
@@ -14252,9 +14675,10 @@ fn grid_ratio_item_and_container_sizes() {
     );
     // Item: width 100 + ratio 1 in a 200px row stays 100 tall.
     let item = with_markers(
-        Style {
-            width: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         &ratio,
     );
@@ -14272,7 +14696,7 @@ fn grid_ratio_item_and_container_sizes() {
     // (grid-aspect-ratio-038).
     let item = with_markers(block(), &ratio);
     let mut fixed = grid(Style::default());
-    fixed.grid_template_columns = Some("100px".to_string());
+    fixed.set_grid_template_columns(Some("100px".to_string()));
     fixed.grid_ng_mut().grid_template_rows = Some("50px".to_string());
     let root = node(block(), vec![node(fixed, vec![node(item, vec![])])]);
     let flat = pre_flatten(&root);
@@ -14285,9 +14709,10 @@ fn grid_ratio_item_and_container_sizes() {
     // Container: definite height gives the width, definite width the height.
     let child = node(block(), vec![]);
     let by_height = with_markers(
-        grid(Style {
-            height: Dimension::Px(100.0),
-            ..Style::default()
+        grid({
+            let mut __style = Style::default();
+            __style.height = Dimension::Px(100.0);
+            __style
         }),
         &ratio,
     );
@@ -14298,9 +14723,10 @@ fn grid_ratio_item_and_container_sizes() {
     assert_eq!(rect(&ng, 1), (0.0, 0.0, 100.0, 100.0), "container width");
     assert_eq!(rect(&ng, 2), (0.0, 0.0, 100.0, 100.0), "its stretched item");
     let by_width = with_markers(
-        grid(Style {
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        grid({
+            let mut __style = Style::default();
+            __style.width = Dimension::Px(100.0);
+            __style
         }),
         &ratio,
     );
@@ -14316,16 +14742,18 @@ fn grid_ratio_item_and_container_sizes() {
 fn grid_ratio_container_height_floors_at_content() {
     use w3cos_std::style::Display;
     let container = with_markers(
-        Style {
-            display: Display::Grid,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         &[("--w3cos-internal-aspect-ratio", "2")],
     );
-    let item = Style {
-        height: Dimension::Px(100.0),
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     let root = node(block(), vec![node(container, vec![node(item, vec![])])]);
     let flat = pre_flatten(&root);
@@ -14338,18 +14766,20 @@ fn grid_ratio_container_height_floors_at_content() {
 #[test]
 fn grid_ratio_scroll_item_min_content_is_zero() {
     use w3cos_std::style::{Display, Overflow};
-    let mut container = Style {
-        display: Display::Grid,
-        width: Dimension::Px(0.0),
-        ..Style::default()
+    let mut container = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(0.0);
+        __style
     };
-    container.grid_template_columns = Some("min-content".to_string());
+    container.set_grid_template_columns(Some("min-content".to_string()));
     let item = with_markers(
-        Style {
-            height: Dimension::Px(100.0),
-            overflow_x: Some(Overflow::Auto),
-            overflow_y: Some(Overflow::Auto),
-            ..block()
+        {
+            let mut __style = block();
+            __style.height = Dimension::Px(100.0);
+            __style.set_overflow_x(Some(Overflow::Auto));
+            __style.set_overflow_y(Some(Overflow::Auto));
+            __style
         },
         &[("--w3cos-internal-aspect-ratio", "2")],
     );
@@ -14367,35 +14797,38 @@ fn grid_ratio_scroll_item_min_content_is_zero() {
 fn grid_item_baseline_groups_match_chrome() {
     use w3cos_std::style::AlignSelf;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = |size: f32| Style {
-        font_family: Some("Ahem".into()),
-        font_size: size,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = |size: f32| {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = size;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let text_item = |size: f32, extra: Style| {
         let base = font(size);
         node(
-            Style {
-                margin: extra.margin,
-                padding: extra.padding,
-                border_width: extra.border_width,
-                align_self: extra.align_self,
-                ..base.clone()
+            {
+                let mut __style = base.clone();
+                __style.margin = extra.margin;
+                __style.padding = extra.padding;
+                __style.set_border_width(extra.border_width());
+                __style.set_align_self(extra.align_self());
+                __style
             },
             vec![Component::text("X", base)],
         )
     };
     let plain = Style::default();
     let grid = |rows: &str, columns: &str, height: Option<f32>| {
-        let mut style = Style {
-            display: Display::Grid,
-            width: Dimension::Px(200.0),
-            align_items: w3cos_std::style::AlignItems::Baseline,
-            grid_template_columns: Some(columns.to_string()),
-            gap: 0.0,
-            ..block()
+        let mut style = {
+            let mut __style = block();
+            __style.display = Display::Grid;
+            __style.width = Dimension::Px(200.0);
+            __style.set_align_items(w3cos_std::style::AlignItems::Baseline);
+            __style.set_grid_template_columns(Some(columns.to_string()));
+            __style.set_gap(0.0);
+            __style
         };
         if let Some(height) = height {
             style.height = Dimension::Px(height);
@@ -14418,24 +14851,21 @@ fn grid_item_baseline_groups_match_chrome() {
         vec![node(
             grid("auto", "50px 50px 50px", Some(40.0)),
             vec![
-                text_item(
-                    10.0,
-                    Style {
-                        margin: margins(4.0, 0.0, 2.0, 0.0),
-                        ..plain.clone()
-                    },
-                ),
-                text_item(
-                    20.0,
-                    Style {
-                        padding: margins(0.0, 0.0, 6.0, 0.0),
-                        ..plain.clone()
-                    },
-                ),
+                text_item(10.0, {
+                    let mut __style = plain.clone();
+                    __style.margin = margins(4.0, 0.0, 2.0, 0.0);
+                    __style
+                }),
+                text_item(20.0, {
+                    let mut __style = plain.clone();
+                    __style.padding = margins(0.0, 0.0, 6.0, 0.0);
+                    __style
+                }),
                 node(
-                    Style {
-                        height: Dimension::Px(30.0),
-                        ..block()
+                    {
+                        let mut __style = block();
+                        __style.height = Dimension::Px(30.0);
+                        __style
                     },
                     vec![],
                 ),
@@ -14463,41 +14893,34 @@ fn grid_item_baseline_groups_match_chrome() {
     let out = run(node(
         block(),
         vec![node(
-            Style {
-                gap: 3.0,
-                ..grid("auto auto", "50px 50px", Some(49.0))
+            {
+                let mut __style = grid("auto auto", "50px 50px", Some(49.0));
+                __style.set_gap(3.0);
+                __style
             },
             vec![
-                text_item(
-                    10.0,
-                    Style {
-                        margin: margins(4.0, 4.0, 4.0, 4.0),
-                        padding: margins(3.0, 3.0, 3.0, 3.0),
-                        border_width: 2.0,
-                        ..plain.clone()
-                    },
-                ),
-                text_item(
-                    30.0,
-                    Style {
-                        margin: margins(1.0, 0.0, 0.0, 0.0),
-                        ..plain.clone()
-                    },
-                ),
-                text_item(
-                    10.0,
-                    Style {
-                        align_self: AlignSelf::FlexStart,
-                        ..plain.clone()
-                    },
-                ),
-                text_item(
-                    10.0,
-                    Style {
-                        align_self: AlignSelf::FlexEnd,
-                        ..plain.clone()
-                    },
-                ),
+                text_item(10.0, {
+                    let mut __style = plain.clone();
+                    __style.margin = margins(4.0, 4.0, 4.0, 4.0);
+                    __style.padding = margins(3.0, 3.0, 3.0, 3.0);
+                    __style.set_border_width(2.0);
+                    __style
+                }),
+                text_item(30.0, {
+                    let mut __style = plain.clone();
+                    __style.margin = margins(1.0, 0.0, 0.0, 0.0);
+                    __style
+                }),
+                text_item(10.0, {
+                    let mut __style = plain.clone();
+                    __style.set_align_self(AlignSelf::FlexStart);
+                    __style
+                }),
+                text_item(10.0, {
+                    let mut __style = plain.clone();
+                    __style.set_align_self(AlignSelf::FlexEnd);
+                    __style
+                }),
             ],
         )],
     ));
@@ -14519,27 +14942,30 @@ fn orthogonal_grid_item_synthesizes_under_border_edge_with_text() {
     // the two edges coincide.
     use w3cos_std::style::WritingMode;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(40.0),
-        align_items: w3cos_std::style::AlignItems::Baseline,
-        grid_template_columns: Some("50px 50px".to_string()),
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(40.0);
+        __style.set_align_items(w3cos_std::style::AlignItems::Baseline);
+        __style.set_grid_template_columns(Some("50px 50px".to_string()));
+        __style.set_gap(0.0);
+        __style
     };
     grid.grid_ng_mut().grid_template_rows = Some("auto".to_string());
-    let orthogonal = Style {
-        height: Dimension::Px(30.0),
-        writing_mode: WritingMode::VerticalLr,
-        ..block()
+    let orthogonal = {
+        let mut __style = block();
+        __style.height = Dimension::Px(30.0);
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style
     };
     let root = node(
         block(),
@@ -14567,27 +14993,29 @@ fn orthogonal_grid_item_synthesizes_under_border_edge_with_text() {
 fn typographic_column_baseline_groups_with_text() {
     use w3cos_std::style::{AlignItems, CustomProperties, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = |size: f32| Style {
-        font_family: Some("Ahem".into()),
-        font_size: size,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        writing_mode: WritingMode::VerticalLr,
-        ..block()
+    let font = |size: f32| {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = size;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        height: Dimension::Px(80.0),
-        justify_items: AlignItems::Baseline,
-        align_items: AlignItems::FlexStart,
-        grid_template_columns: Some("auto".to_string()),
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.height = Dimension::Px(80.0);
+        __style.set_justify_items(AlignItems::Baseline);
+        __style.set_align_items(AlignItems::FlexStart);
+        __style.set_grid_template_columns(Some("auto".to_string()));
+        __style.set_gap(0.0);
+        __style
     };
-    grid.custom_properties = Some(CustomProperties::from_iter([(
+    grid.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-width-keyword".to_string(),
         "max-content".to_string(),
-    )]));
+    )])));
     grid.grid_ng_mut().grid_template_rows = Some("40px 40px".to_string());
     let item = |size: f32| {
         let style = font(size);
@@ -14612,46 +15040,49 @@ fn mixed_column_baseline_synthesizes_under_left_with_text() {
     use w3cos_std::style::{AlignItems, CustomProperties, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
     let ahem = |size: f32, mode: WritingMode, pad_l: f32, pad_r: f32| {
-        let font = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            ..block()
+        let font = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style
         };
-        let wrap = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            padding: Edges {
+        let wrap = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(pad_r),
                 bottom: Spacing::Px(0.0),
                 left: Spacing::Px(pad_l),
-            },
-            ..block()
+            };
+            __style
         };
         node(
             wrap,
             vec![node(font.clone(), vec![Component::text("X", font)])],
         )
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        height: Dimension::Px(80.0),
-        justify_items: AlignItems::Baseline,
-        align_items: AlignItems::FlexStart,
-        grid_template_columns: Some("auto".to_string()),
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.height = Dimension::Px(80.0);
+        __style.set_justify_items(AlignItems::Baseline);
+        __style.set_align_items(AlignItems::FlexStart);
+        __style.set_grid_template_columns(Some("auto".to_string()));
+        __style.set_gap(0.0);
+        __style
     };
-    grid.custom_properties = Some(CustomProperties::from_iter([(
+    grid.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-width-keyword".to_string(),
         "max-content".to_string(),
-    )]));
+    )])));
     grid.grid_ng_mut().grid_template_rows = Some("40px 40px".to_string());
     let root = node(
         block(),
@@ -14681,46 +15112,49 @@ fn vertical_rl_column_baseline_does_not_share_with_horizontal_items() {
     use w3cos_std::style::{AlignItems, CustomProperties, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
     let ahem = |size: f32, mode: WritingMode, pad_r: f32| {
-        let font = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            ..block()
+        let font = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style
         };
-        let wrap = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            padding: Edges {
+        let wrap = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(pad_r),
                 bottom: Spacing::Px(0.0),
                 left: Spacing::Px(0.0),
-            },
-            ..block()
+            };
+            __style
         };
         node(
             wrap,
             vec![node(font.clone(), vec![Component::text("X", font)])],
         )
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        height: Dimension::Px(120.0),
-        justify_items: AlignItems::Baseline,
-        align_items: AlignItems::FlexStart,
-        grid_template_columns: Some("auto".to_string()),
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.height = Dimension::Px(120.0);
+        __style.set_justify_items(AlignItems::Baseline);
+        __style.set_align_items(AlignItems::FlexStart);
+        __style.set_grid_template_columns(Some("auto".to_string()));
+        __style.set_gap(0.0);
+        __style
     };
-    grid.custom_properties = Some(CustomProperties::from_iter([(
+    grid.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-width-keyword".to_string(),
         "max-content".to_string(),
-    )]));
+    )])));
     grid.grid_ng_mut().grid_template_rows = Some("40px 40px 40px".to_string());
     let root = node(
         block(),
@@ -14765,12 +15199,13 @@ fn typographic_column_baseline_uses_resolved_face_metrics() {
             },
         )
         .expect("register NotoSerif");
-    let font_style = || Style {
-        font_family: Some(FAMILY.into()),
-        font_size: 40.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font_style = || {
+        let mut __style = block();
+        __style.font_family = Some(FAMILY.into());
+        __style.font_size = 40.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let metrics =
         crate::render_skia::resolved_font_geometry(&font_style()).expect("NotoSerif metrics");
@@ -14782,44 +15217,47 @@ fn typographic_column_baseline_uses_resolved_face_metrics() {
         metrics.descent
     );
     let item = |mode: WritingMode, pad_l: f32, content_w: f32| {
-        let font = Style {
-            writing_mode: mode,
-            ..font_style()
+        let font = {
+            let mut __style = font_style();
+            __style.set_writing_mode(mode);
+            __style
         };
-        let wrap = Style {
-            font_family: Some(FAMILY.into()),
-            font_size: 40.0,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            width: Dimension::Px(content_w),
-            height: Dimension::Px(40.0),
-            padding: Edges {
+        let wrap = {
+            let mut __style = block();
+            __style.font_family = Some(FAMILY.into());
+            __style.font_size = 40.0;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style.width = Dimension::Px(content_w);
+            __style.height = Dimension::Px(40.0);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(0.0),
                 bottom: Spacing::Px(0.0),
                 left: Spacing::Px(pad_l),
-            },
-            ..block()
+            };
+            __style
         };
         node(
             wrap,
             vec![node(font.clone(), vec![Component::text("X", font)])],
         )
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        height: Dimension::Px(100.0),
-        justify_items: AlignItems::Baseline,
-        align_items: AlignItems::FlexStart,
-        grid_template_columns: Some("auto".to_string()),
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.height = Dimension::Px(100.0);
+        __style.set_justify_items(AlignItems::Baseline);
+        __style.set_align_items(AlignItems::FlexStart);
+        __style.set_grid_template_columns(Some("auto".to_string()));
+        __style.set_gap(0.0);
+        __style
     };
-    grid.custom_properties = Some(CustomProperties::from_iter([(
+    grid.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-width-keyword".to_string(),
         "max-content".to_string(),
-    )]));
+    )])));
     grid.grid_ng_mut().grid_template_rows = Some("50px 50px".to_string());
     let root = node(
         block(),
@@ -14857,39 +15295,42 @@ fn vertical_container_typographic_row_baseline_groups() {
     use w3cos_std::style::{AlignItems, Float, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
     let item = |size: f32, pad_l: f32| {
-        let font = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: WritingMode::VerticalLr,
-            ..block()
+        let font = {
+            let mut __style = block();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(WritingMode::VerticalLr);
+            __style
         };
-        let wrap = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: WritingMode::VerticalLr,
-            padding: Edges {
+        let wrap = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(WritingMode::VerticalLr);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(0.0),
                 bottom: Spacing::Px(0.0),
                 left: Spacing::Px(pad_l),
-            },
-            ..block()
+            };
+            __style
         };
         node(wrap, vec![Component::text("É", font)])
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        float: Float::Left,
-        writing_mode: WritingMode::VerticalLr,
-        align_items: AlignItems::Baseline,
-        justify_items: AlignItems::Baseline,
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.float = Float::Left;
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style.set_align_items(AlignItems::Baseline);
+        __style.set_justify_items(AlignItems::Baseline);
+        __style.set_gap(0.0);
+        __style
     };
     grid.grid_ng_mut().grid_auto_flow = Some("column".to_string());
     let root = node(
@@ -14930,39 +15371,42 @@ fn vertical_container_orthogonal_items_stay_start_aligned() {
     use w3cos_std::style::{AlignItems, Float, WritingMode};
     let _ahem = super::inline_tests::AhemGuard::new();
     let item = |size: f32, mode: WritingMode, pad_l: f32| {
-        let font = Style {
-            display: Display::Inline,
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            ..block()
+        let font = {
+            let mut __style = block();
+            __style.display = Display::Inline;
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style
         };
-        let wrap = Style {
-            font_family: Some("Ahem".into()),
-            font_size: size,
-            line_height: 1.0,
-            line_height_is_normal: false,
-            writing_mode: mode,
-            padding: Edges {
+        let wrap = {
+            let mut __style = block();
+            __style.font_family = Some("Ahem".into());
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style.set_line_height_is_normal(false);
+            __style.set_writing_mode(mode);
+            __style.padding = Edges {
                 top: Spacing::Px(0.0),
                 right: Spacing::Px(0.0),
                 bottom: Spacing::Px(0.0),
                 left: Spacing::Px(pad_l),
-            },
-            ..block()
+            };
+            __style
         };
         node(wrap, vec![Component::text("É", font)])
     };
-    let mut grid = Style {
-        display: Display::Grid,
-        float: Float::Left,
-        writing_mode: WritingMode::VerticalLr,
-        align_items: AlignItems::Baseline,
-        justify_items: AlignItems::Baseline,
-        gap: 0.0,
-        ..block()
+    let mut grid = {
+        let mut __style = block();
+        __style.display = Display::Grid;
+        __style.float = Float::Left;
+        __style.set_writing_mode(WritingMode::VerticalLr);
+        __style.set_align_items(AlignItems::Baseline);
+        __style.set_justify_items(AlignItems::Baseline);
+        __style.set_gap(0.0);
+        __style
     };
     grid.grid_ng_mut().grid_auto_flow = Some("column".to_string());
     let root = node(
@@ -15032,28 +15476,30 @@ fn inline_level_abspos_static_position_matches_chrome() {
         };
         let float = |side: Float| {
             node(
-                Style {
-                    float: side,
-                    width: Dimension::Px(50.0),
-                    height: Dimension::Px(50.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.float = side;
+                    __style.width = Dimension::Px(50.0);
+                    __style.height = Dimension::Px(50.0);
+                    __style
                 },
                 vec![],
             )
         };
         let inflow = || node(sized(50.0), vec![]);
         let abs = node(
-            Style {
-                display: Display::Inline,
-                position: Position::Absolute,
-                top: if name == "inset-top" {
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.position = Position::Absolute;
+                __style.set_top(if name == "inset-top" {
                     Dimension::Px(10.0)
                 } else {
                     Dimension::Auto
-                },
-                width: Dimension::Px(50.0),
-                height: Dimension::Px(50.0),
-                ..Style::default()
+                });
+                __style.width = Dimension::Px(50.0);
+                __style.height = Dimension::Px(50.0);
+                __style
             },
             vec![],
         );
@@ -15069,18 +15515,19 @@ fn inline_level_abspos_static_position_matches_chrome() {
         };
         let padded = name == "padding";
         let container = node(
-            Style {
-                width: Dimension::Px(if padded { 80.0 } else { 100.0 }),
-                height: Dimension::Px(100.0),
-                padding: if padded {
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(if padded { 80.0 } else { 100.0 });
+                __style.height = Dimension::Px(100.0);
+                __style.padding = if padded {
                     margins(0.0, 10.0, 0.0, 10.0)
                 } else {
                     Edges::default()
-                },
-                position: Position::Relative,
-                text_align: align,
-                direction: dir,
-                ..block()
+                };
+                __style.position = Position::Relative;
+                __style.set_text_align(align);
+                __style.set_direction(dir);
+                __style
             },
             kids,
         );
@@ -15130,25 +15577,28 @@ fn tab_size_length_matches_chrome() {
             "inherited-length" => ("25", 1, true),
             other => panic!("unmapped case {other}"),
         };
-        let leaf = Style {
-            display: Display::Inline,
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            custom_properties: marker(size),
-            ..Style::default()
+        let leaf = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.set_custom_properties(marker(size));
+            __style
         };
         let text = Component::text("\t".repeat(tabs), leaf.clone());
-        let container = Style {
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            custom_properties: marker(size),
-            ..block()
+        let container = {
+            let mut __style = block();
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.set_custom_properties(marker(size));
+            __style
         };
         if inline_block {
             let span = node(
-                Style {
-                    display: Display::InlineBlock,
-                    width: Dimension::Px(20.0),
-                    height: Dimension::Px(20.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.width = Dimension::Px(20.0);
+                    __style.height = Dimension::Px(20.0);
+                    __style
                 },
                 vec![],
             );
@@ -15161,11 +15611,12 @@ fn tab_size_length_matches_chrome() {
                 "{name}: {actual:?}"
             );
         } else {
-            let pre = Style {
-                position: Position::Absolute,
-                left: Dimension::Px(0.0),
-                top: Dimension::Px(0.0),
-                ..container
+            let pre = {
+                let mut __style = container;
+                __style.position = Position::Absolute;
+                __style.set_left(Dimension::Px(0.0));
+                __style.set_top(Dimension::Px(0.0));
+                __style
             };
             let root = node(block(), vec![node(pre, vec![text])]);
             let out = ng_rects(&root);
@@ -15195,24 +15646,27 @@ fn tab_after_content_matches_chrome() {
     for case in golden["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let width: f32 = name.trim_start_matches("after-").parse().unwrap();
-        let leaf = Style {
-            display: Display::Inline,
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            custom_properties: marker.clone(),
-            ..Style::default()
+        let leaf = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.set_custom_properties(marker.clone());
+            __style
         };
-        let container = Style {
-            white_space: w3cos_std::style::WhiteSpace::Pre,
-            custom_properties: marker.clone(),
-            ..block()
+        let container = {
+            let mut __style = block();
+            __style.set_white_space(w3cos_std::style::WhiteSpace::Pre);
+            __style.set_custom_properties(marker.clone());
+            __style
         };
         let span = |w: f32| {
             node(
-                Style {
-                    display: Display::InlineBlock,
-                    width: Dimension::Px(w),
-                    height: Dimension::Px(10.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = Display::InlineBlock;
+                    __style.width = Dimension::Px(w);
+                    __style.height = Dimension::Px(10.0);
+                    __style
                 },
                 vec![],
             )
@@ -15243,22 +15697,25 @@ fn tab_after_content_matches_chrome() {
 #[test]
 fn block_text_leaf_with_border_and_padding() {
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let bordered = Style {
-        border_width: 5.0,
-        width: Dimension::Px(200.0),
-        ..font.clone()
+    let bordered = {
+        let mut __style = font.clone();
+        __style.set_border_width(5.0);
+        __style.width = Dimension::Px(200.0);
+        __style
     };
-    let padded = Style {
-        padding: margins(3.0, 7.0, 4.0, 9.0),
-        width: Dimension::Px(100.0),
-        ..font
+    let padded = {
+        let mut __style = font;
+        __style.padding = margins(3.0, 7.0, 4.0, 9.0);
+        __style.width = Dimension::Px(100.0);
+        __style
     };
     // 0 root, 1 bordered text, 2 padded text.
     let root = node(
@@ -15280,30 +15737,30 @@ fn inline_flex_column_gap_shrink_to_fit() {
     // in 10px/1 Ahem -> section (20,0,30,40), items (20,0,30,10) and
     // (20,30,30,10), line box height 40.
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let section = Style {
-        display: Display::InlineFlex,
-        flex_direction: FlexDirection::Column,
-        gap: 20.0,
-        ..font.clone()
+    let section = {
+        let mut __style = font.clone();
+        __style.display = Display::InlineFlex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.set_gap(20.0);
+        __style
     };
     // 0 root, 1 text, 2 section, 3 / 4 items.
     let root = node(
         font.clone(),
         vec![
-            Component::text(
-                "XX",
-                Style {
-                    display: Display::Inline,
-                    ..font.clone()
-                },
-            ),
+            Component::text("XX", {
+                let mut __style = font.clone();
+                __style.display = Display::Inline;
+                __style
+            }),
             node(
                 section,
                 vec![
@@ -15325,14 +15782,15 @@ fn line_break_anywhere_breaks_every_character() {
     // Chrome: <div style="width:40px;line-break:anywhere"> in 10px/1 Ahem:
     // "XXXXXXXXXX" -> (0,0,40,30); "XX XXX.XX" -> (0,30,40,30).
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 10.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        width: Dimension::Px(40.0),
-        line_break: w3cos_std::style::LineBreak::Anywhere,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 10.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style.width = Dimension::Px(40.0);
+        __style.set_line_break(w3cos_std::style::LineBreak::Anywhere);
+        __style
     };
     let root = node(
         block(),
@@ -15355,26 +15813,25 @@ fn line_break_anywhere_breaks_every_character() {
 fn keep_all_latin1_min_content_matches_chrome() {
     use w3cos_std::style::CustomProperties;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        word_break: w3cos_std::style::WordBreak::KeepAll,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_word_break(w3cos_std::style::WordBreak::KeepAll);
+        __style
     };
     let mut box_style = font.clone();
-    box_style.custom_properties = Some(CustomProperties::from_iter([(
+    box_style.set_custom_properties(Some(CustomProperties::from_iter([(
         "--w3cos-internal-width-keyword".to_string(),
         "min-content".to_string(),
-    )]));
-    let text = Component::text(
-        "XXXX",
-        Style {
-            display: Display::Inline,
-            ..font
-        },
-    );
+    )])));
+    let text = Component::text("XXXX", {
+        let mut __style = font;
+        __style.display = Display::Inline;
+        __style
+    });
     let root = node(block(), vec![node(box_style, vec![text])]);
     let flat = pre_flatten(&root);
     assert_eq!(block::unsupported_reasons(&flat), Vec::<String>::new());
@@ -15390,28 +15847,28 @@ fn keep_all_latin1_min_content_matches_chrome() {
 fn break_word_pre_wrap_float_min_content_matches_chrome() {
     use w3cos_std::style::{Float, WhiteSpace, WordBreak};
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = Style {
-        font_family: Some("Ahem".into()),
-        font_size: 50.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        ..block()
+    let font = {
+        let mut __style = block();
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 50.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let floated = Style {
-        float: Float::Left,
-        white_space: WhiteSpace::PreWrap,
-        word_break: WordBreak::BreakWord,
-        ..font.clone()
+    let floated = {
+        let mut __style = font.clone();
+        __style.float = Float::Left;
+        __style.set_white_space(WhiteSpace::PreWrap);
+        __style.set_word_break(WordBreak::BreakWord);
+        __style
     };
-    let text = Component::text(
-        "X   ",
-        Style {
-            display: Display::Inline,
-            white_space: WhiteSpace::PreWrap,
-            word_break: WordBreak::BreakWord,
-            ..font
-        },
-    );
+    let text = Component::text("X   ", {
+        let mut __style = font;
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::PreWrap);
+        __style.set_word_break(WordBreak::BreakWord);
+        __style
+    });
     let root = node(block(), vec![node(floated, vec![text])]);
     let flat = pre_flatten(&root);
     assert_eq!(block::unsupported_reasons(&flat), Vec::<String>::new());
@@ -15431,15 +15888,17 @@ fn break_word_pre_wrap_float_min_content_matches_chrome() {
 #[test]
 fn overflow_clear_alone_stays_on_ng() {
     use w3cos_std::style::{Clear, Overflow};
-    let scroller = Style {
-        overflow: Overflow::Hidden,
-        width: Dimension::Px(200.0),
-        ..block()
+    let scroller = {
+        let mut __style = block();
+        __style.set_overflow(Overflow::Hidden);
+        __style.width = Dimension::Px(200.0);
+        __style
     };
-    let cleared = Style {
-        clear: Clear::Both,
-        height: Dimension::Px(40.0),
-        ..block()
+    let cleared = {
+        let mut __style = block();
+        __style.clear = Clear::Both;
+        __style.height = Dimension::Px(40.0);
+        __style
     };
     let root = node(block(), vec![node(scroller, vec![node(cleared, vec![])])]);
     let flat = pre_flatten(&root);
@@ -15468,37 +15927,37 @@ fn inline_in_size_contained_block_ignores_width_height() {
     use w3cos_std::style::CustomProperties;
     let marker = || {
         node(
-            Style {
-                display: Display::Inline,
-                width: Dimension::Px(50.0),
-                height: Dimension::Px(50.0),
-                background: w3cos_std::Color {
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.width = Dimension::Px(50.0);
+                __style.height = Dimension::Px(50.0);
+                __style.background = w3cos_std::Color {
                     r: 0,
                     g: 0,
                     b: 255,
                     a: 255,
-                },
-                font_size: 16.0,
-                ..Style::default()
+                };
+                __style.font_size = 16.0;
+                __style
             },
-            vec![Component::text(
-                " ",
-                Style {
-                    display: Display::Inline,
-                    font_size: 16.0,
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text(" ", {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_size = 16.0;
+                __style
+            })],
         )
     };
-    let contained = Style {
-        display: Display::Block,
-        width: Dimension::Px(784.0),
-        custom_properties: Some(CustomProperties::from_iter([(
+    let contained = {
+        let mut __style = block();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(784.0);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-size-containment".to_string(),
             "1".to_string(),
-        )])),
-        ..block()
+        )])));
+        __style
     };
     let root = node(contained, vec![marker(), marker()]);
     let out = ng_rects(&root);
@@ -15527,37 +15986,38 @@ fn inline_flex_item_is_blockified_and_honors_width_height() {
         // A kept `display:inline` flex item holds width/height on the
         // principal; its text participates in the item after blockification
         // (no inner IFC row — that is for block-level principals).
-        let item_style = Style {
-            display: Display::Inline,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(100.0),
-            flex_shrink: 0.0,
-            ..Style::default()
+        let item_style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(100.0);
+            __style.set_flex_shrink(0.0);
+            __style
         };
         Component::row(
             item_style,
-            vec![Component::text(
-                label,
-                Style {
-                    display: Display::Inline,
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text(label, {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style
+            })],
         )
     };
     let root = node(
-        Style {
-            display: Display::Block,
-            width: Dimension::Px(300.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style
         },
         vec![node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                width: Dimension::Px(300.0),
-                height: Dimension::Px(100.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Row);
+                __style.width = Dimension::Px(300.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             },
             vec![item("1"), item("2"), item("3")],
         )],
@@ -15590,36 +16050,39 @@ fn inline_flex_item_is_blockified_and_honors_width_height() {
 fn in_flow_inline_width_is_ignored_and_text_still_joins() {
     use w3cos_std::style::CustomProperties;
     let _ahem = super::inline_tests::AhemGuard::new();
-    let font = || Style {
-        display: Display::Inline,
-        font_family: Some("Ahem".into()),
-        font_size: 16.0,
-        line_height: 16.0,
-        line_height_is_normal: false,
-        ..Style::default()
+    let font = || {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 16.0;
+        __style.line_height = 16.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
-    let ifc = Style {
-        display: Display::Block,
-        font_family: Some("Ahem".into()),
-        font_size: 16.0,
-        line_height: 16.0,
-        line_height_is_normal: false,
-        custom_properties: Some(CustomProperties::from_iter([(
+    let ifc = {
+        let mut __style = block();
+        __style.display = Display::Block;
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 16.0;
+        __style.line_height = 16.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             super::inline::IFC_MARKER.to_string(),
             "1".to_string(),
-        )])),
-        ..block()
+        )])));
+        __style
     };
     for width in [Dimension::Px(80.0), Dimension::Em(5.0)] {
         let principal = Component::row(
-            Style {
-                display: Display::Inline,
-                width,
-                font_family: Some("Ahem".into()),
-                font_size: 16.0,
-                line_height: 16.0,
-                line_height_is_normal: false,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.width = width;
+                __style.font_family = Some("Ahem".into());
+                __style.font_size = 16.0;
+                __style.line_height = 16.0;
+                __style.set_line_height_is_normal(false);
+                __style
             },
             vec![Component::text("PA", font())],
         );
@@ -15739,14 +16202,15 @@ fn generated_in_flow_inline_width_joins_pa_and_ss() {
 fn empty_inline_block_baseline_is_bottom_margin_edge() {
     use w3cos_std::style::{AlignSelf, CustomProperties, Overflow};
     let valign = |keyword: &str, align_self: AlignSelf| {
-        let mut style = Style {
-            display: Display::InlineBlock,
-            overflow: Overflow::Visible,
-            align_self,
-            ..Style::default()
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::InlineBlock;
+            __style.set_overflow(Overflow::Visible);
+            __style.set_align_self(align_self);
+            __style
         };
         style
-            .custom_properties
+            .custom_properties_mut()
             .get_or_insert_with(Default::default)
             .insert(
                 super::inline::VALIGN_MARKER.to_string(),
@@ -15755,17 +16219,18 @@ fn empty_inline_block_baseline_is_bottom_margin_edge() {
         style
     };
     let ifc = |children: Vec<Component>| {
-        let mut style = Style {
-            display: Display::Block,
-            font_size: 0.0,
-            line_height: 0.0,
-            line_height_is_normal: false,
-            ..block()
+        let mut style = {
+            let mut __style = block();
+            __style.display = Display::Block;
+            __style.font_size = 0.0;
+            __style.line_height = 0.0;
+            __style.set_line_height_is_normal(false);
+            __style
         };
-        style.custom_properties = Some(CustomProperties::from_iter([(
+        style.set_custom_properties(Some(CustomProperties::from_iter([(
             super::inline::IFC_MARKER.to_string(),
             "1".to_string(),
-        )]));
+        )])));
         node(style, children)
     };
     let empty_ib = |w: f32, h: f32, keyword: &str, align_self: AlignSelf| {
@@ -15810,20 +16275,23 @@ fn empty_inline_block_baseline_is_bottom_margin_edge() {
 #[test]
 fn flex_item_overflow_auto_stays_on_ng() {
     use w3cos_std::style::{Float, Overflow, Spacing};
-    let flex = Style {
-        display: Display::Flex,
-        flex_direction: w3cos_std::style::FlexDirection::Column,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(50.0),
-        ..Style::default()
+    let flex = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(w3cos_std::style::FlexDirection::Column);
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(50.0);
+        __style
     };
-    let item = Style {
-        overflow: Overflow::Auto,
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.set_overflow(Overflow::Auto);
+        __style
     };
-    let child = Style {
-        height: Dimension::Px(80.0),
-        ..block()
+    let child = {
+        let mut __style = block();
+        __style.height = Dimension::Px(80.0);
+        __style
     };
     let root = node(
         block(),
@@ -15835,15 +16303,17 @@ fn flex_item_overflow_auto_stays_on_ng() {
     assert_eq!(rect(&out, 1), (0.0, 0.0, 100.0, 50.0));
     assert_eq!(rect(&out, 2), (0.0, 0.0, 100.0, 50.0));
 
-    let grid = Style {
-        display: Display::Grid,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(50.0),
-        ..Style::default()
+    let grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(50.0);
+        __style
     };
-    let g_item = Style {
-        overflow: Overflow::Auto,
-        ..block()
+    let g_item = {
+        let mut __style = block();
+        __style.set_overflow(Overflow::Auto);
+        __style
     };
     let g_root = node(block(), vec![node(grid, vec![node(g_item, vec![])])]);
     let g_flat = pre_flatten(&g_root);
@@ -15856,11 +16326,12 @@ fn flex_item_overflow_auto_stays_on_ng() {
         block::unsupported_reasons(&g_flat)
     );
 
-    let mut neg = Style {
-        overflow: Overflow::Hidden,
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(50.0),
-        ..block()
+    let mut neg = {
+        let mut __style = block();
+        __style.set_overflow(Overflow::Hidden);
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(50.0);
+        __style
     };
     neg.margin.left = Spacing::Px(-10.0);
     let neg_root = node(block(), vec![node(neg, vec![])]);
@@ -15875,20 +16346,23 @@ fn flex_item_overflow_auto_stays_on_ng() {
         block::unsupported_reasons(&neg_flat)
     );
 
-    let mixed = Style {
-        overflow: Overflow::Hidden,
-        width: Dimension::Px(200.0),
-        ..block()
+    let mixed = {
+        let mut __style = block();
+        __style.set_overflow(Overflow::Hidden);
+        __style.width = Dimension::Px(200.0);
+        __style
     };
-    let floated = Style {
-        float: Float::Left,
-        width: Dimension::Px(40.0),
-        height: Dimension::Px(20.0),
-        ..block()
+    let floated = {
+        let mut __style = block();
+        __style.float = Float::Left;
+        __style.width = Dimension::Px(40.0);
+        __style.height = Dimension::Px(20.0);
+        __style
     };
-    let inflow = Style {
-        height: Dimension::Px(20.0),
-        ..block()
+    let inflow = {
+        let mut __style = block();
+        __style.height = Dimension::Px(20.0);
+        __style
     };
     let mix_root = node(
         block(),
@@ -15916,26 +16390,29 @@ fn flex_item_overflow_auto_stays_on_ng() {
 #[test]
 fn subgrid_in_inline_grid_parent_matches_chrome() {
     use w3cos_std::style::CustomProperties;
-    let parent = Style {
-        display: Display::Flex,
-        gap: 25.0,
-        custom_properties: Some(CustomProperties::from_iter([(
+    let parent = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_gap(25.0);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-unrecognized-display".to_string(),
             "inline-grid".to_string(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
-    let subgrid = Style {
-        display: Display::Grid,
-        grid_template_columns: Some("subgrid".to_string()),
-        ..Style::default()
+    let subgrid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.set_grid_template_columns(Some("subgrid".to_string()));
+        __style
     };
     let item = || {
         node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(25.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(25.0);
+                __style
             },
             vec![],
         )
@@ -15972,22 +16449,25 @@ fn subgrid_in_inline_grid_parent_matches_chrome() {
 /// NG (`flex:column-percent` only fires for the item).
 #[test]
 fn column_flex_percent_descendant_of_definite_item_matches_chrome() {
-    let col = Style {
-        display: Display::Flex,
-        flex_direction: FlexDirection::Column,
-        width: Dimension::Px(100.0),
-        ..Style::default()
+    let col = {
+        let mut __style = Style::default();
+        __style.display = Display::Flex;
+        __style.set_flex_direction(FlexDirection::Column);
+        __style.width = Dimension::Px(100.0);
+        __style
     };
-    let item = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(50.0),
-        min_height: Dimension::Px(100.0),
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(50.0);
+        __style.set_min_height(Dimension::Px(100.0));
+        __style
     };
-    let pct = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Percent(100.0),
-        ..block()
+    let pct = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Percent(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -16013,24 +16493,27 @@ fn column_flex_percent_descendant_of_definite_item_matches_chrome() {
 #[test]
 fn min_content_grid_with_column_subgrid_matches_chrome() {
     use w3cos_std::style::CustomProperties;
-    let parent = Style {
-        display: Display::Grid,
-        height: Dimension::Px(100.0),
-        custom_properties: Some(CustomProperties::from_iter([(
+    let parent = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.height = Dimension::Px(100.0);
+        __style.set_custom_properties(Some(CustomProperties::from_iter([(
             "--w3cos-internal-width-keyword".to_string(),
             "min-content".to_string(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
-    let subgrid = Style {
-        display: Display::Grid,
-        grid_template_columns: Some("subgrid".to_string()),
-        ..Style::default()
+    let subgrid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.set_grid_template_columns(Some("subgrid".to_string()));
+        __style
     };
-    let item = Style {
-        width: Dimension::Px(100.0),
-        height: Dimension::Px(100.0),
-        ..block()
+    let item = {
+        let mut __style = block();
+        __style.width = Dimension::Px(100.0);
+        __style.height = Dimension::Px(100.0);
+        __style
     };
     let root = node(
         block(),
@@ -16074,36 +16557,40 @@ fn max_content_subgrid_under_min_content_grid_matches_chrome() {
             word.to_string(),
         )])
     };
-    let parent = Style {
-        display: Display::Grid,
-        custom_properties: Some(kw("min-content")),
-        ..Style::default()
+    let parent = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.set_custom_properties(Some(kw("min-content")));
+        __style
     };
-    let mut subgrid = Style {
-        display: Display::Grid,
-        max_width: Dimension::Px(100.0),
-        custom_properties: Some(kw("max-content")),
-        ..Style::default()
+    let mut subgrid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.set_max_width(Dimension::Px(100.0));
+        __style.set_custom_properties(Some(kw("max-content")));
+        __style
     };
     subgrid.grid_ng_mut().grid_template_rows = Some("subgrid".to_string());
     let item = || {
         node(
-            Style {
-                display: Display::InlineBlock,
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(50.0),
-                font_size: 0.0,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::InlineBlock;
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(50.0);
+                __style.font_size = 0.0;
+                __style
             },
             vec![],
         )
     };
-    let wrap = Style {
-        display: Display::Block,
-        font_size: 0.0,
-        line_height: 0.0,
-        line_height_is_normal: false,
-        ..Style::default()
+    let wrap = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.font_size = 0.0;
+        __style.line_height = 0.0;
+        __style.set_line_height_is_normal(false);
+        __style
     };
     let root = node(
         block(),
@@ -16315,48 +16802,44 @@ fn min_content_replaced_columns_match_chrome() {
         ),
     ]);
     let image = |width: Dimension, height: Dimension| {
-        Component::image(
-            src,
-            Style {
-                display: Display::Inline,
-                width,
-                height,
-                custom_properties: Some(ratio.clone()),
-                ..Style::default()
-            },
-        )
+        Component::image(src, {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.width = width;
+            __style.height = height;
+            __style.set_custom_properties(Some(ratio.clone()));
+            __style
+        })
     };
     let sibling = node(
-        Style {
-            width: Dimension::Px(60.0),
-            height: Dimension::Px(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(60.0);
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![],
     );
     let grid = |columns: &str, image: Component, extra: Vec<Component>| {
         let mut children = Vec::new();
-        children.push(Component::text(
-            "\n  ",
-            Style {
-                display: Display::Inline,
-                ..block()
-            },
-        ));
+        children.push(Component::text("\n  ", {
+            let mut __style = block();
+            __style.display = Display::Inline;
+            __style
+        }));
         children.push(image);
-        children.push(Component::text(
-            "\n  ",
-            Style {
-                display: Display::Inline,
-                ..block()
-            },
-        ));
+        children.push(Component::text("\n  ", {
+            let mut __style = block();
+            __style.display = Display::Inline;
+            __style
+        }));
         children.extend(extra);
         node(
-            Style {
-                display: Display::Grid,
-                grid_template_columns: Some(columns.to_string()),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Grid;
+                __style.set_grid_template_columns(Some(columns.to_string()));
+                __style
             },
             children,
         )
@@ -16408,10 +16891,11 @@ fn min_content_replaced_columns_match_chrome() {
             "repeat(2, max-content)",
             image(Dimension::Auto, Dimension::Px(100.0)),
             vec![node(
-                Style {
-                    width: Dimension::Px(60.0),
-                    height: Dimension::Px(100.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(60.0);
+                    __style.height = Dimension::Px(100.0);
+                    __style
                 },
                 vec![],
             )],
@@ -16420,18 +16904,17 @@ fn min_content_replaced_columns_match_chrome() {
     );
     stays_on_ng(
         node(
-            Style {
-                display: Display::Grid,
-                grid_template_columns: Some("min-content".to_string()),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Grid;
+                __style.set_grid_template_columns(Some("min-content".to_string()));
+                __style
             },
-            vec![Component::text(
-                "x x x",
-                Style {
-                    display: Display::Inline,
-                    ..block()
-                },
-            )],
+            vec![Component::text("x x x", {
+                let mut __style = block();
+                __style.display = Display::Inline;
+                __style
+            })],
         ),
         "text min-content columns",
     );
@@ -16743,12 +17226,13 @@ fn overflow_column_scroll_geometry_is_published_at_flush() {
 
 fn column_flex(direction: FlexDirection, width: f32, children: Vec<Component>) -> Component {
     node(
-        Style {
-            display: Display::Flex,
-            flex_direction: direction,
-            align_items: w3cos_std::style::AlignItems::Baseline,
-            width: Dimension::Px(width),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(direction);
+            __style.set_align_items(w3cos_std::style::AlignItems::Baseline);
+            __style.width = Dimension::Px(width);
+            __style
         },
         children,
     )
@@ -16756,33 +17240,33 @@ fn column_flex(direction: FlexDirection, width: f32, children: Vec<Component>) -
 
 fn fixed_box(width: f32, height: f32) -> Component {
     node(
-        Style {
-            width: Dimension::Px(width),
-            height: Dimension::Px(height),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(width);
+            __style.height = Dimension::Px(height);
+            __style
         },
         vec![],
     )
 }
 
 fn text_block(text: &str, size: f32) -> Component {
-    let style = Style {
-        display: Display::Block,
-        font_size: size,
-        line_height: 1.0,
-        ..Style::default()
+    let style = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.font_size = size;
+        __style.line_height = 1.0;
+        __style
     };
     node(
         style.clone(),
-        vec![Component::text(
-            text,
-            Style {
-                display: Display::Inline,
-                font_size: size,
-                line_height: 1.0,
-                ..style
-            },
-        )],
+        vec![Component::text(text, {
+            let mut __style = style;
+            __style.display = Display::Inline;
+            __style.font_size = size;
+            __style.line_height = 1.0;
+            __style
+        })],
     )
 }
 
@@ -16813,10 +17297,11 @@ fn column_flex_baseline_is_flex_start_and_exports_border_edges() {
 
     // `flexbox-align-self-vert-002-ref.xhtml` places `.baseline` with
     // `float: left`. A 4px cross-start margin shifts the border box.
-    let mut inset = Style {
-        width: Dimension::Px(40.0),
-        height: Dimension::Px(10.0),
-        ..block()
+    let mut inset = {
+        let mut __style = block();
+        __style.width = Dimension::Px(40.0);
+        __style.height = Dimension::Px(10.0);
+        __style
     };
     inset.margin.left = px(4.0);
     let margined = column_flex(FlexDirection::Column, 100.0, vec![node(inset, vec![])]);
@@ -16882,30 +17367,33 @@ fn column_flex_baseline_exports_the_item_text_baseline() {
 #[test]
 fn column_flex_align_self_baseline_matches_flex_start() {
     let baseline = node(
-        Style {
-            display: Display::Block,
-            align_self: w3cos_std::style::AlignSelf::Baseline,
-            width: Dimension::Px(50.0),
-            height: Dimension::Px(10.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.set_align_self(w3cos_std::style::AlignSelf::Baseline);
+            __style.width = Dimension::Px(50.0);
+            __style.height = Dimension::Px(10.0);
+            __style
         },
         vec![],
     );
     let stretched = node(
-        Style {
-            display: Display::Block,
-            height: Dimension::Px(20.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.height = Dimension::Px(20.0);
+            __style
         },
         vec![],
     );
     let root = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            align_items: w3cos_std::style::AlignItems::Stretch,
-            width: Dimension::Px(200.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Column);
+            __style.set_align_items(w3cos_std::style::AlignItems::Stretch);
+            __style.width = Dimension::Px(200.0);
+            __style
         },
         vec![baseline, stretched],
     );
@@ -16914,29 +17402,32 @@ fn column_flex_align_self_baseline_matches_flex_start() {
     assert_eq!(rect(&out, 2), (0.0, 10.0, 200.0, 20.0));
 
     let wrapped = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            flex_wrap: w3cos_std::style::FlexWrap::Wrap,
-            width: Dimension::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Column);
+            __style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
+            __style.width = Dimension::Px(100.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    align_self: w3cos_std::style::AlignSelf::Baseline,
-                    width: Dimension::Px(100.0),
-                    height: Dimension::Px(50.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.set_align_self(w3cos_std::style::AlignSelf::Baseline);
+                    __style.width = Dimension::Px(100.0);
+                    __style.height = Dimension::Px(50.0);
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    align_self: w3cos_std::style::AlignSelf::Baseline,
-                    width: Dimension::Px(100.0),
-                    height: Dimension::Px(50.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.set_align_self(w3cos_std::style::AlignSelf::Baseline);
+                    __style.width = Dimension::Px(100.0);
+                    __style.height = Dimension::Px(50.0);
+                    __style
                 },
                 vec![],
             ),
@@ -16962,14 +17453,15 @@ fn column_flex_unhandled_baseline_stays_on_legacy() {
     };
     still(
         node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                flex_wrap: w3cos_std::style::FlexWrap::Wrap,
-                align_items: w3cos_std::style::AlignItems::Baseline,
-                width: Dimension::Px(200.0),
-                height: Dimension::Px(80.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Column);
+                __style.set_flex_wrap(w3cos_std::style::FlexWrap::Wrap);
+                __style.set_align_items(w3cos_std::style::AlignItems::Baseline);
+                __style.width = Dimension::Px(200.0);
+                __style.height = Dimension::Px(80.0);
+                __style
             },
             vec![fixed_box(40.0, 10.0), fixed_box(40.0, 10.0)],
         ),
@@ -16983,13 +17475,14 @@ fn column_flex_unhandled_baseline_stays_on_legacy() {
     // is dropped.
     still(
         node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Column,
-                align_items: w3cos_std::style::AlignItems::Baseline,
-                direction: w3cos_std::style::TextDirection::Rtl,
-                width: Dimension::Px(200.0),
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Column);
+                __style.set_align_items(w3cos_std::style::AlignItems::Baseline);
+                __style.set_direction(w3cos_std::style::TextDirection::Rtl);
+                __style.width = Dimension::Px(200.0);
+                __style
             },
             vec![fixed_box(40.0, 10.0)],
         ),
@@ -17009,29 +17502,31 @@ fn wrapped_row_align_content_matches_legacy() {
     use w3cos_std::style::{AlignContent, AlignItems, FlexWrap};
     let item = || {
         node(
-            Style {
-                width: Dimension::Px(40.0),
-                height: Dimension::Px(20.0),
-                flex_grow: 0.0,
-                flex_shrink: 0.0,
-                flex_basis: Dimension::Px(40.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(40.0);
+                __style.height = Dimension::Px(20.0);
+                __style.set_flex_grow(0.0);
+                __style.set_flex_shrink(0.0);
+                __style.set_flex_basis(Dimension::Px(40.0));
+                __style
             },
             vec![],
         )
     };
     let case = |align: AlignContent, gap: f32| {
         node(
-            Style {
-                display: Display::Flex,
-                flex_direction: FlexDirection::Row,
-                flex_wrap: FlexWrap::Wrap,
-                align_content: align,
-                align_items: AlignItems::FlexStart,
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                gap,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_flex_direction(FlexDirection::Row);
+                __style.set_flex_wrap(FlexWrap::Wrap);
+                __style.set_align_content(align);
+                __style.set_align_items(AlignItems::FlexStart);
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style.set_gap(gap);
+                __style
             },
             vec![item(), item(), item()],
         )
@@ -17050,36 +17545,39 @@ fn wrapped_row_align_content_matches_legacy() {
     // Column wrap: cross axis is horizontal. Two 30×40 items in a 120×50
     // box wrap into two columns. flex-end packs them at x=60 and x=90.
     let column = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Column,
-            flex_wrap: FlexWrap::Wrap,
-            align_content: AlignContent::FlexEnd,
-            align_items: AlignItems::FlexStart,
-            width: Dimension::Px(120.0),
-            height: Dimension::Px(50.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Column);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.set_align_content(AlignContent::FlexEnd);
+            __style.set_align_items(AlignItems::FlexStart);
+            __style.width = Dimension::Px(120.0);
+            __style.height = Dimension::Px(50.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    width: Dimension::Px(30.0),
-                    height: Dimension::Px(40.0),
-                    flex_grow: 0.0,
-                    flex_shrink: 0.0,
-                    flex_basis: Dimension::Px(40.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(30.0);
+                    __style.height = Dimension::Px(40.0);
+                    __style.set_flex_grow(0.0);
+                    __style.set_flex_shrink(0.0);
+                    __style.set_flex_basis(Dimension::Px(40.0));
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    width: Dimension::Px(30.0),
-                    height: Dimension::Px(40.0),
-                    flex_grow: 0.0,
-                    flex_shrink: 0.0,
-                    flex_basis: Dimension::Px(40.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(30.0);
+                    __style.height = Dimension::Px(40.0);
+                    __style.set_flex_grow(0.0);
+                    __style.set_flex_shrink(0.0);
+                    __style.set_flex_basis(Dimension::Px(40.0));
+                    __style
                 },
                 vec![],
             ),
@@ -17107,27 +17605,29 @@ fn wrapped_row_align_content_matches_legacy() {
     // 0.1px is split across seven gaps.
     let thin = || {
         node(
-            Style {
-                width: Dimension::Px(10.0),
-                height: Dimension::Px(5.0),
-                flex_grow: 0.0,
-                flex_shrink: 0.0,
-                flex_basis: Dimension::Px(5.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(10.0);
+                __style.height = Dimension::Px(5.0);
+                __style.set_flex_grow(0.0);
+                __style.set_flex_shrink(0.0);
+                __style.set_flex_basis(Dimension::Px(5.0));
+                __style
             },
             vec![],
         )
     };
     let rounding = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_content: AlignContent::SpaceBetween,
-            align_items: AlignItems::FlexStart,
-            width: Dimension::Px(10.0),
-            height: Dimension::Px(40.1),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.set_align_content(AlignContent::SpaceBetween);
+            __style.set_align_items(AlignItems::FlexStart);
+            __style.width = Dimension::Px(10.0);
+            __style.height = Dimension::Px(40.1);
+            __style
         },
         vec![
             thin(),
@@ -17154,36 +17654,39 @@ fn wrapped_row_align_content_matches_legacy() {
     // flexbox-overflow-horiz-005.html: a 72px item wraps in a 70px row,
     // space-around, with the same positions legacy already passes.
     let overflow = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_content: AlignContent::SpaceAround,
-            align_items: AlignItems::FlexStart,
-            width: Dimension::Px(70.0),
-            height: Dimension::Px(70.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.set_align_content(AlignContent::SpaceAround);
+            __style.set_align_items(AlignItems::FlexStart);
+            __style.width = Dimension::Px(70.0);
+            __style.height = Dimension::Px(70.0);
+            __style
         },
         vec![
             node(
-                Style {
-                    width: Dimension::Px(72.0),
-                    height: Dimension::Px(20.0),
-                    flex_grow: 0.0,
-                    flex_shrink: 0.0,
-                    flex_basis: Dimension::Px(72.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(72.0);
+                    __style.height = Dimension::Px(20.0);
+                    __style.set_flex_grow(0.0);
+                    __style.set_flex_shrink(0.0);
+                    __style.set_flex_basis(Dimension::Px(72.0));
+                    __style
                 },
                 vec![],
             ),
             node(
-                Style {
-                    width: Dimension::Px(20.0),
-                    height: Dimension::Px(20.0),
-                    flex_grow: 0.0,
-                    flex_shrink: 0.0,
-                    flex_basis: Dimension::Px(20.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(20.0);
+                    __style.height = Dimension::Px(20.0);
+                    __style.set_flex_grow(0.0);
+                    __style.set_flex_shrink(0.0);
+                    __style.set_flex_basis(Dimension::Px(20.0));
+                    __style
                 },
                 vec![],
             ),
@@ -17196,26 +17699,28 @@ fn wrapped_row_align_content_matches_legacy() {
     // flexible-box-float.html: the item's float is reached after align-content,
     // so the page stays on legacy (`flex:float`) instead of moving.
     let floated = node(
-        Style {
-            width: Dimension::Px(40.0),
-            height: Dimension::Px(20.0),
-            flex_grow: 0.0,
-            flex_shrink: 0.0,
-            flex_basis: Dimension::Px(40.0),
-            float: w3cos_std::style::Float::Right,
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Px(40.0);
+            __style.height = Dimension::Px(20.0);
+            __style.set_flex_grow(0.0);
+            __style.set_flex_shrink(0.0);
+            __style.set_flex_basis(Dimension::Px(40.0));
+            __style.float = w3cos_std::style::Float::Right;
+            __style
         },
         vec![],
     );
     let floated_root = node(
-        Style {
-            display: Display::Flex,
-            flex_direction: FlexDirection::Row,
-            flex_wrap: FlexWrap::Wrap,
-            align_content: AlignContent::SpaceBetween,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(80.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_flex_direction(FlexDirection::Row);
+            __style.set_flex_wrap(FlexWrap::Wrap);
+            __style.set_align_content(AlignContent::SpaceBetween);
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(80.0);
+            __style
         },
         vec![floated],
     );
@@ -17229,12 +17734,13 @@ fn wrapped_row_align_content_matches_legacy() {
     );
 
     let nowrap = node(
-        Style {
-            display: Display::Flex,
-            align_content: AlignContent::Center,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(100.0),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Flex;
+            __style.set_align_content(AlignContent::Center);
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(100.0);
+            __style
         },
         vec![item()],
     );
@@ -17255,25 +17761,28 @@ fn wrapped_row_align_content_matches_legacy() {
 /// Percentage `min-height` stays on legacy.
 #[test]
 fn grid_percent_height_resolves_against_the_row_area() {
-    let mut grid = Style {
-        display: Display::Grid,
-        width: Dimension::Px(200.0),
-        height: Dimension::Px(200.0),
-        grid_template_columns: Some("100px".to_string()),
-        ..Style::default()
+    let mut grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(200.0);
+        __style.height = Dimension::Px(200.0);
+        __style.set_grid_template_columns(Some("100px".to_string()));
+        __style
     };
     grid.grid_ng_mut().grid_template_rows = Some("100px".to_string());
     let item = node(
-        Style {
-            width: Dimension::Percent(100.0),
-            height: Dimension::Percent(100.0),
-            ..block()
+        {
+            let mut __style = block();
+            __style.width = Dimension::Percent(100.0);
+            __style.height = Dimension::Percent(100.0);
+            __style
         },
         vec![node(
-            Style {
-                width: Dimension::Px(100.0),
-                height: Dimension::Px(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Px(100.0);
+                __style.height = Dimension::Px(100.0);
+                __style
             },
             vec![],
         )],
@@ -17288,27 +17797,30 @@ fn grid_percent_height_resolves_against_the_row_area() {
 
     // containing-block-002: the row is 50% of the 200px grid, then the
     // item is 100% of that row.
-    let mut percent_row = Style {
-        display: Display::Grid,
-        width: Dimension::Px(200.0),
-        height: Dimension::Px(200.0),
-        grid_template_columns: Some("50%".to_string()),
-        ..Style::default()
+    let mut percent_row = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(200.0);
+        __style.height = Dimension::Px(200.0);
+        __style.set_grid_template_columns(Some("50%".to_string()));
+        __style
     };
     percent_row.grid_ng_mut().grid_template_rows = Some("50%".to_string());
     let percent_root = node(
         percent_row,
         vec![node(
-            Style {
-                width: Dimension::Percent(100.0),
-                height: Dimension::Percent(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.width = Dimension::Percent(100.0);
+                __style.height = Dimension::Percent(100.0);
+                __style
             },
             vec![node(
-                Style {
-                    width: Dimension::Px(100.0),
-                    height: Dimension::Px(100.0),
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.width = Dimension::Px(100.0);
+                    __style.height = Dimension::Px(100.0);
+                    __style
                 },
                 vec![],
             )],
@@ -17320,20 +17832,22 @@ fn grid_percent_height_resolves_against_the_row_area() {
 
     // containing-block-003: two `1fr` rows in a 200px grid. The item's
     // percentage height is the first row, 100px.
-    let mut fr_grid = Style {
-        display: Display::Grid,
-        width: Dimension::Px(200.0),
-        height: Dimension::Px(200.0),
-        grid_template_columns: Some("1fr 1fr".to_string()),
-        ..Style::default()
+    let mut fr_grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(200.0);
+        __style.height = Dimension::Px(200.0);
+        __style.set_grid_template_columns(Some("1fr 1fr".to_string()));
+        __style
     };
     fr_grid.grid_ng_mut().grid_template_rows = Some("1fr 1fr".to_string());
     let fr = node(
         fr_grid,
         vec![node(
-            Style {
-                height: Dimension::Percent(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Percent(100.0);
+                __style
             },
             vec![],
         )],
@@ -17342,18 +17856,20 @@ fn grid_percent_height_resolves_against_the_row_area() {
     let ng = layout_tree(&fr, &flat, 800.0, 600.0).expect("fr percent height");
     assert_eq!(rect(&ng, 1), (0.0, 0.0, 100.0, 100.0));
 
-    let mut auto = Style {
-        display: Display::Grid,
-        width: Dimension::Px(50.0),
-        ..Style::default()
+    let mut auto = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(50.0);
+        __style
     };
-    auto.grid_template_columns = Some("50px".to_string());
+    auto.set_grid_template_columns(Some("50px".to_string()));
     let indefinite = node(
         auto,
         vec![node(
-            Style {
-                height: Dimension::Percent(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.height = Dimension::Percent(100.0);
+                __style
             },
             vec![],
         )],
@@ -17364,18 +17880,20 @@ fn grid_percent_height_resolves_against_the_row_area() {
     let ng = layout_tree(&indefinite, &flat, 800.0, 600.0).expect("auto row percent height");
     assert_eq!(rect(&ng, 1), (0.0, 0.0, 50.0, 0.0));
 
-    let mut min_grid = Style {
-        display: Display::Grid,
-        width: Dimension::Px(100.0),
-        ..Style::default()
+    let mut min_grid = {
+        let mut __style = Style::default();
+        __style.display = Display::Grid;
+        __style.width = Dimension::Px(100.0);
+        __style
     };
     min_grid.grid_ng_mut().grid_template_rows = Some("100px".to_string());
     let min_height = node(
         min_grid,
         vec![node(
-            Style {
-                min_height: Dimension::Percent(100.0),
-                ..block()
+            {
+                let mut __style = block();
+                __style.set_min_height(Dimension::Percent(100.0));
+                __style
             },
             vec![],
         )],
@@ -17408,6 +17926,49 @@ fn wide_space() -> ConstraintSpace {
         cyclic_percent_auto: false,
         line_clamp: None,
     }
+}
+
+#[test]
+fn fragment_text_inline_and_shared_compare_by_content() {
+    let short = FragmentText::from("word");
+    let edge = FragmentText::from("x".repeat(FRAGMENT_INLINE));
+    let long = FragmentText::from("y".repeat(FRAGMENT_INLINE + 1).as_str());
+    assert!(matches!(
+        short.0,
+        FragmentRepr::Inline(inline) if inline.len() == 4
+    ));
+    assert!(matches!(edge.0, FragmentRepr::Inline(_)));
+    assert!(matches!(long.0, FragmentRepr::Shared(_)));
+    assert_eq!(short.as_str(), "word");
+    assert_eq!(&*long, "y".repeat(FRAGMENT_INLINE + 1));
+    assert_eq!(short, "word");
+    assert_eq!(short.clone(), short);
+    assert_eq!(FragmentText::from(String::from("word")), short);
+    assert_eq!(format!("{short:?}"), "FragmentText(\"word\")");
+    assert_eq!(FragmentText::default().as_str(), "");
+    // Equality: shared copies by pointer, separate allocations by content.
+    assert_eq!(long.clone(), long);
+    assert_eq!(FragmentText::from("y".repeat(FRAGMENT_INLINE + 1)), long);
+    assert_ne!(FragmentText::from("z".repeat(FRAGMENT_INLINE + 1)), long);
+    assert_ne!(FragmentText::from("wore"), short);
+    assert_ne!(FragmentText::from("wor"), short);
+    assert_ne!(edge, long);
+    assert!(FragmentText::from(" word").starts_with_html_space());
+    assert!(FragmentText::from("\u{000c}x").starts_with_html_space());
+    assert!(!short.starts_with_html_space());
+    assert!(!FragmentText::default().starts_with_html_space());
+    assert!(!FragmentText::from("\u{00a0}word").starts_with_html_space());
+    assert!(
+        FragmentText::from(format!("\t{}", "z".repeat(FRAGMENT_INLINE))).starts_with_html_space()
+    );
+    // Multi-byte text is kept whole on both sides of the inline limit.
+    let wide = FragmentText::from("éé".repeat(3).as_str());
+    assert!(matches!(wide.0, FragmentRepr::Inline(_)));
+    assert_eq!(wide.as_str(), "éé".repeat(3));
+    let wider = FragmentText::from("éé".repeat(4).as_str());
+    assert!(matches!(wider.0, FragmentRepr::Shared(_)));
+    assert_eq!(wider.as_str(), "éé".repeat(4));
+    assert_eq!(std::mem::size_of::<FragmentText>(), 24);
 }
 
 /// Replaced elements whose CSS `aspect-ratio` replaces (or, for
@@ -17599,36 +18160,39 @@ fn top_layer_box_uses_the_icb_start_corner() {
         (WritingMode::SidewaysRl, TextDirection::Rtl, (700.0, 500.0)),
     ];
     for (writing_mode, direction, want) in cases {
-        let popover = Style {
-            position: Position::Fixed,
-            width: Dimension::Px(100.0),
-            height: Dimension::Px(100.0),
-            margin: Edges {
+        let popover = {
+            let mut __style = block();
+            __style.position = Position::Fixed;
+            __style.width = Dimension::Px(100.0);
+            __style.height = Dimension::Px(100.0);
+            __style.margin = Edges {
                 top: Spacing::Auto,
                 right: Spacing::Auto,
                 bottom: Spacing::Auto,
                 left: Spacing::Auto,
-            },
-            writing_mode,
-            direction,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+            };
+            __style.set_writing_mode(writing_mode);
+            __style.set_direction(direction);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-top-layer".to_string(),
                 "1".to_string(),
-            )])),
-            ..block()
+            )])));
+            __style
         };
-        let root_style = Style {
-            writing_mode,
-            direction,
-            ..block()
+        let root_style = {
+            let mut __style = block();
+            __style.set_writing_mode(writing_mode);
+            __style.set_direction(direction);
+            __style
         };
         let root = node(
             root_style.clone(),
             vec![node(
-                Style {
-                    writing_mode,
-                    direction,
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.set_writing_mode(writing_mode);
+                    __style.set_direction(direction);
+                    __style
                 },
                 vec![node(sized(100.0), vec![]), node(popover, vec![])],
             )],
@@ -17672,9 +18236,10 @@ fn nested_flex_layout_work_grows_linearly_with_depth() {
 fn nested_flex_work() {
     fn nested(depth: usize) -> Component {
         let mut inner = node(
-            Style {
-                width: Dimension::Px(10.0),
-                ..sized(10.0)
+            {
+                let mut __style = sized(10.0);
+                __style.width = Dimension::Px(10.0);
+                __style
             },
             vec![],
         );
@@ -17685,10 +18250,11 @@ fn nested_flex_work() {
                 FlexDirection::Column
             };
             inner = node(
-                Style {
-                    display: Display::Flex,
-                    flex_direction: direction,
-                    ..block()
+                {
+                    let mut __style = block();
+                    __style.display = Display::Flex;
+                    __style.set_flex_direction(direction);
+                    __style
                 },
                 vec![inner, node(sized(5.0), vec![])],
             );
@@ -17696,6 +18262,7 @@ fn nested_flex_work() {
         node(block(), vec![inner])
     }
     let runs = |depth: usize| {
+        cache::clear_retained();
         let root = nested(depth);
         let flat = pre_flatten(&root);
         cache::COMPUTES.with(|n| n.set(0));
@@ -17725,4 +18292,231 @@ fn nested_flex_work() {
         elapsed < std::time::Duration::from_secs(5),
         "depth 48 took {elapsed:?}"
     );
+}
+
+/// A sole printable-ASCII text leaf's inline min/max-content sizes are
+/// measured as text (`text_min_max`) instead of by two line layouts, and
+/// agree with the text measure bit for bit. Tabs keep the line layouts.
+#[test]
+fn sole_ascii_text_inline_min_max_matches_text_measure() {
+    for content in ["Item 12", "alpha beta gamma", "one", "  padded  words "] {
+        let root = node(
+            block(),
+            vec![Component::text(
+                content,
+                Style {
+                    display: Display::Inline,
+                    ..Style::default()
+                },
+            )],
+        );
+        let flat = pre_flatten(&root);
+        let sizes = inline::inline_min_max(&flat, 0, &wide_space()).expect("inline min/max");
+        let leaf = flat
+            .iter()
+            .position(|n| matches!(n.kind, w3cos_std::ComponentKind::Text { .. }))
+            .expect("text leaf");
+        let text = inline::text_min_max(content, flat[leaf].style);
+        assert_eq!(
+            sizes.min.map(f32::to_bits),
+            text.min.map(f32::to_bits),
+            "{content:?}"
+        );
+        assert_eq!(sizes.max.to_bits(), text.max.to_bits(), "{content:?}");
+        assert!(sizes.min.is_some(), "{content:?} {sizes:?}");
+    }
+}
+
+fn md_text(document: &mut w3cos_dom::Document, parent: w3cos_dom::Element, s: &str) {
+    let node = document.create_text_node(s);
+    parent.append_child(document, node);
+}
+
+fn md_marker<'a>(flat: &'a [crate::layout::FlatNodeInfo<'a>], kind: &str) -> usize {
+    flat.iter()
+        .position(|node| {
+            node.style
+                .custom_properties()
+                .as_ref()
+                .and_then(|p| p.get("--w3cos-internal-outside-list-marker"))
+                == Some(kind)
+        })
+        .unwrap_or_else(|| panic!("missing outside list marker {kind}"))
+}
+
+/// Multi-word `<code>` with a background is split into fragments that carry
+/// `--w3cos-internal-inline-background-group`. That marker is paint-only:
+/// LayoutNG keeps the tree and matches legacy geometry.
+#[test]
+fn inline_background_group_code_stays_on_layout_ng() {
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    w3cos_dom::stylesheet::register_rule("code", &[("background", "#eee")]);
+    w3cos_dom::stylesheet::register_rule("p", &[("margin", "4px 0")]);
+    let mut document = w3cos_dom::Document::new();
+    let p = document.create_element("p");
+    md_text(&mut document, p, "hello ");
+    let code = document.create_element("code");
+    md_text(&mut document, code, "inline code here");
+    p.append_child(&mut document, code);
+    md_text(&mut document, p, " world");
+    document.body().append_child(&mut document, p);
+    let tree = document.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let flat = pre_flatten(&tree);
+    let grouped: Vec<_> = flat
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| {
+            node.style
+                .custom_properties()
+                .as_ref()
+                .is_some_and(|props| props.contains_key("--w3cos-internal-inline-background-group"))
+        })
+        .collect();
+    assert!(
+        grouped.len() >= 2,
+        "expected split inline background fragments, got {}",
+        grouped.len()
+    );
+    for (_, node) in &grouped {
+        assert_eq!(
+            node.style.background,
+            w3cos_std::Color::rgb(0xee, 0xee, 0xee),
+            "grouped fragment keeps the authored code background"
+        );
+    }
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "inline background group must stay on LayoutNG"
+    );
+    let ng = layout_tree(&tree, &flat, 800.0, 600.0).expect("ng layout");
+    let legacy = crate::layout::legacy_layout_rects(&tree, 800.0, 600.0).expect("legacy layout");
+    assert_eq!(
+        verify(&flat, &legacy, &ng),
+        0,
+        "legacy {legacy:#?}\nng {ng:#?}"
+    );
+}
+
+/// `<ol>` outside decimal `::marker` is `display:inline; position:absolute;
+/// white-space:pre` inside a normal `<li>` IFC. LayoutNG accepts that
+/// marker, keeps it out of the inline items, and `list_marker::project`
+/// places it on the first line.
+#[test]
+fn ol_outside_decimal_marker_stays_on_layout_ng() {
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    let mut document = w3cos_dom::Document::new();
+    let ol = document.create_element("ol");
+    for label in ["decimal item", "second item"] {
+        let li = document.create_element("li");
+        md_text(&mut document, li, label);
+        ol.append_child(&mut document, li);
+    }
+    document.body().append_child(&mut document, ol);
+    let tree = document.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let flat = pre_flatten(&tree);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "ol outside markers must stay on LayoutNG"
+    );
+    let marker = md_marker(&flat, "decimal");
+    assert_eq!(flat[marker].style.display, Display::Inline);
+    assert_eq!(
+        flat[marker].style.position,
+        w3cos_std::style::Position::Absolute
+    );
+    let ng = layout_tree(&tree, &flat, 800.0, 600.0).expect("ng layout");
+    let legacy = crate::layout::legacy_layout_rects(&tree, 800.0, 600.0).expect("legacy layout");
+    assert_eq!(
+        verify(&flat, &legacy, &ng),
+        0,
+        "legacy {legacy:#?}\nng {ng:#?}"
+    );
+    let marker_rect = rect(&ng, marker);
+    let item = flat[marker].parent.expect("marker parent");
+    let item_rect = rect(&ng, item);
+    let content = (marker + 1..flat[item].subtree_end)
+        .find(|&i| {
+            matches!(flat[i].kind, w3cos_std::ComponentKind::Text { content } if !content.is_empty())
+                && flat[i].style.position == w3cos_std::style::Position::Static
+        })
+        .expect("list item text");
+    let content_rect = rect(&ng, content);
+    assert!(
+        marker_rect.0 + marker_rect.2 <= content_rect.0 + 0.5,
+        "decimal marker {marker_rect:?} should sit outside item text {content_rect:?}"
+    );
+    assert!(
+        (marker_rect.1 - content_rect.1).abs() < 4.0,
+        "decimal marker {marker_rect:?} should share the first line with {content_rect:?}"
+    );
+    assert!(
+        marker_rect.0 < item_rect.0,
+        "outside marker {marker_rect:?} should sit before the item {item_rect:?}"
+    );
+
+    // Authored abspos inlines inside an IFC stay unimplemented.
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    let mut authored = w3cos_dom::Document::new();
+    let p = authored.create_element("p");
+    md_text(&mut authored, p, "hello ");
+    let span = authored.create_element("span");
+    span.style_mut(&mut authored)
+        .set_property("position", "absolute");
+    md_text(&mut authored, span, "abs");
+    p.append_child(&mut authored, span);
+    authored.body().append_child(&mut authored, p);
+    let authored_tree = authored.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let authored_flat = pre_flatten(&authored_tree);
+    let reasons = block::unsupported_reasons(&authored_flat);
+    assert!(
+        reasons.iter().any(|reason| reason == "position:inline"),
+        "authored abspos inline must stay off LayoutNG, got {reasons:?}"
+    );
+}
+
+/// A markdown chat message (inline code background, ordered and unordered
+/// lists) stays on LayoutNG.
+#[test]
+fn markdown_chat_message_stays_on_layout_ng() {
+    w3cos_dom::stylesheet::clear_rules();
+    w3cos_dom::stylesheet::register_rule("body", &[("margin", "0")]);
+    w3cos_dom::stylesheet::register_rule("code", &[("background", "#eee")]);
+    w3cos_dom::stylesheet::register_rule("p", &[("margin", "4px 0")]);
+    let mut document = w3cos_dom::Document::new();
+    let msg = document.create_element("div");
+    let p = document.create_element("p");
+    md_text(&mut document, p, "with ");
+    let code = document.create_element("code");
+    md_text(&mut document, code, "inline code");
+    p.append_child(&mut document, code);
+    md_text(&mut document, p, " and more");
+    msg.append_child(&mut document, p);
+    let ol = document.create_element("ol");
+    let li = document.create_element("li");
+    md_text(&mut document, li, "ordered item");
+    ol.append_child(&mut document, li);
+    msg.append_child(&mut document, ol);
+    let ul = document.create_element("ul");
+    let li = document.create_element("li");
+    md_text(&mut document, li, "bullet item");
+    ul.append_child(&mut document, li);
+    msg.append_child(&mut document, ul);
+    document.body().append_child(&mut document, msg);
+    let tree = document.to_component_tree();
+    w3cos_dom::stylesheet::clear_rules();
+    let flat = pre_flatten(&tree);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "markdown chat constructs must stay on LayoutNG"
+    );
+    assert!(layout_tree(&tree, &flat, 800.0, 600.0).is_some());
 }

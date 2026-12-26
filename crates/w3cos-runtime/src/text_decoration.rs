@@ -7,7 +7,7 @@ use w3cos_std::{Color, Style, style::TextDecoration};
 
 fn decoration_color(style: &Style, current_color: Color) -> Color {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|properties| properties.get(w3cos_dom::css_style::TEXT_DECORATION_COLOR_PROPERTY))
         .and_then(|value| Color::from_css(value))
@@ -192,7 +192,7 @@ pub(super) fn paint_applied_in_rect(
                 crate::skia_text_run::css_font(face, owner.style.font_size).metrics();
             let ascent = -metrics.ascent;
             let thickness = (owner.style.font_size / 10.0).max(1.0);
-            let y = match owner.style.text_decoration {
+            let y = match owner.style.text_decoration() {
                 TextDecoration::Underline => {
                     baseline + ascent.round() - ascent + (thickness / 2.0).ceil().max(1.0)
                 }
@@ -204,7 +204,7 @@ pub(super) fn paint_applied_in_rect(
                 TextDecoration::None => return advance,
             };
             let save = canvas.save();
-            if owner.style.text_decoration != TextDecoration::LineThrough
+            if owner.style.text_decoration() != TextDecoration::LineThrough
                 && decoration_has_glyph_outlines(child)
             {
                 let upper = y - glyph_baseline + 0.5;
@@ -291,7 +291,7 @@ pub(super) fn paint_applied_in_rect(
             advance
         };
     if let Some(fragment) = shaped_fragment {
-        let (x, advance) = fragment.decoration_span(rect, owner.style.text_decoration);
+        let (x, advance) = fragment.decoration_span(rect, owner.style.text_decoration());
         if advance > 0.0 {
             paint_line(canvas, x, rect.y, text, advance, child, None);
         }
@@ -340,7 +340,7 @@ pub(super) fn paint_with_expansion(
     style: &Style,
     expansion: Option<crate::text_layout::JustificationExpansion>,
 ) {
-    if style.text_decoration == TextDecoration::None || advance <= 0.0 {
+    if style.text_decoration() == TextDecoration::None || advance <= 0.0 {
         return;
     }
     let color = decoration_color(style, color);
@@ -354,7 +354,7 @@ pub(super) fn paint_with_expansion(
     // Auto thickness and solid-line snapping follow Blink's horizontal
     // decoration geometry, including its minimum one device-space pixel.
     let thickness = (font_size / 10.0).max(1.0);
-    let y = match style.text_decoration {
+    let y = match style.text_decoration() {
         TextDecoration::Underline => {
             baseline + ascent.round() - ascent + (thickness / 2.0).ceil().max(1.0)
         }
@@ -363,7 +363,8 @@ pub(super) fn paint_with_expansion(
         TextDecoration::None => return,
     };
     let save = canvas.save();
-    if style.text_decoration != TextDecoration::LineThrough && decoration_has_glyph_outlines(style)
+    if style.text_decoration() != TextDecoration::LineThrough
+        && decoration_has_glyph_outlines(style)
     {
         let adjustments = super::authored_fragment_adjustments(visual.as_ref(), style);
         let mut cursor = x;
@@ -445,17 +446,20 @@ mod tests {
             .match_family_style("Times", skia_safe::FontStyle::normal())
             .unwrap();
         let render = |explicit: Option<&str>, current: Color| {
-            let mut style = Style {
-                color: current,
-                font_size: 16.0,
-                text_decoration: TextDecoration::Underline,
-                ..Style::default()
+            let mut style = {
+                let mut __style = Style::default();
+                __style.color = current;
+                __style.font_size = 16.0;
+                __style.set_text_decoration(TextDecoration::Underline);
+                __style
             };
             if let Some(value) = explicit {
-                style.custom_properties = Some(w3cos_std::style::CustomProperties::from_iter([(
-                    w3cos_dom::css_style::TEXT_DECORATION_COLOR_PROPERTY.into(),
-                    value.into(),
-                )]));
+                style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
+                    (
+                        w3cos_dom::css_style::TEXT_DECORATION_COLOR_PROPERTY.into(),
+                        value.into(),
+                    ),
+                ])));
             }
             let mut surface = Surface::new_raster_n32_premul((64, 32)).unwrap();
             surface.canvas().clear(skia_safe::Color::WHITE);
@@ -540,10 +544,11 @@ mod tests {
 
     #[test]
     fn registered_ahem_has_skip_ink_outlines_without_changing_cell_fallback() {
-        let style = Style {
-            font_family: Some("Ahem, monospace".into()),
-            font_size: 32.0,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("Ahem, monospace".into());
+            __style.font_size = 32.0;
+            __style
         };
         assert!(
             !decoration_has_glyph_outlines(&style),
@@ -594,33 +599,40 @@ mod tests {
             .unwrap();
         let texts = ["White", " ", "Space"];
         for opacity in [1.0, 0.5] {
-            let child = Style {
-                display: Display::Inline,
-                font_family: Some("serif".into()),
-                font_size: 16.0,
-                line_height: 1.125,
-                opacity,
-                color: w3cos_std::Color::rgb(0, 0, 238),
-                text_decoration: w3cos_std::style::TextDecoration::Underline,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    w3cos_std::inline_text::SOURCE_RUN.into(),
-                    "text:unit-source".into(),
-                )])),
-                ..Style::default()
+            let child = {
+                let mut __style = Style::default();
+                __style.display = Display::Inline;
+                __style.font_family = Some("serif".into());
+                __style.font_size = 16.0;
+                __style.line_height = 1.125;
+                __style.opacity = opacity;
+                __style.color = w3cos_std::Color::rgb(0, 0, 238);
+                __style.set_text_decoration(w3cos_std::style::TextDecoration::Underline);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        w3cos_std::inline_text::SOURCE_RUN.into(),
+                        "text:unit-source".into(),
+                    )],
+                )));
+                __style
             };
-            let parent = Style {
-                display: Display::Flex,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..Style::default()
+            let parent = {
+                let mut __style = Style::default();
+                __style.display = Display::Flex;
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             };
             let mut nodes = vec![PaintNode {
                 kind: ComponentKind::Row,
-                style: parent,
+                style: parent.into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             }];
             let mut layouts = vec![(
                 LayoutRect {
@@ -640,9 +652,10 @@ mod tests {
                     kind: ComponentKind::Text {
                         content: (*text).into(),
                     },
-                    style: child.clone(),
+                    style: child.clone().into(),
                     parent: Some(0),
                     sticky_counter_signal: None,
+                    source_run: None,
                 });
                 layouts.push((
                     LayoutRect {
@@ -674,7 +687,7 @@ mod tests {
                             &face,
                             crate::layout::layout_font(),
                             None,
-                            fragments.get(&index),
+                            fragments.get(&index).map(|fragment| &**fragment),
                             &owner,
                         );
                     }
@@ -721,20 +734,22 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .new_from_data(include_bytes!("../assets/Inter-Regular.ttf"), None)
             .unwrap();
-        let owner_style = Style {
-            font_family: Some("serif".into()),
-            font_size: 60.0,
-            color: Color::BLACK,
-            text_decoration: TextDecoration::Underline,
-            ..Style::default()
+        let owner_style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 60.0;
+            __style.color = Color::BLACK;
+            __style.set_text_decoration(TextDecoration::Underline);
+            __style
         };
-        let child = Style {
-            display: w3cos_std::style::Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 24.0,
-            line_height: 0.4,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            ..Style::default()
+        let child = {
+            let mut __style = Style::default();
+            __style.display = w3cos_std::style::Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 24.0;
+            __style.line_height = 0.4;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((260, 120)).unwrap();
         surface.canvas().clear(skia_safe::Color::WHITE);
@@ -793,20 +808,22 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .new_from_data(include_bytes!("../assets/Inter-Regular.ttf"), None)
             .unwrap();
-        let owner_style = Style {
-            font_family: Some("serif".into()),
-            font_size: 60.0,
-            color: Color::BLACK,
-            text_decoration: TextDecoration::Overline,
-            ..Style::default()
+        let owner_style = {
+            let mut __style = Style::default();
+            __style.font_family = Some("serif".into());
+            __style.font_size = 60.0;
+            __style.color = Color::BLACK;
+            __style.set_text_decoration(TextDecoration::Overline);
+            __style
         };
-        let child = Style {
-            display: w3cos_std::style::Display::Inline,
-            font_family: Some("serif".into()),
-            font_size: 24.0,
-            line_height: 1.0,
-            white_space: w3cos_std::style::WhiteSpace::NoWrap,
-            ..Style::default()
+        let child = {
+            let mut __style = Style::default();
+            __style.display = w3cos_std::style::Display::Inline;
+            __style.font_family = Some("serif".into());
+            __style.font_size = 24.0;
+            __style.line_height = 1.0;
+            __style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((260, 140)).unwrap();
         surface.canvas().clear(skia_safe::Color::WHITE);
@@ -855,10 +872,11 @@ mod tests {
         let face = crate::font_face::pinned_font_mgr()
             .new_from_data(include_bytes!("../assets/Inter-Regular.ttf"), None)
             .unwrap();
-        let style = Style {
-            font_size: 16.0,
-            text_decoration: TextDecoration::Underline,
-            ..Style::default()
+        let style = {
+            let mut __style = Style::default();
+            __style.font_size = 16.0;
+            __style.set_text_decoration(TextDecoration::Underline);
+            __style
         };
         let mut surface = Surface::new_raster_n32_premul((64, 48)).unwrap();
         surface.canvas().clear(skia_safe::Color::WHITE);
@@ -905,16 +923,17 @@ mod tests {
                     .legacy_make_typeface(None, FontStyle::normal())
                     .expect("a default typeface")
             });
-        let leaf = Style {
-            display: w3cos_std::style::Display::Inline,
-            font_family: Some("monospace".into()),
-            font_size: 16.0,
-            color: w3cos_std::Color::rgb(0, 0, 238),
-            text_decoration: TextDecoration::Underline,
-            ..Style::default()
+        let leaf = {
+            let mut __style = Style::default();
+            __style.display = w3cos_std::style::Display::Inline;
+            __style.font_family = Some("monospace".into());
+            __style.font_size = 16.0;
+            __style.color = w3cos_std::Color::rgb(0, 0, 238);
+            __style.set_text_decoration(TextDecoration::Underline);
+            __style
         };
         let mut child = leaf.clone();
-        child.text_decoration = TextDecoration::None;
+        child.set_text_decoration(TextDecoration::None);
         let owner = AppliedTextDecoration {
             style: std::borrow::Cow::Borrowed(&leaf),
             baseline_shift: 0.0,
