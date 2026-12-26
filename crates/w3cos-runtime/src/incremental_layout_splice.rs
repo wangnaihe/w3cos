@@ -9623,9 +9623,9 @@ mod tests {
         ));
         SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
         let expected = match std::env::var("W3COS_SPLICE_OWNER_FXHASH").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         };
         assert_eq!(splice_owner_fxhash_mode(), expected);
     }

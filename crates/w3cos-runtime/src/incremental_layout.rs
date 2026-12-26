@@ -370,7 +370,7 @@ fn style_has_cssom_owner_props(style: &w3cos_std::style::Style) -> bool {
         })
 }
 
-/// `W3COS_SPLICE_OWNER_FXHASH` (default off; `1`/`true` on, `verify`): the
+/// `W3COS_SPLICE_OWNER_FXHASH` (default on; `0`/`false` off, `verify`): the
 /// CSSOM owner-count maps of a splice (`cache.owner_counts`, the shifted /
 /// old / new owner counts, the preorder-range owner counts and the
 /// `carries_cssom_owner` scratch counts) hash their `u32` keys with
@@ -389,9 +389,9 @@ pub(super) fn splice_owner_fxhash_mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_SPLICE_OWNER_FXHASH").as_deref() {
-            Ok("1" | "true") => 1,
+            Ok("0" | "false") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
