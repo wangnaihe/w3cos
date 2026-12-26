@@ -5865,10 +5865,16 @@ mod offscreen_paint_skip_tests {
         );
         assert!(offscreen_skip_state_present());
 
+        let skips1 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen again");
         let checksum_only = render_document_checksum(200, 120).expect("checksum-only skip");
         assert_eq!(
             checksum_only, first_checksum,
             "checksum-only offscreen skip must reuse the snapshotted checksum"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips1,
+            "checksum-only scrollTop == 0 offscreen mutation must still skip"
         );
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
     }
