@@ -104,6 +104,35 @@ def expect_runner_legacy_baseline(report):
     )
 
 
+def validate_markdown_smoke(rows, requested_mode):
+    require(isinstance(rows, dict), "markdown_chat_smoke must be an object")
+    require(set(rows) == {"geometry", "paint", "scroll"}, "markdown smoke lanes missing")
+    for phase, row in rows.items():
+        require(isinstance(row, dict), f"markdown {phase} must be an object")
+        require(row.get("fixture") == "markdown-chat-v1", "wrong markdown fixture")
+        require(row.get("phase") == phase, "wrong markdown phase")
+        require(row.get("requested_layout_mode") == requested_mode, "wrong markdown mode")
+        require(row.get("history") == 16 and row.get("updates") == 3, "wrong smoke scope")
+        samples = row.get("samples_ns")
+        require(isinstance(samples, list) and len(samples) == 3, "missing markdown samples")
+        for sample in samples:
+            number(sample, "markdown sample ns", minimum=1, integer=True)
+        require(row.get("median_ns") == sorted(samples)[1], "wrong markdown median")
+        if phase == "geometry":
+            ys = (row.get("initial_y"), row.get("final_y"))
+            require(
+                all(type(y) in (int, float) and math.isfinite(y) for y in ys)
+                and ys[1] > ys[0],
+                "markdown geometry did not move follower",
+            )
+            flushes = row.get("flushes")
+            require(isinstance(flushes, list) and len(flushes) == 3, "missing flush receipts")
+        else:
+            changed = number(row.get("changed_frames"), "markdown changed frames", 1, True)
+            require(changed <= 3, "invalid markdown frame count")
+            require(phase != "scroll" or changed == 3, "inactive markdown scroll")
+
+
 def validate_report(report):
     """Apply the CI gate with explicit types and finite, nonnegative evidence."""
     require(isinstance(report, dict), "report must be an object")
@@ -170,6 +199,7 @@ def validate_report(report):
     require(frames == 3, f"paint_scroll.checksum_frames is {frames}, want 3")
     positive(section("host_calls"), "median_ns_per_call", "host_calls")
     positive(section("startup"), "wall_us", "startup")
+    validate_markdown_smoke(report.get("markdown_chat_smoke"), layout_ng)
 
 
 def main(argv=None):
