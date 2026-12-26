@@ -370,7 +370,190 @@ fn style_has_cssom_owner_props(style: &w3cos_std::style::Style) -> bool {
         })
 }
 
-pub(super) fn owner_counts_for(cache: &mut Cache) -> &HashMap<u32, u32> {
+/// `W3COS_SPLICE_OWNER_FXHASH` (default off; `1`/`true` on, `verify`): the
+/// CSSOM owner-count maps of a splice (`cache.owner_counts`, the shifted /
+/// old / new owner counts, the preorder-range owner counts and the
+/// `carries_cssom_owner` scratch counts) hash their `u32` keys with
+/// `w3cos_std::fxhash` instead of SipHash. Every use of these maps is by
+/// key or an order-independent aggregate (`get`, `entry`, `remove`,
+/// `contains_key`, `retain`, `.any()`, `is_empty`, `len`, map equality,
+/// per-owner updates), so the iteration order never reaches a result.
+/// `verify` builds the SipHash maps, rebuilds each through the FxHash path
+/// and compares them exactly (`[splice-owner-fxhash-verify] mismatch`),
+/// keeping the SipHash result.
+pub(super) fn splice_owner_fxhash_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = SPLICE_OWNER_FXHASH_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SPLICE_OWNER_FXHASH").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static SPLICE_OWNER_FXHASH_OVERRIDE: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) type FxOwnerCountMap =
+    std::collections::HashMap<u32, u32, w3cos_std::fxhash::FxBuildHasher>;
+
+/// Boxes per CSSOM fragment owner, hashed with SipHash (the baseline) or
+/// FxHash (`W3COS_SPLICE_OWNER_FXHASH=1`). The variant follows the map, not
+/// the current mode, so a map built before a mode change stays usable.
+#[derive(Clone, Debug)]
+pub(super) enum OwnerCountMap {
+    Std(HashMap<u32, u32>),
+    Fx(FxOwnerCountMap),
+}
+
+impl Default for OwnerCountMap {
+    fn default() -> Self {
+        Self::Std(HashMap::new())
+    }
+}
+
+impl OwnerCountMap {
+    /// An empty map for the current mode (`verify` keeps the SipHash baseline).
+    #[inline]
+    pub(super) fn new_for_mode() -> Self {
+        if splice_owner_fxhash_mode() == 1 {
+            Self::Fx(FxOwnerCountMap::default())
+        } else {
+            Self::Std(HashMap::new())
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Std(m) => m.len(),
+            Self::Fx(m) => m.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Std(m) => m.is_empty(),
+            Self::Fx(m) => m.is_empty(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get(&self, owner: &u32) -> Option<&u32> {
+        match self {
+            Self::Std(m) => m.get(owner),
+            Self::Fx(m) => m.get(owner),
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_mut(&mut self, owner: &u32) -> Option<&mut u32> {
+        match self {
+            Self::Std(m) => m.get_mut(owner),
+            Self::Fx(m) => m.get_mut(owner),
+        }
+    }
+
+    #[inline]
+    pub(super) fn contains_key(&self, owner: &u32) -> bool {
+        match self {
+            Self::Std(m) => m.contains_key(owner),
+            Self::Fx(m) => m.contains_key(owner),
+        }
+    }
+
+    #[inline]
+    pub(super) fn remove(&mut self, owner: &u32) -> Option<u32> {
+        match self {
+            Self::Std(m) => m.remove(owner),
+            Self::Fx(m) => m.remove(owner),
+        }
+    }
+
+    /// `*counts.entry(owner).or_default() += count`.
+    #[inline]
+    pub(super) fn add(&mut self, owner: u32, count: u32) {
+        match self {
+            Self::Std(m) => *m.entry(owner).or_default() += count,
+            Self::Fx(m) => *m.entry(owner).or_default() += count,
+        }
+    }
+
+    /// The entries, in the map's own iteration order.
+    pub(super) fn entries(&self) -> Vec<(u32, u32)> {
+        match self {
+            Self::Std(m) => m.iter().map(|(&k, &v)| (k, v)).collect(),
+            Self::Fx(m) => m.iter().map(|(&k, &v)| (k, v)).collect(),
+        }
+    }
+
+    /// The same counts rebuilt by inserting every entry through FxHash.
+    pub(super) fn rebuilt_fx(&self) -> FxOwnerCountMap {
+        let mut fx = FxOwnerCountMap::default();
+        for (owner, count) in self.entries() {
+            *fx.entry(owner).or_default() += count;
+        }
+        fx
+    }
+
+    /// Exact content equality with an FxHash map (same keys, same counts).
+    pub(super) fn equals_fx(&self, fx: &FxOwnerCountMap) -> bool {
+        self.len() == fx.len()
+            && match self {
+                Self::Std(m) => m.iter().all(|(k, v)| fx.get(k) == Some(v)),
+                Self::Fx(m) => m.iter().all(|(k, v)| fx.get(k) == Some(v)),
+            }
+    }
+}
+
+impl PartialEq for OwnerCountMap {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        match self {
+            Self::Std(m) => m.iter().all(|(k, v)| other.get(k) == Some(v)),
+            Self::Fx(m) => m.iter().all(|(k, v)| other.get(k) == Some(v)),
+        }
+    }
+}
+
+impl Eq for OwnerCountMap {}
+
+/// `W3COS_SPLICE_OWNER_FXHASH=verify`: rebuild `map` through FxHash and
+/// compare exactly; the SipHash baseline stays in use either way.
+#[inline]
+pub(super) fn splice_owner_fxhash_verify(map: &OwnerCountMap, site: &str) {
+    if splice_owner_fxhash_mode() != 2 {
+        return;
+    }
+    splice_owner_fxhash_verify_cold(map, site);
+}
+
+#[cold]
+#[inline(never)]
+fn splice_owner_fxhash_verify_cold(map: &OwnerCountMap, site: &str) {
+    w3cos_dom::verify_hit!("W3COS_SPLICE_OWNER_FXHASH");
+    let fx = map.rebuilt_fx();
+    if !map.equals_fx(&fx) {
+        eprintln!(
+            "[splice-owner-fxhash-verify] mismatch at {site}: baseline {} fx {}",
+            map.len(),
+            fx.len()
+        );
+    }
+}
+
+pub(super) fn owner_counts_for(cache: &mut Cache) -> &OwnerCountMap {
     if cache.owner_counts.is_some() {
         let mode = owner_counts_retain_mode();
         if mode != 0 {
@@ -378,12 +561,12 @@ pub(super) fn owner_counts_for(cache: &mut Cache) -> &HashMap<u32, u32> {
             OWNER_COUNTS_RETAIN_HITS.with(|n| n.set(n.get() + 1));
             if mode == 2 {
                 w3cos_dom::verify_hit!("W3COS_OWNER_COUNTS_RETAIN");
-                let mut fresh = HashMap::new();
+                let mut fresh = OwnerCountMap::new_for_mode();
                 collect_cssom_owners(&cache.component, &mut fresh);
                 if cache.owner_counts.as_ref() != Some(&fresh) {
                     eprintln!(
                         "[owner-counts-retain] verify mismatch: retained={} fresh={}",
-                        cache.owner_counts.as_ref().map_or(0, HashMap::len),
+                        cache.owner_counts.as_ref().map_or(0, OwnerCountMap::len),
                         fresh.len()
                     );
                     #[cfg(test)]
@@ -393,11 +576,13 @@ pub(super) fn owner_counts_for(cache: &mut Cache) -> &HashMap<u32, u32> {
             }
         }
     }
-    cache.owner_counts.get_or_insert_with(|| {
-        let mut counts = HashMap::new();
+    let counts = cache.owner_counts.get_or_insert_with(|| {
+        let mut counts = OwnerCountMap::new_for_mode();
         collect_cssom_owners(&cache.component, &mut counts);
         counts
-    })
+    });
+    splice_owner_fxhash_verify(counts, "owner_counts");
+    counts
 }
 
 /// The host id of each box by preorder index (`u32::MAX` for none).
@@ -530,7 +715,7 @@ struct Cache {
     node_ids_stale: bool,
     /// Boxes per CSSOM fragment owner in `component` (see
     /// [`collect_cssom_owners`]); built on the first splice that needs it.
-    owner_counts: Option<HashMap<u32, u32>>,
+    owner_counts: Option<OwnerCountMap>,
     /// Complete NG layout results of the last whole-tree solve, shared with
     /// `PendingClientRects` so a headless paint on the same DOM state can
     /// reuse this tree and solve without calling `to_component_tree` or
@@ -2388,7 +2573,7 @@ fn publish_client_rects(
 /// Every CSSOM fragment owner a box of `component` publishes rects for: the
 /// split-inline owner of a synthetic fragment, block-in-inline box owners,
 /// and the owner ranges of a text run. Counts boxes per owner.
-pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u32, u32>) {
+pub(super) fn collect_cssom_owners(component: &Component, counts: &mut OwnerCountMap) {
     let mut stack = vec![component];
     while let Some(component) = stack.pop() {
         let style = &component.style;
@@ -2404,14 +2589,14 @@ pub(super) fn collect_cssom_owners(component: &Component, counts: &mut HashMap<u
                 .get(w3cos_dom::document::SPLIT_INLINE_FRAGMENT_OWNER)
                 .and_then(|value| value.parse::<u32>().ok())
             {
-                *counts.entry(owner).or_default() += 1;
+                counts.add(owner, 1);
             }
             for owner in w3cos_std::inline_text::cssom_box_owners(style) {
-                *counts.entry(owner).or_default() += 1;
+                counts.add(owner, 1);
             }
             if let w3cos_std::ComponentKind::Text { content } = &component.kind {
                 for (owner, _, _) in w3cos_std::inline_text::cssom_owner_ranges(content, style) {
-                    *counts.entry(owner).or_default() += 1;
+                    counts.add(owner, 1);
                 }
             }
         }

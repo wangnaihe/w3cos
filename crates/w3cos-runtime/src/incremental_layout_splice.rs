@@ -803,15 +803,27 @@ fn row_item_stays_tallest(root: &Component, path: &[usize], levels: usize, dh: f
     true
 }
 
+/// Evaluate `$body` with `$m` bound to the inner `HashMap` of an
+/// `OwnerCountMap`, whichever hasher it uses.
+macro_rules! with_owner_map {
+    ($map:expr, |$m:ident| $body:expr) => {
+        match $map {
+            super::OwnerCountMap::Std($m) => $body,
+            super::OwnerCountMap::Fx($m) => $body,
+        }
+    };
+}
+
 /// Whether `component` or any of its descendants carries a CSSOM fragment owner.
 fn subtree_carries_cssom_owner(component: &Component) -> bool {
-    let mut counts = std::collections::HashMap::new();
+    let mut counts = super::OwnerCountMap::new_for_mode();
     super::collect_cssom_owners(component, &mut counts);
+    super::splice_owner_fxhash_verify(&counts, "subtree_carries_cssom_owner");
     !counts.is_empty()
 }
 
 fn carries_cssom_owner(component: &Component) -> bool {
-    let mut counts = std::collections::HashMap::new();
+    let mut counts = super::OwnerCountMap::new_for_mode();
     super::collect_cssom_owners(
         &Component {
             kind: component.kind.clone(),
@@ -823,6 +835,7 @@ fn carries_cssom_owner(component: &Component) -> bool {
         },
         &mut counts,
     );
+    super::splice_owner_fxhash_verify(&counts, "carries_cssom_owner");
     !counts.is_empty()
 }
 
@@ -2841,7 +2854,7 @@ fn try_splice_with(
         && matches!(commit, PlanKind::Children { .. })
         && children_raw.is_some()
         && super::client_rects_pending();
-    let mut shifted_owners = std::collections::HashMap::new();
+    let mut shifted_owners = super::OwnerCountMap::new_for_mode();
     // `W3COS_PREORDER_HOSTS`: the moved boxes are preorder ranges of the
     // kept host ids (the tree here is still the one they describe).
     let ranges_mode = if tail_shift_fast_mode() != 0 && super::preorder_hosts_mode() != 0 {
@@ -2915,15 +2928,16 @@ fn try_splice_with(
     }
     let owners_by_range = match (preorder.as_deref(), owners.as_deref(), moved_spans.as_ref()) {
         (Some(sizes), Some(index), Some(spans)) if !rebase && index.len() == sizes.len() => {
-            let mut counts = std::collections::HashMap::new();
+            let mut counts = super::OwnerCountMap::new_for_mode();
             for &(a, b) in spans {
                 for list in index[a..b].iter().flatten() {
                     for &owner in list.iter() {
-                        *counts.entry(owner).or_insert(0u32) += 1;
+                        counts.add(owner, 1);
                     }
                 }
             }
             super::CSSOM_OWNER_INDEX_RANGED.with(|n| n.set(n.get() + 1));
+            super::splice_owner_fxhash_verify(&counts, "owners_by_range");
             Some(counts)
         }
         _ => None,
@@ -3032,8 +3046,8 @@ fn try_splice_with(
             inserted.iter().collect(),
         ),
     };
-    let mut old_owners = std::collections::HashMap::new();
-    let mut new_owners = std::collections::HashMap::new();
+    let mut old_owners = super::OwnerCountMap::new_for_mode();
+    let mut new_owners = super::OwnerCountMap::new_for_mode();
     if !rebase {
         for component in &old_region {
             super::collect_cssom_owners(component, &mut old_owners);
@@ -3042,6 +3056,9 @@ fn try_splice_with(
     for component in &new_region {
         super::collect_cssom_owners(component, &mut new_owners);
     }
+    super::splice_owner_fxhash_verify(&shifted_owners, "shifted_owners");
+    super::splice_owner_fxhash_verify(&old_owners, "old_owners");
+    super::splice_owner_fxhash_verify(&new_owners, "new_owners");
     let touches_owners =
         !rebase && (!old_owners.is_empty() || !new_owners.is_empty() || !shifted_owners.is_empty());
     if touches_owners {
@@ -3062,15 +3079,15 @@ fn try_splice_with(
         }
         let totals = super::owner_counts_for(cache);
         let total = |owner: &u32| totals.get(owner).copied().unwrap_or(0);
-        if old_owners
+        if with_owner_map!(&old_owners, |m| m
             .iter()
-            .any(|(owner, count)| total(owner) != *count)
-            || new_owners
+            .any(|(owner, count)| total(owner) != *count))
+            || with_owner_map!(&new_owners, |m| m
                 .keys()
-                .any(|owner| total(owner) != old_owners.get(owner).copied().unwrap_or(0))
-            || shifted_owners
+                .any(|owner| total(owner) != old_owners.get(owner).copied().unwrap_or(0)))
+            || with_owner_map!(&shifted_owners, |m| m
                 .iter()
-                .any(|(owner, count)| total(owner) != *count)
+                .any(|(owner, count)| total(owner) != *count))
         {
             return bail("cssom owner outside splice");
         }
@@ -3156,26 +3173,67 @@ fn try_splice_with(
     if touches_owners {
         let mut client = client.unwrap_or_default();
         client.retain(|owner, _| new_owners.contains_key(owner));
-        super::splice_client_rects(
-            old_owners.keys().copied(),
-            client,
-            dx,
-            dy,
-            shifted_owners.keys().copied(),
-            dh,
-        );
+        // Both key iterators are passed straight through (no allocation);
+        // each owner is removed / shifted independently of the order.
+        match (&old_owners, &shifted_owners) {
+            (super::OwnerCountMap::Std(old), super::OwnerCountMap::Std(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+            (super::OwnerCountMap::Std(old), super::OwnerCountMap::Fx(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+            (super::OwnerCountMap::Fx(old), super::OwnerCountMap::Std(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+            (super::OwnerCountMap::Fx(old), super::OwnerCountMap::Fx(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+        }
         if let Some(totals) = cache.owner_counts.as_mut() {
-            for (owner, count) in &old_owners {
-                if let Some(total) = totals.get_mut(owner) {
-                    *total -= count;
-                    if *total == 0 {
-                        totals.remove(owner);
+            with_owner_map!(&old_owners, |m| {
+                for (owner, count) in m {
+                    if let Some(total) = totals.get_mut(owner) {
+                        *total -= count;
+                        if *total == 0 {
+                            totals.remove(owner);
+                        }
                     }
                 }
-            }
-            for (owner, count) in &new_owners {
-                *totals.entry(*owner).or_default() += count;
-            }
+            });
+            with_owner_map!(&new_owners, |m| {
+                for (owner, count) in m {
+                    totals.add(*owner, *count);
+                }
+            });
+            super::splice_owner_fxhash_verify(totals, "owner_counts updated");
         }
     }
     if !new_owners.is_empty() {
@@ -9438,5 +9496,200 @@ mod tests {
             }
         }
         crate::stylesheet::clear_rules();
+    }
+
+    // ---- W3COS_SPLICE_OWNER_FXHASH ----
+
+    fn ofx_std(entries: &[(u32, u32)]) -> crate::incremental_layout::OwnerCountMap {
+        let mut m = std::collections::HashMap::new();
+        for &(owner, count) in entries {
+            *m.entry(owner).or_insert(0) += count;
+        }
+        crate::incremental_layout::OwnerCountMap::Std(m)
+    }
+
+    fn ofx_fx(entries: &[(u32, u32)]) -> crate::incremental_layout::OwnerCountMap {
+        let mut m = crate::incremental_layout::FxOwnerCountMap::default();
+        for &(owner, count) in entries {
+            *m.entry(owner).or_insert(0) += count;
+        }
+        crate::incremental_layout::OwnerCountMap::Fx(m)
+    }
+
+    /// SipHash and FxHash owner maps with the same contents compare equal
+    /// across variants, whatever the insertion order; a different count or a
+    /// missing key compares unequal. Keyed operations agree.
+    #[test]
+    fn splice_owner_fxhash_maps_compare_equal_across_hashers() {
+        use crate::incremental_layout::OwnerCountMap;
+        let entries: Vec<(u32, u32)> = (0..64u32).map(|i| (i * 7 + 3, i % 5 + 1)).collect();
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let std_map = ofx_std(&entries);
+        let fx_map = ofx_fx(&reversed);
+        assert_eq!(std_map, fx_map);
+        assert_eq!(fx_map, std_map);
+        assert_eq!(std_map, ofx_std(&reversed));
+        assert_eq!(fx_map, ofx_fx(&entries));
+        assert!(std_map.equals_fx(&fx_map.rebuilt_fx()));
+        assert!(fx_map.equals_fx(&std_map.rebuilt_fx()));
+        let mut changed = entries.clone();
+        changed[10].1 += 1;
+        assert_ne!(std_map, ofx_fx(&changed));
+        let mut missing = entries.clone();
+        missing.pop();
+        assert_ne!(ofx_fx(&missing), std_map);
+        assert_ne!(std_map, ofx_fx(&missing));
+        for &(owner, count) in &entries {
+            for m in [&std_map, &fx_map] {
+                assert_eq!(m.get(&owner), Some(&count));
+                assert!(m.contains_key(&owner));
+                assert!(!m.contains_key(&(owner + 1)));
+            }
+        }
+        let mut a = std_map.clone();
+        let mut b = fx_map.clone();
+        for m in [&mut a, &mut b] {
+            m.add(10_000, 2);
+            m.add(10_000, 3);
+            assert_eq!(m.get(&10_000), Some(&5));
+            *m.get_mut(&10_000).unwrap() -= 5;
+            assert_eq!(m.remove(&10_000), Some(0));
+            assert_eq!(m.remove(&10_000), None);
+        }
+        assert_eq!(a, b);
+        assert_eq!(a, std_map);
+        let empty_std = OwnerCountMap::default();
+        assert!(empty_std.is_empty());
+        assert_eq!(empty_std, ofx_fx(&[]));
+    }
+
+    /// `collect_cssom_owners` fills a SipHash and an FxHash map with exactly
+    /// the same owner counts on a page with CSSOM fragment owners, and the
+    /// `verify` rebuild agrees.
+    #[test]
+    fn splice_owner_fxhash_collect_matches_between_hashers() {
+        use crate::incremental_layout::{OwnerCountMap, collect_cssom_owners};
+        let _ = markdown_chat_page(32);
+        let tree = crate::dom::to_component_tree();
+        let mut std_counts = OwnerCountMap::Std(std::collections::HashMap::new());
+        let mut fx_counts = OwnerCountMap::Fx(Default::default());
+        collect_cssom_owners(&tree, &mut std_counts);
+        collect_cssom_owners(&tree, &mut fx_counts);
+        assert!(
+            !std_counts.is_empty(),
+            "markdown chat page publishes CSSOM fragment owners"
+        );
+        assert_eq!(std_counts, fx_counts);
+        assert!(std_counts.equals_fx(&std_counts.rebuilt_fx()));
+        assert!(matches!(fx_counts, OwnerCountMap::Fx(_)));
+        let mut sorted_std = std_counts.entries();
+        let mut sorted_fx = fx_counts.entries();
+        sorted_std.sort_unstable();
+        sorted_fx.sort_unstable();
+        assert_eq!(sorted_std, sorted_fx);
+    }
+
+    /// The switch override and the default: off unless `1` / `true`.
+    #[test]
+    fn splice_owner_fxhash_mode_override() {
+        use crate::incremental_layout::{
+            OwnerCountMap, SPLICE_OWNER_FXHASH_OVERRIDE, splice_owner_fxhash_mode,
+        };
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _restore = Restore;
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(0)));
+        assert_eq!(splice_owner_fxhash_mode(), 0);
+        assert!(matches!(
+            OwnerCountMap::new_for_mode(),
+            OwnerCountMap::Std(_)
+        ));
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(1)));
+        assert_eq!(splice_owner_fxhash_mode(), 1);
+        assert!(matches!(
+            OwnerCountMap::new_for_mode(),
+            OwnerCountMap::Fx(_)
+        ));
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(2)));
+        assert_eq!(splice_owner_fxhash_mode(), 2);
+        assert!(matches!(
+            OwnerCountMap::new_for_mode(),
+            OwnerCountMap::Std(_)
+        ));
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
+        let expected = match std::env::var("W3COS_SPLICE_OWNER_FXHASH").as_deref() {
+            Ok("1" | "true") => 1,
+            Ok("verify") => 2,
+            _ => 0,
+        };
+        assert_eq!(splice_owner_fxhash_mode(), expected);
+    }
+
+    /// Splice mutations on a page with CSSOM fragment owners (padding
+    /// toggles, avatar height toggles, child insertions and removals) give
+    /// the full layout's rects and client rects with the switch off, on and
+    /// in verify, and splices actually run.
+    #[test]
+    fn splice_owner_fxhash_splices_match_full_layout() {
+        use crate::incremental_layout::SPLICE_OWNER_FXHASH_OVERRIDE;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _restore = Restore;
+        for mode in [0u8, 1, 2] {
+            let streams = markdown_chat_page(32);
+            SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(mode)));
+            crate::incremental_layout::invalidate();
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("owner fxhash mode {mode} initial"));
+            assert_client_rects_match_full(&format!("owner fxhash mode {mode} initial rects"));
+            let chat = crate::dom::children(crate::dom::body_id())[0];
+            let mut spliced = 0;
+            for step in 0..10 {
+                let msg = crate::dom::children(chat)[step % 3];
+                match step % 5 {
+                    0 | 1 => {
+                        let pad = if step % 2 == 0 { "18px" } else { "8px" };
+                        crate::dom::set_style_property(msg, "padding-top", pad);
+                    }
+                    2 => {
+                        let avatar = crate::dom::children(msg)[0];
+                        let h = if step % 2 == 0 { "48px" } else { "32px" };
+                        crate::dom::set_style_property(avatar, "height", h);
+                    }
+                    3 => {
+                        let extra = crate::dom::create_element("div");
+                        style(extra, &[("padding", "6px")]);
+                        crate::dom::append_child(chat, extra);
+                    }
+                    _ => {
+                        let kids = crate::dom::children(chat);
+                        if kids.len() > 3 {
+                            crate::dom::remove_child(chat, kids[kids.len() - 1]);
+                        }
+                    }
+                }
+                assert!(crate::incremental_layout::flush());
+                if crate::incremental_layout::last_flush_stats().kind == "splice" {
+                    spliced += 1;
+                }
+                assert_matches_full(&format!("owner fxhash mode {mode} step {step}"));
+                assert_client_rects_match_full(&format!(
+                    "owner fxhash mode {mode} step {step} rects"
+                ));
+            }
+            let _ = streams;
+            if crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+                assert!(spliced > 0, "mode {mode}: no flush spliced");
+            }
+        }
     }
 }
