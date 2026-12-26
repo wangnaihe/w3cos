@@ -2866,6 +2866,89 @@ fn hang_advance(content: &str, raw: f32, style: &Style) -> f32 {
     (raw - parts[1]).max(0.0)
 }
 
+/// Splits the leading collapsible spaces off a text item that starts with
+/// them and holds other text (`" plus "`): the spaces and the rest, as
+/// `split_text_item` cuts pieces. `None` when the item is not such text.
+fn split_leading_spaces(
+    flat: &[FlatNodeInfo],
+    item: &InlineItem,
+) -> Option<(InlineItem, InlineItem)> {
+    if item.atomic.is_some() || item.forced || !item.starts_space || item.whitespace_only {
+        return None;
+    }
+    let style = flat[item.index].style;
+    if !matches!(
+        style.white_space(),
+        WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
+    ) || !zero_edges(style)
+    {
+        return None;
+    }
+    let text = item_text(flat, item);
+    let lead = text.len() - text.trim_start_matches(is_collapsible_space).len();
+    if lead == 0 || lead == text.len() {
+        return None;
+    }
+    let base = item.range.map_or(0, |r| r.0);
+    let (head, tail) = text.split_at(lead);
+    let adv = run_advances(&[head, tail], style);
+    let mut a = item.clone();
+    a.range = Some((base, base + lead));
+    a.raw = adv[0] + item.box_start;
+    a.raw_hang = item.box_start;
+    a.hang_last = 0.0;
+    a.starts_space = true;
+    a.ends_space = true;
+    a.whitespace_only = true;
+    a.internal_break = false;
+    a.box_end = 0.0;
+    let mut b = item.clone();
+    b.range = Some((base + lead, base + text.len()));
+    b.raw = adv[1] + item.box_end;
+    b.raw_hang = hang_advance(tail, adv[1], style) + item.box_end;
+    b.starts_space = false;
+    b.ends_space = if collapses_whitespace(style) {
+        tail.ends_with(is_collapsible_space)
+    } else {
+        tail.ends_with(' ')
+    };
+    b.whitespace_only = false;
+    b.internal_break = internal_opportunity(tail, style);
+    b.box_start = 0.0;
+    Some((a, b))
+}
+
+/// Collapsible spaces at the start of a line are removed (CSS Text 3
+/// 4.1.2): after a soft wrap, drop whitespace-only items that open `line`
+/// and the leading spaces of its first text item. Preserved spaces
+/// (pre-wrap) stay. `false` when a leading-space item cannot be split.
+fn trim_line_start(
+    flat: &[FlatNodeInfo],
+    items: &mut std::rc::Rc<Vec<InlineItem>>,
+    line: &mut Vec<usize>,
+    generation: &mut u64,
+    preserve: bool,
+) -> bool {
+    if preserve {
+        return true;
+    }
+    while let Some(&k) = line.first() {
+        if items[k].whitespace_only && !items[k].forced {
+            line.remove(0);
+            continue;
+        }
+        if items[k].starts_space && !items[k].whitespace_only {
+            let Some((_, rest)) = split_leading_spaces(flat, &items[k]) else {
+                return false;
+            };
+            std::rc::Rc::make_mut(items)[k] = rest;
+            *generation += 1;
+        }
+        break;
+    }
+    true
+}
+
 /// The text an item covers (its leaf's text, or a split piece of it).
 fn item_text<'a>(flat: &'a [FlatNodeInfo], item: &InlineItem) -> &'a str {
     let full = match &flat[item.index].kind {
@@ -5374,7 +5457,20 @@ fn layout_lines_uncached(
         }
         if item.starts_space && !item.whitespace_only {
             // The opportunity lies after this item's leading space.
-            return super::bail("leading-space");
+            // Collapsible leading spaces stay on this line (they hang at
+            // its end, CSS Text 3 4.1.2/4.1.3) and the rest starts the
+            // next line.
+            let Some((spaces, rest)) = split_leading_spaces(flat, item) else {
+                return super::bail("leading-space");
+            };
+            let list = std::rc::Rc::make_mut(&mut items);
+            list[i] = spaces;
+            list.insert(i + 1, rest);
+            items_generation += 1;
+            push_current!(i);
+            finish_line!();
+            i += 1;
+            continue;
         }
         // NGLineBreaker::HandleOverflow walks the line's items backwards and
         // rewinds to the latest opportunity: the boundary before an item
@@ -5448,16 +5544,23 @@ fn layout_lines_uncached(
                 }
                 current[0] = k + 1;
                 current.truncate(tail + 1);
-                if current
-                    .iter()
-                    .any(|&r| items[r].starts_space && !items[r].whitespace_only)
-                {
+                let before = current.len();
+                if !trim_line_start(
+                    flat,
+                    &mut items,
+                    &mut current,
+                    &mut items_generation,
+                    preserve,
+                ) {
                     return super::bail("leading-space");
                 }
                 if line_reuse == 2 {
                     base_current = std::iter::once(k + 1)
                         .chain(base_current[p + 1..].iter().map(|&r| r + 1))
                         .collect();
+                    if current.len() != before {
+                        base_current = current.clone();
+                    }
                 }
                 i += 1;
                 continue;
@@ -5467,10 +5570,8 @@ fn layout_lines_uncached(
                 .collect();
             current.truncate(p + 1);
             lines.push(std::mem::take(&mut current));
-            if rest
-                .iter()
-                .any(|&r| items[r].starts_space && !items[r].whitespace_only)
-            {
+            let mut rest = rest;
+            if !trim_line_start(flat, &mut items, &mut rest, &mut items_generation, preserve) {
                 return super::bail("leading-space");
             }
             current = rest;
@@ -5494,20 +5595,25 @@ fn layout_lines_uncached(
                 current.copy_within(j.., 0);
                 let rest_len = current.len() - j;
                 current.truncate(rest_len);
-                if current
-                    .iter()
-                    .any(|&k| items[k].starts_space && !items[k].whitespace_only)
-                {
+                let before = current.len();
+                if !trim_line_start(
+                    flat,
+                    &mut items,
+                    &mut current,
+                    &mut items_generation,
+                    preserve,
+                ) {
                     return super::bail("leading-space");
+                }
+                if line_reuse == 2 && current.len() != before {
+                    base_current = current.clone();
                 }
             }
             Some(j) => {
                 let rest = current.split_off(j);
                 lines.push(std::mem::take(&mut current));
-                if rest
-                    .iter()
-                    .any(|&k| items[k].starts_space && !items[k].whitespace_only)
-                {
+                let mut rest = rest;
+                if !trim_line_start(flat, &mut items, &mut rest, &mut items_generation, preserve) {
                     return super::bail("leading-space");
                 }
                 current = rest;
