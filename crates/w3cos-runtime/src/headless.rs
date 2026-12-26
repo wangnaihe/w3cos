@@ -165,9 +165,9 @@ fn offscreen_skip_resize_band_mode() -> u8 {
             .ok()
             .as_deref()
         {
-            Some("1" | "true") => 1,
+            Some("0" | "false") => 0,
             Some("verify") => 2,
-            _ => 0,
+            _ => 1,
         }
     })
 }
