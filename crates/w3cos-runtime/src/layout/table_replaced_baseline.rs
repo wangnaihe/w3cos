@@ -16,7 +16,7 @@ pub(super) fn project(
         return;
     }
     if flat.iter().any(|node| {
-        node.style.border_collapse
+        node.style.border_collapse()
             && matches!(node.style.display, WDisplay::Table | WDisplay::InlineTable)
     }) {
         let mut resolved = root.clone();
@@ -87,7 +87,7 @@ fn apply(
                 node.parent == Some(row)
                     && node.style.display == WDisplay::TableCell
                     && matches!(
-                        node.style.align_self,
+                        node.style.align_self(),
                         WAlignSelf::Auto | WAlignSelf::Baseline
                     )
             })
@@ -143,8 +143,8 @@ fn apply(
                             + text.style.padding_lengths().top
                             + text
                                 .style
-                                .border_top_width
-                                .unwrap_or(text.style.border_width)
+                                .border_top_width()
+                                .unwrap_or(text.style.border_width())
                             + (text.style.font_size * text.style.line_height
                                 - inline_font_height(text.style))
                                 * 0.5
@@ -156,14 +156,14 @@ fn apply(
                         image.style.display,
                         WDisplay::Inline | WDisplay::InlineBlock
                     ) && matches!(
-                        image.style.align_self,
+                        image.style.align_self(),
                         WAlignSelf::Auto | WAlignSelf::Baseline
                     )
                 }) {
                     let rect = flow_rect(index, cell)?;
                     let offset = image
                         .style
-                        .custom_properties
+                        .custom_properties()
                         .as_ref()
                         .and_then(|p| p.get("--w3cos-internal-vertical-align-length"))
                         .and_then(|v| v.split_ascii_whitespace().next())

@@ -22,6 +22,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 /// The hasher every custom-property map is built with. `RandomState` is
@@ -31,13 +33,111 @@ use std::sync::{Arc, OnceLock};
 /// still resistant to crafted collisions) makes equal maps that were built or
 /// cloned the same way lay out identically, and [`CustomProperties`] equality
 /// can then compare them entry by entry in iteration order without hashing.
-fn shared_state() -> RandomState {
+/// `W3COS_CUSTOM_PROPS_FXHASH`: custom-property maps hash their `&str` keys
+/// with `RandomState` (SipHash). With this switch on they use the crate's
+/// `FxHasher` instead (Blink keys its caches with WTF's StringHasher rather
+/// than a DoS-resistant hash). One process-wide hasher is still shared, so
+/// maps built or cloned alike keep identical layouts and equality keeps its
+/// ordered fast path. On by default (unset or unparsed); `0` / `false`
+/// selects the SipHash baseline; `1` / `true` enables FxHash;
+/// `verify` uses FxHash and checks every lookup against a scan of the map
+/// entries (`[custom-props-fxhash-verify]`).
+fn custom_props_fxhash_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_CUSTOM_PROPS_FXHASH").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+thread_local! {
+    static CPFX_MISMATCHES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `[verify-hit] W3COS_CUSTOM_PROPS_FXHASH`, once per process, in verify mode.
+#[cold]
+fn w3cos_dom_verify_hit() {
+    static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SEEN.load(std::sync::atomic::Ordering::Relaxed)
+        && !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed)
+    {
+        eprintln!("[verify-hit] W3COS_CUSTOM_PROPS_FXHASH");
+    }
+}
+
+#[inline]
+fn fxhash_on() -> bool {
+    custom_props_fxhash_mode() != 0
+}
+
+/// The hasher of every custom-property map. In SipHash mode the Fx state is
+/// never touched; the layout check in `with_shared_state` compares the hash
+/// of `"--"`, which differs between the two hashers.
+#[derive(Clone)]
+struct CpBuildHasher {
+    std: RandomState,
+    fx: crate::fxhash::FxBuildHasher,
+}
+
+#[derive(Clone)]
+enum CpHasher {
+    Std(<RandomState as BuildHasher>::Hasher),
+    Fx(crate::fxhash::FxHasher),
+}
+
+impl BuildHasher for CpBuildHasher {
+    type Hasher = CpHasher;
+    #[inline]
+    fn build_hasher(&self) -> CpHasher {
+        if fxhash_on() {
+            CpHasher::Fx(self.fx.build_hasher())
+        } else {
+            CpHasher::Std(self.std.build_hasher())
+        }
+    }
+}
+
+macro_rules! cp_hash_delegate {
+    ($($name:ident: $t:ty),*) => {$(#[inline]
+        fn $name(&mut self, value: $t) {
+            match self {
+                CpHasher::Std(h) => h.$name(value),
+                CpHasher::Fx(h) => h.$name(value),
+            }
+        })*};
+}
+
+impl Hasher for CpHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        match self {
+            CpHasher::Std(h) => h.write(bytes),
+            CpHasher::Fx(h) => h.write(bytes),
+        }
+    }
+    cp_hash_delegate!(write_u8: u8, write_u16: u16, write_u32: u32, write_u64: u64, write_u128: u128, write_usize: usize);
+    #[inline]
+    fn finish(&self) -> u64 {
+        match self {
+            CpHasher::Std(h) => h.finish(),
+            CpHasher::Fx(h) => h.finish(),
+        }
+    }
+}
+
+fn shared_state() -> CpBuildHasher {
     static STATE: OnceLock<RandomState> = OnceLock::new();
-    STATE.get_or_init(RandomState::new).clone()
+    CpBuildHasher {
+        std: STATE.get_or_init(RandomState::new).clone(),
+        fx: crate::fxhash::FxBuildHasher::default(),
+    }
 }
 
 type Text = Arc<str>;
-type Map = HashMap<Text, Text>;
+type Map = HashMap<Text, Text, CpBuildHasher>;
 
 fn with_shared_state(map: Map) -> Map {
     use std::hash::BuildHasher;
@@ -61,7 +161,7 @@ const OVERLAY_MAX_LOCAL: usize = 64;
 #[derive(Clone)]
 struct Overlay {
     base: Arc<Inner>,
-    local: HashMap<Text, Option<Text>>,
+    local: HashMap<Text, Option<Text>, CpBuildHasher>,
     len: usize,
 }
 
@@ -72,6 +172,30 @@ struct Inner {
     map: Map,
     overlay: Option<Box<Overlay>>,
     fingerprint: OnceLock<u64>,
+    /// Key signature filter for `may_contain`: 0 when not computed,
+    /// otherwise `FILTER_READY` | a conservative superset of the keys' bits.
+    /// Maintained incrementally across inserts and overlays so mutations do
+    /// not force a full-table rescan.
+    filter: AtomicU64,
+    /// Per-map answers of `memo_flag`: two bits per slot (known, value),
+    /// reset by every write like `filter`.
+    flags: AtomicU8,
+}
+
+const FILTER_READY: u64 = 1 << 63;
+
+/// One of 63 bits from a key's length and two of its bytes. `const` and
+/// inlined so a literal key's bit folds to a constant at the call site.
+#[inline]
+const fn key_bit(key: &str) -> u64 {
+    let bytes = key.as_bytes();
+    let n = bytes.len();
+    let (last, mid) = if n == 0 {
+        (0, 0)
+    } else {
+        (bytes[n - 1] as u64, bytes[n / 2] as u64)
+    };
+    1 << (((n as u64) * 31 + last * 7 + mid) % 63)
 }
 
 impl Default for Inner {
@@ -89,6 +213,8 @@ impl Clone for Inner {
             map: self.map.clone(),
             overlay: self.overlay.clone(),
             fingerprint: self.known_fingerprint(),
+            filter: AtomicU64::new(self.filter.load(Relaxed)),
+            flags: AtomicU8::new(self.flags.load(Relaxed)),
         }
     }
 }
@@ -97,6 +223,8 @@ thread_local! {
     static MAP_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EQ_ORDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EQ_LOOKUP: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    #[cfg(test)]
+    static FILTER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Content comparisons of distinct maps with equal fingerprints on this
@@ -135,11 +263,52 @@ fn entry_hash(key: &str, value: &str) -> u64 {
 
 impl Inner {
     fn from_map(map: Map) -> Self {
+        let filter = if map.is_empty() { FILTER_READY } else { 0 };
+        Self::from_map_with_filter(map, filter)
+    }
+
+    fn from_map_with_filter(map: Map, filter: u64) -> Self {
         Self {
             map: with_shared_state(map),
             overlay: None,
             fingerprint: OnceLock::new(),
+            filter: AtomicU64::new(filter),
+            flags: AtomicU8::new(0),
         }
+    }
+
+    #[inline]
+    fn filter(&self) -> u64 {
+        let filter = self.filter.load(Relaxed);
+        if filter != 0 {
+            return filter;
+        }
+        self.compute_filter()
+    }
+
+    #[cold]
+    fn compute_filter(&self) -> u64 {
+        #[cfg(test)]
+        FILTER_SCANS.with(|count| count.set(count.get() + 1));
+        let filter = match &self.overlay {
+            None => self
+                .map
+                .keys()
+                .fold(FILTER_READY, |bits, key| bits | key_bit(key)),
+            Some(overlay) => {
+                // Reuse the shared base's filter (computed once and cached on
+                // the base) and fold only the overlay's own present entries.
+                // Tombstones in `overlay.local` may leave their base bit set,
+                // which is sound because `may_contain` is a conservative filter.
+                overlay
+                    .local
+                    .iter()
+                    .filter(|(_, value)| value.is_some())
+                    .fold(overlay.base.filter(), |bits, (key, _)| bits | key_bit(key))
+            }
+        };
+        self.filter.store(filter, Relaxed);
+        filter
     }
 
     fn known_fingerprint(&self) -> OnceLock<u64> {
@@ -158,6 +327,32 @@ impl Inner {
     }
 
     fn get_entry(&self, property: &str) -> Option<(&Text, &Text)> {
+        let found = self.get_entry_hashed(property);
+        if custom_props_fxhash_mode() == 2 {
+            self.verify_get_entry(property, found);
+        }
+        found
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn verify_get_entry(&self, property: &str, found: Option<(&Text, &Text)>) {
+        w3cos_dom_verify_hit();
+        let scanned = self
+            .iter()
+            .find(|(key, _)| *key == property)
+            .map(|(_, value)| value);
+        let hashed = found.map(|(_, value)| &**value);
+        if scanned != hashed {
+            CPFX_MISMATCHES.with(|n| n.set(n.get() + 1));
+            eprintln!(
+                "[custom-props-fxhash-verify] mismatch: {property:?} hashed {hashed:?} scanned {scanned:?}"
+            );
+        }
+    }
+
+    #[inline]
+    fn get_entry_hashed(&self, property: &str) -> Option<(&Text, &Text)> {
         match &self.overlay {
             None => self.map.get_key_value(property),
             Some(overlay) => match overlay.local.get_key_value(property) {
@@ -184,6 +379,10 @@ impl Inner {
     /// pairwise walk with no hashing; any divergence in order falls back to
     /// per-key lookups, so the answer never depends on layout.
     fn entries_equal(&self, other: &Inner) -> bool {
+        if let Some(equal) = self.shared_base_equal(other) {
+            EQ_ORDERED.with(|count| count.set(count.get() + 1));
+            return equal;
+        }
         if self
             .iter()
             .zip(other.iter())
@@ -203,11 +402,76 @@ impl Inner {
     /// Order-independent hash of every entry. Two maps with different
     /// fingerprints are different; equal fingerprints still need a compare.
     fn fingerprint(&self) -> u64 {
-        *self.fingerprint.get_or_init(|| {
-            self.iter().fold(self.len() as u64, |acc, (k, v)| {
+        *self.fingerprint.get_or_init(|| match &self.overlay {
+            // The fingerprint is a wrapping sum, so an overlay's value is its
+            // base's (computed once and kept on the shared base) adjusted by
+            // the overlay's own entries: the same number a full walk gives.
+            Some(overlay) => {
+                let base = &overlay.base.map;
+                let mut sum = overlay
+                    .base
+                    .fingerprint()
+                    .wrapping_sub(base.len() as u64)
+                    .wrapping_add(overlay.len as u64);
+                for (key, value) in &overlay.local {
+                    if let Some(old) = base.get(key) {
+                        sum = sum.wrapping_sub(entry_hash(key, old));
+                    }
+                    if let Some(value) = value {
+                        sum = sum.wrapping_add(entry_hash(key, value));
+                    }
+                }
+                sum
+            }
+            None => self.iter().fold(self.len() as u64, |acc, (k, v)| {
                 acc.wrapping_add(entry_hash(k, v))
-            })
+            }),
         })
+    }
+
+    /// Value of `key` in this map (its own entry first, then its base's).
+    fn effective<'a>(&'a self, key: &str) -> Option<&'a Text> {
+        match &self.overlay {
+            Some(overlay) => match overlay.local.get(key) {
+                Some(local) => local.as_ref(),
+                None => overlay.base.map.get(key),
+            },
+            None => self.map.get(key),
+        }
+    }
+
+    /// Exact comparison of two maps that sit on the same shared flat map
+    /// (two overlays of one base, or an overlay and its base). Only the
+    /// overlays' own keys can differ, so the answer needs no walk of the
+    /// shared entries. `None` when the maps do not share a base.
+    fn shared_base_equal(&self, other: &Inner) -> Option<bool> {
+        self.shared_base_equal_ignoring(other, &[])
+    }
+
+    /// [Self::shared_base_equal] with "ignored" keys left out of both maps.
+    fn shared_base_equal_ignoring(&self, other: &Inner, ignored: &[&str]) -> Option<bool> {
+        let base_of = |inner: &Inner| -> *const Inner {
+            match &inner.overlay {
+                Some(overlay) => Arc::as_ptr(&overlay.base),
+                None => inner as *const Inner,
+            }
+        };
+        if self.overlay.is_none() && other.overlay.is_none() {
+            return None;
+        }
+        if base_of(self) != base_of(other) {
+            return None;
+        }
+        let differs = |left: &Inner, right: &Inner| {
+            left.overlay.as_ref().is_some_and(|overlay| {
+                overlay
+                    .local
+                    .keys()
+                    .filter(|key| !ignored.contains(&&***key))
+                    .any(|key| left.effective(key) != right.effective(key))
+            })
+        };
+        Some(!differs(self, other) && !differs(other, self))
     }
 
     /// Fold an overlay into a flat map holding the same entries (and the
@@ -284,7 +548,7 @@ enum IterState<'a> {
     Flat(std::collections::hash_map::Iter<'a, Text, Text>),
     Base(
         std::collections::hash_map::Iter<'a, Text, Text>,
-        &'a HashMap<Text, Option<Text>>,
+        &'a HashMap<Text, Option<Text>, CpBuildHasher>,
     ),
     Local(std::collections::hash_map::Iter<'a, Text, Option<Text>>),
 }
@@ -300,7 +564,7 @@ impl<'a> Iterator for Iter<'a> {
                 }
                 IterState::Base(entries, local) => match entries.next() {
                     Some((key, value)) => {
-                        if !local.contains_key(key) {
+                        if local.is_empty() || !local.contains_key(key) {
                             return Some((&**key, &**value));
                         }
                     }
@@ -331,6 +595,7 @@ impl CustomProperties {
         {
             MAP_CLONES.with(|count| count.set(count.get() + 1));
             let base = self.0.clone();
+            let base_filter = base.filter.load(Relaxed);
             self.0 = Arc::new(Inner {
                 map: HashMap::with_hasher(shared_state()),
                 overlay: Some(Box::new(Overlay {
@@ -339,6 +604,8 @@ impl CustomProperties {
                     base: base.clone(),
                 })),
                 fingerprint: base.known_fingerprint(),
+                filter: AtomicU64::new(base_filter),
+                flags: AtomicU8::new(0),
             });
         }
         Arc::make_mut(&mut self.0)
@@ -351,6 +618,7 @@ impl CustomProperties {
         write: impl FnOnce(&mut Inner, &mut FingerprintDelta) -> R,
     ) -> R {
         let inner = self.writable();
+        *inner.flags.get_mut() = 0;
         let known = inner.fingerprint.take();
         let mut delta = FingerprintDelta::default();
         let result = write(inner, &mut delta);
@@ -463,6 +731,48 @@ impl CustomProperties {
         });
     }
 
+    /// The shared map's address: equal while both are alive means the same
+    /// map (see `ptr_eq`), for per-pass memos keyed by map.
+    pub fn identity(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
+    /// False only when `key` is certainly absent (no hashing or probing):
+    /// layout probes absent `--w3cos-internal-*` markers on most boxes.
+    #[inline]
+    pub fn may_contain(&self, key: &str) -> bool {
+        let bit = key_bit(key);
+        let filter = self.0.filter.load(Relaxed);
+        if filter != 0 {
+            return filter & bit != 0;
+        }
+        self.may_contain_slow(bit)
+    }
+
+    #[cold]
+    fn may_contain_slow(&self, bit: u64) -> bool {
+        self.0.compute_filter() & bit != 0
+    }
+
+    /// A predicate over the whole map, computed once per shared map and
+    /// kept until it changes: callers that ask the same question of every
+    /// box sharing a map (Blink caches such bits on ComputedStyle) pay for
+    /// it once. `slot` (0..4) names the question; each caller owns one.
+    #[inline]
+    pub fn memo_flag(&self, slot: u32, compute: impl FnOnce(&Self) -> bool) -> bool {
+        debug_assert!(slot < 4);
+        let known = 1u8 << (2 * slot);
+        let flags = self.0.flags.load(Relaxed);
+        if flags & known != 0 {
+            return flags & (known << 1) != 0;
+        }
+        let value = compute(self);
+        self.0
+            .flags
+            .fetch_or(known | if value { known << 1 } else { 0 }, Relaxed);
+        value
+    }
+
     /// Whether both values share one map allocation.
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -511,10 +821,14 @@ impl CustomProperties {
     pub fn insert(&mut self, property: String, value: String) -> Option<Text> {
         let (property, value) = (property.as_str(), value.as_str());
         // Reuse the stored key when overwriting, so its text stays shared.
-        let (key, old) = match self.0.get_entry(property) {
-            Some((_, existing)) if &**existing == value => return Some(existing.clone()),
-            Some((key, existing)) => (key.clone(), Some(existing.clone())),
-            None => (Text::from(property), None),
+        let (key, old) = if !self.may_contain(property) {
+            (Text::from(property), None)
+        } else {
+            match self.0.get_entry(property) {
+                Some((_, existing)) if &**existing == value => return Some(existing.clone()),
+                Some((key, existing)) => (key.clone(), Some(existing.clone())),
+                None => (Text::from(property), None),
+            }
         };
         self.write_tracked(|inner, delta| {
             delta.added = delta.added.wrapping_add(entry_hash(property, value));
@@ -523,12 +837,19 @@ impl CustomProperties {
                 None => delta.len_added += 1,
             }
             inner.put(key, Text::from(value), old.as_ref());
+            let filter = inner.filter.get_mut();
+            if *filter != 0 {
+                *filter |= key_bit(property);
+            }
             old
         })
     }
 
     /// Remove a property, unsharing the map only when it is present.
     pub fn remove(&mut self, property: &str) -> Option<Text> {
+        if !self.may_contain(property) {
+            return None;
+        }
         let (key, value) = self
             .0
             .get_entry(property)
@@ -537,6 +858,9 @@ impl CustomProperties {
             delta.removed = delta.removed.wrapping_add(entry_hash(&key, &value));
             delta.len_added -= 1;
             inner.take(&key);
+            if inner.len() == 0 {
+                *inner.filter.get_mut() = FILTER_READY;
+            }
             Some(value)
         })
     }
@@ -548,6 +872,9 @@ impl CustomProperties {
     pub fn eq_ignoring(&self, other: &Self, ignored: &[&str]) -> bool {
         if self.ptr_eq(other) {
             return true;
+        }
+        if let Some(equal) = self.0.shared_base_equal_ignoring(&other.0, ignored) {
+            return equal;
         }
         fn adjusted(inner: &Inner, ignored: &[&str]) -> (usize, u64) {
             let mut len = inner.len();
@@ -599,6 +926,7 @@ impl CustomProperties {
                 delta.len_added -= 1;
                 inner.take(key);
             }
+            *inner.filter.get_mut() = if inner.len() == 0 { FILTER_READY } else { 0 };
         });
     }
 
@@ -609,7 +937,11 @@ impl CustomProperties {
             .collect()
     }
 
+    #[inline]
     pub fn get(&self, property: &str) -> Option<&str> {
+        if !self.may_contain(property) {
+            return None;
+        }
         self.0.get_entry(property).map(|(_, value)| &**value)
     }
 
@@ -619,8 +951,9 @@ impl CustomProperties {
             .map(|(key, value)| (&**key, &**value))
     }
 
+    #[inline]
     pub fn contains_key(&self, property: &str) -> bool {
-        self.0.get_entry(property).is_some()
+        self.may_contain(property) && self.0.get_entry(property).is_some()
     }
 
     pub fn len(&self) -> usize {
@@ -693,11 +1026,12 @@ impl From<CustomProperties> for HashMap<String, String> {
 impl FromIterator<(String, String)> for CustomProperties {
     fn from_iter<I: IntoIterator<Item = (String, String)>>(iter: I) -> Self {
         let mut map = HashMap::with_hasher(shared_state());
-        map.extend(
-            iter.into_iter()
-                .map(|(key, value)| (Text::from(key), Text::from(value))),
-        );
-        Self(Arc::new(Inner::from_map(map)))
+        let mut filter = FILTER_READY;
+        for (key, value) in iter {
+            filter |= key_bit(&key);
+            map.insert(Text::from(key), Text::from(value));
+        }
+        Self(Arc::new(Inner::from_map_with_filter(map, filter)))
     }
 }
 
@@ -1209,5 +1543,380 @@ mod tests {
         a.insert("--x".into(), "1".into());
         assert!(a.0.overlay.is_none());
         assert_eq!(a.len(), OVERLAY_MIN_BASE);
+    }
+
+    #[test]
+    fn shared_base_compare_and_fingerprint_match_full_walk() {
+        fn sorted(map: &CustomProperties) -> Vec<(String, String)> {
+            let mut entries: Vec<_> = map
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            entries.sort();
+            entries
+        }
+        fn walked_fingerprint(map: &CustomProperties) -> u64 {
+            map.iter().fold(map.len() as u64, |acc, (k, v)| {
+                acc.wrapping_add(entry_hash(k, v))
+            })
+        }
+        let base: CustomProperties = (0..200)
+            .map(|n| (format!("--v{n}"), n.to_string()))
+            .collect();
+        let _ = base.0.fingerprint();
+        type Edit = fn(&mut CustomProperties);
+        let edits: Vec<Edit> = vec![
+            |_| {},
+            |m| {
+                m.insert("--v3".into(), "3".into());
+            },
+            |m| {
+                m.insert("--v3".into(), "x".into());
+            },
+            |m| {
+                m.insert("--new".into(), "1".into());
+            },
+            |m| {
+                m.insert("--new".into(), "2".into());
+            },
+            |m| {
+                m.remove("--v7");
+            },
+            |m| {
+                m.remove("--v8");
+            },
+            |m| {
+                m.remove("--v7");
+                m.insert("--v7".into(), "7".into());
+            },
+            |m| {
+                m.insert("--new".into(), "1".into());
+                m.remove("--new");
+            },
+            |m| {
+                m.remove("--v7");
+                m.insert("--new".into(), "1".into());
+            },
+            |m| {
+                m.insert("--new".into(), "1".into());
+                m.remove("--v7");
+            },
+        ];
+        let maps: Vec<CustomProperties> = edits
+            .iter()
+            .map(|edit| {
+                let mut map = base.clone();
+                edit(&mut map);
+                map
+            })
+            .collect();
+        let mut all = maps.clone();
+        all.push(base.clone());
+        for left in &all {
+            assert_eq!(left.0.fingerprint(), walked_fingerprint(left));
+            for right in &all {
+                assert_eq!(left == right, sorted(left) == sorted(right));
+                for ignored in [&["--v3"][..], &["--new", "--v7"][..], &[][..]] {
+                    let strip = |map: &CustomProperties| {
+                        let mut entries = sorted(map);
+                        entries.retain(|(key, _)| !ignored.contains(&key.as_str()));
+                        entries
+                    };
+                    assert_eq!(
+                        left.eq_ignoring(right, ignored),
+                        strip(left) == strip(right)
+                    );
+                }
+            }
+        }
+        // A fresh overlay (no inherited fingerprint) derives the same value.
+        let mut fresh = base.clone();
+        fresh.insert("--z".into(), "1".into());
+        let rebuilt = CustomProperties(Arc::new(Inner {
+            map: HashMap::with_hasher(shared_state()),
+            overlay: fresh.0.overlay.clone(),
+            fingerprint: OnceLock::new(),
+            filter: AtomicU64::new(0),
+            flags: AtomicU8::new(0),
+        }));
+        assert_eq!(rebuilt.0.fingerprint(), walked_fingerprint(&fresh));
+        assert_eq!(rebuilt, fresh);
+    }
+
+    /// `get` / `contains_key` answer exactly what a scan of the entries
+    /// answers, for internal `--w3cos-internal-*` markers and ordinary
+    /// properties alike, across every mutation path (flat maps, overlays on
+    /// large shared maps, shared-edit memoization, clones, serde).
+    #[test]
+    fn lookups_match_a_scan_after_every_kind_of_mutation() {
+        const KEYS: [&str; 8] = [
+            "--w3cos-internal-vertical-align-keyword",
+            "--w3cos-internal-vertical-align-length",
+            "--w3cos-internal-inline-formatting-context",
+            "--w3cos-internal-stretch",
+            "--theme-3",
+            "--theme-150",
+            "--marker",
+            "--missing",
+        ];
+        fn check(map: &CustomProperties, model: &HashMap<String, String>) {
+            assert_eq!(map.len(), model.len());
+            assert_eq!(map.is_empty(), model.is_empty());
+            for key in KEYS.iter().copied().chain(model.keys().map(String::as_str)) {
+                let expected = model.get(key).map(String::as_str);
+                assert_eq!(map.get(key), expected, "get {key}");
+                assert_eq!(
+                    map.contains_key(key),
+                    expected.is_some(),
+                    "contains_key {key}"
+                );
+            }
+        }
+        fn model_of(map: &CustomProperties) -> HashMap<String, String> {
+            map.iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect()
+        }
+        // Empty map.
+        let mut map = CustomProperties::new();
+        let mut model = HashMap::new();
+        check(&map, &model);
+        // Ordinary custom properties only, then internal markers stamped,
+        // overwritten, removed and cleared.
+        for i in 0..6 {
+            let (k, v) = (format!("--theme-{i}"), i.to_string());
+            map.insert(k.clone(), v.clone());
+            model.insert(k, v);
+        }
+        check(&map, &model);
+        for (k, v) in [
+            ("--w3cos-internal-vertical-align-keyword", "middle"),
+            ("--w3cos-internal-vertical-align-length", "4px"),
+            ("--w3cos-internal-vertical-align-keyword", "top"),
+        ] {
+            map.insert(k.into(), v.into());
+            model.insert(k.into(), v.into());
+            check(&map, &model);
+        }
+        let snapshot = map.clone();
+        let snapshot_model = model.clone();
+        map.remove("--w3cos-internal-vertical-align-length");
+        model.remove("--w3cos-internal-vertical-align-length");
+        check(&map, &model);
+        map.retain(|key, _| !key.starts_with("--w3cos-internal-"));
+        model.retain(|key, _| !key.starts_with("--w3cos-internal-"));
+        check(&map, &model);
+        // The clone kept its own entries.
+        check(&snapshot, &snapshot_model);
+        map.extend([("--w3cos-internal-stretch".to_string(), "1".to_string())]);
+        model.insert("--w3cos-internal-stretch".into(), "1".into());
+        check(&map, &model);
+        let json = serde_json::to_string(&map).unwrap();
+        let decoded: CustomProperties = serde_json::from_str(&json).unwrap();
+        check(&decoded, &model);
+        map.clear();
+        model.clear();
+        check(&map, &model);
+        check(&snapshot, &snapshot_model);
+
+        // A large shared theme: writes overlay it, and `insert_shared` /
+        // `remove_shared` go through the shared-edit memo.
+        let theme: CustomProperties = (0..200)
+            .map(|i| (format!("--theme-{i}"), i.to_string()))
+            .collect();
+        let theme_model = model_of(&theme);
+        check(&theme, &theme_model);
+        for _ in 0..2 {
+            let mut stamped = theme.clone();
+            stamped.insert_shared("--w3cos-internal-inline-formatting-context", "1");
+            let mut stamped_model = theme_model.clone();
+            stamped_model.insert(
+                "--w3cos-internal-inline-formatting-context".into(),
+                "1".into(),
+            );
+            check(&stamped, &stamped_model);
+            stamped.insert(
+                "--w3cos-internal-vertical-align-keyword".into(),
+                "sub".into(),
+            );
+            stamped_model.insert(
+                "--w3cos-internal-vertical-align-keyword".into(),
+                "sub".into(),
+            );
+            check(&stamped, &stamped_model);
+            let merged = stamped.clone();
+            stamped.remove_shared("--w3cos-internal-inline-formatting-context");
+            stamped_model.remove("--w3cos-internal-inline-formatting-context");
+            check(&stamped, &stamped_model);
+            stamped.remove("--w3cos-internal-vertical-align-keyword");
+            stamped_model.remove("--w3cos-internal-vertical-align-keyword");
+            check(&stamped, &stamped_model);
+            check(&merged, &{
+                let mut m = stamped_model.clone();
+                m.insert(
+                    "--w3cos-internal-inline-formatting-context".into(),
+                    "1".into(),
+                );
+                m.insert(
+                    "--w3cos-internal-vertical-align-keyword".into(),
+                    "sub".into(),
+                );
+                m
+            });
+            check(&theme, &theme_model);
+        }
+    }
+
+    fn filter_scan_count() -> usize {
+        FILTER_SCANS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn key_filter_maintained_incrementally_across_inserts_overlays_and_removes() {
+        let before = filter_scan_count();
+
+        // Empty map starts ready: no scan on queries or inserts.
+        let mut map = CustomProperties::new();
+        assert!(!map.may_contain("--absent"));
+        map.insert("--alpha".into(), "1".into());
+        map.insert("--beta".into(), "2".into());
+        map.insert("--alpha".into(), "1b".into()); // overwrite
+        assert!(map.may_contain("--alpha"));
+        assert!(map.may_contain("--beta"));
+        assert_eq!(map.get("--alpha"), Some("1b"));
+        assert_eq!(map.get("--missing"), None);
+        assert_eq!(filter_scan_count(), before);
+
+        // Removing down to empty restores an exact empty filter with zero scans.
+        assert_eq!(map.remove("--alpha").as_deref(), Some("1b"));
+        assert_eq!(map.remove("--alpha"), None);
+        assert_eq!(map.remove("--beta").as_deref(), Some("2"));
+        assert!(!map.may_contain("--alpha"));
+        assert!(!map.may_contain("--beta"));
+        assert_eq!(filter_scan_count(), before);
+
+        // Large map built via FromIterator starts with a warm filter; overlays
+        // inherit it and maintain it across insert, insert_shared, remove,
+        // remove_shared, and fold_large_overlay without any full rescan.
+        let theme: CustomProperties = (0..300)
+            .map(|i| (format!("--theme-{i}"), i.to_string()))
+            .collect();
+        assert!(theme.may_contain("--theme-0"));
+        assert!(theme.may_contain("--theme-299"));
+        assert_eq!(filter_scan_count(), before);
+
+        let mut ov = theme.clone();
+        ov.insert("--w3cos-internal-marker-a".into(), "1".into());
+        ov.insert_shared("--w3cos-internal-marker-b", "2");
+        assert!(ov.0.overlay.is_some());
+        assert_eq!(ov.get("--w3cos-internal-marker-a"), Some("1"));
+        assert_eq!(ov.get("--w3cos-internal-marker-b"), Some("2"));
+        assert_eq!(ov.get("--theme-150"), Some("150"));
+        assert_eq!(ov.get("--not-present-anywhere"), None);
+        assert_eq!(filter_scan_count(), before);
+
+        // Removing from overlay does not trigger a rescan and never causes a
+        // false negative for remaining keys.
+        ov.remove_shared("--w3cos-internal-marker-b");
+        assert_eq!(ov.get("--w3cos-internal-marker-b"), None);
+        assert_eq!(ov.remove("--theme-7").as_deref(), Some("7"));
+        assert_eq!(ov.get("--theme-7"), None);
+        assert_eq!(theme.get("--theme-7"), Some("7"));
+        assert_eq!(filter_scan_count(), before);
+
+        // Folding a large overlay into a flat map keeps the filter warm.
+        for i in 0..=OVERLAY_MAX_LOCAL {
+            ov.insert(format!("--extra-{i}"), i.to_string());
+        }
+        assert!(ov.0.overlay.is_none());
+        for i in 0..=OVERLAY_MAX_LOCAL {
+            let k = format!("--extra-{i}");
+            assert!(ov.may_contain(&k));
+            assert_eq!(ov.get(&k), Some(i.to_string().as_str()));
+        }
+        for i in 0..300 {
+            if i == 7 {
+                continue;
+            }
+            let k = format!("--theme-{i}");
+            assert!(ov.may_contain(&k));
+            assert_eq!(ov.get(&k), Some(i.to_string().as_str()));
+        }
+        assert_eq!(filter_scan_count(), before);
+
+        // Clear resets to an exact empty filter with zero scans.
+        ov.clear();
+        assert!(!ov.may_contain("--theme-0"));
+        assert_eq!(filter_scan_count(), before);
+    }
+
+    #[test]
+    fn overlay_compute_filter_reuses_and_caches_cold_base_filter() {
+        // Construct a cold base (filter == 0) via Inner::from_map directly.
+        let mut raw = HashMap::with_hasher(shared_state());
+        for i in 0..200 {
+            raw.insert(Text::from(format!("--cold-{i}")), Text::from(i.to_string()));
+        }
+        let base = CustomProperties(Arc::new(Inner::from_map(raw)));
+        assert_eq!(base.0.filter.load(Relaxed), 0);
+
+        let mut ov1 = base.clone();
+        ov1.insert("--ov1-key".into(), "a".into());
+        // Insert called may_contain on the cold base -> computed base filter once.
+        let after_first = base.0.filter.load(Relaxed);
+        assert_ne!(after_first, 0);
+        assert!(ov1.may_contain("--ov1-key"));
+        assert!(ov1.may_contain("--cold-42"));
+
+        // Now force a cold overlay on top of a cold base to exercise
+        // Inner::compute_filter's Some(overlay) branch directly.
+        base.0.filter.store(0, Relaxed);
+        ov1.0.filter.store(0, Relaxed);
+        let before = filter_scan_count();
+        assert!(ov1.may_contain("--ov1-key"));
+        assert!(ov1.may_contain("--cold-199"));
+        // 1 scan for overlay (local fold) + 1 scan for base (cached on base).
+        assert_eq!(filter_scan_count() - before, 2);
+        assert_ne!(base.0.filter.load(Relaxed), 0);
+
+        // A second overlay on the same base inherits the cached base filter:
+        // zero additional scans!
+        let before2 = filter_scan_count();
+        let mut ov2 = base.clone();
+        ov2.insert("--ov2-key".into(), "b".into());
+        assert!(ov2.may_contain("--ov2-key"));
+        assert!(ov2.may_contain("--cold-0"));
+        assert_eq!(filter_scan_count(), before2);
+    }
+
+    #[test]
+    fn key_filter_handles_bit_collisions_and_retain() {
+        // Two distinct keys with the same length, mid byte, and last byte
+        // necessarily share the exact same key_bit.
+        let k1 = "--collision-a";
+        let k2 = "--cXllision-a".to_string();
+        assert_eq!(key_bit(k1), key_bit(&k2));
+
+        let mut map = CustomProperties::new();
+        map.insert(k1.into(), "v1".into());
+        map.insert(k2.clone(), "v2".into());
+        assert_eq!(map.remove(k1).as_deref(), Some("v1"));
+        assert_eq!(map.get(k1), None);
+        assert!(map.may_contain(&k2));
+        assert_eq!(map.get(&k2), Some("v2"));
+
+        // Retain dropping all entries sets FILTER_READY (no scan needed).
+        let before = filter_scan_count();
+        map.retain(|_, _| false);
+        assert!(!map.may_contain(&k2));
+        assert_eq!(filter_scan_count(), before);
+
+        // Partial retain recomputes filter cleanly on next query.
+        map.insert("--keep".into(), "1".into());
+        map.insert("--drop".into(), "2".into());
+        map.retain(|k, _| k == "--keep");
+        assert!(map.may_contain("--keep"));
+        assert_eq!(map.get("--keep"), Some("1"));
+        assert_eq!(map.get("--drop"), None);
     }
 }

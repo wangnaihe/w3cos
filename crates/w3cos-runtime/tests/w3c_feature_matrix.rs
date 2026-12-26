@@ -244,26 +244,26 @@ fn flex_layout_column_row() {
     use w3cos_std::{Component, Style};
 
     let ui = Component::column(
-        Style {
-            gap: 8.0,
-            padding: Edges::all(16.0),
-            flex_grow: 1.0,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(8.0);
+            __style.padding = Edges::all(16.0);
+            __style.set_flex_grow(1.0);
+            __style
         },
         vec![
             Component::text("A", Style::default()),
             Component::row(
-                Style {
-                    gap: 4.0,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(4.0);
+                    __style
                 },
-                vec![Component::button(
-                    "OK",
-                    Style {
-                        background: Color::from_hex("#2563eb"),
-                        ..Style::default()
-                    },
-                )],
+                vec![Component::button("OK", {
+                    let mut __style = Style::default();
+                    __style.background = Color::from_hex("#2563eb");
+                    __style
+                })],
             ),
         ],
     );

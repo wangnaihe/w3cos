@@ -26,6 +26,14 @@ pub(crate) fn resolve(
     viewport: Option<(f32, f32)>,
 ) -> Vec<Option<ColumnFragmentPlan>> {
     use w3cos_std::style::ColumnFill;
+    // Plans exist only for column contexts, which are decided by style
+    // alone; a tree without one needs no geometry walk.
+    if !nodes
+        .iter()
+        .any(|(style, _)| establishes_column_context(style))
+    {
+        return vec![None; nodes.len()];
+    }
     let mut contexts = vec![None; nodes.len()];
     let mut owners = vec![None; nodes.len()];
     let mut children = vec![false; nodes.len()];
@@ -47,18 +55,19 @@ pub(crate) fn resolve(
         let (vw, vh) = viewport.unwrap_or((rect.width, rect.height));
         let padding = |spacing| resolve_spacing_for_layout(spacing, rect.width, style, vw, vh);
         let left =
-            style.border_left_width.unwrap_or(style.border_width) + padding(style.padding.left);
-        let right =
-            style.border_right_width.unwrap_or(style.border_width) + padding(style.padding.right);
-        let top = style.border_top_width.unwrap_or(style.border_width) + padding(style.padding.top);
-        let bottom =
-            style.border_bottom_width.unwrap_or(style.border_width) + padding(style.padding.bottom);
+            style.border_left_width().unwrap_or(style.border_width()) + padding(style.padding.left);
+        let right = style.border_right_width().unwrap_or(style.border_width())
+            + padding(style.padding.right);
+        let top =
+            style.border_top_width().unwrap_or(style.border_width()) + padding(style.padding.top);
+        let bottom = style.border_bottom_width().unwrap_or(style.border_width())
+            + padding(style.padding.bottom);
         let width = (rect.width - left - right).max(0.0);
         if let Some(column_width) = used_column_width(style, width, vw, vh) {
             let available =
                 (!matches!(style.height, WDim::Auto)).then_some(rect.height - top - bottom);
             if available.is_none_or(|height| height.is_finite() && height > 0.0) {
-                let gap = style.column_gap.unwrap_or(style.font_size).max(0.0);
+                let gap = style.column_gap().unwrap_or(style.font_size).max(0.0);
                 let stride = column_width + gap;
                 let count = if stride > 0.0 {
                     ((width + gap) / stride).round().max(1.0) as usize
@@ -118,7 +127,7 @@ pub(crate) fn resolve(
                 // alone would permit a break at42 in three22px Times lines.
                 let strut = inline_style_line_height(style).max(1.0 / 64.0);
                 let font_box = inline_font_height(style);
-                let full_strut = style.line_height_is_normal
+                let full_strut = style.line_height_is_normal()
                     && (height / strut - (height / strut).round()).abs() < 0.0001;
                 let leading = if full_strut {
                     0.0
@@ -143,7 +152,9 @@ pub(crate) fn resolve(
         if !end.is_finite() || end <= origin {
             continue;
         }
-        protected.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+        w3cos_std::cold_sort::sort_by(&mut protected, |a, b| {
+            a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end))
+        });
         let mut ranges: Vec<ColumnFlowBand> = Vec::new();
         for range in protected {
             if let Some(last) = ranges
@@ -159,7 +170,7 @@ pub(crate) fn resolve(
             // Preserve fixed-height sizing while retaining the flow-band
             // contract. Its existing compatibility renderer remains unchanged
             // until it consumes actual offsets rather than height alone.
-            let height = if nodes[owner].0.column_fill == ColumnFill::Auto {
+            let height = if nodes[owner].0.column_fill() == ColumnFill::Auto {
                 available
             } else {
                 (((end - origin) / count as f32 * 64.0).ceil() / 64.0)
@@ -178,7 +189,7 @@ pub(crate) fn resolve(
             });
             continue;
         }
-        let count = if nodes[owner].0.column_fill == ColumnFill::Auto {
+        let count = if nodes[owner].0.column_fill() == ColumnFill::Auto {
             1
         } else {
             count
@@ -334,7 +345,7 @@ fn pack_nested(
     existing: &[Option<ColumnFragmentPlan>],
 ) -> Option<Vec<(usize, ColumnFragmentPlan)>> {
     let (origin, width, _, count, edges) = contexts[owner]?;
-    let count = if nodes[owner].0.column_fill == w3cos_std::style::ColumnFill::Auto {
+    let count = if nodes[owner].0.column_fill() == w3cos_std::style::ColumnFill::Auto {
         1
     } else {
         count
@@ -397,7 +408,7 @@ fn pack_nested(
         } else if !children[index] && style.display == WDisplay::Inline && block_height > 0.0 {
             let strut = inline_style_line_height(style).max(1.0 / 64.0);
             let font_box = inline_font_height(style);
-            let full_strut = style.line_height_is_normal
+            let full_strut = style.line_height_is_normal()
                 && (block_height / strut - (block_height / strut).round()).abs() < 0.0001;
             let leading = if full_strut {
                 0.0
@@ -419,7 +430,9 @@ fn pack_nested(
             }
         }
     }
-    ranges.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end)));
+    w3cos_std::cold_sort::sort_by(&mut ranges, |a, b| {
+        a.start.total_cmp(&b.start).then(a.end.total_cmp(&b.end))
+    });
     let mut merged: Vec<ColumnFlowBand> = Vec::new();
     for range in ranges {
         if let Some(last) = merged
@@ -473,15 +486,15 @@ fn constrain_height(
             .resolve(rect.height, ROOT_FONT_SIZE, style.font_size, vw, vh)
             .map(|value| {
                 value
-                    + if style.box_sizing == WBoxSizing::ContentBox {
+                    + if style.box_sizing() == WBoxSizing::ContentBox {
                         edges
                     } else {
                         0.0
                     }
             })
     };
-    let height = constraint(style.max_height).map_or(height, |maximum| height.min(maximum));
-    constraint(style.min_height)
+    let height = constraint(style.max_height()).map_or(height, |maximum| height.min(maximum));
+    constraint(style.min_height())
         .map_or(height, |minimum| height.max(minimum))
         .max(0.0)
 }
@@ -628,7 +641,7 @@ fn forced_column_break_offsets(
         .iter()
         .filter_map(|&index| {
             let style = nodes.get(index)?.0;
-            let properties = style.custom_properties.as_ref()?;
+            let properties = style.custom_properties().as_ref()?;
             let value = properties.get("--w3cos-internal-break-before")?;
             if !matches!(value, "column" | "always" | "all" | "page") {
                 return None;
@@ -637,7 +650,7 @@ fn forced_column_break_offsets(
         })
         .filter(|offset| offset.is_finite())
         .collect();
-    offsets.sort_by(|a, b| a.total_cmp(b));
+    offsets.sort_by(f32::total_cmp);
     offsets.dedup_by(|a, b| (*a - *b).abs() < 0.01);
     offsets
 }

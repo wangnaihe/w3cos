@@ -103,6 +103,7 @@ mod hid_adapter;
 pub mod highlight_web;
 pub mod history;
 mod html_compat;
+mod html_entities;
 mod html_fragment_policy;
 mod html_parser_host;
 mod html_parser_state;
@@ -139,6 +140,7 @@ pub mod media_devices_web;
 pub mod media_recording_web;
 pub mod media_session_web;
 pub mod media_source_web;
+mod mem_dump;
 pub mod menu;
 pub mod midi_web;
 pub mod multi_window;
@@ -174,6 +176,7 @@ pub mod process;
     not(target_env = "ohos")
 ))]
 pub mod pty;
+mod public_suffix;
 pub mod push_web;
 pub mod pwa;
 pub mod reporting_web;

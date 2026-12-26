@@ -18,15 +18,18 @@
 //! declarations are exposed separately for the component-tree bridge.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::{Document, NodeId, NodeType};
 
+mod has_invalidation;
 mod rule_set;
 mod selector_bytecode;
 mod selector_filter;
 mod selector_parse_cache;
 
+pub(crate) use has_invalidation::{HasDependency, has_index};
 use rule_set::RuleSet;
 pub use selector_filter::StyleRecalcScope;
 use selector_filter::{AncestorBloom, LazyAncestorBloom};
@@ -115,7 +118,7 @@ impl SelectorContext {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum AttributeSelector {
     Present(String),
     Equals(String, String, bool),
@@ -126,7 +129,7 @@ enum AttributeSelector {
     Substring(String, String, bool),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum PseudoClass {
     FirstChild,
     LastChild,
@@ -171,7 +174,7 @@ enum Combinator {
 }
 
 /// A single compound selector (no combinators), e.g. `div.item#main`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 struct CompoundSelector {
     universal: bool,
     any_namespace: bool,
@@ -418,9 +421,12 @@ fn attribute_value_contains(actual: &str, expected: &str, insensitive: bool) -> 
 struct Rule {
     origin: StylesheetOrigin,
     /// Compounds left-to-right; `combinators[i]` links `chain[i]` to `chain[i+1]`.
-    chain: Vec<CompoundSelector>,
-    combinators: Vec<Combinator>,
-    declarations: Vec<(String, String)>,
+    /// Compounds are interned: equal compounds of different rules share one
+    /// allocation (Code-OSS repeats a few thousand distinct compounds tens of
+    /// thousands of times).
+    chain: SelectorChain,
+    combinators: Box<[Combinator]>,
+    declarations: Rc<[(Rc<str>, Rc<str>)]>,
     specificity: u32,
     order: u32,
     /// `None` identifies process/application styles registered by native AOT.
@@ -430,7 +436,7 @@ struct Rule {
     document_root: Option<NodeId>,
     /// Pseudo-elements participate in their own cascade and never style the
     /// originating element's principal box.
-    pseudo_element: Option<String>,
+    pseudo_element: Option<Box<str>>,
     /// Required features on the target's ancestor chain. This is only a
     /// no-false-negative prefilter; the complete matcher remains authoritative.
     ancestor_filter: AncestorBloom,
@@ -438,8 +444,14 @@ struct Rule {
 
 thread_local! {
     static RULES: RefCell<RuleSet> = RefCell::new(RuleSet::default());
+    /// Intern pool for CSS declaration property names and values. Compiled
+    /// stylesheets (e.g. Code-OSS's 12,500+ rules) repeat the same property
+    /// names and values hundreds of times; sharing `Rc<str>` eliminates tens of
+    /// thousands of duplicate `Box<str>` allocations.
+    static CSS_STR_POOL: RefCell<HashSet<Rc<str>>> = RefCell::new(HashSet::new());
     static STYLE_GENERATION: Cell<u64> = const { Cell::new(1) };
     /// Bit 0: any rule. Bit 1: sibling. Bit 2: relational. Bit 3: structural.
+    /// Bit 4: match-volatile. Bit 5: transitions. Bit 6: counters or quotes.
     /// Hot DOM mutations read this cell instead of borrowing `RULES`.
     static RULE_FLAGS: Cell<u8> = const { Cell::new(0) };
 }
@@ -464,6 +476,9 @@ fn pack_rule_flags(rules: &RuleSet) -> u8 {
     if rules.has_transition_rules() {
         flags |= 32;
     }
+    if rules.has_counter_rules() {
+        flags |= 64;
+    }
     flags
 }
 
@@ -474,6 +489,106 @@ fn refresh_rule_flags() {
 
 fn bump_generation() {
     STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    // Not a pure append: earlier generations can no longer be diffed.
+    APPEND_HISTORY.with(|history| history.borrow_mut().clear());
+}
+
+thread_local! {
+    /// `(generation, rule count, rule flags)` after each pure rule append since
+    /// the last other stylesheet change. See [`appended_rules_since`].
+    static APPEND_HISTORY: RefCell<Vec<(u64, usize, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Appends remembered for [`appended_rules_since`]; older ones read as unknown.
+const APPEND_HISTORY_MAX: usize = 256;
+
+/// Rules were only appended: bump the generation but remember where the
+/// previous generation's rule list ended.
+fn bump_generation_appended(before: (u64, usize, u8)) {
+    STYLE_GENERATION.with(|generation| generation.set(generation.get().wrapping_add(1)));
+    let after = (
+        generation(),
+        RULES.with(|rules| rules.borrow().rules.len()),
+        RULE_FLAGS.with(Cell::get),
+    );
+    APPEND_HISTORY.with(|history| {
+        let mut history = history.borrow_mut();
+        if history.last().map(|entry| entry.0) != Some(before.0) {
+            history.clear();
+            history.push(before);
+        }
+        history.push(after);
+        if history.len() > APPEND_HISTORY_MAX {
+            let excess = history.len() - APPEND_HISTORY_MAX;
+            history.drain(..excess);
+        }
+    });
+}
+
+/// Indices of the rules appended since stylesheet `generation`, when every
+/// change since then appended rules and none changed the rule-set flags
+/// (sibling, relational, structural, volatile, transition). `None` when the
+/// difference is unknown: a removal, a scope or `@keyframes` change, or history
+/// too old.
+pub fn appended_rules_since(generation: u64) -> Option<std::ops::Range<usize>> {
+    if generation == self::generation() {
+        let len = RULES.with(|rules| rules.borrow().rules.len());
+        return Some(len..len);
+    }
+    let flags = RULE_FLAGS.with(Cell::get);
+    let start = APPEND_HISTORY.with(|history| {
+        history
+            .borrow()
+            .iter()
+            .find(|entry| entry.0 == generation)
+            .map(|entry| (entry.1, entry.2))
+    })?;
+    // Bit 0 only says "some rule exists"; the dependency bits must match.
+    if (start.1 | 1) != (flags | 1) {
+        return None;
+    }
+    let len = RULES.with(|rules| rules.borrow().rules.len());
+    (start.0 <= len).then_some(start.0..len)
+}
+
+/// Whether any rule in `range` (from [`appended_rules_since`]) may style element
+/// `node`: its principal box or one of its pseudo-elements. Container-query
+/// rules always count.
+pub fn appended_rules_may_match(
+    document: &Document,
+    node: NodeId,
+    range: std::ops::Range<usize>,
+) -> bool {
+    if document.get_node(node).node_type != NodeType::Element {
+        return false;
+    }
+    RULES.with(|rules| {
+        let rules = rules.borrow();
+        let Some(appended) = rules.rules.get(range) else {
+            return true;
+        };
+        let scope = rules.document_scope_for_node(document, node);
+        appended.iter().any(|rule| {
+            if rule.chain.is_empty()
+                || rule
+                    .declarations
+                    .iter()
+                    .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
+            {
+                return true;
+            }
+            rule_matches_document_scope(rule, scope)
+                && matches_chain_node(
+                    document,
+                    node,
+                    &rule.chain,
+                    &rule.combinators,
+                    rule.chain.len() - 1,
+                    None,
+                    None,
+                )
+        })
+    })
 }
 
 /// `@keyframes` changed: computed styles depending on them are stale.
@@ -483,6 +598,72 @@ pub(crate) fn note_animation_rules_changed() {
 
 pub fn generation() -> u64 {
     STYLE_GENERATION.with(Cell::get)
+}
+
+/// Blink's descendant invalidation sets for class changes
+/// (`RuleFeatureSet::CollectFeaturesFromSelector`): the classes that appear
+/// in a compound left of a descendant/child combinator. Toggling any other
+/// class can only change the element's own matched rules. `None` when the
+/// sheet has a selector this summary cannot bound (`:not()`/`:has()` or an
+/// attribute selector off the subject, sibling or relational combinators,
+/// match-volatile rules); callers then invalidate the whole subtree.
+/// Pseudo-element rules count their subject classes too, since the generated
+/// box is a child of the element. Classes are ASCII-lowercased (quirks mode
+/// matches them case-insensitively).
+fn descendant_class_features() -> Option<std::rc::Rc<std::collections::HashSet<String>>> {
+    thread_local! {
+        static FEATURES: RefCell<Option<(u64, Option<std::rc::Rc<std::collections::HashSet<String>>>)>> =
+            const { RefCell::new(None) };
+    }
+    let generation = generation();
+    if let Some(hit) = FEATURES.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|(cached, _)| *cached == generation)
+            .map(|(_, features)| features.clone())
+    }) {
+        return hit;
+    }
+    let features = RULES.with(|rules| {
+        let rules = rules.borrow();
+        if rules.has_sibling_dependencies()
+            || rules.has_relational_dependencies()
+            || rules.has_match_volatile_rules()
+        {
+            return None;
+        }
+        let mut classes = std::collections::HashSet::new();
+        for rule in &rules.rules {
+            let subject = rule.chain.len().saturating_sub(1);
+            for (index, compound) in rule.chain.iter().enumerate() {
+                let off_subject = index < subject;
+                if off_subject || rule.pseudo_element.is_some() {
+                    if !compound.attributes.is_empty()
+                        || compound.pseudo_classes.iter().any(|pseudo| {
+                            matches!(pseudo, PseudoClass::Not(_) | PseudoClass::Has(_))
+                        })
+                    {
+                        return None;
+                    }
+                    classes.extend(
+                        compound
+                            .classes
+                            .iter()
+                            .map(|class| class.to_ascii_lowercase()),
+                    );
+                }
+            }
+        }
+        Some(std::rc::Rc::new(classes))
+    });
+    FEATURES.with(|slot| *slot.borrow_mut() = Some((generation, features.clone())));
+    features
+}
+
+/// `true` when changing `class` on an element can change the matched rules
+/// of its descendants (or the sheet is too complex to tell).
+pub(crate) fn class_change_reaches_descendants(class: &str) -> bool {
+    descendant_class_features().is_none_or(|classes| classes.contains(&class.to_ascii_lowercase()))
 }
 
 pub(crate) fn has_sibling_dependencies() -> bool {
@@ -518,7 +699,7 @@ const CONTAINER_QUERY_MARKER: &str = "__w3cos_container_query";
 fn rule_has_container_query(rule: &Rule) -> bool {
     rule.declarations
         .iter()
-        .any(|(property, _)| property == CONTAINER_QUERY_MARKER)
+        .any(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
 }
 
 /// Register a stylesheet rule. Comma-separated selector groups are split into
@@ -669,26 +850,44 @@ fn register_parsed_rules(
     parsed: Vec<(Vec<CompoundSelector>, Vec<Combinator>, Option<String>)>,
     declarations: &[(&str, &str)],
 ) {
+    let before = (
+        generation(),
+        RULES.with(|rules| rules.borrow().rules.len()),
+        RULE_FLAGS.with(Cell::get),
+    );
     let added = RULES.with(|rules| {
         let mut rules = rules.borrow_mut();
         let initial_len = rules.rules.len();
+        let shared_declarations: Rc<[(Rc<str>, Rc<str>)]> = CSS_STR_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let mut intern = |text: &str| -> Rc<str> {
+                if let Some(existing) = pool.get(text) {
+                    Rc::clone(existing)
+                } else {
+                    let rc: Rc<str> = Rc::from(text);
+                    pool.insert(Rc::clone(&rc));
+                    rc
+                }
+            };
+            declarations
+                .iter()
+                .map(|(p, v)| (intern(p), intern(v)))
+                .collect()
+        });
         for (chain, combinators, pseudo_element) in parsed {
             let specificity = chain.iter().map(CompoundSelector::specificity).sum();
             let ancestor_filter = AncestorBloom::for_rule(&chain, &combinators);
             let order = rules.rules.len() as u32;
             rules.push(Rule {
                 origin,
-                chain,
-                combinators,
-                declarations: declarations
-                    .iter()
-                    .map(|(p, v)| (p.to_string(), v.to_string()))
-                    .collect(),
+                chain: SelectorChain::intern(chain),
+                combinators: combinators.into_boxed_slice(),
+                declarations: Rc::clone(&shared_declarations),
                 specificity,
                 order,
                 owner,
                 document_root,
-                pseudo_element,
+                pseudo_element: pseudo_element.map(String::into_boxed_str),
                 ancestor_filter,
             });
         }
@@ -696,7 +895,7 @@ fn register_parsed_rules(
     });
     if added {
         refresh_rule_flags();
-        bump_generation();
+        bump_generation_appended(before);
     }
 }
 
@@ -802,6 +1001,11 @@ pub fn clear_rules() {
         removed
     });
     let removed = crate::animation::clear_keyframes_owner(None) || removed;
+    CSS_STR_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        pool.clear();
+        pool.shrink_to_fit();
+    });
     if removed {
         refresh_rule_flags();
         bump_generation();
@@ -827,6 +1031,16 @@ pub fn has_transition_rules() -> bool {
     RULE_FLAGS.with(|cell| cell.get() & 32 != 0)
 }
 
+/// Some rule declares `counter-*`, `quotes`, or a `content` that reads a
+/// counter or quote: inserting or removing a box can renumber later boxes.
+pub fn has_counter_rules() -> bool {
+    RULE_FLAGS.with(|cell| cell.get() & 64 != 0)
+}
+
+pub(crate) fn declaration_uses_counters(property: &str, value: &str) -> bool {
+    rule_set::declaration_uses_counters(property, value)
+}
+
 /// `!important` declarations of the matched rules in cascade order.
 pub(crate) fn important_declarations_for_rules(matched: &[u32]) -> Vec<(String, String)> {
     if matched.is_empty() {
@@ -839,10 +1053,10 @@ pub(crate) fn important_declarations_for_rules(matched: &[u32]) -> Vec<(String, 
             let Some(rule) = rules.rules.get(index as usize) else {
                 continue;
             };
-            for (property, value) in &rule.declarations {
+            for (property, value) in rule.declarations.iter() {
                 let (value, important) = declaration_value_and_importance(value);
-                if important && property != CONTAINER_QUERY_MARKER {
-                    out.push((property.clone(), value.to_string()));
+                if important && property.as_ref() != CONTAINER_QUERY_MARKER {
+                    out.push((property.to_string(), value.to_string()));
                 }
             }
         }
@@ -937,13 +1151,13 @@ pub fn matching_declarations_for_context(
                     && rule_matches(rule, &ctx, ancestors)
             })
             .collect();
-        matched.sort_by_key(|rule| (rule.specificity, rule.order));
+        w3cos_std::cold_sort::sort_by_key(&mut matched, |rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (prop, value) in &rule.declarations {
-                if prop != CONTAINER_QUERY_MARKER {
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
-                    let declaration = (prop.clone(), value.to_string(), rule.specificity);
+                    let declaration = (prop.to_string(), value.to_string(), rule.specificity);
                     buckets[cascade_rank(rule.origin, is_important)].push(declaration);
                 }
             }
@@ -1016,7 +1230,9 @@ fn matched_property_value(
                 })
         })
         .collect::<Vec<_>>();
-    declarations.sort_by_key(|(priority, specificity, order, _)| (*priority, *specificity, *order));
+    w3cos_std::cold_sort::sort_by_key(&mut declarations, |(priority, specificity, order, _)| {
+        (*priority, *specificity, *order)
+    });
     declarations.pop().map(|(_, _, _, value)| value)
 }
 
@@ -1172,7 +1388,7 @@ pub(crate) fn matching_rule_indices_for_node(document: &Document, node: NodeId) 
                     && rule
                         .declarations
                         .iter()
-                        .filter(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                        .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                         .all(|(_, query)| container_query_matches(&rules, document, node, query))
                 {
                     matched.push(index as u32);
@@ -1198,12 +1414,12 @@ pub(crate) fn cascade_declarations_for_rules(matched: &[u32]) -> Vec<CascadeDecl
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for &index in matched {
             let rule = &rules.rules[index as usize];
-            for (prop, value) in &rule.declarations {
-                if prop != CONTAINER_QUERY_MARKER {
+            for (prop, value) in rule.declarations.iter() {
+                if prop.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
                     let declaration = CascadeDeclaration {
                         origin: rule.origin,
-                        property: prop.clone(),
+                        property: prop.to_string(),
                         value: value.to_string(),
                         specificity: rule.specificity,
                         important: is_important,
@@ -1251,17 +1467,17 @@ pub fn matching_pseudo_declarations_for_node(
                 ) && rule
                     .declarations
                     .iter()
-                    .filter(|(property, _)| property == CONTAINER_QUERY_MARKER)
+                    .filter(|(property, _)| property.as_ref() == CONTAINER_QUERY_MARKER)
                     .all(|(_, query)| container_query_matches(&rules, document, node, query))
             })
             .collect();
-        matched.sort_by_key(|rule| (rule.specificity, rule.order));
+        w3cos_std::cold_sort::sort_by_key(&mut matched, |rule| (rule.specificity, rule.order));
         let mut buckets: [Vec<_>; 4] = std::array::from_fn(|_| Vec::new());
         for rule in matched {
-            for (property, value) in &rule.declarations {
-                if property != CONTAINER_QUERY_MARKER {
+            for (property, value) in rule.declarations.iter() {
+                if property.as_ref() != CONTAINER_QUERY_MARKER {
                     let (value, is_important) = declaration_value_and_importance(value);
-                    let declaration = (property.clone(), value.to_string(), rule.specificity);
+                    let declaration = (property.to_string(), value.to_string(), rule.specificity);
                     buckets[cascade_rank(rule.origin, is_important)].push(declaration);
                 }
             }
@@ -1293,16 +1509,12 @@ pub fn selector_matches_context(
     if selector.is_empty() || selector.starts_with(',') || selector.ends_with(',') {
         return Err(());
     }
-    let parsed = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(())?;
+    let parsed = parse_selector_list_cached(selector).ok_or(())?;
     let ancestor_bloom = LazyAncestorBloom::new(
         || AncestorBloom::for_contexts(ancestors),
         ancestors.is_empty(),
     );
-    Ok(parsed.into_iter().any(|parsed| {
+    Ok(parsed.iter().any(|parsed| {
         ancestor_bloom.might_contain(parsed.ancestor_filter)
             && selector_chain_matches_context(&parsed.chain, &parsed.combinators, ctx, ancestors)
     }))
@@ -1358,12 +1570,8 @@ pub fn selector_matches_node_with_target(
             None,
         ));
     }
-    let parsed = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(())?;
-    Ok(parsed.into_iter().any(|parsed| {
+    let parsed = parse_selector_list_cached(selector).ok_or(())?;
+    Ok(parsed.iter().any(|parsed| {
         matches_chain_node(
             document,
             node,
@@ -1391,11 +1599,7 @@ pub fn query_selector_descendants(
     if selector.is_empty() || selector.starts_with(',') || selector.ends_with(',') {
         return matches;
     }
-    let Some(parsed) = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-    else {
+    let Some(parsed) = parse_selector_list_cached(selector) else {
         return matches;
     };
     let next_in_subtree = |node: NodeId| -> Option<NodeId> {
@@ -1452,12 +1656,8 @@ pub fn selector_matches_node_relative_to_scope(
     if selector.is_empty() || selector.starts_with(',') || selector.ends_with(',') {
         return Err(());
     }
-    let parsed = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(())?;
-    Ok(parsed.into_iter().any(|parsed| {
+    let parsed = parse_selector_list_cached(selector).ok_or(())?;
+    Ok(parsed.iter().any(|parsed| {
         (0..parsed.chain.len()).any(|index| {
             matches_chain_node(
                 document,
@@ -1472,15 +1672,16 @@ pub fn selector_matches_node_relative_to_scope(
     }))
 }
 
-fn matches_chain_node(
+fn matches_chain_node<'c>(
     document: &Document,
     node: NodeId,
-    chain: &[CompoundSelector],
+    chain: impl Into<ChainRef<'c>>,
     combinators: &[Combinator],
     index: usize,
     target_id: Option<&str>,
     scope: Option<NodeId>,
 ) -> bool {
+    let chain: ChainRef<'_> = chain.into();
     if document.get_node(node).node_type != NodeType::Element
         || !compound_matches_node(document, node, &chain[index], target_id)
     {
@@ -1848,45 +2049,47 @@ fn relative_selector_matches(
     selector: &str,
     target_id: Option<&str>,
 ) -> bool {
-    split_selector_group(selector).into_iter().any(|relative| {
-        let relative = trim_css_whitespace(&relative);
-        let (combinator, selector) = relative
-            .chars()
-            .next()
-            .filter(|character| matches!(character, '>' | '+' | '~'))
-            .map_or((None, relative), |character| {
-                (
-                    Some(character),
-                    trim_css_whitespace(&relative[character.len_utf8()..]),
-                )
-            });
-        if selector.is_empty() {
-            return false;
-        }
-        let matches = |candidate| {
-            document.get_node(candidate).node_type == NodeType::Element
-                && selector_matches_node_with_target(selector, document, candidate, target_id)
-                    .unwrap_or(false)
-        };
-        match combinator {
-            Some('>') => document.children_ids(anchor).into_iter().any(matches),
-            Some('+') => next_element_sibling(document, anchor).is_some_and(matches),
-            Some('~') => following_element_siblings(document, anchor)
-                .into_iter()
-                .any(matches),
-            None => {
-                let mut pending = document.children_ids(anchor);
-                while let Some(candidate) = pending.pop() {
-                    if matches(candidate) {
-                        return true;
-                    }
-                    pending.extend(document.children_ids(candidate));
-                }
-                false
+    split_selector_group_cached(selector)
+        .iter()
+        .any(|relative| {
+            let relative = trim_css_whitespace(relative);
+            let (combinator, selector) = relative
+                .chars()
+                .next()
+                .filter(|character| matches!(character, '>' | '+' | '~'))
+                .map_or((None, relative), |character| {
+                    (
+                        Some(character),
+                        trim_css_whitespace(&relative[character.len_utf8()..]),
+                    )
+                });
+            if selector.is_empty() {
+                return false;
             }
-            Some(_) => false,
-        }
-    })
+            let matches = |candidate| {
+                document.get_node(candidate).node_type == NodeType::Element
+                    && selector_matches_node_with_target(selector, document, candidate, target_id)
+                        .unwrap_or(false)
+            };
+            match combinator {
+                Some('>') => document.children_ids(anchor).into_iter().any(matches),
+                Some('+') => next_element_sibling(document, anchor).is_some_and(matches),
+                Some('~') => following_element_siblings(document, anchor)
+                    .into_iter()
+                    .any(matches),
+                None => {
+                    let mut pending = document.children_ids(anchor);
+                    while let Some(candidate) = pending.pop() {
+                        if matches(candidate) {
+                            return true;
+                        }
+                        pending.extend(document.children_ids(candidate));
+                    }
+                    false
+                }
+                Some(_) => false,
+            }
+        })
 }
 
 fn next_element_sibling(document: &Document, node: NodeId) -> Option<NodeId> {
@@ -2142,12 +2345,13 @@ fn rule_matches(rule: &Rule, ctx: &SelectorContext, ancestors: &[SelectorContext
     selector_chain_matches_context(&rule.chain, &rule.combinators, ctx, ancestors)
 }
 
-fn selector_chain_matches_context(
-    chain: &[CompoundSelector],
+fn selector_chain_matches_context<'c>(
+    chain: impl Into<ChainRef<'c>>,
     combinators: &[Combinator],
     ctx: &SelectorContext,
     ancestors: &[SelectorContext],
 ) -> bool {
+    let chain: ChainRef<'_> = chain.into();
     let Some(subject) = chain.last() else {
         return false;
     };
@@ -2482,6 +2686,31 @@ fn parse_selector_chain_cached(
     selector: &str,
 ) -> Option<Rc<selector_parse_cache::ParsedSelectorChain>> {
     selector_parse_cache::get_or_parse(selector, parse_selector_chain)
+}
+
+/// Parsed selector list for `selector`, split on top-level commas exactly as
+/// `split_selector_group` does and parsed chain by chain. `None` when any
+/// entry fails to parse. Cached (bounded LRU) because pseudo-class arguments
+/// such as `:not(.a, .b)` are re-evaluated for every candidate node.
+fn parse_selector_list_cached(
+    selector: &str,
+) -> Option<Rc<[Rc<selector_parse_cache::ParsedSelectorChain>]>> {
+    // A single selector keeps going straight to the chain cache, so its
+    // caching and eviction behaviour is unchanged and no list is built.
+    if !selector.contains(',') {
+        return parse_selector_chain_cached(selector).map(|parsed| Rc::from([parsed]));
+    }
+    selector_parse_cache::get_or_parse_list(selector, |selector| {
+        split_selector_group(selector)
+            .iter()
+            .map(|single| parse_selector_chain_cached(single))
+            .collect()
+    })
+}
+
+/// `split_selector_group`, memoized in a bounded LRU cache.
+fn split_selector_group_cached(selector: &str) -> Rc<[Box<str>]> {
+    selector_parse_cache::get_or_split(selector, split_selector_group)
 }
 
 fn single_class_selector<'a>(
@@ -4103,20 +4332,26 @@ mod tests {
         register_rule("#item.big::before", &[("left", "40px")]);
 
         assert_eq!(
-            document.computed_style_for(item.id).left,
+            document.computed_style_for(item.id).left(),
             w3cos_std::style::Dimension::Px(10.0)
         );
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::before").left,
+            document
+                .computed_pseudo_style_for(item.id, "::before")
+                .left(),
             w3cos_std::style::Dimension::Px(20.0)
         );
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::after").left,
+            document
+                .computed_pseudo_style_for(item.id, "::after")
+                .left(),
             w3cos_std::style::Dimension::Px(30.0)
         );
         item.set_attribute(&mut document, "class", "big");
         assert_eq!(
-            document.computed_pseudo_style_for(item.id, "::before").left,
+            document
+                .computed_pseudo_style_for(item.id, "::before")
+                .left(),
             w3cos_std::style::Dimension::Px(40.0)
         );
     }
@@ -4160,5 +4395,572 @@ mod tests {
         assert!(
             matching_pseudo_declarations_for_node(&document, target.id, "::first-line").is_empty()
         );
+    }
+
+    // ---- GB-49: RuleSet candidate dedup and selector-list caching ----
+
+    fn gb49_sorted_unique(mut v: Vec<usize>) -> Vec<usize> {
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn gb49_assert_unique(label: &str, v: &[usize]) {
+        let mut sorted = v.to_vec();
+        sorted.sort_unstable();
+        let mut unique = sorted.clone();
+        unique.dedup();
+        assert_eq!(sorted, unique, "{label}: duplicate candidates in {v:?}");
+    }
+
+    /// Reference: every rule index whose bucket key the element carries,
+    /// computed by scanning the registered rules directly.
+    fn gb49_node_candidates(document: &Document, node: NodeId) -> Vec<usize> {
+        RULES.with(|rules| rules.borrow().candidate_indices_for_node(document, node))
+    }
+
+    fn gb49_push_class(document: &mut Document, node: NodeId, class: &str) {
+        let atom = crate::atom::Atom::intern(class);
+        document.get_node_mut(node).class_list.push(atom);
+    }
+
+    fn gb49_push_attr(document: &mut Document, node: NodeId, name: &str, value: &str) {
+        document.get_node_mut(node).attributes.push((
+            crate::atom::Atom::intern(name),
+            crate::node::AttrValue::new(value),
+        ));
+    }
+
+    #[test]
+    fn gb49_candidates_dedup_repeated_class_tokens_and_attribute_keys() {
+        setup();
+        register_rule("*", &[("color", "black")]);
+        register_rule("div", &[("color", "black")]);
+        register_rule("#main", &[("color", "black")]);
+        register_rule(".dup", &[("color", "red")]);
+        register_rule(".dup.extra", &[("color", "red")]);
+        register_rule(".other", &[("color", "red")]);
+        register_rule("[data-k]", &[("color", "blue")]);
+        register_rule("[data-k=v]", &[("color", "blue")]);
+        register_rule("[data-z]", &[("color", "blue")]);
+        register_rule("span", &[("color", "blue")]);
+
+        let mut document = Document::new();
+        let item = document.create_element("div");
+        item.set_attribute(&mut document, "id", "main");
+        item.set_attribute(&mut document, "class", "dup other");
+        item.set_attribute(&mut document, "data-k", "v");
+        // Repeated class token and attribute names that share an index key.
+        gb49_push_class(&mut document, item.id, "dup");
+        gb49_push_class(&mut document, item.id, "other");
+        gb49_push_attr(&mut document, item.id, "DATA-K", "v");
+        gb49_push_attr(&mut document, item.id, "svg:data-k", "v");
+        document.append_child(document.body().id, item.id);
+
+        let candidates = gb49_node_candidates(&document, item.id);
+        gb49_assert_unique("mixed buckets", &candidates);
+        // *, div, #main, .dup, .other, [data-k], [data-k=v]; `.dup.extra` may be
+        // bucketed under `extra`, which the node does not carry.
+        assert!((7..=8).contains(&candidates.len()), "{candidates:?}");
+
+        let decls = matching_declarations_for_node(&document, item.id);
+        let colors = decls.iter().filter(|(p, _, _)| p == "color").count();
+        assert_eq!(colors, 7, "each matched rule contributes once: {decls:?}");
+
+        // Context path with duplicated class and attribute keys.
+        let mut context = SelectorContext::new("div", Some("main"), &["dup", "other", "dup"]);
+        context.attributes = vec![
+            ("data-k".to_string(), "v".to_string()),
+            ("DATA-K".to_string(), "v".to_string()),
+        ];
+        let context_candidates =
+            RULES.with(|rules| rules.borrow().candidate_indices_for_context(&context));
+        gb49_assert_unique("context", &context_candidates);
+        assert!(
+            (7..=8).contains(&context_candidates.len()),
+            "{context_candidates:?}"
+        );
+        assert_eq!(
+            gb49_sorted_unique(context_candidates),
+            gb49_sorted_unique(candidates.clone())
+        );
+    }
+
+    #[test]
+    fn gb49_candidates_empty_single_and_large_lists() {
+        setup();
+        let mut document = Document::new();
+        let bare = document.create_element("p");
+        document.append_child(document.body().id, bare.id);
+        assert!(gb49_node_candidates(&document, bare.id).is_empty());
+
+        register_rule(".only", &[("color", "red")]);
+        let single = document.create_element("p");
+        single.set_attribute(&mut document, "class", "only");
+        document.append_child(document.body().id, single.id);
+        assert_eq!(gb49_node_candidates(&document, single.id).len(), 1);
+
+        // More distinct buckets than the inline seen-bucket storage, each
+        // repeated, plus universal rules.
+        register_rule("*", &[("margin", "0")]);
+        let many = document.create_element("p");
+        document.append_child(document.body().id, many.id);
+        for index in 0..40 {
+            let class = format!("c{index}");
+            register_rule(&format!(".{class}"), &[("color", "red")]);
+            register_rule(&format!(".{class}.x"), &[("color", "blue")]);
+            gb49_push_class(&mut document, many.id, &class);
+            gb49_push_class(&mut document, many.id, &class);
+        }
+        let candidates = gb49_node_candidates(&document, many.id);
+        gb49_assert_unique("large", &candidates);
+        // 1 universal + 40 `.cN` + up to 40 `.cN.x` (bucketed under `x` on main).
+        assert!((41..=81).contains(&candidates.len()), "{candidates:?}");
+        assert!(candidates.len() >= 41);
+        let sorted = gb49_sorted_unique(candidates);
+        assert!(sorted.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn gb49_selector_list_cache_matches_uncached_semantics() {
+        setup();
+        selector_parse_cache::clear_for_test();
+        let mut document = Document::new();
+        let parent = document.create_element("ul");
+        let a = document.create_element("li");
+        a.set_attribute(&mut document, "class", "a");
+        let b = document.create_element("li");
+        b.set_attribute(&mut document, "class", "b");
+        b.set_attribute(&mut document, "data-x", ",");
+        let c = document.create_element("li");
+        c.set_attribute(&mut document, "class", "c");
+        document.append_child(document.body().id, parent.id);
+        document.append_child(parent.id, a.id);
+        document.append_child(parent.id, b.id);
+        document.append_child(parent.id, c.id);
+
+        let lists = [
+            ".a, .b",
+            ".a,.c",
+            " .b , [data-x=\",\"] ",
+            "li:not(.a, .c)",
+            ":not(.a, .b)",
+            "ul:has(> .b, > .zz)",
+            "ul:has(.c, .zz)",
+            "li:nth-child(n of .a, .b)",
+            "[data-x=\",\"], .a",
+            ":not(:not(.a, .b), .c)",
+        ];
+        for selector in lists {
+            for node in [parent.id, a.id, b.id, c.id] {
+                let expected = {
+                    // Reference evaluation through the uncached split.
+                    let trimmed = trim_css_whitespace(selector);
+                    if trimmed.is_empty() || trimmed.starts_with(',') || trimmed.ends_with(',') {
+                        Err(())
+                    } else {
+                        split_selector_group(trimmed)
+                            .into_iter()
+                            .map(|single| parse_selector_chain_cached(&single))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(())
+                            .map(|parsed| {
+                                parsed.into_iter().any(|parsed| {
+                                    matches_chain_node(
+                                        &document,
+                                        node,
+                                        &parsed.chain,
+                                        &parsed.combinators,
+                                        parsed.chain.len() - 1,
+                                        None,
+                                        None,
+                                    )
+                                })
+                            })
+                    }
+                };
+                assert_eq!(
+                    selector_matches_node(selector, &document, node),
+                    expected,
+                    "{selector} on {node:?}"
+                );
+                assert_eq!(
+                    selector_matches_node(selector, &document, node),
+                    expected,
+                    "cached {selector} on {node:?}"
+                );
+                let context = selector_context_for_node(&document, node);
+                let _ = selector_matches_context(selector, &context, &[]);
+                let _ = selector_matches_node_relative_to_scope(
+                    selector, &document, node, parent.id, None,
+                );
+            }
+        }
+
+        for invalid in [", .a", ".a,", "", ".a,, .b", "[data-x=", ":not(.a, [)"] {
+            assert_eq!(
+                selector_matches_node(invalid, &document, a.id),
+                Err(()),
+                "{invalid}"
+            );
+            assert_eq!(
+                selector_matches_node(invalid, &document, a.id),
+                Err(()),
+                "cached {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn gb49_selector_list_and_split_caches_are_reused_and_bounded() {
+        setup();
+        selector_parse_cache::clear_for_test();
+        let mut document = Document::new();
+        let item = document.create_element("div");
+        item.set_attribute(&mut document, "class", "a");
+        document.append_child(document.body().id, item.id);
+
+        for _ in 0..5 {
+            assert_eq!(
+                selector_matches_node(".a, .b", &document, item.id),
+                Ok(true)
+            );
+            assert_eq!(
+                selector_matches_node(".zz, [x=", &document, item.id),
+                Err(())
+            );
+        }
+        assert_eq!(selector_parse_cache::list_parse_count_for_test(), 2);
+
+        let parts = split_selector_group_cached(":scope > .a, .b");
+        assert_eq!(&*parts, &*split_selector_group_cached(":scope > .a, .b"));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(selector_parse_cache::split_count_for_test(), 1);
+
+        for index in 0..(selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY + 20) {
+            let selector = format!(".g{index}, .h{index}");
+            let _ = selector_matches_node(&selector, &document, item.id);
+            let _ = split_selector_group_cached(&selector);
+        }
+        let (lists, splits) = selector_parse_cache::list_cache_len_for_test();
+        assert!(lists <= selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY);
+        assert!(splits <= selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn gb49_pseudo_class_selector_lists_match_through_cache() {
+        setup();
+        selector_parse_cache::clear_for_test();
+        register_rule(".a:not(.b, .c)", &[("color", "red")]);
+        register_rule("ul:has(> .b, > .c)", &[("color", "black")]);
+        register_rule("ul:has(.c)", &[("color", "white")]);
+        register_rule("li:not([data-x=\",\"], .c)", &[("margin", "1px")]);
+
+        let mut document = Document::new();
+        let parent = document.create_element("ul");
+        let a = document.create_element("li");
+        a.set_attribute(&mut document, "class", "a");
+        let b = document.create_element("li");
+        b.set_attribute(&mut document, "class", "b");
+        let c = document.create_element("li");
+        c.set_attribute(&mut document, "class", "c");
+        c.set_attribute(&mut document, "data-x", ",");
+        document.append_child(document.body().id, parent.id);
+        document.append_child(parent.id, a.id);
+        document.append_child(parent.id, b.id);
+        document.append_child(parent.id, c.id);
+
+        let color = |node: NodeId| {
+            matching_declarations_for_node(&document, node)
+                .into_iter()
+                .filter(|(p, _, _)| p == "color")
+                .map(|(_, v, _)| v)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            assert_eq!(color(a.id), vec!["red"]);
+            assert!(color(b.id).is_empty());
+            assert!(color(c.id).is_empty());
+            assert_eq!(color(parent.id), vec!["black", "white"]);
+            let margin = |node: NodeId| {
+                matching_declarations_for_node(&document, node)
+                    .iter()
+                    .any(|(p, _, _)| p == "margin")
+            };
+            assert!(margin(a.id) && margin(b.id) && !margin(c.id));
+        }
+        // Repeated evaluations reuse the cached lists.
+        let before = selector_parse_cache::list_parse_count_for_test();
+        let _ = color(a.id);
+        assert_eq!(selector_parse_cache::list_parse_count_for_test(), before);
+    }
+
+    /// GB-49 microbench: Code-OSS-like RuleSet candidate collection plus
+    /// pseudo-class selector-list matching. Run with
+    /// `cargo test -p w3cos-dom --lib gb49_microbench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gb49_microbench_candidates_and_pseudo_lists() {
+        use std::time::Instant;
+        setup();
+        // Stylesheet: universal, tag, id, class and attribute buckets.
+        for index in 0..40 {
+            register_rule("*", &[("box-sizing", "border-box")]);
+            register_rule(&format!("div.u{index}"), &[("color", "red")]);
+        }
+        for index in 0..300 {
+            register_rule(&format!(".monaco-c{index}"), &[("color", "red")]);
+            register_rule(&format!(".monaco-c{index}.focused"), &[("color", "blue")]);
+            register_rule(&format!("[data-k{index}]"), &[("color", "green")]);
+            register_rule(&format!("span.t{index}"), &[("color", "green")]);
+        }
+        for index in 0..60 {
+            register_rule(&format!("#id{index}"), &[("color", "black")]);
+        }
+        // Pseudo-class selector lists.
+        register_rule(
+            ".row:not(.disabled, .hidden, [aria-hidden=true])",
+            &[("opacity", "1")],
+        );
+        register_rule(".row:not(.x)", &[("opacity", "1")]);
+        register_rule(
+            ".pane:has(> .monaco-c1, > .monaco-c2, .monaco-c3)",
+            &[("display", "flex")],
+        );
+        register_rule(
+            ".row:nth-child(2n+1 of .odd, .monaco-c4)",
+            &[("opacity", "1")],
+        );
+
+        let mut document = Document::new();
+        let pane = document.create_element("div");
+        pane.set_attribute(&mut document, "class", "pane");
+        document.append_child(document.body().id, pane.id);
+        let mut nodes = Vec::new();
+        for index in 0..400 {
+            let row = document.create_element(if index % 3 == 0 { "span" } else { "div" });
+            let class = format!(
+                "row monaco-c{} monaco-c{} t{}{}",
+                index % 300,
+                (index * 7) % 300,
+                index % 300,
+                if index % 5 == 0 { " focused" } else { "" }
+            );
+            row.set_attribute(&mut document, "class", &class);
+            if index % 4 == 0 {
+                row.set_attribute(&mut document, "id", &format!("id{}", index % 60));
+            }
+            row.set_attribute(&mut document, &format!("data-k{}", index % 300), "v");
+            document.append_child(pane.id, row.id);
+            nodes.push(row.id);
+        }
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "class", "monaco-c2");
+        document.append_child(pane.id, child.id);
+
+        let candidate_pass = || {
+            let mut total = 0usize;
+            RULES.with(|rules| {
+                let rules = rules.borrow();
+                for &node in &nodes {
+                    total += rules.candidate_indices_for_node(&document, node).len();
+                    rules.for_each_candidate_bucket(&document, node, |bucket| {
+                        total += bucket.len();
+                    });
+                }
+            });
+            total
+        };
+        let cascade_pass = || {
+            let mut total = 0usize;
+            for &node in &nodes {
+                total += matching_declarations_for_node(&document, node).len();
+                total += matching_rule_indices_for_node(&document, node).len();
+            }
+            total += matching_declarations_for_node(&document, pane.id).len();
+            total
+        };
+        let selector_pass = || {
+            let mut total = 0usize;
+            for &node in &nodes {
+                for selector in [
+                    ".row:not(.disabled, .hidden)",
+                    ".monaco-c1, .monaco-c2, .row",
+                    ".row:not(.x, .y)",
+                ] {
+                    total += document.matches_selector(node, selector).unwrap_or(false) as usize;
+                }
+            }
+            total
+        };
+
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let bench = |name: &str, iterations: usize, f: &dyn Fn() -> usize| {
+            let mut samples = Vec::new();
+            let mut checksum = 0;
+            for _ in 0..5 {
+                checksum = f();
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    checksum = checksum.wrapping_add(f());
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1e3 / iterations as f64);
+            }
+            println!(
+                "GB49BENCH {name} median_ms_per_pass={:.4} samples={:?} checksum={checksum}",
+                median(samples.clone()),
+                samples
+                    .iter()
+                    .map(|s| (s * 1e4).round() / 1e4)
+                    .collect::<Vec<_>>()
+            );
+        };
+        bench("candidates", 200, &candidate_pass);
+        bench("cascade", 50, &cascade_pass);
+        bench("selector_lists", 50, &selector_pass);
+    }
+}
+
+/// A rule's compound chain whose compounds are interned per thread.
+///
+/// Indexing and iteration hand out `&CompoundSelector`, so matching code is
+/// unchanged. Interned compounds are held weakly in the pool, so removing
+/// rules releases compounds that no rule references any more.
+#[derive(Debug, Clone, Default)]
+struct SelectorChain(Box<[Rc<CompoundSelector>]>);
+
+thread_local! {
+    /// Hash of a compound to the interned copies with that hash. Keys hold no
+    /// compound data of their own, and dead entries are pruned as they are met.
+    static COMPOUND_POOL: RefCell<std::collections::HashMap<u64, Vec<std::rc::Weak<CompoundSelector>>>> =
+        RefCell::new(std::collections::HashMap::new());
+}
+
+impl SelectorChain {
+    fn intern(chain: Vec<CompoundSelector>) -> Self {
+        use std::hash::BuildHasher;
+        Self(
+            chain
+                .into_iter()
+                .map(|compound| {
+                    COMPOUND_POOL.with(|pool| {
+                        let mut pool = pool.borrow_mut();
+                        let hash = pool.hasher().hash_one(&compound);
+                        let bucket = pool.entry(hash).or_default();
+                        let mut found = None;
+                        bucket.retain(|weak| match weak.upgrade() {
+                            Some(shared) => {
+                                if found.is_none() && *shared == compound {
+                                    found = Some(shared);
+                                }
+                                true
+                            }
+                            None => false,
+                        });
+                        if let Some(shared) = found {
+                            return shared;
+                        }
+                        let shared = Rc::new(compound);
+                        bucket.push(Rc::downgrade(&shared));
+                        shared
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    #[cfg(test)]
+    fn as_slice(&self) -> Vec<CompoundSelector> {
+        self.0.iter().map(|compound| (**compound).clone()).collect()
+    }
+}
+
+impl SelectorChain {
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn last(&self) -> Option<&CompoundSelector> {
+        self.0.last().map(|compound| &**compound)
+    }
+
+    fn get(&self, index: usize) -> Option<&CompoundSelector> {
+        self.0.get(index).map(|compound| &**compound)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &CompoundSelector> {
+        self.0.iter().map(|compound| &**compound)
+    }
+}
+
+/// Borrowed selector chain: either a freshly parsed chain or an interned
+/// rule chain. Lets the matchers take both without copying.
+#[derive(Clone, Copy)]
+enum ChainRef<'a> {
+    Plain(&'a [CompoundSelector]),
+    Interned(&'a SelectorChain),
+}
+
+impl<'a> From<&'a [CompoundSelector]> for ChainRef<'a> {
+    fn from(chain: &'a [CompoundSelector]) -> Self {
+        Self::Plain(chain)
+    }
+}
+
+impl<'a> From<&'a Vec<CompoundSelector>> for ChainRef<'a> {
+    fn from(chain: &'a Vec<CompoundSelector>) -> Self {
+        Self::Plain(chain)
+    }
+}
+
+impl<'a> From<&'a SelectorChain> for ChainRef<'a> {
+    fn from(chain: &'a SelectorChain) -> Self {
+        Self::Interned(chain)
+    }
+}
+
+impl<'a> ChainRef<'a> {
+    fn len(self) -> usize {
+        match self {
+            Self::Plain(chain) => chain.len(),
+            Self::Interned(chain) => chain.len(),
+        }
+    }
+
+    fn get(self, index: usize) -> Option<&'a CompoundSelector> {
+        match self {
+            Self::Plain(chain) => chain.get(index),
+            Self::Interned(chain) => chain.get(index),
+        }
+    }
+
+    fn last(self) -> Option<&'a CompoundSelector> {
+        match self {
+            Self::Plain(chain) => chain.last(),
+            Self::Interned(chain) => chain.last(),
+        }
+    }
+}
+
+impl std::ops::Index<usize> for ChainRef<'_> {
+    type Output = CompoundSelector;
+
+    fn index(&self, index: usize) -> &CompoundSelector {
+        self.get(index).expect("selector chain index out of bounds")
+    }
+}
+
+impl std::ops::Index<usize> for SelectorChain {
+    type Output = CompoundSelector;
+
+    fn index(&self, index: usize) -> &CompoundSelector {
+        &self.0[index]
     }
 }

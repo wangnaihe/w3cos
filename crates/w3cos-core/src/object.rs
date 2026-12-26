@@ -10,10 +10,10 @@ type FastMap<K, V> = FxHashMap<K, V>;
 type FastSet<K> = std::collections::HashSet<K, FxBuildHasher>;
 
 use crate::heap::{HeapAllocation, HeapKind};
-use crate::js_string::JsString;
+use crate::js_string::{JsString, SharedKey};
 use crate::property_map::PropertyMap;
 use crate::proxy::ProxyHandler;
-use crate::value::{FunctionData, JsObjectRef, Value};
+use crate::value::{CompactObjectRef, FunctionData, Value};
 
 #[derive(Clone)]
 pub(crate) enum PrivateElement {
@@ -29,35 +29,276 @@ pub(crate) enum PrivateElement {
 /// is a few levels deep, so lookups are a short linear scan and the buffer
 /// grows one slot at a time while small.
 #[derive(Clone, Default)]
-pub(crate) struct BrandSet(Vec<u64>);
+pub(crate) struct BrandSet {
+    first: Option<std::num::NonZeroU64>,
+    rest: Option<Box<Vec<u64>>>,
+}
+
+const _: () = assert!(std::mem::size_of::<BrandSet>() == 16);
 
 impl BrandSet {
     /// Adds `brand`; `false` when it was already present.
     pub(crate) fn insert(&mut self, brand: u64) -> bool {
-        if self.0.contains(&brand) {
+        if self.contains(&brand) {
             return false;
         }
-        if self.0.len() == self.0.capacity() && self.0.len() < 4 {
-            self.0.reserve_exact(1);
+        if self.first.is_none()
+            && let Some(nz) = std::num::NonZeroU64::new(brand)
+        {
+            self.first = Some(nz);
+            return true;
         }
-        self.0.push(brand);
+        let rest = self.rest.get_or_insert_with(|| Box::new(Vec::new()));
+        if rest.len() == rest.capacity() && rest.len() < 4 {
+            rest.reserve_exact(1);
+        }
+        rest.push(brand);
         true
     }
 
     pub(crate) fn contains(&self, brand: &u64) -> bool {
-        self.0.contains(brand)
+        if let Some(first) = self.first
+            && first.get() == *brand
+        {
+            return true;
+        }
+        self.rest.as_deref().is_some_and(|v| v.contains(brand))
     }
 
     pub(crate) fn capacity(&self) -> usize {
-        self.0.capacity()
+        usize::from(self.first.is_some()) + self.rest.as_deref().map_or(0, Vec::capacity)
+    }
+
+    fn is_empty_runtime(&self) -> bool {
+        self.first.is_none() && self.rest.as_deref().is_none_or(Vec::is_empty)
     }
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.0.len()
+        usize::from(self.first.is_some()) + self.rest.as_deref().map_or(0, Vec::len)
     }
 }
 
+/// Own keys marked non-enumerable, packed into one 8-byte tagged pointer:
+/// - `0`: empty
+/// - bit 0 == 0 (non-zero): `Rc::into_raw` of a single [`SharedKey`] (`String`, 8-aligned)
+/// - bit 0 == 1: `Box::into_raw` of [`KeySetMany`] | 1 (2..=8 keys linear vec, >8 hash set)
+pub(crate) struct KeySet(usize);
+
+const KEY_SET_MANY_TAG: usize = 1;
+
+const _: () = assert!(std::mem::size_of::<KeySet>() == 8);
+const _: () = assert!(std::mem::align_of::<String>() >= 2);
+const _: () = assert!(std::mem::align_of::<KeySetMany>() >= 2);
+
+impl Default for KeySet {
+    #[inline]
+    fn default() -> Self {
+        Self(0)
+    }
+}
+
+impl Drop for KeySet {
+    fn drop(&mut self) {
+        let raw = self.0;
+        if raw == 0 {
+            return;
+        }
+        unsafe {
+            if raw & KEY_SET_MANY_TAG == 0 {
+                drop(SharedKey::from_raw(raw as *const String));
+            } else {
+                drop(Box::from_raw((raw & !KEY_SET_MANY_TAG) as *mut KeySetMany));
+            }
+        }
+    }
+}
+
+impl Clone for KeySet {
+    fn clone(&self) -> Self {
+        let raw = self.0;
+        if raw == 0 {
+            return Self(0);
+        }
+        unsafe {
+            if raw & KEY_SET_MANY_TAG == 0 {
+                Rc::increment_strong_count(raw as *const String);
+                Self(raw)
+            } else {
+                let cloned = (&*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany)).clone();
+                Self((Box::into_raw(Box::new(cloned)) as usize) | KEY_SET_MANY_TAG)
+            }
+        }
+    }
+}
+
+enum KeySetIter<'a> {
+    Empty,
+    One(std::iter::Once<&'a str>),
+    Few(std::slice::Iter<'a, SharedKey>),
+    Many(std::collections::hash_set::Iter<'a, SharedKey>),
+}
+
+impl<'a> Iterator for KeySetIter<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(it) => it.next(),
+            Self::Few(it) => it.next().map(SharedKey::as_str),
+            Self::Many(it) => it.next().map(SharedKey::as_str),
+        }
+    }
+}
+
+impl KeySet {
+    #[inline]
+    fn from_one(key: SharedKey) -> Self {
+        let raw = key.into_raw() as usize;
+        debug_assert!(raw != 0 && raw & KEY_SET_MANY_TAG == 0);
+        Self(raw)
+    }
+
+    #[inline]
+    pub(crate) fn contains(&self, key: &str) -> bool {
+        let raw = self.0;
+        if raw == 0 {
+            return false;
+        }
+        unsafe {
+            if raw & KEY_SET_MANY_TAG == 0 {
+                (*(raw as *const String)).as_str() == key
+            } else {
+                match &*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany) {
+                    KeySetMany::Few(list) => list.iter().any(|k| k.as_str() == key),
+                    KeySetMany::Many(set) => set.contains(key),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: &str) -> bool {
+        let raw = self.0;
+        if raw == 0 {
+            *self = Self::from_one(SharedKey::new(key));
+            return true;
+        }
+        if raw & KEY_SET_MANY_TAG == 0 {
+            let existing_str = unsafe { (*(raw as *const String)).as_str() };
+            if existing_str == key {
+                return false;
+            }
+            let prev = unsafe { SharedKey::from_raw(raw as *const String) };
+            let mut list = Vec::with_capacity(2);
+            list.push(prev);
+            list.push(SharedKey::new(key));
+            let next = Box::into_raw(Box::new(KeySetMany::Few(list))) as usize;
+            self.0 = next | KEY_SET_MANY_TAG;
+            return true;
+        }
+        let inner = unsafe { &mut *((raw & !KEY_SET_MANY_TAG) as *mut KeySetMany) };
+        match inner {
+            KeySetMany::Few(list) => {
+                if list.iter().any(|k| k.as_str() == key) {
+                    return false;
+                }
+                if list.len() >= KEY_SET_LINEAR {
+                    let mut set: FastSet<SharedKey> = std::mem::take(list).into_iter().collect();
+                    set.insert(SharedKey::new(key));
+                    *inner = KeySetMany::Many(set);
+                } else {
+                    if list.len() == list.capacity() {
+                        list.reserve_exact(1);
+                    }
+                    list.push(SharedKey::new(key));
+                }
+                true
+            }
+            KeySetMany::Many(set) => set.insert(SharedKey::new(key)),
+        }
+    }
+
+    pub(crate) fn remove(&mut self, key: &str) -> bool {
+        let raw = self.0;
+        if raw == 0 {
+            return false;
+        }
+        if raw & KEY_SET_MANY_TAG == 0 {
+            let matches = unsafe { (*(raw as *const String)).as_str() == key };
+            if matches {
+                unsafe { drop(SharedKey::from_raw(raw as *const String)) };
+                self.0 = 0;
+                true
+            } else {
+                false
+            }
+        } else {
+            let inner = unsafe { &mut *((raw & !KEY_SET_MANY_TAG) as *mut KeySetMany) };
+            let (removed, collapse) = match inner {
+                KeySetMany::Few(list) => {
+                    let Some(pos) = list.iter().position(|k| k.as_str() == key) else {
+                        return false;
+                    };
+                    list.swap_remove(pos);
+                    let collapse = match list.len() {
+                        0 => Some(Self(0)),
+                        1 => Some(Self::from_one(list.pop().unwrap())),
+                        _ => None,
+                    };
+                    (true, collapse)
+                }
+                KeySetMany::Many(set) => {
+                    let removed = set.remove(key);
+                    let collapse = if set.is_empty() { Some(Self(0)) } else { None };
+                    (removed, collapse)
+                }
+            };
+            if let Some(next) = collapse {
+                *self = next;
+            }
+            removed
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0 == 0
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        let raw = self.0;
+        if raw == 0 {
+            KeySetIter::Empty
+        } else if raw & KEY_SET_MANY_TAG == 0 {
+            let s = unsafe { (*(raw as *const String)).as_str() };
+            KeySetIter::One(std::iter::once(s))
+        } else {
+            match unsafe { &*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany) } {
+                KeySetMany::Few(list) => KeySetIter::Few(list.iter()),
+                KeySetMany::Many(set) => KeySetIter::Many(set.iter()),
+            }
+        }
+    }
+
+    fn boxed_bytes(&self) -> usize {
+        let raw = self.0;
+        if raw == 0 || raw & KEY_SET_MANY_TAG == 0 {
+            0
+        } else {
+            let inner = unsafe { &*((raw & !KEY_SET_MANY_TAG) as *const KeySetMany) };
+            std::mem::size_of::<KeySetMany>()
+                + match inner {
+                    KeySetMany::Few(list) => list.capacity() * std::mem::size_of::<SharedKey>(),
+                    KeySetMany::Many(set) => set.capacity() * std::mem::size_of::<SharedKey>(),
+                }
+        }
+    }
+}
+
+/// Rare class / private / enumerability state. Almost every ordinary object
+/// never touches these; they live behind [`JsObject::rare`] so empty objects
+/// stay slab-dense.
 /// Private elements keyed by (brand, name). Boxed on first insert: most
 /// rare records (a private brand, a non-enumerable key) never hold one.
 #[derive(Clone, Default)]
@@ -101,37 +342,13 @@ impl PrivateElements {
     }
 }
 
-/// Own keys marked non-enumerable, boxed on first insert.
-#[derive(Clone, Default)]
-pub(crate) struct KeySet(Option<Box<FastSet<String>>>);
-
-impl KeySet {
-    pub(crate) fn contains(&self, key: &str) -> bool {
-        self.0.as_ref().is_some_and(|set| set.contains(key))
-    }
-
-    pub(crate) fn insert(&mut self, key: String) -> bool {
-        self.0.get_or_insert_with(Default::default).insert(key)
-    }
-
-    pub(crate) fn remove(&mut self, key: &str) -> bool {
-        self.0.as_mut().is_some_and(|set| set.remove(key))
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.as_ref().is_none_or(|set| set.is_empty())
-    }
-
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &String> {
-        self.0.iter().flat_map(|set| set.iter())
-    }
-
-    fn boxed_bytes(&self) -> usize {
-        self.0
-            .as_ref()
-            .map_or(0, |_| std::mem::size_of::<FastSet<String>>())
-    }
+#[derive(Clone)]
+pub(crate) enum KeySetMany {
+    Few(Vec<SharedKey>),
+    Many(FastSet<SharedKey>),
 }
+
+const KEY_SET_LINEAR: usize = 8;
 
 /// Rare class / private / enumerability state. Almost every ordinary object
 /// never touches these; they live behind [`JsObject::rare`] so empty objects
@@ -146,8 +363,6 @@ pub(crate) struct RareObjectData {
     pub(crate) class_brand: Option<std::num::NonZeroU64>,
     /// Usually one brand per class in the instance's chain, so a short
     /// vector instead of a `HashSet` (no hasher state, no bucket table).
-    pub(crate) private_brands: BrandSet,
-    pub(crate) private_elements: PrivateElements,
     /// Own keys that are not enumerable. Ordinary data properties default to
     /// enumerable; `Object.defineProperty` can clear the flag so `for-in` and
     /// `CopyDataProperties` skip them, matching ECMAScript.
@@ -160,6 +375,7 @@ pub(crate) struct RareObjectData {
 /// proxy trap table and the call slot.
 #[derive(Clone, Default)]
 pub(crate) struct ColdRareData {
+    pub(crate) private_elements: PrivateElements,
     /// Derived-class instance initializers waiting for their corresponding
     /// `super(...)` call to return. This is internal execution state, not an
     /// observable JavaScript property.
@@ -191,7 +407,117 @@ impl RareObjectData {
 }
 
 /// `HeapAllocation::aux` bit: an own `__w3cos_getter_` key may exist.
+/// `HeapAllocation::aux` bit: the object has private brands in
+/// [`SIDE_PRIVATE_BRANDS`] instead of a `Box<RareObjectData>`.
+const AUX_SIDE_BRANDS: u8 = 1 << 2;
+/// `HeapAllocation::aux` bit: the object owns a [`crate::promise`] state in
+/// `PROMISE_OWNER` keyed by its address.
+const AUX_PROMISE_STATE: u8 = 1 << 3;
+
+const _: () = assert!(std::mem::size_of::<RareObjectData>() == 24);
+
+thread_local! {
+    /// Private brands of objects whose only rare state is those brands, keyed
+    /// by the object's address. Single non-zero brands store directly as u64
+    /// (16B/entry instead of 24B for BrandSet); sentinel 0 spills multi-brand
+    /// instances into SIDE_PRIVATE_BRANDS_MULTI.
+    static SIDE_PRIVATE_BRANDS: RefCell<FastMap<usize, u64>> = RefCell::new(FastMap::default());
+    static SIDE_PRIVATE_BRANDS_MULTI: RefCell<FastMap<usize, BrandSet>> = RefCell::new(FastMap::default());
+}
+
+fn side_brand_insert(key: usize, brand: u64) {
+    SIDE_PRIVATE_BRANDS.with(|side| {
+        let mut side = side.borrow_mut();
+        match side.get_mut(&key) {
+            None => {
+                if brand != 0 {
+                    side.insert(key, brand);
+                } else {
+                    side.insert(key, 0);
+                    SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+                        multi.borrow_mut().entry(key).or_default().insert(0);
+                    });
+                }
+            }
+            Some(existing) if *existing == brand && brand != 0 => {}
+            Some(existing) if *existing == 0 => {
+                SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+                    multi.borrow_mut().entry(key).or_default().insert(brand);
+                });
+            }
+            Some(existing) => {
+                let first = *existing;
+                *existing = 0;
+                SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+                    let mut multi = multi.borrow_mut();
+                    let set = multi.entry(key).or_default();
+                    set.insert(first);
+                    set.insert(brand);
+                });
+            }
+        }
+    });
+}
+
+fn side_brand_contains(key: usize, brand: u64) -> bool {
+    SIDE_PRIVATE_BRANDS.with(|side| match side.borrow().get(&key).copied() {
+        None => false,
+        Some(0) => SIDE_PRIVATE_BRANDS_MULTI
+            .with(|multi| multi.borrow().get(&key).is_some_and(|s| s.contains(&brand))),
+        Some(single) => single == brand,
+    })
+}
+
+fn side_brand_store(key: usize, brands: BrandSet) {
+    if brands.rest.is_none()
+        && let Some(first) = brands.first
+    {
+        SIDE_PRIVATE_BRANDS.with(|side| {
+            side.borrow_mut().insert(key, first.get());
+        });
+        return;
+    }
+    SIDE_PRIVATE_BRANDS.with(|side| {
+        side.borrow_mut().insert(key, 0);
+    });
+    SIDE_PRIVATE_BRANDS_MULTI.with(|multi| {
+        multi.borrow_mut().insert(key, brands);
+    });
+}
+
+fn side_brand_take(key: usize) -> Option<BrandSet> {
+    let entry = SIDE_PRIVATE_BRANDS.with(|side| side.borrow_mut().remove(&key))?;
+    if entry == 0 {
+        return SIDE_PRIVATE_BRANDS_MULTI.with(|multi| multi.borrow_mut().remove(&key));
+    }
+    let mut set = BrandSet::default();
+    set.insert(entry);
+    Some(set)
+}
+
+fn side_brand_drop(key: usize) {
+    let removed = SIDE_PRIVATE_BRANDS
+        .try_with(|side| side.borrow_mut().remove(&key))
+        .ok()
+        .flatten();
+    if removed == Some(0) {
+        let _ = SIDE_PRIVATE_BRANDS_MULTI.try_with(|multi| multi.borrow_mut().remove(&key));
+    }
+}
+
+impl Drop for JsObject {
+    fn drop(&mut self) {
+        let aux = self.heap_allocation.aux();
+        if aux & AUX_SIDE_BRANDS != 0 {
+            side_brand_drop(std::ptr::from_ref(self) as usize);
+        }
+        if aux & AUX_PROMISE_STATE != 0 {
+            crate::promise::drop_owned_state(std::ptr::from_ref(self) as usize);
+        }
+    }
+}
 const AUX_HAS_GETTER: u8 = 1;
+const AUX_HAS_BIGINT: u8 = 1 << 1;
 
 /// A JavaScript-like dynamic object with string-keyed properties,
 /// prototype chain, and optional Proxy handler for trap interception.
@@ -204,12 +530,15 @@ const AUX_HAS_GETTER: u8 = 1;
 pub struct JsObject {
     /// Own string-keyed data properties. Empty is heap-free; ≤4 stay inline.
     pub(crate) properties: PropertyMap,
-    pub(crate) prototype: Option<JsObjectRef>,
+    pub(crate) prototype: Option<CompactObjectRef>,
     /// Lazily boxed rare state: class / private / enumerability fields, the
     /// proxy handler and the call slot. `None` on ordinary objects.
     pub(crate) rare: Option<Box<RareObjectData>>,
     heap_allocation: HeapAllocation,
 }
+
+const _: () = assert!(std::mem::size_of::<JsObject>() == 32);
+const _: () = assert!(std::mem::size_of::<RefCell<JsObject>>() == 40);
 
 impl JsObject {
     /// Kept in the heap ticket's spare byte so `JsObject` has no padding
@@ -229,6 +558,44 @@ impl JsObject {
         });
     }
 
+    #[inline]
+    pub(crate) fn has_bigint_value(&self) -> bool {
+        self.heap_allocation.aux() & AUX_HAS_BIGINT != 0
+    }
+
+    #[inline]
+    fn set_has_bigint_value(&self, value: bool) {
+        if value {
+            crate::bigint::note_bigint_created();
+        }
+        let aux = self.heap_allocation.aux();
+        self.heap_allocation.set_aux(if value {
+            aux | AUX_HAS_BIGINT
+        } else {
+            aux & !AUX_HAS_BIGINT
+        });
+    }
+
+    fn init_aux_flags(&self) {
+        let mut has_getter = false;
+        let mut has_bigint = false;
+        let _ = self.properties.any_key(|key| {
+            let s = key.as_str();
+            if s.starts_with("__w3cos_getter_") {
+                has_getter = true;
+            } else if s == crate::bigint::VALUE {
+                has_bigint = true;
+            }
+            has_getter && has_bigint
+        });
+        if has_getter {
+            self.set_has_getter_properties(true);
+        }
+        if has_bigint {
+            self.set_has_bigint_value(true);
+        }
+    }
+
     pub fn new() -> Self {
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         Self {
@@ -237,6 +604,31 @@ impl JsObject {
             rare: None,
             heap_allocation,
         }
+    }
+
+    pub(crate) fn mark_promise_state(&self) {
+        self.heap_allocation
+            .set_aux(self.heap_allocation.aux() | AUX_PROMISE_STATE);
+    }
+
+    #[inline]
+    pub(crate) fn has_promise_state(&self) -> bool {
+        self.heap_allocation.aux() & AUX_PROMISE_STATE != 0
+    }
+
+    pub(crate) fn from_property_map(properties: PropertyMap) -> Self {
+        let has_getter = properties
+            .keys()
+            .any(|key| key.starts_with("__w3cos_getter_"));
+        let object = Self {
+            properties,
+            prototype: None,
+            rare: None,
+            heap_allocation: HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>()),
+        };
+        object.set_has_getter_properties(has_getter);
+        object.refresh_heap_accounting();
+        object
     }
 
     pub fn from_map(map: HashMap<String, Value>) -> Self {
@@ -249,8 +641,6 @@ impl JsObject {
 
     fn from_interned_map(properties: HashMap<JsString, Value>) -> Self {
         let properties = PropertyMap::from_interned_hashmap(properties);
-        let has_getter_properties =
-            properties.any_key(|key| key.as_str().starts_with("__w3cos_getter_"));
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let object = Self {
             properties,
@@ -258,7 +648,7 @@ impl JsObject {
             rare: None,
             heap_allocation,
         };
-        object.set_has_getter_properties(has_getter_properties);
+        object.init_aux_flags();
         object.refresh_heap_accounting();
         object
     }
@@ -270,8 +660,6 @@ impl JsObject {
             .map(|(key, value)| (JsString::intern(&key), value))
             .collect();
         let properties = PropertyMap::from_interned_hashmap(properties);
-        let has_getter_properties =
-            properties.any_key(|key| key.as_str().starts_with("__w3cos_getter_"));
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let object = Self {
             properties,
@@ -282,7 +670,7 @@ impl JsObject {
             }))),
             heap_allocation,
         };
-        object.set_has_getter_properties(has_getter_properties);
+        object.init_aux_flags();
         object.refresh_heap_accounting();
         object
     }
@@ -312,8 +700,6 @@ impl JsObject {
             .map(|(key, value)| (JsString::intern(&key), value))
             .collect();
         let properties = PropertyMap::from_interned_hashmap(properties);
-        let has_getter_properties =
-            properties.any_key(|key| key.as_str().starts_with("__w3cos_getter_"));
         let heap_allocation = HeapAllocation::new(HeapKind::Object, std::mem::size_of::<Self>());
         let object = Self {
             properties,
@@ -324,7 +710,7 @@ impl JsObject {
             }))),
             heap_allocation,
         };
-        object.set_has_getter_properties(has_getter_properties);
+        object.init_aux_flags();
         object.refresh_heap_accounting();
         object
     }
@@ -347,10 +733,47 @@ impl JsObject {
 
     /// Allocate rare class / private / enumerability state on first use.
     pub(crate) fn ensure_rare(&mut self) -> &mut RareObjectData {
-        if self.rare.is_none() {
-            self.rare = Some(Box::new(RareObjectData::default()));
+        self.rare.get_or_insert_with(Default::default)
+    }
+
+    /// Releases construction-only rare state once a derived-class instance
+    /// initializer has run: drops an empty cold record and, when the rare
+    /// record then holds nothing but private brands, moves those brands back
+    /// to the side table and drops the rare record.
+    pub(crate) fn release_construction_state(&mut self) {
+        let Some(rare) = self.rare.as_mut() else {
+            return;
+        };
+        if let Some(cold) = rare.cold.as_ref() {
+            let empty = cold.private_elements.0.is_none()
+                && cold.pending_class_initializers.is_empty()
+                && cold.proxy_handler.is_none()
+                && cold.call_slot.is_none();
+            if !empty {
+                return;
+            }
+            rare.cold = None;
         }
-        self.rare.as_mut().expect("rare just allocated")
+        if rare.class_brand.is_none() && rare.non_enumerable.is_empty() {
+            self.rare = None;
+        }
+    }
+
+    /// Records that this object was branded by the class whose brand is
+    /// `brand`. Objects without other rare state keep the brands in a side
+    /// table rather than allocating a `RareObjectData`.
+    pub(crate) fn add_private_brand(&mut self, brand: u64) {
+        side_brand_insert(std::ptr::from_ref(&*self) as usize, brand);
+        self.heap_allocation
+            .set_aux(self.heap_allocation.aux() | AUX_SIDE_BRANDS);
+    }
+
+    /// Whether [`Self::add_private_brand`] recorded `brand` on this object.
+    pub(crate) fn has_private_brand(&self, brand: u64) -> bool {
+        if self.heap_allocation.aux() & AUX_SIDE_BRANDS == 0 {
+            return false;
+        }
+        side_brand_contains(std::ptr::from_ref(self) as usize, brand)
     }
 
     fn own_key_enumerable(&self, key: &str) -> bool {
@@ -421,10 +844,10 @@ impl JsObject {
         if self.own_getter(key).is_some() {
             return Value::Undefined;
         }
-        if let Some(ref proto) = self.prototype {
-            if proto.is_live() {
-                return proto.borrow().get_direct(key);
-            }
+        if let Some(ref proto) = self.prototype
+            && let Some(val) = proto.with_borrowed(|p| p.get_direct(key))
+        {
+            return val;
         }
         Value::Undefined
     }
@@ -444,6 +867,8 @@ impl JsObject {
     pub fn set_direct(&mut self, key: &str, value: Value) {
         if key.starts_with("__w3cos_getter_") {
             self.set_has_getter_properties(true);
+        } else if key == crate::bigint::VALUE {
+            self.set_has_bigint_value(true);
         }
         self.properties.insert(JsString::intern(key), value);
         self.refresh_heap_accounting();
@@ -467,6 +892,9 @@ impl JsObject {
         if template.has_getter_properties() {
             self.set_has_getter_properties(true);
         }
+        if template.has_bigint_value() {
+            self.set_has_bigint_value(true);
+        }
         self.refresh_heap_accounting();
         true
     }
@@ -474,7 +902,9 @@ impl JsObject {
     pub fn may_have_getter_properties(&self) -> bool {
         self.has_getter_properties()
             || self.prototype.as_ref().is_some_and(|prototype| {
-                prototype.is_live() && prototype.borrow().may_have_getter_properties()
+                prototype
+                    .with_borrowed(|p| p.may_have_getter_properties())
+                    .unwrap_or(false)
             })
     }
 
@@ -493,10 +923,10 @@ impl JsObject {
         if self.properties.contains_key(key) {
             return true;
         }
-        if let Some(ref proto) = self.prototype {
-            if proto.is_live() {
-                return proto.borrow().has_direct(key);
-            }
+        if let Some(ref proto) = self.prototype
+            && let Some(found) = proto.with_borrowed(|p| p.has_direct(key))
+        {
+            return found;
         }
         false
     }
@@ -525,6 +955,8 @@ impl JsObject {
                 .properties
                 .any_key(|key| key.as_str().starts_with("__w3cos_getter_"));
             self.set_has_getter_properties(has_getter);
+        } else if removed && key == crate::bigint::VALUE {
+            self.set_has_bigint_value(false);
         }
         if removed {
             self.refresh_heap_accounting();
@@ -610,6 +1042,9 @@ impl JsObject {
         if let Some(desc) = descriptor.as_object() {
             let desc = desc.borrow();
             if let Some(val) = desc.properties.get("value") {
+                if key == crate::bigint::VALUE {
+                    self.set_has_bigint_value(true);
+                }
                 self.properties.insert(JsString::intern(key), val.clone());
                 self.properties.remove(&format!("__w3cos_getter_{key}"));
                 self.properties.remove(&format!("__w3cos_setter_{key}"));
@@ -635,7 +1070,7 @@ impl JsObject {
                         rare.non_enumerable.remove(key);
                     }
                 } else {
-                    self.ensure_rare().non_enumerable.insert(key.to_string());
+                    self.ensure_rare().non_enumerable.insert(key);
                 }
             }
             self.refresh_heap_accounting();
@@ -654,10 +1089,12 @@ impl JsObject {
         {
             return None;
         }
-        Some(match &self.prototype {
-            Some(proto) if proto.is_live() => proto.as_value(),
-            _ => Value::Null,
-        })
+        Some(
+            self.prototype
+                .as_ref()
+                .and_then(CompactObjectRef::as_value)
+                .unwrap_or(Value::Null),
+        )
     }
 
     /// `[[GetPrototypeOf]]`.
@@ -668,10 +1105,10 @@ impl JsObject {
                 return trap(&target);
             }
         }
-        match &self.prototype {
-            Some(proto) if proto.is_live() => proto.as_value(),
-            _ => Value::Null,
-        }
+        self.prototype
+            .as_ref()
+            .and_then(CompactObjectRef::as_value)
+            .unwrap_or(Value::Null)
     }
 
     /// `[[SetPrototypeOf]]`.
@@ -686,16 +1123,14 @@ impl JsObject {
     }
 
     fn set_prototype_direct(&mut self, proto: &Value) -> bool {
-        match proto {
-            _ if proto.as_object().is_some() => {
-                self.prototype = Some(proto.as_object().expect("object"));
-                true
-            }
-            _ if proto.is_null() => {
-                self.prototype = None;
-                true
-            }
-            _ => false,
+        if let Some(object) = proto.as_object() {
+            self.prototype = Some(CompactObjectRef::from_ref(object));
+            true
+        } else if proto.is_null() {
+            self.prototype = None;
+            true
+        } else {
+            false
         }
     }
 
@@ -746,37 +1181,37 @@ impl JsObject {
         let property_bytes = self.properties.heap_bytes();
         let mut rare_bytes = 0usize;
         if let Some(rare) = self.rare.as_ref() {
-            let pending_bytes = rare.cold().map_or(0, |cold| {
-                std::mem::size_of::<ColdRareData>().saturating_add(
-                    cold.pending_class_initializers
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<(u64, Value, Value)>()),
-                )
+            let cold_bytes = rare.cold().map_or(0, |cold| {
+                let private_element_bytes = cold
+                    .private_elements
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<((u64, String), PrivateElement)>())
+                    .saturating_add(cold.private_elements.boxed_bytes())
+                    .saturating_add(
+                        cold.private_elements
+                            .keys()
+                            .map(|(_, name)| name.capacity())
+                            .fold(0usize, usize::saturating_add),
+                    );
+                std::mem::size_of::<ColdRareData>()
+                    .saturating_add(
+                        cold.pending_class_initializers
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<(u64, Value, Value)>()),
+                    )
+                    .saturating_add(private_element_bytes)
             });
-            let private_brand_bytes = rare
-                .private_brands
-                .capacity()
-                .saturating_mul(std::mem::size_of::<u64>());
-            let private_element_bytes = rare
-                .private_elements
-                .capacity()
-                .saturating_mul(std::mem::size_of::<((u64, String), PrivateElement)>())
-                .saturating_add(rare.private_elements.boxed_bytes())
-                .saturating_add(
-                    rare.private_elements
-                        .keys()
-                        .map(|(_, name)| name.capacity())
-                        .fold(0usize, usize::saturating_add),
-                );
             let non_enumerable_bytes = rare
                 .non_enumerable
                 .iter()
-                .map(|key| key.capacity())
+                .map(|key| {
+                    // Each heap key owns its bytes plus the Rc header; shared
+                    // keys are counted once per set (an upper bound).
+                    key.len() + 2 * std::mem::size_of::<usize>()
+                })
                 .fold(rare.non_enumerable.boxed_bytes(), usize::saturating_add);
             rare_bytes = std::mem::size_of::<RareObjectData>()
-                .saturating_add(pending_bytes)
-                .saturating_add(private_brand_bytes)
-                .saturating_add(private_element_bytes)
+                .saturating_add(cold_bytes)
                 .saturating_add(non_enumerable_bytes);
         }
         self.heap_allocation.set_bytes(
@@ -792,8 +1227,6 @@ impl JsObject {
         let rare = self.rare.as_ref().map(|rare| {
             Box::new(RareObjectData {
                 class_brand: rare.class_brand,
-                private_brands: BrandSet::default(),
-                private_elements: PrivateElements::default(),
                 non_enumerable: rare.non_enumerable.clone(),
                 cold: rare
                     .cold()
@@ -813,6 +1246,9 @@ impl JsObject {
             heap_allocation,
         };
         clone.set_has_getter_properties(self.has_getter_properties());
+        if self.has_bigint_value() {
+            clone.set_has_bigint_value(true);
+        }
         clone.refresh_heap_accounting();
         Value::Object(Rc::new(RefCell::new(clone)))
     }
@@ -828,33 +1264,34 @@ impl Default for JsObject {
 mod tests {
     #[test]
     fn brand_only_rare_records_stay_small() {
-        // Private-brand / non-enumerable records must not pay for
-        // construction, proxy or call-slot state (one 64-byte block).
+        // Non-enumerable / class-brand records stay in a compact 24-byte block,
+        // while private brands allocate no RareObjectData at all.
         let size = std::mem::size_of::<RareObjectData>();
-        assert!(size <= 64, "RareObjectData grew to {size} bytes");
+        assert_eq!(size, 24, "RareObjectData grew to {size} bytes");
         let mut obj = JsObject::new();
-        obj.ensure_rare().private_brands.insert(5);
-        obj.ensure_rare()
-            .non_enumerable
-            .insert("hidden".to_string());
+        obj.add_private_brand(5);
+        assert!(
+            obj.rare.is_none(),
+            "private brands must not allocate RareObjectData"
+        );
+        assert!(obj.has_private_brand(5));
+        obj.ensure_rare().non_enumerable.insert("hidden");
         let rare = obj.rare.as_ref().unwrap();
         assert!(
             rare.cold.is_none(),
-            "brand-only objects allocate no cold record"
+            "non-enumerable-only objects allocate no cold record"
         );
-        assert!(rare.private_brands.contains(&5));
         assert!(rare.non_enumerable.contains("hidden") && !rare.non_enumerable.contains("shown"));
-        let rare = obj.rare.as_mut().unwrap();
-        assert!(rare.private_elements.get(&(5, "x".into())).is_none());
-        rare.private_elements
+        let cold = obj.ensure_rare().cold_mut();
+        assert!(cold.private_elements.get(&(5, "x".into())).is_none());
+        cold.private_elements
             .insert((5, "x".into()), PrivateElement::Field(Value::Number(1.0)));
         assert!(matches!(
-            rare.private_elements.get(&(5, "x".into())),
+            cold.private_elements.get(&(5, "x".into())),
             Some(PrivateElement::Field(_))
         ));
-        assert_eq!(rare.private_elements.keys().count(), 1);
-        assert!(rare.private_elements.remove(&(5, "x".into())).is_some());
-        assert!(rare.cold.is_none());
+        assert_eq!(cold.private_elements.keys().count(), 1);
+        assert!(cold.private_elements.remove(&(5, "x".into())).is_some());
     }
 
     use super::*;
@@ -887,7 +1324,7 @@ mod tests {
         .as_object()
         .expect("object prototype");
         let mut obj = JsObject::new();
-        obj.prototype = Some(prototype);
+        obj.prototype = Some(CompactObjectRef::from_ref(prototype));
         obj.set_direct(
             "__w3cos_getter_length",
             Value::function(|_, _| Value::Number(1.0)),
@@ -1028,13 +1465,13 @@ mod tests {
         // PropertyMap stays as-is.
         assert_eq!(
             std::mem::size_of::<JsObject>(),
-            56,
-            "the rare record (proxy handler, call slot) and a 12B heap ticket should keep JsObject at 56B (was 296)"
+            32,
+            "compact prototype + rare record + compact heap ticket should keep JsObject at 32B (was 48)"
         );
         assert_eq!(
             std::mem::size_of::<RefCell<JsObject>>(),
-            64,
-            "RefCell<JsObject> should be 64B: 64 slots per 4K page-arena chunk (was 304)"
+            40,
+            "RefCell<JsObject> should be 40B: 102 slots per 4K page-arena chunk (was 56)"
         );
         assert!(
             empty.rare.is_none(),
@@ -1060,7 +1497,7 @@ mod tests {
 
     #[test]
     fn object_slot_payload_fills_a_64_byte_page_arena_class() {
-        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 64);
+        assert_eq!(std::mem::size_of::<RefCell<JsObject>>(), 40);
         assert!(std::mem::size_of::<RefCell<crate::value::ArrayStorage>>() <= 56);
     }
 
@@ -1094,10 +1531,7 @@ mod tests {
                 .is_some_and(|slot| Rc::ptr_eq(slot, &call))
         );
         // Later rare state keeps the call slot.
-        callable
-            .ensure_rare()
-            .non_enumerable
-            .insert("hidden".to_string());
+        callable.ensure_rare().non_enumerable.insert("hidden");
         assert!(callable.call_slot().is_some());
         // A trap target snapshot keeps the call slot but never the handler.
         let mut both = JsObject::with_call_slot(HashMap::new(), Rc::clone(&call));
@@ -1179,7 +1613,9 @@ mod tests {
         let parent_rc = Rc::new(RefCell::new(parent));
 
         let mut child = JsObject::new();
-        child.prototype = Some(JsObjectRef::from_host(parent_rc));
+        child.prototype = Some(CompactObjectRef::from_ref(
+            crate::value::JsObjectRef::from_host(parent_rc),
+        ));
         child.set_direct("own", Value::Number(1.0));
 
         assert_eq!(child.get_direct("own").to_number(), 1.0);

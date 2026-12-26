@@ -12,10 +12,37 @@ use crate::paint_artifact::PaintArtifact;
 type InputNode<'a> = (usize, LayoutRect, &'a ComponentKind, &'a Style);
 
 pub(crate) struct ReplayNode<'a> {
+    /// TEXT_OBJECTS: the virtual word piece of a text leaf this node paints.
+    pub piece: Option<u32>,
     pub index: usize,
     pub rect: LayoutRect,
     pub kind: Cow<'a, ComponentKind>,
-    pub style: Cow<'a, Style>,
+    pub style: ReplayStyle<'a>,
+}
+
+/// A replayed node's style: borrowed from the artifact, or rewritten for the
+/// replay. Owned styles are boxed so that the common borrowed node stays
+/// small (`Style` is over a kilobyte, and every frame node is replayed).
+pub(crate) enum ReplayStyle<'a> {
+    Borrowed(&'a Style),
+    Owned(Box<Style>),
+}
+
+impl AsRef<Style> for ReplayStyle<'_> {
+    fn as_ref(&self) -> &Style {
+        match self {
+            Self::Borrowed(style) => style,
+            Self::Owned(style) => style,
+        }
+    }
+}
+
+impl std::ops::Deref for ReplayStyle<'_> {
+    type Target = Style;
+
+    fn deref(&self) -> &Style {
+        self.as_ref()
+    }
 }
 
 fn layer(display: Display) -> Option<u8> {
@@ -34,16 +61,16 @@ fn atomic(style: &Style) -> bool {
     style.position != Position::Static
         || style.float != Float::None
         || style.opacity < 1.0
-        || !style.transform.is_identity()
+        || !style.transform().is_identity()
         || style
-            .filter
+            .filter()
             .as_deref()
             .is_some_and(|value| !value.trim().eq_ignore_ascii_case("none"))
 }
 
 fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize> {
     layer(style.display)?;
-    if !style.border_collapse {
+    if !style.border_collapse() {
         return None;
     }
     if matches!(style.display, Display::Table | Display::InlineTable) {
@@ -56,7 +83,7 @@ fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize>
     while let Some(index) = parent {
         let node = artifact.nodes.get(index)?;
         if matches!(node.style.display, Display::Table | Display::InlineTable) {
-            return node.style.border_collapse.then_some(index);
+            return node.style.border_collapse().then_some(index);
         }
         if atomic(&node.style) {
             return None;
@@ -68,19 +95,19 @@ fn owner(artifact: &PaintArtifact, index: usize, style: &Style) -> Option<usize>
 
 fn clear_borders(style: &mut Style) {
     // Retain border widths: background origin and text offsets still need them.
-    style.border_color = Color::TRANSPARENT;
-    style.border_top_color = Some(Color::TRANSPARENT);
-    style.border_right_color = Some(Color::TRANSPARENT);
-    style.border_bottom_color = Some(Color::TRANSPARENT);
-    style.border_left_color = Some(Color::TRANSPARENT);
+    style.set_border_color(Color::TRANSPARENT);
+    style.set_border_top_color(Some(Color::TRANSPARENT));
+    style.set_border_right_color(Some(Color::TRANSPARENT));
+    style.set_border_bottom_color(Some(Color::TRANSPARENT));
+    style.set_border_left_color(Some(Color::TRANSPARENT));
 }
 
 fn clear_background(style: &mut Style) {
     style.background = Color::TRANSPARENT;
-    style.background_image = None;
-    style.box_shadow = None;
-    style.box_shadows.clear();
-    style.backdrop_blur = None;
+    style.set_background_image(None);
+    style.set_box_shadow(None);
+    style.box_shadows_mut().clear();
+    style.set_backdrop_blur(None);
 }
 
 pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> Vec<ReplayNode<'a>> {
@@ -106,24 +133,26 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
                     let (index, rect, _, style) = nodes[member];
                     let mut style = style.clone();
                     clear_borders(&mut style);
-                    style.outline_width = 0.0;
+                    style.set_outline_width(0.0);
                     output.push(ReplayNode {
+                        piece: None,
                         index,
                         rect,
                         kind: Cow::Owned(ComponentKind::Box),
-                        style: Cow::Owned(style),
+                        style: ReplayStyle::Owned(Box::new(style)),
                     });
                 }
                 for member in group {
                     let (index, rect, _, style) = nodes[*member];
                     let mut style = style.clone();
                     clear_background(&mut style);
-                    style.outline_width = 0.0;
+                    style.set_outline_width(0.0);
                     output.push(ReplayNode {
+                        piece: None,
                         index,
                         rect,
                         kind: Cow::Owned(ComponentKind::Box),
-                        style: Cow::Owned(style),
+                        style: ReplayStyle::Owned(Box::new(style)),
                     });
                 }
             }
@@ -131,17 +160,19 @@ pub(crate) fn replay<'a>(nodes: &[InputNode<'a>], artifact: &PaintArtifact) -> V
             clear_background(&mut style);
             clear_borders(&mut style);
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
-                style: Cow::Owned(style),
+                style: ReplayStyle::Owned(Box::new(style)),
             });
         } else {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
-                style: Cow::Borrowed(style),
+                style: ReplayStyle::Borrowed(style),
             });
         }
     }
@@ -164,29 +195,32 @@ mod tests {
         .enumerate()
         .map(|(index, display)| PaintNode {
             kind: ComponentKind::Box,
-            style: Style {
-                display,
-                border_collapse: true,
-                background: if index == 2 {
+            style: {
+                let mut __style = Style::default();
+                __style.display = display;
+                __style.set_border_collapse(true);
+                __style.background = if index == 2 {
                     Color::rgb(255, 0, 0)
                 } else {
                     Color::rgb(0, 128, 0)
-                },
-                border_width: 2.0,
-                outline_width: if index == 2 { 3.0 } else { 0.0 },
-                position: if positioned && index == 3 {
+                };
+                __style.set_border_width(2.0);
+                __style.set_outline_width(if index == 2 { 3.0 } else { 0.0 });
+                __style.position = if positioned && index == 3 {
                     Position::Relative
                 } else {
                     Position::Static
-                },
-                ..Style::default()
-            },
+                };
+                __style
+            }
+            .into(),
             parent: match index {
                 0 => None,
                 1 => Some(0),
                 _ => Some(1),
             },
             sticky_counter_signal: None,
+            source_run: None,
         })
         .collect::<Vec<_>>();
         let rect = LayoutRect {
@@ -214,26 +248,26 @@ mod tests {
                     index,
                     artifact.rect_by_index[index].unwrap(),
                     &node.kind,
-                    &node.style,
+                    node.style.as_style(),
                 )
             })
             .collect::<Vec<_>>();
         let output = replay(&input, &artifact);
         assert_eq!(output.len(), 12);
         for node in &output[..4] {
-            assert_eq!(node.style.border_color, Color::TRANSPARENT);
-            assert_eq!(node.style.outline_width, 0.0);
+            assert_eq!(node.style.border_color(), Color::TRANSPARENT);
+            assert_eq!(node.style.outline_width(), 0.0);
         }
         assert_eq!(output[2].style.background, Color::rgb(255, 0, 0));
         assert_eq!(output[3].style.background, Color::rgb(0, 128, 0));
         for node in &output[4..8] {
             assert_eq!(node.style.background, Color::TRANSPARENT);
-            assert_eq!(node.style.outline_width, 0.0);
+            assert_eq!(node.style.outline_width(), 0.0);
         }
-        assert_eq!(output[10].style.outline_width, 3.0);
+        assert_eq!(output[10].style.outline_width(), 3.0);
         for node in &output[8..] {
             assert_eq!(node.style.background, Color::TRANSPARENT);
-            assert_eq!(node.style.border_color, Color::TRANSPARENT);
+            assert_eq!(node.style.border_color(), Color::TRANSPARENT);
         }
         assert_eq!(artifact.nodes[2].style.background, Color::rgb(255, 0, 0));
     }
@@ -250,7 +284,7 @@ mod tests {
                     index,
                     artifact.rect_by_index[index].unwrap(),
                     &node.kind,
-                    &node.style,
+                    node.style.as_style(),
                 )
             })
             .collect::<Vec<_>>();
@@ -260,6 +294,6 @@ mod tests {
             .filter(|node| node.index == 3)
             .collect::<Vec<_>>();
         assert_eq!(cell.len(), 1);
-        assert!(matches!(cell[0].style, Cow::Borrowed(_)));
+        assert!(matches!(cell[0].style, ReplayStyle::Borrowed(_)));
     }
 }

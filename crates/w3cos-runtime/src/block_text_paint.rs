@@ -1,7 +1,11 @@
 //! Replay folded block text as block decoration followed by inline foreground.
 //! DOM lowering may combine a paragraph box and its text into one client; this
 //! must not combine their distinct CSS2 Appendix E paint phases.
-use crate::{layout::LayoutRect, paint_artifact::PaintArtifact, table_paint::ReplayNode};
+use crate::{
+    layout::LayoutRect,
+    paint_artifact::PaintArtifact,
+    table_paint::{ReplayNode, ReplayStyle},
+};
 use std::borrow::Cow;
 use w3cos_std::style::Display;
 use w3cos_std::{ComponentKind, Style};
@@ -18,6 +22,41 @@ pub(crate) fn replay<'a>(
     let mut expanded = Vec::new();
     for &(index, rect, kind, style) in nodes {
         let pieces = artifact.text_fragments_of(index);
+        if !pieces.is_empty()
+            && crate::layout_ng::text_objects()
+            && matches!(kind, ComponentKind::Text { .. })
+            && crate::paint_artifact::is_virtual_words(style)
+        {
+            // TEXT_OBJECTS: paint each virtual word / space piece as the word
+            // leaf lowering used to make: the leaf's style, the piece's rect.
+            let principal = artifact.rect_by_index.get(index).copied().flatten();
+            let (dx, dy) = principal.map_or((0.0, 0.0), |p| (rect.x - p.x, rect.y - p.y));
+            let band = artifact
+                .cull_band
+                .filter(|_| crate::headless::skip_culled_paint_nodes_on());
+            for (number, (piece, text)) in pieces.iter().enumerate() {
+                if band
+                    .is_some_and(|(top, bottom)| piece.y + piece.height < top || piece.y > bottom)
+                {
+                    // Culled like the word box outside the band.
+                    continue;
+                }
+                output.push(ReplayNode {
+                    piece: Some(number as u32),
+                    index,
+                    rect: LayoutRect {
+                        x: piece.x + dx,
+                        y: piece.y + dy,
+                        ..*piece
+                    },
+                    kind: Cow::Owned(ComponentKind::Text {
+                        content: text.to_string(),
+                    }),
+                    style: ReplayStyle::Borrowed(style),
+                });
+            }
+            continue;
+        }
         if !pieces.is_empty() && matches!(kind, ComponentKind::Text { .. }) {
             if expanded.contains(&index) {
                 // An earlier replay split this client; its pieces are out.
@@ -35,11 +74,11 @@ pub(crate) fn replay<'a>(
             // Layout already applied text-align / text-align-last into the
             // piece rect; paint must not align again (multicol continuous
             // flow + text-align-last-015).
-            if piece_style.white_space == w3cos_std::style::WhiteSpace::Normal {
-                piece_style.white_space = w3cos_std::style::WhiteSpace::NoWrap;
+            if piece_style.white_space() == w3cos_std::style::WhiteSpace::Normal {
+                piece_style.set_white_space(w3cos_std::style::WhiteSpace::NoWrap);
             }
-            piece_style.text_align = w3cos_std::style::TextAlign::Start;
-            if let Some(properties) = piece_style.custom_properties.as_mut() {
+            piece_style.set_text_align(w3cos_std::style::TextAlign::Start);
+            if let Some(properties) = piece_style.custom_properties_mut().as_mut() {
                 properties.remove("--w3cos-internal-text-align-last");
                 properties.remove("--w3cos-internal-text-justify");
             }
@@ -52,27 +91,28 @@ pub(crate) fn replay<'a>(
                 // glyphs inside that box a second time.
                 piece_style.display = Display::Inline;
                 piece_style.padding = w3cos_std::style::Edges::ZERO;
-                piece_style.border_width = 0.0;
-                piece_style.border_top_width = None;
-                piece_style.border_right_width = None;
-                piece_style.border_bottom_width = None;
-                piece_style.border_left_width = None;
+                piece_style.set_border_width(0.0);
+                piece_style.set_border_top_width(None);
+                piece_style.set_border_right_width(None);
+                piece_style.set_border_bottom_width(None);
+                piece_style.set_border_left_width(None);
             }
-            if let Some(properties) = piece_style.custom_properties.as_mut() {
+            if let Some(properties) = piece_style.custom_properties_mut().as_mut() {
                 properties.remove("--w3cos-internal-float-line-bands");
             }
             if artifact.is_vertical_text(index) {
                 // A piece of a vertical flow was laid out as a horizontal
                 // line in transposed space: paint turns it a quarter turn
                 // clockwise inside its physical rect.
-                piece_style.writing_mode = w3cos_std::style::WritingMode::HorizontalTb;
+                piece_style.set_writing_mode(w3cos_std::style::WritingMode::HorizontalTb);
                 piece_style
-                    .custom_properties
+                    .custom_properties_mut()
                     .get_or_insert_with(Default::default)
                     .insert(VERTICAL_TEXT.to_string(), String::new());
             }
             for (piece, text) in pieces {
                 output.push(ReplayNode {
+                    piece: None,
                     index,
                     rect: LayoutRect {
                         x: piece.x + dx,
@@ -80,9 +120,9 @@ pub(crate) fn replay<'a>(
                         ..*piece
                     },
                     kind: Cow::Owned(ComponentKind::Text {
-                        content: text.clone(),
+                        content: text.to_string(),
                     }),
-                    style: Cow::Owned(piece_style.clone()),
+                    style: ReplayStyle::Owned(Box::new(piece_style.clone())),
                 });
             }
             continue;
@@ -95,41 +135,44 @@ pub(crate) fn replay<'a>(
             && key.last().is_some_and(|level| level.0 == 1);
         if split {
             let mut decoration = style.clone();
-            decoration.outline_width = 0.0;
+            decoration.set_outline_width(0.0);
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Owned(ComponentKind::Box),
-                style: Cow::Owned(decoration),
+                style: ReplayStyle::Owned(Box::new(decoration)),
             });
             let mut text = style.clone();
             text.background = w3cos_std::Color::TRANSPARENT;
-            text.background_image = None;
-            text.box_shadow = None;
-            text.box_shadows.clear();
-            text.backdrop_blur = None;
+            text.set_background_image(None);
+            text.set_box_shadow(None);
+            text.box_shadows_mut().clear();
+            text.set_backdrop_blur(None);
             // Widths remain: text inset and background origin use the box.
-            text.border_color = w3cos_std::Color::TRANSPARENT;
-            text.border_top_color = Some(w3cos_std::Color::TRANSPARENT);
-            text.border_right_color = Some(w3cos_std::Color::TRANSPARENT);
-            text.border_bottom_color = Some(w3cos_std::Color::TRANSPARENT);
-            text.border_left_color = Some(w3cos_std::Color::TRANSPARENT);
+            text.set_border_color(w3cos_std::Color::TRANSPARENT);
+            text.set_border_top_color(Some(w3cos_std::Color::TRANSPARENT));
+            text.set_border_right_color(Some(w3cos_std::Color::TRANSPARENT));
+            text.set_border_bottom_color(Some(w3cos_std::Color::TRANSPARENT));
+            text.set_border_left_color(Some(w3cos_std::Color::TRANSPARENT));
             key.last_mut().unwrap().0 = 3;
             foregrounds.push((
                 key,
                 ReplayNode {
+                    piece: None,
                     index,
                     rect,
                     kind: Cow::Borrowed(kind),
-                    style: Cow::Owned(text),
+                    style: ReplayStyle::Owned(Box::new(text)),
                 },
             ));
         } else {
             output.push(ReplayNode {
+                piece: None,
                 index,
                 rect,
                 kind: Cow::Borrowed(kind),
-                style: Cow::Borrowed(style),
+                style: ReplayStyle::Borrowed(style),
             });
         }
     }
@@ -154,9 +197,10 @@ mod tests {
 
     #[test]
     fn broken_text_paints_its_pieces_in_place() {
-        let inline = Style {
-            display: Display::Inline,
-            ..Style::default()
+        let inline = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style
         };
         let text = |content: &str| ComponentKind::Text {
             content: content.into(),
@@ -164,21 +208,24 @@ mod tests {
         let nodes = [
             PaintNode {
                 kind: ComponentKind::Box,
-                style: Style::default(),
+                style: Style::default().into(),
                 parent: None,
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: text("XXX-XXX"),
-                style: inline.clone(),
+                style: inline.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
             PaintNode {
                 kind: text("after"),
-                style: inline.clone(),
+                style: inline.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             },
         ];
         let r = |x: f32, y: f32, width: f32| LayoutRect {
@@ -200,6 +247,7 @@ mod tests {
         ];
         let mut artifact = PaintArtifact::build(nodes, &cache, 1);
         let piece = |start, end, rect, text: &str| crate::layout_ng::TextFragment {
+            virtual_words: false,
             index: 1,
             start,
             end,
@@ -207,17 +255,20 @@ mod tests {
             text: text.into(),
             vertical: false,
         };
-        artifact.set_text_fragments(&[
-            piece(0, 4, r(40.0, 0.0, 80.0), "XXX-"),
-            piece(4, 7, r(0.0, 20.0, 60.0), "XXX"),
-        ]);
+        artifact.set_text_fragments(
+            &[
+                piece(0, 4, r(40.0, 0.0, 80.0), "XXX-"),
+                piece(4, 7, r(0.0, 20.0, 60.0), "XXX"),
+            ],
+            None,
+        );
         let frame: Vec<_> = (0..3)
             .map(|i| {
                 (
                     i,
                     artifact.rect_by_index[i].unwrap(),
                     &artifact.nodes[i].kind,
-                    &artifact.nodes[i].style,
+                    artifact.nodes[i].style.as_style(),
                 )
             })
             .collect();
@@ -229,7 +280,7 @@ mod tests {
                     ComponentKind::Text { content } => content.clone(),
                     _ => String::new(),
                 };
-                (n.index, content, n.rect.x, n.rect.y, n.style.white_space)
+                (n.index, content, n.rect.x, n.rect.y, n.style.white_space())
             })
             .collect();
         use w3cos_std::style::WhiteSpace::{NoWrap, Normal};

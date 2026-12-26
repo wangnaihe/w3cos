@@ -2416,7 +2416,9 @@ pub fn performance_get_entries(name: Option<&str>, entry_type: Option<&str>) -> 
             .filter(|entry| entry_type.is_none_or(|kind| entry.entry_type == kind))
             .cloned()
             .collect::<Vec<_>>();
-        entries.sort_by(|left, right| left.start_time.total_cmp(&right.start_time));
+        w3cos_std::cold_sort::sort_by(&mut entries, |left, right| {
+            left.start_time.total_cmp(&right.start_time)
+        });
         Value::array(entries.iter().map(performance_entry_value).collect())
     })
 }

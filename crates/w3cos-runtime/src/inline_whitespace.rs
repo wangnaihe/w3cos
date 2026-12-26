@@ -1,6 +1,6 @@
 //! Hanging preserved-space tails in flex-backed inline formatting contexts.
 use crate::layout::{LayoutRect, count_nodes, inline_used_line_height};
-use std::collections::HashMap;
+use w3cos_std::fxhash::FxHashMap as HashMap;
 use w3cos_std::style::{
     AlignSelf, Dimension, Display, Edges, Float, Position, TextAlign, TextDirection, UnicodeBidi,
     WhiteSpace,
@@ -12,10 +12,10 @@ fn passive(node: &Component, parent: &Style) -> bool {
     s.display == Display::Inline
         && s.position == Position::Static
         && s.float == Float::None
-        && s.direction == TextDirection::Ltr
-        && s.unicode_bidi == UnicodeBidi::Normal
-        && matches!(s.align_self, AlignSelf::Auto | AlignSelf::Baseline)
-        && !s.custom_properties.as_ref().is_some_and(|p| {
+        && s.direction() == TextDirection::Ltr
+        && s.unicode_bidi() == UnicodeBidi::Normal
+        && matches!(s.align_self(), AlignSelf::Auto | AlignSelf::Baseline)
+        && !s.custom_properties().as_ref().is_some_and(|p| {
             p.contains_key("--w3cos-internal-vertical-align-keyword")
                 || p.contains_key("--w3cos-internal-vertical-align-length")
         })
@@ -24,26 +24,26 @@ fn passive(node: &Component, parent: &Style) -> bool {
         && s.font_weight == parent.font_weight
         && s.font_style == parent.font_style
         && s.line_height == parent.line_height
-        && s.line_height_is_normal == parent.line_height_is_normal
+        && s.line_height_is_normal() == parent.line_height_is_normal()
         && s.padding == Edges::ZERO
         && s.margin == Edges::ZERO
-        && s.border_width == 0.0
+        && s.border_width() == 0.0
         && [
-            s.border_top_width,
-            s.border_right_width,
-            s.border_bottom_width,
-            s.border_left_width,
+            s.border_top_width(),
+            s.border_right_width(),
+            s.border_bottom_width(),
+            s.border_left_width(),
         ]
         .into_iter()
         .all(|v| v.unwrap_or(0.0) == 0.0)
         && s.background.a == 0
-        && s.background_image.is_none()
+        && s.background_image().is_none()
         && s.opacity == 1.0
-        && s.transform.is_identity()
-        && s.filter.is_none()
+        && s.transform().is_identity()
+        && s.filter().is_none()
         && !s.has_box_shadow()
-        && s.backdrop_blur.is_none()
-        && s.text_shadows.is_empty()
+        && s.backdrop_blur().is_none()
+        && s.text_shadows().is_empty()
         && matches!(
             node.kind,
             ComponentKind::Text { .. } | ComponentKind::Row | ComponentKind::Box
@@ -65,7 +65,7 @@ fn spaces(node: &Component) -> bool {
 
 fn preserved(node: &Component) -> bool {
     matches!(&node.kind, ComponentKind::Text { content }
-        if node.style.white_space == WhiteSpace::Pre && !content.is_empty())
+        if node.style.white_space() == WhiteSpace::Pre && !content.is_empty())
         || node.children.iter().any(preserved)
 }
 
@@ -73,7 +73,7 @@ fn break_after(node: &Component) -> bool {
     match &node.kind {
         ComponentKind::Text { content } => {
             matches!(
-                node.style.white_space,
+                node.style.white_space(),
                 WhiteSpace::Normal | WhiteSpace::PreLine
             ) && content.ends_with([' ', '\t', '\u{200b}'])
         }
@@ -120,12 +120,12 @@ fn visit(
     for (child, index) in &children {
         visit(child, *index, layouts, positions);
     }
-    if node.style.white_space != WhiteSpace::Pre
-        || node.style.direction != TextDirection::Ltr
-        || !matches!(node.style.text_align, TextAlign::Start | TextAlign::Left)
+    if node.style.white_space() != WhiteSpace::Pre
+        || node.style.direction() != TextDirection::Ltr
+        || !matches!(node.style.text_align(), TextAlign::Start | TextAlign::Left)
         || !node
             .style
-            .custom_properties
+            .custom_properties()
             .as_ref()
             .is_some_and(|p| p.contains_key("--w3cos-internal-inline-formatting-context"))
         || !children
@@ -142,8 +142,8 @@ fn visit(
         + node.style.padding_lengths().left
         + node
             .style
-            .border_left_width
-            .unwrap_or(node.style.border_width);
+            .border_left_width()
+            .unwrap_or(node.style.border_width());
     let line = inline_used_line_height(node.style.font_size * node.style.line_height);
     if line <= 0.0 {
         return;

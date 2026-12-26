@@ -11,8 +11,8 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 chrono-tz = { workspace = true }
 base64 = "0.22"
-regex = "1"
-fancy-regex = "0.18"
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-literal"] }
+fancy-regex = { version = "0.18", default-features = false, features = ["std", "unicode", "variable-lookbehinds"] }
 num-bigint = "0.4"
 num-traits = "0.2"
 stacker = "0.1"
