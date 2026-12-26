@@ -9692,4 +9692,367 @@ mod tests {
             }
         }
     }
+
+    /// Markdown chat history with inline code backgrounds and `<ol>` markers
+    /// stays on LayoutNG. `tail.appendData`-style text edits splice the open
+    /// `<p>`, and a newline that closes the line splices the reply `<div>`.
+    #[test]
+    fn markdown_chat_append_and_newline_splice_on_layout_ng() {
+        crate::dom::reset_document();
+        crate::incremental_layout::invalidate();
+        crate::jsdom::set_viewport(1024.0, 768.0);
+        let chat = crate::dom::create_element("div");
+        style(
+            chat,
+            &[
+                ("width", "760px"),
+                ("height", "700px"),
+                ("overflow", "auto"),
+                ("font-size", "14px"),
+                ("line-height", "20px"),
+            ],
+        );
+        crate::dom::append_child(crate::dom::body_id(), chat);
+        for index in 0..8 {
+            let msg = crate::dom::create_element("div");
+            style(
+                msg,
+                &[
+                    ("padding", "8px 12px"),
+                    ("margin", "0 0 8px 0"),
+                    ("border-bottom", "1px solid #ddd"),
+                ],
+            );
+            let p = crate::dom::create_element("p");
+            style(p, &[("margin", "4px 0")]);
+            crate::dom::append_child(
+                p,
+                crate::dom::create_text_node(&format!("message {index} with ")),
+            );
+            let code = crate::dom::create_element("code");
+            style(code, &[("background", "#eee")]);
+            crate::dom::append_child(code, crate::dom::create_text_node("inline code"));
+            crate::dom::append_child(p, code);
+            crate::dom::append_child(p, crate::dom::create_text_node(" done."));
+            crate::dom::append_child(msg, p);
+            let ol = crate::dom::create_element("ol");
+            for item in 0..2 {
+                let li = crate::dom::create_element("li");
+                crate::dom::append_child(
+                    li,
+                    crate::dom::create_text_node(&format!("ordered {index}.{item}")),
+                );
+                crate::dom::append_child(ol, li);
+            }
+            crate::dom::append_child(msg, ol);
+            crate::dom::append_child(chat, msg);
+        }
+        let reply = crate::dom::create_element("div");
+        style(reply, &[("padding", "8px 12px"), ("margin", "0 0 8px 0")]);
+        crate::dom::append_child(chat, reply);
+        let tail_block = crate::dom::create_element("p");
+        style(tail_block, &[("margin", "4px 0")]);
+        let tail = crate::dom::create_text_node("");
+        crate::dom::append_child(tail_block, tail);
+        crate::dom::append_child(reply, tail_block);
+        assert!(crate::incremental_layout::flush());
+
+        let tree = crate::dom::to_component_tree();
+        let flat = pre_flatten(&tree);
+        assert!(
+            crate::layout_ng::layout_tree(&tree, &flat, 1024.0, 768.0).is_some(),
+            "markdown chat tree must stay on LayoutNG"
+        );
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(false),
+            "full layout must keep LayoutNG, not the legacy fallback"
+        );
+
+        let before = splice_counts();
+        let mut source = String::new();
+        for token in ["Hel", "lo ", "tok", "ens"] {
+            source.push_str(token);
+            crate::dom::set_text_content(tail, &source);
+            assert!(crate::incremental_layout::flush());
+            assert_eq!(
+                crate::incremental_layout::last_flush_stats().kind,
+                "splice",
+                "appendData token {token:?} must splice"
+            );
+            assert_matches_full(&format!("append {source:?}"));
+        }
+        assert_eq!(
+            splice_counts().0 - before.0,
+            4,
+            "plain tail appends must take subtree splices"
+        );
+        let after_appends = splice_counts();
+
+        // Newline: close the open line, re-render it, and open a new tail.
+        crate::dom::remove_child(reply, tail_block);
+        let holder = crate::dom::create_element("div");
+        let finished = crate::dom::create_element("p");
+        style(finished, &[("margin", "4px 0")]);
+        crate::dom::append_child(finished, crate::dom::create_text_node(&source));
+        crate::dom::append_child(holder, finished);
+        crate::dom::append_child(reply, holder);
+        let next_block = crate::dom::create_element("p");
+        style(next_block, &[("margin", "4px 0")]);
+        let next_tail = crate::dom::create_text_node("n");
+        crate::dom::append_child(next_block, next_tail);
+        crate::dom::append_child(reply, next_block);
+        assert!(crate::incremental_layout::flush());
+        assert_eq!(
+            crate::incremental_layout::last_flush_stats().kind,
+            "splice",
+            "newline that rewrites the reply tail must splice"
+        );
+        assert!(
+            splice_counts().1 > after_appends.1 || splice_counts().0 > after_appends.0,
+            "newline must splice, counts {:?}",
+            splice_counts()
+        );
+        assert_matches_full("newline");
+        crate::dom::set_text_content(next_tail, "ne");
+        assert!(crate::incremental_layout::flush());
+        assert_eq!(
+            crate::incremental_layout::last_flush_stats().kind,
+            "splice",
+            "append after newline must splice"
+        );
+        assert_matches_full("after newline append");
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(false),
+            "splices must stay on LayoutNG"
+        );
+    }
+
+    fn markdown_history_message(index: usize) -> u32 {
+        let msg = crate::dom::create_element("div");
+        style(
+            msg,
+            &[
+                ("padding", "8px 12px"),
+                ("margin", "0 0 8px 0"),
+                ("border-bottom", "1px solid #ddd"),
+            ],
+        );
+        let h2 = crate::dom::create_element("h2");
+        style(
+            h2,
+            &[
+                ("font-size", "18px"),
+                ("line-height", "24px"),
+                ("margin", "4px 0"),
+            ],
+        );
+        crate::dom::append_child(
+            h2,
+            crate::dom::create_text_node(&format!("Message {index}")),
+        );
+        crate::dom::append_child(msg, h2);
+        let p = crate::dom::create_element("p");
+        style(p, &[("margin", "4px 0")]);
+        crate::dom::append_child(
+            p,
+            crate::dom::create_text_node("the layout engine streams tokens into a chat view with "),
+        );
+        let code = crate::dom::create_element("code");
+        style(code, &[("background", "#eee")]);
+        crate::dom::append_child(code, crate::dom::create_text_node("inline code"));
+        crate::dom::append_child(p, code);
+        crate::dom::append_child(
+            p,
+            crate::dom::create_text_node(" and bold text plus a link."),
+        );
+        crate::dom::append_child(msg, p);
+        match index % 4 {
+            0 => {
+                let ul = crate::dom::create_element("ul");
+                for item in 0..3 {
+                    let li = crate::dom::create_element("li");
+                    crate::dom::append_child(
+                        li,
+                        crate::dom::create_text_node(&format!("bullet {index}.{item} words")),
+                    );
+                    crate::dom::append_child(ul, li);
+                }
+                crate::dom::append_child(msg, ul);
+            }
+            1 => {
+                let table = crate::dom::create_element("table");
+                style(table, &[("border-collapse", "collapse")]);
+                for row in 0..5 {
+                    let tr = crate::dom::create_element("tr");
+                    for col in 0..3 {
+                        let cell = crate::dom::create_element(if row == 0 { "th" } else { "td" });
+                        style(
+                            cell,
+                            &[("border", "1px solid #ccc"), ("padding", "2px 6px")],
+                        );
+                        crate::dom::append_child(
+                            cell,
+                            crate::dom::create_text_node(&format!("r{row}c{col}")),
+                        );
+                        crate::dom::append_child(tr, cell);
+                    }
+                    crate::dom::append_child(table, tr);
+                }
+                crate::dom::append_child(msg, table);
+            }
+            2 => {
+                let pre = crate::dom::create_element("pre");
+                style(
+                    pre,
+                    &[
+                        ("background", "#f6f8fa"),
+                        ("margin", "4px 0"),
+                        ("padding", "6px"),
+                        ("overflow", "auto"),
+                    ],
+                );
+                let code = crate::dom::create_element("code");
+                for line in 0..50 {
+                    let row = crate::dom::create_element("div");
+                    style(
+                        row,
+                        &[
+                            ("white-space", "pre"),
+                            ("font-family", "monospace"),
+                            ("line-height", "18px"),
+                            ("height", "18px"),
+                        ],
+                    );
+                    crate::dom::append_child(
+                        row,
+                        crate::dom::create_text_node(&format!(
+                            "function step{line}(input) {{ return input; }}"
+                        )),
+                    );
+                    crate::dom::append_child(code, row);
+                }
+                crate::dom::append_child(pre, code);
+                crate::dom::append_child(msg, pre);
+            }
+            _ => {
+                let quote = crate::dom::create_element("blockquote");
+                style(
+                    quote,
+                    &[
+                        ("margin", "4px 0"),
+                        ("padding-left", "8px"),
+                        ("border-left", "3px solid #ccc"),
+                    ],
+                );
+                let qp = crate::dom::create_element("p");
+                crate::dom::append_child(qp, crate::dom::create_text_node("quoted markdown line"));
+                crate::dom::append_child(quote, qp);
+                crate::dom::append_child(msg, quote);
+                let ol = crate::dom::create_element("ol");
+                for item in 0..2 {
+                    let li = crate::dom::create_element("li");
+                    crate::dom::append_child(
+                        li,
+                        crate::dom::create_text_node(&format!("ordered {index}.{item}")),
+                    );
+                    crate::dom::append_child(ol, li);
+                }
+                crate::dom::append_child(msg, ol);
+            }
+        }
+        crate::dom::append_child(
+            msg,
+            crate::dom::create_text_node(" closing sentence for the history message."),
+        );
+        msg
+    }
+
+    /// `md-stream-append` history (`MD_HISTORY=200`) stays on LayoutNG.
+    #[test]
+    fn markdown_chat_history_200_stays_on_layout_ng() {
+        crate::dom::reset_document();
+        crate::incremental_layout::invalidate();
+        crate::jsdom::set_viewport(1024.0, 768.0);
+        let chat = crate::dom::create_element("div");
+        style(
+            chat,
+            &[
+                ("width", "760px"),
+                ("height", "700px"),
+                ("overflow", "auto"),
+                ("font-size", "14px"),
+                ("line-height", "20px"),
+            ],
+        );
+        crate::dom::append_child(crate::dom::body_id(), chat);
+        for index in 0..200 {
+            crate::dom::append_child(chat, markdown_history_message(index));
+        }
+        let started = std::time::Instant::now();
+        assert!(crate::incremental_layout::flush());
+        let full_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let tree = crate::dom::to_component_tree();
+        let flat = pre_flatten(&tree);
+        eprintln!(
+            "md-history-200 boxes={} full_flush_ms={full_ms:.2} ng={}",
+            flat.len(),
+            crate::layout_ng::layout_tree(&tree, &flat, 1024.0, 768.0).is_some()
+        );
+        assert!(
+            flat.len() > 8_000,
+            "history should be a large markdown tree, got {} boxes",
+            flat.len()
+        );
+        assert!(
+            crate::layout_ng::layout_tree(&tree, &flat, 1024.0, 768.0).is_some(),
+            "MD_HISTORY=200 markdown chat must stay on LayoutNG"
+        );
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(false)
+        );
+
+        let reply = crate::dom::create_element("div");
+        style(reply, &[("padding", "8px 12px"), ("margin", "0 0 8px 0")]);
+        crate::dom::append_child(chat, reply);
+        let tail_block = crate::dom::create_element("p");
+        let tail = crate::dom::create_text_node("");
+        crate::dom::append_child(tail_block, tail);
+        crate::dom::append_child(reply, tail_block);
+        assert!(crate::incremental_layout::flush());
+
+        let mut samples = Vec::new();
+        let mut source = String::new();
+        let before = splice_counts();
+        for step in 0..20 {
+            source.push_str("ab");
+            crate::dom::set_text_content(tail, &source);
+            let t0 = std::time::Instant::now();
+            assert!(crate::incremental_layout::flush());
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(
+                crate::incremental_layout::last_flush_stats().kind,
+                "splice",
+                "token {step} must splice"
+            );
+        }
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let p50 = samples[samples.len() / 2];
+        let p95 = samples[(samples.len() * 95) / 100];
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        eprintln!(
+            "md-history-200 token splice p50={p50:.2} p95={p95:.2} mean={mean:.2} hits={}/20",
+            splice_counts().0 + splice_counts().1 - before.0 - before.1
+        );
+        assert_eq!(
+            splice_counts().0 + splice_counts().1 - before.0 - before.1,
+            20
+        );
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(false)
+        );
+    }
 }

@@ -1702,6 +1702,9 @@ struct App {
     /// frames and rebuilt only when the component tree is walked again, so
     /// scroll and hit-testing do not re-flatten a large document.
     flat_actions: Vec<EventAction>,
+    /// Blink maps layout objects to paint/scroll nodes once. Rebuilt with
+    /// `flat_actions` and reused on every programmatic scroll frame.
+    host_indices: HashMap<u64, usize>,
     paint_artifact: PaintArtifact,
     retained_layers: RetainedLayerTree,
     #[cfg(feature = "gpu")]
@@ -1713,6 +1716,9 @@ struct App {
     paint_generation: u64,
     layout_generation: u64,
     first_frame_presented: bool,
+    /// Pointer motion that arrived before the first painted frame. Layout and
+    /// hover run after that frame so startup does not pay a second full layout.
+    deferred_pre_paint_pointer: bool,
     /// Whether the platform surface is active. Rendering opportunities,
     /// including rAF callbacks, pause while the application is suspended.
     rendering_active: bool,
@@ -1864,6 +1870,7 @@ impl App {
             scroll_ancestor: Vec::new(),
             flat_parents: Vec::new(),
             flat_actions: Vec::new(),
+            host_indices: HashMap::new(),
             paint_artifact: PaintArtifact::default(),
             retained_layers: RetainedLayerTree::default(),
             #[cfg(feature = "gpu")]
@@ -1873,6 +1880,7 @@ impl App {
             paint_generation: 0,
             layout_generation: 0,
             first_frame_presented: false,
+            deferred_pre_paint_pointer: false,
             rendering_active: false,
 
             #[cfg(feature = "devtools")]
@@ -2423,6 +2431,7 @@ impl App {
         if self.dom_mode {
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
+            self.host_indices.clear();
             self.needs_layout = true;
             self.needs_tree_rebuild = true;
             self.repaint_mode = RepaintMode::Full;
@@ -2439,6 +2448,7 @@ impl App {
             let new_flat = layout::pre_flatten(&self.root);
             self.flat_actions = new_flat.iter().map(|node| node.on_click.clone()).collect();
             self.flat_parents = new_flat.iter().map(|node| node.parent).collect();
+            self.host_indices = host_indices_from_actions(&self.flat_actions);
             let visual_output_changed =
                 host_dirty && host_tree_rebuild_changes_visual_output(&old_flat, &new_flat);
             let stable_index_remap = build_stable_index_remap(&old_flat, &new_flat);
@@ -2923,6 +2933,156 @@ impl App {
         self.ensure_layout_pass(0);
     }
 
+    fn replay_deferred_pre_paint_pointer(&mut self) {
+        if !self.deferred_pre_paint_pointer {
+            return;
+        }
+        self.deferred_pre_paint_pointer = false;
+        self.dispatch_cursor_moved_hover();
+    }
+
+    fn dispatch_cursor_moved_hover(&mut self) {
+        self.ensure_layout();
+        if let Some(idx) = self.hit_test(self.mouse_x, self.mouse_y) {
+            self.dispatch_native_pointer(
+                idx,
+                "move",
+                1,
+                "mouse",
+                -1,
+                u16::from(self.pressed_index.is_some()),
+                if self.pressed_index.is_some() {
+                    0.5
+                } else {
+                    0.0
+                },
+            );
+            self.rebuild_if_dirty();
+        }
+        self.update_hover_at_pointer();
+    }
+
+    fn publish_uitest_targets(
+        &self,
+        flat: &[layout::FlatNodeInfo<'_>],
+        input_window_offset: (f32, f32),
+    ) {
+        crate::uitest::set_hit_targets(
+            self.hit_nodes
+                .iter()
+                // Keep disabled DOM controls visible to UI diagnostics while
+                // excluding them from normal activation and focus semantics.
+                .filter(|hit| hit.is_interactive || dom_host_disabled(self.action_at(hit.index)))
+                .map(|hit| {
+                    let action = self.action_at(hit.index);
+                    let kind =
+                        uitest_kind_at(flat, hit.index).or_else(|| self.get_kind_at(hit.index));
+                    let label = match kind {
+                        Some(ComponentKind::Button { label }) if label.is_empty() => match action {
+                            EventAction::NativeHost { id, .. } => {
+                                crate::dom::get_descendant_text_content(*id as u32)
+                            }
+                            _ => String::new(),
+                        },
+                        Some(ComponentKind::Button { label }) => label.clone(),
+                        Some(ComponentKind::TextInput { placeholder, .. }) => placeholder.clone(),
+                        _ => String::new(),
+                    };
+                    let host_id = match action {
+                        EventAction::NativeHost { id, .. } => Some(*id),
+                        _ => None,
+                    };
+                    crate::uitest::UiHitTarget {
+                        index: hit.index,
+                        label,
+                        action: format!("{action:?}"),
+                        host_id,
+                        disabled: host_id
+                            .is_some_and(|id| crate::dom::has_attribute(id as u32, "disabled")),
+                        aria_disabled: host_id
+                            .and_then(|id| crate::dom::get_attribute(id as u32, "aria-disabled")),
+                        interaction_state: host_id.and_then(|id| {
+                            crate::dom::get_attribute(id as u32, "data-interaction-state")
+                        }),
+                        cx: hit.rect.x + hit.rect.width / 2.0 + input_window_offset.0,
+                        cy: hit.rect.y + hit.rect.height / 2.0 + input_window_offset.1,
+                    }
+                })
+                .collect(),
+        );
+        crate::uitest::set_input_targets(
+            self.hit_nodes
+                .iter()
+                .filter(|hit| {
+                    matches!(
+                        uitest_kind_at(flat, hit.index).or_else(|| self.get_kind_at(hit.index)),
+                        Some(ComponentKind::TextInput { .. })
+                    )
+                })
+                .map(|hit| crate::uitest::UiInputTarget {
+                    index: hit.index,
+                    x: hit.rect.x + input_window_offset.0,
+                    y: hit.rect.y + input_window_offset.1,
+                    width: hit.rect.width,
+                    height: hit.rect.height,
+                })
+                .collect(),
+        );
+        let rects = first_layout_rects_by_index(&self.layout_cache, flat.len());
+        crate::uitest::set_image_targets(
+            flat.iter()
+                .enumerate()
+                .filter_map(|(index, node)| {
+                    let ComponentKind::Image { src } = node.kind else {
+                        return None;
+                    };
+                    let rect = rects
+                        .get(index)
+                        .copied()
+                        .flatten()
+                        .unwrap_or_else(missing_uitest_image_rect);
+                    let object_url_bytes = src
+                        .starts_with("blob:w3cos/")
+                        .then(|| {
+                            w3cos_core::web::object_url_resource(src).map(|(bytes, _)| bytes.len())
+                        })
+                        .flatten();
+                    let (decoded_width, decoded_height) = crate::image_loader::dimensions(src)
+                        .map(|(width, height)| (Some(width), Some(height)))
+                        .unwrap_or((None, None));
+                    Some(crate::uitest::UiImageTarget {
+                        src: src.clone(),
+                        x: rect.x + input_window_offset.0,
+                        y: rect.y + input_window_offset.1,
+                        width: rect.width,
+                        height: rect.height,
+                        object_url_bytes,
+                        decoded_width,
+                        decoded_height,
+                    })
+                })
+                .collect(),
+        );
+        crate::uitest::set_text_targets(
+            flat.iter()
+                .enumerate()
+                .filter_map(|(index, node)| {
+                    let ComponentKind::Text { content } = &node.kind else {
+                        return None;
+                    };
+                    let rect = rects.get(index).copied().flatten()?;
+                    Some(crate::uitest::UiTextTarget {
+                        text: content.clone(),
+                        x: rect.x + input_window_offset.0,
+                        y: rect.y + input_window_offset.1,
+                        width: rect.width,
+                        height: rect.height,
+                    })
+                })
+                .collect(),
+        );
+    }
+
     /// Flatten `root` once and keep the per-node actions/parents until the
     /// next structural walk. Callers that only need host ids or parents use
     /// this instead of `layout::pre_flatten` on every input event.
@@ -2932,11 +3092,19 @@ impl App {
             && (self.paint_artifact.nodes.is_empty()
                 || self.flat_actions.len() <= self.paint_artifact.nodes.len())
         {
+            if self.host_indices.is_empty() {
+                self.rebuild_host_indices();
+            }
             return;
         }
         let flat = layout::pre_flatten(&self.root);
         self.flat_actions = flat.iter().map(|node| node.on_click.clone()).collect();
         self.flat_parents = flat.iter().map(|node| node.parent).collect();
+        self.rebuild_host_indices();
+    }
+
+    fn rebuild_host_indices(&mut self) {
+        self.host_indices = host_indices_from_actions(&self.flat_actions);
     }
 
     fn flat_action(&self, index: usize) -> Option<&EventAction> {
@@ -3024,7 +3192,23 @@ impl App {
         {
             return;
         }
-        let paint_nodes = self.paint_artifact.nodes.clone();
+        // CPU raster walks layout boxes and live scroll offsets. Blink moves
+        // the CullRect / overflow interest rect without rebuilding every
+        // paint node when only the scroll position changed on a clean layout.
+        if !self.window_cull_rebuild_needs_display_items() {
+            refresh_retained_cull_state(
+                &mut self.paint_artifact,
+                &self.scroll_ancestor,
+                &scroller_y,
+                scroll.1,
+                self.viewport.layout_h,
+            );
+            return;
+        }
+        // GPU / Skia retained layers paint from display items, so a band
+        // move still rebuilds the artifact. Move the kept nodes instead of
+        // cloning the whole 75k list.
+        let paint_nodes = std::mem::take(&mut self.paint_artifact.nodes);
         let canvas_body_index = self.paint_artifact.body_index;
         let width = self.viewport.layout_w;
         let height = self.viewport.layout_h;
@@ -3039,6 +3223,25 @@ impl App {
         );
         self.paint_artifact.text_fragments = prev_texts;
         self.retained_layers.invalidate_recordings();
+    }
+
+    fn window_cull_rebuild_needs_display_items(&self) -> bool {
+        #[cfg(feature = "skia")]
+        if skia_backend_requested() {
+            return true;
+        }
+        #[cfg(all(feature = "gpu", feature = "cpu-render"))]
+        {
+            return self.using_gpu;
+        }
+        #[cfg(all(feature = "gpu", not(feature = "cpu-render")))]
+        {
+            return true;
+        }
+        #[cfg(not(feature = "gpu"))]
+        {
+            false
+        }
     }
 
     fn action_at(&self, index: usize) -> &EventAction {
@@ -3293,6 +3496,7 @@ impl App {
         if let Some(flat) = walked_flat.as_ref() {
             self.flat_actions = flat.iter().map(|node| node.on_click.clone()).collect();
             self.flat_parents = flat.iter().map(|node| node.parent).collect();
+            self.host_indices = host_indices_from_actions(&self.flat_actions);
         }
         let flat: &[layout::FlatNodeInfo<'_>] = retained_flat
             .as_deref()
@@ -3328,6 +3532,7 @@ impl App {
             self.viewport = previous_viewport;
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
+            self.host_indices.clear();
             self.needs_tree_rebuild = true;
             self.needs_layout = true;
             return self.ensure_layout_pass(measurement_pass);
@@ -3361,6 +3566,12 @@ impl App {
         }
         self.clip_only_nodes = results.clip_only_nodes;
         self.scroll_ancestor = results.scroll_ancestor;
+        publish_scroll_tree_clips(
+            &self.scroll_ancestor,
+            &self.scrollable_nodes,
+            &self.clip_only_nodes,
+            flat,
+        );
         if self.flat_parents.len() != flat.len() {
             self.flat_parents = flat.iter().map(|n| n.parent).collect();
         }
@@ -3486,125 +3697,9 @@ impl App {
 
             self.spatial_grid = SpatialGrid::build(&self.hit_nodes, w, layout_h + layout_offset_y);
         }
-        crate::uitest::set_hit_targets(
-            self.hit_nodes
-                .iter()
-                // Keep disabled DOM controls visible to UI diagnostics while
-                // excluding them from normal activation and focus semantics.
-                .filter(|hit| hit.is_interactive || dom_host_disabled(self.action_at(hit.index)))
-                .map(|hit| {
-                    let action = self.action_at(hit.index);
-                    let label = match self.get_kind_at(hit.index) {
-                        Some(ComponentKind::Button { label }) if label.is_empty() => match action {
-                            EventAction::NativeHost { id, .. } => {
-                                crate::dom::get_descendant_text_content(*id as u32)
-                            }
-                            _ => String::new(),
-                        },
-                        Some(ComponentKind::Button { label }) => label.clone(),
-                        Some(ComponentKind::TextInput { placeholder, .. }) => placeholder.clone(),
-                        _ => String::new(),
-                    };
-                    let host_id = match action {
-                        EventAction::NativeHost { id, .. } => Some(*id),
-                        _ => None,
-                    };
-                    crate::uitest::UiHitTarget {
-                        index: hit.index,
-                        label,
-                        action: format!("{action:?}"),
-                        host_id,
-                        disabled: host_id
-                            .is_some_and(|id| crate::dom::has_attribute(id as u32, "disabled")),
-                        aria_disabled: host_id
-                            .and_then(|id| crate::dom::get_attribute(id as u32, "aria-disabled")),
-                        interaction_state: host_id.and_then(|id| {
-                            crate::dom::get_attribute(id as u32, "data-interaction-state")
-                        }),
-                        cx: hit.rect.x + hit.rect.width / 2.0 + input_window_offset.0,
-                        cy: hit.rect.y + hit.rect.height / 2.0 + input_window_offset.1,
-                    }
-                })
-                .collect(),
-        );
-        crate::uitest::set_input_targets(
-            self.hit_nodes
-                .iter()
-                .filter(|hit| {
-                    matches!(
-                        self.get_kind_at(hit.index),
-                        Some(ComponentKind::TextInput { .. })
-                    )
-                })
-                .map(|hit| crate::uitest::UiInputTarget {
-                    index: hit.index,
-                    x: hit.rect.x + input_window_offset.0,
-                    y: hit.rect.y + input_window_offset.1,
-                    width: hit.rect.width,
-                    height: hit.rect.height,
-                })
-                .collect(),
-        );
-        crate::uitest::set_image_targets(
-            flat.iter()
-                .enumerate()
-                .filter_map(|(index, node)| {
-                    let ComponentKind::Image { src } = node.kind else {
-                        return None;
-                    };
-                    let rect = self
-                        .layout_cache
-                        .iter()
-                        .find_map(|(rect, candidate)| (*candidate == index).then_some(*rect))
-                        .unwrap_or(LayoutRect {
-                            x: -1.0,
-                            y: -1.0,
-                            width: 0.0,
-                            height: 0.0,
-                        });
-                    let object_url_bytes = src
-                        .starts_with("blob:w3cos/")
-                        .then(|| {
-                            w3cos_core::web::object_url_resource(src).map(|(bytes, _)| bytes.len())
-                        })
-                        .flatten();
-                    let (decoded_width, decoded_height) = crate::image_loader::dimensions(src)
-                        .map(|(width, height)| (Some(width), Some(height)))
-                        .unwrap_or((None, None));
-                    Some(crate::uitest::UiImageTarget {
-                        src: src.clone(),
-                        x: rect.x + input_window_offset.0,
-                        y: rect.y + input_window_offset.1,
-                        width: rect.width,
-                        height: rect.height,
-                        object_url_bytes,
-                        decoded_width,
-                        decoded_height,
-                    })
-                })
-                .collect(),
-        );
-        crate::uitest::set_text_targets(
-            flat.iter()
-                .enumerate()
-                .filter_map(|(index, node)| {
-                    let ComponentKind::Text { content } = &node.kind else {
-                        return None;
-                    };
-                    let rect = self
-                        .layout_cache
-                        .iter()
-                        .find_map(|(rect, candidate)| (*candidate == index).then_some(*rect))?;
-                    Some(crate::uitest::UiTextTarget {
-                        text: content.clone(),
-                        x: rect.x + input_window_offset.0,
-                        y: rect.y + input_window_offset.1,
-                        width: rect.width,
-                        height: rect.height,
-                    })
-                })
-                .collect(),
-        );
+        if crate::uitest::hook_enabled() {
+            self.publish_uitest_targets(flat, input_window_offset);
+        }
 
         if measurement_pass < 2
             && self.dom_mode
@@ -3620,6 +3715,7 @@ impl App {
             self.paint_artifact = previous_artifact;
             self.root = crate::dom::to_component_tree();
             self.flat_actions.clear();
+            self.host_indices.clear();
             self.needs_layout = true;
             self.needs_tree_rebuild = true;
             self.ensure_layout_pass(measurement_pass + 1);
@@ -4366,6 +4462,7 @@ impl App {
         }
 
         // GPU submit
+        let mut replay_deferred_pointer = false;
         let GpuState::Active { surface, .. } = &self.gpu_state else {
             return;
         };
@@ -4424,8 +4521,11 @@ impl App {
             render_gpu::present_swapchain(&device_handle.queue, encoder, surface_texture);
             presented = true;
             if !self.first_frame_presented {
+                // Keep this as field writes: `surface` still borrows `gpu_state`.
                 self.first_frame_presented = true;
                 eprintln!("[W3C OS] first frame presented");
+                replay_deferred_pointer = self.deferred_pre_paint_pointer;
+                self.deferred_pre_paint_pointer = false;
             }
             if plan.copy_framebuffer_to_cpu {
                 if let Some(rgba) = render_gpu::copy_texture_view_to_cpu(
@@ -4442,6 +4542,9 @@ impl App {
         }
         if presented {
             self.complete_compositor_tiles(&tile_requests);
+        }
+        if replay_deferred_pointer {
+            self.replay_deferred_pre_paint_pointer();
         }
         crate::perf::record_paint(paint_started.elapsed());
     }
@@ -5112,6 +5215,8 @@ impl App {
         #[cfg(feature = "cpu-render")]
         let dump_exit = Self::maybe_dump_cpu_frame(&pixmap);
         #[cfg(feature = "cpu-render")]
+        let mut replay_deferred_pointer = false;
+        #[cfg(feature = "cpu-render")]
         if let Some(cpu) = self.cpu.as_mut() {
             if !painted_with_skia_metal && !painted_with_skia_vulkan {
                 cpu.present(&pixmap, w, h, softbuffer_damage);
@@ -5120,8 +5225,14 @@ impl App {
             if !self.first_frame_presented {
                 self.first_frame_presented = true;
                 eprintln!("[W3C OS] first frame presented");
+                replay_deferred_pointer = self.deferred_pre_paint_pointer;
+                self.deferred_pre_paint_pointer = false;
                 self.dump_retained_memory();
             }
+        }
+        #[cfg(feature = "cpu-render")]
+        if replay_deferred_pointer {
+            self.replay_deferred_pre_paint_pointer();
         }
         #[cfg(feature = "cpu-render")]
         if dump_exit {
@@ -5137,6 +5248,7 @@ impl App {
                 if !self.first_frame_presented {
                     self.first_frame_presented = true;
                     eprintln!("[W3C OS] first frame presented");
+                    self.replay_deferred_pre_paint_pointer();
                 }
             } else {
                 eprintln!(
@@ -5678,19 +5790,10 @@ impl App {
         }
         self.ensure_layout();
         self.ensure_flat_index();
-        let host_indices: HashMap<u64, usize> = self
-            .flat_actions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, action)| match action {
-                EventAction::NativeHost { id, .. } => Some((*id, index)),
-                _ => None,
-            })
-            .collect();
         let mut changed = false;
         let mut virtual_window_changed = false;
         for (host_id, requested_x, requested_y) in requests {
-            let Some(index) = host_indices.get(&host_id).copied() else {
+            let Some(index) = self.host_indices.get(&host_id).copied() else {
                 continue;
             };
             let Some((_, viewport, extent)) = self
@@ -5743,6 +5846,7 @@ impl App {
                     // sees those styles, then lay out again.
                     self.root = crate::dom::to_component_tree();
                     self.flat_actions.clear();
+                    self.host_indices.clear();
                     self.needs_tree_rebuild = true;
                     crate::dom::with_document_mut(|document| {
                         let _ = document.take_dirty();
@@ -5883,25 +5987,16 @@ impl App {
             return;
         }
         self.ensure_flat_index();
-        let host_indices: HashMap<u64, usize> = self
-            .flat_actions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, action)| match action {
-                EventAction::NativeHost { id, .. } => Some((*id, index)),
-                _ => None,
-            })
-            .collect();
         let rects: HashMap<usize, LayoutRect> = self
             .layout_cache
             .iter()
             .map(|&(rect, index)| (index, rect))
             .collect();
         for anchor in anchors {
-            let Some(scroll_index) = host_indices.get(&anchor.scroll_host_id).copied() else {
+            let Some(scroll_index) = self.host_indices.get(&anchor.scroll_host_id).copied() else {
                 continue;
             };
-            let Some(anchor_index) = host_indices.get(&anchor.anchor_host_id).copied() else {
+            let Some(anchor_index) = self.host_indices.get(&anchor.anchor_host_id).copied() else {
                 continue;
             };
             let Some(anchor_rect) = rects.get(&anchor_index) else {
@@ -7763,6 +7858,44 @@ fn get_kind_recursive<'a>(
     None
 }
 
+/// `hit.index` is the flatten index assigned while building `hit_nodes`.
+fn uitest_kind_at<'a>(
+    flat: &'a [layout::FlatNodeInfo<'a>],
+    index: usize,
+) -> Option<&'a ComponentKind> {
+    flat.get(index).map(|node| node.kind)
+}
+
+/// First-match index → rect table. Later duplicates keep the first layout box,
+/// matching `layout_cache.iter().find_map(...)`.
+fn first_layout_rects_by_index(
+    layout_cache: &[(LayoutRect, usize)],
+    flat_len: usize,
+) -> Vec<Option<LayoutRect>> {
+    let mut rects = vec![None; flat_len];
+    for &(rect, index) in layout_cache {
+        if let Some(slot) = rects.get_mut(index)
+            && slot.is_none()
+        {
+            *slot = Some(rect);
+        }
+    }
+    rects
+}
+
+fn missing_uitest_image_rect() -> LayoutRect {
+    LayoutRect {
+        x: -1.0,
+        y: -1.0,
+        width: 0.0,
+        height: 0.0,
+    }
+}
+
+fn cursor_moved_needs_layout(first_frame_presented: bool) -> bool {
+    first_frame_presented
+}
+
 fn node_intersects_paint_cull(
     idx: usize,
     rect: LayoutRect,
@@ -7907,6 +8040,114 @@ fn topmost_scroll_node_at(
     (!blocked).then(|| candidate.map(|(_, idx)| idx)).flatten()
 }
 
+fn host_indices_from_actions(actions: &[EventAction]) -> HashMap<u64, usize> {
+    actions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, action)| match action {
+            EventAction::NativeHost { id, .. } => Some((*id, index)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Per-scroller clip rects and membership, rebuilt on layout like Blink's
+/// `ScrollTree`. Scroll frames reuse the clips and only apply live offsets.
+struct ScrollTreeClips {
+    node_len: usize,
+    scrollable: Vec<(usize, LayoutRect)>,
+    clip_only: Vec<(usize, LayoutRect)>,
+    scrollable_rect: HashMap<usize, LayoutRect>,
+    clip_only_rect: HashMap<usize, LayoutRect>,
+}
+
+thread_local! {
+    static SCROLL_TREE_CLIPS: std::cell::RefCell<Option<ScrollTreeClips>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn publish_scroll_tree_clips<T: PaintNodeView>(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+    flat: &[T],
+) {
+    let scrollable_rect = scrollable
+        .iter()
+        .map(|(i, r, _)| {
+            (
+                *i,
+                flat.get(*i).map_or(*r, |node| {
+                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                }),
+            )
+        })
+        .collect();
+    let clip_only_rect = clip_only
+        .iter()
+        .map(|(i, r)| {
+            (
+                *i,
+                flat.get(*i).map_or(*r, |node| {
+                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                }),
+            )
+        })
+        .collect();
+    SCROLL_TREE_CLIPS.with(|slot| {
+        *slot.borrow_mut() = Some(ScrollTreeClips {
+            node_len: scroll_ancestor.len(),
+            scrollable: scrollable
+                .iter()
+                .map(|(index, rect, _)| (*index, *rect))
+                .collect(),
+            clip_only: clip_only.to_vec(),
+            scrollable_rect,
+            clip_only_rect,
+        });
+    });
+}
+
+fn cached_scroll_tree_clips(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+) -> Option<(HashMap<usize, LayoutRect>, HashMap<usize, LayoutRect>)> {
+    SCROLL_TREE_CLIPS.with(|slot| {
+        let cache = slot.borrow();
+        let cache = cache.as_ref()?;
+        let same_scrollable = cache.scrollable.len() == scrollable.len()
+            && cache
+                .scrollable
+                .iter()
+                .zip(scrollable)
+                .all(|(kept, now)| kept.0 == now.0 && kept.1 == now.1);
+        (cache.node_len == scroll_ancestor.len() && same_scrollable && cache.clip_only == clip_only)
+            .then(|| (cache.scrollable_rect.clone(), cache.clip_only_rect.clone()))
+    })
+}
+
+/// Move a retained artifact's CullRect / overflow interest rect to the
+/// current scroll without cloning paint nodes or rebuilding the artifact.
+pub(crate) fn refresh_retained_cull_state(
+    artifact: &mut PaintArtifact,
+    scroll_ancestor: &[Option<usize>],
+    scroller_y: &[(u32, f32)],
+    scroll_y: f32,
+    height: f32,
+) {
+    let kept = artifact.cull_band;
+    artifact.cull_band = Some(crate::paint_artifact::cull_band_for_viewport(
+        kept, scroll_y, height,
+    ));
+    let (shift_y, in_scroller, scroller_y) =
+        crate::paint_artifact::overflow_cull_state(scroll_ancestor, scroller_y);
+    artifact.cull_shift_y = shift_y;
+    artifact.cull_in_scroller = in_scroller;
+    artifact.cull_scroller_y = scroller_y;
+    artifact.viewport_scroll.1 = scroll_y;
+}
+
 fn direct_scroll_chain_parent(
     idx: usize,
     scroll_ancestor: &[Option<usize>],
@@ -7932,6 +8173,30 @@ pub(crate) fn build_headless_scroll_info(
     viewport_w: f32,
     viewport_h: f32,
 ) -> Vec<Option<(f32, f32, LayoutRect)>> {
+    build_headless_scroll_info_with_prepaint(
+        scroll_ancestor,
+        scrollable,
+        clip_only,
+        offsets,
+        layouts,
+        flat,
+        None,
+        viewport_w,
+        viewport_h,
+    )
+}
+
+pub(crate) fn build_headless_scroll_info_with_prepaint<T: PaintNodeView>(
+    scroll_ancestor: &[Option<usize>],
+    scrollable: &[(usize, LayoutRect, ScrollExtent)],
+    clip_only: &[(usize, LayoutRect)],
+    offsets: &HashMap<usize, (f32, f32)>,
+    layouts: &[(LayoutRect, usize)],
+    flat: &[T],
+    retained_prepaint: Option<(&[Option<usize>], &[Option<LayoutRect>])>,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Vec<Option<(f32, f32, LayoutRect)>> {
     build_scroll_info_fast(
         scroll_ancestor,
         scrollable,
@@ -7940,7 +8205,7 @@ pub(crate) fn build_headless_scroll_info(
         &HashMap::new(),
         layouts,
         flat,
-        None,
+        retained_prepaint,
         viewport_w,
         viewport_h,
     )
@@ -7998,29 +8263,39 @@ fn build_scroll_info_fast<T: PaintNodeView>(
 
     // Layout retains border boxes for hit testing and scroll extent. The
     // compositor's visual overflow clip, like PaintArtifact's clip node, is
-    // the padding box (CSS 2.1 11.1.1).
-    let scrollable_rect: HashMap<usize, LayoutRect> = scrollable
-        .iter()
-        .map(|(i, r, _)| {
-            (
-                *i,
-                flat.get(*i).map_or(*r, |node| {
-                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
-                }),
-            )
-        })
-        .collect();
-    let clip_only_rect: HashMap<usize, LayoutRect> = clip_only
-        .iter()
-        .map(|(i, r)| {
-            (
-                *i,
-                flat.get(*i).map_or(*r, |node| {
-                    crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
-                }),
-            )
-        })
-        .collect();
+    // the padding box (CSS 2.1 11.1.1). Reuse the layout-time ScrollTree
+    // clips when the scrollers have not changed.
+    let (scrollable_rect, clip_only_rect) =
+        if let Some(cached) = cached_scroll_tree_clips(scroll_ancestor, scrollable, clip_only) {
+            cached
+        } else {
+            publish_scroll_tree_clips(scroll_ancestor, scrollable, clip_only, flat);
+            cached_scroll_tree_clips(scroll_ancestor, scrollable, clip_only).unwrap_or_else(|| {
+                let scrollable_rect = scrollable
+                    .iter()
+                    .map(|(i, r, _)| {
+                        (
+                            *i,
+                            flat.get(*i).map_or(*r, |node| {
+                                crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                            }),
+                        )
+                    })
+                    .collect();
+                let clip_only_rect = clip_only
+                    .iter()
+                    .map(|(i, r)| {
+                        (
+                            *i,
+                            flat.get(*i).map_or(*r, |node| {
+                                crate::paint_artifact::overflow_clip_rect(node.paint_style(), *r)
+                            }),
+                        )
+                    })
+                    .collect();
+                (scrollable_rect, clip_only_rect)
+            })
+        };
     let shared = scroll_info_shared_mode();
     // The shared path without retained PrePaint data finds a box's sticky
     // owner by walking up from it, only for boxes under a scroll or clip
@@ -9419,24 +9694,15 @@ impl ApplicationHandler for App {
                     state::shell_drag_move(self.mouse_x, self.mouse_y);
                     self.rebuild_if_dirty();
                 }
-                self.ensure_layout();
-                if let Some(idx) = self.hit_test(self.mouse_x, self.mouse_y) {
-                    self.dispatch_native_pointer(
-                        idx,
-                        "move",
-                        1,
-                        "mouse",
-                        -1,
-                        u16::from(self.pressed_index.is_some()),
-                        if self.pressed_index.is_some() {
-                            0.5
-                        } else {
-                            0.0
-                        },
-                    );
-                    self.rebuild_if_dirty();
+                // XInput2 can deliver mouse-enter before the first paint. A
+                // synchronous layout here would duplicate the first-frame
+                // layout of a large document. Keep the latest pointer and
+                // run hit-test/hover after that frame is presented.
+                if !cursor_moved_needs_layout(self.first_frame_presented) {
+                    self.deferred_pre_paint_pointer = true;
+                    return;
                 }
-                self.update_hover_at_pointer();
+                self.dispatch_cursor_moved_hover();
             }
 
             WindowEvent::Touch(touch) => {
@@ -12526,4 +12792,268 @@ pub fn run_dom_android(
     let mut app = App::new_dom(setup);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod uitest_target_tests {
+    use super::*;
+    use w3cos_std::style::Style;
+
+    fn sample_tree() -> Component {
+        Component::root(vec![
+            Component::button("Save", Style::default()),
+            Component::text_input("", "Name", Style::default()),
+            Component::image("logo.png", Style::default()),
+            Component::text("Hello", Style::default()),
+        ])
+    }
+
+    fn sample_cache(flat_len: usize) -> Vec<(LayoutRect, usize)> {
+        (0..flat_len)
+            .map(|index| {
+                (
+                    LayoutRect {
+                        x: index as f32 * 10.0,
+                        y: index as f32 * 4.0,
+                        width: 20.0,
+                        height: 8.0,
+                    },
+                    index,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn uitest_kind_lookup_matches_recursive_walk() {
+        let root = sample_tree();
+        let flat = layout::pre_flatten(&root);
+        for index in 0..flat.len() {
+            let recursive = get_kind_recursive(&root, index, &mut 0);
+            assert_eq!(uitest_kind_at(&flat, index), recursive);
+        }
+        assert!(uitest_kind_at(&flat, flat.len()).is_none());
+        assert!(uitest_kind_at(&flat, flat.len() + 3).is_none());
+    }
+
+    #[test]
+    fn first_layout_rect_table_keeps_first_duplicate() {
+        let cache = vec![
+            (
+                LayoutRect {
+                    x: 1.0,
+                    y: 2.0,
+                    width: 3.0,
+                    height: 4.0,
+                },
+                1,
+            ),
+            (
+                LayoutRect {
+                    x: 9.0,
+                    y: 9.0,
+                    width: 9.0,
+                    height: 9.0,
+                },
+                1,
+            ),
+            (
+                LayoutRect {
+                    x: 5.0,
+                    y: 6.0,
+                    width: 7.0,
+                    height: 8.0,
+                },
+                0,
+            ),
+        ];
+        let table = first_layout_rects_by_index(&cache, 3);
+        let linear = |index: usize| {
+            cache
+                .iter()
+                .find_map(|(rect, candidate)| (*candidate == index).then_some(*rect))
+        };
+        assert_eq!(table[0], linear(0));
+        assert_eq!(table[1], linear(1));
+        assert_eq!(table[2], None);
+        assert_eq!(
+            table[1].unwrap(),
+            LayoutRect {
+                x: 1.0,
+                y: 2.0,
+                width: 3.0,
+                height: 4.0,
+            }
+        );
+    }
+
+    #[test]
+    fn uitest_image_and_text_targets_match_linear_scan() {
+        let root = sample_tree();
+        let flat = layout::pre_flatten(&root);
+        let mut cache = sample_cache(flat.len());
+        cache.retain(|(_, index)| !matches!(flat[*index].kind, ComponentKind::Image { .. }));
+        let table = first_layout_rects_by_index(&cache, flat.len());
+
+        let linear_images: Vec<_> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let ComponentKind::Image { src } = node.kind else {
+                    return None;
+                };
+                let rect = cache
+                    .iter()
+                    .find_map(|(rect, candidate)| (*candidate == index).then_some(*rect))
+                    .unwrap_or_else(missing_uitest_image_rect);
+                Some((src.clone(), rect))
+            })
+            .collect();
+        let table_images: Vec<_> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let ComponentKind::Image { src } = node.kind else {
+                    return None;
+                };
+                let rect = table
+                    .get(index)
+                    .copied()
+                    .flatten()
+                    .unwrap_or_else(missing_uitest_image_rect);
+                Some((src.clone(), rect))
+            })
+            .collect();
+        assert_eq!(table_images, linear_images);
+        assert_eq!(table_images[0].1, missing_uitest_image_rect());
+
+        let linear_text: Vec<_> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let ComponentKind::Text { content } = &node.kind else {
+                    return None;
+                };
+                let rect = cache
+                    .iter()
+                    .find_map(|(rect, candidate)| (*candidate == index).then_some(*rect))?;
+                Some((content.clone(), rect))
+            })
+            .collect();
+        let table_text: Vec<_> = flat
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let ComponentKind::Text { content } = &node.kind else {
+                    return None;
+                };
+                let rect = table.get(index).copied().flatten()?;
+                Some((content.clone(), rect))
+            })
+            .collect();
+        assert_eq!(table_text, linear_text);
+        assert!(!table_text.is_empty());
+    }
+
+    #[test]
+    fn uitest_hit_and_input_kinds_match_flat_index() {
+        let root = sample_tree();
+        let flat = layout::pre_flatten(&root);
+        let hits: Vec<usize> = flat
+            .iter()
+            .enumerate()
+            .filter(|(_, node)| {
+                matches!(
+                    node.kind,
+                    ComponentKind::Button { .. } | ComponentKind::TextInput { .. }
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        for index in hits {
+            assert_eq!(
+                uitest_kind_at(&flat, index),
+                get_kind_recursive(&root, index, &mut 0)
+            );
+        }
+        let input_from_flat = flat.iter().enumerate().any(|(index, _)| {
+            matches!(
+                uitest_kind_at(&flat, index),
+                Some(ComponentKind::TextInput { .. })
+            )
+        });
+        assert!(input_from_flat);
+    }
+
+    #[test]
+    fn cursor_moved_layout_waits_for_first_painted_frame() {
+        assert!(!cursor_moved_needs_layout(false));
+        assert!(cursor_moved_needs_layout(true));
+    }
+
+    #[test]
+    fn cached_host_indices_rebuild_when_flat_actions_change() {
+        let first = [
+            EventAction::None,
+            EventAction::NativeHost {
+                id: 11,
+                click: false,
+                scroll: true,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+            EventAction::NativeHost {
+                id: 22,
+                click: false,
+                scroll: false,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+        ];
+        let cached = host_indices_from_actions(&first);
+        assert_eq!(cached.get(&11), Some(&1));
+        assert_eq!(cached.get(&22), Some(&2));
+
+        let rebuilt = [
+            EventAction::NativeHost {
+                id: 22,
+                click: false,
+                scroll: false,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+            EventAction::None,
+            EventAction::NativeHost {
+                id: 11,
+                click: false,
+                scroll: true,
+                input: false,
+                focus: false,
+                keyboard: false,
+                submit: false,
+                pointer: false,
+                wheel: false,
+            },
+        ];
+        let next = host_indices_from_actions(&rebuilt);
+        assert_ne!(
+            cached, next,
+            "a flat-tree rebuild must drop stale host indices"
+        );
+        assert_eq!(next.get(&22), Some(&0));
+        assert_eq!(next.get(&11), Some(&2));
+        assert_eq!(next.get(&33), None);
+    }
 }

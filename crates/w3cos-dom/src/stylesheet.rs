@@ -1509,16 +1509,12 @@ pub fn selector_matches_context(
     if selector.is_empty() || selector.starts_with(',') || selector.ends_with(',') {
         return Err(());
     }
-    let parsed = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(())?;
+    let parsed = parse_selector_list_cached(selector).ok_or(())?;
     let ancestor_bloom = LazyAncestorBloom::new(
         || AncestorBloom::for_contexts(ancestors),
         ancestors.is_empty(),
     );
-    Ok(parsed.into_iter().any(|parsed| {
+    Ok(parsed.iter().any(|parsed| {
         ancestor_bloom.might_contain(parsed.ancestor_filter)
             && selector_chain_matches_context(&parsed.chain, &parsed.combinators, ctx, ancestors)
     }))
@@ -1574,12 +1570,8 @@ pub fn selector_matches_node_with_target(
             None,
         ));
     }
-    let parsed = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(())?;
-    Ok(parsed.into_iter().any(|parsed| {
+    let parsed = parse_selector_list_cached(selector).ok_or(())?;
+    Ok(parsed.iter().any(|parsed| {
         matches_chain_node(
             document,
             node,
@@ -1607,11 +1599,7 @@ pub fn query_selector_descendants(
     if selector.is_empty() || selector.starts_with(',') || selector.ends_with(',') {
         return matches;
     }
-    let Some(parsed) = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-    else {
+    let Some(parsed) = parse_selector_list_cached(selector) else {
         return matches;
     };
     let next_in_subtree = |node: NodeId| -> Option<NodeId> {
@@ -1668,12 +1656,8 @@ pub fn selector_matches_node_relative_to_scope(
     if selector.is_empty() || selector.starts_with(',') || selector.ends_with(',') {
         return Err(());
     }
-    let parsed = split_selector_group(selector)
-        .into_iter()
-        .map(|single| parse_selector_chain_cached(&single))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(())?;
-    Ok(parsed.into_iter().any(|parsed| {
+    let parsed = parse_selector_list_cached(selector).ok_or(())?;
+    Ok(parsed.iter().any(|parsed| {
         (0..parsed.chain.len()).any(|index| {
             matches_chain_node(
                 document,
@@ -2065,45 +2049,47 @@ fn relative_selector_matches(
     selector: &str,
     target_id: Option<&str>,
 ) -> bool {
-    split_selector_group(selector).into_iter().any(|relative| {
-        let relative = trim_css_whitespace(&relative);
-        let (combinator, selector) = relative
-            .chars()
-            .next()
-            .filter(|character| matches!(character, '>' | '+' | '~'))
-            .map_or((None, relative), |character| {
-                (
-                    Some(character),
-                    trim_css_whitespace(&relative[character.len_utf8()..]),
-                )
-            });
-        if selector.is_empty() {
-            return false;
-        }
-        let matches = |candidate| {
-            document.get_node(candidate).node_type == NodeType::Element
-                && selector_matches_node_with_target(selector, document, candidate, target_id)
-                    .unwrap_or(false)
-        };
-        match combinator {
-            Some('>') => document.children_ids(anchor).into_iter().any(matches),
-            Some('+') => next_element_sibling(document, anchor).is_some_and(matches),
-            Some('~') => following_element_siblings(document, anchor)
-                .into_iter()
-                .any(matches),
-            None => {
-                let mut pending = document.children_ids(anchor);
-                while let Some(candidate) = pending.pop() {
-                    if matches(candidate) {
-                        return true;
-                    }
-                    pending.extend(document.children_ids(candidate));
-                }
-                false
+    split_selector_group_cached(selector)
+        .iter()
+        .any(|relative| {
+            let relative = trim_css_whitespace(relative);
+            let (combinator, selector) = relative
+                .chars()
+                .next()
+                .filter(|character| matches!(character, '>' | '+' | '~'))
+                .map_or((None, relative), |character| {
+                    (
+                        Some(character),
+                        trim_css_whitespace(&relative[character.len_utf8()..]),
+                    )
+                });
+            if selector.is_empty() {
+                return false;
             }
-            Some(_) => false,
-        }
-    })
+            let matches = |candidate| {
+                document.get_node(candidate).node_type == NodeType::Element
+                    && selector_matches_node_with_target(selector, document, candidate, target_id)
+                        .unwrap_or(false)
+            };
+            match combinator {
+                Some('>') => document.children_ids(anchor).into_iter().any(matches),
+                Some('+') => next_element_sibling(document, anchor).is_some_and(matches),
+                Some('~') => following_element_siblings(document, anchor)
+                    .into_iter()
+                    .any(matches),
+                None => {
+                    let mut pending = document.children_ids(anchor);
+                    while let Some(candidate) = pending.pop() {
+                        if matches(candidate) {
+                            return true;
+                        }
+                        pending.extend(document.children_ids(candidate));
+                    }
+                    false
+                }
+                Some(_) => false,
+            }
+        })
 }
 
 fn next_element_sibling(document: &Document, node: NodeId) -> Option<NodeId> {
@@ -2700,6 +2686,31 @@ fn parse_selector_chain_cached(
     selector: &str,
 ) -> Option<Rc<selector_parse_cache::ParsedSelectorChain>> {
     selector_parse_cache::get_or_parse(selector, parse_selector_chain)
+}
+
+/// Parsed selector list for `selector`, split on top-level commas exactly as
+/// `split_selector_group` does and parsed chain by chain. `None` when any
+/// entry fails to parse. Cached (bounded LRU) because pseudo-class arguments
+/// such as `:not(.a, .b)` are re-evaluated for every candidate node.
+fn parse_selector_list_cached(
+    selector: &str,
+) -> Option<Rc<[Rc<selector_parse_cache::ParsedSelectorChain>]>> {
+    // A single selector keeps going straight to the chain cache, so its
+    // caching and eviction behaviour is unchanged and no list is built.
+    if !selector.contains(',') {
+        return parse_selector_chain_cached(selector).map(|parsed| Rc::from([parsed]));
+    }
+    selector_parse_cache::get_or_parse_list(selector, |selector| {
+        split_selector_group(selector)
+            .iter()
+            .map(|single| parse_selector_chain_cached(single))
+            .collect()
+    })
+}
+
+/// `split_selector_group`, memoized in a bounded LRU cache.
+fn split_selector_group_cached(selector: &str) -> Rc<[Box<str>]> {
+    selector_parse_cache::get_or_split(selector, split_selector_group)
 }
 
 fn single_class_selector<'a>(
@@ -4384,6 +4395,432 @@ mod tests {
         assert!(
             matching_pseudo_declarations_for_node(&document, target.id, "::first-line").is_empty()
         );
+    }
+
+    // ---- GB-49: RuleSet candidate dedup and selector-list caching ----
+
+    fn gb49_sorted_unique(mut v: Vec<usize>) -> Vec<usize> {
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn gb49_assert_unique(label: &str, v: &[usize]) {
+        let mut sorted = v.to_vec();
+        sorted.sort_unstable();
+        let mut unique = sorted.clone();
+        unique.dedup();
+        assert_eq!(sorted, unique, "{label}: duplicate candidates in {v:?}");
+    }
+
+    /// Reference: every rule index whose bucket key the element carries,
+    /// computed by scanning the registered rules directly.
+    fn gb49_node_candidates(document: &Document, node: NodeId) -> Vec<usize> {
+        RULES.with(|rules| rules.borrow().candidate_indices_for_node(document, node))
+    }
+
+    fn gb49_push_class(document: &mut Document, node: NodeId, class: &str) {
+        let atom = crate::atom::Atom::intern(class);
+        document.get_node_mut(node).class_list.push(atom);
+    }
+
+    fn gb49_push_attr(document: &mut Document, node: NodeId, name: &str, value: &str) {
+        document.get_node_mut(node).attributes.push((
+            crate::atom::Atom::intern(name),
+            crate::node::AttrValue::new(value),
+        ));
+    }
+
+    #[test]
+    fn gb49_candidates_dedup_repeated_class_tokens_and_attribute_keys() {
+        setup();
+        register_rule("*", &[("color", "black")]);
+        register_rule("div", &[("color", "black")]);
+        register_rule("#main", &[("color", "black")]);
+        register_rule(".dup", &[("color", "red")]);
+        register_rule(".dup.extra", &[("color", "red")]);
+        register_rule(".other", &[("color", "red")]);
+        register_rule("[data-k]", &[("color", "blue")]);
+        register_rule("[data-k=v]", &[("color", "blue")]);
+        register_rule("[data-z]", &[("color", "blue")]);
+        register_rule("span", &[("color", "blue")]);
+
+        let mut document = Document::new();
+        let item = document.create_element("div");
+        item.set_attribute(&mut document, "id", "main");
+        item.set_attribute(&mut document, "class", "dup other");
+        item.set_attribute(&mut document, "data-k", "v");
+        // Repeated class token and attribute names that share an index key.
+        gb49_push_class(&mut document, item.id, "dup");
+        gb49_push_class(&mut document, item.id, "other");
+        gb49_push_attr(&mut document, item.id, "DATA-K", "v");
+        gb49_push_attr(&mut document, item.id, "svg:data-k", "v");
+        document.append_child(document.body().id, item.id);
+
+        let candidates = gb49_node_candidates(&document, item.id);
+        gb49_assert_unique("mixed buckets", &candidates);
+        // *, div, #main, .dup, .other, [data-k], [data-k=v]; `.dup.extra` may be
+        // bucketed under `extra`, which the node does not carry.
+        assert!((7..=8).contains(&candidates.len()), "{candidates:?}");
+
+        let decls = matching_declarations_for_node(&document, item.id);
+        let colors = decls.iter().filter(|(p, _, _)| p == "color").count();
+        assert_eq!(colors, 7, "each matched rule contributes once: {decls:?}");
+
+        // Context path with duplicated class and attribute keys.
+        let mut context = SelectorContext::new("div", Some("main"), &["dup", "other", "dup"]);
+        context.attributes = vec![
+            ("data-k".to_string(), "v".to_string()),
+            ("DATA-K".to_string(), "v".to_string()),
+        ];
+        let context_candidates =
+            RULES.with(|rules| rules.borrow().candidate_indices_for_context(&context));
+        gb49_assert_unique("context", &context_candidates);
+        assert!(
+            (7..=8).contains(&context_candidates.len()),
+            "{context_candidates:?}"
+        );
+        assert_eq!(
+            gb49_sorted_unique(context_candidates),
+            gb49_sorted_unique(candidates.clone())
+        );
+    }
+
+    #[test]
+    fn gb49_candidates_empty_single_and_large_lists() {
+        setup();
+        let mut document = Document::new();
+        let bare = document.create_element("p");
+        document.append_child(document.body().id, bare.id);
+        assert!(gb49_node_candidates(&document, bare.id).is_empty());
+
+        register_rule(".only", &[("color", "red")]);
+        let single = document.create_element("p");
+        single.set_attribute(&mut document, "class", "only");
+        document.append_child(document.body().id, single.id);
+        assert_eq!(gb49_node_candidates(&document, single.id).len(), 1);
+
+        // More distinct buckets than the inline seen-bucket storage, each
+        // repeated, plus universal rules.
+        register_rule("*", &[("margin", "0")]);
+        let many = document.create_element("p");
+        document.append_child(document.body().id, many.id);
+        for index in 0..40 {
+            let class = format!("c{index}");
+            register_rule(&format!(".{class}"), &[("color", "red")]);
+            register_rule(&format!(".{class}.x"), &[("color", "blue")]);
+            gb49_push_class(&mut document, many.id, &class);
+            gb49_push_class(&mut document, many.id, &class);
+        }
+        let candidates = gb49_node_candidates(&document, many.id);
+        gb49_assert_unique("large", &candidates);
+        // 1 universal + 40 `.cN` + up to 40 `.cN.x` (bucketed under `x` on main).
+        assert!((41..=81).contains(&candidates.len()), "{candidates:?}");
+        assert!(candidates.len() >= 41);
+        let sorted = gb49_sorted_unique(candidates);
+        assert!(sorted.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn gb49_selector_list_cache_matches_uncached_semantics() {
+        setup();
+        selector_parse_cache::clear_for_test();
+        let mut document = Document::new();
+        let parent = document.create_element("ul");
+        let a = document.create_element("li");
+        a.set_attribute(&mut document, "class", "a");
+        let b = document.create_element("li");
+        b.set_attribute(&mut document, "class", "b");
+        b.set_attribute(&mut document, "data-x", ",");
+        let c = document.create_element("li");
+        c.set_attribute(&mut document, "class", "c");
+        document.append_child(document.body().id, parent.id);
+        document.append_child(parent.id, a.id);
+        document.append_child(parent.id, b.id);
+        document.append_child(parent.id, c.id);
+
+        let lists = [
+            ".a, .b",
+            ".a,.c",
+            " .b , [data-x=\",\"] ",
+            "li:not(.a, .c)",
+            ":not(.a, .b)",
+            "ul:has(> .b, > .zz)",
+            "ul:has(.c, .zz)",
+            "li:nth-child(n of .a, .b)",
+            "[data-x=\",\"], .a",
+            ":not(:not(.a, .b), .c)",
+        ];
+        for selector in lists {
+            for node in [parent.id, a.id, b.id, c.id] {
+                let expected = {
+                    // Reference evaluation through the uncached split.
+                    let trimmed = trim_css_whitespace(selector);
+                    if trimmed.is_empty() || trimmed.starts_with(',') || trimmed.ends_with(',') {
+                        Err(())
+                    } else {
+                        split_selector_group(trimmed)
+                            .into_iter()
+                            .map(|single| parse_selector_chain_cached(&single))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(())
+                            .map(|parsed| {
+                                parsed.into_iter().any(|parsed| {
+                                    matches_chain_node(
+                                        &document,
+                                        node,
+                                        &parsed.chain,
+                                        &parsed.combinators,
+                                        parsed.chain.len() - 1,
+                                        None,
+                                        None,
+                                    )
+                                })
+                            })
+                    }
+                };
+                assert_eq!(
+                    selector_matches_node(selector, &document, node),
+                    expected,
+                    "{selector} on {node:?}"
+                );
+                assert_eq!(
+                    selector_matches_node(selector, &document, node),
+                    expected,
+                    "cached {selector} on {node:?}"
+                );
+                let context = selector_context_for_node(&document, node);
+                let _ = selector_matches_context(selector, &context, &[]);
+                let _ = selector_matches_node_relative_to_scope(
+                    selector, &document, node, parent.id, None,
+                );
+            }
+        }
+
+        for invalid in [", .a", ".a,", "", ".a,, .b", "[data-x=", ":not(.a, [)"] {
+            assert_eq!(
+                selector_matches_node(invalid, &document, a.id),
+                Err(()),
+                "{invalid}"
+            );
+            assert_eq!(
+                selector_matches_node(invalid, &document, a.id),
+                Err(()),
+                "cached {invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn gb49_selector_list_and_split_caches_are_reused_and_bounded() {
+        setup();
+        selector_parse_cache::clear_for_test();
+        let mut document = Document::new();
+        let item = document.create_element("div");
+        item.set_attribute(&mut document, "class", "a");
+        document.append_child(document.body().id, item.id);
+
+        for _ in 0..5 {
+            assert_eq!(
+                selector_matches_node(".a, .b", &document, item.id),
+                Ok(true)
+            );
+            assert_eq!(
+                selector_matches_node(".zz, [x=", &document, item.id),
+                Err(())
+            );
+        }
+        assert_eq!(selector_parse_cache::list_parse_count_for_test(), 2);
+
+        let parts = split_selector_group_cached(":scope > .a, .b");
+        assert_eq!(&*parts, &*split_selector_group_cached(":scope > .a, .b"));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(selector_parse_cache::split_count_for_test(), 1);
+
+        for index in 0..(selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY + 20) {
+            let selector = format!(".g{index}, .h{index}");
+            let _ = selector_matches_node(&selector, &document, item.id);
+            let _ = split_selector_group_cached(&selector);
+        }
+        let (lists, splits) = selector_parse_cache::list_cache_len_for_test();
+        assert!(lists <= selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY);
+        assert!(splits <= selector_parse_cache::SELECTOR_PARSE_CACHE_CAPACITY);
+    }
+
+    #[test]
+    fn gb49_pseudo_class_selector_lists_match_through_cache() {
+        setup();
+        selector_parse_cache::clear_for_test();
+        register_rule(".a:not(.b, .c)", &[("color", "red")]);
+        register_rule("ul:has(> .b, > .c)", &[("color", "black")]);
+        register_rule("ul:has(.c)", &[("color", "white")]);
+        register_rule("li:not([data-x=\",\"], .c)", &[("margin", "1px")]);
+
+        let mut document = Document::new();
+        let parent = document.create_element("ul");
+        let a = document.create_element("li");
+        a.set_attribute(&mut document, "class", "a");
+        let b = document.create_element("li");
+        b.set_attribute(&mut document, "class", "b");
+        let c = document.create_element("li");
+        c.set_attribute(&mut document, "class", "c");
+        c.set_attribute(&mut document, "data-x", ",");
+        document.append_child(document.body().id, parent.id);
+        document.append_child(parent.id, a.id);
+        document.append_child(parent.id, b.id);
+        document.append_child(parent.id, c.id);
+
+        let color = |node: NodeId| {
+            matching_declarations_for_node(&document, node)
+                .into_iter()
+                .filter(|(p, _, _)| p == "color")
+                .map(|(_, v, _)| v)
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..3 {
+            assert_eq!(color(a.id), vec!["red"]);
+            assert!(color(b.id).is_empty());
+            assert!(color(c.id).is_empty());
+            assert_eq!(color(parent.id), vec!["black", "white"]);
+            let margin = |node: NodeId| {
+                matching_declarations_for_node(&document, node)
+                    .iter()
+                    .any(|(p, _, _)| p == "margin")
+            };
+            assert!(margin(a.id) && margin(b.id) && !margin(c.id));
+        }
+        // Repeated evaluations reuse the cached lists.
+        let before = selector_parse_cache::list_parse_count_for_test();
+        let _ = color(a.id);
+        assert_eq!(selector_parse_cache::list_parse_count_for_test(), before);
+    }
+
+    /// GB-49 microbench: Code-OSS-like RuleSet candidate collection plus
+    /// pseudo-class selector-list matching. Run with
+    /// `cargo test -p w3cos-dom --lib gb49_microbench -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn gb49_microbench_candidates_and_pseudo_lists() {
+        use std::time::Instant;
+        setup();
+        // Stylesheet: universal, tag, id, class and attribute buckets.
+        for index in 0..40 {
+            register_rule("*", &[("box-sizing", "border-box")]);
+            register_rule(&format!("div.u{index}"), &[("color", "red")]);
+        }
+        for index in 0..300 {
+            register_rule(&format!(".monaco-c{index}"), &[("color", "red")]);
+            register_rule(&format!(".monaco-c{index}.focused"), &[("color", "blue")]);
+            register_rule(&format!("[data-k{index}]"), &[("color", "green")]);
+            register_rule(&format!("span.t{index}"), &[("color", "green")]);
+        }
+        for index in 0..60 {
+            register_rule(&format!("#id{index}"), &[("color", "black")]);
+        }
+        // Pseudo-class selector lists.
+        register_rule(
+            ".row:not(.disabled, .hidden, [aria-hidden=true])",
+            &[("opacity", "1")],
+        );
+        register_rule(".row:not(.x)", &[("opacity", "1")]);
+        register_rule(
+            ".pane:has(> .monaco-c1, > .monaco-c2, .monaco-c3)",
+            &[("display", "flex")],
+        );
+        register_rule(
+            ".row:nth-child(2n+1 of .odd, .monaco-c4)",
+            &[("opacity", "1")],
+        );
+
+        let mut document = Document::new();
+        let pane = document.create_element("div");
+        pane.set_attribute(&mut document, "class", "pane");
+        document.append_child(document.body().id, pane.id);
+        let mut nodes = Vec::new();
+        for index in 0..400 {
+            let row = document.create_element(if index % 3 == 0 { "span" } else { "div" });
+            let class = format!(
+                "row monaco-c{} monaco-c{} t{}{}",
+                index % 300,
+                (index * 7) % 300,
+                index % 300,
+                if index % 5 == 0 { " focused" } else { "" }
+            );
+            row.set_attribute(&mut document, "class", &class);
+            if index % 4 == 0 {
+                row.set_attribute(&mut document, "id", &format!("id{}", index % 60));
+            }
+            row.set_attribute(&mut document, &format!("data-k{}", index % 300), "v");
+            document.append_child(pane.id, row.id);
+            nodes.push(row.id);
+        }
+        let child = document.create_element("div");
+        child.set_attribute(&mut document, "class", "monaco-c2");
+        document.append_child(pane.id, child.id);
+
+        let candidate_pass = || {
+            let mut total = 0usize;
+            RULES.with(|rules| {
+                let rules = rules.borrow();
+                for &node in &nodes {
+                    total += rules.candidate_indices_for_node(&document, node).len();
+                    rules.for_each_candidate_bucket(&document, node, |bucket| {
+                        total += bucket.len();
+                    });
+                }
+            });
+            total
+        };
+        let cascade_pass = || {
+            let mut total = 0usize;
+            for &node in &nodes {
+                total += matching_declarations_for_node(&document, node).len();
+                total += matching_rule_indices_for_node(&document, node).len();
+            }
+            total += matching_declarations_for_node(&document, pane.id).len();
+            total
+        };
+        let selector_pass = || {
+            let mut total = 0usize;
+            for &node in &nodes {
+                for selector in [
+                    ".row:not(.disabled, .hidden)",
+                    ".monaco-c1, .monaco-c2, .row",
+                    ".row:not(.x, .y)",
+                ] {
+                    total += document.matches_selector(node, selector).unwrap_or(false) as usize;
+                }
+            }
+            total
+        };
+
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let bench = |name: &str, iterations: usize, f: &dyn Fn() -> usize| {
+            let mut samples = Vec::new();
+            let mut checksum = 0;
+            for _ in 0..5 {
+                checksum = f();
+                let start = Instant::now();
+                for _ in 0..iterations {
+                    checksum = checksum.wrapping_add(f());
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1e3 / iterations as f64);
+            }
+            println!(
+                "GB49BENCH {name} median_ms_per_pass={:.4} samples={:?} checksum={checksum}",
+                median(samples.clone()),
+                samples
+                    .iter()
+                    .map(|s| (s * 1e4).round() / 1e4)
+                    .collect::<Vec<_>>()
+            );
+        };
+        bench("candidates", 200, &candidate_pass);
+        bench("cascade", 50, &cascade_pass);
+        bench("selector_lists", 50, &selector_pass);
     }
 }
 
