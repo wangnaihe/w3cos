@@ -67,7 +67,7 @@ export default
         "native merged padding: {main_rs}"
     );
     assert!(
-        main_rs.contains("gap: 16_f32") || main_rs.contains("gap: 8_f32"),
+        main_rs.contains("style.set_gap(16_f32)") || main_rs.contains("style.set_gap(8_f32)"),
         "native gap: {main_rs}"
     );
 }
