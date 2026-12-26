@@ -2249,7 +2249,7 @@ impl ScriptLoader {
                     .flatten()
             })
             .collect::<Vec<_>>();
-        files.sort_by(|left, right| {
+        w3cos_std::cold_sort::sort_by(&mut files, |left, right| {
             left.2
                 .cmp(&right.2)
                 .then_with(|| left.0.as_os_str().cmp(right.0.as_os_str()))
@@ -2628,7 +2628,7 @@ impl ScriptLoader {
                 .to_string();
             resolved_scopes.push((scope_url, normalize_import_entries(&base, entries)?));
         }
-        resolved_scopes.sort_by(|left, right| {
+        w3cos_std::cold_sort::sort_by(&mut resolved_scopes, |left, right| {
             right
                 .0
                 .len()
@@ -5345,12 +5345,12 @@ impl ScriptLoader {
                     // Empty non-replaced decoration still paints a font
                     // content box. It needs metrics without inventing glyphs.
                     let decorated_inline = style.display == w3cos_std::style::Display::Inline
-                        && (style.border_width > 0.0
+                        && (style.border_width() > 0.0
                             || [
-                                style.border_top_width,
-                                style.border_right_width,
-                                style.border_bottom_width,
-                                style.border_left_width,
+                                style.border_top_width(),
+                                style.border_right_width(),
+                                style.border_bottom_width(),
+                                style.border_left_width(),
                             ]
                             .into_iter()
                             .any(|edge| edge.unwrap_or(0.0) > 0.0)
@@ -7437,7 +7437,7 @@ fn resolve_module_url_with_map(
 }
 
 fn sort_import_map_scopes(scopes: &mut [(String, ImportEntries)]) {
-    scopes.sort_by(|left, right| {
+    w3cos_std::cold_sort::sort_by(scopes, |left, right| {
         right
             .0
             .len()
@@ -8064,7 +8064,9 @@ impl ScriptLoader {
                     completions.push((completion_order, fetch_key, fetch, result));
                 }
             }
-            completions.sort_by_key(|(completion_order, _, _, _)| *completion_order);
+            w3cos_std::cold_sort::sort_by_key(&mut completions, |(completion_order, _, _, _)| {
+                *completion_order
+            });
             (retry_started, completions)
         };
         if retry_started > 0 {
@@ -8233,7 +8235,9 @@ impl ScriptLoader {
                     completions.push((completion_order, key, fetch, result));
                 }
             }
-            completions.sort_by_key(|(completion_order, _, _, _)| *completion_order);
+            w3cos_std::cold_sort::sort_by_key(&mut completions, |(completion_order, _, _, _)| {
+                *completion_order
+            });
             (retry_started, completions)
         };
         if retry_started > 0 {
@@ -9829,7 +9833,7 @@ fn select_srcset_candidate(
         })
         .filter(|(_, density)| density.is_finite() && *density > 0.0)
         .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| left.1.total_cmp(&right.1));
+    w3cos_std::cold_sort::sort_by(&mut candidates, |left, right| left.1.total_cmp(&right.1));
     let (source, density) = candidates
         .iter()
         .find(|(_, density)| *density >= dpr)
@@ -10069,14 +10073,14 @@ pub(crate) fn active_keyframe_property(
                         .find(|(candidate, _)| candidate.eq_ignore_ascii_case(property))
                         .map(|(_, value)| value.clone())
                         .or_else(|| match property {
-                            "left" => stop.style.left,
-                            "transform" => stop.style.transform,
+                            "left" => stop.style.left.clone(),
+                            "transform" => stop.style.transform.clone(),
                             _ => None,
                         })?;
                     Some((stop.offset, value))
                 })
                 .collect::<Vec<_>>();
-            values.sort_by(|left, right| left.0.total_cmp(&right.0));
+            w3cos_std::cold_sort::sort_by(&mut values, |left, right| left.0.total_cmp(&right.0));
             if let (Some((_, from)), Some((_, to))) = (values.first(), values.last()) {
                 resolved = Some((from.clone(), to.clone()));
             }
@@ -11086,7 +11090,7 @@ window.__defaultStylePost = defaultStylePost;
         );
         assert_eq!(host_box.children.len(), 1);
         assert_eq!(
-            host_box.children[0].style.overflow,
+            host_box.children[0].style.overflow(),
             w3cos_std::style::Overflow::Hidden
         );
         crate::dom::set_attribute(host_node, "data", "data:text/plain,no-longer-html");
@@ -16783,12 +16787,12 @@ window.__dynamicInlineHandler = dynamicInlineResult;
             if !demand_started {
                 let fonts = crate::jsdom::document_value().get_property("fonts");
                 if fonts.get_property("size").to_u32() == 4 {
-                    let demand_style = w3cos_std::style::Style {
-                        font_family: Some(
-                            "\"W3COS Remote Test\", \"W3COS Fallback Test\"".to_string(),
-                        ),
-                        font_weight: 500,
-                        ..Default::default()
+                    let demand_style = {
+                        let mut __style = w3cos_std::style::Style::default();
+                        __style.font_family =
+                            Some("\"W3COS Remote Test\", \"W3COS Fallback Test\"".to_string());
+                        __style.font_weight = 500;
+                        __style
                     };
                     crate::font_face::FontRegistry::global()
                         .resolve_style_runs(&demand_style, "W3W");
@@ -16845,8 +16849,11 @@ window.__dynamicInlineHandler = dynamicInlineResult;
                 '3',
             )
             .expect("network TTF digit subset registered");
-        assert_eq!(w_subset.data.len(), expected_font_len);
-        assert_eq!(digit_subset.data.len(), expected_digit_font_len);
+        assert_eq!(w_subset.data.as_ref().as_ref().len(), expected_font_len);
+        assert_eq!(
+            digit_subset.data.as_ref().as_ref().len(),
+            expected_digit_font_len
+        );
         assert_ne!(w_subset.cache_key(), digit_subset.cache_key());
         let document = crate::jsdom::document_value();
         let tree = crate::dom::to_component_tree();
@@ -16869,13 +16876,11 @@ window.__dynamicInlineHandler = dynamicInlineResult;
             ]
         );
         let custom_width = crate::layout::text_intrinsic_size("WWWWWWWW", &style).0;
-        let fallback_width = crate::layout::text_intrinsic_size(
-            "WWWWWWWW",
-            &w3cos_std::style::Style {
-                font_family: None,
-                ..style.clone()
-            },
-        )
+        let fallback_width = crate::layout::text_intrinsic_size("WWWWWWWW", &{
+            let mut __style = style.clone();
+            __style.font_family = None;
+            __style
+        })
         .0;
         assert!(
             custom_width < fallback_width * 0.75,

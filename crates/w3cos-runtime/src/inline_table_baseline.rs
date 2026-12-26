@@ -70,12 +70,12 @@ pub(crate) fn first_row(
             (component.style.display == Display::TableCell).then(|| {
                 let border = component
                     .style
-                    .border_bottom_width
-                    .unwrap_or(component.style.border_width);
+                    .border_bottom_width()
+                    .unwrap_or(component.style.border_width());
                 rect.y + rect.height
                     - component.style.padding_lengths().bottom
                     - border
-                        * if component.style.border_collapse {
+                        * if component.style.border_collapse() {
                             0.5
                         } else {
                             1.0

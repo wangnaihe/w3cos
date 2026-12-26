@@ -69,51 +69,24 @@ pub fn create(source: &str, flags: &str) -> Value {
 fn create_with_prototype(source: &str, flags: &str, prototype: &Value) -> Value {
     validate(source, flags);
     let flags = canonical_flags(flags);
-    let exec_source = source.to_string();
-    let exec_flags = flags.clone();
-    let test_source = source.to_string();
-    let test_flags = flags.clone();
-    let string_source = display_source(source);
-    let string_flags = flags.clone();
-    let value = Value::object(HashMap::from([
-        (SOURCE.into(), Value::from(source)),
-        (FLAGS.into(), Value::from(flags.clone())),
-        ("source".into(), Value::from(display_source(source))),
-        ("flags".into(), Value::from(flags.clone())),
-        ("global".into(), Value::Bool(flags.contains('g'))),
-        ("ignoreCase".into(), Value::Bool(flags.contains('i'))),
-        ("multiline".into(), Value::Bool(flags.contains('m'))),
-        ("dotAll".into(), Value::Bool(flags.contains('s'))),
-        ("unicode".into(), Value::Bool(flags.contains('u'))),
-        ("unicodeSets".into(), Value::Bool(flags.contains('v'))),
-        ("sticky".into(), Value::Bool(flags.contains('y'))),
-        ("hasIndices".into(), Value::Bool(flags.contains('d'))),
-        ("lastIndex".into(), Value::Number(0.0)),
-        (
-            "exec".into(),
-            Value::function(move |this, args| {
-                exec_pattern_with_receiver(
-                    &this,
-                    &args.first().cloned().unwrap_or_default().to_js_string(),
-                    &exec_source,
-                    &exec_flags,
-                )
-            }),
-        ),
-        (
-            "test".into(),
-            Value::function(move |this, args| {
-                let input = args.first().cloned().unwrap_or_default().to_js_string();
-                Value::Bool(
-                    !exec_pattern_with_receiver(&this, &input, &test_source, &test_flags).is_null(),
-                )
-            }),
-        ),
-        (
-            "toString".into(),
-            Value::function(move |_, _| Value::from(format!("/{string_source}/{string_flags}"))),
-        ),
-    ]));
+    let flags_val = Value::from(flags.as_str());
+    let entries = [
+        (SOURCE, Value::from(source)),
+        (FLAGS, flags_val.clone()),
+        ("source", Value::from(display_source(source))),
+        ("flags", flags_val),
+        ("global", Value::Bool(flags.contains('g'))),
+        ("ignoreCase", Value::Bool(flags.contains('i'))),
+        ("multiline", Value::Bool(flags.contains('m'))),
+        ("dotAll", Value::Bool(flags.contains('s'))),
+        ("unicode", Value::Bool(flags.contains('u'))),
+        ("unicodeSets", Value::Bool(flags.contains('v'))),
+        ("sticky", Value::Bool(flags.contains('y'))),
+        ("hasIndices", Value::Bool(flags.contains('d'))),
+        ("lastIndex", Value::Number(0.0)),
+    ];
+    let props = crate::property_map::PropertyMap::from_ordered_str_entries(entries.len(), entries);
+    let value = Value::object_from_property_map(props);
     crate::class::set_prototype_of(&value, prototype);
     value
 }
@@ -122,11 +95,14 @@ fn create_with_prototype(source: &str, flags: &str, prototype: &Value) -> Value 
 /// makes regex literals pass `value instanceof RegExp` checks.
 pub fn regexp_class() -> Value {
     thread_local! {
-        static REGEXP_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
+        static REGEXP_CLASS: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
     }
 
+    let epoch = crate::page_arena::current_epoch();
     REGEXP_CLASS.with(|cell| {
-        if let Some(value) = cell.borrow().as_ref() {
+        if let Some((cached_epoch, value)) = cell.borrow().as_ref()
+            && *cached_epoch == epoch
+        {
             return value.clone();
         }
 
@@ -147,8 +123,45 @@ pub fn regexp_class() -> Value {
             create_with_prototype(&source, &flags, &constructor_prototype)
         });
         prototype.set_property("constructor", class.clone());
+        prototype.set_property(
+            "exec",
+            Value::function(|this, args| {
+                let Some((source, flags)) = parts(&this) else {
+                    crate::throw_value(type_error(
+                        "RegExp.prototype.exec called on incompatible receiver",
+                    ));
+                };
+                let input = args.first().cloned().unwrap_or_default().to_js_string();
+                exec_pattern_with_receiver(&this, &input, &source, &flags)
+            }),
+        );
+        prototype.set_property(
+            "test",
+            Value::function(|this, args| {
+                let Some((source, flags)) = parts(&this) else {
+                    crate::throw_value(type_error(
+                        "RegExp.prototype.test called on incompatible receiver",
+                    ));
+                };
+                let input = args.first().cloned().unwrap_or_default().to_js_string();
+                Value::Bool(!exec_pattern_with_receiver(&this, &input, &source, &flags).is_null())
+            }),
+        );
+        prototype.set_property(
+            "toString",
+            Value::function(|this, _| {
+                if !this.is_object() && !this.is_function() {
+                    crate::throw_value(type_error(
+                        "RegExp.prototype.toString requires that 'this' be an Object",
+                    ));
+                }
+                let source = this.get_property("source").to_js_string();
+                let flags = this.get_property("flags").to_js_string();
+                Value::from(format!("/{source}/{flags}"))
+            }),
+        );
         class.set_property("prototype", prototype);
-        *cell.borrow_mut() = Some(class.clone());
+        *cell.borrow_mut() = Some((epoch, class.clone()));
         class
     })
 }
@@ -629,7 +642,7 @@ type RegexKey = (String, String);
 /// of KiB, so the cache is bounded by recency instead of holding every
 /// pattern a long session ever ran: when full, the least recently used
 /// quarter is dropped (a dropped pattern simply recompiles on its next use).
-const REGEX_CACHE_LIMIT: usize = 2048;
+const REGEX_CACHE_LIMIT: usize = 64;
 
 struct RegexCacheEntry {
     program: Option<Arc<Regex>>,
@@ -745,8 +758,16 @@ fn build_regex_uncached(source: &str, flags: &str) -> Option<Regex> {
     } else {
         format!("(?{modifiers}:{source})")
     };
-    Regex::new(&pattern).ok()
+    fancy_regex::RegexBuilder::new(&pattern)
+        .delegate_dfa_size_limit(REGEX_DELEGATE_DFA_SIZE_LIMIT)
+        .build()
+        .ok()
 }
+
+/// Per-regex lazy DFA cache budget (default in regex-automata is 2 MiB per
+/// compiled program). Keeping it at 64 KiB avoids multi-MiB DFA tables across
+/// cached startup regexes while still accelerating hot patterns.
+const REGEX_DELEGATE_DFA_SIZE_LIMIT: usize = 64 << 10;
 
 fn exec_pattern(input: &str, source: &str, flags: &str) -> Value {
     exec_pattern_with_receiver(&Value::Undefined, input, source, flags)

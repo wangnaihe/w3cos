@@ -367,12 +367,12 @@ fn emit_number_bump_prefix(function: &Function) -> String {
 fn emit_shared_number_load(plan: &EscapePlan, dst: u32, binding: u32) -> String {
     if let Some(slot) = num_slot(plan, dst) {
         format!(
-            "self.num_regs[{slot}] = self.num_cells.get(&{binding}).and_then(|cell| cell.get()).unwrap_or(f64::NAN);"
+            "self.num_regs[{slot}] = w3cos_core::aot_slots::num_cell_get(&self.num_cells, {binding}).unwrap_or(f64::NAN);"
         )
     } else {
         let register = val_index(plan, dst);
         format!(
-            "self.registers[{register}] = match self.num_cells.get(&{binding}).and_then(|cell| cell.get()) {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }};"
+            "self.registers[{register}] = match w3cos_core::aot_slots::num_cell_get(&self.num_cells, {binding}) {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }};"
         )
     }
 }
@@ -392,14 +392,13 @@ fn emit_num_cells(ids: &HashSet<u32>) -> (String, String, String) {
     }
     let mut ordered = ids.iter().copied().collect::<Vec<_>>();
     ordered.sort_unstable();
-    let mut local = String::from(
-        "    let mut num_cells: std::collections::HashMap<u32, std::rc::Rc<std::cell::Cell<Option<f64>>>> = std::collections::HashMap::new();\n",
-    );
-    for id in ordered {
-        local.push_str(&format!(
-            "    num_cells.insert({id}, std::rc::Rc::new(std::cell::Cell::new(None)));\n"
-        ));
-    }
+    let ids_lit = ordered
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let local =
+        format!("    let num_cells = w3cos_core::aot_slots::new_num_cells(&[{ids_lit}]);\n");
     (
         "    num_cells: std::collections::HashMap<u32, std::rc::Rc<std::cell::Cell<Option<f64>>>>,\n"
             .into(),
@@ -556,6 +555,9 @@ fn promoted_binding_leaks(code: &str, plan: &EscapePlan, storage: SlotStorage) -
             patterns.push(format!(" bindings[{index}]"));
             patterns.push(format!("capture_getters.get({index})"));
             patterns.push(format!("capture_setters.get({index})"));
+            patterns.push(format!("&self.bindings, {index})"));
+            patterns.push(format!("&self.capture_getters, {index})"));
+            patterns.push(format!("&self.capture_setters, {index})"));
         }
         patterns
             .iter()
@@ -1165,6 +1167,45 @@ fn emit_exception_propagation(
     }
 }
 
+/// Rewrite a single self.registers[N] = <expr>; statement into an out-of-line
+/// w3cos_core::aot_slots::put_value(<expr>, &mut self.registers[N]); call so
+/// generated frames do not duplicate drop_in_place::<Value> and unwind pads
+/// at every register store.
+fn rewrite_single_reg_put(stmt: &str) -> String {
+    let trimmed = stmt.trim();
+    let Some(rest) = trimmed.strip_prefix("self.registers[") else {
+        return stmt.to_string();
+    };
+    let Some((index, expr_semi)) = rest.split_once("] = ") else {
+        return stmt.to_string();
+    };
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return stmt.to_string();
+    }
+    let Some(expr) = expr_semi.strip_suffix(';') else {
+        return stmt.to_string();
+    };
+    if expr.contains(';') || expr.contains('{') {
+        return stmt.to_string();
+    }
+    let indent_len = stmt.len() - stmt.trim_start().len();
+    let indent = &stmt[..indent_len];
+    format!("{indent}w3cos_core::aot_slots::put_value({expr}, &mut self.registers[{index}]);")
+}
+
+fn outline_register_puts(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    for line in code.split_inclusive('\n') {
+        if let Some(body) = line.strip_suffix('\n') {
+            out.push_str(&rewrite_single_reg_put(body));
+            out.push('\n');
+        } else {
+            out.push_str(&rewrite_single_reg_put(line));
+        }
+    }
+    out
+}
+
 fn emit_completion_match(
     completion_expr: &str,
     dst_store: &str,
@@ -1172,10 +1213,57 @@ fn emit_completion_match(
     mode: EmissionMode,
     plan: &EscapePlan,
 ) -> String {
+    let dst_store = rewrite_single_reg_put(dst_store);
     format!(
         "match {completion_expr} {{ Ok(__w3cos_value) => {{ {dst_store} }} Err(__w3cos_exception) => {} }}",
         emit_exception_propagation(exception_target, mode, plan),
     )
+}
+
+/// Instructions whose emitted statement only stores a constant or moves a
+/// register without a conversion. Inside a try region they were still wrapped
+/// in a per-site catch_js closure, which costs a closure, catch_unwind glue and
+/// landing pads although nothing in them can throw a JS exception.
+fn cannot_throw(instruction: &Instruction, plan: &EscapePlan) -> bool {
+    match instruction {
+        Instruction::LoadConstant { .. } => true,
+        // Object/array literals only clone their (already evaluated) parts;
+        // a non-empty object literal stringifies keys, which can throw.
+        Instruction::CreateObject { properties, .. } => properties.is_empty(),
+        Instruction::CreateArray { .. } => true,
+        // Initializing a non-numeric binding only clones/boxes the value and
+        // stores it in its cell; a numeric binding may convert via to_number.
+        Instruction::InitializeBinding { binding, .. } => {
+            !is_shared_number(binding.0) && num_binding_slot(plan, binding.0).is_none()
+        }
+        // Refreshing a per-iteration cell clones it into a fresh cell.
+        Instruction::RefreshBinding { .. } => true,
+        // typeof on a register never throws (an unresolvable name is already
+        // loaded as undefined).
+        Instruction::Unary {
+            operator: UnaryOperator::TypeOf,
+            ..
+        } => true,
+        // Strict equality (=== / !==) never invokes coercion or user code.
+        Instruction::Binary {
+            operator: BinaryOperator::StrictEqual | BinaryOperator::StrictNotEqual,
+            ..
+        } => true,
+        Instruction::Move { dst, src } => {
+            if num_slot(plan, dst.0).is_some() && num_slot(plan, src.0).is_some() {
+                true
+            } else if known_bool(plan, dst.0) && known_bool(plan, src.0) {
+                true
+            } else if (num_slot(plan, src.0).is_some() || known_bool(plan, src.0))
+                && val_slot(plan, dst.0).is_some()
+            {
+                true
+            } else {
+                !(num_slot(plan, dst.0).is_some() || known_bool(plan, dst.0))
+            }
+        }
+        _ => false,
+    }
 }
 
 fn emit_caught_stmt(
@@ -1191,36 +1279,6 @@ fn emit_caught_stmt(
         store_boxed(plan, exception.0, "__w3cos_exception"),
         target.0,
     )
-}
-
-fn emit_caught_value(
-    expr: &str,
-    dst_store: &str,
-    exception_target: Option<(w3cos_ir::Register, w3cos_ir::BlockId)>,
-    mode: EmissionMode,
-    plan: &EscapePlan,
-) -> String {
-    match exception_target {
-        None => match mode {
-            EmissionMode::Sync | EmissionMode::Async => emit_completion_match(
-                &format!("w3cos_core::catch_js(|| {expr})"),
-                dst_store,
-                None,
-                mode,
-                plan,
-            ),
-            EmissionMode::Generator | EmissionMode::AsyncGenerator => {
-                dst_store.replace("__w3cos_value", expr)
-            }
-        },
-        Some(_) => emit_completion_match(
-            &format!("w3cos_core::catch_js(|| {expr})"),
-            dst_store,
-            exception_target,
-            mode,
-            plan,
-        ),
-    }
 }
 
 fn is_call_like(instruction: &Instruction) -> bool {
@@ -1239,7 +1297,9 @@ fn handles_own_exceptions(instruction: &Instruction) -> bool {
     is_call_like(instruction)
         || matches!(
             instruction,
-            Instruction::LoadBinding { .. } | Instruction::StoreBinding { .. }
+            Instruction::LoadBinding { .. }
+                | Instruction::StoreBinding { .. }
+                | Instruction::GetProperty { .. }
         )
 }
 
@@ -1742,9 +1802,9 @@ fn emit_registers_field(n: u32) -> String {
 
 fn emit_registers_init(n: u32) -> String {
     if (n as usize) <= INLINE_REGISTERS {
-        "        registers: std::array::from_fn(|_| w3cos_core::Value::Undefined),\n".to_string()
+        format!("        registers: [const {{ w3cos_core::Value::Undefined }}; {n}],\n")
     } else {
-        format!("        registers: vec![w3cos_core::Value::Undefined; {n}],\n")
+        format!("        registers: w3cos_core::aot_slots::undefined_registers({n}),\n")
     }
 }
 
@@ -1773,7 +1833,9 @@ fn emit_bindings_new(storage: SlotStorage) -> String {
     match storage {
         SlotStorage::Dense(len) if len <= INLINE_FRAME => inline_bindings_new(len),
         SlotStorage::Packed(_, len) => inline_bindings_new(len as usize),
-        SlotStorage::Dense(len) => format!("    let mut bindings = vec![None; {len}];\n"),
+        SlotStorage::Dense(len) => {
+            format!("    let mut bindings = w3cos_core::aot_slots::empty_binding_slots({len});\n")
+        }
         SlotStorage::Map(ids) => format!(
             "    let mut bindings = w3cos_core::SparseSlots::new(&{});\n",
             slot_ids_literal(ids)
@@ -1783,50 +1845,25 @@ fn emit_bindings_new(storage: SlotStorage) -> String {
 
 fn inline_bindings_new(len: usize) -> String {
     format!(
-        "    let mut bindings: [Option<std::rc::Rc<std::cell::RefCell<(w3cos_core::Value, bool)>>>; {len}] = std::array::from_fn(|_| None);\n"
-    )
-}
-
-fn emit_number_capture_slots(index: &str) -> String {
-    format!(
-        "w3cos_core::AotCapture::Number(cell) => {{\n                let __w3cos_number = std::rc::Rc::clone(cell);\n                let __w3cos_number_set = std::rc::Rc::clone(cell);\n                if let Some(slot) = capture_getters.get_mut({index}) {{ *slot = Some(w3cos_core::Value::function(move |_, _| match __w3cos_number.get() {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }})); }}\n                if let Some(slot) = capture_setters.get_mut({index}) {{ *slot = Some(w3cos_core::Value::function(move |_, arguments| {{ let next = arguments.first().map(|value| value.to_number()).unwrap_or(f64::NAN); __w3cos_number_set.set(Some(next)); w3cos_core::Value::Undefined }})); }}\n            }}"
-    )
-}
-
-fn emit_capture_match_body(index: &str) -> String {
-    let number = emit_number_capture_slots(index);
-    format!(
-        "match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                if let Some(slot) = capture_getters.get_mut({index}) {{ *slot = Some(getter.clone()); }}\n                if let Some(slot) = capture_setters.get_mut({index}) {{ *slot = Some(setter.clone()); }}\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                if let Some(slot) = bindings.get_mut({index}) {{ *slot = Some(std::rc::Rc::clone(cell)); }}\n            }}\n            {number}\n        }}"
+        "    let mut bindings: [Option<std::rc::Rc<std::cell::RefCell<(w3cos_core::Value, bool)>>>; {len}] = [const {{ None }}; {len}];\n"
     )
 }
 
 fn emit_capture_init(storage: SlotStorage) -> String {
     match storage {
-        SlotStorage::Dense(len) if len <= INLINE_FRAME => {
-            let body = emit_capture_match_body("index");
-            format!(
-                "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    for (binding, capture) in __captures.iter() {{\n        let index = *binding as usize;\n        {body}\n    }}\n"
-            )
-        }
+        SlotStorage::Dense(len) if len <= INLINE_FRAME => format!(
+            "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    w3cos_core::aot_slots::init_captures_dense(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n"
+        ),
         SlotStorage::Packed(ids, len) => {
             let len = len as usize;
-            let mut arms = String::new();
-            for (index, id) in ids.iter().take(len).enumerate() {
-                arms.push_str(&format!("{id} => {index}usize,\n"));
-            }
-            let body = emit_capture_match_body("index");
+            let ids_lit = slot_ids_literal(&ids[..len]);
             format!(
-                "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = std::array::from_fn(|_| None);\n    for (binding, capture) in __captures.iter() {{\n        let index = match *binding {{\n            {arms}            _ => continue,\n        }};\n        {body}\n    }}\n"
+                "    let mut capture_getters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    let mut capture_setters: [Option<w3cos_core::Value>; {len}] = [const {{ None }}; {len}];\n    w3cos_core::aot_slots::init_captures_packed(__captures, &{ids_lit}, &mut bindings, &mut capture_getters, &mut capture_setters);\n"
             )
         }
-        SlotStorage::Dense(_) => {
-            let number = emit_number_capture_slots("index");
-            format!(
-                "    let mut capture_getters = vec![None; bindings.len()];\n    let mut capture_setters = vec![None; bindings.len()];\n    for (binding, capture) in __captures.iter() {{\n        let index = *binding as usize;\n        match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                if let Some(slot) = capture_getters.get_mut(index) {{ *slot = Some(getter.clone()); }}\n                if let Some(slot) = capture_setters.get_mut(index) {{ *slot = Some(setter.clone()); }}\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                if let Some(slot) = bindings.get_mut(index) {{ *slot = Some(std::rc::Rc::clone(cell)); }}\n            }}\n            {number}\n        }}\n    }}\n"
-            )
-        }
+        SlotStorage::Dense(_) => "    let mut capture_getters = w3cos_core::aot_slots::empty_capture_slots(bindings.len());\n    let mut capture_setters = w3cos_core::aot_slots::empty_capture_slots(bindings.len());\n    w3cos_core::aot_slots::init_captures_dense(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n".to_string(),
         SlotStorage::Map(ids) => format!(
-            "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    for (binding, capture) in __captures.iter() {{\n        match capture {{\n            w3cos_core::AotCapture::Accessors(getter, setter) => {{\n                capture_getters.insert(*binding, getter.clone());\n                capture_setters.insert(*binding, setter.clone());\n            }}\n            w3cos_core::AotCapture::Cell(cell) => {{\n                bindings.insert(*binding, std::rc::Rc::clone(cell));\n            }}\n            w3cos_core::AotCapture::Number(cell) => {{\n                let __w3cos_number = std::rc::Rc::clone(cell);\n                let __w3cos_number_set = std::rc::Rc::clone(cell);\n                capture_getters.insert(*binding, w3cos_core::Value::function(move |_, _| match __w3cos_number.get() {{ Some(n) => w3cos_core::Value::Number(n), None => w3cos_core::Value::Undefined }}));\n                capture_setters.insert(*binding, w3cos_core::Value::function(move |_, arguments| {{ let next = arguments.first().map(|value| value.to_number()).unwrap_or(f64::NAN); __w3cos_number_set.set(Some(next)); w3cos_core::Value::Undefined }}));\n            }}\n        }}\n    }}\n",
+            "    let mut capture_getters = w3cos_core::SparseSlots::new(&{ids});\n    let mut capture_setters = w3cos_core::SparseSlots::new(&{ids});\n    w3cos_core::aot_slots::init_captures_sparse(__captures, &mut bindings, &mut capture_getters, &mut capture_setters);\n",
             ids = slot_ids_literal(ids)
         ),
     }
@@ -1846,7 +1883,7 @@ fn emit_capture_get(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_getters.get({index}).and_then(|slot| slot.as_ref())")
+            format!("w3cos_core::aot_slots::slot_ref(&self.capture_getters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_getters.get(&{id})"),
     }
@@ -1856,7 +1893,7 @@ fn emit_capture_get_cloned(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_getters.get({index}).and_then(|slot| slot.clone())")
+            format!("w3cos_core::aot_slots::slot_cloned(&self.capture_getters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_getters.get(&{id}).cloned()"),
     }
@@ -1866,7 +1903,7 @@ fn emit_capture_setter_get(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_setters.get({index}).and_then(|slot| slot.as_ref())")
+            format!("w3cos_core::aot_slots::slot_ref(&self.capture_setters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_setters.get(&{id})"),
     }
@@ -1876,7 +1913,7 @@ fn emit_capture_setter_get_cloned(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.capture_setters.get({index}).and_then(|slot| slot.clone())")
+            format!("w3cos_core::aot_slots::slot_cloned(&self.capture_setters, {index})")
         }
         SlotStorage::Map(_) => format!("self.capture_setters.get(&{id}).cloned()"),
     }
@@ -1886,7 +1923,7 @@ fn emit_binding_get(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.bindings.get({index}).and_then(|slot| slot.as_ref())")
+            format!("w3cos_core::aot_slots::binding_ref(&self.bindings, {index})")
         }
         SlotStorage::Map(_) => format!("self.bindings.get(&{id})"),
     }
@@ -1896,7 +1933,7 @@ fn emit_binding_get_cloned(storage: SlotStorage, id: u32) -> String {
     match storage {
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
-            format!("self.bindings.get({index}).and_then(|slot| slot.clone())")
+            format!("w3cos_core::aot_slots::binding_cloned(&self.bindings, {index})")
         }
         SlotStorage::Map(_) => format!("self.bindings.get(&{id}).cloned()"),
     }
@@ -1907,11 +1944,11 @@ fn emit_binding_store_value(storage: SlotStorage, id: u32, rust_expr: &str) -> S
         SlotStorage::Dense(_) | SlotStorage::Packed(_, _) => {
             let index = slot_index(storage, id);
             format!(
-                "if let Some(slot) = self.bindings.get_mut({index}) {{ *slot = Some(std::rc::Rc::new(std::cell::RefCell::new({rust_expr}))); }}"
+                "w3cos_core::aot_slots::store_binding_cell(&mut self.bindings, {index}, {rust_expr});"
             )
         }
         SlotStorage::Map(_) => format!(
-            "self.bindings.insert({id}, std::rc::Rc::new(std::cell::RefCell::new({rust_expr})));"
+            "w3cos_core::aot_slots::store_binding_cell_sparse(&mut self.bindings, {id}, {rust_expr});"
         ),
     }
 }
@@ -2333,7 +2370,7 @@ fn emit_closure_name_and_length(nested: FunctionId, dst: usize) -> String {
             .get(&nested)
             .map(|(name, length)| {
                 format!(
-                    " if let Some(__w3cos_f) = self.registers[{dst}].as_function() {{ __w3cos_f.set_name_and_length({name:?}, {length}); }}"
+                    " w3cos_core::aot_slots::set_slot_fn_name_length(&self.registers[{dst}], {name:?}, {length});"
                 )
             })
             .unwrap_or_default()
@@ -2578,6 +2615,7 @@ fn generate_sync_function_with_factories_inner(
                 &back_edges,
             )?
         };
+        let emitted = outline_register_puts(&emitted);
         if sync_blocks.len() == 1
             && *block_id == function.entry
             && exception_target.is_none()
@@ -2623,8 +2661,8 @@ fn generate_sync_function_with_factories_inner(
     let mut val_initializers = String::new();
     if plan.n_val_bindings > 0 {
         val_initializers.push_str(&format!(
-            "    let mut val_bindings: [Option<w3cos_core::Value>; {}] = std::array::from_fn(|_| None);\n",
-            plan.n_val_bindings
+            "    let mut val_bindings: [Option<w3cos_core::Value>; {n}] = [const {{ None }}; {n}];\n",
+            n = plan.n_val_bindings
         ));
     }
     let parameter_ids = function
@@ -2654,9 +2692,7 @@ fn generate_sync_function_with_factories_inner(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -2666,29 +2702,27 @@ fn generate_sync_function_with_factories_inner(
             // Only reachable in a Number-parameter entry: the caller passes
             // exactly `parameters.len()` Number values.
             number_parameter_initializers.push_str(&format!(
-                "    __w3cos_frame.num_bindings[{slot}] = __args.get({index}).map_or(f64::NAN, |value| value.to_number());\n"
+                "    __w3cos_frame.num_bindings[{slot}] = w3cos_core::aot_slots::arg_number(__args, {index});\n"
             ));
             continue;
         }
         if let Some(slot) = val_binding_slot(&plan, binding.0) {
             val_initializers.push_str(&format!(
-                "    val_bindings[{slot}] = Some(__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined));\n"
+                "    val_bindings[{slot}] = Some(w3cos_core::aot_slots::arg_value(__args, {index}));\n"
             ));
             continue;
         }
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -2696,7 +2730,7 @@ fn generate_sync_function_with_factories_inner(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -2707,7 +2741,7 @@ fn generate_sync_function_with_factories_inner(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
     let (num_cells_field, num_cells_local, num_cells_init) = emit_num_cells(&shared);
@@ -2751,7 +2785,7 @@ pub fn {rust_name}(
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-    {rust_name}__result(__this, __args, __captures).unwrap_or_else(|__w3cos_exception| w3cos_core::throw_value(__w3cos_exception))
+    w3cos_core::aot_slots::unwrap_or_throw({rust_name}__result(__this, __args, __captures))
 }}
 "#,
         fast_prefix_result = fast_prefix.replace(
@@ -2803,7 +2837,7 @@ fn generate_async_function_with_factories(
                     .map(|target| (region.exception, target))
             });
         blocks.push_str(&format!("                {} => {{\n", block.id.0));
-        blocks.push_str(&emit_block_instructions(
+        blocks.push_str(&outline_register_puts(&emit_block_instructions(
             &block.instructions,
             exception_target,
             function,
@@ -2814,7 +2848,7 @@ fn generate_async_function_with_factories(
             storage,
             &plan,
             &back_edges,
-        )?);
+        )?));
         blocks.push_str("                }\n");
     }
 
@@ -2830,9 +2864,7 @@ fn generate_async_function_with_factories(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -2840,16 +2872,14 @@ fn generate_async_function_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -2857,7 +2887,7 @@ fn generate_async_function_with_factories(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -2866,30 +2896,20 @@ fn generate_async_function_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
 
     Ok(format!(
         r#"
-enum {type_name}Outcome {{
-    Await {{
-        value: w3cos_core::Value,
-        dst: u32,
-        resume: u32,
-        reject: u32,
-    }},
-    Complete(w3cos_core::Value),
-}}
-
 struct {type_name} {{
 {registers_field}
 {num_field}{slot_fields}    block: u32,
 }}
 
 impl {type_name} {{
-    fn completed(value: w3cos_core::Value) -> {type_name}Outcome {{
-        {type_name}Outcome::Complete(value)
+    fn completed(value: w3cos_core::Value) -> w3cos_core::aot_slots::AsyncOutcome {{
+        w3cos_core::aot_slots::AsyncOutcome::Complete(value)
     }}
 
     fn awaited(
@@ -2897,16 +2917,18 @@ impl {type_name} {{
         dst: u32,
         resume_block: u32,
         reject_block: u32,
-    ) -> {type_name}Outcome {{
-        {type_name}Outcome::Await {{
+    ) -> w3cos_core::aot_slots::AsyncOutcome {{
+        w3cos_core::aot_slots::AsyncOutcome::Await {{
             value,
             dst,
             resume: resume_block,
             reject: reject_block,
         }}
     }}
+}}
 
-    fn run(&mut self) -> Result<{type_name}Outcome, w3cos_core::Value> {{
+impl w3cos_core::aot_slots::AotAsyncFrame for {type_name} {{
+    fn run(&mut self) -> Result<w3cos_core::aot_slots::AsyncOutcome, w3cos_core::Value> {{
         'drive: loop {{
             match self.block {{
 {blocks}                _ => return Err(
@@ -2916,82 +2938,9 @@ impl {type_name} {{
         }}
     }}
 
-    fn drive(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        resolve: w3cos_core::Value,
-        reject: w3cos_core::Value,
-    ) {{
-        let outcome = match w3cos_core::catch_js_result(|| frame.borrow_mut().run()) {{
-            Ok(outcome) => outcome,
-            Err(reason) => {{
-                reject.call(w3cos_core::Value::Undefined, vec![reason]);
-                return;
-            }}
-        }};
-        match outcome {{
-            {type_name}Outcome::Complete(value) => {{
-                resolve.call(w3cos_core::Value::Undefined, vec![value]);
-            }}
-            {type_name}Outcome::Await {{
-                value,
-                dst,
-                resume,
-                reject: reject_block,
-            }} => {{
-                let dst = dst as usize;
-                let awaited = w3cos_core::intrinsics::await_value(&value);
-                if let Some(w3cos_core::promise::PromiseStatus::Fulfilled(ready)) =
-                    w3cos_core::promise::status(&awaited)
-                {{
-                    {{
-                        let mut frame = frame.borrow_mut();
-                        frame.registers[dst] = ready;
-                        frame.block = resume;
-                    }}
-                    Self::drive(frame, resolve, reject);
-                    return;
-                }}
-                let fulfilled_frame = std::rc::Rc::clone(&frame);
-                let fulfilled_resolve = resolve.clone();
-                let fulfilled_reject = reject.clone();
-                let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-                    {{
-                        let mut frame = fulfilled_frame.borrow_mut();
-                        frame.registers[dst] =
-                            arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        frame.block = resume;
-                    }}
-                    Self::drive(
-                        std::rc::Rc::clone(&fulfilled_frame),
-                        fulfilled_resolve.clone(),
-                        fulfilled_reject.clone(),
-                    );
-                    w3cos_core::Value::Undefined
-                }});
-                let rejected_frame = std::rc::Rc::clone(&frame);
-                let rejected_resolve = resolve.clone();
-                let rejected_reject = reject.clone();
-                let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                    {{
-                        let mut frame = rejected_frame.borrow_mut();
-                        frame.registers[dst] =
-                            arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        frame.block = reject_block;
-                    }}
-                    Self::drive(
-                        std::rc::Rc::clone(&rejected_frame),
-                        rejected_resolve.clone(),
-                        rejected_reject.clone(),
-                    );
-                    w3cos_core::Value::Undefined
-                }});
-                w3cos_core::intrinsics::call_method(
-                    &awaited,
-                    &w3cos_core::Value::string("then"),
-                    vec![on_fulfilled, on_rejected],
-                );
-            }}
-        }}
+    fn resume_await(&mut self, dst: usize, block: u32, value: w3cos_core::Value) {{
+        self.registers[dst] = value;
+        self.block = block;
     }}
 }}
 
@@ -3000,19 +2949,13 @@ pub fn {rust_name}(
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    let frame = std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
+{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    w3cos_core::aot_slots::run_async_frame(std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
 {registers_init}
 {num_init}        bindings,
         capture_getters,
         capture_setters,
         block: {entry},
-    }}));
-    w3cos_core::intrinsics::promise_new(vec![w3cos_core::Value::function(move |_, arguments| {{
-        let resolve = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-        let reject = arguments.get(1).cloned().unwrap_or(w3cos_core::Value::Undefined);
-        {type_name}::drive(std::rc::Rc::clone(&frame), resolve, reject);
-        w3cos_core::Value::Undefined
-    }})])
+    }})))
 }}
 "#,
         registers_field = emit_registers_field(plan.n_val),
@@ -3061,7 +3004,7 @@ fn generate_generator_with_factories(
                     .map(|target| (region.exception, target))
             });
         blocks.push_str(&format!("                {} => {{\n", block.id.0));
-        blocks.push_str(&emit_block_instructions(
+        blocks.push_str(&outline_register_puts(&emit_block_instructions(
             &block.instructions,
             exception_target,
             function,
@@ -3072,7 +3015,7 @@ fn generate_generator_with_factories(
             storage,
             &plan,
             &back_edges,
-        )?);
+        )?));
         blocks.push_str("                }\n");
     }
 
@@ -3135,9 +3078,7 @@ fn generate_generator_with_factories(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -3145,16 +3086,14 @@ fn generate_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -3162,7 +3101,7 @@ fn generate_generator_with_factories(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -3171,7 +3110,7 @@ fn generate_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
 
@@ -3195,10 +3134,7 @@ struct {type_name} {{
 
 impl {type_name} {{
     fn result(value: w3cos_core::Value, done: bool) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("value".to_string(), value),
-            ("done".to_string(), w3cos_core::Value::Bool(done)),
-        ]))
+        w3cos_core::aot_slots::iter_result(value, done)
     }}
 
     fn delegate_step(
@@ -3206,22 +3142,7 @@ impl {type_name} {{
         method: &str,
         arguments: Vec<w3cos_core::Value>,
     ) -> Option<w3cos_core::Value> {{
-        let method = iterator.get_property(method);
-        if method.is_nullish() {{
-            return None;
-        }}
-        if !method.is_callable() {{
-            return w3cos_core::throw_value(
-                w3cos_core::Value::string("TypeError: delegated iterator method is not callable")
-            );
-        }}
-        let result = method.call(iterator.clone(), arguments);
-        if !result.is_object() && !result.is_function() {{
-            return w3cos_core::throw_value(
-                w3cos_core::Value::string("TypeError: delegated iterator result is not an object")
-            );
-        }}
-        Some(result)
+        w3cos_core::aot_slots::generator_delegate_step(iterator, method, arguments)
     }}
 
     fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
@@ -3270,12 +3191,18 @@ impl {type_name} {{
     }}
 }}
 
+impl w3cos_core::aot_slots::AotGeneratorFrame for {type_name} {{
+    fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
+        Self::resume(self, kind, input)
+    }}
+}}
+
 pub fn {rust_name}(
     __this: w3cos_core::Value,
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    let frame = std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
+{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    w3cos_core::aot_slots::new_generator_object(std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
         state: {type_name}State::Start,
 {registers_init}
 {num_init}        bindings,
@@ -3283,21 +3210,7 @@ pub fn {rust_name}(
         capture_setters,
         delegate_iterator: None,
         block: {entry},
-    }}));
-    let generator = w3cos_core::Value::object(std::collections::HashMap::new());
-    for (name, kind) in [("next", 0_u8), ("return", 1_u8), ("throw", 2_u8)] {{
-        let frame = std::rc::Rc::clone(&frame);
-        generator.set_property(name, w3cos_core::Value::function(move |_, arguments| {{
-            let input = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            frame.borrow_mut().resume(kind, input)
-        }}));
-    }}
-    let iterable = generator.clone();
-    generator.set_property(
-        "__w3cos_symbol_iterator",
-        w3cos_core::Value::function(move |_, _| iterable.clone()),
-    );
-    generator
+    }})))
 }}
 "#,
         registers_field = emit_registers_field(plan.n_val),
@@ -3321,7 +3234,6 @@ fn generate_async_generator_with_factories(
     let slot_fields = emit_slot_fields(storage);
     let slot_bindings_new = emit_bindings_new(storage);
     let slot_capture_init = emit_capture_init(storage);
-    let request_name = format!("{type_name}Request");
 
     let mut blocks = String::new();
     for block in &function.blocks {
@@ -3336,7 +3248,7 @@ fn generate_async_generator_with_factories(
                     .map(|target| (region.exception, target))
             });
         blocks.push_str(&format!("                {} => {{\n", block.id.0));
-        blocks.push_str(&emit_block_instructions(
+        blocks.push_str(&outline_register_puts(&emit_block_instructions(
             &block.instructions,
             exception_target,
             function,
@@ -3347,7 +3259,7 @@ fn generate_async_generator_with_factories(
             storage,
             &plan,
             &back_edges,
-        )?);
+        )?));
         blocks.push_str("                }\n");
     }
 
@@ -3448,9 +3360,7 @@ fn generate_async_generator_with_factories(
         binding_initializers.push_str(&emit_binding_assign(
             storage,
             binding.id.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::Value::Undefined, {initialized})))"
-            ),
+            &format!("w3cos_core::aot_slots::new_undef_binding_cell({initialized})"),
         ));
     }
     let mut parameter_initializers = String::new();
@@ -3458,16 +3368,14 @@ fn generate_async_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((__args.get({index}).cloned().unwrap_or(w3cos_core::Value::Undefined), true)))"
-            ),
+            &format!("w3cos_core::aot_slots::new_arg_binding_cell(__args, {index})"),
         ));
     }
     if let Some(binding) = function.arguments_binding {
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.to_vec()), true)))",
+            "w3cos_core::aot_slots::new_arguments_binding_cell(__args)",
         ));
     }
     if let Some(binding) = function.rest_parameter {
@@ -3475,7 +3383,7 @@ fn generate_async_generator_with_factories(
             storage,
             binding.0,
             &format!(
-                "std::rc::Rc::new(std::cell::RefCell::new((w3cos_core::intrinsics::create_array(__args.iter().skip({}).cloned().collect()), true)))",
+                "w3cos_core::aot_slots::new_rest_binding_cell(__args, {})",
                 function.parameters.len()
             ),
         ));
@@ -3484,7 +3392,7 @@ fn generate_async_generator_with_factories(
         parameter_initializers.push_str(&emit_binding_assign(
             storage,
             binding.0,
-            "std::rc::Rc::new(std::cell::RefCell::new((__this, true)))",
+            "w3cos_core::aot_slots::new_binding_cell(__this, true)",
         ));
     }
 
@@ -3500,28 +3408,16 @@ enum {type_name}State {{
     Completed,
 }}
 
-struct {request_name} {{
-    kind: u8,
-    input: w3cos_core::Value,
-    resolve: w3cos_core::Value,
-    reject: w3cos_core::Value,
-}}
-
 struct {type_name} {{
     state: {type_name}State,
 {registers_field}
 {num_field}{slot_fields}    delegate_iterator: Option<w3cos_core::Value>,
     block: u32,
-    queue: std::collections::VecDeque<{request_name}>,
-    active: Option<{request_name}>,
 }}
 
 impl {type_name} {{
     fn result(value: w3cos_core::Value, done: bool) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("value".to_string(), value),
-            ("done".to_string(), w3cos_core::Value::Bool(done)),
-        ]))
+        w3cos_core::aot_slots::iter_result(value, done)
     }}
 
     fn awaited(
@@ -3530,13 +3426,7 @@ impl {type_name} {{
         resume_block: u32,
         reject_block: u32,
     ) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("__w3cos_async_generator_await".to_string(), w3cos_core::Value::Bool(true)),
-            ("value".to_string(), value),
-            ("dst".to_string(), w3cos_core::Value::Number(dst as f64)),
-            ("resume".to_string(), w3cos_core::Value::Number(resume_block as f64)),
-            ("reject".to_string(), w3cos_core::Value::Number(reject_block as f64)),
-        ]))
+        w3cos_core::aot_slots::async_gen_awaited(value, dst, resume_block, reject_block)
     }}
 
     fn delegated(
@@ -3544,12 +3434,7 @@ impl {type_name} {{
         suspension: u32,
         action: u8,
     ) -> w3cos_core::Value {{
-        w3cos_core::Value::object(std::collections::HashMap::from([
-            ("__w3cos_async_generator_delegate".to_string(), w3cos_core::Value::Bool(true)),
-            ("value".to_string(), value),
-            ("suspension".to_string(), w3cos_core::Value::Number(suspension as f64)),
-            ("action".to_string(), w3cos_core::Value::Number(action as f64)),
-        ]))
+        w3cos_core::aot_slots::async_gen_delegated(value, suspension, action)
     }}
 
     fn delegate_call(
@@ -3557,19 +3442,7 @@ impl {type_name} {{
         method: &str,
         arguments: Vec<w3cos_core::Value>,
     ) -> Result<Option<w3cos_core::Value>, w3cos_core::Value> {{
-        let method = iterator.get_property(method);
-        if method.is_nullish() {{
-            return Ok(None);
-        }}
-        if !method.is_callable() {{
-            return Err(w3cos_core::Value::string(
-                "TypeError: delegated iterator method is not callable"
-            ));
-        }}
-        match w3cos_core::catch_js(|| method.call(iterator.clone(), arguments)) {{
-            Ok(value) => Ok(Some(value)),
-            Err(value) => Err(value),
-        }}
+        w3cos_core::aot_slots::async_generator_delegate_call(iterator, method, arguments)
     }}
 
     fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
@@ -3639,257 +3512,40 @@ impl {type_name} {{
         }}
     }}
 
-    fn settle_active(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        fulfilled: bool,
-        value: w3cos_core::Value,
-    ) {{
-        let request = frame.borrow_mut().active.take();
-        if let Some(request) = request {{
-            let callback = if fulfilled {{ request.resolve }} else {{ request.reject }};
-            callback.call(w3cos_core::Value::Undefined, vec![value]);
-        }}
-        Self::drive(frame);
+}}
+
+impl w3cos_core::aot_slots::AotAsyncGeneratorFrame for {type_name} {{
+    fn resume(&mut self, kind: u8, input: w3cos_core::Value) -> w3cos_core::Value {{
+        Self::resume(self, kind, input)
     }}
 
-    fn handle(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        outcome: w3cos_core::Value,
-    ) {{
-        if outcome
-            .get_property("__w3cos_async_generator_delegate")
-            .to_bool()
-        {{
-            let suspension = outcome.get_property("suspension").to_number() as u32;
-            let action = outcome.get_property("action").to_number() as u8;
-            let fulfilled_frame = std::rc::Rc::clone(&frame);
-            let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-                let result = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                if !result.is_object() && !result.is_function() {{
-                    fulfilled_frame.borrow_mut().reject_yield(
-                        suspension,
-                        w3cos_core::Value::string(
-                            "TypeError: delegated iterator result is not an object"
-                        ),
-                    );
-                    Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                    return w3cos_core::Value::Undefined;
-                }}
-                if action == 3 {{
-                    fulfilled_frame.borrow_mut().complete_delegate(
-                        suspension,
-                        action,
-                        w3cos_core::Value::Undefined,
-                    );
-                    Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                    return w3cos_core::Value::Undefined;
-                }}
-                let value = result.get_property("value");
-                if result.get_property("done").to_bool() {{
-                    fulfilled_frame
-                        .borrow_mut()
-                        .complete_delegate(suspension, action, value);
-                    Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                }} else {{
-                    let yielded_frame = std::rc::Rc::clone(&fulfilled_frame);
-                    let on_yielded = w3cos_core::Value::function(move |_, arguments| {{
-                        let value = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        yielded_frame.borrow_mut().state =
-                            {type_name}State::SuspendedDelegate(suspension);
-                        Self::settle_active(
-                            std::rc::Rc::clone(&yielded_frame),
-                            true,
-                            Self::result(value, false),
-                        );
-                        w3cos_core::Value::Undefined
-                    }});
-                    let rejected_yield_frame = std::rc::Rc::clone(&fulfilled_frame);
-                    let on_yield_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                        let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                        rejected_yield_frame
-                            .borrow_mut()
-                            .reject_yield(suspension, reason);
-                        Self::continue_active(std::rc::Rc::clone(&rejected_yield_frame));
-                        w3cos_core::Value::Undefined
-                    }});
-                    let awaited = w3cos_core::intrinsics::await_value(&value);
-                    w3cos_core::intrinsics::call_method(
-                        &awaited,
-                        &w3cos_core::Value::string("then"),
-                        vec![on_yielded, on_yield_rejected],
-                    );
-                }}
-                w3cos_core::Value::Undefined
-            }});
-            let rejected_frame = std::rc::Rc::clone(&frame);
-            let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                rejected_frame.borrow_mut().reject_yield(suspension, reason);
-                Self::continue_active(std::rc::Rc::clone(&rejected_frame));
-                w3cos_core::Value::Undefined
-            }});
-            let awaited = w3cos_core::intrinsics::await_value(
-                &w3cos_core::intrinsics::get_property(
-                    &outcome,
-                    &w3cos_core::Value::string("value"),
-                ),
-            );
-            w3cos_core::intrinsics::call_method(
-                &awaited,
-                &w3cos_core::Value::string("then"),
-                vec![on_fulfilled, on_rejected],
-            );
-            return;
-        }}
-
-        if outcome
-            .get_property("__w3cos_async_generator_await")
-            .to_bool()
-        {{
-            let dst = outcome.get_property("dst").to_number() as usize;
-            let resume_block = outcome.get_property("resume").to_number() as u32;
-            let reject_block = outcome.get_property("reject").to_number() as u32;
-            let fulfilled_frame = std::rc::Rc::clone(&frame);
-            let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-                let value = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                {{
-                    let mut frame = fulfilled_frame.borrow_mut();
-                    frame.registers[dst] = value;
-                    frame.block = resume_block;
-                    frame.state = {type_name}State::Ready;
-                }}
-                Self::continue_active(std::rc::Rc::clone(&fulfilled_frame));
-                w3cos_core::Value::Undefined
-            }});
-            let rejected_frame = std::rc::Rc::clone(&frame);
-            let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-                let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-                {{
-                    let mut frame = rejected_frame.borrow_mut();
-                    frame.registers[dst] = reason;
-                    frame.block = reject_block;
-                    frame.state = {type_name}State::Ready;
-                }}
-                Self::continue_active(std::rc::Rc::clone(&rejected_frame));
-                w3cos_core::Value::Undefined
-            }});
-            let awaited = w3cos_core::intrinsics::await_value(
-                &w3cos_core::intrinsics::get_property(
-                    &outcome,
-                    &w3cos_core::Value::string("value"),
-                ),
-            );
-            w3cos_core::intrinsics::call_method(
-                &awaited,
-                &w3cos_core::Value::string("then"),
-                vec![on_fulfilled, on_rejected],
-            );
-            return;
-        }}
-
-        let done = outcome.get_property("done").to_bool();
-        let value = outcome.get_property("value");
-        let fulfilled_frame = std::rc::Rc::clone(&frame);
-        let on_fulfilled = w3cos_core::Value::function(move |_, arguments| {{
-            let value = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            Self::settle_active(
-                std::rc::Rc::clone(&fulfilled_frame),
-                true,
-                Self::result(value, done),
-            );
-            w3cos_core::Value::Undefined
-        }});
-        let rejected_frame = std::rc::Rc::clone(&frame);
-        let on_rejected = w3cos_core::Value::function(move |_, arguments| {{
-            let reason = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            if done {{
-                rejected_frame.borrow_mut().state = {type_name}State::Completed;
-                Self::settle_active(
-                    std::rc::Rc::clone(&rejected_frame),
-                    false,
-                    reason,
-                );
-            }} else {{
-                let suspension = match rejected_frame.borrow().state {{
-                    {type_name}State::Suspended(suspension) => suspension,
-                    _ => {{
-                        Self::settle_active(
-                            std::rc::Rc::clone(&rejected_frame),
-                            false,
-                            reason,
-                        );
-                        return w3cos_core::Value::Undefined;
-                    }}
-                }};
-                rejected_frame.borrow_mut().reject_yield(suspension, reason);
-                Self::continue_active(std::rc::Rc::clone(&rejected_frame));
-            }}
-            w3cos_core::Value::Undefined
-        }});
-        let awaited = w3cos_core::intrinsics::await_value(&value);
-        w3cos_core::intrinsics::call_method(
-            &awaited,
-            &w3cos_core::Value::string("then"),
-            vec![on_fulfilled, on_rejected],
-        );
+    fn resume_await(&mut self, dst: usize, block: u32, value: w3cos_core::Value) {{
+        self.registers[dst] = value;
+        self.block = block;
+        self.state = {type_name}State::Ready;
     }}
 
-    fn continue_active(frame: std::rc::Rc<std::cell::RefCell<Self>>) {{
-        match w3cos_core::catch_js(|| {{
-            frame
-                .borrow_mut()
-                .resume(0, w3cos_core::Value::Undefined)
-        }}) {{
-            Ok(outcome) => Self::handle(frame, outcome),
-            Err(reason) => {{
-                frame.borrow_mut().state = {type_name}State::Completed;
-                Self::settle_active(frame, false, reason);
-            }}
+    fn reject_yield(&mut self, suspension: u32, reason: w3cos_core::Value) {{
+        Self::reject_yield(self, suspension, reason);
+    }}
+
+    fn complete_delegate(&mut self, suspension: u32, action: u8, value: w3cos_core::Value) {{
+        Self::complete_delegate(self, suspension, action, value);
+    }}
+
+    fn set_suspended_delegate(&mut self, suspension: u32) {{
+        self.state = {type_name}State::SuspendedDelegate(suspension);
+    }}
+
+    fn suspended_yield_id(&self) -> Option<u32> {{
+        match self.state {{
+            {type_name}State::Suspended(suspension) => Some(suspension),
+            _ => None,
         }}
     }}
 
-    fn drive(frame: std::rc::Rc<std::cell::RefCell<Self>>) {{
-        let request = {{
-            let mut frame = frame.borrow_mut();
-            if frame.active.is_some() {{
-                return;
-            }}
-            let Some(request) = frame.queue.pop_front() else {{
-                return;
-            }};
-            let kind = request.kind;
-            let input = request.input.clone();
-            frame.active = Some(request);
-            (kind, input)
-        }};
-        match w3cos_core::catch_js(|| {{
-            frame.borrow_mut().resume(request.0, request.1)
-        }}) {{
-            Ok(outcome) => Self::handle(frame, outcome),
-            Err(reason) => {{
-                frame.borrow_mut().state = {type_name}State::Completed;
-                Self::settle_active(frame, false, reason);
-            }}
-        }}
-    }}
-
-    fn enqueue(
-        frame: std::rc::Rc<std::cell::RefCell<Self>>,
-        kind: u8,
-        input: w3cos_core::Value,
-    ) -> w3cos_core::Value {{
-        w3cos_core::intrinsics::promise_new(vec![w3cos_core::Value::function(move |_, arguments| {{
-            let resolve = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            let reject = arguments.get(1).cloned().unwrap_or(w3cos_core::Value::Undefined);
-            frame.borrow_mut().queue.push_back({request_name} {{
-                kind,
-                input: input.clone(),
-                resolve,
-                reject,
-            }});
-            Self::drive(std::rc::Rc::clone(&frame));
-            w3cos_core::Value::Undefined
-        }})])
+    fn set_completed(&mut self) {{
+        self.state = {type_name}State::Completed;
     }}
 }}
 
@@ -3898,7 +3554,7 @@ pub fn {rust_name}(
     __args: &[w3cos_core::Value],
     __captures: &w3cos_core::AotCaptureMap,
 ) -> w3cos_core::Value {{
-{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    let frame = std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
+{slot_bindings_new}{binding_initializers}{parameter_initializers}{slot_capture_init}    w3cos_core::aot_slots::new_async_generator_object(std::rc::Rc::new(std::cell::RefCell::new({type_name} {{
         state: {type_name}State::Start,
 {registers_init}
 {num_init}        bindings,
@@ -3906,23 +3562,7 @@ pub fn {rust_name}(
         capture_setters,
         delegate_iterator: None,
         block: {entry},
-        queue: std::collections::VecDeque::new(),
-        active: None,
-    }}));
-    let generator = w3cos_core::Value::object(std::collections::HashMap::new());
-    for (name, kind) in [("next", 0_u8), ("return", 1_u8), ("throw", 2_u8)] {{
-        let frame = std::rc::Rc::clone(&frame);
-        generator.set_property(name, w3cos_core::Value::function(move |_, arguments| {{
-            let input = arguments.first().cloned().unwrap_or(w3cos_core::Value::Undefined);
-            {type_name}::enqueue(std::rc::Rc::clone(&frame), kind, input)
-        }}));
-    }}
-    let iterable = generator.clone();
-    generator.set_property(
-        "__w3cos_symbol_async_iterator",
-        w3cos_core::Value::function(move |_, _| iterable.clone()),
-    );
-    generator
+    }})))
 }}
 "#,
         registers_field = emit_registers_field(plan.n_val),
@@ -4153,6 +3793,8 @@ fn emit_block_instructions(
         let line = if exception_target.is_some()
             && !is_direct_control_flow(instruction, mode)
             && !handles_own_exceptions(instruction)
+            && !cannot_throw(instruction, plan)
+            && !emitted.trim().is_empty()
         {
             emit_caught_stmt(emitted, exception_target, plan)
         } else {
@@ -4429,7 +4071,7 @@ fn match_appended_element(body: &[Instruction]) -> Option<AppendedShape> {
 
 fn stable_binding_expr(id: u32) -> String {
     format!(
-        "if let Some(getter) = __w3cos_cg_{id}.as_ref() {{ match w3cos_core::catch_js(|| getter.call_slice(w3cos_core::Value::Undefined, &[])) {{ Ok(__w3cos_value) => __w3cos_value, Err(__w3cos_exception) => {{ return Err(__w3cos_exception); }} }} }} else if let Some(cell) = __w3cos_cb_{id}.as_ref() {{ let binding = cell.borrow(); if binding.1 {{ binding.0.clone() }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }} }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }}"
+        "if let Some(getter) = __w3cos_cg_{id}.as_ref() {{ match getter.call_slice_completion(w3cos_core::Value::Undefined, &[]) {{ Ok(__w3cos_value) => __w3cos_value, Err(__w3cos_exception) => {{ return Err(__w3cos_exception); }} }} }} else if let Some(cell) = __w3cos_cb_{id}.as_ref() {{ let binding = cell.borrow(); if binding.1 {{ binding.0.clone() }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }} }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); return Err(__w3cos_exception); }}"
     )
 }
 
@@ -5425,7 +5067,9 @@ fn binding_number_expr(plan: &EscapePlan, binding: u32) -> String {
     if let Some(slot) = num_binding_slot(plan, binding) {
         format!("self.num_bindings[{slot}]")
     } else if is_shared_number(binding) {
-        format!("self.num_cells.get(&{binding}).and_then(|cell| cell.get()).unwrap_or(f64::NAN)")
+        format!(
+            "w3cos_core::aot_slots::num_cell_get(&self.num_cells, {binding}).unwrap_or(f64::NAN)"
+        )
     } else {
         format!("({}).to_number()", stable_binding_expr(binding))
     }
@@ -6651,18 +6295,6 @@ fn is_direct_control_flow(instruction: &Instruction, mode: EmissionMode) -> bool
     )
 }
 
-fn emit_capture_pair_store(capture_id: u32, weaken: bool) -> String {
-    let live = format!(
-        "__w3cos_nested_captures.insert({capture_id}, w3cos_core::AotCapture::Accessors(__w3cos_pair.0, __w3cos_pair.1));"
-    );
-    if !weaken {
-        return live;
-    }
-    format!(
-        "let __w3cos_target = __w3cos_pair.0.call(w3cos_core::Value::Undefined, Vec::new()); if __w3cos_target.is_object() || __w3cos_target.is_array() || __w3cos_target.is_function() {{ let __w3cos_weak = w3cos_core::intrinsics::construct(&w3cos_core::weak::weak_ref_class(), vec![__w3cos_target]); let __w3cos_getter = w3cos_core::Value::function(move |_, _| __w3cos_weak.call_method(\"deref\", Vec::new())); __w3cos_nested_captures.insert({capture_id}, w3cos_core::AotCapture::Accessors(__w3cos_getter, w3cos_core::Value::Undefined)); }} else {{ {live} }}"
-    )
-}
-
 thread_local! {
     /// Module-entry binding id -> bundled Rust name of a never-reassigned,
     /// ordinary synchronous function declaration of the module being
@@ -6839,7 +6471,7 @@ fn emit_instruction(
             let slot = val_binding_slot(plan, binding.0).unwrap();
             let propagate = emit_exception_propagation(exception_target, mode, plan);
             format!(
-                "match &self.val_bindings[{slot}] {{ Some(__w3cos_value) => {{ self.registers[{}] = __w3cos_value.clone(); }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}",
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::load_val_binding(&self.val_bindings[{slot}], &mut self.registers[{}]) {{ {propagate} }}",
                 register(*dst)
             )
         }
@@ -6856,19 +6488,9 @@ fn emit_instruction(
             let getter = emit_capture_get(storage, binding.0);
             let cell = emit_binding_get(storage, binding.0);
             let propagate = emit_exception_propagation(exception_target, mode, plan);
-            let dst_store = format!("self.registers[{dst_reg}] = __w3cos_value;");
-            let local = format!(
-                "match {cell} {{ Some(cell) => {{ let binding = cell.borrow(); if binding.1 {{ self.registers[{dst_reg}] = binding.0.clone(); }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}"
-            );
-            if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
-                format!(
-                    "if let Some(getter) = {getter} {{ let __w3cos_value = getter.call_slice(w3cos_core::Value::Undefined, &[]); {dst_store} }} else {{ {local} }}"
-                )
-            } else {
-                format!(
-                    "if let Some(getter) = {getter} {{ match w3cos_core::catch_js(|| getter.call_slice(w3cos_core::Value::Undefined, &[])) {{ Ok(__w3cos_value) => {{ {dst_store} }} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
-                )
-            }
+            format!(
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::load_binding_slot({getter}, {cell}, &mut self.registers[{dst_reg}]) {{ {propagate} }}"
+            )
         }
         Instruction::InitializeBinding { binding, value } if is_shared_number(binding.0) => {
             emit_shared_number_store(plan, binding.0, value.0)
@@ -6877,9 +6499,9 @@ fn emit_instruction(
             if val_binding_slot(plan, binding.0).is_some() =>
         {
             format!(
-                "self.val_bindings[{}] = Some({});",
-                val_binding_slot(plan, binding.0).unwrap(),
-                emit_boxed_value(plan, value.0)
+                "w3cos_core::aot_slots::init_val_binding({}, &mut self.val_bindings[{}]);",
+                emit_boxed_value(plan, value.0),
+                val_binding_slot(plan, binding.0).unwrap()
             )
         }
         Instruction::InitializeBinding { binding, value }
@@ -6906,7 +6528,7 @@ fn emit_instruction(
             let slot = val_binding_slot(plan, binding.0).unwrap();
             let propagate = emit_exception_propagation(exception_target, mode, plan);
             format!(
-                "let __w3cos_stored = {}; match &mut self.val_bindings[{slot}] {{ Some(__w3cos_slot) => {{ *__w3cos_slot = __w3cos_stored; }} None => {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} }}",
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::store_val_binding({}, &mut self.val_bindings[{slot}]) {{ {propagate} }}",
                 emit_boxed_value(plan, value.0)
             )
         }
@@ -6920,18 +6542,9 @@ fn emit_instruction(
             let cell = emit_binding_get(storage, binding.0);
             let value_expr = emit_boxed_value(plan, value.0);
             let propagate = emit_exception_propagation(exception_target, mode, plan);
-            let local = format!(
-                "if let Some(binding) = {cell} {{ let mut binding = binding.borrow_mut(); if !binding.1 {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"binding is not initialized\"); {propagate} }} binding.0 = {value_expr}; }} else {{ let __w3cos_exception = w3cos_core::intrinsics::reference_error(\"missing binding\"); {propagate} }}"
-            );
-            if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
-                format!(
-                    "if let Some(setter) = {setter} {{ if !setter.is_callable() {{ let __w3cos_exception = w3cos_core::intrinsics::type_error(\"captured binding is immutable\"); {propagate} }} let __w3cos_stored = {value_expr}; setter.call_slice(w3cos_core::Value::Undefined, std::slice::from_ref(&__w3cos_stored)); }} else {{ {local} }}"
-                )
-            } else {
-                format!(
-                    "if let Some(setter) = {setter} {{ if !setter.is_callable() {{ let __w3cos_exception = w3cos_core::intrinsics::type_error(\"captured binding is immutable\"); {propagate} }} let __w3cos_stored = {value_expr}; match w3cos_core::catch_js(|| setter.call_slice(w3cos_core::Value::Undefined, std::slice::from_ref(&__w3cos_stored))) {{ Ok(_) => {{}} Err(__w3cos_exception) => {propagate} }} }} else {{ {local} }}"
-                )
-            }
+            format!(
+                "if let Err(__w3cos_exception) = w3cos_core::aot_slots::store_binding_slot({value_expr}, {setter}, {cell}) {{ {propagate} }}"
+            )
         }
         Instruction::RefreshBinding { binding }
             if num_binding_slot(plan, binding.0).is_some()
@@ -7017,19 +6630,41 @@ fn emit_instruction(
         ),
         Instruction::GetProperty { dst, object, key } => {
             if let Some(literal) = proven_strings.get(&key.0) {
-                format!(
-                    "self.registers[{}] = {}.get_property({literal:?});",
-                    register(*dst),
-                    emit_boxed_use(plan, object.0, last_uses.contains(&object.0)),
-                )
+                let obj = emit_boxed_use(plan, object.0, last_uses.contains(&object.0));
+                if exception_target.is_some() {
+                    emit_completion_match(
+                        &format!("{obj}.get_property_completion({literal:?})"),
+                        &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
+                        exception_target,
+                        mode,
+                        plan,
+                    )
+                } else {
+                    format!(
+                        "self.registers[{}] = {obj}.get_property({literal:?});",
+                        register(*dst)
+                    )
+                }
             } else {
                 let mut uses = ValueUseEmitter::new(plan, last_uses, [object.0, key.0]);
-                format!(
-                    "self.registers[{}] = w3cos_core::intrinsics::get_property(&{}, &{});",
-                    register(*dst),
-                    uses.emit(object.0),
-                    uses.emit(key.0)
-                )
+                let obj = uses.emit(object.0);
+                let key_expr = uses.emit(key.0);
+                if exception_target.is_some() {
+                    emit_completion_match(
+                        &format!(
+                            "w3cos_core::intrinsics::get_property_completion(&{obj}, &{key_expr})"
+                        ),
+                        &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
+                        exception_target,
+                        mode,
+                        plan,
+                    )
+                } else {
+                    format!(
+                        "self.registers[{}] = w3cos_core::intrinsics::get_property(&{obj}, &{key_expr});",
+                        register(*dst),
+                    )
+                }
             }
         }
         Instruction::DeleteProperty { dst, object, key } => {
@@ -7148,15 +6783,24 @@ fn emit_instruction(
                 emit_boxed_value(plan, name.0)
             )
         }
-        Instruction::CreateArray { dst, elements } => format!(
-            "self.registers[{}] = w3cos_core::Value::array(vec![{}]);",
-            register(*dst),
-            elements
-                .iter()
-                .map(|element| emit_boxed_value(plan, element.0))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Instruction::CreateArray { dst, elements } => {
+            if elements.is_empty() {
+                format!(
+                    "self.registers[{}] = w3cos_core::aot_slots::empty_array();",
+                    register(*dst)
+                )
+            } else {
+                format!(
+                    "self.registers[{}] = w3cos_core::aot_slots::array_from_elements(&mut [{}]);",
+                    register(*dst),
+                    elements
+                        .iter()
+                        .map(|element| emit_boxed_value(plan, element.0))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            }
+        }
         Instruction::AppendArrayElement { array, value } => format!(
             "w3cos_core::intrinsics::append_array_element(&{}, {});",
             emit_boxed_value(plan, array.0),
@@ -7189,14 +6833,14 @@ fn emit_instruction(
         ),
         Instruction::CreateObject { dst, properties } => {
             let object = if properties.is_empty() {
-                "w3cos_core::Value::object(std::collections::HashMap::new())".into()
+                "w3cos_core::aot_slots::empty_object()".into()
             } else {
                 format!(
-                    "w3cos_core::Value::object(std::collections::HashMap::from([{}]))",
+                    "w3cos_core::aot_slots::object_from_entries(&mut [{}])",
                     properties
                         .iter()
                         .map(|(key, value)| format!(
-                            "({}.to_js_string(), {})",
+                            "({}, {})",
                             emit_boxed_value(plan, key.0),
                             emit_boxed_value(plan, value.0)
                         ))
@@ -7225,30 +6869,11 @@ fn emit_instruction(
             for capture in &ordered_captures {
                 let mutable = binding_is_mutable(function, capture.0);
                 let weaken = back_edges.weak_captures.contains(&(*nested, *capture));
-                let const_getter = "let getter = { let cell = std::rc::Rc::clone(&cell); w3cos_core::Value::function(move |_, _| { let binding = cell.borrow(); if binding.1 { binding.0.clone() } else { w3cos_core::throw_value(w3cos_core::intrinsics::reference_error(\"binding is not initialized\")) } }) }; let __w3cos_pair = (getter, w3cos_core::Value::Undefined);";
-                let cell_store = if mutable {
-                    if weaken {
-                        format!(
-                            "let __w3cos_target = cell.borrow().0.clone(); if __w3cos_target.is_object() || __w3cos_target.is_array() || __w3cos_target.is_function() {{ let __w3cos_weak = w3cos_core::intrinsics::construct(&w3cos_core::weak::weak_ref_class(), vec![__w3cos_target]); let __w3cos_getter = w3cos_core::Value::function(move |_, _| __w3cos_weak.call_method(\"deref\", Vec::new())); __w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Accessors(__w3cos_getter, w3cos_core::Value::Undefined)); }} else {{ __w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Cell(cell)); }}",
-                            capture.0, capture.0
-                        )
-                    } else {
-                        format!(
-                            "__w3cos_nested_captures.insert({}, w3cos_core::AotCapture::Cell(cell));",
-                            capture.0
-                        )
-                    }
-                } else {
-                    format!(
-                        "{const_getter} {}",
-                        emit_capture_pair_store(capture.0, weaken)
-                    )
-                };
                 let adapter = format!(
-                    "if let Some(getter) = {} {{ let __w3cos_pair = (getter, {}.unwrap_or(w3cos_core::Value::Undefined)); {} }} else if let Some(cell) = {} {{ {cell_store} }} else {{ return w3cos_core::throw_value(w3cos_core::intrinsics::reference_error(\"missing nested generator capture\")); }}; ",
+                    "w3cos_core::aot_slots::nest_capture(&mut __w3cos_nested_captures, {}, {}, {}, {}, {mutable}, {weaken}); ",
+                    capture.0,
                     emit_capture_get_cloned(storage, capture.0),
                     emit_capture_setter_get_cloned(storage, capture.0),
-                    emit_capture_pair_store(capture.0, weaken),
                     emit_binding_get_cloned(storage, capture.0),
                 );
                 if is_shared_number(capture.0) {
@@ -7267,6 +6892,12 @@ fn emit_instruction(
                 format!(
                     "self.registers[{}] = if let Some(cell) = self.num_cells.get(&{binding}).cloned() {{ w3cos_core::Value::number_bump(cell, {addend:?}) }} else {slow};",
                     register(*dst)
+                )
+            } else if ordered_captures.is_empty() {
+                format!(
+                    "self.registers[{}] = w3cos_core::aot_slots::aot_function_empty({factory});{}",
+                    register(*dst),
+                    emit_closure_name_and_length(*nested, register(*dst) as usize)
                 )
             } else {
                 format!(
@@ -7411,8 +7042,17 @@ fn emit_instruction(
                 if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
                     return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
                 }
-                emit_caught_value(
-                    &expr,
+                if exception_target.is_none()
+                    && matches!(mode, EmissionMode::Generator | EmissionMode::AsyncGenerator)
+                {
+                    return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
+                }
+                // Same completion as catching call_method_slice, without a
+                // per-site closure and its catch_unwind glue.
+                let completion =
+                    expr.replacen(".call_method_slice(", ".call_method_slice_completion(", 1);
+                emit_completion_match(
+                    &completion,
                     &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
                     exception_target,
                     mode,
@@ -7423,7 +7063,7 @@ fn emit_instruction(
                 reads.extend(arguments.iter().map(|argument| argument.0));
                 let mut uses = ValueUseEmitter::new(plan, last_uses, reads);
                 let expr = format!(
-                    "w3cos_core::intrinsics::call_method_completion(&{}, &{}, vec![{}])",
+                    "w3cos_core::aot_slots::call_method_completion_slice(&{}, &{}, &mut [{}])",
                     uses.emit(object.0),
                     uses.emit(key.0),
                     emit_arguments_from(&mut uses, arguments)
@@ -7483,8 +7123,20 @@ fn emit_instruction(
             if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
                 return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
             }
-            emit_caught_value(
-                &expr,
+            if exception_target.is_none()
+                && matches!(mode, EmissionMode::Generator | EmissionMode::AsyncGenerator)
+            {
+                return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
+            }
+            // Same completion as catching construct_slice, without a per-site
+            // closure and its catch_unwind glue.
+            let completion = expr.replacen(
+                "w3cos_core::class::construct_slice(",
+                "w3cos_core::class::construct_slice_completion(",
+                1,
+            );
+            emit_completion_match(
+                &completion,
                 &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
                 exception_target,
                 mode,
@@ -7530,7 +7182,7 @@ fn emit_instruction(
             let specifier = module_specifier
                 .ok_or_else(|| anyhow!("import.meta AOT emission requires its W3IR module"))?;
             format!(
-                "self.registers[{}] = w3cos_core::Value::object(std::collections::HashMap::from([(\"url\".to_string(), w3cos_core::Value::string({specifier:?}))]));",
+                "self.registers[{}] = w3cos_core::aot_slots::import_meta_object({specifier:?});",
                 register(*dst)
             )
         }
@@ -8156,14 +7808,12 @@ fn main() {{
             .clone();
         let generated =
             generate_async_function_from_module(&module, &function, "calculate_aot").unwrap();
-        assert!(generated.contains("Outcome::Await"));
-        assert!(generated.contains("Outcome::Complete"));
-        assert!(generated.contains("w3cos_core::promise::PromiseStatus::Fulfilled"));
+        assert!(generated.contains("w3cos_core::aot_slots::AsyncOutcome::Await"));
+        assert!(generated.contains("w3cos_core::aot_slots::AsyncOutcome::Complete"));
+        assert!(generated.contains("w3cos_core::aot_slots::AotAsyncFrame"));
+        assert!(generated.contains("w3cos_core::aot_slots::run_async_frame"));
         assert!(!generated.contains("__w3cos_async_function_await"));
         assert!(!generated.contains("__w3cos_async_function_complete"));
-        assert!(generated.contains("w3cos_core::intrinsics::await_value"));
-        assert!(generated.contains("w3cos_core::intrinsics::promise_new"));
-        assert!(generated.contains("w3cos_core::intrinsics::call_method"));
         assert!(!generated.contains("w3cos_core::promise::resolve"));
         assert!(!generated.contains(".call_method(\"then\""));
         assert!(!generated.contains("w3cos_vm"));
@@ -9075,24 +8725,25 @@ fn main() {{
         let generated = generate_sync_function_from_module(&module, function, "build_aot").unwrap();
 
         assert!(
-            generated.contains("w3cos_core::Value::object"),
-            "object literals must intern through Value::object: {generated}"
+            (generated.contains("w3cos_core::aot_slots::empty_object()")
+                || generated.contains("w3cos_core::aot_slots::object_from_entries(&mut [")),
+            "object literals must intern through aot_slots::object_from_entries: {generated}"
         );
         assert!(
-            generated.contains("w3cos_core::Value::array"),
-            "array literals must intern through Value::array: {generated}"
+            generated.contains("w3cos_core::aot_slots::array_from_elements(&mut ["),
+            "array literals must intern through aot_slots::array_from_elements: {generated}"
         );
         assert!(
             !generated.contains("Value::Object(") && !generated.contains("Value::Array("),
             "object/array literals must not emit Value::Object/Array(Rc::new(...)): {generated}"
         );
         assert!(
-            generated.contains("w3cos_core::Value::object(std::collections::HashMap::new())"),
-            "empty object literals must intern via Value::object(HashMap::new()): {generated}"
+            generated.contains("w3cos_core::aot_slots::empty_object()"),
+            "empty object literals must construct via aot_slots::empty_object(): {generated}"
         );
         assert!(
-            generated.contains("w3cos_core::Value::array(vec!["),
-            "array literals must intern via Value::array(vec![...]): {generated}"
+            generated.contains("w3cos_core::aot_slots::array_from_elements(&mut ["),
+            "array literals must construct via aot_slots::array_from_elements(&mut [...]): {generated}"
         );
         assert!(!generated.contains("w3cos_vm"));
         assert!(!generated.contains("w3cos_ir"));
@@ -9119,8 +8770,8 @@ fn main() {{
         let generated = generate_sync_function_from_module(&module, function, "build_aot").unwrap();
 
         assert!(
-            generated.contains("w3cos_core::Value::aot_function("),
-            "CreateClosure must intern through Value::aot_function: {generated}"
+            generated.contains("w3cos_core::aot_slots::aot_function_empty("),
+            "zero-capture CreateClosure must intern through aot_slots::aot_function_empty: {generated}"
         );
         assert!(
             !generated.contains("Value::function(move |__this, __args|"),
@@ -9170,8 +8821,11 @@ fn main() {{
         assert!(generated.contains("__w3cos_setter_"));
         assert!(generated.contains("w3cos_core::intrinsics::add"));
         assert!(
-            generated.matches("w3cos_core::Value::aot_function").count() >= 3,
-            "object methods/accessors must emit aot_function CreateClosure: {generated}"
+            generated
+                .matches("w3cos_core::aot_slots::aot_function_empty(")
+                .count()
+                >= 3,
+            "zero-capture object methods/accessors must emit aot_function_empty CreateClosure: {generated}"
         );
         assert!(!generated.contains("w3cos_vm"));
         assert!(!generated.contains("w3cos_ir"));
@@ -9243,7 +8897,7 @@ fn main() {{
             "increment listener should update the shared cell without a frame: {generated}"
         );
         assert!(
-            generated.contains("num_cells.insert("),
+            generated.contains("w3cos_core::aot_slots::new_num_cells(&["),
             "outer frame should allocate the shared cell once: {generated}"
         );
     }
@@ -9282,8 +8936,8 @@ fn main() {{
         match slot_storage(add) {
             SlotStorage::Dense(_) => {
                 assert!(
-                    add_generated.contains("vec![None;")
-                        || add_generated.contains("std::array::from_fn"),
+                    add_generated.contains("aot_slots::empty_binding_slots(")
+                        || add_generated.contains("[const { None };"),
                     "dense 0..n BindingIds should index a compact slot array: {add_generated}"
                 );
             }
@@ -9295,7 +8949,7 @@ fn main() {{
             }
             SlotStorage::Packed(_, _) => {
                 assert!(
-                    add_generated.contains("std::array::from_fn"),
+                    add_generated.contains("[const { None };"),
                     "small sparse add should pack slots: {add_generated}"
                 );
             }
@@ -9303,8 +8957,8 @@ fn main() {{
         match slot_storage(inner) {
             SlotStorage::Dense(_) => {
                 assert!(
-                    inner_generated.contains("vec![None;")
-                        || inner_generated.contains("std::array::from_fn"),
+                    inner_generated.contains("aot_slots::empty_binding_slots(")
+                        || inner_generated.contains("[const { None };"),
                     "unexpected dense inner captures: {inner_generated}"
                 );
             }
@@ -9314,15 +8968,16 @@ fn main() {{
                     "large sparse captured BindingIds must use compact sparse slots: {inner_generated}"
                 );
                 assert!(
-                    !inner_generated.contains("vec![None;"),
+                    !inner_generated.contains("aot_slots::empty_binding_slots(")
+                        && !inner_generated.contains("vec![None;"),
                     "sparse inner must not switch captures to Vec: {inner_generated}"
                 );
             }
             SlotStorage::Packed(_, _) => {
                 assert!(
-                    inner_generated.contains("std::array::from_fn")
-                        && inner_generated.contains("AotCapture::Cell"),
-                    "a small captured binding should share the parent cell: {inner_generated}"
+                    inner_generated.contains("[const { None };")
+                        && inner_generated.contains("w3cos_core::aot_slots::init_captures_packed("),
+                    "a small captured binding should unpack captures through init_captures_packed: {inner_generated}"
                 );
                 assert!(
                     !inner_generated.contains("std::collections::HashMap<"),
@@ -9358,12 +9013,13 @@ fn main() {{
             .unwrap();
         let generated = generate_sync_function_from_module(&module, outer, "outer_aot").unwrap();
         assert!(
-            generated.contains("AotCapture::Cell(cell)"),
-            "outer let must be shared as a cell: {generated}"
+            generated.contains("w3cos_core::aot_slots::nest_capture(")
+                && generated.contains(", true, false)"),
+            "outer let must be forwarded as a mutable cell: {generated}"
         );
         assert!(
-            !generated.contains("let __w3cos_pair = (getter, w3cos_core::Value::Undefined)"),
-            "re-capturing a let must not freeze the cell: {generated}"
+            !generated.contains("Value::function(move |_, _|"),
+            "CreateClosure should not monomorphize inline capture closures: {generated}"
         );
     }
 
@@ -10260,7 +9916,7 @@ fn main() {{
         );
         assert!(
             val_len == Some(0)
-                || generated.contains("vec![w3cos_core::Value::Undefined; 0]")
+                || generated.contains("undefined_registers(0)")
                 || !generated.contains("self.registers["),
             "unboxed number arithmetic must not keep Value slots; val_len={val_len:?} ir={ir_count}: {generated}"
         );
@@ -10331,7 +9987,7 @@ fn main() {{
             "last-use Move source must not clone: {generated}"
         );
         assert!(
-            generated.contains("self.registers[1] = std::mem::replace"),
+            generated.contains("self.registers[1] = std::mem::replace") || generated.contains("put_value(std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined), &mut self.registers[1])"),
             "Move destination should be assigned from the taken source: {generated}"
         );
     }
@@ -10455,7 +10111,7 @@ fn main() {{
             "GetProperty object that is live after the use must still clone: {generated}"
         );
         assert!(
-            generated.contains("self.registers[3] = std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)")
+            (generated.contains("self.registers[3] = std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined)") || generated.contains("put_value(std::mem::replace(&mut self.registers[0], w3cos_core::Value::Undefined), &mut self.registers[3])"))
                 || generated.contains("self.registers[3] = self.registers[0].clone()"),
             "later last use of the object may take or clone: {generated}"
         );
@@ -10516,10 +10172,90 @@ fn main() {{
         );
     }
 
+    #[test]
+    fn try_region_uses_completion_helpers_and_skips_non_throwing_catch_js() {
+        let source = r#"
+            export function f(o, k, C, a, b) {
+                let captured = 1;
+                const reader = () => captured;
+                try {
+                    const empty = {};
+                    const arr = [a, b];
+                    const ty = typeof a;
+                    const eq = a === b;
+                    const neq = a !== b;
+                    const p1 = o.foo;
+                    const p2 = o[k];
+                    const inst = new C(a);
+                    captured = 2;
+                    return [empty, arr, ty, eq, neq, p1, p2, inst, reader(), captured];
+                } catch (e) {
+                    return e;
+                }
+            }
+        "#;
+        let module = crate::w3ir_lowering::lower_module(source, "app:///try_completion.mjs")
+            .expect("lower source");
+        let function = module
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("f"))
+            .expect("find function f");
+        let generated = generate_sync_function_from_module(&module, function, "try_completion_aot")
+            .expect("generate AOT");
+        assert!(
+            generated.contains(r#"get_property_completion("foo")"#),
+            "literal property read inside try should use get_property_completion: {generated}"
+        );
+        assert!(
+            generated.contains("w3cos_core::intrinsics::get_property_completion("),
+            "dynamic property read inside try should use intrinsics::get_property_completion: {generated}"
+        );
+        assert!(
+            generated.contains("w3cos_core::class::construct_slice_completion("),
+            "construct inside try should use construct_slice_completion: {generated}"
+        );
+        assert!(
+            !generated.contains("catch_js(|| { self.registers"),
+            "non-throwing statements and completion-handled reads should not emit catch_js: {generated}"
+        );
+    }
+
+    #[test]
+    fn outlines_register_puts_through_aot_slots_put_value() {
+        let source = r#"
+            export function f(a, b) {
+                const x = a + b;
+                return x;
+            }
+        "#;
+        let module = crate::w3ir_lowering::lower_module(source, "app:///put_value.mjs")
+            .expect("lower source");
+        let function = module
+            .functions
+            .iter()
+            .find(|f| f.name.as_deref() == Some("f"))
+            .expect("find function f");
+        let generated = generate_sync_function_from_module(&module, function, "put_value_aot")
+            .expect("generate AOT");
+        assert!(
+            generated.contains("w3cos_core::aot_slots::put_value("),
+            "expected out-of-line put_value for Value register stores: {generated}"
+        );
+        assert!(
+            !generated.contains("self.registers[0] = "),
+            "plain Value register store should be outlined through put_value: {generated}"
+        );
+    }
+
     fn parse_undefined_vec_len(generated: &str) -> Option<u32> {
-        parse_vec_len(generated, "registers: vec![w3cos_core::Value::Undefined; ")
-            .or_else(|| parse_vec_len(generated, "registers: vec![Value::Undefined; "))
-            .or_else(|| parse_vec_len(generated, "registers: [w3cos_core::Value; "))
+        parse_vec_len(
+            generated,
+            "registers: w3cos_core::aot_slots::undefined_registers(",
+        )
+        .or_else(|| parse_vec_len(generated, "registers: vec![w3cos_core::Value::Undefined; "))
+        .or_else(|| parse_vec_len(generated, "registers: vec![Value::Undefined; "))
+        .or_else(|| parse_vec_len(generated, "registers: [w3cos_core::Value; "))
     }
 
     fn parse_vec_len(generated: &str, prefix: &str) -> Option<u32> {

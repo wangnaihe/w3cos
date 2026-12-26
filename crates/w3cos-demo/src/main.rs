@@ -9,389 +9,364 @@ fn main() {
 
 fn build_ui() -> Component {
     Component::column(
-        Style {
-            gap: 0_f32,
-            background: Color::from_hex("#0a0a12"),
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.set_gap(0_f32);
+            __style.background = Color::from_hex("#0a0a12");
+            __style
         },
         vec![
             Component::row(
-                Style {
-                    padding: Edges::all(16_f32),
-                    background: Color::from_hex("#12121f"),
-                    align_items: AlignItems::Center,
-                    justify_content: JustifyContent::SpaceBetween,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.padding = Edges::all(16_f32);
+                    __style.background = Color::from_hex("#12121f");
+                    __style.set_align_items(AlignItems::Center);
+                    __style.set_justify_content(JustifyContent::SpaceBetween);
+                    __style
                 },
                 vec![
                     Component::row(
-                        Style {
-                            gap: 10_f32,
-                            align_items: AlignItems::Center,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_gap(10_f32);
+                            __style.set_align_items(AlignItems::Center);
+                            __style
                         },
                         vec![
-                            Component::text(
-                                "◆",
-                                Style {
-                                    font_size: 22_f32,
-                                    color: Color::from_hex("#6c5ce7"),
-                                    ..Style::default()
-                                },
-                            ),
-                            Component::text(
-                                "W3C OS",
-                                Style {
-                                    font_size: 18_f32,
-                                    font_weight: 700,
-                                    color: Color::from_hex("#dfe6e9"),
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text("◆", {
+                                let mut __style = Style::default();
+                                __style.font_size = 22_f32;
+                                __style.color = Color::from_hex("#6c5ce7");
+                                __style
+                            }),
+                            Component::text("W3C OS", {
+                                let mut __style = Style::default();
+                                __style.font_size = 18_f32;
+                                __style.font_weight = 700;
+                                __style.color = Color::from_hex("#dfe6e9");
+                                __style
+                            }),
                         ],
                     ),
                     Component::row(
-                        Style {
-                            gap: 20_f32,
-                            align_items: AlignItems::Center,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_gap(20_f32);
+                            __style.set_align_items(AlignItems::Center);
+                            __style
                         },
                         vec![
-                            Component::text(
-                                "Dashboard",
-                                Style {
-                                    font_size: 14_f32,
-                                    color: Color::from_hex("#a0a0c0"),
-                                    ..Style::default()
-                                },
-                            ),
-                            Component::text(
-                                "Apps",
-                                Style {
-                                    font_size: 14_f32,
-                                    color: Color::from_hex("#a0a0c0"),
-                                    ..Style::default()
-                                },
-                            ),
-                            Component::text(
-                                "Settings",
-                                Style {
-                                    font_size: 14_f32,
-                                    color: Color::from_hex("#a0a0c0"),
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text("Dashboard", {
+                                let mut __style = Style::default();
+                                __style.font_size = 14_f32;
+                                __style.color = Color::from_hex("#a0a0c0");
+                                __style
+                            }),
+                            Component::text("Apps", {
+                                let mut __style = Style::default();
+                                __style.font_size = 14_f32;
+                                __style.color = Color::from_hex("#a0a0c0");
+                                __style
+                            }),
+                            Component::text("Settings", {
+                                let mut __style = Style::default();
+                                __style.font_size = 14_f32;
+                                __style.color = Color::from_hex("#a0a0c0");
+                                __style
+                            }),
                         ],
                     ),
                 ],
             ),
             Component::row(
-                Style {
-                    gap: 0_f32,
-                    flex_grow: 1_f32,
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.set_gap(0_f32);
+                    __style.set_flex_grow(1_f32);
+                    __style
                 },
                 vec![
                     Component::column(
-                        Style {
-                            gap: 4_f32,
-                            padding: Edges::all(20_f32),
-                            background: Color::from_hex("#10101c"),
-                            width: Dimension::Px(220_f32),
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_gap(4_f32);
+                            __style.padding = Edges::all(20_f32);
+                            __style.background = Color::from_hex("#10101c");
+                            __style.width = Dimension::Px(220_f32);
+                            __style
                         },
                         vec![
-                            Component::text(
-                                "NAVIGATION",
-                                Style {
-                                    font_size: 11_f32,
-                                    font_weight: 700,
-                                    color: Color::from_hex("#505070"),
-                                    ..Style::default()
-                                },
-                            ),
+                            Component::text("NAVIGATION", {
+                                let mut __style = Style::default();
+                                __style.font_size = 11_f32;
+                                __style.font_weight = 700;
+                                __style.color = Color::from_hex("#505070");
+                                __style
+                            }),
                             Component::row(
-                                Style {
-                                    gap: 8_f32,
-                                    padding: Edges::all(10_f32),
-                                    background: Color::from_hex("#6c5ce7"),
-                                    border_radius: 8_f32,
-                                    align_items: AlignItems::Center,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(8_f32);
+                                    __style.padding = Edges::all(10_f32);
+                                    __style.background = Color::from_hex("#6c5ce7");
+                                    __style.set_border_radius(8_f32);
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style
                                 },
                                 vec![
-                                    Component::text(
-                                        "⬡",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#ffffff"),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::text(
-                                        "Overview",
-                                        Style {
-                                            font_size: 14_f32,
-                                            font_weight: 600,
-                                            color: Color::from_hex("#ffffff"),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::text("⬡", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#ffffff");
+                                        __style
+                                    }),
+                                    Component::text("Overview", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.font_weight = 600;
+                                        __style.color = Color::from_hex("#ffffff");
+                                        __style
+                                    }),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 8_f32,
-                                    padding: Edges::all(10_f32),
-                                    border_radius: 8_f32,
-                                    align_items: AlignItems::Center,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(8_f32);
+                                    __style.padding = Edges::all(10_f32);
+                                    __style.set_border_radius(8_f32);
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style
                                 },
                                 vec![
-                                    Component::text(
-                                        "◈",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#606080"),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::text(
-                                        "Applications",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#a0a0c0"),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::text("◈", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#606080");
+                                        __style
+                                    }),
+                                    Component::text("Applications", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#a0a0c0");
+                                        __style
+                                    }),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 8_f32,
-                                    padding: Edges::all(10_f32),
-                                    border_radius: 8_f32,
-                                    align_items: AlignItems::Center,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(8_f32);
+                                    __style.padding = Edges::all(10_f32);
+                                    __style.set_border_radius(8_f32);
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style
                                 },
                                 vec![
-                                    Component::text(
-                                        "◉",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#606080"),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::text(
-                                        "Processes",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#a0a0c0"),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::text("◉", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#606080");
+                                        __style
+                                    }),
+                                    Component::text("Processes", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#a0a0c0");
+                                        __style
+                                    }),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 8_f32,
-                                    padding: Edges::all(10_f32),
-                                    border_radius: 8_f32,
-                                    align_items: AlignItems::Center,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(8_f32);
+                                    __style.padding = Edges::all(10_f32);
+                                    __style.set_border_radius(8_f32);
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style
                                 },
                                 vec![
-                                    Component::text(
-                                        "⬢",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#606080"),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::text(
-                                        "File System",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#a0a0c0"),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::text("⬢", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#606080");
+                                        __style
+                                    }),
+                                    Component::text("File System", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#a0a0c0");
+                                        __style
+                                    }),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 8_f32,
-                                    padding: Edges::all(10_f32),
-                                    border_radius: 8_f32,
-                                    align_items: AlignItems::Center,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(8_f32);
+                                    __style.padding = Edges::all(10_f32);
+                                    __style.set_border_radius(8_f32);
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style
                                 },
                                 vec![
-                                    Component::text(
-                                        "◎",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#606080"),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::text(
-                                        "Network",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#a0a0c0"),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::text("◎", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#606080");
+                                        __style
+                                    }),
+                                    Component::text("Network", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#a0a0c0");
+                                        __style
+                                    }),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 8_f32,
-                                    padding: Edges::all(10_f32),
-                                    border_radius: 8_f32,
-                                    align_items: AlignItems::Center,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(8_f32);
+                                    __style.padding = Edges::all(10_f32);
+                                    __style.set_border_radius(8_f32);
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style
                                 },
                                 vec![
-                                    Component::text(
-                                        "⚙",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#606080"),
-                                            ..Style::default()
-                                        },
-                                    ),
-                                    Component::text(
-                                        "AI Agents",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#a0a0c0"),
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::text("⚙", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#606080");
+                                        __style
+                                    }),
+                                    Component::text("AI Agents", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#a0a0c0");
+                                        __style
+                                    }),
                                 ],
                             ),
                         ],
                     ),
                     Component::column(
-                        Style {
-                            gap: 20_f32,
-                            padding: Edges::all(24_f32),
-                            flex_grow: 1_f32,
-                            ..Style::default()
+                        {
+                            let mut __style = Style::default();
+                            __style.set_gap(20_f32);
+                            __style.padding = Edges::all(24_f32);
+                            __style.set_flex_grow(1_f32);
+                            __style
                         },
                         vec![
                             Component::row(
-                                Style {
-                                    align_items: AlignItems::Center,
-                                    justify_content: JustifyContent::SpaceBetween,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_align_items(AlignItems::Center);
+                                    __style.set_justify_content(JustifyContent::SpaceBetween);
+                                    __style
                                 },
                                 vec![
                                     Component::column(
-                                        Style {
-                                            gap: 4_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(4_f32);
+                                            __style
                                         },
                                         vec![
-                                            Component::text(
-                                                "System Overview",
-                                                Style {
-                                                    font_size: 24_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
-                                            Component::text(
-                                                "All systems operational",
-                                                Style {
-                                                    font_size: 14_f32,
-                                                    color: Color::from_hex("#00b894"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("System Overview", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 24_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
+                                            Component::text("All systems operational", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 14_f32;
+                                                __style.color = Color::from_hex("#00b894");
+                                                __style
+                                            }),
                                         ],
                                     ),
-                                    Component::button(
-                                        "New App",
-                                        Style {
-                                            font_size: 14_f32,
-                                            color: Color::from_hex("#ffffff"),
-                                            background: Color::from_hex("#6c5ce7"),
-                                            border_radius: 8_f32,
-                                            ..Style::default()
-                                        },
-                                    ),
+                                    Component::button("New App", {
+                                        let mut __style = Style::default();
+                                        __style.font_size = 14_f32;
+                                        __style.color = Color::from_hex("#ffffff");
+                                        __style.background = Color::from_hex("#6c5ce7");
+                                        __style.set_border_radius(8_f32);
+                                        __style
+                                    }),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 16_f32,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(16_f32);
+                                    __style
                                 },
                                 vec![
                                     Component::column(
-                                        Style {
-                                            gap: 8_f32,
-                                            padding: Edges::all(20_f32),
-                                            background: Color::from_hex("#16162a"),
-                                            border_radius: 12_f32,
-                                            flex_grow: 1_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(8_f32);
+                                            __style.padding = Edges::all(20_f32);
+                                            __style.background = Color::from_hex("#16162a");
+                                            __style.set_border_radius(12_f32);
+                                            __style.set_flex_grow(1_f32);
+                                            __style
                                         },
                                         vec![
                                             Component::row(
-                                                Style {
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
-                                                    Component::text(
-                                                        "CPU",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#8080a0"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
-                                                    Component::text(
-                                                        "23%",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#00b894"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
+                                                    Component::text("CPU", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#8080a0");
+                                                        __style
+                                                    }),
+                                                    Component::text("23%", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#00b894");
+                                                        __style
+                                                    }),
                                                 ],
                                             ),
-                                            Component::text(
-                                                "1.2 GHz",
-                                                Style {
-                                                    font_size: 28_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("1.2 GHz", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 28_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
                                             Component::row(
-                                                Style {
-                                                    background: Color::from_hex("#1e1e38"),
-                                                    border_radius: 3_f32,
-                                                    height: Dimension::Px(6_f32),
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.background = Color::from_hex("#1e1e38");
+                                                    __style.set_border_radius(3_f32);
+                                                    __style.height = Dimension::Px(6_f32);
+                                                    __style
                                                 },
                                                 vec![Component::column(
-                                                    Style {
-                                                        background: Color::from_hex("#00b894"),
-                                                        border_radius: 3_f32,
-                                                        width: Dimension::Percent(23_f32),
-                                                        height: Dimension::Px(6_f32),
-                                                        ..Style::default()
+                                                    {
+                                                        let mut __style = Style::default();
+                                                        __style.background =
+                                                            Color::from_hex("#00b894");
+                                                        __style.set_border_radius(3_f32);
+                                                        __style.width = Dimension::Percent(23_f32);
+                                                        __style.height = Dimension::Px(6_f32);
+                                                        __style
                                                     },
                                                     vec![],
                                                 )],
@@ -399,63 +374,64 @@ fn build_ui() -> Component {
                                         ],
                                     ),
                                     Component::column(
-                                        Style {
-                                            gap: 8_f32,
-                                            padding: Edges::all(20_f32),
-                                            background: Color::from_hex("#16162a"),
-                                            border_radius: 12_f32,
-                                            flex_grow: 1_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(8_f32);
+                                            __style.padding = Edges::all(20_f32);
+                                            __style.background = Color::from_hex("#16162a");
+                                            __style.set_border_radius(12_f32);
+                                            __style.set_flex_grow(1_f32);
+                                            __style
                                         },
                                         vec![
                                             Component::row(
-                                                Style {
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
-                                                    Component::text(
-                                                        "Memory",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#8080a0"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
-                                                    Component::text(
-                                                        "67%",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#fdcb6e"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
+                                                    Component::text("Memory", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#8080a0");
+                                                        __style
+                                                    }),
+                                                    Component::text("67%", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#fdcb6e");
+                                                        __style
+                                                    }),
                                                 ],
                                             ),
-                                            Component::text(
-                                                "5.4 / 8 GB",
-                                                Style {
-                                                    font_size: 28_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("5.4 / 8 GB", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 28_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
                                             Component::row(
-                                                Style {
-                                                    background: Color::from_hex("#1e1e38"),
-                                                    border_radius: 3_f32,
-                                                    height: Dimension::Px(6_f32),
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.background = Color::from_hex("#1e1e38");
+                                                    __style.set_border_radius(3_f32);
+                                                    __style.height = Dimension::Px(6_f32);
+                                                    __style
                                                 },
                                                 vec![Component::column(
-                                                    Style {
-                                                        background: Color::from_hex("#fdcb6e"),
-                                                        border_radius: 3_f32,
-                                                        width: Dimension::Percent(67_f32),
-                                                        height: Dimension::Px(6_f32),
-                                                        ..Style::default()
+                                                    {
+                                                        let mut __style = Style::default();
+                                                        __style.background =
+                                                            Color::from_hex("#fdcb6e");
+                                                        __style.set_border_radius(3_f32);
+                                                        __style.width = Dimension::Percent(67_f32);
+                                                        __style.height = Dimension::Px(6_f32);
+                                                        __style
                                                     },
                                                     vec![],
                                                 )],
@@ -463,63 +439,64 @@ fn build_ui() -> Component {
                                         ],
                                     ),
                                     Component::column(
-                                        Style {
-                                            gap: 8_f32,
-                                            padding: Edges::all(20_f32),
-                                            background: Color::from_hex("#16162a"),
-                                            border_radius: 12_f32,
-                                            flex_grow: 1_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(8_f32);
+                                            __style.padding = Edges::all(20_f32);
+                                            __style.background = Color::from_hex("#16162a");
+                                            __style.set_border_radius(12_f32);
+                                            __style.set_flex_grow(1_f32);
+                                            __style
                                         },
                                         vec![
                                             Component::row(
-                                                Style {
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
-                                                    Component::text(
-                                                        "Storage",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#8080a0"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
-                                                    Component::text(
-                                                        "41%",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#74b9ff"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
+                                                    Component::text("Storage", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#8080a0");
+                                                        __style
+                                                    }),
+                                                    Component::text("41%", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#74b9ff");
+                                                        __style
+                                                    }),
                                                 ],
                                             ),
-                                            Component::text(
-                                                "205 / 512 GB",
-                                                Style {
-                                                    font_size: 28_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("205 / 512 GB", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 28_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
                                             Component::row(
-                                                Style {
-                                                    background: Color::from_hex("#1e1e38"),
-                                                    border_radius: 3_f32,
-                                                    height: Dimension::Px(6_f32),
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.background = Color::from_hex("#1e1e38");
+                                                    __style.set_border_radius(3_f32);
+                                                    __style.height = Dimension::Px(6_f32);
+                                                    __style
                                                 },
                                                 vec![Component::column(
-                                                    Style {
-                                                        background: Color::from_hex("#74b9ff"),
-                                                        border_radius: 3_f32,
-                                                        width: Dimension::Percent(41_f32),
-                                                        height: Dimension::Px(6_f32),
-                                                        ..Style::default()
+                                                    {
+                                                        let mut __style = Style::default();
+                                                        __style.background =
+                                                            Color::from_hex("#74b9ff");
+                                                        __style.set_border_radius(3_f32);
+                                                        __style.width = Dimension::Percent(41_f32);
+                                                        __style.height = Dimension::Px(6_f32);
+                                                        __style
                                                     },
                                                     vec![],
                                                 )],
@@ -527,323 +504,301 @@ fn build_ui() -> Component {
                                         ],
                                     ),
                                     Component::column(
-                                        Style {
-                                            gap: 8_f32,
-                                            padding: Edges::all(20_f32),
-                                            background: Color::from_hex("#16162a"),
-                                            border_radius: 12_f32,
-                                            flex_grow: 1_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(8_f32);
+                                            __style.padding = Edges::all(20_f32);
+                                            __style.background = Color::from_hex("#16162a");
+                                            __style.set_border_radius(12_f32);
+                                            __style.set_flex_grow(1_f32);
+                                            __style
                                         },
                                         vec![
                                             Component::row(
-                                                Style {
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
-                                                    Component::text(
-                                                        "Network",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#8080a0"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
-                                                    Component::text(
-                                                        "↑↓",
-                                                        Style {
-                                                            font_size: 13_f32,
-                                                            color: Color::from_hex("#a29bfe"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
+                                                    Component::text("Network", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#8080a0");
+                                                        __style
+                                                    }),
+                                                    Component::text("↑↓", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 13_f32;
+                                                        __style.color = Color::from_hex("#a29bfe");
+                                                        __style
+                                                    }),
                                                 ],
                                             ),
-                                            Component::text(
-                                                "84 Mbps",
-                                                Style {
-                                                    font_size: 28_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
-                                            Component::text(
-                                                "12ms latency",
-                                                Style {
-                                                    font_size: 13_f32,
-                                                    color: Color::from_hex("#606080"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("84 Mbps", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 28_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
+                                            Component::text("12ms latency", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 13_f32;
+                                                __style.color = Color::from_hex("#606080");
+                                                __style
+                                            }),
                                         ],
                                     ),
                                 ],
                             ),
                             Component::row(
-                                Style {
-                                    gap: 16_f32,
-                                    flex_grow: 1_f32,
-                                    ..Style::default()
+                                {
+                                    let mut __style = Style::default();
+                                    __style.set_gap(16_f32);
+                                    __style.set_flex_grow(1_f32);
+                                    __style
                                 },
                                 vec![
                                     Component::column(
-                                        Style {
-                                            gap: 12_f32,
-                                            padding: Edges::all(20_f32),
-                                            background: Color::from_hex("#16162a"),
-                                            border_radius: 12_f32,
-                                            flex_grow: 2_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(12_f32);
+                                            __style.padding = Edges::all(20_f32);
+                                            __style.background = Color::from_hex("#16162a");
+                                            __style.set_border_radius(12_f32);
+                                            __style.set_flex_grow(2_f32);
+                                            __style
                                         },
                                         vec![
-                                            Component::text(
-                                                "Running Applications",
-                                                Style {
-                                                    font_size: 16_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("Running Applications", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 16_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
                                             Component::row(
-                                                Style {
-                                                    padding: Edges::all(12_f32),
-                                                    background: Color::from_hex("#1c1c34"),
-                                                    border_radius: 8_f32,
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.padding = Edges::all(12_f32);
+                                                    __style.background = Color::from_hex("#1c1c34");
+                                                    __style.set_border_radius(8_f32);
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
                                                     Component::row(
-                                                        Style {
-                                                            gap: 10_f32,
-                                                            align_items: AlignItems::Center,
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_gap(10_f32);
+                                                            __style.set_align_items(
+                                                                AlignItems::Center,
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "◆",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#6c5ce7",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "file-manager.w3c",
-                                                                Style {
-                                                                    font_size: 14_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#d0d0e0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("◆", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#6c5ce7");
+                                                                __style
+                                                            }),
+                                                            Component::text("file-manager.w3c", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 14_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#d0d0e0");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                     Component::row(
-                                                        Style {
-                                                            gap: 16_f32,
-                                                            align_items: AlignItems::Center,
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_gap(16_f32);
+                                                            __style.set_align_items(
+                                                                AlignItems::Center,
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "24 MB",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#8080a0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "2%",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#00b894",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "PID 1024",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#606080",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("24 MB", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#8080a0");
+                                                                __style
+                                                            }),
+                                                            Component::text("2%", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#00b894");
+                                                                __style
+                                                            }),
+                                                            Component::text("PID 1024", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#606080");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                 ],
                                             ),
                                             Component::row(
-                                                Style {
-                                                    padding: Edges::all(12_f32),
-                                                    background: Color::from_hex("#1c1c34"),
-                                                    border_radius: 8_f32,
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.padding = Edges::all(12_f32);
+                                                    __style.background = Color::from_hex("#1c1c34");
+                                                    __style.set_border_radius(8_f32);
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
                                                     Component::row(
-                                                        Style {
-                                                            gap: 10_f32,
-                                                            align_items: AlignItems::Center,
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_gap(10_f32);
+                                                            __style.set_align_items(
+                                                                AlignItems::Center,
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "◆",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#00b894",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "terminal.w3c",
-                                                                Style {
-                                                                    font_size: 14_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#d0d0e0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("◆", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#00b894");
+                                                                __style
+                                                            }),
+                                                            Component::text("terminal.w3c", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 14_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#d0d0e0");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                     Component::row(
-                                                        Style {
-                                                            gap: 16_f32,
-                                                            align_items: AlignItems::Center,
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_gap(16_f32);
+                                                            __style.set_align_items(
+                                                                AlignItems::Center,
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "18 MB",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#8080a0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "1%",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#00b894",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "PID 1025",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#606080",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("18 MB", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#8080a0");
+                                                                __style
+                                                            }),
+                                                            Component::text("1%", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#00b894");
+                                                                __style
+                                                            }),
+                                                            Component::text("PID 1025", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#606080");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                 ],
                                             ),
                                             Component::row(
-                                                Style {
-                                                    padding: Edges::all(12_f32),
-                                                    background: Color::from_hex("#1c1c34"),
-                                                    border_radius: 8_f32,
-                                                    align_items: AlignItems::Center,
-                                                    justify_content: JustifyContent::SpaceBetween,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.padding = Edges::all(12_f32);
+                                                    __style.background = Color::from_hex("#1c1c34");
+                                                    __style.set_border_radius(8_f32);
+                                                    __style.set_align_items(AlignItems::Center);
+                                                    __style.set_justify_content(
+                                                        JustifyContent::SpaceBetween,
+                                                    );
+                                                    __style
                                                 },
                                                 vec![
                                                     Component::row(
-                                                        Style {
-                                                            gap: 10_f32,
-                                                            align_items: AlignItems::Center,
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_gap(10_f32);
+                                                            __style.set_align_items(
+                                                                AlignItems::Center,
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "◆",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#fdcb6e",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "ai-agent-hub.w3c",
-                                                                Style {
-                                                                    font_size: 14_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#d0d0e0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("◆", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#fdcb6e");
+                                                                __style
+                                                            }),
+                                                            Component::text("ai-agent-hub.w3c", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 14_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#d0d0e0");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                     Component::row(
-                                                        Style {
-                                                            gap: 16_f32,
-                                                            align_items: AlignItems::Center,
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_gap(16_f32);
+                                                            __style.set_align_items(
+                                                                AlignItems::Center,
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "156 MB",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#8080a0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "15%",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#fdcb6e",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "PID 1026",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#606080",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("156 MB", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#8080a0");
+                                                                __style
+                                                            }),
+                                                            Component::text("15%", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#fdcb6e");
+                                                                __style
+                                                            }),
+                                                            Component::text("PID 1026", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#606080");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                 ],
@@ -851,166 +806,154 @@ fn build_ui() -> Component {
                                         ],
                                     ),
                                     Component::column(
-                                        Style {
-                                            gap: 12_f32,
-                                            padding: Edges::all(20_f32),
-                                            background: Color::from_hex("#16162a"),
-                                            border_radius: 12_f32,
-                                            flex_grow: 1_f32,
-                                            ..Style::default()
+                                        {
+                                            let mut __style = Style::default();
+                                            __style.set_gap(12_f32);
+                                            __style.padding = Edges::all(20_f32);
+                                            __style.background = Color::from_hex("#16162a");
+                                            __style.set_border_radius(12_f32);
+                                            __style.set_flex_grow(1_f32);
+                                            __style
                                         },
                                         vec![
-                                            Component::text(
-                                                "AI Agent Status",
-                                                Style {
-                                                    font_size: 16_f32,
-                                                    font_weight: 700,
-                                                    color: Color::from_hex("#f0f0ff"),
-                                                    ..Style::default()
-                                                },
-                                            ),
+                                            Component::text("AI Agent Status", {
+                                                let mut __style = Style::default();
+                                                __style.font_size = 16_f32;
+                                                __style.font_weight = 700;
+                                                __style.color = Color::from_hex("#f0f0ff");
+                                                __style
+                                            }),
                                             Component::column(
-                                                Style {
-                                                    gap: 6_f32,
-                                                    padding: Edges::all(14_f32),
-                                                    background: Color::from_hex("#1c1c34"),
-                                                    border_radius: 8_f32,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_gap(6_f32);
+                                                    __style.padding = Edges::all(14_f32);
+                                                    __style.background = Color::from_hex("#1c1c34");
+                                                    __style.set_border_radius(8_f32);
+                                                    __style
                                                 },
                                                 vec![
                                                     Component::row(
-                                                        Style {
-                                                            justify_content:
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_justify_content(
                                                                 JustifyContent::SpaceBetween,
-                                                            ..Style::default()
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "Code Agent",
-                                                                Style {
-                                                                    font_size: 13_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#d0d0e0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "Active",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#00b894",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("Code Agent", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 13_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#d0d0e0");
+                                                                __style
+                                                            }),
+                                                            Component::text("Active", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#00b894");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
                                                     Component::text(
                                                         "Building filesystem module...",
-                                                        Style {
-                                                            font_size: 12_f32,
-                                                            color: Color::from_hex("#606080"),
-                                                            ..Style::default()
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.font_size = 12_f32;
+                                                            __style.color =
+                                                                Color::from_hex("#606080");
+                                                            __style
                                                         },
                                                     ),
                                                 ],
                                             ),
                                             Component::column(
-                                                Style {
-                                                    gap: 6_f32,
-                                                    padding: Edges::all(14_f32),
-                                                    background: Color::from_hex("#1c1c34"),
-                                                    border_radius: 8_f32,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_gap(6_f32);
+                                                    __style.padding = Edges::all(14_f32);
+                                                    __style.background = Color::from_hex("#1c1c34");
+                                                    __style.set_border_radius(8_f32);
+                                                    __style
                                                 },
                                                 vec![
                                                     Component::row(
-                                                        Style {
-                                                            justify_content:
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_justify_content(
                                                                 JustifyContent::SpaceBetween,
-                                                            ..Style::default()
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "Review Agent",
-                                                                Style {
-                                                                    font_size: 13_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#d0d0e0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "Idle",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#8080a0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("Review Agent", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 13_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#d0d0e0");
+                                                                __style
+                                                            }),
+                                                            Component::text("Idle", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#8080a0");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
-                                                    Component::text(
-                                                        "Waiting for PR #42",
-                                                        Style {
-                                                            font_size: 12_f32,
-                                                            color: Color::from_hex("#606080"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
+                                                    Component::text("Waiting for PR #42", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 12_f32;
+                                                        __style.color = Color::from_hex("#606080");
+                                                        __style
+                                                    }),
                                                 ],
                                             ),
                                             Component::column(
-                                                Style {
-                                                    gap: 6_f32,
-                                                    padding: Edges::all(14_f32),
-                                                    background: Color::from_hex("#1c1c34"),
-                                                    border_radius: 8_f32,
-                                                    ..Style::default()
+                                                {
+                                                    let mut __style = Style::default();
+                                                    __style.set_gap(6_f32);
+                                                    __style.padding = Edges::all(14_f32);
+                                                    __style.background = Color::from_hex("#1c1c34");
+                                                    __style.set_border_radius(8_f32);
+                                                    __style
                                                 },
                                                 vec![
                                                     Component::row(
-                                                        Style {
-                                                            justify_content:
+                                                        {
+                                                            let mut __style = Style::default();
+                                                            __style.set_justify_content(
                                                                 JustifyContent::SpaceBetween,
-                                                            ..Style::default()
+                                                            );
+                                                            __style
                                                         },
                                                         vec![
-                                                            Component::text(
-                                                                "Test Agent",
-                                                                Style {
-                                                                    font_size: 13_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#d0d0e0",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
-                                                            Component::text(
-                                                                "Running",
-                                                                Style {
-                                                                    font_size: 12_f32,
-                                                                    color: Color::from_hex(
-                                                                        "#fdcb6e",
-                                                                    ),
-                                                                    ..Style::default()
-                                                                },
-                                                            ),
+                                                            Component::text("Test Agent", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 13_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#d0d0e0");
+                                                                __style
+                                                            }),
+                                                            Component::text("Running", {
+                                                                let mut __style = Style::default();
+                                                                __style.font_size = 12_f32;
+                                                                __style.color =
+                                                                    Color::from_hex("#fdcb6e");
+                                                                __style
+                                                            }),
                                                         ],
                                                     ),
-                                                    Component::text(
-                                                        "47/52 tests passed",
-                                                        Style {
-                                                            font_size: 12_f32,
-                                                            color: Color::from_hex("#606080"),
-                                                            ..Style::default()
-                                                        },
-                                                    ),
+                                                    Component::text("47/52 tests passed", {
+                                                        let mut __style = Style::default();
+                                                        __style.font_size = 12_f32;
+                                                        __style.color = Color::from_hex("#606080");
+                                                        __style
+                                                    }),
                                                 ],
                                             ),
                                         ],

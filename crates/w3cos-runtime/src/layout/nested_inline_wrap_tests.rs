@@ -1,4 +1,5 @@
 use super::*;
+use w3cos_std::Style;
 
 #[test]
 fn parsed_block_only_inline_block_distinguishes_content_and_empty_baselines() {
@@ -628,13 +629,14 @@ fn full_width_empty_atomic_margin_and_alignment_boundaries() {
 fn interior_authored_endpoints_are_not_snapped_again_at_font_boundary() {
     use w3cos_std::Style;
     let text = ".Test passes if there is a green stripe on the right and ";
-    let mut style = Style {
-        display: WDisplay::Inline,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let mut style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-html-standard-font".into(),
             "1".into(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
     w3cos_std::inline_text::set_fragment_ends(&mut style, text, &[1, 56, 57]);
     let expected: f32 = crate::render_skia::measure_skia_inline_fragment_advances(
@@ -651,21 +653,20 @@ fn interior_authored_endpoints_are_not_snapped_again_at_font_boundary() {
         children.push(Component::text(" ", style.clone()));
     }
     let count = children.len();
-    children.push(Component::text(
-        "bold",
-        Style {
-            font_weight: 700,
-            ..style.clone()
-        },
-    ));
+    children.push(Component::text("bold", {
+        let mut __style = style.clone();
+        __style.font_weight = 700;
+        __style
+    }));
     let root = Component::row(
-        Style {
-            display: WDisplay::Inline,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         },
         children,
     );
@@ -683,13 +684,14 @@ fn interior_authored_endpoints_are_not_snapped_again_at_font_boundary() {
 #[cfg(all(feature = "skia", target_os = "macos"))]
 fn authored_boundary_inside_generated_word_keeps_layout_unit_endpoint() {
     use w3cos_std::Style;
-    let mut style = Style {
-        display: WDisplay::Inline,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let mut style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-html-standard-font".into(),
             "1".into(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
     let fragments = [".Test", " ", "passes"];
     let text = fragments.concat();
@@ -704,13 +706,14 @@ fn authored_boundary_inside_generated_word_keeps_layout_unit_endpoint() {
         .map(|advance| crate::text_layout::inline_layout_advance(*advance))
         .sum();
     let root = Component::row(
-        Style {
-            display: WDisplay::Inline,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         },
         fragments
             .into_iter()
@@ -731,9 +734,10 @@ fn authored_boundary_inside_generated_word_keeps_layout_unit_endpoint() {
 #[cfg(all(feature = "skia", target_os = "macos"))]
 fn resolved_bidi_words_keep_contextual_advances_in_rtl_container() {
     use w3cos_std::{Style, style::TextDirection};
-    let style = Style {
-        display: WDisplay::Inline,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
+    let style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
             (
                 w3cos_std::inline_text::SOURCE_RUN.into(),
                 "text:bidi".into(),
@@ -742,18 +746,19 @@ fn resolved_bidi_words_keep_contextual_advances_in_rtl_container() {
             ("--w3cos-internal-bidi-resolved-level".into(), "2".into()),
             ("--w3cos-internal-bidi-logical-order".into(), "0".into()),
             ("--w3cos-internal-html-standard-font".into(), "1".into()),
-        ])),
-        ..Style::default()
+        ])));
+        __style
     };
     let mut root = Component::row(
-        Style {
-            display: WDisplay::Flex,
-            direction: TextDirection::Rtl,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Flex;
+            __style.set_direction(TextDirection::Rtl);
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         },
         ["Test", " ", "passes"]
             .into_iter()
@@ -761,17 +766,17 @@ fn resolved_bidi_words_keep_contextual_advances_in_rtl_container() {
             .collect(),
     );
     let rtl = inline_fragment_shaped_advances(&root);
-    root.style.direction = TextDirection::Ltr;
+    root.style.set_direction(TextDirection::Ltr);
     let ltr = inline_fragment_shaped_advances(&root);
     assert!(ltr.iter().all(Option::is_some));
     assert_eq!(
         rtl, ltr,
         "already resolved visual words must share shaping in either container"
     );
-    root.style.direction = TextDirection::Rtl;
+    root.style.set_direction(TextDirection::Rtl);
     root.children[1]
         .style
-        .custom_properties
+        .custom_properties_mut()
         .as_mut()
         .unwrap()
         .remove("--w3cos-internal-bidi-resolved-level");
@@ -787,18 +792,19 @@ fn resolved_bidi_words_keep_contextual_advances_in_rtl_container() {
 #[cfg(all(feature = "skia", target_os = "macos"))]
 fn terminal_authored_inline_source_uses_layout_unit_endpoint() {
     use w3cos_std::Style;
-    let style = Style {
-        display: WDisplay::Inline,
-        font_size: 16.0,
-        font_weight: 700,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([
+    let style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.font_weight = 700;
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([
             (
                 w3cos_std::inline_text::SOURCE_RUN.into(),
                 "text:terminal".into(),
             ),
             ("--w3cos-internal-html-standard-font".into(), "1".into()),
-        ])),
-        ..Style::default()
+        ])));
+        __style
     };
     let fragments = ["no", " ", "red"];
     let raw: f32 = crate::render_skia::measure_skia_inline_fragment_advances(&fragments, &style)
@@ -806,13 +812,14 @@ fn terminal_authored_inline_source_uses_layout_unit_endpoint() {
         .iter()
         .sum();
     let root = Component::row(
-        Style {
-            display: WDisplay::Inline,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         },
         fragments
             .into_iter()
@@ -860,55 +867,61 @@ fn absolute_first_child_static_position_uses_inline_block_content_top() {
             },
         )
         .unwrap();
-    let text = Style {
-        display: WDisplay::Inline,
-        font_family: Some("Ahem".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        ..Style::default()
+    let text = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_family = Some("Ahem".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style
     };
     let inline = Component::row(
-        Style {
-            position: WPos::Relative,
-            border_width: 1.0,
-            ..text.clone()
+        {
+            let mut __style = text.clone();
+            __style.position = WPos::Relative;
+            __style.set_border_width(1.0);
+            __style
         },
         vec![
             Component::text("static ", text.clone()),
             Component::boxed(
-                Style {
-                    display: WDisplay::InlineBlock,
-                    width: WDim::Px(30.0),
-                    height: WDim::Px(10.0),
-                    ..text.clone()
+                {
+                    let mut __style = text.clone();
+                    __style.display = WDisplay::InlineBlock;
+                    __style.width = WDim::Px(30.0);
+                    __style.height = WDim::Px(10.0);
+                    __style
                 },
                 vec![Component::boxed(
-                    Style {
-                        display: WDisplay::Block,
-                        position: WPos::Absolute,
-                        width: WDim::Px(10.0),
-                        height: WDim::Px(10.0),
-                        ..text.clone()
+                    {
+                        let mut __style = text.clone();
+                        __style.display = WDisplay::Block;
+                        __style.position = WPos::Absolute;
+                        __style.width = WDim::Px(10.0);
+                        __style.height = WDim::Px(10.0);
+                        __style
                     },
                     vec![],
                 )],
             ),
             Component::boxed(
-                Style {
-                    display: WDisplay::InlineBlock,
-                    width: WDim::Px(30.0),
-                    height: WDim::Px(10.0),
-                    ..text.clone()
+                {
+                    let mut __style = text.clone();
+                    __style.display = WDisplay::InlineBlock;
+                    __style.width = WDim::Px(30.0);
+                    __style.height = WDim::Px(10.0);
+                    __style
                 },
                 vec![],
             ),
         ],
     );
     let root = Component::row(
-        Style {
-            display: WDisplay::Block,
-            position: WPos::Relative,
-            ..text.clone()
+        {
+            let mut __style = text.clone();
+            __style.display = WDisplay::Block;
+            __style.position = WPos::Relative;
+            __style
         },
         vec![Component::text("x ", text), inline],
     );
@@ -926,30 +939,33 @@ fn absolute_first_child_static_position_uses_inline_block_content_top() {
 fn final_inline_containing_block_reanchors_inset_descendant_after_float_projection() {
     use w3cos_std::Style;
     let root = Component::boxed(
-        Style {
-            display: WDisplay::Inline,
-            position: WPos::Relative,
-            padding: w3cos_std::style::Edges {
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.position = WPos::Relative;
+            __style.padding = w3cos_std::style::Edges {
                 left: WSpacing::Px(100.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..Style::default()
+            };
+            __style
         },
         vec![Component::boxed(
-            Style {
-                display: WDisplay::Block,
-                float: WFloat::Left,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = WDisplay::Block;
+                __style.float = WFloat::Left;
+                __style
             },
             vec![Component::boxed(
-                Style {
-                    display: WDisplay::Block,
-                    position: WPos::Absolute,
-                    left: WDim::Px(0.0),
-                    right: WDim::Px(0.0),
-                    top: WDim::Px(0.0),
-                    height: WDim::Px(100.0),
-                    ..Style::default()
+                {
+                    let mut __style = Style::default();
+                    __style.display = WDisplay::Block;
+                    __style.position = WPos::Absolute;
+                    __style.set_left(WDim::Px(0.0));
+                    __style.set_right(WDim::Px(0.0));
+                    __style.set_top(WDim::Px(0.0));
+                    __style.height = WDim::Px(100.0);
+                    __style
                 },
                 vec![],
             )],
@@ -981,19 +997,18 @@ fn table_cell_single_inline_text_excludes_collapsible_line_edges_from_max_conten
     use w3cos_std::Style;
     let cell = |content: &str, white_space| {
         Component::boxed(
-            Style {
-                display: WDisplay::TableCell,
-                white_space,
-                ..Style::default()
+            {
+                let mut __style = Style::default();
+                __style.display = WDisplay::TableCell;
+                __style.set_white_space(white_space);
+                __style
             },
-            vec![Component::text(
-                content,
-                Style {
-                    display: WDisplay::Inline,
-                    white_space,
-                    ..Style::default()
-                },
-            )],
+            vec![Component::text(content, {
+                let mut __style = Style::default();
+                __style.display = WDisplay::Inline;
+                __style.set_white_space(white_space);
+                __style
+            })],
         )
     };
     for whitespace in [WWhiteSpace::Normal, WWhiteSpace::NoWrap] {
@@ -1013,31 +1028,33 @@ fn table_cell_single_inline_text_excludes_collapsible_line_edges_from_max_conten
 #[cfg(all(feature = "skia", target_os = "macos"))]
 fn decorated_source_uses_one_layout_unit_endpoint() {
     use w3cos_std::Style;
-    let mut link = Style {
-        display: WDisplay::Inline,
-        font_family: Some("sans-serif".into()),
-        font_size: 16.0,
-        text_decoration: w3cos_std::style::TextDecoration::Underline,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let mut link = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_family = Some("sans-serif".into());
+        __style.font_size = 16.0;
+        __style.set_text_decoration(w3cos_std::style::TextDecoration::Underline);
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             w3cos_std::inline_text::SOURCE_RUN.into(),
             "text:link".into(),
-        )])),
-        ..Style::default()
+        )])));
+        __style
     };
     let mut suffix = link.clone();
-    suffix.text_decoration = w3cos_std::style::TextDecoration::None;
-    suffix.custom_properties.as_mut().unwrap().insert(
+    suffix.set_text_decoration(w3cos_std::style::TextDecoration::None);
+    suffix.custom_properties_mut().as_mut().unwrap().insert(
         w3cos_std::inline_text::SOURCE_RUN.into(),
         "text:suffix".into(),
     );
     let root = Component::row(
-        Style {
-            display: WDisplay::Inline,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Style::default()
+            )])));
+            __style
         },
         vec![
             Component::text("White", link.clone()),
@@ -1051,7 +1068,7 @@ fn decorated_source_uses_one_layout_unit_endpoint() {
         widths[..3].iter().all(Option::is_some),
         "paint decoration must not force independently rounded word widths: {widths:?}"
     );
-    link.text_decoration = w3cos_std::style::TextDecoration::None;
+    link.set_text_decoration(w3cos_std::style::TextDecoration::None);
     let raw =
         crate::render_skia::measure_skia_inline_fragment_advances(&["White", " ", "Space"], &link)
             .unwrap();
@@ -1065,21 +1082,23 @@ fn decorated_source_uses_one_layout_unit_endpoint() {
 #[test]
 fn empty_decorated_inline_exports_its_font_box_baseline() {
     use w3cos_std::Style;
-    let inline = Style {
-        display: WDisplay::Inline,
-        font_size: 50.0,
-        border_top_width: Some(1.0),
-        border_bottom_width: Some(1.0),
-        padding: w3cos_std::style::Edges {
+    let inline = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 50.0;
+        __style.set_border_top_width(Some(1.0));
+        __style.set_border_bottom_width(Some(1.0));
+        __style.padding = w3cos_std::style::Edges {
             left: WSpacing::Em(1.0),
             ..w3cos_std::style::Edges::ZERO
-        },
-        ..Style::default()
+        };
+        __style
     };
     let root = Component::row(
-        Style {
-            display: WDisplay::InlineBlock,
-            ..inline.clone()
+        {
+            let mut __style = inline.clone();
+            __style.display = WDisplay::InlineBlock;
+            __style
         },
         vec![Component::row(inline.clone(), vec![])],
     );
@@ -1112,9 +1131,10 @@ fn empty_decorated_inline_exports_its_font_box_baseline() {
         "empty inline decoration creates a line, not a bottom-edge atomic baseline"
     );
     let empty = Component::row(
-        Style {
-            display: WDisplay::Inline,
-            ..Style::default()
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style
         },
         vec![],
     );
@@ -1143,41 +1163,43 @@ fn empty_decorated_inline_exports_its_font_box_baseline() {
 #[test]
 fn content_atomic_line_does_not_add_bottom_edge_descent() {
     use w3cos_std::Style;
-    let parent = Style {
-        display: WDisplay::Block,
-        font_size: 16.0,
-        line_height: 1.375,
-        ..Style::default()
+    let parent = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style
     };
     for display in [WDisplay::InlineBlock, WDisplay::InlineTable] {
-        let atomic = Style {
-            display,
-            margin: w3cos_std::style::Edges {
+        let atomic = {
+            let mut __style = parent.clone();
+            __style.display = display;
+            __style.margin = w3cos_std::style::Edges {
                 top: WSpacing::Px(3.0),
                 bottom: WSpacing::Px(3.0),
                 ..w3cos_std::style::Edges::ZERO
-            },
-            ..parent.clone()
+            };
+            __style
         };
-        let text = Component::text(
-            "abcde",
-            Style {
-                display: WDisplay::Inline,
-                ..parent.clone()
-            },
-        );
+        let text = Component::text("abcde", {
+            let mut __style = parent.clone();
+            __style.display = WDisplay::Inline;
+            __style
+        });
         let child = if display == WDisplay::InlineTable {
             Component::row(
                 atomic,
                 vec![Component::row(
-                    Style {
-                        display: WDisplay::TableRow,
-                        ..parent.clone()
+                    {
+                        let mut __style = parent.clone();
+                        __style.display = WDisplay::TableRow;
+                        __style
                     },
                     vec![Component::row(
-                        Style {
-                            display: WDisplay::TableCell,
-                            ..parent.clone()
+                        {
+                            let mut __style = parent.clone();
+                            __style.display = WDisplay::TableCell;
+                            __style
                         },
                         vec![text],
                     )],
@@ -1218,37 +1240,43 @@ fn nested_columns_fragment_float_child_margin_into_outer_continuation() {
     // Canonical Chrome fragments in V3942: outer height22; the child's16px
     // margin consumes the tail of the inner second column. Its complete22px
     // line continues in the first inner column of the next outer fragment.
-    let block = Style {
-        display: WDisplay::Block,
-        font_size: 16.0,
-        line_height: 1.375,
-        line_height_is_normal: true,
-        ..Style::default()
+    let block = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style.set_line_height_is_normal(true);
+        __style
     };
-    let outer = Style {
-        width: WDim::Px(300.0),
-        column_count: Some(2),
-        column_gap: Some(16.0),
-        ..block.clone()
+    let outer = {
+        let mut __style = block.clone();
+        __style.width = WDim::Px(300.0);
+        __style.set_column_count(Some(2));
+        __style.set_column_gap(Some(16.0));
+        __style
     };
-    let inner = Style {
-        width: WDim::Auto,
-        ..outer.clone()
+    let inner = {
+        let mut __style = outer.clone();
+        __style.width = WDim::Auto;
+        __style
     };
-    let text = Style {
-        display: WDisplay::Inline,
-        ..block.clone()
+    let text = {
+        let mut __style = block.clone();
+        __style.display = WDisplay::Inline;
+        __style
     };
-    let float = Style {
-        float: WFloat::Left,
-        ..block.clone()
+    let float = {
+        let mut __style = block.clone();
+        __style.float = WFloat::Left;
+        __style
     };
-    let child = Style {
-        margin: w3cos_std::style::Edges {
+    let child = {
+        let mut __style = block.clone();
+        __style.margin = w3cos_std::style::Edges {
             top: WSpacing::Em(1.0),
             ..w3cos_std::style::Edges::ZERO
-        },
-        ..block.clone()
+        };
+        __style
     };
     let nodes = vec![
         (&outer, None),
@@ -1293,9 +1321,10 @@ fn nested_columns_fragment_float_child_margin_into_outer_continuation() {
             } else {
                 ComponentKind::Column
             },
-            style: (*style).clone(),
+            style: (*style).clone().into(),
             parent: *parent,
             sticky_counter_signal: None,
+            source_run: None,
         })
         .collect();
     let layouts: Vec<_> = rects
@@ -1366,31 +1395,35 @@ fn nested_columns_fragment_float_child_margin_into_outer_continuation() {
 #[test]
 fn floated_bfc_retains_first_child_top_margin_inside_its_border_box() {
     use w3cos_std::Style;
-    let base = Style {
-        display: WDisplay::Block,
-        font_size: 16.0,
-        ..Style::default()
+    let base = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.font_size = 16.0;
+        __style
     };
     let root = Component::column(
-        Style {
-            display: WDisplay::FlowRoot,
-            width: WDim::Px(200.0),
-            ..base.clone()
+        {
+            let mut __style = base.clone();
+            __style.display = WDisplay::FlowRoot;
+            __style.width = WDim::Px(200.0);
+            __style
         },
         vec![Component::column(
-            Style {
-                float: WFloat::Left,
-                width: WDim::Px(40.0),
-                ..base.clone()
+            {
+                let mut __style = base.clone();
+                __style.float = WFloat::Left;
+                __style.width = WDim::Px(40.0);
+                __style
             },
             vec![Component::column(
-                Style {
-                    height: WDim::Px(22.0),
-                    margin: w3cos_std::style::Edges {
+                {
+                    let mut __style = base;
+                    __style.height = WDim::Px(22.0);
+                    __style.margin = w3cos_std::style::Edges {
                         top: WSpacing::Em(1.0),
                         ..w3cos_std::style::Edges::ZERO
-                    },
-                    ..base
+                    };
+                    __style
                 },
                 vec![],
             )],
@@ -1421,38 +1454,39 @@ fn floated_bfc_retains_first_child_top_margin_inside_its_border_box() {
 #[test]
 fn auto_column_height_reflows_following_block_and_ancestors() {
     use w3cos_std::Style;
-    let base = Style {
-        display: WDisplay::Block,
-        width: WDim::Px(300.0),
-        font_family: Some("Times".into()),
-        font_size: 16.0,
-        line_height: 1.375,
-        line_height_is_normal: true,
-        ..Style::default()
+    let base = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.width = WDim::Px(300.0);
+        __style.font_family = Some("Times".into());
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style.set_line_height_is_normal(true);
+        __style
     };
     let owner = Component::column(
-        Style {
-            column_count: Some(2),
-            column_gap: Some(16.0),
-            ..base.clone()
+        {
+            let mut __style = base.clone();
+            __style.set_column_count(Some(2));
+            __style.set_column_gap(Some(16.0));
+            __style
         },
         ["A", "B", "C"]
             .into_iter()
             .map(|content| {
                 Component::column(
-                    Style {
-                        height: WDim::Px(22.0),
-                        width: WDim::Auto,
-                        ..base.clone()
+                    {
+                        let mut __style = base.clone();
+                        __style.height = WDim::Px(22.0);
+                        __style.width = WDim::Auto;
+                        __style
                     },
-                    vec![Component::text(
-                        content,
-                        Style {
-                            display: WDisplay::Inline,
-                            width: WDim::Auto,
-                            ..base.clone()
-                        },
-                    )],
+                    vec![Component::text(content, {
+                        let mut __style = base.clone();
+                        __style.display = WDisplay::Inline;
+                        __style.width = WDim::Auto;
+                        __style
+                    })],
                 )
             })
             .collect(),
@@ -1462,9 +1496,10 @@ fn auto_column_height_reflows_following_block_and_ancestors() {
         vec![
             owner,
             Component::column(
-                Style {
-                    height: WDim::Px(10.0),
-                    ..base
+                {
+                    let mut __style = base;
+                    __style.height = WDim::Px(10.0);
+                    __style
                 },
                 vec![],
             ),
@@ -1473,7 +1508,7 @@ fn auto_column_height_reflows_following_block_and_ancestors() {
     let flat = pre_flatten(&root);
     let owner = flat
         .iter()
-        .position(|node| node.style.column_count == Some(2))
+        .position(|node| node.style.column_count() == Some(2))
         .unwrap();
     let following = flat
         .iter()
@@ -1509,26 +1544,29 @@ fn auto_column_height_reflows_following_block_and_ancestors() {
 fn auto_column_artifact_uses_real_breaks_not_uniform_height_division() {
     use crate::paint_artifact::{PaintArtifact, PaintNode};
     use w3cos_std::Style;
-    let owner = Style {
-        display: WDisplay::Block,
-        column_count: Some(2),
-        font_size: 16.0,
-        ..Style::default()
+    let owner = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.set_column_count(Some(2));
+        __style.font_size = 16.0;
+        __style
     };
-    let text = Style {
-        display: WDisplay::Inline,
-        font_size: 16.0,
-        line_height: 1.375,
-        line_height_is_normal: true,
-        ..Style::default()
+    let text = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style.set_line_height_is_normal(true);
+        __style
     };
     for (lines, gap, height) in [(3, 0.0, 44.0), (2, 16.0, 30.0)] {
         let extent = lines as f32 * 22.0 + (lines - 1) as f32 * gap;
         let mut nodes = vec![PaintNode {
             kind: ComponentKind::Column,
-            style: owner.clone(),
+            style: owner.clone().into(),
             parent: None,
             sticky_counter_signal: None,
+            source_run: None,
         }];
         let mut layouts = vec![(
             LayoutRect {
@@ -1544,9 +1582,10 @@ fn auto_column_artifact_uses_real_breaks_not_uniform_height_division() {
                 kind: ComponentKind::Text {
                     content: "X".into(),
                 },
-                style: text.clone(),
+                style: text.clone().into(),
                 parent: Some(0),
                 sticky_counter_signal: None,
+                source_run: None,
             });
             layouts.push((
                 LayoutRect {
@@ -1589,31 +1628,36 @@ fn auto_column_artifact_uses_real_breaks_not_uniform_height_division() {
 #[test]
 fn auto_column_balance_propagates_nested_height_and_keeps_text_lines_whole() {
     use w3cos_std::Style;
-    let outer = Style {
-        display: WDisplay::Block,
-        width: WDim::Px(300.0),
-        column_count: Some(2),
-        font_size: 16.0,
-        ..Style::default()
+    let outer = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.width = WDim::Px(300.0);
+        __style.set_column_count(Some(2));
+        __style.font_size = 16.0;
+        __style
     };
-    let inner = Style {
-        width: WDim::Auto,
-        ..outer.clone()
+    let inner = {
+        let mut __style = outer.clone();
+        __style.width = WDim::Auto;
+        __style
     };
-    let block = Style {
-        display: WDisplay::Block,
-        ..Style::default()
+    let block = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style
     };
-    let text = Style {
-        display: WDisplay::Inline,
-        font_size: 16.0,
-        line_height: 1.375,
-        line_height_is_normal: true,
-        ..Style::default()
+    let text = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style.set_line_height_is_normal(true);
+        __style
     };
-    let float = Style {
-        float: WFloat::Left,
-        ..block.clone()
+    let float = {
+        let mut __style = block.clone();
+        __style.float = WFloat::Left;
+        __style
     };
     let nodes = vec![
         (&outer, None),
@@ -1660,22 +1704,25 @@ fn auto_column_balance_propagates_nested_height_and_keeps_text_lines_whole() {
 #[test]
 fn auto_column_balance_respects_line_breaks_after_the_continuous_lower_bound() {
     use w3cos_std::Style;
-    let owner = Style {
-        display: WDisplay::Block,
-        column_count: Some(2),
-        font_size: 16.0,
-        ..Style::default()
+    let owner = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style.set_column_count(Some(2));
+        __style.font_size = 16.0;
+        __style
     };
-    let block = Style {
-        display: WDisplay::Block,
-        ..Style::default()
+    let block = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Block;
+        __style
     };
-    let text = Style {
-        display: WDisplay::Inline,
-        font_size: 16.0,
-        line_height: 1.375,
-        line_height_is_normal: true,
-        ..Style::default()
+    let text = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.line_height = 1.375;
+        __style.set_line_height_is_normal(true);
+        __style
     };
     for (lines, gap, expected) in [
         (2, 0.0, 22.0),
@@ -1790,7 +1837,7 @@ fn nonfitting_bfc_margin_separates_at_the_adjoining_float_band() {
         .unwrap();
         parser.write(&source).unwrap();
         parser.finish().unwrap();
-        let root = crate::dom::to_component_tree();
+        let root = crate::dom::to_word_box_tree();
         let flat = pre_flatten(&root);
         let owner = flat
             .iter()
@@ -1864,10 +1911,11 @@ fn character_unit_uses_font_zero_not_shaped_fixed_point_advance() {
         )
         .unwrap();
     install_font_unit_provider();
-    let controlled = w3cos_std::Style {
-        font_family: Some("W3cosChTinos".into()),
-        font_size: 16.0,
-        ..w3cos_std::Style::default()
+    let controlled = {
+        let mut __style = w3cos_std::Style::default();
+        __style.font_family = Some("W3cosChTinos".into());
+        __style.font_size = 16.0;
+        __style
     };
     assert_eq!(
         controlled.ch_advance(),
@@ -1883,30 +1931,29 @@ fn character_unit_uses_font_zero_not_shaped_fixed_point_advance() {
 
 #[test]
 fn pure_image_soft_lines_keep_containing_font_descent() {
-    let style = w3cos_std::Style {
-        display: WDisplay::Flex,
-        flex_wrap: WWrap::Wrap,
-        width: WDim::Px(130.0),
-        font_family: Some("Arial".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let style = {
+        let mut __style = w3cos_std::Style::default();
+        __style.display = WDisplay::Flex;
+        __style.set_flex_wrap(WWrap::Wrap);
+        __style.width = WDim::Px(130.0);
+        __style.font_family = Some("Arial".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-inline-formatting-context".into(),
             "1".into(),
-        )])),
-        ..w3cos_std::Style::default()
+        )])));
+        __style
     };
     let image = || {
-        Component::image(
-            "white.png",
-            w3cos_std::Style {
-                display: WDisplay::InlineBlock,
-                width: WDim::Px(130.0),
-                height: WDim::Px(20.0),
-                ..style.clone()
-            },
-        )
+        Component::image("white.png", {
+            let mut __style = style.clone();
+            __style.display = WDisplay::InlineBlock;
+            __style.width = WDim::Px(130.0);
+            __style.height = WDim::Px(20.0);
+            __style
+        })
     };
     let root = Component::row(style.clone(), vec![image(), image()]);
     let flat = pre_flatten(&root);
@@ -1928,47 +1975,44 @@ fn pure_image_soft_lines_keep_containing_font_descent() {
 
 #[test]
 fn horizontal_decorated_collapsible_separator_stays_on_completed_line() {
-    let style = w3cos_std::Style {
-        display: WDisplay::Flex,
-        flex_wrap: WWrap::Wrap,
-        width: WDim::Px(130.0),
-        font_family: Some("Arial".into()),
-        font_size: 20.0,
-        line_height: 1.0,
-        line_height_is_normal: false,
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let style = {
+        let mut __style = w3cos_std::Style::default();
+        __style.display = WDisplay::Flex;
+        __style.set_flex_wrap(WWrap::Wrap);
+        __style.width = WDim::Px(130.0);
+        __style.font_family = Some("Arial".into());
+        __style.font_size = 20.0;
+        __style.line_height = 1.0;
+        __style.set_line_height_is_normal(false);
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             "--w3cos-internal-inline-formatting-context".into(),
             "1".into(),
-        )])),
-        ..w3cos_std::Style::default()
+        )])));
+        __style
     };
     let image = || {
-        Component::image(
-            "white.png",
-            w3cos_std::Style {
-                display: WDisplay::InlineBlock,
-                width: WDim::Px(130.0),
-                height: WDim::Px(20.0),
-                ..style.clone()
-            },
-        )
+        Component::image("white.png", {
+            let mut __style = style.clone();
+            __style.display = WDisplay::InlineBlock;
+            __style.width = WDim::Px(130.0);
+            __style.height = WDim::Px(20.0);
+            __style
+        })
     };
-    let separator = Component::text(
-        " ",
-        w3cos_std::Style {
-            display: WDisplay::Inline,
-            padding: w3cos_std::style::Edges {
-                top: WSpacing::Px(20.0),
-                bottom: WSpacing::Px(20.0),
-                left: WSpacing::Px(1.0),
-                right: WSpacing::Px(1.0),
-            },
-            border_width: 10.0,
-            border_left_width: Some(0.0),
-            border_right_width: Some(0.0),
-            ..style.clone()
-        },
-    );
+    let separator = Component::text(" ", {
+        let mut __style = style.clone();
+        __style.display = WDisplay::Inline;
+        __style.padding = w3cos_std::style::Edges {
+            top: WSpacing::Px(20.0),
+            bottom: WSpacing::Px(20.0),
+            left: WSpacing::Px(1.0),
+            right: WSpacing::Px(1.0),
+        };
+        __style.set_border_width(10.0);
+        __style.set_border_left_width(Some(0.0));
+        __style.set_border_right_width(Some(0.0));
+        __style
+    });
     let root = Component::row(style.clone(), vec![image(), separator, image()]);
     let flat = pre_flatten(&root);
     for layouts in [
@@ -2230,26 +2274,28 @@ fn first_letter_font_boundary_uses_the_completed_layout_advance() {
 
 #[test]
 fn generated_border_words_use_shared_layout_advances() {
-    let text_style = w3cos_std::Style {
-        display: WDisplay::Inline,
-        font_size: 16.0,
-        font_family: Some("sans-serif".into()),
-        border_top_width: Some(3.0),
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let text_style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.font_family = Some("sans-serif".into());
+        __style.set_border_top_width(Some(3.0));
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             w3cos_std::inline_text::SOURCE_RUN.into(),
             "text:1".into(),
-        )])),
-        ..Default::default()
+        )])));
+        __style
     };
     let words = ["Filler", " ", "Text", " ", "Filler", " ", "Text"];
     let root = Component::row(
-        w3cos_std::Style {
-            display: WDisplay::Flex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Flex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Default::default()
+            )])));
+            __style
         },
         words
             .iter()
@@ -2268,15 +2314,13 @@ fn generated_border_words_use_shared_layout_advances() {
         );
     }
     let mut followed = root.clone();
-    followed.children.push(Component::text(
-        " ",
-        w3cos_std::Style {
-            display: WDisplay::Inline,
-            font_size: 16.0,
-            font_family: Some("sans-serif".into()),
-            ..Default::default()
-        },
-    ));
+    followed.children.push(Component::text(" ", {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.font_family = Some("sans-serif".into());
+        __style
+    }));
     let completed = inline_fragment_shaped_advances_for_width(&followed, Some(800.0));
     let advance: f32 = completed[..words.len()]
         .iter()
@@ -2292,32 +2336,34 @@ fn generated_border_words_use_shared_layout_advances() {
 #[test]
 fn generated_border_box_words_keep_horizontal_edges_in_used_width() {
     let words = ["Filler", " ", "Text"];
-    let text_style = w3cos_std::Style {
-        display: WDisplay::Inline,
-        font_size: 16.0,
-        font_family: Some("sans-serif".into()),
-        box_sizing: WBoxSizing::BorderBox,
-        border_top_width: Some(3.0),
-        custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+    let text_style = {
+        let mut __style = Style::default();
+        __style.display = WDisplay::Inline;
+        __style.font_size = 16.0;
+        __style.font_family = Some("sans-serif".into());
+        __style.set_box_sizing(WBoxSizing::BorderBox);
+        __style.set_border_top_width(Some(3.0));
+        __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
             w3cos_std::inline_text::SOURCE_RUN.into(),
             "text:1".into(),
-        )])),
-        ..Default::default()
+        )])));
+        __style
     };
     let mut children = words
         .iter()
         .map(|word| Component::text(*word, text_style.clone()))
         .collect::<Vec<_>>();
-    children[0].style.border_left_width = Some(3.0);
-    children[2].style.border_right_width = Some(5.0);
+    children[0].style.set_border_left_width(Some(3.0));
+    children[2].style.set_border_right_width(Some(5.0));
     let root = Component::row(
-        w3cos_std::Style {
-            display: WDisplay::Flex,
-            custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
+        {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Flex;
+            __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter([(
                 "--w3cos-internal-inline-formatting-context".into(),
                 "1".into(),
-            )])),
-            ..Default::default()
+            )])));
+            __style
         },
         children,
     );
@@ -2344,24 +2390,28 @@ fn nested_normal_inline_text_wraps_without_making_nowrap_shrink() {
         (WWhiteSpace::Pre, sentence, false),
         (WWhiteSpace::Normal, word, false),
     ] {
-        let text_style = w3cos_std::style::Style {
-            display: WDisplay::Inline,
-            font_size: 16.0,
-            font_family: Some("sans-serif".into()),
-            white_space,
-            ..Default::default()
+        let text_style = {
+            let mut __style = Style::default();
+            __style.display = WDisplay::Inline;
+            __style.font_size = 16.0;
+            __style.font_family = Some("sans-serif".into());
+            __style.set_white_space(white_space);
+            __style
         };
         let text = Component::text(content, text_style.clone());
         let root = Component::row(
-            w3cos_std::style::Style {
-                display: WDisplay::Flex,
-                width: WDim::Px(300.0),
-                flex_wrap: WWrap::Wrap,
-                custom_properties: Some(w3cos_std::style::CustomProperties::from_iter([(
-                    "--w3cos-internal-inline-formatting-context".into(),
-                    "1".into(),
-                )])),
-                ..text_style.clone()
+            {
+                let mut __style = text_style.clone();
+                __style.display = WDisplay::Flex;
+                __style.width = WDim::Px(300.0);
+                __style.set_flex_wrap(WWrap::Wrap);
+                __style.set_custom_properties(Some(w3cos_std::style::CustomProperties::from_iter(
+                    [(
+                        "--w3cos-internal-inline-formatting-context".into(),
+                        "1".into(),
+                    )],
+                )));
+                __style
             },
             vec![Component::row(text_style, vec![text])],
         );

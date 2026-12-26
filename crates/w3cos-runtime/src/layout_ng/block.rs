@@ -78,8 +78,12 @@ pub(super) fn used_height(style: &Style, space: &ConstraintSpace) -> Dimension {
     style.height
 }
 
+// Inlined so that the key's bloom bit folds to a constant at the (constant
+// key) call sites and the call itself disappears; `get` repeats the same
+// `may_contain` check, so testing it here as well only duplicated it.
+#[inline(always)]
 pub(super) fn marker<'a>(style: &'a Style, key: &str) -> Option<&'a str> {
-    style.custom_properties.as_ref().and_then(|p| p.get(key))
+    style.custom_properties().as_ref().and_then(|p| p.get(key))
 }
 
 /// An HTML `<button>` (the DOM marks it; a collapsed `<select>` lowers to
@@ -118,7 +122,12 @@ pub(super) fn contain_intrinsic_size(style: &Style) -> (f32, f32) {
 }
 
 pub(super) fn is_value_carrier_marker(key: &str) -> bool {
-    let name = key.trim_start_matches("--w3cos-internal-");
+    // (`strip_prefix` compares bytes; `trim_start_matches` with a string
+    // pattern builds a substring searcher per call.)
+    let mut name = key;
+    while let Some(rest) = name.strip_prefix("--w3cos-internal-") {
+        name = rest;
+    }
     // `last baseline` alignment: grid reads it, the typed fields keep the
     // fallback value every other layout mode already used.
     name.starts_with("last-baseline-")
@@ -136,6 +145,8 @@ pub(super) fn is_value_carrier_marker(key: &str) -> bool {
             | "background-inherit"
             | "text-source-run"
             | "text-fragment-ends"
+            // TEXT_OBJECTS: inline layout expands the leaf into word items.
+            | "virtual-words"
             // CSSOM client-rect ownership of dissolved inlines (#325): read
             // only by getClientRects, not by layout or paint.
             | "cssom-owner-ranges"
@@ -174,6 +185,16 @@ pub(super) fn is_value_carrier_marker(key: &str) -> bool {
             // reads them; unsupported values gate as `text:align-last`.
             | "text-align-last"
             | "text-justify"
+            // An outside `::marker` is lowered to an absolutely positioned
+            // box of its list item; list_marker::project places it after
+            // layout (Blink LayoutNGOutsideListMarker: positioned against
+            // the item's first line), on NG as on legacy.
+            | "list-item"
+            | "outside-list-marker"
+            // Paint-only: groups the fragments of one inline background
+            // (`<code>` / `::first-line`) so paint draws the fill before
+            // the glyphs. Layout does not read it.
+            | "inline-background-group"
             // `text-box-trim` / `text-box-edge`: IFC line boxes trim
             // half-leading at the first/last formatted line (CSS Inline 3).
             | "text-box-trim"
@@ -321,10 +342,10 @@ fn unsupported_box_style(style: &Style, allowed: &[&str], atomic: bool) -> Optio
     if ![
         style.width,
         style.height,
-        style.min_width,
-        style.min_height,
-        style.max_width,
-        style.max_height,
+        style.min_width(),
+        style.min_height(),
+        style.max_width(),
+        style.max_height(),
     ]
     .into_iter()
     .all(supported_dimension)
@@ -359,7 +380,7 @@ fn unsupported_box_style(style: &Style, allowed: &[&str], atomic: bool) -> Optio
 /// plaintext change the order or base direction of its inline content.
 pub(super) fn block_unicode_bidi_ok(style: &Style) -> bool {
     matches!(
-        style.unicode_bidi,
+        style.unicode_bidi(),
         UnicodeBidi::Normal | UnicodeBidi::Embed | UnicodeBidi::Isolate
     )
 }
@@ -368,21 +389,39 @@ pub(super) fn block_unicode_bidi_ok(style: &Style) -> bool {
 /// carriers and the markers the current stage interprets (`allowed`).
 /// The DOM's mark on a fieldset's first legend child (HTML §15.3.13).
 fn is_rendered_legend(style: &Style) -> bool {
-    style
-        .custom_properties
-        .as_ref()
-        .is_some_and(|props| props.contains_key("--w3cos-internal-rendered-legend"))
+    style.custom_properties().as_ref().is_some_and(|props| {
+        props.may_contain("--w3cos-internal-rendered-legend")
+            && props.contains_key("--w3cos-internal-rendered-legend")
+    })
 }
 
 pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'static str> {
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| {
-            props.keys().any(|key| {
-                key.starts_with("--w3cos-internal")
+            // The candidate keys depend only on the map, so they are
+            // collected once per map (marker_scan) instead of rescanning
+            // every key of a shared map for every box and pass.
+            if let Some(hit) = super::marker_scan::unsupported_marker_hit(
+                props,
+                allowed,
+                unsupported_marker_candidate,
+            ) {
+                return hit;
+            }
+            props
+                .keys()
+                .any(|key| unsupported_marker_candidate(key) && !allowed.contains(&key))
+        })
+        .then_some("internal-marker")
+}
+
+/// A `--w3cos-internal*` key that `unsupported_marker` rejects unless the
+/// stage allows it.
+fn unsupported_marker_candidate(key: &str) -> bool {
+    key.starts_with("--w3cos-internal")
                     && !is_value_carrier_marker(key)
-                    && !allowed.contains(&key)
                     // Intrinsic width keywords: in-flow blocks resolve
                     // them (keyword_inline_size), flex containers through
                     // apply_width_keywords.
@@ -401,9 +440,6 @@ pub(super) fn unsupported_marker(style: &Style, allowed: &[&str]) -> Option<&'st
                     && key != MAX_WIDTH_KEYWORD
                     && key != MIN_HEIGHT_KEYWORD
                     && key != MAX_HEIGHT_KEYWORD
-            })
-        })
-        .then_some("internal-marker")
 }
 
 /// `vertical-align` applies to inline-level boxes and table cells only
@@ -420,10 +456,11 @@ pub(super) const FLOAT_GROUP_MARKERS: [&str; 2] = [
 ];
 
 pub(super) fn is_float_group(style: &Style) -> bool {
-    style
-        .custom_properties
-        .as_ref()
-        .is_some_and(|props| FLOAT_GROUP_MARKERS.iter().any(|m| props.contains_key(*m)))
+    style.custom_properties().as_ref().is_some_and(|props| {
+        FLOAT_GROUP_MARKERS
+            .iter()
+            .any(|m| props.may_contain(m) && props.contains_key(*m))
+    })
 }
 
 fn float_group_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> {
@@ -696,7 +733,7 @@ fn layout_float(
             style,
             space,
             edges,
-            match style.box_sizing {
+            match style.box_sizing() {
                 BoxSizing::BorderBox => (w - edges).max(0.0),
                 BoxSizing::ContentBox => w,
             },
@@ -752,6 +789,16 @@ fn position_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> 
         }
         Position::Relative => None,
         Position::Absolute | Position::Fixed if inline_level_oof(flat, index) => {
+            // Outside `::marker` boxes (`<ol>` decimal / string) are
+            // inline-level abspos, but they are not IFC items: the IFC
+            // skips them and the block records them as OOF candidates.
+            // `list_marker::project` places them on the first line.
+            if inline::is_inline_outside_list_marker(flat, index) {
+                if style.position == Position::Fixed {
+                    return oof::fixed_reason(flat, index);
+                }
+                return None;
+            }
             // Blockified (CSS2 9.7) and laid out like a block box; its
             // static position is still inline-level (`inline_static_offset`).
             // In an IFC it would be an OOF inline item: legacy.
@@ -843,7 +890,7 @@ fn inline_static_offset(
     } else {
         start + line
     };
-    offset += match container.text_indent {
+    offset += match container.text_indent() {
         Dimension::Px(v) => v,
         Dimension::Percent(p) => p / 100.0 * available,
         _ => return None,
@@ -911,7 +958,7 @@ fn replaced_grid_item_reason(
     {
         return Some(prefix);
     }
-    if [style.width, style.min_width, style.max_width]
+    if [style.width, style.min_width(), style.max_width()]
         .iter()
         .any(|dim| matches!(dim, Dimension::Percent(_)))
     {
@@ -1172,10 +1219,10 @@ fn button_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str
     if [
         style.width,
         style.height,
-        style.min_width,
-        style.max_width,
-        style.min_height,
-        style.max_height,
+        style.min_width(),
+        style.max_width(),
+        style.min_height(),
+        style.max_height(),
     ]
     .into_iter()
     .any(percent)
@@ -1264,7 +1311,7 @@ fn image_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str>
         // through the item's ratio by `flex::layout`.
         if parent.is_some_and(|parent| {
             is_author_grid(parent)
-                && [style.width, style.min_width, style.max_width]
+                && [style.width, style.min_width(), style.max_width()]
                     .iter()
                     .any(|dim| matches!(dim, Dimension::Percent(_)))
         }) {
@@ -1275,7 +1322,7 @@ fn image_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str>
     // A border-box image is sized through its content box
     // (`replaced_content_size`). A CSS `aspect-ratio` relates the
     // border boxes then, which stays on legacy.
-    if style.box_sizing == BoxSizing::BorderBox
+    if style.box_sizing() == BoxSizing::BorderBox
         && marker(style, "--w3cos-internal-aspect-ratio").is_some()
     {
         return Some("image:border-box-ratio");
@@ -1354,7 +1401,7 @@ fn image_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str>
 fn canvas_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> {
     let info = &flat[index];
     let style = info.style;
-    if style.box_sizing == BoxSizing::BorderBox || size_contained(style) {
+    if style.box_sizing() == BoxSizing::BorderBox || size_contained(style) {
         return Some("canvas:border-box-or-contain");
     }
     if style.float != Float::None || style.position == Position::Sticky {
@@ -1459,7 +1506,7 @@ fn text_field_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static
         }
         // A textarea's rows take any used line height; a text field's
         // inner editor centering is only checked for `normal`.
-        if !style.line_height_is_normal {
+        if !style.line_height_is_normal() {
             return Some("text-input:line-height");
         }
     }
@@ -1467,10 +1514,10 @@ fn text_field_box_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static
     if [
         style.width,
         style.height,
-        style.min_width,
-        style.max_width,
-        style.min_height,
-        style.max_height,
+        style.min_width(),
+        style.max_width(),
+        style.min_height(),
+        style.max_height(),
     ]
     .into_iter()
     .any(percent)
@@ -1571,7 +1618,7 @@ fn is_textarea(style: &Style) -> bool {
 /// The height of one textarea row: the used `line-height`, or the
 /// primary font's line spacing for `normal`.
 fn textarea_line_height(style: &Style) -> f32 {
-    if style.line_height_is_normal {
+    if style.line_height_is_normal() {
         #[cfg(feature = "skia")]
         return crate::render_skia::html_text_input_content_size(style, 1).1;
         #[cfg(not(feature = "skia"))]
@@ -1599,7 +1646,7 @@ fn textarea_intrinsic(style: &Style) -> Option<(f32, f32)> {
     let cols = count(w3cos_dom::user_agent::TEXTAREA_COLS_PROPERTY)?;
     let rows = count(w3cos_dom::user_agent::TEXTAREA_ROWS_PROPERTY)?;
     let line =
-        (!style.line_height_is_normal).then(|| crate::layout::inline_style_line_height(style));
+        (!style.line_height_is_normal()).then(|| crate::layout::inline_style_line_height(style));
     let (width, height) = crate::render_skia::html_textarea_content_size(style, cols, rows, line);
     let vertical = !matches!(style.resolved_overflow_y(), Overflow::Hidden);
     let horizontal = matches!(style.resolved_overflow_x(), Overflow::Scroll);
@@ -1621,7 +1668,7 @@ fn text_field_content_size(style: &Style, space: &ConstraintSpace) -> Option<(f3
     let edges_w = bl + br + pad(style.padding.left) + pad(style.padding.right);
     let edges_h = bt + bb + pad(style.padding.top) + pad(style.padding.bottom);
     let axis = |dim: Dimension, edges: f32| {
-        resolve_dim(dim, None, style, space).map(|v| match style.box_sizing {
+        resolve_dim(dim, None, style, space).map(|v| match style.box_sizing() {
             BoxSizing::BorderBox => (v - edges).max(0.0),
             BoxSizing::ContentBox => v,
         })
@@ -1639,15 +1686,15 @@ fn text_field_content_size(style: &Style, space: &ConstraintSpace) -> Option<(f3
     Some((
         used(
             style.width,
-            style.min_width,
-            style.max_width,
+            style.min_width(),
+            style.max_width(),
             natural_w,
             edges_w,
         ),
         used(
             style.height,
-            style.min_height,
-            style.max_height,
+            style.min_height(),
+            style.max_height(),
             natural_h,
             edges_h,
         ),
@@ -1691,16 +1738,16 @@ fn replaced_attr_content_size(
     space: &ConstraintSpace,
     used_size: fn(f32, f32, &Style) -> (f32, f32),
 ) -> Option<(f32, f32)> {
-    if style.box_sizing == BoxSizing::BorderBox {
+    if style.box_sizing() == BoxSizing::BorderBox {
         return super::bail("canvas:size");
     }
     let unresolved = |dim: Dimension| matches!(dim, Dimension::Ch(_));
     if unresolved(style.width)
         || unresolved(style.height)
-        || unresolved(style.min_width)
-        || unresolved(style.max_width)
-        || unresolved(style.min_height)
-        || unresolved(style.max_height)
+        || unresolved(style.min_width())
+        || unresolved(style.max_width())
+        || unresolved(style.min_height())
+        || unresolved(style.max_height())
     {
         return super::bail("canvas:size");
     }
@@ -1722,10 +1769,10 @@ fn replaced_attr_content_size(
     let mut definite = style.clone();
     definite.width = sub(style.width, Some(space.available_inline))?;
     definite.height = sub(used_height(style, space), space.percentage_block)?;
-    definite.min_width = sub(style.min_width, Some(space.available_inline))?;
-    definite.max_width = sub(style.max_width, Some(space.available_inline))?;
-    definite.min_height = sub(style.min_height, space.percentage_block)?;
-    definite.max_height = sub(style.max_height, space.percentage_block)?;
+    definite.set_min_width(sub(style.min_width(), Some(space.available_inline))?);
+    definite.set_max_width(sub(style.max_width(), Some(space.available_inline))?);
+    definite.set_min_height(sub(style.min_height(), space.percentage_block)?);
+    definite.set_max_height(sub(style.max_height(), space.percentage_block)?);
     Some(used_size(attr_width, attr_height, &definite))
 }
 
@@ -1744,7 +1791,7 @@ fn canvas_axis_px(dim: Dimension, style: &Style) -> Option<f32> {
 /// attribute ratio (width / height).
 fn canvas_used_size(attr_width: f32, attr_height: f32, style: &Style) -> (f32, f32) {
     let ratio = style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .and_then(|props| props.get("--w3cos-internal-aspect-ratio"))
         .and_then(|raw| raw.parse::<f32>().ok())
@@ -1760,10 +1807,10 @@ fn canvas_used_size(attr_width: f32, attr_height: f32, style: &Style) -> (f32, f
         (None, Some(height), _) => (attr_width, height),
         (None, None, _) => (attr_width, attr_height),
     };
-    let min_width = canvas_axis_px(style.min_width, style).map(|value| value.max(0.0));
-    let min_height = canvas_axis_px(style.min_height, style).map(|value| value.max(0.0));
-    let max_width = canvas_axis_px(style.max_width, style).map(|value| value.max(0.0));
-    let max_height = canvas_axis_px(style.max_height, style).map(|value| value.max(0.0));
+    let min_width = canvas_axis_px(style.min_width(), style).map(|value| value.max(0.0));
+    let min_height = canvas_axis_px(style.min_height(), style).map(|value| value.max(0.0));
+    let max_width = canvas_axis_px(style.max_width(), style).map(|value| value.max(0.0));
+    let max_height = canvas_axis_px(style.max_height(), style).map(|value| value.max(0.0));
     if width.is_none()
         && height.is_none()
         && let Some(ratio) = ratio
@@ -1869,13 +1916,13 @@ pub(super) fn computed_scrolls_in_axis(style: &Style, inline: bool) -> bool {
         (
             style.resolved_overflow_x(),
             style.resolved_overflow_y(),
-            style.overflow_clip_x,
+            style.overflow_clip_x(),
         )
     } else {
         (
             style.resolved_overflow_y(),
             style.resolved_overflow_x(),
-            style.overflow_clip_y,
+            style.overflow_clip_y(),
         )
     };
     // A `visible` axis next to a scrollable one computes to `auto`
@@ -1950,7 +1997,7 @@ fn overflow_reason(flat: &[FlatNodeInfo], index: usize) -> Option<&'static str> 
 /// ratio stay in `image_intrinsic_size` so the two engines share one
 /// replaced-size function. `None` when a percentage has no basis.
 fn replaced_content_size(src: &str, style: &Style, space: &ConstraintSpace) -> Option<(f32, f32)> {
-    if style.box_sizing == BoxSizing::BorderBox {
+    if style.box_sizing() == BoxSizing::BorderBox {
         // Border-box lengths are reduced by border and padding to content
         // lengths (never below zero); the size then resolves as for a
         // content box. A length with no basis stays unresolved and bails.
@@ -1977,17 +2024,33 @@ fn replaced_content_size(src: &str, style: &Style, space: &ConstraintSpace) -> O
             }
         };
         let mut content = style.clone();
-        content.box_sizing = BoxSizing::ContentBox;
+        content.set_box_sizing(BoxSizing::ContentBox);
         content.width = reduce(style.width, Some(space.available_inline), inline_edges)?;
         content.height = reduce(
             used_height(style, space),
             space.percentage_block,
             block_edges,
         )?;
-        content.min_width = reduce(style.min_width, Some(space.available_inline), inline_edges)?;
-        content.max_width = reduce(style.max_width, Some(space.available_inline), inline_edges)?;
-        content.min_height = reduce(style.min_height, space.percentage_block, block_edges)?;
-        content.max_height = reduce(style.max_height, space.percentage_block, block_edges)?;
+        content.set_min_width(reduce(
+            style.min_width(),
+            Some(space.available_inline),
+            inline_edges,
+        )?);
+        content.set_max_width(reduce(
+            style.max_width(),
+            Some(space.available_inline),
+            inline_edges,
+        )?);
+        content.set_min_height(reduce(
+            style.min_height(),
+            space.percentage_block,
+            block_edges,
+        )?);
+        content.set_max_height(reduce(
+            style.max_height(),
+            space.percentage_block,
+            block_edges,
+        )?);
         return replaced_content_size(src, &content, space);
     }
     let mut definite = style.clone();
@@ -2010,10 +2073,10 @@ fn replaced_content_size(src: &str, style: &Style, space: &ConstraintSpace) -> O
         }
     };
     let limits = [
-        limit(style.min_width, Some(space.available_inline))?,
-        limit(style.max_width, Some(space.available_inline))?,
-        limit(style.min_height, space.percentage_block)?,
-        limit(style.max_height, space.percentage_block)?,
+        limit(style.min_width(), Some(space.available_inline))?,
+        limit(style.max_width(), Some(space.available_inline))?,
+        limit(style.min_height(), space.percentage_block)?,
+        limit(style.max_height(), space.percentage_block)?,
     ];
     // Legacy passes the content-box available width only for a block
     // replaced element with an auto width (the SVG ratio branch).
@@ -2100,10 +2163,10 @@ pub(super) fn replaced_intrinsic_size(
     let mut natural = flat[index].style.clone();
     natural.width = Dimension::Auto;
     natural.height = Dimension::Auto;
-    natural.min_width = Dimension::Auto;
-    natural.max_width = Dimension::Auto;
-    natural.min_height = Dimension::Auto;
-    natural.max_height = Dimension::Auto;
+    natural.set_min_width(Dimension::Auto);
+    natural.set_max_width(Dimension::Auto);
+    natural.set_min_height(Dimension::Auto);
+    natural.set_max_height(Dimension::Auto);
     replaced_content_size(src, &natural, space)
 }
 
@@ -2148,8 +2211,8 @@ fn replaced_inline_at(
     }
     definite.height = Dimension::Px(height);
     override_replaced_axis(&mut definite, false);
-    definite.min_height = Dimension::Auto;
-    definite.max_height = Dimension::Auto;
+    definite.set_min_height(Dimension::Auto);
+    definite.set_max_height(Dimension::Auto);
     replaced_size(flat[index].kind, &definite, space).map(|(width, _)| width)
 }
 
@@ -2204,14 +2267,14 @@ fn contained_replaced_size(style: &Style) -> Option<(f32, f32)> {
     let (intrinsic_w, intrinsic_h) = contain_intrinsic_size(style);
     let axis = |dim: Dimension, intrinsic: f32| match dim {
         Dimension::Auto => Some(intrinsic),
-        Dimension::Px(v) if style.box_sizing != BoxSizing::BorderBox => Some(v),
+        Dimension::Px(v) if style.box_sizing() != BoxSizing::BorderBox => Some(v),
         _ => None,
     };
     let limited = [
-        style.min_width,
-        style.max_width,
-        style.min_height,
-        style.max_height,
+        style.min_width(),
+        style.max_width(),
+        style.min_height(),
+        style.max_height(),
     ]
     .iter()
     .any(|d| *d != Dimension::Auto);
@@ -2317,7 +2380,7 @@ fn svg_specified(style: &Style, width: bool) -> Option<Dimension> {
         SVG_FALLBACK_HEIGHT_MARKER
     };
     style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.get(marker).is_some())
         .then_some(Dimension::Auto)
@@ -2326,7 +2389,7 @@ fn svg_specified(style: &Style, width: bool) -> Option<Dimension> {
 /// A layout override of an svg's width (or height) is a specified size:
 /// the DOM fallback no longer applies on that axis.
 fn override_replaced_axis(style: &mut Style, width: bool) {
-    if let Some(props) = style.custom_properties.as_mut() {
+    if let Some(props) = style.custom_properties_mut().as_mut() {
         props.remove(if width {
             SVG_FALLBACK_WIDTH_MARKER
         } else {
@@ -2395,7 +2458,7 @@ fn svg_root_sizing(source: &str, style: &Style) -> Option<SvgRootSizing> {
     };
     // The DOM keeps the written width / height as markers; the source has
     // a rasterization size in place of an absent one.
-    let props = style.custom_properties.as_ref();
+    let props = style.custom_properties().as_ref();
     for (property, slot) in [
         (SVG_WIDTH_MARKER, &mut sizing.width),
         (SVG_HEIGHT_MARKER, &mut sizing.height),
@@ -2457,11 +2520,11 @@ fn svg_root_sizing(source: &str, style: &Style) -> Option<SvgRootSizing> {
 fn svg_box_reason(flat: &[FlatNodeInfo], index: usize, source: &str) -> Option<&'static str> {
     let info = &flat[index];
     let style = info.style;
-    if style.box_sizing == BoxSizing::BorderBox || size_contained(style) {
+    if style.box_sizing() == BoxSizing::BorderBox || size_contained(style) {
         return Some("svg:border-box-or-contain");
     }
     if style
-        .custom_properties
+        .custom_properties()
         .as_ref()
         .is_some_and(|props| props.get("--w3cos-internal-aspect-ratio").is_some())
     {
@@ -2511,7 +2574,7 @@ fn svg_box_reason(flat: &[FlatNodeInfo], index: usize, source: &str) -> Option<&
                 SVG_HEIGHT_MARKER
             };
             style
-                .custom_properties
+                .custom_properties()
                 .as_ref()
                 .is_some_and(|props| props.contains_key(marker))
         };
@@ -2604,7 +2667,7 @@ pub(super) fn svg_has_intrinsic_ratio(kind: &ComponentKind, style: &Style) -> bo
 /// the size is 300x150 (CSS 2.1 10.3.2). A percentage height without a
 /// definite basis is auto (CSS 2.1 10.5).
 fn svg_content_size(source: &str, style: &Style, space: &ConstraintSpace) -> Option<(f32, f32)> {
-    if style.box_sizing == BoxSizing::BorderBox {
+    if style.box_sizing() == BoxSizing::BorderBox {
         return super::bail("svg:size");
     }
     let sizing = svg_root_sizing(source, style).why("svg:length")?;
@@ -2627,10 +2690,10 @@ fn svg_content_size(source: &str, style: &Style, space: &ConstraintSpace) -> Opt
         }
     };
     let limits = [
-        limit(style.min_width, Some(space.available_inline))?,
-        limit(style.max_width, Some(space.available_inline))?,
-        limit(style.min_height, space.percentage_block)?,
-        limit(style.max_height, space.percentage_block)?,
+        limit(style.min_width(), Some(space.available_inline))?,
+        limit(style.max_width(), Some(space.available_inline))?,
+        limit(style.min_height(), space.percentage_block)?,
+        limit(style.max_height(), space.percentage_block)?,
     ];
     let ratio = sizing.ratio;
     let stretch = || {
@@ -2701,10 +2764,10 @@ fn constrained_replaced_size(
     limits: [Option<f32>; 4],
 ) -> (f32, f32) {
     let mut auto = definite.clone();
-    auto.min_width = Dimension::Auto;
-    auto.max_width = Dimension::Auto;
-    auto.min_height = Dimension::Auto;
-    auto.max_height = Dimension::Auto;
+    auto.set_min_width(Dimension::Auto);
+    auto.set_max_width(Dimension::Auto);
+    auto.set_min_height(Dimension::Auto);
+    auto.set_max_height(Dimension::Auto);
     // Used size before min/max, with the specified width/height applied.
     let unclamped = crate::layout::image_intrinsic_size(src, &auto, containing);
     let ratio = crate::layout::replaced_layout_ratio(src, definite);
@@ -2770,12 +2833,94 @@ fn walk_rendered(flat: &[FlatNodeInfo], mut f: impl FnMut(usize) -> bool) {
 /// `None` when every rendered node is a box this stage lays out, otherwise
 /// the first reason the legacy engine must run.
 pub(super) fn unsupported_tree(flat: &[FlatNodeInfo]) -> Option<&'static str> {
+    let runs = super::text_runs::mode();
+    if runs != 0 {
+        return unsupported_tree_runs(flat, runs);
+    }
+    if let Some(reason) =
+        super::cache::unsupported_tree_retained(flat, |index| node_reason(flat, index))
+    {
+        return reason;
+    }
     let mut reason = None;
     walk_rendered(flat, |index| {
         reason = node_reason(flat, index);
         reason.is_some()
     });
     reason
+}
+
+/// [`unsupported_tree`] with `W3COS_TEXT_RUNS`: both walks visit boxes in
+/// order and stop at the first reason, so a run fragment visited right
+/// after an accepted fragment of its run that met [`run_shared_leaf`] is
+/// accepted too (see that function).
+fn unsupported_tree_runs(flat: &[FlatNodeInfo], runs: u8) -> Option<&'static str> {
+    // (last box checked, it was accepted and met `run_shared_leaf`)
+    let last = std::cell::Cell::new((usize::MAX, false));
+    let check = |index: usize| {
+        let (at, ok) = last.get();
+        let share = ok && at.wrapping_add(1) == index && super::text_runs::continues(flat, index);
+        if share {
+            super::text_runs::shared(runs);
+            if runs == 1 {
+                last.set((index, true));
+                return None;
+            }
+        }
+        let reason = node_reason(flat, index);
+        if share && reason.is_some() {
+            super::text_runs::mismatch(
+                "node-reason",
+                format_args!("box {index} shared accept, own {reason:?}"),
+            );
+        }
+        // Only worth deciding when the next box continues the run.
+        let ok = reason.is_none()
+            && super::text_runs::continues(flat, index + 1)
+            && (share || run_shared_leaf(flat, index));
+        last.set((index, ok));
+        reason
+    };
+    if let Some(reason) = super::cache::unsupported_tree_retained(flat, check) {
+        return reason;
+    }
+    last.set((usize::MAX, false));
+    let mut reason = None;
+    walk_rendered(flat, |index| {
+        reason = check(index);
+        reason.is_some()
+    });
+    reason
+}
+
+/// `W3COS_TEXT_RUNS`: a text leaf for which [`node_reason`] reads only its
+/// style object and its parent. For such a leaf node_reason is
+/// `is_float_group` (false) -> `position_reason` (static: None) ->
+/// `float_reason` (no float: None) -> `node_box_reason`: not a table
+/// display, `overflow_reason` returns at its first test, not a replaced
+/// kind, not an atomic inline (a Text is atomic only as inline-block /
+/// inline-table / inline-flex), the plain inline Text arm (display inline,
+/// parent neither flex nor grid) inside an inline container: the
+/// `unsupported_marker` of its style with the parent's clearing-break
+/// marker. Every input is the same for the fragments of one run (same
+/// style object and parent; `in_inline_container` walks from the parent),
+/// so they all get the same answer as the first one checked.
+fn run_shared_leaf(flat: &[FlatNodeInfo], index: usize) -> bool {
+    let info = &flat[index];
+    let style = info.style;
+    matches!(info.kind, ComponentKind::Text { .. })
+        && info.subtree_end <= index + 1
+        && style.display == Display::Inline
+        && style.position == Position::Static
+        && style.float == Float::None
+        && !is_float_group(style)
+        && !super::table::is_table_display(style.display)
+        && !(non_visible_overflow(style) && style.display.establishes_overflow_clip())
+        && !is_author_inline_flex(style)
+        && !info.parent.is_some_and(|parent| {
+            is_author_grid(flat[parent].style) || is_author_flex(flat[parent].style)
+        })
+        && inline::in_inline_container(flat, index)
 }
 
 /// Trace token for one box whose fallback is the unrecognized-display
@@ -2833,7 +2978,7 @@ pub(super) fn unsupported_reasons(flat: &[FlatNodeInfo]) -> Vec<String> {
             return false;
         };
         if reason == "internal-marker" {
-            if let Some(properties) = &info.style.custom_properties {
+            if let Some(properties) = &info.style.custom_properties() {
                 for key in properties.keys() {
                     if !key.starts_with("--w3cos-internal")
                         || is_value_carrier_marker(key)
@@ -2870,10 +3015,10 @@ pub(super) fn supports_tree(flat: &[FlatNodeInfo]) -> bool {
 
 fn border(style: &Style) -> [f32; 4] {
     [
-        style.border_top_width.unwrap_or(style.border_width),
-        style.border_right_width.unwrap_or(style.border_width),
-        style.border_bottom_width.unwrap_or(style.border_width),
-        style.border_left_width.unwrap_or(style.border_width),
+        style.border_top_width().unwrap_or(style.border_width()),
+        style.border_right_width().unwrap_or(style.border_width()),
+        style.border_bottom_width().unwrap_or(style.border_width()),
+        style.border_left_width().unwrap_or(style.border_width()),
     ]
 }
 
@@ -2966,7 +3111,7 @@ impl BoxAspectRatio {
         Some(Self {
             ratio,
             content_box: marker(style, "--w3cos-internal-aspect-ratio-auto").is_some()
-                || style.box_sizing == BoxSizing::ContentBox,
+                || style.box_sizing() == BoxSizing::ContentBox,
             inline_edges,
             block_edges,
         })
@@ -3019,7 +3164,7 @@ pub(super) fn resolve_inline(style: &Style, space: &ConstraintSpace) -> BoxMetri
         spacing(style.margin.left),
     ];
     let edges = border[1] + border[3] + padding[1] + padding[3];
-    let to_content = |w: f32| match style.box_sizing {
+    let to_content = |w: f32| match style.box_sizing() {
         BoxSizing::BorderBox => (w - edges).max(0.0),
         BoxSizing::ContentBox => w,
     };
@@ -3033,10 +3178,10 @@ pub(super) fn resolve_inline(style: &Style, space: &ConstraintSpace) -> BoxMetri
     let mut content_width = specified
         .unwrap_or(cb - margin[1] - margin[3] - edges)
         .max(0.0);
-    if let Some(max) = resolve_dim(style.max_width, pct_cb, style, space).map(to_content) {
+    if let Some(max) = resolve_dim(style.max_width(), pct_cb, style, space).map(to_content) {
         content_width = content_width.min(max);
     }
-    if let Some(min) = resolve_dim(style.min_width, pct_cb, style, space).map(to_content) {
+    if let Some(min) = resolve_dim(style.min_width(), pct_cb, style, space).map(to_content) {
         content_width = content_width.max(min);
     }
     // Inline-start / inline-end sides in the containing block's direction.
@@ -3133,8 +3278,8 @@ fn percent_inline(style: &Style) -> bool {
         )
     };
     dim(style.width)
-        || dim(style.min_width)
-        || dim(style.max_width)
+        || dim(style.min_width())
+        || dim(style.max_width())
         || spacing(style.margin.left)
         || spacing(style.margin.right)
         || spacing(style.padding.left)
@@ -3162,8 +3307,8 @@ fn compressible_replaced_content(
         )
     };
     let applies = is_replaced(flat[child].kind)
-        && (pct(style.width) || pct(style.max_width))
-        && !pct(style.min_width)
+        && (pct(style.width) || pct(style.max_width()))
+        && !pct(style.min_width())
         && !spacing(style.margin.left)
         && !spacing(style.margin.right)
         && !spacing(style.padding.left)
@@ -3178,8 +3323,8 @@ fn compressible_replaced_content(
     if pct(auto.width) {
         auto.width = Dimension::Auto;
     }
-    if pct(auto.max_width) {
-        auto.max_width = Dimension::Auto;
+    if pct(auto.max_width()) {
+        auto.set_max_width(Dimension::Auto);
     }
     let (natural, _) = match flat[child].kind {
         ComponentKind::Image { src } => replaced_content_size(src, &auto, space),
@@ -3261,8 +3406,8 @@ fn flex_percent_below(flat: &[FlatNodeInfo], index: usize) -> bool {
             )
         };
         dim(style.width)
-            || dim(style.min_width)
-            || dim(style.max_width)
+            || dim(style.min_width())
+            || dim(style.max_width())
             || spacing(style.padding.left)
             || spacing(style.padding.right)
             || contributing_percent_inline(flat, child)
@@ -3315,14 +3460,14 @@ fn clamp_inline_in(
     mut width: f32,
     cb: Option<f32>,
 ) -> f32 {
-    let to_content = |w: f32| match style.box_sizing {
+    let to_content = |w: f32| match style.box_sizing() {
         BoxSizing::BorderBox => (w - edges).max(0.0),
         BoxSizing::ContentBox => w,
     };
-    if let Some(max) = resolve_dim(style.max_width, cb, style, space).map(to_content) {
+    if let Some(max) = resolve_dim(style.max_width(), cb, style, space).map(to_content) {
         width = width.min(max);
     }
-    if let Some(min) = resolve_dim(style.min_width, cb, style, space).map(to_content) {
+    if let Some(min) = resolve_dim(style.min_width(), cb, style, space).map(to_content) {
         width = width.max(min);
     }
     width
@@ -3350,6 +3495,17 @@ pub(super) fn intrinsic_sizes_at(
     space: &ConstraintSpace,
     block: Option<f32>,
 ) -> Option<MinMax> {
+    super::cache::min_max(flat, index, space, block, || {
+        intrinsic_sizes_uncached(flat, index, space, block)
+    })
+}
+
+fn intrinsic_sizes_uncached(
+    flat: &[FlatNodeInfo],
+    index: usize,
+    space: &ConstraintSpace,
+    block: Option<f32>,
+) -> Option<MinMax> {
     let info = &flat[index];
     if let Some(flow) = super::orthogonal::root_flow(flat, index) {
         return super::orthogonal::intrinsic(flat, index, flow, space);
@@ -3366,7 +3522,7 @@ pub(super) fn intrinsic_sizes_at(
             Spacing::Auto => 0.0,
             s => resolve_spacing_for_layout(s, 0.0, style, space.viewport_w, space.viewport_h),
         };
-        let edges = if style.border_collapse {
+        let edges = if style.border_collapse() {
             0.0
         } else {
             let b = border(style);
@@ -3504,7 +3660,7 @@ pub(super) fn intrinsic_sizes_at(
         let content = match compressible {
             Some(content) => content,
             None => match resolve_dim(style.width, None, style, space) {
-                Some(w) => MinMax::exact(match style.box_sizing {
+                Some(w) => MinMax::exact(match style.box_sizing() {
                     BoxSizing::BorderBox => (w - edges).max(0.0),
                     BoxSizing::ContentBox => w,
                 }),
@@ -3567,14 +3723,14 @@ pub(super) fn intrinsic_sizes_at(
 /// Percentage basis that a box gives its in-flow children: its definite
 /// content height after min/max (CSS 2.1 10.5), or `None`.
 fn child_percentage_block(style: &Style, space: &ConstraintSpace) -> Option<f32> {
-    let anonymous_block = style
-        .custom_properties
-        .as_ref()
-        .is_some_and(|props| props.contains_key(inline::ANONYMOUS_BLOCK_MARKER));
+    let anonymous_block = style.custom_properties().as_ref().is_some_and(|props| {
+        props.may_contain(inline::ANONYMOUS_BLOCK_MARKER)
+            && props.contains_key(inline::ANONYMOUS_BLOCK_MARKER)
+    });
     if anonymous_block {
         return space.percentage_block;
     }
-    let edges = match style.box_sizing {
+    let edges = match style.box_sizing() {
         BoxSizing::BorderBox => {
             let b = border(style);
             let side = |s: Spacing| match s {
@@ -3595,10 +3751,10 @@ fn child_percentage_block(style: &Style, space: &ConstraintSpace) -> Option<f32>
         resolve_dim(dim, space.percentage_block, style, space).map(|h| (h - edges).max(0.0))
     };
     let mut height = content(used_height(style, space))?;
-    if let Some(max) = content(style.max_height) {
+    if let Some(max) = content(style.max_height()) {
         height = height.min(max);
     }
-    if let Some(min) = content(style.min_height) {
+    if let Some(min) = content(style.min_height()) {
         height = height.max(min);
     }
     Some(height)
@@ -3644,7 +3800,7 @@ pub(super) fn ratio_inline_size(
     let Some(height) = child_percentage_block(style, space) else {
         return Some(None);
     };
-    let floor = if style.min_width == Dimension::Auto && !non_visible_overflow(style) {
+    let floor = if style.min_width() == Dimension::Auto && !non_visible_overflow(style) {
         sizes.min.or_else(|| super::bail("aspect-ratio-min"))?
     } else {
         0.0
@@ -3668,7 +3824,7 @@ pub(super) fn min_max_contribution(
     let edges = b[1] + b[3] + side(style.padding.left) + side(style.padding.right);
     let margins = side(style.margin.left) + side(style.margin.right);
     let content = match resolve_dim(style.width, None, style, space) {
-        Some(w) => MinMax::exact(match style.box_sizing {
+        Some(w) => MinMax::exact(match style.box_sizing() {
             BoxSizing::BorderBox => (w - edges).max(0.0),
             BoxSizing::ContentBox => w,
         }),
@@ -3839,7 +3995,7 @@ pub(super) fn keyword_content_size(
         "fit-content" => available.map(|a| max.min(a.max(min))),
         _ => {
             let length = resolve_dim(fit_content_argument(keyword)?, cb, style, space)?;
-            let length = match style.box_sizing {
+            let length = match style.box_sizing() {
                 BoxSizing::BorderBox => (length - edges).max(0.0),
                 BoxSizing::ContentBox => length,
             };
@@ -3982,12 +4138,12 @@ fn apply_keyword_inline_limits(
         return Some(metrics);
     }
     let mut definite = style.clone();
-    definite.width = Dimension::Px(match style.box_sizing {
+    definite.width = Dimension::Px(match style.box_sizing() {
         BoxSizing::BorderBox => width + edges,
         BoxSizing::ContentBox => width,
     });
-    definite.min_width = Dimension::Auto;
-    definite.max_width = Dimension::Auto;
+    definite.set_min_width(Dimension::Auto);
+    definite.set_max_width(Dimension::Auto);
     Some(resolve_inline(&definite, space))
 }
 
@@ -4009,7 +4165,7 @@ pub(super) fn apply_width_keywords(
         let content = keyword_inline_size(flat, index, space, &metrics, keyword)?;
         let edges = metrics.border[1] + metrics.border[3] + metrics.padding[1] + metrics.padding[3];
         let mut definite = style.clone();
-        definite.width = Dimension::Px(match style.box_sizing {
+        definite.width = Dimension::Px(match style.box_sizing() {
             BoxSizing::BorderBox => content + edges,
             BoxSizing::ContentBox => content,
         });
@@ -4155,13 +4311,28 @@ fn is_run_in(style: &Style) -> bool {
 /// contents need no anonymous boxes: nothing, one inline text, or only
 /// in-flow block-level boxes. Returns the replacement styles by index.
 pub(super) fn run_in_block_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)> {
-    let mut styles = Vec::new();
-    for (index, info) in flat.iter().enumerate() {
+    match super::box_scan::retained(super::box_scan::Scan::RunIn, flat, |index| {
+        run_in_block_style(flat, index).is_some()
+    }) {
+        Some(hits) => hits
+            .into_iter()
+            .filter_map(|index| run_in_block_style(flat, index))
+            .collect(),
+        None => (0..flat.len())
+            .filter_map(|index| run_in_block_style(flat, index))
+            .collect(),
+    }
+}
+
+fn run_in_block_style(flat: &[FlatNodeInfo], index: usize) -> Option<(usize, Style)> {
+    let info = &flat[index];
+    {
+        if matches!(info.kind, ComponentKind::Text { .. }) {
+            return None;
+        }
         let run_in = is_run_in(info.style) && marker(info.style, RUN_IN_BLOCK).is_some();
-        if matches!(info.kind, ComponentKind::Text { .. })
-            || (!run_in && !is_vertical_webkit_box(info.style))
-        {
-            continue;
+        if !run_in && !is_vertical_webkit_box(info.style) {
+            return None;
         }
         let children: Vec<&FlatNodeInfo> = flat[index + 1..info.subtree_end]
             .iter()
@@ -4188,7 +4359,7 @@ pub(super) fn run_in_block_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)> 
             } else {
                 Display::FlowRoot
             };
-            if let Some(properties) = style.custom_properties.as_mut() {
+            if let Some(properties) = style.custom_properties_mut().as_mut() {
                 properties.remove("--w3cos-internal-unrecognized-display");
                 properties.remove(RUN_IN_BLOCK);
                 properties.remove("--w3cos-internal-webkit-box-orient");
@@ -4197,13 +4368,13 @@ pub(super) fn run_in_block_styles(flat: &[FlatNodeInfo]) -> Vec<(usize, Style)> 
                     properties.insert(inline::CLAMP_MARKER.into(), lines.to_string());
                 }
                 if properties.is_empty() {
-                    style.custom_properties = None;
+                    style.set_custom_properties(None);
                 }
             }
-            styles.push((index, style));
+            return Some((index, style));
         }
     }
-    styles
+    None
 }
 
 /// Legacy `display: -webkit-box` and `-webkit-inline-box`. Both parse as
@@ -4217,7 +4388,7 @@ const RUN_IN_BLOCK: &str = "--w3cos-internal-run-in-block";
 fn is_vertical_webkit_box(style: &Style) -> bool {
     unrecognized_display(style).is_some_and(|value| value == "-webkit-box")
         && marker(style, "--w3cos-internal-webkit-box-orient") == Some("vertical")
-        && style.direction == TextDirection::Ltr
+        && style.direction() == TextDirection::Ltr
 }
 
 fn is_legacy_webkit_box(style: &Style) -> bool {
@@ -4309,7 +4480,7 @@ pub(super) fn layout_root(
         viewport_w,
         viewport_h,
         // The initial containing block takes the root element's direction.
-        rtl: flat[0].style.direction == TextDirection::Rtl,
+        rtl: flat[0].style.direction() == TextDirection::Rtl,
         bfc_x: 0.0,
         bfc_y: 0.0,
         margin_base: 0.0,
@@ -4392,32 +4563,89 @@ pub(super) fn layout_block_sized(
         bfc_y: 0.0,
         ..*space
     };
-    layout_block_in(
-        flat,
-        index,
-        &space,
-        force_bfc_root,
-        sized,
-        &mut ExclusionSpace::default(),
-    )
+    super::cache::layout(flat, index, &space, force_bfc_root, sized, || {
+        layout_block_in(
+            flat,
+            index,
+            &space,
+            force_bfc_root,
+            sized,
+            &mut ExclusionSpace::default(),
+        )
+    })
+}
+
+/// Moves adopted IFC children (`ifc_children`) to the front of the owned
+/// list before it is edited.
+fn own_ifc_children(
+    children: &mut Vec<(f32, f32, BoxFragment)>,
+    ifc_children: &mut Option<super::FragmentChildren>,
+) {
+    if let Some(shared) = ifc_children.take() {
+        let rest = std::mem::replace(children, shared.into_vec());
+        children.extend(rest);
+    }
 }
 
 /// Visits the boxes whose containing block is `index`'s content box: its
 /// rendered children, looking through synthetic float rows.
+const MARK_FLOAT_GROUP: u8 = 1;
+const MARK_STRETCH: u8 = 2;
+
+/// The float-group and `stretch` markers of box `index` (read once per pass).
+fn child_markers(flat: &[FlatNodeInfo], index: usize) -> u8 {
+    // (No custom properties, no markers: skip the pass table.)
+    if flat[index].style.custom_properties().is_none() {
+        return 0;
+    }
+    super::cache::marker_bits(flat, index, || {
+        let style = flat[index].style;
+        (is_float_group(style) as u8) * MARK_FLOAT_GROUP
+            | (marker(style, STRETCH).is_some() as u8) * MARK_STRETCH
+    })
+}
+
 fn for_each_cb_child(flat: &[FlatNodeInfo], index: usize, f: &mut dyn FnMut(usize)) {
+    for_each_cb_child_marked(flat, index, &mut |child, _| f(child));
+}
+
+/// `for_each_cb_child`, also passing each child's `child_markers`.
+fn for_each_cb_child_marked(flat: &[FlatNodeInfo], index: usize, f: &mut dyn FnMut(usize, u8)) {
     let end = flat[index].subtree_end;
     let mut child = index + 1;
     while child < end {
         let next = flat[child].subtree_end.max(child + 1);
         if flat[child].style.display != Display::None {
-            if is_float_group(flat[child].style) {
-                for_each_cb_child(flat, child, f);
+            let markers = child_markers(flat, child);
+            if markers & MARK_FLOAT_GROUP != 0 {
+                for_each_cb_child_marked(flat, child, f);
             } else {
-                f(child);
+                f(child, markers);
             }
         }
         child = next;
     }
+}
+
+const CB_ANY_STRETCH: u8 = 1;
+const CB_HAS_FLOAT: u8 = 2;
+
+/// Whether any box whose containing block is `index`'s content box
+/// carries `stretch` (`CB_ANY_STRETCH`) or floats (`CB_HAS_FLOAT`), read
+/// in one walk and kept for the rest of the pass.
+fn cb_child_bits(flat: &[FlatNodeInfo], index: usize) -> u8 {
+    super::cache::cb_child_bits(flat, index, || {
+        let mut bits = 0;
+        for_each_cb_child_marked(flat, index, &mut |child, markers| {
+            if flat[child].style.float != Float::None {
+                bits |= CB_HAS_FLOAT;
+            }
+            if markers & MARK_STRETCH != 0 {
+                bits |= CB_ANY_STRETCH;
+            }
+        });
+        bits
+    })
 }
 
 /// Replacement styles for the in-flow and floated children of block
@@ -4437,10 +4665,11 @@ pub(super) fn stretch_child_styles(
     // against the space the float leaves; that avoidance is not modelled,
     // so its inline `stretch` stays auto (as for flex, grid and table
     // items, which do not resolve the keyword either).
-    let mut has_float = false;
-    for_each_cb_child(flat, index, &mut |child| {
-        has_float |= flat[child].style.float != Float::None;
-    });
+    let bits = cb_child_bits(flat, index);
+    let has_float = bits & CB_HAS_FLOAT != 0;
+    if bits & CB_ANY_STRETCH == 0 {
+        return out;
+    }
     for_each_cb_child(flat, index, &mut |child| {
         let style = flat[child].style;
         let Some(tokens) = marker(style, STRETCH) else {
@@ -4463,7 +4692,7 @@ pub(super) fn stretch_child_styles(
         let edges_h = border[1] + border[3] + side(style.padding.left) + side(style.padding.right);
         let edges_v = border[0] + border[2] + side(style.padding.top) + side(style.padding.bottom);
         let in_flow_block = style.float == Float::None && !inline::is_atomic_inline(flat, child);
-        let to_content = |size: f32, edges: f32| match style.box_sizing {
+        let to_content = |size: f32, edges: f32| match style.box_sizing() {
             BoxSizing::BorderBox => size.max(0.0),
             BoxSizing::ContentBox => (size - edges).max(0.0),
         };
@@ -4490,8 +4719,8 @@ pub(super) fn stretch_child_styles(
                 "w" | "minw" | "maxw"
                     if has_float && style.float == Float::None && is_bfc_root(style) => {}
                 "w" => patched.width = Dimension::Px(inline_size),
-                "minw" => patched.min_width = Dimension::Px(inline_size),
-                "maxw" => patched.max_width = Dimension::Px(inline_size),
+                "minw" => patched.set_min_width(Dimension::Px(inline_size)),
+                "maxw" => patched.set_max_width(Dimension::Px(inline_size)),
                 "h" => {
                     if let Some(size) = block_size {
                         patched.height = Dimension::Px(size);
@@ -4499,12 +4728,12 @@ pub(super) fn stretch_child_styles(
                 }
                 "minh" => {
                     if let Some(size) = block_size {
-                        patched.min_height = Dimension::Px(size);
+                        patched.set_min_height(Dimension::Px(size));
                     }
                 }
                 "maxh" => {
                     if let Some(size) = block_size {
-                        patched.max_height = Dimension::Px(size);
+                        patched.set_max_height(Dimension::Px(size));
                     }
                 }
                 _ => {}
@@ -4608,12 +4837,12 @@ pub(super) fn layout_block_in(
                 let mut definite = style.clone();
                 definite.width = Dimension::Px(width);
                 override_replaced_axis(&mut definite, true);
-                definite.min_width = Dimension::Auto;
-                definite.max_width = Dimension::Auto;
+                definite.set_min_width(Dimension::Auto);
+                definite.set_max_width(Dimension::Auto);
                 if style.width == Dimension::Auto
                     && style.height == Dimension::Auto
                     && matches!(info.kind, ComponentKind::Image { .. })
-                    && let Some(properties) = definite.custom_properties.as_mut()
+                    && let Some(properties) = definite.custom_properties_mut().as_mut()
                 {
                     // Neither axis is authored: the width override is the
                     // natural (or shrink-to-fit) one, which the CSS ratio
@@ -4647,9 +4876,9 @@ pub(super) fn layout_block_in(
     let mut metrics = if let Some((width, _)) = image_size {
         let mut definite = style.clone();
         definite.width = Dimension::Px(width);
-        definite.min_width = Dimension::Auto;
-        definite.max_width = Dimension::Auto;
-        definite.box_sizing = BoxSizing::ContentBox;
+        definite.set_min_width(Dimension::Auto);
+        definite.set_max_width(Dimension::Auto);
+        definite.set_box_sizing(BoxSizing::ContentBox);
         resolve_inline(&definite, space)
     } else {
         resolve_inline(style, space)
@@ -4664,7 +4893,7 @@ pub(super) fn layout_block_in(
         let content = keyword_inline_size(flat, index, space, &metrics, keyword)?;
         let edges = metrics.border[1] + metrics.border[3] + metrics.padding[1] + metrics.padding[3];
         let mut definite = style.clone();
-        definite.width = Dimension::Px(match style.box_sizing {
+        definite.width = Dimension::Px(match style.box_sizing() {
             BoxSizing::BorderBox => content + edges,
             BoxSizing::ContentBox => content,
         });
@@ -4701,7 +4930,7 @@ pub(super) fn layout_block_in(
     let entry_exclusions = !exclusions.is_empty();
     let mut float_overlap = false;
 
-    let to_content_h = |h: f32| match style.box_sizing {
+    let to_content_h = |h: f32| match style.box_sizing() {
         BoxSizing::BorderBox => (h - bt - bb - pt - pb).max(0.0),
         BoxSizing::ContentBox => h,
     };
@@ -4722,20 +4951,19 @@ pub(super) fn layout_block_in(
     // line-height` so its flex-row form keeps the initial strut.  The NG
     // line box already contains that strut (in LayoutUnits), so the
     // synthetic floor is not a real constraint here.
-    let synthetic_strut_floor = style
-        .custom_properties
-        .as_ref()
-        .is_some_and(|props| props.contains_key(inline::IFC_MARKER))
-        && style.min_height == Dimension::Px(style.font_size * style.line_height)
+    let synthetic_strut_floor = style.custom_properties().as_ref().is_some_and(|props| {
+        props.may_contain(inline::IFC_MARKER) && props.contains_key(inline::IFC_MARKER)
+    }) && style.min_height()
+        == Dimension::Px(style.font_size * style.line_height)
         && style.height == Dimension::Auto
-        && style.max_height == Dimension::Auto;
+        && style.max_height() == Dimension::Auto;
     let min_h = if synthetic_strut_floor {
         None
     } else {
-        resolve_dim(style.min_height, space.percentage_block, style, space).map(to_content_h)
+        resolve_dim(style.min_height(), space.percentage_block, style, space).map(to_content_h)
     };
     let max_h =
-        resolve_dim(style.max_height, space.percentage_block, style, space).map(to_content_h);
+        resolve_dim(style.max_height(), space.percentage_block, style, space).map(to_content_h);
     let clamp_h = |mut h: f32| {
         if let Some(max) = max_h {
             h = h.min(max);
@@ -4759,12 +4987,12 @@ pub(super) fn layout_block_in(
     if let Some(ratio) = aspect_ratio {
         let cb = space.available_inline;
         let edges = ratio.inline_edges;
-        let to_content_w = |w: f32| match style.box_sizing {
+        let to_content_w = |w: f32| match style.box_sizing() {
             BoxSizing::BorderBox => (w - edges).max(0.0),
             BoxSizing::ContentBox => w,
         };
-        let min_w = resolve_dim(style.min_width, Some(cb), style, space).map(to_content_w);
-        let max_w = resolve_dim(style.max_width, Some(cb), style, space).map(to_content_w);
+        let min_w = resolve_dim(style.min_width(), Some(cb), style, space).map(to_content_w);
+        let max_w = resolve_dim(style.max_width(), Some(cb), style, space).map(to_content_w);
         let own_width = sized.is_none()
             && style.width == Dimension::Auto
             && marker(style, WIDTH_KEYWORD).is_none();
@@ -4772,7 +5000,7 @@ pub(super) fn layout_block_in(
         match specified_height {
             Some(height) if own_width => {
                 let mut w = ratio.inline_from_block(clamp_h(height));
-                if style.min_width == Dimension::Auto && !non_visible_overflow(style) {
+                if style.min_width() == Dimension::Auto && !non_visible_overflow(style) {
                     let min_content = intrinsic_sizes(flat, index, space)
                         .why("aspect-ratio-intrinsic")?
                         .min
@@ -4808,19 +5036,19 @@ pub(super) fn layout_block_in(
             }
             let mut definite = style.clone();
             definite.width = Dimension::Px(w);
-            definite.min_width = Dimension::Auto;
-            definite.max_width = Dimension::Auto;
-            definite.box_sizing = BoxSizing::ContentBox;
+            definite.set_min_width(Dimension::Auto);
+            definite.set_max_width(Dimension::Auto);
+            definite.set_box_sizing(BoxSizing::ContentBox);
             metrics = resolve_inline(&definite, space);
             if ratio_height.is_some() {
                 ratio_height = Some(ratio.block_from_inline(w));
             }
         }
     }
-    let anonymous_block = style
-        .custom_properties
-        .as_ref()
-        .is_some_and(|props| props.contains_key(inline::ANONYMOUS_BLOCK_MARKER));
+    let anonymous_block = style.custom_properties().as_ref().is_some_and(|props| {
+        props.may_contain(inline::ANONYMOUS_BLOCK_MARKER)
+            && props.contains_key(inline::ANONYMOUS_BLOCK_MARKER)
+    });
     // Multicol: children size against the used column width; the principal
     // box keeps the full content width (paint projects fragments).
     let column_width = super::columns::establishes(style)
@@ -4848,7 +5076,7 @@ pub(super) fn layout_block_in(
         },
         viewport_w: space.viewport_w,
         viewport_h: space.viewport_h,
-        rtl: style.direction == TextDirection::Rtl,
+        rtl: style.direction() == TextDirection::Rtl,
         bfc_x: 0.0,
         bfc_y: 0.0,
         margin_base: 0.0,
@@ -4907,10 +5135,7 @@ pub(super) fn layout_block_in(
         !bfc_root && bb == 0.0 && pb == 0.0,
     );
     let orig_flat = flat;
-    let mut container_has_float = false;
-    for_each_cb_child(flat, index, &mut |child| {
-        container_has_float |= flat[child].style.float != Float::None;
-    });
+    let container_has_float = cb_child_bits(flat, index) & CB_HAS_FLOAT != 0;
     let stretched_flat;
     let flat = if stretch_styles.is_empty() {
         flat
@@ -4937,12 +5162,18 @@ pub(super) fn layout_block_in(
     // PreviousInflowPosition::self_collapsing_child_had_clearance.
     let mut last_cleared_self_collapsing = false;
     let mut children = Vec::new();
+    // An inline formatting context's adopted (shared) children; anything
+    // that edits `children` takes them over first (`own_ifc_children`).
+    let mut ifc_children: Option<super::FragmentChildren> = None;
     let mut column_monoliths = Vec::new();
     // Offset of the content box from the border box.
     let content_top = bt + pt;
     let mut last_baseline = LastBaseline::NoLines;
     let mut first_baseline = LastBaseline::NoLines;
     let mut oof_candidates: Vec<OofCandidate> = Vec::new();
+    // Whether this box lays out an inline formatting context; computed at
+    // most once and reused below to skip the children of such a box.
+    let mut inline_container: Option<bool> = None;
 
     if let Some((_, height)) = image_size {
         // The replaced content is the in-flow block size. No line box, so
@@ -4971,6 +5202,14 @@ pub(super) fn layout_block_in(
     } else if let ComponentKind::Text { content } = info.kind {
         // Block-level text leaf: in-flow content of its own.
         let (height, baseline) = inline::block_text_layout(content, metrics.content_width, style);
+        // An outside decimal/string `::marker` is a text leaf. Its used
+        // box is the CSS line-height (legacy 16px * 1.2), not the font's
+        // `normal` line spacing that `paragraph_height` reports under Skia.
+        let height = if marker(style, inline::OUTSIDE_LIST_MARKER).is_some() {
+            crate::layout::inline_style_line_height(style)
+        } else {
+            height
+        };
         cursor = height;
         last_baseline = baseline.offset(content_top);
         first_baseline = last_baseline;
@@ -4988,7 +5227,7 @@ pub(super) fn layout_block_in(
             first_baseline = last_baseline;
         }
         at_top = false;
-    } else if inline::is_inline_container(flat, index) {
+    } else if *inline_container.get_or_insert_with(|| inline::is_inline_container(flat, index)) {
         // NGLineLayoutOpportunity: line boxes avoid the BFC's floats.
         let floats = (!exclusions.is_empty()).then_some(inline::LineFloats {
             exclusions: &*exclusions,
@@ -5009,14 +5248,66 @@ pub(super) fn layout_block_in(
                 *cap = (*cap - result.height).max(0.0);
             }
         }
-        children.extend(
-            result
-                .children
-                .into_iter()
-                .map(|(x, y, fragment)| (bl + pl + x, bt + pt + y, fragment)),
-        );
+        let (dx, dy) = (bl + pl, bt + pt);
+        if children.is_empty() && dx.to_bits() == 0 && dy.to_bits() == 0 {
+            // No border or padding before the content: the line boxes'
+            // fragments are this box's children as they are (Blink keeps
+            // the line box fragments of a reused NGInlineNode layout).
+            ifc_children = Some(result.children);
+        } else if children.is_empty() {
+            // `children` is still empty here, so take the line boxes over
+            // (moving them when unshared) and offset them in place instead of
+            // copying them into a second Vec.
+            let mut owned = result.children.into_vec();
+            for placed in &mut owned {
+                placed.0 += dx;
+                placed.1 += dy;
+            }
+            children = owned;
+        } else {
+            children.extend(
+                result
+                    .children
+                    .into_iter()
+                    .map(|(x, y, fragment)| (dx + x, dy + y, fragment)),
+            );
+        }
     }
-    let mut child = if image_size.is_some() || inline::is_inline_container(flat, index) {
+    // Inline-level outside list markers are not IFC items. Record them
+    // after line layout at the first-line static position; `list_marker::project`
+    // then places the used box against that line.
+    if inline_container.unwrap_or(false) {
+        for marker in inline::rendered_children(flat, index) {
+            if !inline::is_inline_outside_list_marker(flat, marker) {
+                continue;
+            }
+            let block = 0.0;
+            let content_width = metrics.content_width;
+            let inline_offset = inline_static_offset(
+                info.style,
+                exclusions,
+                (bfc_x + bl + pl, bfc_y + bt + pt),
+                block,
+                content_width,
+                child_space.rtl,
+            )
+            .why("oof:inline-static-offset")?;
+            oof_candidates.push(OofCandidate {
+                index: marker,
+                static_inline: if child_space.rtl {
+                    bl + pl + content_width - inline_offset
+                } else {
+                    bl + pl + inline_offset
+                },
+                static_block: bt + pt + block,
+                static_rtl: child_space.rtl,
+                ..OofCandidate::default()
+            });
+        }
+    }
+    let mut child = if image_size.is_some()
+        || inline_container.unwrap_or_else(|| inline::is_inline_container(flat, index))
+    {
         info.subtree_end
     } else {
         index + 1
@@ -5221,7 +5512,7 @@ pub(super) fn layout_block_in(
                     // orthogonal: its baseline is synthesized from the
                     // bottom border edge.
                     let first_baseline =
-                        if style.writing_mode == w3cos_std::style::WritingMode::HorizontalTb {
+                        if style.writing_mode() == w3cos_std::style::WritingMode::HorizontalTb {
                             result.first_baseline
                         } else {
                             LastBaseline::NoLines
@@ -5279,7 +5570,7 @@ pub(super) fn layout_block_in(
                     let (fx, fy) = (bl + pl + placed_x + margins[3] + dx, bt + pt + top + dy);
                     oof_candidates.extend(result.oof.iter().map(|c| c.translated(fx, fy)));
                     if result.last_baseline != LastBaseline::NoLines
-                        && flat[result.fragment.index].style.writing_mode
+                        && flat[result.fragment.index].style.writing_mode()
                             == w3cos_std::style::WritingMode::HorizontalTb
                     {
                         last_baseline = result.last_baseline.offset(bt + pt + top);
@@ -5301,9 +5592,9 @@ pub(super) fn layout_block_in(
                 replaced_content_size(src, child_info.style, &child_space).why("image")?;
             let mut definite = child_info.style.clone();
             definite.width = Dimension::Px(width);
-            definite.min_width = Dimension::Auto;
-            definite.max_width = Dimension::Auto;
-            definite.box_sizing = BoxSizing::ContentBox;
+            definite.set_min_width(Dimension::Auto);
+            definite.set_max_width(Dimension::Auto);
+            definite.set_box_sizing(BoxSizing::ContentBox);
             resolve_inline(&definite, &child_space)
         } else if matches!(
             child_info.kind,
@@ -5314,9 +5605,9 @@ pub(super) fn layout_block_in(
             let (width, _) = replaced_size(child_info.kind, child_info.style, &child_space)?;
             let mut definite = child_info.style.clone();
             definite.width = Dimension::Px(width);
-            definite.min_width = Dimension::Auto;
-            definite.max_width = Dimension::Auto;
-            definite.box_sizing = BoxSizing::ContentBox;
+            definite.set_min_width(Dimension::Auto);
+            definite.set_max_width(Dimension::Auto);
+            definite.set_box_sizing(BoxSizing::ContentBox);
             resolve_inline(&definite, &child_space)
         } else if is_html_button(child_info) && child_info.style.width == Dimension::Auto {
             // A block-level button is fit-content wide; auto margins are
@@ -5326,18 +5617,18 @@ pub(super) fn layout_block_in(
                 shrink_to_fit(flat, child, &child_space, &auto).why("button:shrink-to-fit")?;
             let mut definite = child_info.style.clone();
             definite.width = Dimension::Px(width);
-            definite.min_width = Dimension::Auto;
-            definite.max_width = Dimension::Auto;
-            definite.box_sizing = BoxSizing::ContentBox;
+            definite.set_min_width(Dimension::Auto);
+            definite.set_max_width(Dimension::Auto);
+            definite.set_box_sizing(BoxSizing::ContentBox);
             resolve_inline(&definite, &child_space)
         } else if let ComponentKind::SvgDocument { source, .. } = child_info.kind {
             let (width, _) =
                 svg_content_size(source, child_info.style, &child_space).why("kind:other")?;
             let mut definite = child_info.style.clone();
             definite.width = Dimension::Px(width);
-            definite.min_width = Dimension::Auto;
-            definite.max_width = Dimension::Auto;
-            definite.box_sizing = BoxSizing::ContentBox;
+            definite.set_min_width(Dimension::Auto);
+            definite.set_max_width(Dimension::Auto);
+            definite.set_box_sizing(BoxSizing::ContentBox);
             resolve_inline(&definite, &child_space)
         } else if marker(child_info.style, WIDTH_KEYWORD).is_some()
             && (child_info.style.margin.left == Spacing::Auto
@@ -5563,7 +5854,7 @@ pub(super) fn layout_block_in(
                                 Dimension::Auto => {
                                     clamp_inline(orig, &child_space, edges, opportunity)
                                 }
-                                Dimension::Px(w) => match orig.box_sizing {
+                                Dimension::Px(w) => match orig.box_sizing() {
                                     BoxSizing::BorderBox => (w - edges).max(0.0),
                                     BoxSizing::ContentBox => w,
                                 },
@@ -5941,6 +6232,7 @@ pub(super) fn layout_block_in(
         // baseline is the content's last line, else the content-box
         // bottom, whatever the overflow.
         let shift = ((content_height - auto_content) / 2.0).max(0.0);
+        own_ifc_children(&mut children, &mut ifc_children);
         for placed in &mut children {
             placed.1 += shift;
         }
@@ -5979,6 +6271,7 @@ pub(super) fn layout_block_in(
             space.viewport_h,
         )
         .why("oof-resolve")?;
+        own_ifc_children(&mut children, &mut ifc_children);
         children.extend(placed);
         oof_candidates = rest;
     }
@@ -6013,7 +6306,18 @@ pub(super) fn layout_block_in(
             vertical: false,
             width,
             height,
-            children,
+            children: match ifc_children {
+                Some(shared) if children.is_empty() => shared,
+                shared => {
+                    own_ifc_children(&mut children, &mut { shared });
+                    if children.is_empty() {
+                        // Leaves share one empty list instead of allocating an Rc.
+                        Default::default()
+                    } else {
+                        children.into()
+                    }
+                }
+            },
         },
         start_strut,
         end_strut,

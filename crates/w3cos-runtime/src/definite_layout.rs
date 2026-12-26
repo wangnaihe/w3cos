@@ -87,11 +87,11 @@ fn layout_element(
 fn box_is_simple(style: &Style) -> bool {
     position_is_in_flow(style)
         && style.float == Float::None
-        && style.direction == TextDirection::Ltr
-        && style.column_count.is_none()
-        && style.gap == 0.0
-        && style.row_gap.unwrap_or(0.0) == 0.0
-        && style.column_gap.unwrap_or(0.0) == 0.0
+        && style.direction() == TextDirection::Ltr
+        && style.column_count().is_none()
+        && style.gap() == 0.0
+        && style.row_gap().unwrap_or(0.0) == 0.0
+        && style.column_gap().unwrap_or(0.0) == 0.0
         && overflow_is_definite(style)
         && spacing_is_zero(style.margin.top)
         && spacing_is_zero(style.margin.right)
@@ -101,15 +101,15 @@ fn box_is_simple(style: &Style) -> bool {
         && spacing_is_zero(style.padding.right)
         && spacing_is_zero(style.padding.bottom)
         && spacing_is_zero(style.padding.left)
-        && style.border_width == 0.0
-        && style.border_top_width.unwrap_or(0.0) == 0.0
-        && style.border_right_width.unwrap_or(0.0) == 0.0
-        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-        && style.border_left_width.unwrap_or(0.0) == 0.0
-        && matches!(style.min_width, Dimension::Auto)
-        && matches!(style.min_height, Dimension::Auto)
-        && matches!(style.max_width, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto)
+        && style.border_width() == 0.0
+        && style.border_top_width().unwrap_or(0.0) == 0.0
+        && style.border_right_width().unwrap_or(0.0) == 0.0
+        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+        && style.border_left_width().unwrap_or(0.0) == 0.0
+        && matches!(style.min_width(), Dimension::Auto)
+        && matches!(style.min_height(), Dimension::Auto)
+        && matches!(style.max_width(), Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto)
 }
 
 fn overflow_is_visible(overflow: Overflow) -> bool {
@@ -122,10 +122,10 @@ fn position_is_in_flow(style: &Style) -> bool {
     match style.position {
         Position::Static => true,
         Position::Relative => {
-            matches!(style.top, Dimension::Auto)
-                && matches!(style.right, Dimension::Auto)
-                && matches!(style.bottom, Dimension::Auto)
-                && matches!(style.left, Dimension::Auto)
+            matches!(style.top(), Dimension::Auto)
+                && matches!(style.right(), Dimension::Auto)
+                && matches!(style.bottom(), Dimension::Auto)
+                && matches!(style.left(), Dimension::Auto)
         }
         _ => false,
     }
@@ -134,9 +134,9 @@ fn position_is_in_flow(style: &Style) -> bool {
 /// Overflow does not change a definite px border box. Auto height still
 /// depends on the visible overflow model, so that stays on Taffy.
 fn overflow_is_definite(style: &Style) -> bool {
-    let visible = overflow_is_visible(style.overflow)
-        && style.overflow_x.is_none_or(overflow_is_visible)
-        && style.overflow_y.is_none_or(overflow_is_visible);
+    let visible = overflow_is_visible(style.overflow())
+        && style.overflow_x().is_none_or(overflow_is_visible)
+        && style.overflow_y().is_none_or(overflow_is_visible);
     visible || (px_size(style.width).is_some() && px_size(style.height).is_some())
 }
 
@@ -159,8 +159,8 @@ fn classify_absolute(style: &Style) -> AbsoluteBox {
         return AbsoluteBox::Unsupported;
     }
     match (
-        px_size(style.left),
-        px_size(style.top),
+        px_size(style.left()),
+        px_size(style.top()),
         px_size(style.width),
         px_size(style.height),
     ) {
@@ -176,14 +176,14 @@ fn classify_absolute(style: &Style) -> AbsoluteBox {
 
 fn box_is_simple_ignoring_position(style: &Style) -> bool {
     style.float == Float::None
-        && style.direction == TextDirection::Ltr
-        && style.column_count.is_none()
-        && style.gap == 0.0
-        && style.row_gap.unwrap_or(0.0) == 0.0
-        && style.column_gap.unwrap_or(0.0) == 0.0
-        && overflow_is_visible(style.overflow)
-        && style.overflow_x.is_none_or(overflow_is_visible)
-        && style.overflow_y.is_none_or(overflow_is_visible)
+        && style.direction() == TextDirection::Ltr
+        && style.column_count().is_none()
+        && style.gap() == 0.0
+        && style.row_gap().unwrap_or(0.0) == 0.0
+        && style.column_gap().unwrap_or(0.0) == 0.0
+        && overflow_is_visible(style.overflow())
+        && style.overflow_x().is_none_or(overflow_is_visible)
+        && style.overflow_y().is_none_or(overflow_is_visible)
         && spacing_is_zero(style.margin.top)
         && spacing_is_zero(style.margin.right)
         && spacing_is_zero(style.margin.bottom)
@@ -192,15 +192,15 @@ fn box_is_simple_ignoring_position(style: &Style) -> bool {
         && spacing_is_zero(style.padding.right)
         && spacing_is_zero(style.padding.bottom)
         && spacing_is_zero(style.padding.left)
-        && style.border_width == 0.0
-        && style.border_top_width.unwrap_or(0.0) == 0.0
-        && style.border_right_width.unwrap_or(0.0) == 0.0
-        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-        && style.border_left_width.unwrap_or(0.0) == 0.0
-        && matches!(style.min_width, Dimension::Auto)
-        && matches!(style.min_height, Dimension::Auto)
-        && matches!(style.max_width, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto)
+        && style.border_width() == 0.0
+        && style.border_top_width().unwrap_or(0.0) == 0.0
+        && style.border_right_width().unwrap_or(0.0) == 0.0
+        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+        && style.border_left_width().unwrap_or(0.0) == 0.0
+        && matches!(style.min_width(), Dimension::Auto)
+        && matches!(style.min_height(), Dimension::Auto)
+        && matches!(style.max_width(), Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto)
 }
 
 fn spacing_is_zero(spacing: Spacing) -> bool {
@@ -375,14 +375,14 @@ fn layout_flex(
     out: &mut Vec<(NodeId, DOMRect)>,
 ) -> Option<Flow> {
     let style = &document.get_style(id).inner;
-    if style.flex_direction == FlexDirection::Column {
+    if style.flex_direction() == FlexDirection::Column {
         return layout_flex_column(document, id, x, y, cb_width, out);
     }
-    if style.flex_direction != FlexDirection::Row
-        || !matches!(style.flex_wrap, FlexWrap::NoWrap | FlexWrap::Wrap)
-        || style.justify_content != JustifyContent::FlexStart
+    if style.flex_direction() != FlexDirection::Row
+        || !matches!(style.flex_wrap(), FlexWrap::NoWrap | FlexWrap::Wrap)
+        || style.justify_content() != JustifyContent::FlexStart
         || !matches!(
-            style.align_items,
+            style.align_items(),
             AlignItems::Stretch | AlignItems::FlexStart
         )
     {
@@ -394,11 +394,11 @@ fn layout_flex(
         other => Some(px_size(other)?),
     };
     if specified_height.is_some()
-        && style.align_content != w3cos_std::style::AlignContent::FlexStart
+        && style.align_content() != w3cos_std::style::AlignContent::FlexStart
     {
         return None;
     }
-    let wrap = style.flex_wrap == FlexWrap::Wrap;
+    let wrap = style.flex_wrap() == FlexWrap::Wrap;
     let mut lines: Vec<Vec<(NodeId, f32, f32)>> = vec![Vec::new()];
     let mut line_width = 0.0;
     let mut child = document.get_node(id).first_child;
@@ -410,10 +410,10 @@ fn layout_flex(
                 if child_style.display == Display::None {
                     zero_subtree(document, cid, out);
                 } else {
-                    if child_style.flex_grow != 0.0
-                        || child_style.order != 0
-                        || child_style.align_self != AlignSelf::Auto
-                        || !matches!(child_style.flex_basis, Dimension::Auto)
+                    if child_style.flex_grow() != 0.0
+                        || child_style.order() != 0
+                        || child_style.align_self() != AlignSelf::Auto
+                        || !matches!(child_style.flex_basis(), Dimension::Auto)
                     {
                         return None;
                     }
@@ -478,10 +478,10 @@ fn layout_flex_column(
 ) -> Option<Flow> {
     let (width, specified_height, stretch) = {
         let style = &document.get_style(id).inner;
-        if style.flex_wrap != FlexWrap::NoWrap
-            || style.justify_content != JustifyContent::FlexStart
+        if style.flex_wrap() != FlexWrap::NoWrap
+            || style.justify_content() != JustifyContent::FlexStart
             || !matches!(
-                style.align_items,
+                style.align_items(),
                 AlignItems::Stretch | AlignItems::FlexStart
             )
         {
@@ -493,14 +493,14 @@ fn layout_flex_column(
             other => Some(px_size(other)?),
         };
         if specified_height.is_some()
-            && style.align_content != w3cos_std::style::AlignContent::FlexStart
+            && style.align_content() != w3cos_std::style::AlignContent::FlexStart
         {
             return None;
         }
         (
             width,
             specified_height,
-            style.align_items == AlignItems::Stretch,
+            style.align_items() == AlignItems::Stretch,
         )
     };
     struct Row {
@@ -519,14 +519,14 @@ fn layout_flex_column(
                 if child_style.display == Display::None {
                     rows.push(None);
                 } else {
-                    if child_style.order != 0
-                        || child_style.align_self != AlignSelf::Auto
-                        || !matches!(child_style.flex_basis, Dimension::Auto | Dimension::Px(_))
+                    if child_style.order() != 0
+                        || child_style.align_self() != AlignSelf::Auto
+                        || !matches!(child_style.flex_basis(), Dimension::Auto | Dimension::Px(_))
                     {
                         return None;
                     }
                     if specified_height.is_some()
-                        && (child_style.flex_grow != 0.0 || child_style.flex_shrink != 0.0)
+                        && (child_style.flex_grow() != 0.0 || child_style.flex_shrink() != 0.0)
                     {
                         return None;
                     }
@@ -536,7 +536,7 @@ fn layout_flex_column(
                         return None;
                     }
                     let item_height = px_size(child_style.height)?;
-                    if let Dimension::Px(basis) = child_style.flex_basis {
+                    if let Dimension::Px(basis) = child_style.flex_basis() {
                         if (basis - item_height).abs() > 0.05 {
                             return None;
                         }
@@ -622,17 +622,17 @@ fn layout_grid(
 ) -> Option<Flow> {
     let style = &document.get_style(id).inner;
     if !matches!(
-        style.align_items,
+        style.align_items(),
         AlignItems::Stretch | AlignItems::FlexStart
     ) || !matches!(
-        style.justify_items,
+        style.justify_items(),
         AlignItems::Stretch | AlignItems::FlexStart
-    ) || style.justify_content != JustifyContent::FlexStart
+    ) || style.justify_content() != JustifyContent::FlexStart
     {
         return None;
     }
     let columns = style
-        .grid_template_columns
+        .grid_template_columns()
         .as_deref()
         .and_then(parse_equal_fr_columns)?;
     let width = content_width(style, cb_width)?;
@@ -641,7 +641,7 @@ fn layout_grid(
         other => Some(px_size(other)?),
     };
     if specified_height.is_some()
-        && style.align_content != w3cos_std::style::AlignContent::FlexStart
+        && style.align_content() != w3cos_std::style::AlignContent::FlexStart
     {
         return None;
     }
@@ -659,10 +659,10 @@ fn layout_grid(
                 if child_style.display == Display::None {
                     zero_subtree(document, cid, out);
                 } else {
-                    if child_style.grid_column.is_some()
-                        || child_style.flex_grow != 0.0
-                        || child_style.order != 0
-                        || child_style.align_self != AlignSelf::Auto
+                    if child_style.grid_column().is_some()
+                        || child_style.flex_grow() != 0.0
+                        || child_style.order() != 0
+                        || child_style.align_self() != AlignSelf::Auto
                     {
                         return None;
                     }
@@ -671,7 +671,7 @@ fn layout_grid(
                         return None;
                     }
                     if matches!(child_style.width, Dimension::Auto)
-                        && style.justify_items != AlignItems::Stretch
+                        && style.justify_items() != AlignItems::Stretch
                     {
                         return None;
                     }
@@ -750,12 +750,19 @@ pub(crate) fn invalidate() {
 /// returns false so Taffy still owns flex, grid, floats, and inline layout.
 fn try_apply_authored(viewport_w: f32) -> bool {
     crate::dom::with_document_mut(|document| {
-        let key = authored_fingerprint(document);
-        let remembered = AUTHORED.with(|slot| {
-            slot.borrow()
-                .iter()
-                .find(|memo| memo.key == key)
-                .map(|memo| memo.rects.clone())
+        // The fingerprint walks the whole document; with nothing remembered
+        // it is only needed once a layout succeeds (the walk below does not
+        // change what it hashes).
+        let key = AUTHORED
+            .with(|slot| !slot.borrow().is_empty())
+            .then(|| authored_fingerprint(document));
+        let remembered = key.and_then(|key| {
+            AUTHORED.with(|slot| {
+                slot.borrow()
+                    .iter()
+                    .find(|memo| memo.key == key)
+                    .map(|memo| memo.rects.clone())
+            })
         });
         if let Some(rects) = remembered {
             for (id, rect) in rects {
@@ -779,6 +786,7 @@ fn try_apply_authored(viewport_w: f32) -> bool {
         if laid_out.is_none() {
             return false;
         }
+        let key = key.unwrap_or_else(|| authored_fingerprint(document));
         for (id, rect) in &rects {
             document.set_layout_rect(*id, *rect);
         }
@@ -929,12 +937,12 @@ fn layout_authored(
         Dimension::Auto => None,
         other => Some(px_size(other)?),
     };
-    let clips = !overflow_is_visible(style.overflow)
+    let clips = !overflow_is_visible(style.overflow())
         || style
-            .overflow_x
+            .overflow_x()
             .is_some_and(|value| !overflow_is_visible(value))
         || style
-            .overflow_y
+            .overflow_y()
             .is_some_and(|value| !overflow_is_visible(value));
     // An auto-height overflow box grows with its contents. A definite one
     // keeps the specified border box and stacks children inside it.
@@ -990,7 +998,7 @@ fn layout_authored(
                     out.push((cid, DOMRect::zero()));
                 } else if specified_height.is_some() {
                     out.push((cid, DOMRect::zero()));
-                } else if style.white_space != WhiteSpace::Normal {
+                } else if style.white_space() != WhiteSpace::Normal {
                     return None;
                 } else {
                     let height = crate::layout::block_text_border_height(&text, width, &style);
@@ -1017,24 +1025,24 @@ fn layout_authored(
 fn authored_box_ok(style: &Style) -> bool {
     style.position == Position::Static
         && style.float == Float::None
-        && style.direction == TextDirection::Ltr
-        && style.column_count.is_none()
-        && style.gap == 0.0
-        && style.row_gap.unwrap_or(0.0) == 0.0
-        && style.column_gap.unwrap_or(0.0) == 0.0
+        && style.direction() == TextDirection::Ltr
+        && style.column_count().is_none()
+        && style.gap() == 0.0
+        && style.row_gap().unwrap_or(0.0) == 0.0
+        && style.column_gap().unwrap_or(0.0) == 0.0
         && spacing_is_zero(style.padding.top)
         && spacing_is_zero(style.padding.right)
         && spacing_is_zero(style.padding.bottom)
         && spacing_is_zero(style.padding.left)
-        && style.border_width == 0.0
-        && style.border_top_width.unwrap_or(0.0) == 0.0
-        && style.border_right_width.unwrap_or(0.0) == 0.0
-        && style.border_bottom_width.unwrap_or(0.0) == 0.0
-        && style.border_left_width.unwrap_or(0.0) == 0.0
-        && matches!(style.min_width, Dimension::Auto)
-        && matches!(style.min_height, Dimension::Auto)
-        && matches!(style.max_width, Dimension::Auto)
-        && matches!(style.max_height, Dimension::Auto)
+        && style.border_width() == 0.0
+        && style.border_top_width().unwrap_or(0.0) == 0.0
+        && style.border_right_width().unwrap_or(0.0) == 0.0
+        && style.border_bottom_width().unwrap_or(0.0) == 0.0
+        && style.border_left_width().unwrap_or(0.0) == 0.0
+        && matches!(style.min_width(), Dimension::Auto)
+        && matches!(style.min_height(), Dimension::Auto)
+        && matches!(style.max_width(), Dimension::Auto)
+        && matches!(style.max_height(), Dimension::Auto)
 }
 
 fn spacing_px(spacing: Spacing) -> Option<f32> {

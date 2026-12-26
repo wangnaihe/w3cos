@@ -1,5 +1,10 @@
 use crate::color::Color;
 use serde::{Deserialize, Serialize};
+use std::sync::{Arc, OnceLock};
+
+#[path = "style_groups.rs"]
+mod style_groups;
+pub use style_groups::{StyleBox, StyleFlexGrid, StyleInherited, StyleRare, StyleSurround};
 
 pub use crate::custom_properties::CustomProperties;
 pub type CustomPropertyMap = crate::fxhash::FxHashMap<String, String>;
@@ -151,297 +156,79 @@ pub struct GridNg {
     pub grid_placement_cascaded: bool,
 }
 
+fn intern_group<T: PartialEq>(current: &mut Arc<T>, parent: Option<&Arc<T>>, default: &Arc<T>) {
+    if Arc::ptr_eq(current, default) {
+        return;
+    }
+    if **current == **default {
+        *current = Arc::clone(default);
+        return;
+    }
+    if let Some(parent) = parent {
+        if Arc::ptr_eq(current, parent) {
+            return;
+        }
+        if **current == **parent {
+            *current = Arc::clone(parent);
+        }
+    }
+}
+
+fn default_inherited() -> &'static Arc<StyleInherited> {
+    static DEFAULT: OnceLock<Arc<StyleInherited>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(StyleInherited::default()))
+}
+
+fn default_box() -> &'static Arc<StyleBox> {
+    static DEFAULT: OnceLock<Arc<StyleBox>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(StyleBox::default()))
+}
+
+fn default_surround() -> &'static Arc<StyleSurround> {
+    static DEFAULT: OnceLock<Arc<StyleSurround>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(StyleSurround::default()))
+}
+
+fn default_flex_grid() -> &'static Arc<StyleFlexGrid> {
+    static DEFAULT: OnceLock<Arc<StyleFlexGrid>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(StyleFlexGrid::default()))
+}
+
+fn default_rare() -> &'static Arc<StyleRare> {
+    static DEFAULT: OnceLock<Arc<StyleRare>> = OnceLock::new();
+    DEFAULT.get_or_init(|| Arc::new(StyleRare::default()))
+}
+
 /// CSS Modern Subset — Flexbox, Grid, Block, Inline, and positioning.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Hot layout and font fields stay inline. Remaining properties live in
+/// copy-on-write `Arc` subgroups that share interned defaults, so two
+/// elements that differ by one property do not clone the whole style.
+#[derive(Debug, Clone)]
 pub struct Style {
-    // Layout mode
     pub display: Display,
     pub position: Position,
-    #[serde(default)]
     pub float: Float,
-    #[serde(default)]
     pub clear: Clear,
-
-    // Flexbox
-    pub flex_direction: FlexDirection,
-    pub justify_content: JustifyContent,
-    pub align_items: AlignItems,
-    pub flex_wrap: FlexWrap,
-    pub flex_grow: f32,
-    pub flex_shrink: f32,
-
-    // Position offsets (for relative/absolute/fixed)
-    pub top: Dimension,
-    pub right: Dimension,
-    pub bottom: Dimension,
-    pub left: Dimension,
-    pub z_index: i32,
-
-    // Spacing
-    pub gap: f32,
-    #[serde(default)]
-    pub row_gap: Option<f32>,
-    #[serde(default)]
-    pub column_gap: Option<f32>,
-    #[serde(default)]
-    pub column_width: Dimension,
-    /// None is the CSS initial `auto`, not zero columns.
-    #[serde(default)]
-    pub column_count: Option<u32>,
-    #[serde(default)]
-    pub column_fill: ColumnFill,
-    #[serde(default)]
-    pub border_spacing_x: f32,
-    #[serde(default)]
-    pub border_spacing_y: f32,
-    #[serde(default)]
-    pub border_collapse: bool,
-    #[serde(default)]
-    pub table_layout_fixed: bool,
-    #[serde(default)]
-    pub empty_cells_hide: bool,
-    #[serde(default)]
-    pub caption_side_bottom: bool,
-    pub padding: Edges,
-    pub margin: Edges,
-
-    // Sizing
-    #[serde(default)]
-    pub box_sizing: BoxSizing,
     pub width: Dimension,
     pub height: Dimension,
-    pub min_width: Dimension,
-    pub min_height: Dimension,
-    pub max_width: Dimension,
-    pub max_height: Dimension,
-
-    // Overflow
-    pub overflow: Overflow,
-    /// CSS2 `clip: rect(...)` for absolutely positioned boxes. `None` means
-    /// `auto`; individual `None` sides represent the `auto` side keyword.
-    #[serde(default)]
-    pub clip: Option<CssClipRect>,
-    #[serde(default)]
-    pub overflow_x: Option<Overflow>,
-    #[serde(default)]
-    pub overflow_y: Option<Overflow>,
-    /// CSS Overflow 3 `overflow: clip` per axis. Clip is not a scroll
-    /// container and lays out like `visible`, so the axis keeps its
-    /// `Overflow::Visible` value for layout; these flags only add a paint clip.
-    #[serde(default)]
-    pub overflow_clip_x: bool,
-    #[serde(default)]
-    pub overflow_clip_y: bool,
-    /// `overflow-clip-margin`: the reference box (0 padding-box, 1
-    /// content-box, 2 border-box) and the distance the `overflow: clip` edge
-    /// is moved outward from it.
-    #[serde(default)]
-    pub overflow_clip_margin: (u8, f32),
-    /// CSS Overscroll Behavior Level 1, block-axis subset.
-    #[serde(default)]
-    pub overscroll_behavior: OverscrollBehavior,
-    /// CSS Scroll Snap Level 2 `scroll-initial-target`.
-    #[serde(default)]
-    pub scroll_initial_target: ScrollInitialTarget,
-    /// CSS Overflow 5 `scroll-marker-group`.
-    #[serde(default)]
-    pub scroll_marker_group: ScrollMarkerGroup,
-    /// CSS `overflow-anchor`; `false` excludes this subtree from UA scroll anchoring.
-    #[serde(default = "default_overflow_anchor")]
-    pub overflow_anchor: bool,
-
-    // Visual
+    pub padding: Edges,
+    pub margin: Edges,
     pub background: Color,
-    /// Raw CSS image/gradient layers. Solid backgrounds continue to use `background`.
-    #[serde(default)]
-    pub background_image: Option<String>,
-    #[serde(default)]
-    pub background_size: Option<String>,
-    #[serde(default)]
-    pub background_position: Option<String>,
-    #[serde(default)]
-    pub background_repeat: Option<String>,
-    #[serde(default)]
-    pub background_origin: Option<String>,
-    #[serde(default)]
-    pub background_clip: Option<String>,
-    #[serde(default)]
-    pub background_attachment: Option<String>,
-    #[serde(default)]
-    pub background_blend_mode: Option<String>,
     pub color: Color,
-    /// Unquantized CSS foreground RGBA, in normalized sRGB channels. The
-    /// integer color remains the computed/legacy value; paint retains precision.
-    #[serde(default)]
-    pub color_rgba: Option<[f32; 4]>,
     pub font_size: f32,
     pub font_weight: u16,
-    pub border_radius: f32,
-    #[serde(default)]
-    pub border_top_left_radius: Option<f32>,
-    #[serde(default)]
-    pub border_top_right_radius: Option<f32>,
-    #[serde(default)]
-    pub border_bottom_right_radius: Option<f32>,
-    #[serde(default)]
-    pub border_bottom_left_radius: Option<f32>,
-    pub border_width: f32,
-    pub border_color: Color,
-    /// Computed keyword provenance, top/right/bottom/left. A currentColor
-    /// declaration on this element resolves against its foreground color;
-    /// explicit `inherit` copies the parent's computed edge color instead.
-    /// None leaves native numeric styles without CSS provenance unchanged.
-    #[serde(default)]
-    pub border_current_color: Option<[bool; 4]>,
-    /// Physical edges in top/right/bottom/left order. None preserves older
-    /// native numeric styles without inventing an authored CSS declaration.
-    #[serde(default)]
-    pub border_styles: [Option<BorderLineStyle>; 4],
-    /// Authored/computed widths before none or hidden reduces the used width.
-    /// None means the CSS initial medium width when explicitly inherited.
-    #[serde(default)]
-    pub computed_border_widths: [Option<f32>; 4],
-    #[serde(default)]
-    pub border_top_width: Option<f32>,
-    #[serde(default)]
-    pub border_right_width: Option<f32>,
-    #[serde(default)]
-    pub border_bottom_width: Option<f32>,
-    #[serde(default)]
-    pub border_left_width: Option<f32>,
-    #[serde(default)]
-    pub border_top_color: Option<Color>,
-    #[serde(default)]
-    pub border_right_color: Option<Color>,
-    #[serde(default)]
-    pub border_bottom_color: Option<Color>,
-    #[serde(default)]
-    pub border_left_color: Option<Color>,
-    pub opacity: f32,
-
-    // CSS Text (#31)
-    pub text_align: TextAlign,
-    pub white_space: WhiteSpace,
-    /// `white-space: break-spaces`: line breaking allows a break after every
-    /// space (Blink BreakSpaceType::kAfterEverySpace).
-    #[serde(default)]
-    pub break_spaces: bool,
-    pub line_height: f32,
-    /// Retained CSS keyword; old wire styles and native numeric builders default to false.
-    #[serde(default)]
-    pub line_height_is_normal: bool,
-    /// Computed CSS length for an authored length or percentage. Unitless
-    /// line-height stays `None` so descendants inherit its multiplier.
-    #[serde(default)]
-    pub line_height_computed_px: Option<f32>,
-    #[serde(default = "default_text_indent")]
-    pub text_indent: Dimension,
-    #[serde(default)]
-    pub text_transform: TextTransform,
-    pub letter_spacing: f32,
-    #[serde(default)]
-    pub word_spacing: f32,
-    pub text_decoration: TextDecoration,
-    pub text_overflow: TextOverflow,
     pub font_family: Option<String>,
     pub font_style: FontStyle,
-    /// CSS2 `font-variant`; glyph selection does not alter the CSS font size.
-    #[serde(default)]
-    pub font_variant: FontVariant,
-    /// Whether OpenType `kern` is enabled for this inherited text style.
-    #[serde(default = "default_font_kerning")]
     pub font_kerning: bool,
-    /// Low-level `font-feature-settings` override for OpenType `kern`.
-    #[serde(default)]
     pub font_feature_kern: Option<bool>,
-    pub word_break: WordBreak,
-    /// CSS `line-break` (inherited).
-    #[serde(default)]
-    pub line_break: LineBreak,
-    /// `hanging-punctuation: last` (inherited).
-    #[serde(default)]
-    pub hanging_punctuation_last: bool,
-    #[serde(default)]
-    pub direction: TextDirection,
-    /// CSS `writing-mode` (inherited). Blink keeps it in ComputedStyle and
-    /// derives the logical axes from it; the cascade maps logical sizes to
-    /// the physical axes only for `horizontal-tb` (CSS Writing Modes 4).
-    #[serde(default)]
-    pub writing_mode: WritingMode,
-    /// Physical values the element's logical properties (`inline-size`,
-    /// `block-size`, `margin-block-start`, ...) resolve to for the layout
-    /// engine that models them. The fields above keep the declarations
-    /// exactly as the engine that ignores them reads them; see
-    /// [`LogicalOverrides`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub logical_overrides: Option<Box<LogicalOverrides>>,
-    #[serde(default)]
-    pub unicode_bidi: UnicodeBidi,
-
-    // CSS Custom Properties (#34)
-    pub custom_properties: Option<CustomProperties>,
-
-    // CSS Containment — layout isolation boundaries (Chrome-inspired)
-    pub contain: Contain,
-
-    /// CSS `will-change` — UA compositor layer promotion hint.
-    pub will_change: WillChange,
-
-    /// CSS `filter` — stored raw; non-none values promote compositor layers.
-    pub filter: Option<String>,
-
-    // Box Shadow. `box_shadow` is the first layer so existing callers stay
-    // valid. Further comma-separated layers live in `box_shadows`.
-    pub box_shadow: Option<BoxShadow>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub box_shadows: Vec<BoxShadow>,
-    /// CSS `backdrop-filter: blur()` standard deviation, in CSS pixels.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub backdrop_blur: Option<f32>,
-    /// CSS `text-shadow` layers, first painted on top.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub text_shadows: Vec<TextShadow>,
-
-    // Transform
-    pub transform: Transform2D,
-
-    // Transition (property, duration_ms, easing)
-    pub transition: Option<Transition>,
-
-    // CSS Animation (#11)
-    pub animation: Option<Animation>,
-
-    // Additional layout properties
-    pub flex_basis: Dimension,
-    pub order: i32,
-    pub align_self: AlignSelf,
-    pub align_content: AlignContent,
-    #[serde(default)]
-    pub justify_self: AlignSelf,
-    #[serde(default)]
-    pub justify_items: AlignItems,
-    #[serde(default)]
-    pub grid_template_columns: Option<String>,
-    #[serde(default)]
-    pub grid_column: Option<String>,
-    /// LayoutNG grid cascade. One heap box so the eleven strings are not
-    /// copied onto the stack of every recursive style walk. Legacy track
-    /// sizing still reads only `grid_template_columns` and `grid_column`.
-    #[serde(default)]
-    pub grid_ng: Option<Box<GridNg>>,
-
-    // Interaction
-    pub cursor: Cursor,
-    pub pointer_events: PointerEvents,
-    pub user_select: UserSelect,
-
-    // Visibility
-    pub visibility: Visibility,
-
-    // Outline
-    pub outline_width: f32,
-    pub outline_color: Color,
-    pub outline_style: OutlineStyle,
+    pub line_height: f32,
+    pub opacity: f32,
+    pub inherited: Arc<StyleInherited>,
+    pub box_data: Arc<StyleBox>,
+    pub surround: Arc<StyleSurround>,
+    pub flex_grid: Arc<StyleFlexGrid>,
+    pub rare: Arc<StyleRare>,
 }
 
 impl Default for Style {
@@ -451,176 +238,2157 @@ impl Default for Style {
             position: Position::Static,
             float: Float::None,
             clear: Clear::None,
-            flex_direction: FlexDirection::Column,
-            justify_content: JustifyContent::FlexStart,
-            align_items: AlignItems::Stretch,
-            flex_wrap: FlexWrap::NoWrap,
-            flex_grow: 0.0,
-            flex_shrink: 1.0,
-            top: Dimension::Auto,
-            right: Dimension::Auto,
-            bottom: Dimension::Auto,
-            left: Dimension::Auto,
-            z_index: 0,
-            gap: 0.0,
-            row_gap: None,
-            column_gap: None,
-            column_width: Dimension::Auto,
-            column_count: None,
-            column_fill: ColumnFill::Balance,
-            border_spacing_x: 0.0,
-            border_spacing_y: 0.0,
-            border_collapse: false,
-            table_layout_fixed: false,
-            empty_cells_hide: false,
-            caption_side_bottom: false,
-            padding: Edges::ZERO,
-            margin: Edges::ZERO,
-            box_sizing: BoxSizing::ContentBox,
             width: Dimension::Auto,
             height: Dimension::Auto,
-            min_width: Dimension::Auto,
-            min_height: Dimension::Auto,
-            max_width: Dimension::Auto,
-            max_height: Dimension::Auto,
-            overflow: Overflow::Visible,
-            clip: None,
-            overflow_x: None,
-            overflow_y: None,
-            overflow_clip_x: false,
-            overflow_clip_y: false,
-            overflow_clip_margin: (0, 0.0),
-            overscroll_behavior: OverscrollBehavior::Auto,
-            scroll_initial_target: ScrollInitialTarget::None,
-            scroll_marker_group: ScrollMarkerGroup::None,
-            overflow_anchor: true,
+            padding: Edges::ZERO,
+            margin: Edges::ZERO,
             background: Color::TRANSPARENT,
-            background_image: None,
-            background_size: None,
-            background_position: None,
-            background_repeat: None,
-            background_origin: None,
-            background_clip: None,
-            background_attachment: None,
-            background_blend_mode: None,
             color: Color::WHITE,
-            color_rgba: None,
             font_size: 16.0,
             font_weight: 400,
-            border_radius: 0.0,
-            border_top_left_radius: None,
-            border_top_right_radius: None,
-            border_bottom_right_radius: None,
-            border_bottom_left_radius: None,
-            border_width: 0.0,
-            border_color: Color::TRANSPARENT,
-            border_current_color: None,
-            border_styles: [None; 4],
-            computed_border_widths: [None; 4],
-            border_top_width: None,
-            border_right_width: None,
-            border_bottom_width: None,
-            border_left_width: None,
-            border_top_color: None,
-            border_right_color: None,
-            border_bottom_color: None,
-            border_left_color: None,
-            opacity: 1.0,
-            text_align: TextAlign::Start,
-            white_space: WhiteSpace::Normal,
-            break_spaces: false,
-            line_height: 1.2,
-            line_height_is_normal: false,
-            line_height_computed_px: None,
-            text_indent: Dimension::Px(0.0),
-            text_transform: TextTransform::None,
-            letter_spacing: 0.0,
-            word_spacing: 0.0,
-            text_decoration: TextDecoration::None,
-            text_overflow: TextOverflow::Clip,
             font_family: None,
             font_style: FontStyle::Normal,
-            font_variant: FontVariant::Normal,
             font_kerning: true,
             font_feature_kern: None,
-            word_break: WordBreak::Normal,
-            line_break: LineBreak::Auto,
-            hanging_punctuation_last: false,
-            direction: TextDirection::Ltr,
-            writing_mode: WritingMode::HorizontalTb,
-            logical_overrides: None,
-            unicode_bidi: UnicodeBidi::Normal,
-            custom_properties: None,
-            contain: Contain::None,
-            will_change: WillChange::default(),
-            filter: None,
-            box_shadow: None,
-            box_shadows: Vec::new(),
-            backdrop_blur: None,
-            text_shadows: Vec::new(),
-            transform: Transform2D::IDENTITY,
-            transition: None,
-            animation: None,
-            flex_basis: Dimension::Auto,
-            order: 0,
-            align_self: AlignSelf::Auto,
-            align_content: AlignContent::Stretch,
-            justify_self: AlignSelf::Auto,
-            justify_items: AlignItems::Stretch,
-            grid_template_columns: None,
-            grid_column: None,
-            grid_ng: None,
-            cursor: Cursor::Default,
-            pointer_events: PointerEvents::Auto,
-            user_select: UserSelect::Auto,
-            visibility: Visibility::Visible,
-            outline_width: 0.0,
-            outline_color: Color::TRANSPARENT,
-            outline_style: OutlineStyle::None,
+            line_height: 1.2,
+            opacity: 1.0,
+            inherited: Arc::clone(default_inherited()),
+            box_data: Arc::clone(default_box()),
+            surround: Arc::clone(default_surround()),
+            flex_grid: Arc::clone(default_flex_grid()),
+            rare: Arc::clone(default_rare()),
         }
     }
 }
 
-impl Style {
-    pub fn has_box_shadow(&self) -> bool {
-        self.box_shadow.is_some() || !self.box_shadows.is_empty()
-    }
-
-    /// First declared shadow, then the rest. Painters that need CSS order
-    /// (first on top) reverse this after splitting inset from outer.
-    pub fn box_shadow_layers(&self) -> impl Iterator<Item = &BoxShadow> {
-        self.box_shadow.iter().chain(self.box_shadows.iter())
-    }
-
-    /// Resolve only an owned layout/paint snapshot. The source computed style
-    /// must retain its lengths so explicit inheritance can copy them.
-    pub fn resolve_used_border_widths(&mut self) {
-        for (line_style, width) in self.border_styles.iter().zip([
-            &mut self.border_top_width,
-            &mut self.border_right_width,
-            &mut self.border_bottom_width,
-            &mut self.border_left_width,
-        ]) {
-            if line_style.is_some_and(|style| !style.is_visible()) {
-                *width = Some(0.0);
-            }
+impl PartialEq for Style {
+    fn eq(&self, other: &Self) -> bool {
+        if std::ptr::eq(self, other) {
+            return true;
         }
-        if self
-            .border_styles
-            .iter()
-            .all(|style| style.is_some_and(|style| !style.is_visible()))
+        if self.display != other.display {
+            return false;
+        }
+        if self.position != other.position {
+            return false;
+        }
+        if self.float != other.float {
+            return false;
+        }
+        if self.clear != other.clear {
+            return false;
+        }
+        if self.width != other.width {
+            return false;
+        }
+        if self.height != other.height {
+            return false;
+        }
+        if self.padding != other.padding {
+            return false;
+        }
+        if self.margin != other.margin {
+            return false;
+        }
+        if self.background != other.background {
+            return false;
+        }
+        if self.color != other.color {
+            return false;
+        }
+        if self.font_size != other.font_size {
+            return false;
+        }
+        if self.font_weight != other.font_weight {
+            return false;
+        }
+        if self.font_family != other.font_family {
+            return false;
+        }
+        if self.font_style != other.font_style {
+            return false;
+        }
+        if self.font_kerning != other.font_kerning {
+            return false;
+        }
+        if self.font_feature_kern != other.font_feature_kern {
+            return false;
+        }
+        if self.line_height != other.line_height {
+            return false;
+        }
+        if self.opacity != other.opacity {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.inherited, &other.inherited) || self.inherited == other.inherited) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.box_data, &other.box_data) || self.box_data == other.box_data) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.surround, &other.surround) || self.surround == other.surround) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.flex_grid, &other.flex_grid) || self.flex_grid == other.flex_grid) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.rare, &other.rare) || self.rare == other.rare) {
+            return false;
+        }
+        true
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StyleWire {
+    display: Display,
+    position: Position,
+    #[serde(default)]
+    float: Float,
+    #[serde(default)]
+    clear: Clear,
+    flex_direction: FlexDirection,
+    justify_content: JustifyContent,
+    align_items: AlignItems,
+    flex_wrap: FlexWrap,
+    flex_grow: f32,
+    flex_shrink: f32,
+    top: Dimension,
+    right: Dimension,
+    bottom: Dimension,
+    left: Dimension,
+    z_index: i32,
+    gap: f32,
+    #[serde(default)]
+    row_gap: Option<f32>,
+    #[serde(default)]
+    column_gap: Option<f32>,
+    #[serde(default)]
+    column_width: Dimension,
+    #[serde(default)]
+    column_count: Option<u32>,
+    #[serde(default)]
+    column_fill: ColumnFill,
+    #[serde(default)]
+    border_spacing_x: f32,
+    #[serde(default)]
+    border_spacing_y: f32,
+    #[serde(default)]
+    border_collapse: bool,
+    #[serde(default)]
+    table_layout_fixed: bool,
+    #[serde(default)]
+    empty_cells_hide: bool,
+    #[serde(default)]
+    caption_side_bottom: bool,
+    padding: Edges,
+    margin: Edges,
+    #[serde(default)]
+    box_sizing: BoxSizing,
+    width: Dimension,
+    height: Dimension,
+    min_width: Dimension,
+    min_height: Dimension,
+    max_width: Dimension,
+    max_height: Dimension,
+    overflow: Overflow,
+    #[serde(default)]
+    clip: Option<CssClipRect>,
+    #[serde(default)]
+    overflow_x: Option<Overflow>,
+    #[serde(default)]
+    overflow_y: Option<Overflow>,
+    #[serde(default)]
+    overflow_clip_x: bool,
+    #[serde(default)]
+    overflow_clip_y: bool,
+    #[serde(default)]
+    overflow_clip_margin: (u8, f32),
+    #[serde(default)]
+    overscroll_behavior: OverscrollBehavior,
+    #[serde(default)]
+    scroll_initial_target: ScrollInitialTarget,
+    #[serde(default)]
+    scroll_marker_group: ScrollMarkerGroup,
+    #[serde(default = "default_overflow_anchor")]
+    overflow_anchor: bool,
+    background: Color,
+    #[serde(default)]
+    background_image: Option<String>,
+    #[serde(default)]
+    background_size: Option<String>,
+    #[serde(default)]
+    background_position: Option<String>,
+    #[serde(default)]
+    background_repeat: Option<String>,
+    #[serde(default)]
+    background_origin: Option<String>,
+    #[serde(default)]
+    background_clip: Option<String>,
+    #[serde(default)]
+    background_attachment: Option<String>,
+    #[serde(default)]
+    background_blend_mode: Option<String>,
+    color: Color,
+    #[serde(default)]
+    color_rgba: Option<[f32; 4]>,
+    font_size: f32,
+    font_weight: u16,
+    border_radius: f32,
+    #[serde(default)]
+    border_top_left_radius: Option<f32>,
+    #[serde(default)]
+    border_top_right_radius: Option<f32>,
+    #[serde(default)]
+    border_bottom_right_radius: Option<f32>,
+    #[serde(default)]
+    border_bottom_left_radius: Option<f32>,
+    border_width: f32,
+    border_color: Color,
+    #[serde(default)]
+    border_current_color: Option<[bool; 4]>,
+    #[serde(default)]
+    border_styles: [Option<BorderLineStyle>; 4],
+    #[serde(default)]
+    computed_border_widths: [Option<f32>; 4],
+    #[serde(default)]
+    border_top_width: Option<f32>,
+    #[serde(default)]
+    border_right_width: Option<f32>,
+    #[serde(default)]
+    border_bottom_width: Option<f32>,
+    #[serde(default)]
+    border_left_width: Option<f32>,
+    #[serde(default)]
+    border_top_color: Option<Color>,
+    #[serde(default)]
+    border_right_color: Option<Color>,
+    #[serde(default)]
+    border_bottom_color: Option<Color>,
+    #[serde(default)]
+    border_left_color: Option<Color>,
+    opacity: f32,
+    text_align: TextAlign,
+    white_space: WhiteSpace,
+    #[serde(default)]
+    break_spaces: bool,
+    line_height: f32,
+    #[serde(default)]
+    line_height_is_normal: bool,
+    #[serde(default)]
+    line_height_computed_px: Option<f32>,
+    #[serde(default = "default_text_indent")]
+    text_indent: Dimension,
+    #[serde(default)]
+    text_transform: TextTransform,
+    letter_spacing: f32,
+    #[serde(default)]
+    word_spacing: f32,
+    text_decoration: TextDecoration,
+    text_overflow: TextOverflow,
+    font_family: Option<String>,
+    font_style: FontStyle,
+    #[serde(default)]
+    font_variant: FontVariant,
+    #[serde(default = "default_font_kerning")]
+    font_kerning: bool,
+    #[serde(default)]
+    font_feature_kern: Option<bool>,
+    word_break: WordBreak,
+    #[serde(default)]
+    line_break: LineBreak,
+    #[serde(default)]
+    hanging_punctuation_last: bool,
+    #[serde(default)]
+    direction: TextDirection,
+    #[serde(default)]
+    writing_mode: WritingMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    logical_overrides: Option<Box<LogicalOverrides>>,
+    #[serde(default)]
+    unicode_bidi: UnicodeBidi,
+    custom_properties: Option<CustomProperties>,
+    contain: Contain,
+    will_change: WillChange,
+    filter: Option<String>,
+    box_shadow: Option<BoxShadow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    box_shadows: Vec<BoxShadow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backdrop_blur: Option<f32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    text_shadows: Vec<TextShadow>,
+    transform: Transform2D,
+    transition: Option<Transition>,
+    animation: Option<Animation>,
+    flex_basis: Dimension,
+    order: i32,
+    align_self: AlignSelf,
+    align_content: AlignContent,
+    #[serde(default)]
+    justify_self: AlignSelf,
+    #[serde(default)]
+    justify_items: AlignItems,
+    #[serde(default)]
+    grid_template_columns: Option<String>,
+    #[serde(default)]
+    grid_column: Option<String>,
+    #[serde(default)]
+    grid_ng: Option<Box<GridNg>>,
+    cursor: Cursor,
+    pointer_events: PointerEvents,
+    user_select: UserSelect,
+    visibility: Visibility,
+    outline_width: f32,
+    outline_color: Color,
+    outline_style: OutlineStyle,
+}
+
+impl From<&Style> for StyleWire {
+    fn from(style: &Style) -> Self {
+        Self {
+            display: style.display,
+            position: style.position,
+            float: style.float,
+            clear: style.clear,
+            flex_direction: style.flex_direction(),
+            justify_content: style.justify_content(),
+            align_items: style.align_items(),
+            flex_wrap: style.flex_wrap(),
+            flex_grow: style.flex_grow(),
+            flex_shrink: style.flex_shrink(),
+            top: style.top(),
+            right: style.right(),
+            bottom: style.bottom(),
+            left: style.left(),
+            z_index: style.z_index(),
+            gap: style.gap(),
+            row_gap: style.row_gap(),
+            column_gap: style.column_gap(),
+            column_width: style.column_width(),
+            column_count: style.column_count(),
+            column_fill: style.column_fill(),
+            border_spacing_x: style.border_spacing_x(),
+            border_spacing_y: style.border_spacing_y(),
+            border_collapse: style.border_collapse(),
+            table_layout_fixed: style.table_layout_fixed(),
+            empty_cells_hide: style.empty_cells_hide(),
+            caption_side_bottom: style.caption_side_bottom(),
+            padding: style.padding,
+            margin: style.margin,
+            box_sizing: style.box_sizing(),
+            width: style.width,
+            height: style.height,
+            min_width: style.min_width(),
+            min_height: style.min_height(),
+            max_width: style.max_width(),
+            max_height: style.max_height(),
+            overflow: style.overflow(),
+            clip: style.clip(),
+            overflow_x: style.overflow_x(),
+            overflow_y: style.overflow_y(),
+            overflow_clip_x: style.overflow_clip_x(),
+            overflow_clip_y: style.overflow_clip_y(),
+            overflow_clip_margin: style.overflow_clip_margin(),
+            overscroll_behavior: style.overscroll_behavior(),
+            scroll_initial_target: style.scroll_initial_target(),
+            scroll_marker_group: style.scroll_marker_group(),
+            overflow_anchor: style.overflow_anchor(),
+            background: style.background,
+            background_image: style.background_image().clone(),
+            background_size: style.background_size().clone(),
+            background_position: style.background_position().clone(),
+            background_repeat: style.background_repeat().clone(),
+            background_origin: style.background_origin().clone(),
+            background_clip: style.background_clip().clone(),
+            background_attachment: style.background_attachment().clone(),
+            background_blend_mode: style.background_blend_mode().clone(),
+            color: style.color,
+            color_rgba: style.color_rgba(),
+            font_size: style.font_size,
+            font_weight: style.font_weight,
+            border_radius: style.border_radius(),
+            border_top_left_radius: style.border_top_left_radius(),
+            border_top_right_radius: style.border_top_right_radius(),
+            border_bottom_right_radius: style.border_bottom_right_radius(),
+            border_bottom_left_radius: style.border_bottom_left_radius(),
+            border_width: style.border_width(),
+            border_color: style.border_color(),
+            border_current_color: style.border_current_color(),
+            border_styles: style.border_styles(),
+            computed_border_widths: style.computed_border_widths(),
+            border_top_width: style.border_top_width(),
+            border_right_width: style.border_right_width(),
+            border_bottom_width: style.border_bottom_width(),
+            border_left_width: style.border_left_width(),
+            border_top_color: style.border_top_color(),
+            border_right_color: style.border_right_color(),
+            border_bottom_color: style.border_bottom_color(),
+            border_left_color: style.border_left_color(),
+            opacity: style.opacity,
+            text_align: style.text_align(),
+            white_space: style.white_space(),
+            break_spaces: style.break_spaces(),
+            line_height: style.line_height,
+            line_height_is_normal: style.line_height_is_normal(),
+            line_height_computed_px: style.line_height_computed_px(),
+            text_indent: style.text_indent(),
+            text_transform: style.text_transform(),
+            letter_spacing: style.letter_spacing(),
+            word_spacing: style.word_spacing(),
+            text_decoration: style.text_decoration(),
+            text_overflow: style.text_overflow(),
+            font_family: style.font_family.clone(),
+            font_style: style.font_style,
+            font_variant: style.font_variant(),
+            font_kerning: style.font_kerning,
+            font_feature_kern: style.font_feature_kern,
+            word_break: style.word_break(),
+            line_break: style.line_break(),
+            hanging_punctuation_last: style.hanging_punctuation_last(),
+            direction: style.direction(),
+            writing_mode: style.writing_mode(),
+            logical_overrides: style.logical_overrides().clone(),
+            unicode_bidi: style.unicode_bidi(),
+            custom_properties: style.custom_properties().clone(),
+            contain: style.contain(),
+            will_change: style.will_change(),
+            filter: style.filter().clone(),
+            box_shadow: style.box_shadow(),
+            box_shadows: style.box_shadows().clone(),
+            backdrop_blur: style.backdrop_blur(),
+            text_shadows: style.text_shadows().clone(),
+            transform: style.transform(),
+            transition: style.transition().clone(),
+            animation: style.animation().clone(),
+            flex_basis: style.flex_basis(),
+            order: style.order(),
+            align_self: style.align_self(),
+            align_content: style.align_content(),
+            justify_self: style.justify_self(),
+            justify_items: style.justify_items(),
+            grid_template_columns: style.grid_template_columns().clone(),
+            grid_column: style.grid_column().clone(),
+            grid_ng: style.grid_ng().clone(),
+            cursor: style.cursor(),
+            pointer_events: style.pointer_events(),
+            user_select: style.user_select(),
+            visibility: style.visibility(),
+            outline_width: style.outline_width(),
+            outline_color: style.outline_color(),
+            outline_style: style.outline_style(),
+        }
+    }
+}
+
+impl From<StyleWire> for Style {
+    fn from(wire: StyleWire) -> Self {
+        let mut style = Self {
+            display: wire.display,
+            position: wire.position,
+            float: wire.float,
+            clear: wire.clear,
+            width: wire.width,
+            height: wire.height,
+            padding: wire.padding,
+            margin: wire.margin,
+            background: wire.background,
+            color: wire.color,
+            font_size: wire.font_size,
+            font_weight: wire.font_weight,
+            font_family: wire.font_family,
+            font_style: wire.font_style,
+            font_kerning: wire.font_kerning,
+            font_feature_kern: wire.font_feature_kern,
+            line_height: wire.line_height,
+            opacity: wire.opacity,
+            inherited: Arc::clone(default_inherited()),
+            box_data: Arc::clone(default_box()),
+            surround: Arc::clone(default_surround()),
+            flex_grid: Arc::clone(default_flex_grid()),
+            rare: Arc::clone(default_rare()),
+        };
         {
-            self.border_width = 0.0;
+            let group = style.inherited_mut();
+            group.color_rgba = wire.color_rgba;
+            group.text_align = wire.text_align;
+            group.white_space = wire.white_space;
+            group.break_spaces = wire.break_spaces;
+            group.line_height_is_normal = wire.line_height_is_normal;
+            group.line_height_computed_px = wire.line_height_computed_px;
+            group.text_indent = wire.text_indent;
+            group.text_transform = wire.text_transform;
+            group.letter_spacing = wire.letter_spacing;
+            group.word_spacing = wire.word_spacing;
+            group.text_decoration = wire.text_decoration;
+            group.text_overflow = wire.text_overflow;
+            group.font_variant = wire.font_variant;
+            group.word_break = wire.word_break;
+            group.line_break = wire.line_break;
+            group.hanging_punctuation_last = wire.hanging_punctuation_last;
+            group.direction = wire.direction;
+            group.writing_mode = wire.writing_mode;
+            group.unicode_bidi = wire.unicode_bidi;
+            group.visibility = wire.visibility;
+            group.cursor = wire.cursor;
+            group.custom_properties = wire.custom_properties;
         }
+        {
+            let group = style.box_data_mut();
+            group.box_sizing = wire.box_sizing;
+            group.min_width = wire.min_width;
+            group.min_height = wire.min_height;
+            group.max_width = wire.max_width;
+            group.max_height = wire.max_height;
+            group.top = wire.top;
+            group.right = wire.right;
+            group.bottom = wire.bottom;
+            group.left = wire.left;
+            group.z_index = wire.z_index;
+            group.gap = wire.gap;
+            group.overflow = wire.overflow;
+            group.clip = wire.clip;
+            group.overflow_x = wire.overflow_x;
+            group.overflow_y = wire.overflow_y;
+            group.overflow_clip_x = wire.overflow_clip_x;
+            group.overflow_clip_y = wire.overflow_clip_y;
+            group.overflow_clip_margin = wire.overflow_clip_margin;
+            group.overscroll_behavior = wire.overscroll_behavior;
+            group.scroll_initial_target = wire.scroll_initial_target;
+            group.scroll_marker_group = wire.scroll_marker_group;
+            group.overflow_anchor = wire.overflow_anchor;
+        }
+        {
+            let group = style.surround_mut();
+            group.background_image = wire.background_image;
+            group.background_size = wire.background_size;
+            group.background_position = wire.background_position;
+            group.background_repeat = wire.background_repeat;
+            group.background_origin = wire.background_origin;
+            group.background_clip = wire.background_clip;
+            group.background_attachment = wire.background_attachment;
+            group.background_blend_mode = wire.background_blend_mode;
+            group.border_radius = wire.border_radius;
+            group.border_top_left_radius = wire.border_top_left_radius;
+            group.border_top_right_radius = wire.border_top_right_radius;
+            group.border_bottom_right_radius = wire.border_bottom_right_radius;
+            group.border_bottom_left_radius = wire.border_bottom_left_radius;
+            group.border_width = wire.border_width;
+            group.border_color = wire.border_color;
+            group.border_current_color = wire.border_current_color;
+            group.border_styles = wire.border_styles;
+            group.computed_border_widths = wire.computed_border_widths;
+            group.border_top_width = wire.border_top_width;
+            group.border_right_width = wire.border_right_width;
+            group.border_bottom_width = wire.border_bottom_width;
+            group.border_left_width = wire.border_left_width;
+            group.border_top_color = wire.border_top_color;
+            group.border_right_color = wire.border_right_color;
+            group.border_bottom_color = wire.border_bottom_color;
+            group.border_left_color = wire.border_left_color;
+            group.outline_width = wire.outline_width;
+            group.outline_color = wire.outline_color;
+            group.outline_style = wire.outline_style;
+        }
+        {
+            let group = style.flex_grid_mut();
+            group.flex_direction = wire.flex_direction;
+            group.justify_content = wire.justify_content;
+            group.align_items = wire.align_items;
+            group.flex_wrap = wire.flex_wrap;
+            group.flex_grow = wire.flex_grow;
+            group.flex_shrink = wire.flex_shrink;
+            group.flex_basis = wire.flex_basis;
+            group.order = wire.order;
+            group.align_self = wire.align_self;
+            group.align_content = wire.align_content;
+            group.justify_self = wire.justify_self;
+            group.justify_items = wire.justify_items;
+            group.row_gap = wire.row_gap;
+            group.column_gap = wire.column_gap;
+            group.column_width = wire.column_width;
+            group.column_count = wire.column_count;
+            group.column_fill = wire.column_fill;
+            group.grid_template_columns = wire.grid_template_columns;
+            group.grid_column = wire.grid_column;
+            group.grid_ng = wire.grid_ng;
+        }
+        {
+            let group = style.rare_mut();
+            group.contain = wire.contain;
+            group.will_change = wire.will_change;
+            group.filter = wire.filter;
+            group.box_shadow = wire.box_shadow;
+            group.box_shadows = wire.box_shadows;
+            group.backdrop_blur = wire.backdrop_blur;
+            group.text_shadows = wire.text_shadows;
+            group.transform = wire.transform;
+            group.transition = wire.transition;
+            group.animation = wire.animation;
+            group.pointer_events = wire.pointer_events;
+            group.user_select = wire.user_select;
+            group.logical_overrides = wire.logical_overrides;
+            group.border_spacing_x = wire.border_spacing_x;
+            group.border_spacing_y = wire.border_spacing_y;
+            group.border_collapse = wire.border_collapse;
+            group.table_layout_fixed = wire.table_layout_fixed;
+            group.empty_cells_hide = wire.empty_cells_hide;
+            group.caption_side_bottom = wire.caption_side_bottom;
+        }
+        style.share_equivalent_groups(None);
+        style
+    }
+}
+
+impl Serialize for Style {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        StyleWire::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Style {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        StyleWire::deserialize(deserializer).map(Style::from)
+    }
+}
+
+impl Style {
+    #[inline]
+    pub fn color_rgba(&self) -> Option<[f32; 4]> {
+        self.inherited.color_rgba
+    }
+    #[inline]
+    pub fn color_rgba_mut(&mut self) -> &mut Option<[f32; 4]> {
+        &mut Arc::make_mut(&mut self.inherited).color_rgba
+    }
+    #[inline]
+    pub fn set_color_rgba(&mut self, value: Option<[f32; 4]>) {
+        Arc::make_mut(&mut self.inherited).color_rgba = value;
     }
 
+    #[inline]
+    pub fn text_align(&self) -> TextAlign {
+        self.inherited.text_align
+    }
+    #[inline]
+    pub fn text_align_mut(&mut self) -> &mut TextAlign {
+        &mut Arc::make_mut(&mut self.inherited).text_align
+    }
+    #[inline]
+    pub fn set_text_align(&mut self, value: TextAlign) {
+        Arc::make_mut(&mut self.inherited).text_align = value;
+    }
+
+    #[inline]
+    pub fn white_space(&self) -> WhiteSpace {
+        self.inherited.white_space
+    }
+    #[inline]
+    pub fn white_space_mut(&mut self) -> &mut WhiteSpace {
+        &mut Arc::make_mut(&mut self.inherited).white_space
+    }
+    #[inline]
+    pub fn set_white_space(&mut self, value: WhiteSpace) {
+        Arc::make_mut(&mut self.inherited).white_space = value;
+    }
+
+    #[inline]
+    pub fn break_spaces(&self) -> bool {
+        self.inherited.break_spaces
+    }
+    #[inline]
+    pub fn break_spaces_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.inherited).break_spaces
+    }
+    #[inline]
+    pub fn set_break_spaces(&mut self, value: bool) {
+        Arc::make_mut(&mut self.inherited).break_spaces = value;
+    }
+
+    #[inline]
+    pub fn line_height_is_normal(&self) -> bool {
+        self.inherited.line_height_is_normal
+    }
+    #[inline]
+    pub fn line_height_is_normal_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.inherited).line_height_is_normal
+    }
+    #[inline]
+    pub fn set_line_height_is_normal(&mut self, value: bool) {
+        Arc::make_mut(&mut self.inherited).line_height_is_normal = value;
+    }
+
+    #[inline]
+    pub fn line_height_computed_px(&self) -> Option<f32> {
+        self.inherited.line_height_computed_px
+    }
+    #[inline]
+    pub fn line_height_computed_px_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.inherited).line_height_computed_px
+    }
+    #[inline]
+    pub fn set_line_height_computed_px(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.inherited).line_height_computed_px = value;
+    }
+
+    #[inline]
+    pub fn text_indent(&self) -> Dimension {
+        self.inherited.text_indent
+    }
+    #[inline]
+    pub fn text_indent_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.inherited).text_indent
+    }
+    #[inline]
+    pub fn set_text_indent(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.inherited).text_indent = value;
+    }
+
+    #[inline]
+    pub fn text_transform(&self) -> TextTransform {
+        self.inherited.text_transform
+    }
+    #[inline]
+    pub fn text_transform_mut(&mut self) -> &mut TextTransform {
+        &mut Arc::make_mut(&mut self.inherited).text_transform
+    }
+    #[inline]
+    pub fn set_text_transform(&mut self, value: TextTransform) {
+        Arc::make_mut(&mut self.inherited).text_transform = value;
+    }
+
+    #[inline]
+    pub fn letter_spacing(&self) -> f32 {
+        self.inherited.letter_spacing
+    }
+    #[inline]
+    pub fn letter_spacing_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.inherited).letter_spacing
+    }
+    #[inline]
+    pub fn set_letter_spacing(&mut self, value: f32) {
+        Arc::make_mut(&mut self.inherited).letter_spacing = value;
+    }
+
+    #[inline]
+    pub fn word_spacing(&self) -> f32 {
+        self.inherited.word_spacing
+    }
+    #[inline]
+    pub fn word_spacing_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.inherited).word_spacing
+    }
+    #[inline]
+    pub fn set_word_spacing(&mut self, value: f32) {
+        Arc::make_mut(&mut self.inherited).word_spacing = value;
+    }
+
+    #[inline]
+    pub fn text_decoration(&self) -> TextDecoration {
+        self.inherited.text_decoration
+    }
+    #[inline]
+    pub fn text_decoration_mut(&mut self) -> &mut TextDecoration {
+        &mut Arc::make_mut(&mut self.inherited).text_decoration
+    }
+    #[inline]
+    pub fn set_text_decoration(&mut self, value: TextDecoration) {
+        Arc::make_mut(&mut self.inherited).text_decoration = value;
+    }
+
+    #[inline]
+    pub fn text_overflow(&self) -> TextOverflow {
+        self.inherited.text_overflow
+    }
+    #[inline]
+    pub fn text_overflow_mut(&mut self) -> &mut TextOverflow {
+        &mut Arc::make_mut(&mut self.inherited).text_overflow
+    }
+    #[inline]
+    pub fn set_text_overflow(&mut self, value: TextOverflow) {
+        Arc::make_mut(&mut self.inherited).text_overflow = value;
+    }
+
+    #[inline]
+    pub fn font_variant(&self) -> FontVariant {
+        self.inherited.font_variant
+    }
+    #[inline]
+    pub fn font_variant_mut(&mut self) -> &mut FontVariant {
+        &mut Arc::make_mut(&mut self.inherited).font_variant
+    }
+    #[inline]
+    pub fn set_font_variant(&mut self, value: FontVariant) {
+        Arc::make_mut(&mut self.inherited).font_variant = value;
+    }
+
+    #[inline]
+    pub fn word_break(&self) -> WordBreak {
+        self.inherited.word_break
+    }
+    #[inline]
+    pub fn word_break_mut(&mut self) -> &mut WordBreak {
+        &mut Arc::make_mut(&mut self.inherited).word_break
+    }
+    #[inline]
+    pub fn set_word_break(&mut self, value: WordBreak) {
+        Arc::make_mut(&mut self.inherited).word_break = value;
+    }
+
+    #[inline]
+    pub fn line_break(&self) -> LineBreak {
+        self.inherited.line_break
+    }
+    #[inline]
+    pub fn line_break_mut(&mut self) -> &mut LineBreak {
+        &mut Arc::make_mut(&mut self.inherited).line_break
+    }
+    #[inline]
+    pub fn set_line_break(&mut self, value: LineBreak) {
+        Arc::make_mut(&mut self.inherited).line_break = value;
+    }
+
+    #[inline]
+    pub fn hanging_punctuation_last(&self) -> bool {
+        self.inherited.hanging_punctuation_last
+    }
+    #[inline]
+    pub fn hanging_punctuation_last_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.inherited).hanging_punctuation_last
+    }
+    #[inline]
+    pub fn set_hanging_punctuation_last(&mut self, value: bool) {
+        Arc::make_mut(&mut self.inherited).hanging_punctuation_last = value;
+    }
+
+    #[inline]
+    pub fn direction(&self) -> TextDirection {
+        self.inherited.direction
+    }
+    #[inline]
+    pub fn direction_mut(&mut self) -> &mut TextDirection {
+        &mut Arc::make_mut(&mut self.inherited).direction
+    }
+    #[inline]
+    pub fn set_direction(&mut self, value: TextDirection) {
+        Arc::make_mut(&mut self.inherited).direction = value;
+    }
+
+    #[inline]
+    pub fn writing_mode(&self) -> WritingMode {
+        self.inherited.writing_mode
+    }
+    #[inline]
+    pub fn writing_mode_mut(&mut self) -> &mut WritingMode {
+        &mut Arc::make_mut(&mut self.inherited).writing_mode
+    }
+    #[inline]
+    pub fn set_writing_mode(&mut self, value: WritingMode) {
+        Arc::make_mut(&mut self.inherited).writing_mode = value;
+    }
+
+    #[inline]
+    pub fn unicode_bidi(&self) -> UnicodeBidi {
+        self.inherited.unicode_bidi
+    }
+    #[inline]
+    pub fn unicode_bidi_mut(&mut self) -> &mut UnicodeBidi {
+        &mut Arc::make_mut(&mut self.inherited).unicode_bidi
+    }
+    #[inline]
+    pub fn set_unicode_bidi(&mut self, value: UnicodeBidi) {
+        Arc::make_mut(&mut self.inherited).unicode_bidi = value;
+    }
+
+    #[inline]
+    pub fn visibility(&self) -> Visibility {
+        self.inherited.visibility
+    }
+    #[inline]
+    pub fn visibility_mut(&mut self) -> &mut Visibility {
+        &mut Arc::make_mut(&mut self.inherited).visibility
+    }
+    #[inline]
+    pub fn set_visibility(&mut self, value: Visibility) {
+        Arc::make_mut(&mut self.inherited).visibility = value;
+    }
+
+    #[inline]
+    pub fn cursor(&self) -> Cursor {
+        self.inherited.cursor
+    }
+    #[inline]
+    pub fn cursor_mut(&mut self) -> &mut Cursor {
+        &mut Arc::make_mut(&mut self.inherited).cursor
+    }
+    #[inline]
+    pub fn set_cursor(&mut self, value: Cursor) {
+        Arc::make_mut(&mut self.inherited).cursor = value;
+    }
+
+    #[inline]
+    pub fn custom_properties(&self) -> &Option<CustomProperties> {
+        &self.inherited.custom_properties
+    }
+    #[inline]
+    pub fn custom_properties_mut(&mut self) -> &mut Option<CustomProperties> {
+        &mut Arc::make_mut(&mut self.inherited).custom_properties
+    }
+    #[inline]
+    pub fn set_custom_properties(&mut self, value: Option<CustomProperties>) {
+        Arc::make_mut(&mut self.inherited).custom_properties = value;
+    }
+
+    #[inline]
+    pub fn box_sizing(&self) -> BoxSizing {
+        self.box_data.box_sizing
+    }
+    #[inline]
+    pub fn box_sizing_mut(&mut self) -> &mut BoxSizing {
+        &mut Arc::make_mut(&mut self.box_data).box_sizing
+    }
+    #[inline]
+    pub fn set_box_sizing(&mut self, value: BoxSizing) {
+        Arc::make_mut(&mut self.box_data).box_sizing = value;
+    }
+
+    #[inline]
+    pub fn min_width(&self) -> Dimension {
+        self.box_data.min_width
+    }
+    #[inline]
+    pub fn min_width_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).min_width
+    }
+    #[inline]
+    pub fn set_min_width(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).min_width = value;
+    }
+
+    #[inline]
+    pub fn min_height(&self) -> Dimension {
+        self.box_data.min_height
+    }
+    #[inline]
+    pub fn min_height_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).min_height
+    }
+    #[inline]
+    pub fn set_min_height(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).min_height = value;
+    }
+
+    #[inline]
+    pub fn max_width(&self) -> Dimension {
+        self.box_data.max_width
+    }
+    #[inline]
+    pub fn max_width_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).max_width
+    }
+    #[inline]
+    pub fn set_max_width(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).max_width = value;
+    }
+
+    #[inline]
+    pub fn max_height(&self) -> Dimension {
+        self.box_data.max_height
+    }
+    #[inline]
+    pub fn max_height_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).max_height
+    }
+    #[inline]
+    pub fn set_max_height(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).max_height = value;
+    }
+
+    #[inline]
+    pub fn top(&self) -> Dimension {
+        self.box_data.top
+    }
+    #[inline]
+    pub fn top_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).top
+    }
+    #[inline]
+    pub fn set_top(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).top = value;
+    }
+
+    #[inline]
+    pub fn right(&self) -> Dimension {
+        self.box_data.right
+    }
+    #[inline]
+    pub fn right_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).right
+    }
+    #[inline]
+    pub fn set_right(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).right = value;
+    }
+
+    #[inline]
+    pub fn bottom(&self) -> Dimension {
+        self.box_data.bottom
+    }
+    #[inline]
+    pub fn bottom_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).bottom
+    }
+    #[inline]
+    pub fn set_bottom(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).bottom = value;
+    }
+
+    #[inline]
+    pub fn left(&self) -> Dimension {
+        self.box_data.left
+    }
+    #[inline]
+    pub fn left_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.box_data).left
+    }
+    #[inline]
+    pub fn set_left(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.box_data).left = value;
+    }
+
+    #[inline]
+    pub fn z_index(&self) -> i32 {
+        self.box_data.z_index
+    }
+    #[inline]
+    pub fn z_index_mut(&mut self) -> &mut i32 {
+        &mut Arc::make_mut(&mut self.box_data).z_index
+    }
+    #[inline]
+    pub fn set_z_index(&mut self, value: i32) {
+        Arc::make_mut(&mut self.box_data).z_index = value;
+    }
+
+    #[inline]
+    pub fn gap(&self) -> f32 {
+        self.box_data.gap
+    }
+    #[inline]
+    pub fn gap_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.box_data).gap
+    }
+    #[inline]
+    pub fn set_gap(&mut self, value: f32) {
+        Arc::make_mut(&mut self.box_data).gap = value;
+    }
+
+    #[inline]
+    pub fn overflow(&self) -> Overflow {
+        self.box_data.overflow
+    }
+    #[inline]
+    pub fn overflow_mut(&mut self) -> &mut Overflow {
+        &mut Arc::make_mut(&mut self.box_data).overflow
+    }
+    #[inline]
+    pub fn set_overflow(&mut self, value: Overflow) {
+        Arc::make_mut(&mut self.box_data).overflow = value;
+    }
+
+    #[inline]
+    pub fn clip(&self) -> Option<CssClipRect> {
+        self.box_data.clip
+    }
+    #[inline]
+    pub fn clip_mut(&mut self) -> &mut Option<CssClipRect> {
+        &mut Arc::make_mut(&mut self.box_data).clip
+    }
+    #[inline]
+    pub fn set_clip(&mut self, value: Option<CssClipRect>) {
+        Arc::make_mut(&mut self.box_data).clip = value;
+    }
+
+    #[inline]
+    pub fn overflow_x(&self) -> Option<Overflow> {
+        self.box_data.overflow_x
+    }
+    #[inline]
+    pub fn overflow_x_mut(&mut self) -> &mut Option<Overflow> {
+        &mut Arc::make_mut(&mut self.box_data).overflow_x
+    }
+    #[inline]
+    pub fn set_overflow_x(&mut self, value: Option<Overflow>) {
+        Arc::make_mut(&mut self.box_data).overflow_x = value;
+    }
+
+    #[inline]
+    pub fn overflow_y(&self) -> Option<Overflow> {
+        self.box_data.overflow_y
+    }
+    #[inline]
+    pub fn overflow_y_mut(&mut self) -> &mut Option<Overflow> {
+        &mut Arc::make_mut(&mut self.box_data).overflow_y
+    }
+    #[inline]
+    pub fn set_overflow_y(&mut self, value: Option<Overflow>) {
+        Arc::make_mut(&mut self.box_data).overflow_y = value;
+    }
+
+    #[inline]
+    pub fn overflow_clip_x(&self) -> bool {
+        self.box_data.overflow_clip_x
+    }
+    #[inline]
+    pub fn overflow_clip_x_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.box_data).overflow_clip_x
+    }
+    #[inline]
+    pub fn set_overflow_clip_x(&mut self, value: bool) {
+        Arc::make_mut(&mut self.box_data).overflow_clip_x = value;
+    }
+
+    #[inline]
+    pub fn overflow_clip_y(&self) -> bool {
+        self.box_data.overflow_clip_y
+    }
+    #[inline]
+    pub fn overflow_clip_y_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.box_data).overflow_clip_y
+    }
+    #[inline]
+    pub fn set_overflow_clip_y(&mut self, value: bool) {
+        Arc::make_mut(&mut self.box_data).overflow_clip_y = value;
+    }
+
+    #[inline]
+    pub fn overflow_clip_margin(&self) -> (u8, f32) {
+        self.box_data.overflow_clip_margin
+    }
+    #[inline]
+    pub fn overflow_clip_margin_mut(&mut self) -> &mut (u8, f32) {
+        &mut Arc::make_mut(&mut self.box_data).overflow_clip_margin
+    }
+    #[inline]
+    pub fn set_overflow_clip_margin(&mut self, value: (u8, f32)) {
+        if self.box_data.overflow_clip_margin == value {
+            return;
+        }
+        Arc::make_mut(&mut self.box_data).overflow_clip_margin = value;
+    }
+
+    #[inline]
+    pub fn overscroll_behavior(&self) -> OverscrollBehavior {
+        self.box_data.overscroll_behavior
+    }
+    #[inline]
+    pub fn overscroll_behavior_mut(&mut self) -> &mut OverscrollBehavior {
+        &mut Arc::make_mut(&mut self.box_data).overscroll_behavior
+    }
+    #[inline]
+    pub fn set_overscroll_behavior(&mut self, value: OverscrollBehavior) {
+        Arc::make_mut(&mut self.box_data).overscroll_behavior = value;
+    }
+
+    #[inline]
+    pub fn scroll_initial_target(&self) -> ScrollInitialTarget {
+        self.box_data.scroll_initial_target
+    }
+    #[inline]
+    pub fn scroll_initial_target_mut(&mut self) -> &mut ScrollInitialTarget {
+        &mut Arc::make_mut(&mut self.box_data).scroll_initial_target
+    }
+    #[inline]
+    pub fn set_scroll_initial_target(&mut self, value: ScrollInitialTarget) {
+        Arc::make_mut(&mut self.box_data).scroll_initial_target = value;
+    }
+
+    #[inline]
+    pub fn scroll_marker_group(&self) -> ScrollMarkerGroup {
+        self.box_data.scroll_marker_group
+    }
+    #[inline]
+    pub fn scroll_marker_group_mut(&mut self) -> &mut ScrollMarkerGroup {
+        &mut Arc::make_mut(&mut self.box_data).scroll_marker_group
+    }
+    #[inline]
+    pub fn set_scroll_marker_group(&mut self, value: ScrollMarkerGroup) {
+        Arc::make_mut(&mut self.box_data).scroll_marker_group = value;
+    }
+
+    #[inline]
+    pub fn overflow_anchor(&self) -> bool {
+        self.box_data.overflow_anchor
+    }
+    #[inline]
+    pub fn overflow_anchor_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.box_data).overflow_anchor
+    }
+    #[inline]
+    pub fn set_overflow_anchor(&mut self, value: bool) {
+        Arc::make_mut(&mut self.box_data).overflow_anchor = value;
+    }
+
+    #[inline]
+    pub fn background_image(&self) -> &Option<String> {
+        &self.surround.background_image
+    }
+    #[inline]
+    pub fn background_image_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_image
+    }
+    #[inline]
+    pub fn set_background_image(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_image = value;
+    }
+
+    #[inline]
+    pub fn background_size(&self) -> &Option<String> {
+        &self.surround.background_size
+    }
+    #[inline]
+    pub fn background_size_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_size
+    }
+    #[inline]
+    pub fn set_background_size(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_size = value;
+    }
+
+    #[inline]
+    pub fn background_position(&self) -> &Option<String> {
+        &self.surround.background_position
+    }
+    #[inline]
+    pub fn background_position_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_position
+    }
+    #[inline]
+    pub fn set_background_position(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_position = value;
+    }
+
+    #[inline]
+    pub fn background_repeat(&self) -> &Option<String> {
+        &self.surround.background_repeat
+    }
+    #[inline]
+    pub fn background_repeat_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_repeat
+    }
+    #[inline]
+    pub fn set_background_repeat(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_repeat = value;
+    }
+
+    #[inline]
+    pub fn background_origin(&self) -> &Option<String> {
+        &self.surround.background_origin
+    }
+    #[inline]
+    pub fn background_origin_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_origin
+    }
+    #[inline]
+    pub fn set_background_origin(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_origin = value;
+    }
+
+    #[inline]
+    pub fn background_clip(&self) -> &Option<String> {
+        &self.surround.background_clip
+    }
+    #[inline]
+    pub fn background_clip_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_clip
+    }
+    #[inline]
+    pub fn set_background_clip(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_clip = value;
+    }
+
+    #[inline]
+    pub fn background_attachment(&self) -> &Option<String> {
+        &self.surround.background_attachment
+    }
+    #[inline]
+    pub fn background_attachment_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_attachment
+    }
+    #[inline]
+    pub fn set_background_attachment(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_attachment = value;
+    }
+
+    #[inline]
+    pub fn background_blend_mode(&self) -> &Option<String> {
+        &self.surround.background_blend_mode
+    }
+    #[inline]
+    pub fn background_blend_mode_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.surround).background_blend_mode
+    }
+    #[inline]
+    pub fn set_background_blend_mode(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.surround).background_blend_mode = value;
+    }
+
+    #[inline]
+    pub fn border_radius(&self) -> f32 {
+        self.surround.border_radius
+    }
+    #[inline]
+    pub fn border_radius_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.surround).border_radius
+    }
+    #[inline]
+    pub fn set_border_radius(&mut self, value: f32) {
+        Arc::make_mut(&mut self.surround).border_radius = value;
+    }
+
+    #[inline]
+    pub fn border_top_left_radius(&self) -> Option<f32> {
+        self.surround.border_top_left_radius
+    }
+    #[inline]
+    pub fn border_top_left_radius_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_top_left_radius
+    }
+    #[inline]
+    pub fn set_border_top_left_radius(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_top_left_radius = value;
+    }
+
+    #[inline]
+    pub fn border_top_right_radius(&self) -> Option<f32> {
+        self.surround.border_top_right_radius
+    }
+    #[inline]
+    pub fn border_top_right_radius_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_top_right_radius
+    }
+    #[inline]
+    pub fn set_border_top_right_radius(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_top_right_radius = value;
+    }
+
+    #[inline]
+    pub fn border_bottom_right_radius(&self) -> Option<f32> {
+        self.surround.border_bottom_right_radius
+    }
+    #[inline]
+    pub fn border_bottom_right_radius_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_bottom_right_radius
+    }
+    #[inline]
+    pub fn set_border_bottom_right_radius(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_bottom_right_radius = value;
+    }
+
+    #[inline]
+    pub fn border_bottom_left_radius(&self) -> Option<f32> {
+        self.surround.border_bottom_left_radius
+    }
+    #[inline]
+    pub fn border_bottom_left_radius_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_bottom_left_radius
+    }
+    #[inline]
+    pub fn set_border_bottom_left_radius(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_bottom_left_radius = value;
+    }
+
+    #[inline]
+    pub fn border_width(&self) -> f32 {
+        self.surround.border_width
+    }
+    #[inline]
+    pub fn border_width_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.surround).border_width
+    }
+    #[inline]
+    pub fn set_border_width(&mut self, value: f32) {
+        Arc::make_mut(&mut self.surround).border_width = value;
+    }
+
+    #[inline]
+    pub fn border_color(&self) -> Color {
+        self.surround.border_color
+    }
+    #[inline]
+    pub fn border_color_mut(&mut self) -> &mut Color {
+        &mut Arc::make_mut(&mut self.surround).border_color
+    }
+    #[inline]
+    pub fn set_border_color(&mut self, value: Color) {
+        Arc::make_mut(&mut self.surround).border_color = value;
+    }
+
+    #[inline]
+    pub fn border_current_color(&self) -> Option<[bool; 4]> {
+        self.surround.border_current_color
+    }
+    #[inline]
+    pub fn border_current_color_mut(&mut self) -> &mut Option<[bool; 4]> {
+        &mut Arc::make_mut(&mut self.surround).border_current_color
+    }
+    #[inline]
+    pub fn set_border_current_color(&mut self, value: Option<[bool; 4]>) {
+        Arc::make_mut(&mut self.surround).border_current_color = value;
+    }
+
+    #[inline]
+    pub fn border_styles(&self) -> [Option<BorderLineStyle>; 4] {
+        self.surround.border_styles
+    }
+    #[inline]
+    pub fn border_styles_mut(&mut self) -> &mut [Option<BorderLineStyle>; 4] {
+        &mut Arc::make_mut(&mut self.surround).border_styles
+    }
+    #[inline]
+    pub fn set_border_styles(&mut self, value: [Option<BorderLineStyle>; 4]) {
+        Arc::make_mut(&mut self.surround).border_styles = value;
+    }
+
+    #[inline]
+    pub fn computed_border_widths(&self) -> [Option<f32>; 4] {
+        self.surround.computed_border_widths
+    }
+    #[inline]
+    pub fn computed_border_widths_mut(&mut self) -> &mut [Option<f32>; 4] {
+        &mut Arc::make_mut(&mut self.surround).computed_border_widths
+    }
+    #[inline]
+    pub fn set_computed_border_widths(&mut self, value: [Option<f32>; 4]) {
+        Arc::make_mut(&mut self.surround).computed_border_widths = value;
+    }
+
+    #[inline]
+    pub fn border_top_width(&self) -> Option<f32> {
+        self.surround.border_top_width
+    }
+    #[inline]
+    pub fn border_top_width_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_top_width
+    }
+    #[inline]
+    pub fn set_border_top_width(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_top_width = value;
+    }
+
+    #[inline]
+    pub fn border_right_width(&self) -> Option<f32> {
+        self.surround.border_right_width
+    }
+    #[inline]
+    pub fn border_right_width_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_right_width
+    }
+    #[inline]
+    pub fn set_border_right_width(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_right_width = value;
+    }
+
+    #[inline]
+    pub fn border_bottom_width(&self) -> Option<f32> {
+        self.surround.border_bottom_width
+    }
+    #[inline]
+    pub fn border_bottom_width_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_bottom_width
+    }
+    #[inline]
+    pub fn set_border_bottom_width(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_bottom_width = value;
+    }
+
+    #[inline]
+    pub fn border_left_width(&self) -> Option<f32> {
+        self.surround.border_left_width
+    }
+    #[inline]
+    pub fn border_left_width_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.surround).border_left_width
+    }
+    #[inline]
+    pub fn set_border_left_width(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.surround).border_left_width = value;
+    }
+
+    #[inline]
+    pub fn border_top_color(&self) -> Option<Color> {
+        self.surround.border_top_color
+    }
+    #[inline]
+    pub fn border_top_color_mut(&mut self) -> &mut Option<Color> {
+        &mut Arc::make_mut(&mut self.surround).border_top_color
+    }
+    #[inline]
+    pub fn set_border_top_color(&mut self, value: Option<Color>) {
+        Arc::make_mut(&mut self.surround).border_top_color = value;
+    }
+
+    #[inline]
+    pub fn border_right_color(&self) -> Option<Color> {
+        self.surround.border_right_color
+    }
+    #[inline]
+    pub fn border_right_color_mut(&mut self) -> &mut Option<Color> {
+        &mut Arc::make_mut(&mut self.surround).border_right_color
+    }
+    #[inline]
+    pub fn set_border_right_color(&mut self, value: Option<Color>) {
+        Arc::make_mut(&mut self.surround).border_right_color = value;
+    }
+
+    #[inline]
+    pub fn border_bottom_color(&self) -> Option<Color> {
+        self.surround.border_bottom_color
+    }
+    #[inline]
+    pub fn border_bottom_color_mut(&mut self) -> &mut Option<Color> {
+        &mut Arc::make_mut(&mut self.surround).border_bottom_color
+    }
+    #[inline]
+    pub fn set_border_bottom_color(&mut self, value: Option<Color>) {
+        Arc::make_mut(&mut self.surround).border_bottom_color = value;
+    }
+
+    #[inline]
+    pub fn border_left_color(&self) -> Option<Color> {
+        self.surround.border_left_color
+    }
+    #[inline]
+    pub fn border_left_color_mut(&mut self) -> &mut Option<Color> {
+        &mut Arc::make_mut(&mut self.surround).border_left_color
+    }
+    #[inline]
+    pub fn set_border_left_color(&mut self, value: Option<Color>) {
+        Arc::make_mut(&mut self.surround).border_left_color = value;
+    }
+
+    #[inline]
+    pub fn outline_width(&self) -> f32 {
+        self.surround.outline_width
+    }
+    #[inline]
+    pub fn outline_width_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.surround).outline_width
+    }
+    #[inline]
+    pub fn set_outline_width(&mut self, value: f32) {
+        Arc::make_mut(&mut self.surround).outline_width = value;
+    }
+
+    #[inline]
+    pub fn outline_color(&self) -> Color {
+        self.surround.outline_color
+    }
+    #[inline]
+    pub fn outline_color_mut(&mut self) -> &mut Color {
+        &mut Arc::make_mut(&mut self.surround).outline_color
+    }
+    #[inline]
+    pub fn set_outline_color(&mut self, value: Color) {
+        Arc::make_mut(&mut self.surround).outline_color = value;
+    }
+
+    #[inline]
+    pub fn outline_style(&self) -> OutlineStyle {
+        self.surround.outline_style
+    }
+    #[inline]
+    pub fn outline_style_mut(&mut self) -> &mut OutlineStyle {
+        &mut Arc::make_mut(&mut self.surround).outline_style
+    }
+    #[inline]
+    pub fn set_outline_style(&mut self, value: OutlineStyle) {
+        Arc::make_mut(&mut self.surround).outline_style = value;
+    }
+
+    #[inline]
+    pub fn flex_direction(&self) -> FlexDirection {
+        self.flex_grid.flex_direction
+    }
+    #[inline]
+    pub fn flex_direction_mut(&mut self) -> &mut FlexDirection {
+        &mut Arc::make_mut(&mut self.flex_grid).flex_direction
+    }
+    #[inline]
+    pub fn set_flex_direction(&mut self, value: FlexDirection) {
+        Arc::make_mut(&mut self.flex_grid).flex_direction = value;
+    }
+
+    #[inline]
+    pub fn justify_content(&self) -> JustifyContent {
+        self.flex_grid.justify_content
+    }
+    #[inline]
+    pub fn justify_content_mut(&mut self) -> &mut JustifyContent {
+        &mut Arc::make_mut(&mut self.flex_grid).justify_content
+    }
+    #[inline]
+    pub fn set_justify_content(&mut self, value: JustifyContent) {
+        Arc::make_mut(&mut self.flex_grid).justify_content = value;
+    }
+
+    #[inline]
+    pub fn align_items(&self) -> AlignItems {
+        self.flex_grid.align_items
+    }
+    #[inline]
+    pub fn align_items_mut(&mut self) -> &mut AlignItems {
+        &mut Arc::make_mut(&mut self.flex_grid).align_items
+    }
+    #[inline]
+    pub fn set_align_items(&mut self, value: AlignItems) {
+        Arc::make_mut(&mut self.flex_grid).align_items = value;
+    }
+
+    #[inline]
+    pub fn flex_wrap(&self) -> FlexWrap {
+        self.flex_grid.flex_wrap
+    }
+    #[inline]
+    pub fn flex_wrap_mut(&mut self) -> &mut FlexWrap {
+        &mut Arc::make_mut(&mut self.flex_grid).flex_wrap
+    }
+    #[inline]
+    pub fn set_flex_wrap(&mut self, value: FlexWrap) {
+        Arc::make_mut(&mut self.flex_grid).flex_wrap = value;
+    }
+
+    #[inline]
+    pub fn flex_grow(&self) -> f32 {
+        self.flex_grid.flex_grow
+    }
+    #[inline]
+    pub fn flex_grow_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.flex_grid).flex_grow
+    }
+    #[inline]
+    pub fn set_flex_grow(&mut self, value: f32) {
+        Arc::make_mut(&mut self.flex_grid).flex_grow = value;
+    }
+
+    #[inline]
+    pub fn flex_shrink(&self) -> f32 {
+        self.flex_grid.flex_shrink
+    }
+    #[inline]
+    pub fn flex_shrink_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.flex_grid).flex_shrink
+    }
+    #[inline]
+    pub fn set_flex_shrink(&mut self, value: f32) {
+        Arc::make_mut(&mut self.flex_grid).flex_shrink = value;
+    }
+
+    #[inline]
+    pub fn flex_basis(&self) -> Dimension {
+        self.flex_grid.flex_basis
+    }
+    #[inline]
+    pub fn flex_basis_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.flex_grid).flex_basis
+    }
+    #[inline]
+    pub fn set_flex_basis(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.flex_grid).flex_basis = value;
+    }
+
+    #[inline]
+    pub fn order(&self) -> i32 {
+        self.flex_grid.order
+    }
+    #[inline]
+    pub fn order_mut(&mut self) -> &mut i32 {
+        &mut Arc::make_mut(&mut self.flex_grid).order
+    }
+    #[inline]
+    pub fn set_order(&mut self, value: i32) {
+        Arc::make_mut(&mut self.flex_grid).order = value;
+    }
+
+    #[inline]
+    pub fn align_self(&self) -> AlignSelf {
+        self.flex_grid.align_self
+    }
+    #[inline]
+    pub fn align_self_mut(&mut self) -> &mut AlignSelf {
+        &mut Arc::make_mut(&mut self.flex_grid).align_self
+    }
+    #[inline]
+    pub fn set_align_self(&mut self, value: AlignSelf) {
+        Arc::make_mut(&mut self.flex_grid).align_self = value;
+    }
+
+    #[inline]
+    pub fn align_content(&self) -> AlignContent {
+        self.flex_grid.align_content
+    }
+    #[inline]
+    pub fn align_content_mut(&mut self) -> &mut AlignContent {
+        &mut Arc::make_mut(&mut self.flex_grid).align_content
+    }
+    #[inline]
+    pub fn set_align_content(&mut self, value: AlignContent) {
+        Arc::make_mut(&mut self.flex_grid).align_content = value;
+    }
+
+    #[inline]
+    pub fn justify_self(&self) -> AlignSelf {
+        self.flex_grid.justify_self
+    }
+    #[inline]
+    pub fn justify_self_mut(&mut self) -> &mut AlignSelf {
+        &mut Arc::make_mut(&mut self.flex_grid).justify_self
+    }
+    #[inline]
+    pub fn set_justify_self(&mut self, value: AlignSelf) {
+        Arc::make_mut(&mut self.flex_grid).justify_self = value;
+    }
+
+    #[inline]
+    pub fn justify_items(&self) -> AlignItems {
+        self.flex_grid.justify_items
+    }
+    #[inline]
+    pub fn justify_items_mut(&mut self) -> &mut AlignItems {
+        &mut Arc::make_mut(&mut self.flex_grid).justify_items
+    }
+    #[inline]
+    pub fn set_justify_items(&mut self, value: AlignItems) {
+        Arc::make_mut(&mut self.flex_grid).justify_items = value;
+    }
+
+    #[inline]
+    pub fn row_gap(&self) -> Option<f32> {
+        self.flex_grid.row_gap
+    }
+    #[inline]
+    pub fn row_gap_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.flex_grid).row_gap
+    }
+    #[inline]
+    pub fn set_row_gap(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.flex_grid).row_gap = value;
+    }
+
+    #[inline]
+    pub fn column_gap(&self) -> Option<f32> {
+        self.flex_grid.column_gap
+    }
+    #[inline]
+    pub fn column_gap_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.flex_grid).column_gap
+    }
+    #[inline]
+    pub fn set_column_gap(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.flex_grid).column_gap = value;
+    }
+
+    #[inline]
+    pub fn column_width(&self) -> Dimension {
+        self.flex_grid.column_width
+    }
+    #[inline]
+    pub fn column_width_mut(&mut self) -> &mut Dimension {
+        &mut Arc::make_mut(&mut self.flex_grid).column_width
+    }
+    #[inline]
+    pub fn set_column_width(&mut self, value: Dimension) {
+        Arc::make_mut(&mut self.flex_grid).column_width = value;
+    }
+
+    #[inline]
+    pub fn column_count(&self) -> Option<u32> {
+        self.flex_grid.column_count
+    }
+    #[inline]
+    pub fn column_count_mut(&mut self) -> &mut Option<u32> {
+        &mut Arc::make_mut(&mut self.flex_grid).column_count
+    }
+    #[inline]
+    pub fn set_column_count(&mut self, value: Option<u32>) {
+        Arc::make_mut(&mut self.flex_grid).column_count = value;
+    }
+
+    #[inline]
+    pub fn column_fill(&self) -> ColumnFill {
+        self.flex_grid.column_fill
+    }
+    #[inline]
+    pub fn column_fill_mut(&mut self) -> &mut ColumnFill {
+        &mut Arc::make_mut(&mut self.flex_grid).column_fill
+    }
+    #[inline]
+    pub fn set_column_fill(&mut self, value: ColumnFill) {
+        Arc::make_mut(&mut self.flex_grid).column_fill = value;
+    }
+
+    #[inline]
+    pub fn grid_template_columns(&self) -> &Option<String> {
+        &self.flex_grid.grid_template_columns
+    }
+    #[inline]
+    pub fn grid_template_columns_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.flex_grid).grid_template_columns
+    }
+    #[inline]
+    pub fn set_grid_template_columns(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.flex_grid).grid_template_columns = value;
+    }
+
+    #[inline]
+    pub fn grid_column(&self) -> &Option<String> {
+        &self.flex_grid.grid_column
+    }
+    #[inline]
+    pub fn grid_column_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.flex_grid).grid_column
+    }
+    #[inline]
+    pub fn set_grid_column(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.flex_grid).grid_column = value;
+    }
+
+    #[inline]
+    pub fn grid_ng(&self) -> &Option<Box<GridNg>> {
+        &self.flex_grid.grid_ng
+    }
+    #[inline]
+    pub fn grid_ng_slot_mut(&mut self) -> &mut Option<Box<GridNg>> {
+        &mut Arc::make_mut(&mut self.flex_grid).grid_ng
+    }
+    #[inline]
+    pub fn set_grid_ng(&mut self, value: Option<Box<GridNg>>) {
+        Arc::make_mut(&mut self.flex_grid).grid_ng = value;
+    }
+
+    #[inline]
+    pub fn contain(&self) -> Contain {
+        self.rare.contain
+    }
+    #[inline]
+    pub fn contain_mut(&mut self) -> &mut Contain {
+        &mut Arc::make_mut(&mut self.rare).contain
+    }
+    #[inline]
+    pub fn set_contain(&mut self, value: Contain) {
+        Arc::make_mut(&mut self.rare).contain = value;
+    }
+
+    #[inline]
+    pub fn will_change(&self) -> WillChange {
+        self.rare.will_change
+    }
+    #[inline]
+    pub fn will_change_mut(&mut self) -> &mut WillChange {
+        &mut Arc::make_mut(&mut self.rare).will_change
+    }
+    #[inline]
+    pub fn set_will_change(&mut self, value: WillChange) {
+        Arc::make_mut(&mut self.rare).will_change = value;
+    }
+
+    #[inline]
+    pub fn filter(&self) -> &Option<String> {
+        &self.rare.filter
+    }
+    #[inline]
+    pub fn filter_mut(&mut self) -> &mut Option<String> {
+        &mut Arc::make_mut(&mut self.rare).filter
+    }
+    #[inline]
+    pub fn set_filter(&mut self, value: Option<String>) {
+        Arc::make_mut(&mut self.rare).filter = value;
+    }
+
+    #[inline]
+    pub fn box_shadow(&self) -> Option<BoxShadow> {
+        self.rare.box_shadow
+    }
+    #[inline]
+    pub fn box_shadow_mut(&mut self) -> &mut Option<BoxShadow> {
+        &mut Arc::make_mut(&mut self.rare).box_shadow
+    }
+    #[inline]
+    pub fn set_box_shadow(&mut self, value: Option<BoxShadow>) {
+        Arc::make_mut(&mut self.rare).box_shadow = value;
+    }
+
+    #[inline]
+    pub fn box_shadows(&self) -> &Vec<BoxShadow> {
+        &self.rare.box_shadows
+    }
+    #[inline]
+    pub fn box_shadows_mut(&mut self) -> &mut Vec<BoxShadow> {
+        &mut Arc::make_mut(&mut self.rare).box_shadows
+    }
+    #[inline]
+    pub fn set_box_shadows(&mut self, value: Vec<BoxShadow>) {
+        Arc::make_mut(&mut self.rare).box_shadows = value;
+    }
+
+    #[inline]
+    pub fn backdrop_blur(&self) -> Option<f32> {
+        self.rare.backdrop_blur
+    }
+    #[inline]
+    pub fn backdrop_blur_mut(&mut self) -> &mut Option<f32> {
+        &mut Arc::make_mut(&mut self.rare).backdrop_blur
+    }
+    #[inline]
+    pub fn set_backdrop_blur(&mut self, value: Option<f32>) {
+        Arc::make_mut(&mut self.rare).backdrop_blur = value;
+    }
+
+    #[inline]
+    pub fn text_shadows(&self) -> &Vec<TextShadow> {
+        &self.rare.text_shadows
+    }
+    #[inline]
+    pub fn text_shadows_mut(&mut self) -> &mut Vec<TextShadow> {
+        &mut Arc::make_mut(&mut self.rare).text_shadows
+    }
+    #[inline]
+    pub fn set_text_shadows(&mut self, value: Vec<TextShadow>) {
+        Arc::make_mut(&mut self.rare).text_shadows = value;
+    }
+
+    #[inline]
+    pub fn transform(&self) -> Transform2D {
+        self.rare.transform
+    }
+    #[inline]
+    pub fn transform_mut(&mut self) -> &mut Transform2D {
+        &mut Arc::make_mut(&mut self.rare).transform
+    }
+    #[inline]
+    pub fn set_transform(&mut self, value: Transform2D) {
+        Arc::make_mut(&mut self.rare).transform = value;
+    }
+
+    #[inline]
+    pub fn transition(&self) -> &Option<Transition> {
+        &self.rare.transition
+    }
+    #[inline]
+    pub fn transition_mut(&mut self) -> &mut Option<Transition> {
+        &mut Arc::make_mut(&mut self.rare).transition
+    }
+    #[inline]
+    pub fn set_transition(&mut self, value: Option<Transition>) {
+        Arc::make_mut(&mut self.rare).transition = value;
+    }
+
+    #[inline]
+    pub fn animation(&self) -> &Option<Animation> {
+        &self.rare.animation
+    }
+    #[inline]
+    pub fn animation_mut(&mut self) -> &mut Option<Animation> {
+        &mut Arc::make_mut(&mut self.rare).animation
+    }
+    #[inline]
+    pub fn set_animation(&mut self, value: Option<Animation>) {
+        Arc::make_mut(&mut self.rare).animation = value;
+    }
+
+    #[inline]
+    pub fn pointer_events(&self) -> PointerEvents {
+        self.rare.pointer_events
+    }
+    #[inline]
+    pub fn pointer_events_mut(&mut self) -> &mut PointerEvents {
+        &mut Arc::make_mut(&mut self.rare).pointer_events
+    }
+    #[inline]
+    pub fn set_pointer_events(&mut self, value: PointerEvents) {
+        Arc::make_mut(&mut self.rare).pointer_events = value;
+    }
+
+    #[inline]
+    pub fn user_select(&self) -> UserSelect {
+        self.rare.user_select
+    }
+    #[inline]
+    pub fn user_select_mut(&mut self) -> &mut UserSelect {
+        &mut Arc::make_mut(&mut self.rare).user_select
+    }
+    #[inline]
+    pub fn set_user_select(&mut self, value: UserSelect) {
+        Arc::make_mut(&mut self.rare).user_select = value;
+    }
+
+    #[inline]
+    pub fn logical_overrides(&self) -> &Option<Box<LogicalOverrides>> {
+        &self.rare.logical_overrides
+    }
+    #[inline]
+    pub fn logical_overrides_mut(&mut self) -> &mut Option<Box<LogicalOverrides>> {
+        &mut Arc::make_mut(&mut self.rare).logical_overrides
+    }
+    #[inline]
+    pub fn set_logical_overrides(&mut self, value: Option<Box<LogicalOverrides>>) {
+        Arc::make_mut(&mut self.rare).logical_overrides = value;
+    }
+
+    #[inline]
+    pub fn border_spacing_x(&self) -> f32 {
+        self.rare.border_spacing_x
+    }
+    #[inline]
+    pub fn border_spacing_x_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.rare).border_spacing_x
+    }
+    #[inline]
+    pub fn set_border_spacing_x(&mut self, value: f32) {
+        Arc::make_mut(&mut self.rare).border_spacing_x = value;
+    }
+
+    #[inline]
+    pub fn border_spacing_y(&self) -> f32 {
+        self.rare.border_spacing_y
+    }
+    #[inline]
+    pub fn border_spacing_y_mut(&mut self) -> &mut f32 {
+        &mut Arc::make_mut(&mut self.rare).border_spacing_y
+    }
+    #[inline]
+    pub fn set_border_spacing_y(&mut self, value: f32) {
+        Arc::make_mut(&mut self.rare).border_spacing_y = value;
+    }
+
+    #[inline]
+    pub fn border_collapse(&self) -> bool {
+        self.rare.border_collapse
+    }
+    #[inline]
+    pub fn border_collapse_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.rare).border_collapse
+    }
+    #[inline]
+    pub fn set_border_collapse(&mut self, value: bool) {
+        Arc::make_mut(&mut self.rare).border_collapse = value;
+    }
+
+    #[inline]
+    pub fn table_layout_fixed(&self) -> bool {
+        self.rare.table_layout_fixed
+    }
+    #[inline]
+    pub fn table_layout_fixed_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.rare).table_layout_fixed
+    }
+    #[inline]
+    pub fn set_table_layout_fixed(&mut self, value: bool) {
+        Arc::make_mut(&mut self.rare).table_layout_fixed = value;
+    }
+
+    #[inline]
+    pub fn empty_cells_hide(&self) -> bool {
+        self.rare.empty_cells_hide
+    }
+    #[inline]
+    pub fn empty_cells_hide_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.rare).empty_cells_hide
+    }
+    #[inline]
+    pub fn set_empty_cells_hide(&mut self, value: bool) {
+        Arc::make_mut(&mut self.rare).empty_cells_hide = value;
+    }
+
+    #[inline]
+    pub fn caption_side_bottom(&self) -> bool {
+        self.rare.caption_side_bottom
+    }
+    #[inline]
+    pub fn caption_side_bottom_mut(&mut self) -> &mut bool {
+        &mut Arc::make_mut(&mut self.rare).caption_side_bottom
+    }
+    #[inline]
+    pub fn set_caption_side_bottom(&mut self, value: bool) {
+        Arc::make_mut(&mut self.rare).caption_side_bottom = value;
+    }
+
+    #[inline]
+    pub fn inherited(&self) -> &StyleInherited {
+        &self.inherited
+    }
+    #[inline]
+    pub fn inherited_mut(&mut self) -> &mut StyleInherited {
+        Arc::make_mut(&mut self.inherited)
+    }
+
+    #[inline]
+    pub fn box_data(&self) -> &StyleBox {
+        &self.box_data
+    }
+    #[inline]
+    pub fn box_data_mut(&mut self) -> &mut StyleBox {
+        Arc::make_mut(&mut self.box_data)
+    }
+
+    #[inline]
+    pub fn surround(&self) -> &StyleSurround {
+        &self.surround
+    }
+    #[inline]
+    pub fn surround_mut(&mut self) -> &mut StyleSurround {
+        Arc::make_mut(&mut self.surround)
+    }
+
+    #[inline]
+    pub fn flex_grid(&self) -> &StyleFlexGrid {
+        &self.flex_grid
+    }
+    #[inline]
+    pub fn flex_grid_mut(&mut self) -> &mut StyleFlexGrid {
+        Arc::make_mut(&mut self.flex_grid)
+    }
+
+    #[inline]
+    pub fn rare(&self) -> &StyleRare {
+        &self.rare
+    }
+    #[inline]
+    pub fn rare_mut(&mut self) -> &mut StyleRare {
+        Arc::make_mut(&mut self.rare)
+    }
+
+    /// Re-share subgroups whose contents match the interned default or `parent`.
+    pub fn share_equivalent_groups(&mut self, parent: Option<&Style>) {
+        intern_group(
+            &mut self.inherited,
+            parent.map(|style| &style.inherited),
+            default_inherited(),
+        );
+        intern_group(
+            &mut self.box_data,
+            parent.map(|style| &style.box_data),
+            default_box(),
+        );
+        intern_group(
+            &mut self.surround,
+            parent.map(|style| &style.surround),
+            default_surround(),
+        );
+        intern_group(
+            &mut self.flex_grid,
+            parent.map(|style| &style.flex_grid),
+            default_flex_grid(),
+        );
+        intern_group(
+            &mut self.rare,
+            parent.map(|style| &style.rare),
+            default_rare(),
+        );
+    }
+}
+
+impl Style {
     /// Equality that ignores `display`.
-    ///
-    /// Layout's Show-slot path used to `clone` both styles, zero `display`,
-    /// then `PartialEq`. `Style` owns `Option<String>` layers and an optional
-    /// `HashMap`, so that clone ran on every reactive rebuild even when only
-    /// visibility toggled. Destructuring so a newly added field fails to
-    /// compile here instead of silently dropping out of the comparison.
     pub fn eq_except_display(&self, other: &Self) -> bool {
         if std::ptr::eq(self, other) {
             return true;
@@ -628,399 +2396,73 @@ impl Style {
         if self.display == other.display {
             return self == other;
         }
-        let Style {
-            display: _,
-            position,
-            float,
-            clear,
-            flex_direction,
-            justify_content,
-            align_items,
-            flex_wrap,
-            flex_grow,
-            flex_shrink,
-            top,
-            right,
-            bottom,
-            left,
-            z_index,
-            gap,
-            row_gap,
-            column_gap,
-            column_width,
-            column_count,
-            column_fill,
-            border_spacing_x,
-            border_spacing_y,
-            border_collapse,
-            table_layout_fixed,
-            empty_cells_hide,
-            caption_side_bottom,
-            padding,
-            margin,
-            box_sizing,
-            width,
-            height,
-            min_width,
-            min_height,
-            max_width,
-            max_height,
-            overflow,
-            clip,
-            overflow_x,
-            overflow_y,
-            overflow_clip_x,
-            overflow_clip_y,
-            overflow_clip_margin,
-            overscroll_behavior,
-            scroll_initial_target,
-            scroll_marker_group,
-            overflow_anchor,
-            background,
-            background_image,
-            background_size,
-            background_position,
-            background_repeat,
-            background_origin,
-            background_clip,
-            background_attachment,
-            background_blend_mode,
-            color,
-            color_rgba,
-            font_size,
-            font_weight,
-            border_radius,
-            border_top_left_radius,
-            border_top_right_radius,
-            border_bottom_right_radius,
-            border_bottom_left_radius,
-            border_width,
-            border_color,
-            border_current_color,
-            border_styles,
-            computed_border_widths,
-            border_top_width,
-            border_right_width,
-            border_bottom_width,
-            border_left_width,
-            border_top_color,
-            border_right_color,
-            border_bottom_color,
-            border_left_color,
-            opacity,
-            text_align,
-            white_space,
-            line_height,
-            line_height_is_normal,
-            line_height_computed_px,
-            text_indent,
-            text_transform,
-            letter_spacing,
-            word_spacing,
-            text_decoration,
-            text_overflow,
-            font_family,
-            font_style,
-            font_variant,
-            font_kerning,
-            font_feature_kern,
-            word_break,
-            line_break,
-            hanging_punctuation_last,
-            break_spaces,
-            direction,
-            unicode_bidi,
-            writing_mode,
-            logical_overrides,
-            custom_properties,
-            contain,
-            will_change,
-            filter,
-            box_shadow,
-            box_shadows,
-            backdrop_blur,
-            text_shadows,
-            transform,
-            transition,
-            animation,
-            flex_basis,
-            order,
-            align_self,
-            align_content,
-            justify_self,
-            justify_items,
-            grid_template_columns,
-            grid_column,
-            grid_ng,
-            cursor,
-            pointer_events,
-            user_select,
-            visibility,
-            outline_width,
-            outline_color,
-            outline_style,
-        } = self;
-        let Style {
-            display: _,
-            position: position_b,
-            float: float_b,
-            clear: clear_b,
-            flex_direction: flex_direction_b,
-            justify_content: justify_content_b,
-            align_items: align_items_b,
-            flex_wrap: flex_wrap_b,
-            flex_grow: flex_grow_b,
-            flex_shrink: flex_shrink_b,
-            top: top_b,
-            right: right_b,
-            bottom: bottom_b,
-            left: left_b,
-            z_index: z_index_b,
-            gap: gap_b,
-            row_gap: row_gap_b,
-            column_gap: column_gap_b,
-            column_width: column_width_b,
-            column_count: column_count_b,
-            column_fill: column_fill_b,
-            border_spacing_x: border_spacing_x_b,
-            border_spacing_y: border_spacing_y_b,
-            border_collapse: border_collapse_b,
-            table_layout_fixed: table_layout_fixed_b,
-            empty_cells_hide: empty_cells_hide_b,
-            caption_side_bottom: caption_side_bottom_b,
-            padding: padding_b,
-            margin: margin_b,
-            box_sizing: box_sizing_b,
-            width: width_b,
-            height: height_b,
-            min_width: min_width_b,
-            min_height: min_height_b,
-            max_width: max_width_b,
-            max_height: max_height_b,
-            overflow: overflow_b,
-            clip: clip_b,
-            overflow_x: overflow_x_b,
-            overflow_y: overflow_y_b,
-            overflow_clip_x: overflow_clip_x_b,
-            overflow_clip_y: overflow_clip_y_b,
-            overflow_clip_margin: overflow_clip_margin_b,
-            overscroll_behavior: overscroll_behavior_b,
-            scroll_initial_target: scroll_initial_target_b,
-            scroll_marker_group: scroll_marker_group_b,
-            overflow_anchor: overflow_anchor_b,
-            background: background_b,
-            background_image: background_image_b,
-            background_size: background_size_b,
-            background_position: background_position_b,
-            background_repeat: background_repeat_b,
-            background_origin: background_origin_b,
-            background_clip: background_clip_b,
-            background_attachment: background_attachment_b,
-            background_blend_mode: background_blend_mode_b,
-            color: color_b,
-            color_rgba: color_rgba_b,
-            font_size: font_size_b,
-            font_weight: font_weight_b,
-            border_radius: border_radius_b,
-            border_top_left_radius: border_top_left_radius_b,
-            border_top_right_radius: border_top_right_radius_b,
-            border_bottom_right_radius: border_bottom_right_radius_b,
-            border_bottom_left_radius: border_bottom_left_radius_b,
-            border_width: border_width_b,
-            border_color: border_color_b,
-            border_current_color: border_current_color_b,
-            border_styles: border_styles_b,
-            computed_border_widths: computed_border_widths_b,
-            border_top_width: border_top_width_b,
-            border_right_width: border_right_width_b,
-            border_bottom_width: border_bottom_width_b,
-            border_left_width: border_left_width_b,
-            border_top_color: border_top_color_b,
-            border_right_color: border_right_color_b,
-            border_bottom_color: border_bottom_color_b,
-            border_left_color: border_left_color_b,
-            opacity: opacity_b,
-            text_align: text_align_b,
-            white_space: white_space_b,
-            line_height: line_height_b,
-            line_height_is_normal: line_height_is_normal_b,
-            line_height_computed_px: line_height_computed_px_b,
-            text_indent: text_indent_b,
-            text_transform: text_transform_b,
-            letter_spacing: letter_spacing_b,
-            word_spacing: word_spacing_b,
-            text_decoration: text_decoration_b,
-            text_overflow: text_overflow_b,
-            font_family: font_family_b,
-            font_style: font_style_b,
-            font_variant: font_variant_b,
-            font_kerning: font_kerning_b,
-            font_feature_kern: font_feature_kern_b,
-            word_break: word_break_b,
-            line_break: line_break_b,
-            hanging_punctuation_last: hanging_punctuation_last_b,
-            break_spaces: break_spaces_b,
-            direction: direction_b,
-            unicode_bidi: unicode_bidi_b,
-            writing_mode: writing_mode_b,
-            logical_overrides: logical_overrides_b,
-            custom_properties: custom_properties_b,
-            contain: contain_b,
-            will_change: will_change_b,
-            filter: filter_b,
-            box_shadow: box_shadow_b,
-            box_shadows: box_shadows_b,
-            backdrop_blur: backdrop_blur_b,
-            text_shadows: text_shadows_b,
-            transform: transform_b,
-            transition: transition_b,
-            animation: animation_b,
-            flex_basis: flex_basis_b,
-            order: order_b,
-            align_self: align_self_b,
-            align_content: align_content_b,
-            justify_self: justify_self_b,
-            justify_items: justify_items_b,
-            grid_template_columns: grid_template_columns_b,
-            grid_column: grid_column_b,
-            grid_ng: grid_ng_b,
-            cursor: cursor_b,
-            pointer_events: pointer_events_b,
-            user_select: user_select_b,
-            visibility: visibility_b,
-            outline_width: outline_width_b,
-            outline_color: outline_color_b,
-            outline_style: outline_style_b,
-        } = other;
-        position == position_b
-            && float == float_b
-            && clear == clear_b
-            && flex_direction == flex_direction_b
-            && justify_content == justify_content_b
-            && align_items == align_items_b
-            && flex_wrap == flex_wrap_b
-            && flex_grow == flex_grow_b
-            && flex_shrink == flex_shrink_b
-            && top == top_b
-            && right == right_b
-            && bottom == bottom_b
-            && left == left_b
-            && z_index == z_index_b
-            && gap == gap_b
-            && row_gap == row_gap_b
-            && column_gap == column_gap_b
-            && column_width == column_width_b
-            && column_count == column_count_b
-            && column_fill == column_fill_b
-            && border_spacing_x == border_spacing_x_b
-            && border_spacing_y == border_spacing_y_b
-            && border_collapse == border_collapse_b
-            && table_layout_fixed == table_layout_fixed_b
-            && empty_cells_hide == empty_cells_hide_b
-            && caption_side_bottom == caption_side_bottom_b
-            && padding == padding_b
-            && margin == margin_b
-            && box_sizing == box_sizing_b
-            && width == width_b
-            && height == height_b
-            && min_width == min_width_b
-            && min_height == min_height_b
-            && max_width == max_width_b
-            && max_height == max_height_b
-            && overflow == overflow_b
-            && clip == clip_b
-            && overflow_x == overflow_x_b
-            && overflow_y == overflow_y_b
-            && overflow_clip_x == overflow_clip_x_b
-            && overflow_clip_y == overflow_clip_y_b
-            && overflow_clip_margin == overflow_clip_margin_b
-            && overscroll_behavior == overscroll_behavior_b
-            && scroll_initial_target == scroll_initial_target_b
-            && scroll_marker_group == scroll_marker_group_b
-            && overflow_anchor == overflow_anchor_b
-            && background == background_b
-            && background_image == background_image_b
-            && background_size == background_size_b
-            && background_position == background_position_b
-            && background_repeat == background_repeat_b
-            && background_origin == background_origin_b
-            && background_clip == background_clip_b
-            && background_attachment == background_attachment_b
-            && background_blend_mode == background_blend_mode_b
-            && color == color_b
-            && color_rgba == color_rgba_b
-            && font_size == font_size_b
-            && font_weight == font_weight_b
-            && border_radius == border_radius_b
-            && border_top_left_radius == border_top_left_radius_b
-            && border_top_right_radius == border_top_right_radius_b
-            && border_bottom_right_radius == border_bottom_right_radius_b
-            && border_bottom_left_radius == border_bottom_left_radius_b
-            && border_width == border_width_b
-            && border_color == border_color_b
-            && border_current_color == border_current_color_b
-            && border_styles == border_styles_b
-            && computed_border_widths == computed_border_widths_b
-            && border_top_width == border_top_width_b
-            && border_right_width == border_right_width_b
-            && border_bottom_width == border_bottom_width_b
-            && border_left_width == border_left_width_b
-            && border_top_color == border_top_color_b
-            && border_right_color == border_right_color_b
-            && border_bottom_color == border_bottom_color_b
-            && border_left_color == border_left_color_b
-            && opacity == opacity_b
-            && text_align == text_align_b
-            && white_space == white_space_b
-            && line_height == line_height_b
-            && line_height_is_normal == line_height_is_normal_b
-            && line_height_computed_px == line_height_computed_px_b
-            && text_indent == text_indent_b
-            && text_transform == text_transform_b
-            && letter_spacing == letter_spacing_b
-            && word_spacing == word_spacing_b
-            && text_decoration == text_decoration_b
-            && text_overflow == text_overflow_b
-            && font_family == font_family_b
-            && font_style == font_style_b
-            && font_variant == font_variant_b
-            && font_kerning == font_kerning_b
-            && font_feature_kern == font_feature_kern_b
-            && word_break == word_break_b
-            && line_break == line_break_b
-            && hanging_punctuation_last == hanging_punctuation_last_b
-            && break_spaces == break_spaces_b
-            && direction == direction_b
-            && unicode_bidi == unicode_bidi_b
-            && writing_mode == writing_mode_b
-            && logical_overrides == logical_overrides_b
-            && custom_properties == custom_properties_b
-            && contain == contain_b
-            && will_change == will_change_b
-            && filter == filter_b
-            && box_shadow == box_shadow_b
-            && box_shadows == box_shadows_b
-            && backdrop_blur == backdrop_blur_b
-            && text_shadows == text_shadows_b
-            && transform == transform_b
-            && transition == transition_b
-            && animation == animation_b
-            && flex_basis == flex_basis_b
-            && order == order_b
-            && align_self == align_self_b
-            && align_content == align_content_b
-            && justify_self == justify_self_b
-            && justify_items == justify_items_b
-            && grid_template_columns == grid_template_columns_b
-            && grid_column == grid_column_b
-            && grid_ng == grid_ng_b
-            && cursor == cursor_b
-            && pointer_events == pointer_events_b
-            && user_select == user_select_b
-            && visibility == visibility_b
-            && outline_width == outline_width_b
-            && outline_color == outline_color_b
-            && outline_style == outline_style_b
+        if self.position != other.position {
+            return false;
+        }
+        if self.float != other.float {
+            return false;
+        }
+        if self.clear != other.clear {
+            return false;
+        }
+        if self.width != other.width {
+            return false;
+        }
+        if self.height != other.height {
+            return false;
+        }
+        if self.padding != other.padding {
+            return false;
+        }
+        if self.margin != other.margin {
+            return false;
+        }
+        if self.background != other.background {
+            return false;
+        }
+        if self.color != other.color {
+            return false;
+        }
+        if self.font_size != other.font_size {
+            return false;
+        }
+        if self.font_weight != other.font_weight {
+            return false;
+        }
+        if self.font_family != other.font_family {
+            return false;
+        }
+        if self.font_style != other.font_style {
+            return false;
+        }
+        if self.font_kerning != other.font_kerning {
+            return false;
+        }
+        if self.font_feature_kern != other.font_feature_kern {
+            return false;
+        }
+        if self.line_height != other.line_height {
+            return false;
+        }
+        if self.opacity != other.opacity {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.inherited, &other.inherited) || self.inherited == other.inherited) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.box_data, &other.box_data) || self.box_data == other.box_data) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.surround, &other.surround) || self.surround == other.surround) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.flex_grid, &other.flex_grid) || self.flex_grid == other.flex_grid) {
+            return false;
+        }
+        if !(Arc::ptr_eq(&self.rare, &other.rare) || self.rare == other.rare) {
+            return false;
+        }
+        true
     }
 }
 
@@ -1037,14 +2479,72 @@ const fn default_text_indent() -> Dimension {
 }
 
 impl Style {
+    pub fn has_box_shadow(&self) -> bool {
+        self.box_shadow().is_some() || !self.box_shadows().is_empty()
+    }
+
+    /// First declared shadow, then the rest. Painters that need CSS order
+    /// (first on top) reverse this after splitting inset from outer.
+    pub fn box_shadow_layers(&self) -> impl Iterator<Item = &BoxShadow> {
+        self.rare
+            .box_shadow
+            .iter()
+            .chain(self.rare.box_shadows.iter())
+    }
+
+    /// Whether `resolve_used_border_widths` would change anything, so a
+    /// shared style is copied only when a used width actually differs.
+    pub fn needs_used_border_widths(&self) -> bool {
+        let hidden =
+            |style: &Option<_>| style.is_some_and(|style: BorderLineStyle| !style.is_visible());
+        self.border_styles()
+            .iter()
+            .zip([
+                self.border_top_width(),
+                self.border_right_width(),
+                self.border_bottom_width(),
+                self.border_left_width(),
+            ])
+            .any(|(line_style, width)| {
+                hidden(line_style) && width.map(f32::to_bits) != Some(0f32.to_bits())
+            })
+            || (self.border_width().to_bits() != 0f32.to_bits()
+                && self.border_styles().iter().all(hidden))
+    }
+
+    /// Resolve only an owned layout/paint snapshot. The source computed style
+    /// must retain its lengths so explicit inheritance can copy them.
+    pub fn resolve_used_border_widths(&mut self) {
+        let styles = self.border_styles();
+        let hide = |index: usize| styles[index].is_some_and(|style| !style.is_visible());
+        if hide(0) {
+            self.set_border_top_width(Some(0.0));
+        }
+        if hide(1) {
+            self.set_border_right_width(Some(0.0));
+        }
+        if hide(2) {
+            self.set_border_bottom_width(Some(0.0));
+        }
+        if hide(3) {
+            self.set_border_left_width(Some(0.0));
+        }
+        if styles
+            .iter()
+            .all(|style| style.is_some_and(|style| !style.is_visible()))
+        {
+            self.set_border_width(0.0);
+        }
+    }
+
     /// The NG grid cascade, created on the first write.
     pub fn grid_ng_mut(&mut self) -> &mut GridNg {
-        self.grid_ng
+        self.grid_ng_slot_mut()
             .get_or_insert_with(|| Box::new(GridNg::default()))
     }
 
     fn ng(&self) -> Option<&GridNg> {
-        self.grid_ng.as_deref()
+        self.grid_ng().as_deref()
     }
 
     pub fn grid_rows(&self) -> Option<&str> {
@@ -1100,7 +2600,7 @@ impl Style {
         viewport_width: f32,
         viewport_height: f32,
     ) -> f32 {
-        match self.text_indent {
+        match self.text_indent() {
             Dimension::Px(value) => value,
             Dimension::Percent(value) => containing_width * value / 100.0,
             Dimension::Rem(value) => value * 16.0,
@@ -1428,9 +2928,26 @@ impl Edges {
         }
     }
 
+    /// Every side a plain px length: no safe-area or keyboard inset can
+    /// apply, so layout's per-item edge reads skip those lookups.
+    fn px_lengths(&self) -> Option<EdgeLengths> {
+        match (self.top, self.right, self.bottom, self.left) {
+            (Spacing::Px(top), Spacing::Px(right), Spacing::Px(bottom), Spacing::Px(left)) => {
+                Some(EdgeLengths {
+                    top: used_box_spacing(top),
+                    right: used_box_spacing(right),
+                    bottom: used_box_spacing(bottom),
+                    left: used_box_spacing(left),
+                })
+            }
+            _ => None,
+        }
+    }
+
     fn resolve_lengths_with_style(&self, insets: &SafeAreaInsets, style: &Style) -> EdgeLengths {
         let resolve = |value: Spacing| {
             used_box_spacing(match value {
+                Spacing::Px(value) => value,
                 Spacing::Em(value) => value * style.font_size,
                 Spacing::Ch(value) => value * style.ch_advance(),
                 // A calc() with a zero percentage does not depend on the
@@ -1462,21 +2979,24 @@ impl Style {
     /// CSS corner radii in top-left, top-right, bottom-right, bottom-left order.
     pub fn border_corner_radii(&self) -> [f32; 4] {
         [
-            self.border_top_left_radius.unwrap_or(self.border_radius),
-            self.border_top_right_radius.unwrap_or(self.border_radius),
-            self.border_bottom_right_radius
-                .unwrap_or(self.border_radius),
-            self.border_bottom_left_radius.unwrap_or(self.border_radius),
+            self.border_top_left_radius()
+                .unwrap_or(self.border_radius()),
+            self.border_top_right_radius()
+                .unwrap_or(self.border_radius()),
+            self.border_bottom_right_radius()
+                .unwrap_or(self.border_radius()),
+            self.border_bottom_left_radius()
+                .unwrap_or(self.border_radius()),
         ]
     }
 
     /// Used line-height in px (`lh`). `line-height: normal` is the
     /// computed ratio times `font-size`; a specified length uses that px.
     pub fn used_line_height_px(&self) -> f32 {
-        if self.line_height_is_normal {
+        if self.line_height_is_normal() {
             return self.font_size * self.line_height;
         }
-        if let Some(length) = self.line_height_computed_px {
+        if let Some(length) = self.line_height_computed_px() {
             return (length * 64.0).round() / 64.0;
         }
         let font_size = (self.font_size * 64.0).round() / 64.0;
@@ -1494,21 +3014,33 @@ impl Style {
     }
 
     pub fn padding_lengths(&self) -> EdgeLengths {
-        self.padding
-            .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        self.padding.px_lengths().unwrap_or_else(|| {
+            self.padding
+                .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        })
+    }
+
+    /// `padding_lengths().left` without resolving the other three edges.
+    pub fn padding_left_length(&self) -> f32 {
+        match self.padding.left {
+            Spacing::Px(left) => used_box_spacing(left),
+            _ => self.padding_lengths().left,
+        }
     }
 
     pub fn margin_lengths(&self) -> EdgeLengths {
-        self.margin
-            .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        self.margin.px_lengths().unwrap_or_else(|| {
+            self.margin
+                .resolve_lengths_with_style(&crate::safe_area::current(), self)
+        })
     }
 
     pub fn resolved_overflow_x(&self) -> Overflow {
-        self.table_overflow(self.overflow_x.unwrap_or(self.overflow))
+        self.table_overflow(self.overflow_x().unwrap_or(self.overflow()))
     }
 
     pub fn resolved_overflow_y(&self) -> Overflow {
-        self.table_overflow(self.overflow_y.unwrap_or(self.overflow))
+        self.table_overflow(self.overflow_y().unwrap_or(self.overflow()))
     }
 
     fn table_overflow(&self, overflow: Overflow) -> Overflow {
@@ -1524,7 +3056,127 @@ impl Style {
 
 #[cfg(test)]
 mod tests {
-    use super::{Display, Edges, Overflow, Spacing, Style};
+    use super::{CustomProperties, Display, Edges, Overflow, Spacing, Style};
+
+    #[test]
+    fn needs_used_border_widths_matches_resolve() {
+        use super::BorderLineStyle as L;
+        let lines = [None, Some(L::None), Some(L::Hidden), Some(L::Solid)];
+        let widths = [None, Some(0.0), Some(-0.0), Some(3.0)];
+        for (case, &line) in lines.iter().enumerate() {
+            for &width in &widths {
+                for all in [false, true] {
+                    for border_width in [0.0, -0.0, 2.0] {
+                        let mut style = Style::default();
+                        style.set_border_width(border_width);
+                        style.set_border_styles(if all {
+                            [line; 4]
+                        } else {
+                            [line, None, None, None]
+                        });
+                        style.set_border_top_width(width);
+                        let needs = style.needs_used_border_widths();
+                        let mut resolved = style.clone();
+                        resolved.resolve_used_border_widths();
+                        let changed = resolved.border_width().to_bits()
+                            != style.border_width().to_bits()
+                            || resolved.border_top_width().map(f32::to_bits)
+                                != style.border_top_width().map(f32::to_bits)
+                            || resolved != style;
+                        assert_eq!(needs, changed, "case {case} {width:?} {all} {border_width}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_lookups_match_the_map() {
+        let mut props = CustomProperties::new();
+        let keys: Vec<String> = (0..64).map(|i| format!("--k{i}")).collect();
+        for (i, key) in keys.iter().enumerate() {
+            if i % 3 == 0 {
+                props.insert(key.clone(), i.to_string());
+            }
+        }
+        props.remove("--k3");
+        for key in keys
+            .iter()
+            .map(String::as_str)
+            .chain(["--w3cos-internal-x", ""])
+        {
+            let unfiltered = props.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+            assert_eq!(props.contains_key(key), unfiltered.is_some(), "{key}");
+            assert_eq!(props.get(key), unfiltered, "{key}");
+        }
+    }
+
+    #[test]
+    fn style_stays_compact_after_arc_subgroups() {
+        assert_eq!(std::mem::size_of::<Style>(), 216);
+    }
+
+    #[test]
+    fn memo_flags_follow_every_mutation() {
+        let has_url = |props: &CustomProperties| {
+            props.memo_flag(1, |map| map.values().any(|value| value.contains("url(")))
+        };
+        let mut props = CustomProperties::new();
+        assert!(!has_url(&props));
+        props.insert("--bg".into(), "url(a.png)".into());
+        assert!(has_url(&props));
+        // A shared map keeps its answer; the unshared copy recomputes it.
+        let shared = props.clone();
+        props.remove("--bg");
+        assert!(has_url(&shared));
+        assert!(!has_url(&props));
+        props.insert("--through-insert".into(), "url(b)".into());
+        assert!(has_url(&props));
+        props.retain(|_, value| !value.contains("url("));
+        assert!(!has_url(&props));
+        // Slots are independent.
+        props.insert("--x".into(), "1".into());
+        assert!(props.memo_flag(0, |map| map.contains_key("--x")));
+        assert!(!has_url(&props));
+    }
+
+    #[test]
+    fn custom_property_filter_follows_every_mutation() {
+        let mut props = CustomProperties::new();
+        assert!(!props.may_contain("--a"));
+        props.insert("--w3cos-internal-stretch".into(), "1".into());
+        assert!(props.may_contain("--w3cos-internal-stretch"));
+        // A shared map keeps its filter; the unshared copy recomputes it.
+        let shared = props.clone();
+        props.remove("--w3cos-internal-stretch");
+        assert!(shared.may_contain("--w3cos-internal-stretch"));
+        assert!(props.get("--w3cos-internal-stretch").is_none());
+        props.insert("--b".into(), "2".into());
+        assert!(props.may_contain("--b"));
+        props.insert("--through-insert".into(), "3".into());
+        assert!(props.may_contain("--through-insert"));
+        props.retain(|key, _| key != "--b");
+        // Every present key always passes the filter.
+        for key in ["--through-insert", "--w3cos-internal-stretch"] {
+            assert_eq!(
+                props.get(key).is_some(),
+                props.get(key).is_some() && props.may_contain(key)
+            );
+        }
+        assert!(props.may_contain("--through-insert"));
+        // A write onto a shared large map is an overlay; its filter covers
+        // the base and the overlay's own entries, and the base keeps its own.
+        let theme: CustomProperties = (0..200)
+            .map(|i| (format!("--theme-{i}"), i.to_string()))
+            .collect();
+        assert!(theme.may_contain("--theme-7") && !theme.contains_key("--marker"));
+        let mut stamped = theme.clone();
+        stamped.insert("--marker".into(), "1".into());
+        assert!(stamped.contains_key("--marker") && stamped.contains_key("--theme-199"));
+        assert!(!theme.contains_key("--marker"));
+        stamped.remove("--theme-7");
+        assert!(stamped.get("--theme-7").is_none() && theme.get("--theme-7") == Some("7"));
+    }
 
     #[test]
     fn absolute_length_conversion_rounds_only_the_final_pixel_value() {
@@ -1548,22 +3200,43 @@ mod tests {
     }
 
     #[test]
+    fn grouped_style_is_smaller_than_the_flat_layout() {
+        assert!(std::mem::size_of::<Style>() < 256);
+        assert!(std::mem::size_of::<Style>() < 1152);
+        let left = Style::default();
+        let mut right = left.clone();
+        assert!(std::sync::Arc::ptr_eq(&left.rare, &right.rare));
+        right.set_box_shadow(Some(crate::style::BoxShadow::new(
+            0.0,
+            1.0,
+            2.0,
+            0.0,
+            crate::Color::BLACK,
+        )));
+        assert!(!std::sync::Arc::ptr_eq(&left.rare, &right.rare));
+        right.share_equivalent_groups(Some(&left));
+        assert_ne!(left, right);
+    }
+
+    #[test]
     fn table_auto_and_scroll_overflow_are_visible() {
         for display in [Display::Table, Display::InlineTable] {
             for overflow in [Overflow::Auto, Overflow::Scroll] {
-                let style = Style {
-                    display,
-                    overflow,
-                    ..Style::default()
+                let style = {
+                    let mut style = Style::default();
+                    style.display = display;
+                    style.set_overflow(overflow);
+                    style
                 };
                 assert_eq!(style.resolved_overflow_x(), Overflow::Visible);
                 assert_eq!(style.resolved_overflow_y(), Overflow::Visible);
             }
         }
-        let block = Style {
-            display: Display::Block,
-            overflow: Overflow::Auto,
-            ..Style::default()
+        let block = {
+            let mut style = Style::default();
+            style.display = Display::Block;
+            style.set_overflow(Overflow::Auto);
+            style
         };
         assert_eq!(block.resolved_overflow_x(), Overflow::Auto);
     }
@@ -1571,9 +3244,10 @@ mod tests {
     #[test]
     fn normal_line_height_is_not_compatible_with_the_same_numeric_ratio() {
         let numeric = Style::default();
-        let normal = Style {
-            line_height_is_normal: true,
-            ..numeric.clone()
+        let normal = {
+            let mut style = numeric.clone();
+            style.set_line_height_is_normal(true);
+            style
         };
         assert!(!numeric.eq_except_display(&normal));
         assert_ne!(numeric, normal);
@@ -1933,7 +3607,7 @@ pub struct LogicalOverrides {
 impl LogicalOverrides {
     /// The style as the engine that models logical properties reads it.
     pub fn apply(&self, style: &mut Style) {
-        style.logical_overrides = None;
+        style.set_logical_overrides(None);
         if let Some(v) = self.width {
             style.width = v;
         }
@@ -1941,16 +3615,16 @@ impl LogicalOverrides {
             style.height = v;
         }
         if let Some(v) = self.min_width {
-            style.min_width = v;
+            style.set_min_width(v);
         }
         if let Some(v) = self.min_height {
-            style.min_height = v;
+            style.set_min_height(v);
         }
         if let Some(v) = self.max_width {
-            style.max_width = v;
+            style.set_max_width(v);
         }
         if let Some(v) = self.max_height {
-            style.max_height = v;
+            style.set_max_height(v);
         }
         for (edge, value) in self.margin.iter().enumerate() {
             let Some(v) = *value else { continue };
@@ -1974,12 +3648,12 @@ impl LogicalOverrides {
             match value {
                 Some(value) => {
                     style
-                        .custom_properties
+                        .custom_properties_mut()
                         .get_or_insert_with(Default::default)
                         .insert(key.clone(), value.clone());
                 }
                 None => {
-                    if let Some(properties) = style.custom_properties.as_mut() {
+                    if let Some(properties) = style.custom_properties_mut().as_mut() {
                         properties.remove(key);
                     }
                 }
@@ -2424,7 +4098,7 @@ mod eq_except_display_tests {
         let mut b = Style::default();
         a.display = Display::None;
         b.display = Display::Flex;
-        b.border_top_left_radius = Some(4.0);
+        b.set_border_top_left_radius(Some(4.0));
         assert!(!a.eq_except_display(&b));
     }
 }

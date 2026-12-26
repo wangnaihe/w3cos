@@ -94,13 +94,13 @@ fn style_from_plugin(style: *const W3cosPluginStyle) -> Style {
         out.font_size = style.font_size;
     }
     if style.gap > 0.0 {
-        out.gap = style.gap;
+        out.set_gap(style.gap);
     }
     if style.padding > 0.0 {
         out.padding = Edges::all(style.padding);
     }
     if style.radius > 0.0 {
-        out.border_radius = style.radius;
+        out.set_border_radius(style.radius);
     }
     if style.width > 0.0 {
         out.width = Dimension::Px(style.width);
@@ -109,13 +109,13 @@ fn style_from_plugin(style: *const W3cosPluginStyle) -> Style {
         out.height = Dimension::Px(style.height);
     }
     if style.grow > 0.0 {
-        out.flex_grow = style.grow;
+        out.set_flex_grow(style.grow);
     }
     if style.align_center != 0 {
-        out.align_items = AlignItems::Center;
+        out.set_align_items(AlignItems::Center);
     }
     if style.justify_center != 0 {
-        out.justify_content = JustifyContent::Center;
+        out.set_justify_content(JustifyContent::Center);
     }
     out
 }

@@ -1410,7 +1410,7 @@ fn database_web_value(
                 values
                     .borrow()
                     .iter()
-                    .map(Value::to_js_string)
+                    .map(|v| v.to_js_string())
                     .collect::<Vec<_>>()
             } else {
                 vec![names_value.to_js_string()]
@@ -2749,6 +2749,25 @@ const BLOB_TAG: &str = "\u{1f}w3cos-idb-blob";
 const FILE_TAG: &str = "\u{1f}w3cos-idb-file";
 const BIGINT_TAG: &str = "\u{1f}w3cos-idb-bigint";
 
+/// Builds a JSON object; a repeated key keeps its last value.
+///
+/// `Map::from_iter` compiles its own stable sort for every iterator type,
+/// including every array length. All codec objects go through this one instance.
+fn json_map(entries: Vec<(String, JsonValue)>) -> serde_json::Map<String, JsonValue> {
+    serde_json::Map::from_iter(entries)
+}
+
+fn json_object<const N: usize>(mut fields: [(&str, JsonValue); N]) -> JsonValue {
+    fn build(fields: &mut [(&str, JsonValue)]) -> JsonValue {
+        let entries = fields
+            .iter_mut()
+            .map(|(name, value)| ((*name).to_string(), value.take()))
+            .collect();
+        JsonValue::Object(json_map(entries))
+    }
+    build(&mut fields)
+}
+
 pub(crate) fn value_to_json(value: &Value) -> indexed_db::Result<JsonValue> {
     match value {
         // Records use the structured-clone graph format unconditionally for
@@ -2775,11 +2794,11 @@ fn graph_clone_to_json(value: &Value) -> indexed_db::Result<JsonValue> {
         nodes: Vec::new(),
     };
     let root = encoder.encode(value)?;
-    Ok(JsonValue::Object(serde_json::Map::from_iter([
-        (CLONE_TAG.into(), JsonValue::String("graph".into())),
-        ("root".into(), root),
-        ("nodes".into(), JsonValue::Array(encoder.nodes)),
-    ])))
+    Ok(json_object([
+        (CLONE_TAG, JsonValue::String("graph".into())),
+        ("root", root),
+        ("nodes", JsonValue::Array(encoder.nodes)),
+    ]))
 }
 
 impl GraphCloneEncoder {
@@ -2803,14 +2822,11 @@ impl GraphCloneEncoder {
                     .expect("binary descriptor checked")
                 {
                     w3cos_core::binary::BinaryCloneDescriptor::ArrayBuffer { shared } => {
-                        JsonValue::Object(serde_json::Map::from_iter([
-                            ("kind".into(), JsonValue::String("arraybuffer".into())),
-                            ("shared".into(), JsonValue::Bool(shared)),
-                            (
-                                "bytes".into(),
-                                bytes_to_json(w3cos_core::binary::bytes_of(value)),
-                            ),
-                        ]))
+                        json_object([
+                            ("kind", JsonValue::String("arraybuffer".into())),
+                            ("shared", JsonValue::Bool(shared)),
+                            ("bytes", bytes_to_json(w3cos_core::binary::bytes_of(value))),
+                        ])
                     }
                     w3cos_core::binary::BinaryCloneDescriptor::TypedArray {
                         name,
@@ -2819,13 +2835,13 @@ impl GraphCloneEncoder {
                         length,
                     } => {
                         let buffer = self.encode(&buffer)?;
-                        JsonValue::Object(serde_json::Map::from_iter([
-                            ("kind".into(), JsonValue::String("typedarray".into())),
-                            ("name".into(), JsonValue::String(name.into())),
-                            ("buffer".into(), buffer),
-                            ("offset".into(), JsonValue::Number(offset.into())),
-                            ("length".into(), JsonValue::Number(length.into())),
-                        ]))
+                        json_object([
+                            ("kind", JsonValue::String("typedarray".into())),
+                            ("name", JsonValue::String(name.into())),
+                            ("buffer", buffer),
+                            ("offset", JsonValue::Number(offset.into())),
+                            ("length", JsonValue::Number(length.into())),
+                        ])
                     }
                     w3cos_core::binary::BinaryCloneDescriptor::DataView {
                         buffer,
@@ -2833,12 +2849,12 @@ impl GraphCloneEncoder {
                         length,
                     } => {
                         let buffer = self.encode(&buffer)?;
-                        JsonValue::Object(serde_json::Map::from_iter([
-                            ("kind".into(), JsonValue::String("dataview".into())),
-                            ("buffer".into(), buffer),
-                            ("offset".into(), JsonValue::Number(offset.into())),
-                            ("length".into(), JsonValue::Number(length.into())),
-                        ]))
+                        json_object([
+                            ("kind", JsonValue::String("dataview".into())),
+                            ("buffer", buffer),
+                            ("offset", JsonValue::Number(offset.into())),
+                            ("length", JsonValue::Number(length.into())),
+                        ])
                     }
                 };
                 Ok(graph_reference(id))
@@ -2855,12 +2871,12 @@ impl GraphCloneEncoder {
                 let items = values
                     .borrow()
                     .iter()
-                    .map(|value| self.encode(value))
+                    .map(|value| self.encode(&value))
                     .collect::<indexed_db::Result<Vec<_>>>()?;
-                self.nodes[id] = JsonValue::Object(serde_json::Map::from_iter([
-                    ("kind".into(), JsonValue::String("array".into())),
-                    ("value".into(), JsonValue::Array(items)),
-                ]));
+                self.nodes[id] = json_object([
+                    ("kind", JsonValue::String("array".into())),
+                    ("value", JsonValue::Array(items)),
+                ]);
                 Ok(graph_reference(id))
             }
             value if w3cos_core::web::structured_error_name(value).is_some() => {
@@ -2876,20 +2892,20 @@ impl GraphCloneEncoder {
                     w3cos_core::web::structured_error_name(value).expect("Error identity checked");
                 let cause = self.encode(&value.get_property("cause"))?;
                 let errors = self.encode(&value.get_property("errors"))?;
-                self.nodes[id] = JsonValue::Object(serde_json::Map::from_iter([
-                    ("kind".into(), JsonValue::String("error".into())),
-                    ("name".into(), JsonValue::String(name.into())),
+                self.nodes[id] = json_object([
+                    ("kind", JsonValue::String("error".into())),
+                    ("name", JsonValue::String(name.into())),
                     (
-                        "message".into(),
+                        "message",
                         JsonValue::String(value.get_property("message").to_js_string()),
                     ),
                     (
-                        "stack".into(),
+                        "stack",
                         JsonValue::String(value.get_property("stack").to_js_string()),
                     ),
-                    ("cause".into(), cause),
-                    ("errors".into(), errors),
-                ]));
+                    ("cause", cause),
+                    ("errors", errors),
+                ]);
                 Ok(graph_reference(id))
             }
             value
@@ -2905,22 +2921,21 @@ impl GraphCloneEncoder {
                 }
                 let id = self.nodes.len();
                 self.ids.insert(identity, id);
-                self.nodes
-                    .push(JsonValue::Object(serde_json::Map::from_iter([
-                        ("kind".into(), JsonValue::String("domexception".into())),
-                        (
-                            "name".into(),
-                            JsonValue::String(value.get_property("name").to_js_string()),
-                        ),
-                        (
-                            "message".into(),
-                            JsonValue::String(value.get_property("message").to_js_string()),
-                        ),
-                        (
-                            "stack".into(),
-                            JsonValue::String(value.get_property("stack").to_js_string()),
-                        ),
-                    ])));
+                self.nodes.push(json_object([
+                    ("kind", JsonValue::String("domexception".into())),
+                    (
+                        "name",
+                        JsonValue::String(value.get_property("name").to_js_string()),
+                    ),
+                    (
+                        "message",
+                        JsonValue::String(value.get_property("message").to_js_string()),
+                    ),
+                    (
+                        "stack",
+                        JsonValue::String(value.get_property("stack").to_js_string()),
+                    ),
+                ]));
                 Ok(graph_reference(id))
             }
             value
@@ -2935,22 +2950,22 @@ impl GraphCloneEncoder {
                 self.ids.insert(identity, id);
                 self.nodes.push(JsonValue::Null);
                 let data = self.encode(&value.get_property("data"))?;
-                self.nodes[id] = JsonValue::Object(serde_json::Map::from_iter([
-                    ("kind".into(), JsonValue::String("imagedata".into())),
-                    ("data".into(), data),
+                self.nodes[id] = json_object([
+                    ("kind", JsonValue::String("imagedata".into())),
+                    ("data", data),
                     (
-                        "width".into(),
+                        "width",
                         JsonValue::Number(value.get_property("width").to_u32().into()),
                     ),
                     (
-                        "height".into(),
+                        "height",
                         JsonValue::Number(value.get_property("height").to_u32().into()),
                     ),
                     (
-                        "colorSpace".into(),
+                        "colorSpace",
                         JsonValue::String(value.get_property("colorSpace").to_js_string()),
                     ),
-                ]));
+                ]);
                 Ok(graph_reference(id))
             }
             value if w3cos_core::collections::collection_snapshot(value).is_some() => {
@@ -2975,20 +2990,20 @@ impl GraphCloneEncoder {
                                 ]))
                             })
                             .collect::<indexed_db::Result<Vec<_>>>()?;
-                        JsonValue::Object(serde_json::Map::from_iter([
-                            ("kind".into(), JsonValue::String("map".into())),
-                            ("value".into(), JsonValue::Array(entries)),
-                        ]))
+                        json_object([
+                            ("kind", JsonValue::String("map".into())),
+                            ("value", JsonValue::Array(entries)),
+                        ])
                     }
                     w3cos_core::collections::CollectionSnapshot::Set(values) => {
                         let values = values
                             .into_iter()
                             .map(|value| self.encode(&value))
                             .collect::<indexed_db::Result<Vec<_>>>()?;
-                        JsonValue::Object(serde_json::Map::from_iter([
-                            ("kind".into(), JsonValue::String("set".into())),
-                            ("value".into(), JsonValue::Array(values)),
-                        ]))
+                        json_object([
+                            ("kind", JsonValue::String("set".into())),
+                            ("value", JsonValue::Array(values)),
+                        ])
                     }
                 };
                 Ok(graph_reference(id))
@@ -3021,11 +3036,11 @@ impl GraphCloneEncoder {
                         self.encode(&object.get_direct(&key))
                             .map(|value| (key, value))
                     })
-                    .collect::<indexed_db::Result<serde_json::Map<_, _>>>()?;
-                self.nodes[id] = JsonValue::Object(serde_json::Map::from_iter([
-                    ("kind".into(), JsonValue::String("object".into())),
-                    ("value".into(), JsonValue::Object(properties)),
-                ]));
+                    .collect::<indexed_db::Result<Vec<_>>>()?;
+                self.nodes[id] = json_object([
+                    ("kind", JsonValue::String("object".into())),
+                    ("value", JsonValue::Object(json_map(properties))),
+                ]);
                 Ok(graph_reference(id))
             }
             _ => value_to_json_inner(value, &mut std::collections::HashSet::new()),
@@ -3044,10 +3059,10 @@ fn bytes_to_json(bytes: Option<Vec<u8>>) -> JsonValue {
 }
 
 fn graph_reference(id: usize) -> JsonValue {
-    JsonValue::Object(serde_json::Map::from_iter([
-        (CLONE_TAG.into(), JsonValue::String("ref".into())),
-        ("id".into(), JsonValue::Number((id as u64).into())),
-    ]))
+    json_object([
+        (CLONE_TAG, JsonValue::String("ref".into())),
+        ("id", JsonValue::Number((id as u64).into())),
+    ])
 }
 
 fn value_to_json_inner(
@@ -3055,16 +3070,16 @@ fn value_to_json_inner(
     active: &mut std::collections::HashSet<usize>,
 ) -> indexed_db::Result<JsonValue> {
     if w3cos_core::binary::clone_descriptor(value).is_some() {
-        return Ok(JsonValue::Object(serde_json::Map::from_iter([(
-            BINARY_TAG.into(),
+        return Ok(json_object([(
+            BINARY_TAG,
             bytes_to_json(w3cos_core::binary::bytes_of(value)),
-        )])));
+        )]));
     }
     match value {
-        value if value.is_undefined() => Ok(JsonValue::Object(serde_json::Map::from_iter([(
-            CLONE_TAG.into(),
+        value if value.is_undefined() => Ok(json_object([(
+            CLONE_TAG,
             JsonValue::String("undefined".into()),
-        )]))),
+        )])),
         value if value.is_function() => Err(IndexedDbError {
             name: "DataCloneError".into(),
             message: "The value cannot be structured cloned.".into(),
@@ -3077,10 +3092,10 @@ fn value_to_json_inner(
                 .map(JsonValue::Number)
                 .map_or_else(
                     || {
-                        Ok(JsonValue::Object(serde_json::Map::from_iter([
-                            (CLONE_TAG.into(), JsonValue::String("number".into())),
+                        Ok(json_object([
+                            (CLONE_TAG, JsonValue::String("number".into())),
                             (
-                                "value".into(),
+                                "value",
                                 JsonValue::String(
                                     if number.is_nan() {
                                         "NaN"
@@ -3092,7 +3107,7 @@ fn value_to_json_inner(
                                     .into(),
                                 ),
                             ),
-                        ])))
+                        ]))
                     },
                     Ok,
                 )
@@ -3111,7 +3126,7 @@ fn value_to_json_inner(
             let result = values
                 .borrow()
                 .iter()
-                .map(|value| value_to_json_inner(value, active))
+                .map(|value| value_to_json_inner(&value, active))
                 .collect::<indexed_db::Result<Vec<_>>>()
                 .map(JsonValue::Array);
             active.remove(&pointer);
@@ -3120,10 +3135,10 @@ fn value_to_json_inner(
         value if value.as_object().is_some() => {
             let object = value.as_object().expect("object");
             if let Some(bigint) = w3cos_core::bigint::get(value) {
-                return Ok(JsonValue::Object(serde_json::Map::from_iter([(
-                    BIGINT_TAG.into(),
+                return Ok(json_object([(
+                    BIGINT_TAG,
                     JsonValue::String(bigint.to_string()),
-                )])));
+                )]));
             }
             let date = value.get_property("__w3cos_date_milliseconds");
             if date.is_number() {
@@ -3134,13 +3149,13 @@ fn value_to_json_inner(
                         message: "Invalid Date values cannot be stored as IndexedDB keys.".into(),
                     });
                 }
-                return Ok(JsonValue::Object(serde_json::Map::from_iter([(
-                    DATE_TAG.into(),
+                return Ok(json_object([(
+                    DATE_TAG,
                     JsonValue::Number(
                         serde_json::Number::from_f64(milliseconds)
                             .expect("finite date milliseconds"),
                     ),
-                )])));
+                )]));
             }
             if let Some(snapshot) = w3cos_core::collections::collection_snapshot(value) {
                 let pointer = object.identity();
@@ -3161,33 +3176,27 @@ fn value_to_json_inner(
                                 ]))
                             })
                             .collect::<indexed_db::Result<Vec<_>>>()?;
-                        JsonValue::Object(serde_json::Map::from_iter([(
-                            MAP_TAG.into(),
-                            JsonValue::Array(entries),
-                        )]))
+                        json_object([(MAP_TAG, JsonValue::Array(entries))])
                     }
                     w3cos_core::collections::CollectionSnapshot::Set(values) => {
                         let values = values
                             .into_iter()
                             .map(|value| value_to_json_inner(&value, active))
                             .collect::<indexed_db::Result<Vec<_>>>()?;
-                        JsonValue::Object(serde_json::Map::from_iter([(
-                            SET_TAG.into(),
-                            JsonValue::Array(values),
-                        )]))
+                        json_object([(SET_TAG, JsonValue::Array(values))])
                     }
                 };
                 active.remove(&pointer);
                 return Ok(encoded);
             }
             if let Some((source, flags)) = w3cos_core::regexp::parts(value) {
-                return Ok(JsonValue::Object(serde_json::Map::from_iter([(
-                    REGEXP_TAG.into(),
-                    JsonValue::Object(serde_json::Map::from_iter([
-                        ("source".into(), JsonValue::String(source)),
-                        ("flags".into(), JsonValue::String(flags)),
+                return Ok(json_object([(
+                    REGEXP_TAG,
+                    json_object([
+                        ("source", JsonValue::String(source)),
+                        ("flags", JsonValue::String(flags)),
                         (
-                            "lastIndex".into(),
+                            "lastIndex",
                             JsonValue::Number(
                                 serde_json::Number::from_f64(
                                     value.get_property("lastIndex").to_number(),
@@ -3195,8 +3204,8 @@ fn value_to_json_inner(
                                 .unwrap_or_else(|| 0.into()),
                             ),
                         ),
-                    ])),
-                )])));
+                    ]),
+                )]));
             }
             if let Some(bytes) = w3cos_core::web::blob_bytes(value) {
                 let bytes = JsonValue::Array(
@@ -3206,20 +3215,20 @@ fn value_to_json_inner(
                         .collect(),
                 );
                 if w3cos_core::class::instance_of(value, &w3cos_core::web::file_class()) {
-                    return Ok(JsonValue::Object(serde_json::Map::from_iter([(
-                        FILE_TAG.into(),
-                        JsonValue::Object(serde_json::Map::from_iter([
-                            ("bytes".into(), bytes),
+                    return Ok(json_object([(
+                        FILE_TAG,
+                        json_object([
+                            ("bytes", bytes),
                             (
-                                "type".into(),
+                                "type",
                                 JsonValue::String(value.get_property("type").to_js_string()),
                             ),
                             (
-                                "name".into(),
+                                "name",
                                 JsonValue::String(value.get_property("name").to_js_string()),
                             ),
                             (
-                                "lastModified".into(),
+                                "lastModified",
                                 JsonValue::Number(
                                     serde_json::Number::from_f64(
                                         value.get_property("lastModified").to_number(),
@@ -3227,19 +3236,19 @@ fn value_to_json_inner(
                                     .unwrap_or_else(|| 0.into()),
                                 ),
                             ),
-                        ])),
-                    )])));
+                        ]),
+                    )]));
                 }
-                return Ok(JsonValue::Object(serde_json::Map::from_iter([(
-                    BLOB_TAG.into(),
-                    JsonValue::Object(serde_json::Map::from_iter([
-                        ("bytes".into(), bytes),
+                return Ok(json_object([(
+                    BLOB_TAG,
+                    json_object([
+                        ("bytes", bytes),
                         (
-                            "type".into(),
+                            "type",
                             JsonValue::String(value.get_property("type").to_js_string()),
                         ),
-                    ])),
-                )])));
+                    ]),
+                )]));
             }
             let pointer = object.identity();
             if !active.insert(pointer) {
@@ -3249,13 +3258,14 @@ fn value_to_json_inner(
                 });
             }
             let object = object.borrow();
-            let mut cloned = object
+            let entries = object
                 .keys()
                 .into_iter()
                 .map(|key| {
                     value_to_json_inner(&object.get_direct(&key), active).map(|value| (key, value))
                 })
-                .collect::<indexed_db::Result<serde_json::Map<_, _>>>()?;
+                .collect::<indexed_db::Result<Vec<_>>>()?;
+            let cloned = json_map(entries);
             active.remove(&pointer);
             if cloned.contains_key(CLONE_TAG)
                 || cloned.contains_key(DATE_TAG)
@@ -3267,10 +3277,10 @@ fn value_to_json_inner(
                 || cloned.contains_key(FILE_TAG)
                 || cloned.contains_key(BIGINT_TAG)
             {
-                cloned = serde_json::Map::from_iter([
-                    (CLONE_TAG.into(), JsonValue::String("object".into())),
-                    ("value".into(), JsonValue::Object(cloned)),
-                ]);
+                return Ok(json_object([
+                    (CLONE_TAG, JsonValue::String("object".into())),
+                    ("value", JsonValue::Object(cloned)),
+                ]));
             }
             Ok(JsonValue::Object(cloned))
         }
@@ -3700,12 +3710,59 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    const GRAPH_BYTES: &str = "{\"\\u001fw3cos-idb-clone\":\"graph\",\"nodes\":[{\"kind\":\"object\",\"value\":{\"list\":{\"\\u001fw3cos-idb-clone\":\"ref\",\"id\":1},\"nested\":{\"\\u001fw3cos-idb-clone\":\"ref\",\"id\":2}}},{\"kind\":\"array\",\"value\":[{\"\\u001fw3cos-idb-clone\":\"ref\",\"id\":2},{\"\\u001fw3cos-idb-regexp\":{\"flags\":\"gi\",\"lastIndex\":0.0,\"source\":\"a+\"}},{\"\\u001fw3cos-idb-clone\":\"ref\",\"id\":3}]},{\"kind\":\"object\",\"value\":{\"a\":\"x\",\"missing\":{\"\\u001fw3cos-idb-clone\":\"undefined\"},\"z\":1.5}},{\"kind\":\"set\",\"value\":[{\"\\u001fw3cos-idb-clone\":\"number\",\"value\":\"NaN\"}]}],\"root\":{\"\\u001fw3cos-idb-clone\":\"ref\",\"id\":0}}";
+    const COMPACT_BYTES: &str = "{\"\\u001fw3cos-idb-clone\":\"object\",\"value\":{\"\\u001fw3cos-idb-date\":true,\"list\":[{\"a\":\"x\",\"missing\":{\"\\u001fw3cos-idb-clone\":\"undefined\"},\"z\":1.5},{\"\\u001fw3cos-idb-regexp\":{\"flags\":\"gi\",\"lastIndex\":0.0,\"source\":\"a+\"}},{\"\\u001fw3cos-idb-set\":[{\"\\u001fw3cos-idb-clone\":\"number\",\"value\":\"NaN\"}]}]}}";
+
     fn fresh_dir(label: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("w3cos-idb-web-{}-{label}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn storage_clone_codec_bytes_are_stable() {
+        let nested = Value::object(HashMap::from([
+            ("z".to_string(), Value::Number(1.5)),
+            ("a".to_string(), Value::string("x")),
+            ("missing".to_string(), Value::Undefined),
+        ]));
+        let regexp = w3cos_core::regexp::create("a+", "gi");
+        let set = w3cos_core::class::construct(
+            &w3cos_core::collections::set_class(),
+            vec![Value::array(vec![Value::Number(f64::NAN)])],
+        );
+        let record = Value::object(HashMap::from([
+            ("nested".to_string(), nested.clone()),
+            (
+                "list".to_string(),
+                Value::array(vec![nested.clone(), regexp.clone(), set.clone()]),
+            ),
+        ]));
+        assert_eq!(value_to_json(&record).unwrap().to_string(), GRAPH_BYTES);
+
+        // A user property that collides with a codec tag is wrapped.
+        let tagged = Value::object(HashMap::from([
+            (DATE_TAG.to_string(), Value::Bool(true)),
+            ("list".to_string(), Value::array(vec![nested, regexp, set])),
+        ]));
+        assert_eq!(key_to_json(&tagged).unwrap().to_string(), COMPACT_BYTES);
+
+        // Enough properties to split the backing tree, given in reverse order.
+        let wide = Value::object(HashMap::new());
+        for index in (0..200).rev() {
+            wide.set_property(&format!("k{index:03}"), Value::Number(index as f64));
+        }
+        for encoded in [key_to_json(&wide).unwrap(), value_to_json(&wide).unwrap()] {
+            let decoded = json_to_value(encoded);
+            for index in 0..200 {
+                assert_eq!(
+                    decoded.get_property(&format!("k{index:03}")).to_number(),
+                    index as f64
+                );
+            }
+        }
     }
 
     #[test]

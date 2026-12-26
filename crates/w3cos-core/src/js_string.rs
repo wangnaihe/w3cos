@@ -1,8 +1,9 @@
 use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Deref;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use crate::page_arena;
 
@@ -74,6 +75,37 @@ impl JsString {
     /// `page_arena::reset` (unlike [`Self::intern`]).
     pub fn heap(s: impl AsRef<str>) -> Self {
         Self(Repr::Heap(Rc::new(s.as_ref().to_string())))
+    }
+
+    /// [`Self::heap`] that shares one `Rc<String>` between equal strings on
+    /// this thread (shape keys, non-enumerable key sets). The pool holds only
+    /// weak references, so a string is freed with its last user; dead slots are
+    /// purged when the table has doubled since the last purge.
+    pub(crate) fn heap_shared_rc(s: &str) -> Rc<String> {
+        thread_local! {
+            static POOL: RefCell<(std::collections::HashMap<Rc<str>, Weak<String>>, usize)> =
+                RefCell::new((std::collections::HashMap::default(), 64));
+        }
+        POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let (table, next_purge) = &mut *pool;
+            if let Some(weak) = table.get(s)
+                && let Some(rc) = weak.upgrade()
+            {
+                return rc;
+            }
+            if table.len() >= *next_purge {
+                table.retain(|_, w| w.strong_count() > 0);
+                *next_purge = (table.len() * 2).max(64);
+            }
+            let rc = Rc::new(s.to_string());
+            table.insert(Rc::from(s), Rc::downgrade(&rc));
+            rc
+        })
+    }
+
+    pub(crate) fn heap_shared(s: &str) -> Self {
+        Self(Repr::Heap(Self::heap_shared_rc(s)))
     }
 
     /// [`Self::heap`] without copying an already-owned buffer.
@@ -227,6 +259,74 @@ impl From<JsString> for String {
     }
 }
 
+/// 8-byte shared heap key string for non-enumerable key sets (half the size of
+/// 16-byte `JsString`).
+#[derive(Clone)]
+#[repr(transparent)]
+pub(crate) struct SharedKey(Rc<String>);
+
+const _: () = assert!(std::mem::size_of::<SharedKey>() == std::mem::size_of::<usize>());
+
+impl SharedKey {
+    #[inline]
+    pub(crate) fn new(s: &str) -> Self {
+        Self(JsString::heap_shared_rc(s))
+    }
+
+    #[inline]
+    pub(crate) fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+
+    #[inline]
+    pub(crate) fn into_raw(self) -> *const String {
+        Rc::into_raw(self.0)
+    }
+
+    #[inline]
+    pub(crate) unsafe fn from_raw(ptr: *const String) -> Self {
+        Self(unsafe { Rc::from_raw(ptr) })
+    }
+}
+
+impl Deref for SharedKey {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl Borrow<str> for SharedKey {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl PartialEq for SharedKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0) || self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SharedKey {}
+
+impl Hash for SharedKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl fmt::Debug for SharedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(f)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,5 +433,30 @@ mod tests {
     fn js_string_is_two_words_on_64bit() {
         assert_eq!(std::mem::size_of::<JsString>(), 16);
         assert_eq!(std::mem::align_of::<JsString>(), 8);
+    }
+}
+
+#[cfg(test)]
+mod wave2_tests {
+    use super::*;
+
+    #[test]
+    fn heap_shared_shares_equal_strings_and_releases_dead_ones() {
+        let a = JsString::heap_shared("wave2-shared-key");
+        let b = JsString::heap_shared("wave2-shared-key");
+        assert!(a.ptr_eq(&b));
+        assert_eq!(a.as_str(), "wave2-shared-key");
+        let c = JsString::heap_shared("wave2-other-key");
+        assert!(!a.ptr_eq(&c));
+        drop(a);
+        drop(b);
+        let d = JsString::heap_shared("wave2-shared-key");
+        assert_eq!(d.heap_strong_count(), Some(1));
+        // Churn many distinct keys so dead weak slots get purged.
+        for i in 0..500 {
+            let _ = JsString::heap_shared(&format!("wave2-churn-{i}"));
+        }
+        let e = JsString::heap_shared("wave2-shared-key");
+        assert!(d.ptr_eq(&e));
     }
 }

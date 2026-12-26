@@ -594,7 +594,8 @@ fn is_ip_literal(host: &str) -> bool {
 }
 
 fn is_public_suffix(host: &str) -> bool {
-    !is_ip_literal(host) && psl::suffix_str(host).is_some_and(|suffix| suffix == host)
+    !is_ip_literal(host)
+        && crate::public_suffix::suffix_str(host).is_some_and(|suffix| suffix == host)
 }
 
 fn schemeful_site(url: &str) -> Option<String> {
@@ -692,7 +693,9 @@ fn matching_cookies(
         })
         .cloned()
         .collect::<Vec<_>>();
-    matches.sort_by(|left, right| right.path.len().cmp(&left.path.len()));
+    w3cos_std::cold_sort::sort_by(&mut matches, |left, right| {
+        right.path.len().cmp(&left.path.len())
+    });
     matches
 }
 
@@ -708,7 +711,7 @@ fn registrable_domain_from_request(request: &RequestUrl) -> &str {
     if is_ip_literal(&request.host) {
         request.host.as_str()
     } else {
-        psl::domain_str(&request.host).unwrap_or(&request.host)
+        crate::public_suffix::domain_str(&request.host).unwrap_or(&request.host)
     }
 }
 
@@ -716,7 +719,7 @@ fn cookie_site(cookie: &CookieEntry) -> &str {
     if is_ip_literal(&cookie.domain) {
         cookie.domain.as_str()
     } else {
-        psl::domain_str(&cookie.domain).unwrap_or(&cookie.domain)
+        crate::public_suffix::domain_str(&cookie.domain).unwrap_or(&cookie.domain)
     }
 }
 

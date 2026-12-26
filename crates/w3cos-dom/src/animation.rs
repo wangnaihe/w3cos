@@ -305,7 +305,7 @@ pub fn parse_keyframes_body(body: &str) -> Vec<Keyframe> {
             }
         }
     }
-    frames.sort_by(|a, b| a.offset.total_cmp(&b.offset));
+    w3cos_std::cold_sort::sort_by(&mut frames, |a, b| a.offset.total_cmp(&b.offset));
     frames
 }
 

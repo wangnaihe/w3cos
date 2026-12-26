@@ -17,16 +17,23 @@ use crate::value::js_error;
 
 /// `JSON.parse(text[, reviver])`.
 pub fn parse(args: Vec<Value>) -> Value {
-    let text = args
-        .first()
-        .cloned()
-        .unwrap_or(Value::Undefined)
-        .to_js_string();
-    let parsed: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(parsed) => parsed,
+    let owned: String;
+    let text: &str = match args.first() {
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => {
+            owned = other.to_js_string();
+            &owned
+        }
+        None => {
+            owned = Value::Undefined.to_js_string();
+            &owned
+        }
+    };
+    let obj_proto = crate::builtins::object_value().get_property("prototype");
+    let value = match parse_json_str(text, &obj_proto) {
+        Ok(value) => value,
         Err(error) => crate::throw_value(js_error(&format!("SyntaxError: {error}"))),
     };
-    let value = from_json(&parsed);
     let reviver = args.get(1).cloned().unwrap_or(Value::Undefined);
     if reviver.is_function() {
         return walk_reviver(&reviver, "", value);
@@ -34,24 +41,335 @@ pub fn parse(args: Vec<Value>) -> Value {
     value
 }
 
-fn from_json(json: &serde_json::Value) -> Value {
-    match json {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => Value::Number(n.as_f64().unwrap_or(f64::NAN)),
-        serde_json::Value::String(s) => Value::from(s.clone()),
-        serde_json::Value::Array(items) => Value::array(items.iter().map(from_json).collect()),
-        serde_json::Value::Object(map) => {
-            let value = Value::object(
-                map.iter()
-                    .map(|(key, value)| (key.clone(), from_json(value)))
-                    .collect::<HashMap<_, _>>(),
-            );
-            crate::class::set_prototype_of(
-                &value,
-                &crate::builtins::object_value().get_property("prototype"),
-            );
-            value
+const MAX_JSON_DEPTH: usize = 512;
+
+/// Direct RFC 8259 streaming parser into `w3cos_core::Value`. Avoids both
+/// cloning the input JS string and building an intermediate `serde_json::Value`
+/// tree (which previously tripled peak RSS when decoding MB-sized IPC payloads).
+fn parse_json_str(text: &str, obj_proto: &Value) -> Result<Value, &'static str> {
+    let mut parser = JsonParser {
+        src: text,
+        bytes: text.as_bytes(),
+        pos: 0,
+        depth: 0,
+        obj_proto,
+    };
+    parser.skip_ws();
+    let value = parser.parse_value()?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return Err("Unexpected trailing characters");
+    }
+    Ok(value)
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+    obj_proto: &'a Value,
+}
+
+impl<'a> JsonParser<'a> {
+    #[inline]
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    #[inline]
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<Value, &'static str> {
+        match self.peek() {
+            Some(b'n') => self.parse_literal(b"null", Value::Null),
+            Some(b't') => self.parse_literal(b"true", Value::Bool(true)),
+            Some(b'f') => self.parse_literal(b"false", Value::Bool(false)),
+            Some(b'"') => match self.parse_string()? {
+                std::borrow::Cow::Borrowed(s) => Ok(Value::from(s)),
+                std::borrow::Cow::Owned(s) => Ok(Value::from(s)),
+            },
+            Some(b'[') => self.parse_array(),
+            Some(b'{') => self.parse_object(),
+            Some(b'-' | b'0'..=b'9') => self.parse_number(),
+            Some(_) => Err("Unexpected token"),
+            None => Err("Unexpected end of input"),
+        }
+    }
+
+    fn parse_literal(&mut self, expected: &[u8], value: Value) -> Result<Value, &'static str> {
+        if self.bytes[self.pos..].starts_with(expected) {
+            self.pos += expected.len();
+            Ok(value)
+        } else {
+            Err("Unexpected token")
+        }
+    }
+
+    fn parse_number(&mut self) -> Result<Value, &'static str> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => self.pos += 1,
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("Invalid number"),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("Invalid number fraction");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err("Invalid number exponent");
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice = &self.src[start..self.pos];
+        let n = slice.parse::<f64>().map_err(|_| "Invalid number")?;
+        Ok(Value::Number(n))
+    }
+
+    fn parse_hex4(&mut self) -> Result<u16, &'static str> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err("Incomplete unicode escape");
+        }
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err("Invalid unicode escape"),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    }
+
+    fn parse_string(&mut self) -> Result<std::borrow::Cow<'a, str>, &'static str> {
+        debug_assert_eq!(self.peek(), Some(b'"'));
+        self.pos += 1;
+        let start = self.pos;
+        // Fast path: scan for closing quote without escapes.
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                let s = &self.src[start..self.pos];
+                self.pos += 1;
+                return Ok(std::borrow::Cow::Borrowed(s));
+            }
+            if b == b'\\' {
+                break;
+            }
+            if b < 0x20 {
+                return Err("Unescaped control character in string");
+            }
+            self.pos += 1;
+        }
+        if self.pos >= self.bytes.len() {
+            return Err("Unterminated string");
+        }
+        let mut out = String::from(&self.src[start..self.pos]);
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            if b == b'"' {
+                self.pos += 1;
+                return Ok(std::borrow::Cow::Owned(out));
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.peek().ok_or("Unterminated escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000C}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.pos + 2 <= self.bytes.len()
+                                && self.bytes[self.pos] == b'\\'
+                                && self.bytes[self.pos + 1] == b'u'
+                            {
+                                let saved = self.pos;
+                                self.pos += 2;
+                                let low = self.parse_hex4()?;
+                                if (0xDC00..=0xDFFF).contains(&low) {
+                                    let cp = 0x10000
+                                        + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                                    if let Some(ch) = char::from_u32(cp) {
+                                        out.push(ch);
+                                    } else {
+                                        out.push(char::REPLACEMENT_CHARACTER);
+                                    }
+                                } else {
+                                    self.pos = saved;
+                                    out.push(char::REPLACEMENT_CHARACTER);
+                                }
+                            } else {
+                                out.push(char::REPLACEMENT_CHARACTER);
+                            }
+                        } else if let Some(ch) = char::from_u32(code as u32) {
+                            out.push(ch);
+                        } else {
+                            out.push(char::REPLACEMENT_CHARACTER);
+                        }
+                    }
+                    _ => return Err("Invalid escape sequence"),
+                }
+                continue;
+            }
+            if b < 0x20 {
+                return Err("Unescaped control character in string");
+            }
+            // Copy contiguous run of plain UTF-8 bytes up to next quote/backslash/control.
+            let run_start = self.pos;
+            self.pos += 1;
+            while self.pos < self.bytes.len() {
+                let c = self.bytes[self.pos];
+                if c == b'"' || c == b'\\' || c < 0x20 {
+                    break;
+                }
+                self.pos += 1;
+            }
+            out.push_str(&self.src[run_start..self.pos]);
+        }
+        Err("Unterminated string")
+    }
+
+    fn parse_array(&mut self) -> Result<Value, &'static str> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("Recursion limit exceeded");
+        }
+        self.pos += 1; // '['
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Value::array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::array(items));
+                }
+                _ => return Err("Expected ',' or ']'"),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<Value, &'static str> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err("Recursion limit exceeded");
+        }
+        self.pos += 1; // '{'
+        self.skip_ws();
+        let mut entries: Vec<(std::borrow::Cow<'a, str>, Value)> = Vec::new();
+        let mut index: Option<crate::fxhash::FxHashMap<std::borrow::Cow<'a, str>, usize>> = None;
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            let value = Value::object_from_property_map(crate::property_map::PropertyMap::new());
+            crate::class::set_prototype_of(&value, self.obj_proto);
+            return Ok(value);
+        }
+        loop {
+            if self.peek() != Some(b'"') {
+                return Err("Expected string key");
+            }
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err("Expected ':'");
+            }
+            self.pos += 1;
+            self.skip_ws();
+            let val = self.parse_value()?;
+            if let Some(map) = index.as_mut() {
+                if let Some(&pos) = map.get(key.as_ref()) {
+                    entries[pos].1 = val;
+                } else {
+                    let pos = entries.len();
+                    map.insert(key.clone(), pos);
+                    entries.push((key, val));
+                }
+            } else if let Some(existing) =
+                entries.iter_mut().find(|(k, _)| k.as_ref() == key.as_ref())
+            {
+                existing.1 = val;
+            } else {
+                entries.push((key, val));
+                if entries.len() == 16 {
+                    let mut map = crate::fxhash::FxHashMap::default();
+                    map.reserve(32);
+                    for (i, (k, _)) in entries.iter().enumerate() {
+                        map.insert(k.clone(), i);
+                    }
+                    index = Some(map);
+                }
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    let props = crate::property_map::PropertyMap::from_ordered_str_entries(
+                        entries.len(),
+                        entries,
+                    );
+                    let value = Value::object_from_property_map(props);
+                    crate::class::set_prototype_of(&value, self.obj_proto);
+                    return Ok(value);
+                }
+                _ => return Err("Expected ',' or '}'"),
+            }
         }
     }
 }
@@ -66,15 +384,17 @@ fn walk_reviver(reviver: &Value, key: &str, value: Value) -> Value {
                 let child = items
                     .borrow()
                     .get(index)
-                    .cloned()
                     .map(crate::value::array_slot_value)
                     .unwrap_or(Value::Undefined);
                 let revived = walk_reviver(reviver, &index.to_string(), child);
-                items.borrow_mut()[index] = if revived.is_undefined() {
-                    crate::value::array_hole()
-                } else {
-                    revived
-                };
+                items.borrow_mut().set_value(
+                    index,
+                    if revived.is_undefined() {
+                        crate::value::array_hole()
+                    } else {
+                        revived
+                    },
+                );
             }
             value
         }
@@ -109,20 +429,27 @@ pub fn stringify(args: Vec<Value>) -> Value {
     } else {
         String::new()
     };
+    let whitelist: Option<Vec<String>> = replacer
+        .as_array()
+        .map(|keys| keys.borrow().iter().map(|v| v.to_js_string()).collect());
     let mut context = SerializeContext {
         replacer,
+        whitelist,
         gap,
         indent: String::new(),
         stack: HashSet::new(),
     };
-    match serialize(&mut context, "", &value) {
-        Some(text) => Value::from(text),
-        None => Value::Undefined,
+    let mut out = String::new();
+    if serialize_into(&mut context, "", &value, &mut out) {
+        Value::from(out)
+    } else {
+        Value::Undefined
     }
 }
 
 struct SerializeContext {
     replacer: Value,
+    whitelist: Option<Vec<String>>,
     gap: String,
     indent: String,
     /// Pointers of the arrays/objects currently being serialized (cycle
@@ -143,139 +470,188 @@ impl SerializeContext {
         self.stack.remove(&pointer);
     }
 
+    #[inline]
     fn colon(&self) -> &'static str {
         if self.gap.is_empty() { ":" } else { ": " }
     }
 }
 
-/// `None` = the value is dropped from the output (undefined / function).
-fn serialize(context: &mut SerializeContext, key: &str, value: &Value) -> Option<String> {
+/// Streams JSON directly into `out`. Returns `false` when the value is omitted
+/// (undefined / function) and leaves `out` unchanged.
+fn serialize_into(
+    context: &mut SerializeContext,
+    key: &str,
+    value: &Value,
+    out: &mut String,
+) -> bool {
+    let replaced;
     let value = if context.replacer.is_function() {
-        context.replacer.call(
+        replaced = context.replacer.call(
             Value::Undefined,
             vec![Value::from(key.to_string()), value.clone()],
-        )
+        );
+        &replaced
     } else {
-        value.clone()
+        value
     };
     match value.unpack() {
-        crate::value::ValueUnpack::Undefined | crate::value::ValueUnpack::Function(_) => None,
-        crate::value::ValueUnpack::Null => Some("null".to_string()),
-        crate::value::ValueUnpack::Bool(b) => Some(b.to_string()),
-        crate::value::ValueUnpack::Number(n) => Some(serialize_number(n)),
-        crate::value::ValueUnpack::String(s) => Some(serialize_string(s.as_str())),
+        crate::value::ValueUnpack::Undefined | crate::value::ValueUnpack::Function(_) => false,
+        crate::value::ValueUnpack::Null => {
+            out.push_str("null");
+            true
+        }
+        crate::value::ValueUnpack::Bool(b) => {
+            out.push_str(if b { "true" } else { "false" });
+            true
+        }
+        crate::value::ValueUnpack::Number(n) => {
+            write_json_number(n, out);
+            true
+        }
+        crate::value::ValueUnpack::String(s) => {
+            write_json_string(s.as_str(), out);
+            true
+        }
         crate::value::ValueUnpack::Array(items) => {
             let pointer = items.identity();
             context.enter(pointer);
-            // Children serialize with the deeper indent already applied so
-            // nested containers line up.
-            let inner = push_indent(context);
-            let mut parts = Vec::new();
-            for (index, item) in items.borrow().iter().enumerate() {
-                let text = if crate::value::is_array_hole(item) {
-                    "null".to_string()
-                } else {
-                    serialize(context, &index.to_string(), item)
-                        .unwrap_or_else(|| "null".to_string())
-                };
-                parts.push(text);
+            let borrowed = items.borrow();
+            if borrowed.is_empty() {
+                drop(borrowed);
+                context.leave(pointer);
+                out.push_str("[]");
+                return true;
             }
-            let outer = pop_indent(context, &inner);
+            let prev_indent_len = context.indent.len();
+            if !context.gap.is_empty() {
+                context.indent.push_str(&context.gap);
+            }
+            out.push('[');
+            let mut key_buf = String::new();
+            for (index, item) in borrowed.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                if !context.gap.is_empty() {
+                    out.push('\n');
+                    out.push_str(&context.indent);
+                }
+                if crate::value::is_array_hole(&item) {
+                    out.push_str("null");
+                } else {
+                    use std::fmt::Write;
+                    key_buf.clear();
+                    let _ = write!(&mut key_buf, "{index}");
+                    if !serialize_into(context, &key_buf, &item, out) {
+                        out.push_str("null");
+                    }
+                }
+            }
+            drop(borrowed);
+            context.indent.truncate(prev_indent_len);
+            if !context.gap.is_empty() {
+                out.push('\n');
+                out.push_str(&context.indent);
+            }
+            out.push(']');
             context.leave(pointer);
-            Some(render_container('[', ']', &parts, &inner, &outer))
+            true
         }
         crate::value::ValueUnpack::Object(object) => {
             let pointer = object.identity();
             context.enter(pointer);
-            let whitelist: Option<Vec<String>> = match &context.replacer {
-                keys if keys.as_array().is_some() => Some(
-                    keys.as_array()
-                        .expect("array")
-                        .borrow()
-                        .iter()
-                        .map(Value::to_js_string)
-                        .collect(),
-                ),
-                _ => None,
-            };
-            let inner = push_indent(context);
-            let mut parts = Vec::new();
+            let prev_indent_len = context.indent.len();
+            if !context.gap.is_empty() {
+                context.indent.push_str(&context.gap);
+            }
+            out.push('{');
+            let mut wrote_any = false;
             for key in object.borrow().keys() {
                 // Hidden runtime plumbing never reaches JSON output.
                 if key.starts_with("__w3cos_") {
                     continue;
                 }
-                if let Some(allowed) = &whitelist {
+                if let Some(allowed) = &context.whitelist {
                     if !allowed.contains(&key) {
                         continue;
                     }
                 }
                 let child = object.borrow().get_direct(&key);
-                if let Some(text) = serialize(context, &key, &child) {
-                    parts.push(format!(
-                        "{}{}{}",
-                        serialize_string(&key),
-                        context.colon(),
-                        text
-                    ));
+                let mark = out.len();
+                if wrote_any {
+                    out.push(',');
+                }
+                if !context.gap.is_empty() {
+                    out.push('\n');
+                    out.push_str(&context.indent);
+                }
+                write_json_string(&key, out);
+                out.push_str(context.colon());
+                if serialize_into(context, &key, &child, out) {
+                    wrote_any = true;
+                } else {
+                    out.truncate(mark);
                 }
             }
-            let outer = pop_indent(context, &inner);
+            context.indent.truncate(prev_indent_len);
+            if wrote_any && !context.gap.is_empty() {
+                out.push('\n');
+                out.push_str(&context.indent);
+            }
+            out.push('}');
             context.leave(pointer);
-            Some(render_container('{', '}', &parts, &inner, &outer))
+            true
         }
     }
 }
 
-/// Deepen the current indent by one gap; returns the new (child) indent.
-fn push_indent(context: &mut SerializeContext) -> String {
-    let gap = context.gap.clone();
-    context.indent.push_str(&gap);
-    context.indent.clone()
-}
-
-/// Restore the indent to before the matching [`push_indent`]; returns the
-/// restored (parent) indent.
-fn pop_indent(context: &mut SerializeContext, inner: &str) -> String {
-    context.indent.truncate(inner.len() - context.gap.len());
-    context.indent.clone()
-}
-
-fn render_container(open: char, close: char, parts: &[String], inner: &str, outer: &str) -> String {
-    if parts.is_empty() {
-        return format!("{open}{close}");
-    }
-    if inner == outer {
-        // Compact mode (no gap).
-        return format!("{open}{}{close}", parts.join(","));
-    }
-    let body = parts
-        .iter()
-        .map(|part| format!("{inner}{part}"))
-        .collect::<Vec<_>>()
-        .join(",\n");
-    format!("{open}\n{body}\n{outer}{close}")
-}
-
 /// JS number → JSON text: integers without a trailing `.0`, non-finite
 /// values as `null`.
-fn serialize_number(n: f64) -> String {
+fn write_json_number(n: f64, out: &mut String) {
+    use std::fmt::Write;
     if !n.is_finite() {
-        return "null".to_string();
-    }
-    if n == 0.0 {
-        return "0".to_string();
-    }
-    if n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64 {
-        format!("{}", n as i64)
+        out.push_str("null");
+    } else if n == 0.0 {
+        out.push('0');
+    } else if n.fract() == 0.0 && n.abs() < (1u64 << 53) as f64 {
+        let _ = write!(out, "{}", n as i64);
     } else {
-        format!("{n}")
+        let _ = write!(out, "{n}");
     }
 }
 
-/// Quote + escape via serde_json (identical escaping rules to JS).
-fn serialize_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+/// Quote + escape directly into `out` per RFC 8259 (matching `serde_json::to_string`).
+fn write_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
+        }
+        if let Some(seq) = esc {
+            out.push_str(seq);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    out.push('"');
 }
 
 #[cfg(test)]
@@ -465,5 +841,32 @@ mod tests {
         let value = parse(vec![Value::string(r#"{"a":1,"b":2}"#)]);
         let text = stringify(vec![value, Value::array(vec![Value::string("a")])]).to_js_string();
         assert_eq!(text, r#"{"a":1}"#);
+    }
+
+    #[test]
+    fn long_json_strings_are_not_interned_in_page_arena() {
+        let before = crate::page_arena::allocated_bytes();
+        let payload = "a".repeat(8192);
+        let json = format!(r#"{{"payload":"{payload}"}}"#);
+        let parsed = parse(vec![Value::from(json)]);
+        assert_eq!(parsed.get_property("payload").to_js_string().len(), 8192);
+        let retained = crate::page_arena::allocated_bytes() - before;
+        assert!(
+            retained < 4096,
+            "{retained} bytes interned for one 8 KiB JSON string"
+        );
+    }
+
+    #[test]
+    fn streaming_parse_handles_duplicates_surrogates_escapes_and_trailing_garbage() {
+        let dup = parse(vec![Value::string(r#"{"a":1,"b":2,"a":3}"#)]);
+        assert_eq!(dup.get_property("a").to_number(), 3.0);
+        assert_eq!(dup.get_property("b").to_number(), 2.0);
+
+        let emoji = parse(vec![Value::string(r#""\uD83D\uDE00\n\t\/\\""#)]);
+        assert_eq!(emoji.to_js_string(), "😀\n\t/\\");
+
+        let trailing = crate::catch_js(|| parse(vec![Value::string("123 456")]));
+        assert!(trailing.is_err());
     }
 }
