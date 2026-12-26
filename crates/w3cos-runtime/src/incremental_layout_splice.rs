@@ -803,15 +803,27 @@ fn row_item_stays_tallest(root: &Component, path: &[usize], levels: usize, dh: f
     true
 }
 
+/// Evaluate `$body` with `$m` bound to the inner `HashMap` of an
+/// `OwnerCountMap`, whichever hasher it uses.
+macro_rules! with_owner_map {
+    ($map:expr, |$m:ident| $body:expr) => {
+        match $map {
+            super::OwnerCountMap::Std($m) => $body,
+            super::OwnerCountMap::Fx($m) => $body,
+        }
+    };
+}
+
 /// Whether `component` or any of its descendants carries a CSSOM fragment owner.
 fn subtree_carries_cssom_owner(component: &Component) -> bool {
-    let mut counts = std::collections::HashMap::new();
+    let mut counts = super::OwnerCountMap::new_for_mode();
     super::collect_cssom_owners(component, &mut counts);
+    super::splice_owner_fxhash_verify(&counts, "subtree_carries_cssom_owner");
     !counts.is_empty()
 }
 
 fn carries_cssom_owner(component: &Component) -> bool {
-    let mut counts = std::collections::HashMap::new();
+    let mut counts = super::OwnerCountMap::new_for_mode();
     super::collect_cssom_owners(
         &Component {
             kind: component.kind.clone(),
@@ -823,6 +835,7 @@ fn carries_cssom_owner(component: &Component) -> bool {
         },
         &mut counts,
     );
+    super::splice_owner_fxhash_verify(&counts, "carries_cssom_owner");
     !counts.is_empty()
 }
 
@@ -2106,6 +2119,256 @@ pub(super) fn try_splice(
     spliced
 }
 
+/// Baseline tail splice flags: move the old tail out, the new tail in, read
+/// the flags off the spliced tree, then move the old tail back. `tail`
+/// returns holding the new tail.
+fn tail_splice_flags_baseline(
+    cache: &mut Cache,
+    path: &[usize],
+    keep: usize,
+    tail: &mut Vec<Component>,
+) -> (bool, bool) {
+    let new_tail = std::mem::take(tail);
+    crate::layout_ng::forget_patch_memo();
+    let target = at_path_mut(&mut cache.component, path);
+    let removed = target.children.split_off(keep);
+    target.children.extend(new_tail);
+    let skip = spliced_skip_projections(
+        cache,
+        &removed,
+        &at_path(&cache.component, path).children[keep..],
+    );
+    let measure = text_metric_after_edit(cache, path);
+    crate::layout_ng::forget_patch_memo();
+    let target = at_path_mut(&mut cache.component, path);
+    *tail = target.children.split_off(keep);
+    target.children.extend(removed);
+    (skip, measure)
+}
+
+/// Baseline child-list splice flags: move the following children and the old
+/// items out, the inserted items and the following children in, read the
+/// flags off the spliced tree, then restore the old child list. `inserted`
+/// returns holding the inserted items.
+fn children_splice_flags_baseline(
+    cache: &mut Cache,
+    path: &[usize],
+    keep: usize,
+    removed: usize,
+    count: usize,
+    inserted: &mut Vec<Component>,
+) -> (bool, bool) {
+    let new_items = std::mem::take(inserted);
+    crate::layout_ng::forget_patch_memo();
+    let target = at_path_mut(&mut cache.component, path);
+    let following = target.children.split_off(keep + removed);
+    let old_items = target.children.split_off(keep);
+    target.children.extend(new_items);
+    target.children.extend(following);
+    let skip = spliced_skip_projections(
+        cache,
+        &old_items,
+        &at_path(&cache.component, path).children[keep..keep + count],
+    );
+    let measure = text_metric_after_edit(cache, path);
+    crate::layout_ng::forget_patch_memo();
+    let target = at_path_mut(&mut cache.component, path);
+    let mut rest = target.children.split_off(keep);
+    *inserted = rest.drain(..count).collect();
+    target.children.extend(old_items);
+    target.children.extend(rest);
+    (skip, measure)
+}
+
+/// `W3COS_SPLICE_NO_MOVE_CHILDREN` (default on; `0`/`false` off, `verify`):
+/// a tail or child-list splice derives the engine flags (`skip_projections`,
+/// `measure_text`) of the spliced tree from the unspliced child list plus the
+/// inserted items, instead of moving the tail / following children out with
+/// `split_off`, extending the new items, and moving everything back. The
+/// parent's children are never touched before commit. `verify` also runs the
+/// baseline temporary edit and compares both flags.
+fn splice_no_move_children_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(std::cell::Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_SPLICE_NO_MOVE_CHILDREN").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static SPLICE_NO_MOVE_CHILDREN_OVERRIDE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+}
+
+/// A child-list edit of the node at `path`: its children `keep..keep + removed`
+/// become `inserted`.
+#[derive(Clone, Copy)]
+struct ChildListEdit<'a> {
+    path: &'a [usize],
+    keep: usize,
+    removed: usize,
+    inserted: &'a [Component],
+}
+
+impl ChildListEdit<'_> {
+    /// The edited node's children the edit keeps before and after the
+    /// replaced range. Panics on an out-of-range edit, as `split_off` does.
+    fn kept<'c>(&self, children: &'c [Component]) -> (&'c [Component], &'c [Component]) {
+        let end = self.keep + self.removed;
+        assert!(
+            end <= children.len(),
+            "midpoint out of range for ChildListEdit"
+        );
+        (&children[..self.keep], &children[end..])
+    }
+}
+
+/// `can_skip_projections(node)` with the child list at `edit.path` edited.
+fn can_skip_projections_edited(node: &Component, edit: &ChildListEdit<'_>) -> bool {
+    let style = &node.style;
+    if style.float != Float::None
+        || super::is_table(style.display)
+        || style.column_count().is_some()
+        || style.direction() == w3cos_std::style::TextDirection::Rtl
+        || matches!(style.display, Display::InlineBlock | Display::InlineFlex)
+    {
+        return false;
+    }
+    match edit.path.split_first() {
+        None => {
+            let (before, after) = edit.kept(&node.children);
+            before.iter().all(can_skip_projections)
+                && edit.inserted.iter().all(can_skip_projections)
+                && after.iter().all(can_skip_projections)
+        }
+        Some((&index, rest)) => {
+            // Index as `at_path` does, so a bad path panics the same way.
+            let _ = &node.children[index];
+            let below = ChildListEdit {
+                path: rest,
+                ..*edit
+            };
+            node.children.iter().enumerate().all(|(at, child)| {
+                if at == index {
+                    can_skip_projections_edited(child, &below)
+                } else {
+                    can_skip_projections(child)
+                }
+            })
+        }
+    }
+}
+
+/// `needs_text_metric(node)` with `node`'s own child list edited.
+fn needs_text_metric_edited(node: &Component, edit: &ChildListEdit<'_>) -> bool {
+    if matches!(node.style.position, Position::Absolute | Position::Fixed) {
+        return false;
+    }
+    if matches!(node.style.height, Dimension::Px(_)) {
+        return false;
+    }
+    if matches!(node.kind, ComponentKind::Text { .. }) {
+        return true;
+    }
+    let (before, after) = edit.kept(&node.children);
+    before.iter().any(needs_text_metric)
+        || edit.inserted.iter().any(needs_text_metric)
+        || after.iter().any(needs_text_metric)
+}
+
+/// [`spliced_skip_projections`] for the tree edited by `edit`, read off the
+/// unspliced tree. `removed` is the replaced range of the edited node.
+fn spliced_skip_projections_edited(
+    cache: &Cache,
+    edit: &ChildListEdit<'_>,
+    removed: &[Component],
+) -> bool {
+    let clean = |list: &[Component]| list.iter().all(can_skip_projections);
+    if cache.skip_projections {
+        clean(edit.inserted)
+    } else if clean(removed) {
+        // Whatever needed projections is outside the replaced subtree.
+        false
+    } else {
+        let mode = skip_proj_inserted_mode();
+        // `W3COS_SKIP_PROJ_INSERTED`: see [`spliced_skip_projections`].
+        if mode == 1 && !clean(edit.inserted) {
+            SKIP_PROJ_INSERTED_HITS.with(|n| n.set(n.get() + 1));
+            return false;
+        }
+        let walked = can_skip_projections_edited(&cache.component, edit);
+        if mode == 2 && !clean(edit.inserted) {
+            w3cos_dom::verify_hit!("W3COS_SKIP_PROJ_INSERTED");
+            SKIP_PROJ_INSERTED_HITS.with(|n| n.set(n.get() + 1));
+            if walked {
+                SKIP_PROJ_INSERTED_MISMATCHES.with(|n| n.set(n.get() + 1));
+                eprintln!("[skip-proj-inserted-verify] mismatch: tree walk says clean");
+            }
+        }
+        walked
+    }
+}
+
+/// [`text_metric_after_edit`] for the tree edited by `edit`, read off the
+/// unspliced tree.
+fn text_metric_after_edit_edited(cache: &Cache, edit: &ChildListEdit<'_>) -> bool {
+    if cache.measure_text {
+        return true;
+    }
+    for depth in 0..edit.path.len() {
+        let style = &at_path(&cache.component, &edit.path[..depth]).style;
+        if matches!(style.position, Position::Absolute | Position::Fixed)
+            || matches!(style.height, Dimension::Px(_))
+        {
+            return false;
+        }
+    }
+    needs_text_metric_edited(at_path(&cache.component, edit.path), edit)
+}
+
+/// `W3COS_SPLICE_NO_MOVE_CHILDREN` (on or verify): the engine flags of the
+/// tree edited by `edit`, without moving any child.
+fn spliced_engine_flags_edited(
+    cache: &Cache,
+    edit: &ChildListEdit<'_>,
+    removed: &[Component],
+) -> (bool, bool) {
+    crate::layout_ng::forget_patch_memo();
+    let flags = (
+        spliced_skip_projections_edited(cache, edit, removed),
+        text_metric_after_edit_edited(cache, edit),
+    );
+    crate::layout_ng::forget_patch_memo();
+    flags
+}
+
+/// `W3COS_SPLICE_NO_MOVE_CHILDREN=verify`: the baseline flags from `baseline`
+/// (which edits and restores the child list as before), compared with
+/// `edited`. Returns the baseline flags; reports any difference.
+fn splice_no_move_children_verify(
+    cache: &mut Cache,
+    path: &[usize],
+    edited: (bool, bool),
+    baseline: impl FnOnce(&mut Cache) -> (bool, bool),
+) -> (bool, bool) {
+    let before = at_path(&cache.component, path).clone();
+    let flags = baseline(cache);
+    let restored = component_same(&before, at_path(&cache.component, path));
+    w3cos_dom::verify_hit!("W3COS_SPLICE_NO_MOVE_CHILDREN");
+    if flags != edited || !restored {
+        eprintln!(
+            "[splice-no-move-children-verify] mismatch: baseline {flags:?} edited {edited:?} restored {restored}"
+        );
+    }
+    flags
+}
 fn try_splice_with(
     cache: &mut Cache,
     dirty: &[NodeId],
@@ -2248,21 +2511,32 @@ fn try_splice_with(
                 )
             }
         }
-        PlanKind::Tail { keep, tail } => {
-            crate::layout_ng::forget_patch_memo();
-            let target = at_path_mut(&mut cache.component, &plan.path);
-            let removed = target.children.split_off(keep);
-            target.children.extend(tail);
-            let skip = spliced_skip_projections(
-                cache,
-                &removed,
-                &at_path(&cache.component, &plan.path).children[keep..],
-            );
-            let measure = text_metric_after_edit(cache, &plan.path);
-            crate::layout_ng::forget_patch_memo();
-            let target = at_path_mut(&mut cache.component, &plan.path);
-            let tail = target.children.split_off(keep);
-            target.children.extend(removed);
+        PlanKind::Tail { keep, mut tail } => {
+            let no_move = splice_no_move_children_mode();
+            let (skip, measure) = if no_move != 0 {
+                // `W3COS_SPLICE_NO_MOVE_CHILDREN`: read the flags off the
+                // unspliced child list; `tail` stays in the plan until the
+                // wrapper takes it.
+                let target = at_path(&cache.component, &plan.path);
+                // Out of range panics here, as `split_off` does.
+                let removed = &target.children[keep..];
+                let edit = ChildListEdit {
+                    path: &plan.path,
+                    keep,
+                    removed: removed.len(),
+                    inserted: &tail,
+                };
+                let edited = spliced_engine_flags_edited(cache, &edit, removed);
+                if no_move == 2 {
+                    splice_no_move_children_verify(cache, &plan.path, edited, |cache| {
+                        tail_splice_flags_baseline(cache, &plan.path, keep, &mut tail)
+                    })
+                } else {
+                    edited
+                }
+            } else {
+                tail_splice_flags_baseline(cache, &plan.path, keep, &mut tail)
+            };
             let target = at_path(&cache.component, &plan.path);
             let flex_item = is_flex_or_grid(&target.style);
             let anchor = anchor_stand_in(&target.children[keep - 1], flex_item);
@@ -2340,29 +2614,51 @@ fn try_splice_with(
         PlanKind::Children {
             keep,
             removed,
-            inserted,
+            mut inserted,
         } => {
             // Engine flags are whole-tree properties: derive them from the
             // spliced child list, then put the old one back until commit.
-            crate::layout_ng::forget_patch_memo();
             let count = inserted.len();
-            let target = at_path_mut(&mut cache.component, &plan.path);
-            let following = target.children.split_off(keep + removed);
-            let old_items = target.children.split_off(keep);
-            target.children.extend(inserted);
-            target.children.extend(following);
-            let skip = spliced_skip_projections(
-                cache,
-                &old_items,
-                &at_path(&cache.component, &plan.path).children[keep..keep + count],
-            );
-            let measure = text_metric_after_edit(cache, &plan.path);
-            crate::layout_ng::forget_patch_memo();
-            let target = at_path_mut(&mut cache.component, &plan.path);
-            let mut rest = target.children.split_off(keep);
-            let inserted: Vec<Component> = rest.drain(..count).collect();
-            target.children.extend(old_items);
-            target.children.extend(rest);
+            let no_move = splice_no_move_children_mode();
+            let (skip, measure) = if no_move != 0 {
+                // `W3COS_SPLICE_NO_MOVE_CHILDREN`: read the flags off the
+                // unspliced child list; `inserted` stays in the plan until
+                // the wrapper takes it.
+                let target = at_path(&cache.component, &plan.path);
+                let edit = ChildListEdit {
+                    path: &plan.path,
+                    keep,
+                    removed,
+                    inserted: &inserted,
+                };
+                // Out of range panics here, as `split_off` does.
+                let _ = &target.children[..keep + removed];
+                let old_items = &target.children[keep..keep + removed];
+                let edited = spliced_engine_flags_edited(cache, &edit, old_items);
+                if no_move == 2 {
+                    splice_no_move_children_verify(cache, &plan.path, edited, |cache| {
+                        children_splice_flags_baseline(
+                            cache,
+                            &plan.path,
+                            keep,
+                            removed,
+                            count,
+                            &mut inserted,
+                        )
+                    })
+                } else {
+                    edited
+                }
+            } else {
+                children_splice_flags_baseline(
+                    cache,
+                    &plan.path,
+                    keep,
+                    removed,
+                    count,
+                    &mut inserted,
+                )
+            };
             let target = at_path(&cache.component, &plan.path);
             let anchor = (keep > 0).then(|| anchor_stand_in(&target.children[keep - 1], true));
             let anchor_id = match &anchor {
@@ -2558,7 +2854,7 @@ fn try_splice_with(
         && matches!(commit, PlanKind::Children { .. })
         && children_raw.is_some()
         && super::client_rects_pending();
-    let mut shifted_owners = std::collections::HashMap::new();
+    let mut shifted_owners = super::OwnerCountMap::new_for_mode();
     // `W3COS_PREORDER_HOSTS`: the moved boxes are preorder ranges of the
     // kept host ids (the tree here is still the one they describe).
     let ranges_mode = if tail_shift_fast_mode() != 0 && super::preorder_hosts_mode() != 0 {
@@ -2632,15 +2928,16 @@ fn try_splice_with(
     }
     let owners_by_range = match (preorder.as_deref(), owners.as_deref(), moved_spans.as_ref()) {
         (Some(sizes), Some(index), Some(spans)) if !rebase && index.len() == sizes.len() => {
-            let mut counts = std::collections::HashMap::new();
+            let mut counts = super::OwnerCountMap::new_for_mode();
             for &(a, b) in spans {
                 for list in index[a..b].iter().flatten() {
                     for &owner in list.iter() {
-                        *counts.entry(owner).or_insert(0u32) += 1;
+                        counts.add(owner, 1);
                     }
                 }
             }
             super::CSSOM_OWNER_INDEX_RANGED.with(|n| n.set(n.get() + 1));
+            super::splice_owner_fxhash_verify(&counts, "owners_by_range");
             Some(counts)
         }
         _ => None,
@@ -2749,8 +3046,8 @@ fn try_splice_with(
             inserted.iter().collect(),
         ),
     };
-    let mut old_owners = std::collections::HashMap::new();
-    let mut new_owners = std::collections::HashMap::new();
+    let mut old_owners = super::OwnerCountMap::new_for_mode();
+    let mut new_owners = super::OwnerCountMap::new_for_mode();
     if !rebase {
         for component in &old_region {
             super::collect_cssom_owners(component, &mut old_owners);
@@ -2759,6 +3056,9 @@ fn try_splice_with(
     for component in &new_region {
         super::collect_cssom_owners(component, &mut new_owners);
     }
+    super::splice_owner_fxhash_verify(&shifted_owners, "shifted_owners");
+    super::splice_owner_fxhash_verify(&old_owners, "old_owners");
+    super::splice_owner_fxhash_verify(&new_owners, "new_owners");
     let touches_owners =
         !rebase && (!old_owners.is_empty() || !new_owners.is_empty() || !shifted_owners.is_empty());
     if touches_owners {
@@ -2779,15 +3079,15 @@ fn try_splice_with(
         }
         let totals = super::owner_counts_for(cache);
         let total = |owner: &u32| totals.get(owner).copied().unwrap_or(0);
-        if old_owners
+        if with_owner_map!(&old_owners, |m| m
             .iter()
-            .any(|(owner, count)| total(owner) != *count)
-            || new_owners
+            .any(|(owner, count)| total(owner) != *count))
+            || with_owner_map!(&new_owners, |m| m
                 .keys()
-                .any(|owner| total(owner) != old_owners.get(owner).copied().unwrap_or(0))
-            || shifted_owners
+                .any(|owner| total(owner) != old_owners.get(owner).copied().unwrap_or(0)))
+            || with_owner_map!(&shifted_owners, |m| m
                 .iter()
-                .any(|(owner, count)| total(owner) != *count)
+                .any(|(owner, count)| total(owner) != *count))
         {
             return bail("cssom owner outside splice");
         }
@@ -2873,26 +3173,67 @@ fn try_splice_with(
     if touches_owners {
         let mut client = client.unwrap_or_default();
         client.retain(|owner, _| new_owners.contains_key(owner));
-        super::splice_client_rects(
-            old_owners.keys().copied(),
-            client,
-            dx,
-            dy,
-            shifted_owners.keys().copied(),
-            dh,
-        );
+        // Both key iterators are passed straight through (no allocation);
+        // each owner is removed / shifted independently of the order.
+        match (&old_owners, &shifted_owners) {
+            (super::OwnerCountMap::Std(old), super::OwnerCountMap::Std(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+            (super::OwnerCountMap::Std(old), super::OwnerCountMap::Fx(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+            (super::OwnerCountMap::Fx(old), super::OwnerCountMap::Std(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+            (super::OwnerCountMap::Fx(old), super::OwnerCountMap::Fx(shifted)) => {
+                super::splice_client_rects(
+                    old.keys().copied(),
+                    client,
+                    dx,
+                    dy,
+                    shifted.keys().copied(),
+                    dh,
+                );
+            }
+        }
         if let Some(totals) = cache.owner_counts.as_mut() {
-            for (owner, count) in &old_owners {
-                if let Some(total) = totals.get_mut(owner) {
-                    *total -= count;
-                    if *total == 0 {
-                        totals.remove(owner);
+            with_owner_map!(&old_owners, |m| {
+                for (owner, count) in m {
+                    if let Some(total) = totals.get_mut(owner) {
+                        *total -= count;
+                        if *total == 0 {
+                            totals.remove(owner);
+                        }
                     }
                 }
-            }
-            for (owner, count) in &new_owners {
-                *totals.entry(*owner).or_default() += count;
-            }
+            });
+            with_owner_map!(&new_owners, |m| {
+                for (owner, count) in m {
+                    totals.add(*owner, *count);
+                }
+            });
+            super::splice_owner_fxhash_verify(totals, "owner_counts updated");
         }
     }
     if !new_owners.is_empty() {
@@ -8867,6 +9208,489 @@ mod tests {
         assert_eq!(sheet::appended_rules_since(flagged), Some(len + 4..len + 5));
         sheet::clear_owner(42);
         assert_eq!(sheet::appended_rules_since(flagged), None);
+    }
+
+    // ---- W3COS_SPLICE_NO_MOVE_CHILDREN ----
+
+    fn snm_node(kind: ComponentKind, style: Style, children: Vec<Component>) -> Component {
+        Component {
+            kind,
+            style: style.into(),
+            children,
+            on_click: w3cos_std::EventAction::None,
+            sticky_counter_signal: None,
+            source_run: None,
+        }
+    }
+
+    fn snm_box(children: Vec<Component>) -> Component {
+        snm_node(ComponentKind::Box, Style::default(), children)
+    }
+
+    fn snm_text() -> Component {
+        snm_node(
+            ComponentKind::Text {
+                content: "words".into(),
+            },
+            Style::default(),
+            Vec::new(),
+        )
+    }
+
+    fn snm_float() -> Component {
+        let mut style = Style::default();
+        style.float = Float::Left;
+        snm_node(ComponentKind::Box, style, Vec::new())
+    }
+
+    fn snm_fixed_height() -> Component {
+        let mut style = Style::default();
+        style.height = Dimension::Px(10.0);
+        snm_node(ComponentKind::Box, style, vec![snm_text()])
+    }
+
+    /// The baseline temporary edit of a tail / child-list splice, read back
+    /// with the unchanged whole-tree predicates.
+    fn snm_baseline(
+        root: &Component,
+        path: &[usize],
+        keep: usize,
+        removed: usize,
+        inserted: &[Component],
+    ) -> (bool, bool) {
+        let mut spliced = root.clone();
+        {
+            let target = at_path_mut(&mut spliced, path);
+            let following = target.children.split_off(keep + removed);
+            let _old = target.children.split_off(keep);
+            target.children.extend(inserted.iter().cloned());
+            target.children.extend(following);
+        }
+        let mut measure = true;
+        for depth in 0..path.len() {
+            let style = &at_path(&spliced, &path[..depth]).style;
+            if matches!(style.position, Position::Absolute | Position::Fixed)
+                || matches!(style.height, Dimension::Px(_))
+            {
+                measure = false;
+            }
+        }
+        let measure = measure && needs_text_metric(at_path(&spliced, path));
+        (can_skip_projections(&spliced), measure)
+    }
+
+    fn snm_edited(
+        root: &Component,
+        path: &[usize],
+        keep: usize,
+        removed: usize,
+        inserted: &[Component],
+    ) -> (bool, bool) {
+        let edit = ChildListEdit {
+            path,
+            keep,
+            removed,
+            inserted,
+        };
+        let mut measure = true;
+        for depth in 0..path.len() {
+            let style = &at_path(root, &path[..depth]).style;
+            if matches!(style.position, Position::Absolute | Position::Fixed)
+                || matches!(style.height, Dimension::Px(_))
+            {
+                measure = false;
+            }
+        }
+        (
+            can_skip_projections_edited(root, &edit),
+            measure && needs_text_metric_edited(at_path(root, path), &edit),
+        )
+    }
+
+    /// Boundary indices (start, middle, end), tail edits (removed = rest),
+    /// and inserted / removed subtrees that change either predicate.
+    #[test]
+    fn splice_no_move_children_flags_match_the_temporary_edit() {
+        let kids = || {
+            vec![
+                snm_box(vec![snm_text()]),
+                snm_float(),
+                snm_box(Vec::new()),
+                snm_text(),
+                snm_fixed_height(),
+            ]
+        };
+        let root = snm_box(vec![
+            snm_box(vec![snm_box(kids()), snm_text()]),
+            snm_float(),
+            snm_box(kids()),
+        ]);
+        let before = root.clone();
+        let inserts: Vec<Vec<Component>> = vec![
+            Vec::new(),
+            vec![snm_box(vec![snm_text()])],
+            vec![snm_float(), snm_text()],
+            vec![snm_text(), snm_fixed_height()],
+        ];
+        let mut checked = 0;
+        for path in [vec![], vec![0], vec![0, 0], vec![2]] {
+            let len = at_path(&root, &path).children.len();
+            for keep in 0..=len {
+                for removed in 0..=(len - keep) {
+                    for inserted in &inserts {
+                        assert_eq!(
+                            snm_edited(&root, &path, keep, removed, inserted),
+                            snm_baseline(&root, &path, keep, removed, inserted),
+                            "path {path:?} keep {keep} removed {removed} inserted {}",
+                            inserted.len()
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert!(checked > 200, "checked {checked}");
+        // The edited predicates never touch the tree.
+        assert!(component_same(&before, &root));
+    }
+
+    /// A definite-height ancestor hides the edited subtree from the text
+    /// metric, as the ancestor loop decides.
+    #[test]
+    fn splice_no_move_children_respects_ancestor_text_metric_cuts() {
+        let mut fixed = Style::default();
+        fixed.height = Dimension::Px(40.0);
+        let root = snm_node(
+            ComponentKind::Box,
+            Style::default(),
+            vec![snm_node(
+                ComponentKind::Box,
+                fixed,
+                vec![snm_box(vec![snm_text()])],
+            )],
+        );
+        let path = vec![0, 0];
+        let inserted = vec![snm_text()];
+        let (_, measure) = snm_baseline(&root, &path, 1, 0, &inserted);
+        assert!(!measure);
+        assert_eq!(snm_edited(&root, &path, 1, 0, &inserted), (true, false));
+    }
+
+    /// Out-of-range edits panic, as split_off does.
+    #[test]
+    fn splice_no_move_children_out_of_range_panics() {
+        let root = snm_box(vec![snm_text(), snm_text()]);
+        let edit = ChildListEdit {
+            path: &[],
+            keep: 1,
+            removed: 2,
+            inserted: &[],
+        };
+        assert!(std::panic::catch_unwind(|| can_skip_projections_edited(&root, &edit)).is_err());
+        assert!(std::panic::catch_unwind(|| needs_text_metric_edited(&root, &edit)).is_err());
+    }
+
+    /// The switch override: off, on, verify.
+    #[test]
+    fn splice_no_move_children_mode_override() {
+        SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(|m| m.set(Some(0)));
+        assert_eq!(splice_no_move_children_mode(), 0);
+        SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(|m| m.set(Some(1)));
+        assert_eq!(splice_no_move_children_mode(), 1);
+        SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(|m| m.set(Some(2)));
+        assert_eq!(splice_no_move_children_mode(), 2);
+        SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(|m| m.set(None));
+    }
+
+    /// Splice success and bailouts through real flushes: padding toggles,
+    /// insertions at the start / middle / end of the list, removals and text
+    /// growth give the full layout's rects with the switch off, on and in
+    /// verify, and child-list splices actually run.
+    #[test]
+    fn splice_no_move_children_splices_match_full_layout() {
+        struct Off;
+        impl Drop for Off {
+            fn drop(&mut self) {
+                SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _off = Off;
+        for mode in [0u8, 1, 2] {
+            SPLICE_NO_MOVE_CHILDREN_OVERRIDE.with(|m| m.set(Some(mode)));
+            crate::stylesheet::clear_rules();
+            crate::stylesheet::register_rule(".bub", &[("padding", "4px")]);
+            crate::stylesheet::register_rule(".bub.pad", &[("padding", "14px")]);
+            crate::dom::reset_document();
+            crate::incremental_layout::invalidate();
+            crate::jsdom::set_viewport(1024.0, 768.0);
+            let list = crate::dom::create_element("div");
+            crate::dom::append_child(crate::dom::body_id(), list);
+            let mut bubbles: Vec<u32> = Vec::new();
+            let mut texts = Vec::new();
+            let make = |index: usize| {
+                let bubble = crate::dom::create_element("div");
+                crate::dom::class_list_add(bubble, "bub");
+                let p = crate::dom::create_element("p");
+                let text = crate::dom::create_text_node(&format!("message {index} alpha beta"));
+                crate::dom::append_child(p, text);
+                let span = crate::dom::create_element("span");
+                crate::dom::append_child(span, crate::dom::create_text_node("meta"));
+                crate::dom::append_child(bubble, p);
+                crate::dom::append_child(bubble, span);
+                (bubble, text)
+            };
+            for index in 0..6 {
+                let (bubble, text) = make(index);
+                crate::dom::append_child(list, bubble);
+                bubbles.push(bubble);
+                texts.push(text);
+            }
+            assert!(crate::incremental_layout::flush());
+            let mut spliced_flushes = 0;
+            for step in 0..12 {
+                match step % 6 {
+                    0 => crate::dom::class_list_add(bubbles[1], "pad"),
+                    1 => {
+                        // Middle insertion: later items are kept and move.
+                        let (bubble, text) = make(10 + step);
+                        crate::dom::insert_before(list, bubble, bubbles[2]);
+                        bubbles.insert(2, bubble);
+                        texts.insert(2, text);
+                    }
+                    2 => crate::dom::set_text_content(
+                        texts[2],
+                        &format!(
+                            "message two grows {step} {}",
+                            "with many more words to wrap ".repeat(4 * step)
+                        ),
+                    ),
+                    3 => {
+                        crate::dom::class_list_remove(bubbles[1], "pad");
+                        let gone = bubbles.remove(3);
+                        texts.remove(3);
+                        crate::dom::remove_child(list, gone);
+                    }
+                    4 => {
+                        // Start insertion.
+                        let (bubble, text) = make(20 + step);
+                        crate::dom::insert_before(list, bubble, bubbles[0]);
+                        bubbles.insert(0, bubble);
+                        texts.insert(0, text);
+                    }
+                    _ => {
+                        // End insertion (tail).
+                        let (bubble, text) = make(30 + step);
+                        crate::dom::append_child(list, bubble);
+                        bubbles.push(bubble);
+                        texts.push(text);
+                    }
+                }
+                assert!(crate::incremental_layout::flush());
+                if crate::incremental_layout::last_flush_stats().kind == "splice" {
+                    spliced_flushes += 1;
+                }
+                assert_matches_full(&format!("no-move children mode {mode} step {step}"));
+            }
+            if crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+                assert!(spliced_flushes > 0, "mode {mode}: no flush spliced");
+            }
+        }
+        crate::stylesheet::clear_rules();
+    }
+
+    // ---- W3COS_SPLICE_OWNER_FXHASH ----
+
+    fn ofx_std(entries: &[(u32, u32)]) -> crate::incremental_layout::OwnerCountMap {
+        let mut m = std::collections::HashMap::new();
+        for &(owner, count) in entries {
+            *m.entry(owner).or_insert(0) += count;
+        }
+        crate::incremental_layout::OwnerCountMap::Std(m)
+    }
+
+    fn ofx_fx(entries: &[(u32, u32)]) -> crate::incremental_layout::OwnerCountMap {
+        let mut m = crate::incremental_layout::FxOwnerCountMap::default();
+        for &(owner, count) in entries {
+            *m.entry(owner).or_insert(0) += count;
+        }
+        crate::incremental_layout::OwnerCountMap::Fx(m)
+    }
+
+    /// SipHash and FxHash owner maps with the same contents compare equal
+    /// across variants, whatever the insertion order; a different count or a
+    /// missing key compares unequal. Keyed operations agree.
+    #[test]
+    fn splice_owner_fxhash_maps_compare_equal_across_hashers() {
+        use crate::incremental_layout::OwnerCountMap;
+        let entries: Vec<(u32, u32)> = (0..64u32).map(|i| (i * 7 + 3, i % 5 + 1)).collect();
+        let mut reversed = entries.clone();
+        reversed.reverse();
+        let std_map = ofx_std(&entries);
+        let fx_map = ofx_fx(&reversed);
+        assert_eq!(std_map, fx_map);
+        assert_eq!(fx_map, std_map);
+        assert_eq!(std_map, ofx_std(&reversed));
+        assert_eq!(fx_map, ofx_fx(&entries));
+        assert!(std_map.equals_fx(&fx_map.rebuilt_fx()));
+        assert!(fx_map.equals_fx(&std_map.rebuilt_fx()));
+        let mut changed = entries.clone();
+        changed[10].1 += 1;
+        assert_ne!(std_map, ofx_fx(&changed));
+        let mut missing = entries.clone();
+        missing.pop();
+        assert_ne!(ofx_fx(&missing), std_map);
+        assert_ne!(std_map, ofx_fx(&missing));
+        for &(owner, count) in &entries {
+            for m in [&std_map, &fx_map] {
+                assert_eq!(m.get(&owner), Some(&count));
+                assert!(m.contains_key(&owner));
+                assert!(!m.contains_key(&(owner + 1)));
+            }
+        }
+        let mut a = std_map.clone();
+        let mut b = fx_map.clone();
+        for m in [&mut a, &mut b] {
+            m.add(10_000, 2);
+            m.add(10_000, 3);
+            assert_eq!(m.get(&10_000), Some(&5));
+            *m.get_mut(&10_000).unwrap() -= 5;
+            assert_eq!(m.remove(&10_000), Some(0));
+            assert_eq!(m.remove(&10_000), None);
+        }
+        assert_eq!(a, b);
+        assert_eq!(a, std_map);
+        let empty_std = OwnerCountMap::default();
+        assert!(empty_std.is_empty());
+        assert_eq!(empty_std, ofx_fx(&[]));
+    }
+
+    /// `collect_cssom_owners` fills a SipHash and an FxHash map with exactly
+    /// the same owner counts on a page with CSSOM fragment owners, and the
+    /// `verify` rebuild agrees.
+    #[test]
+    fn splice_owner_fxhash_collect_matches_between_hashers() {
+        use crate::incremental_layout::{OwnerCountMap, collect_cssom_owners};
+        let _ = markdown_chat_page(32);
+        let tree = crate::dom::to_component_tree();
+        let mut std_counts = OwnerCountMap::Std(std::collections::HashMap::new());
+        let mut fx_counts = OwnerCountMap::Fx(Default::default());
+        collect_cssom_owners(&tree, &mut std_counts);
+        collect_cssom_owners(&tree, &mut fx_counts);
+        assert!(
+            !std_counts.is_empty(),
+            "markdown chat page publishes CSSOM fragment owners"
+        );
+        assert_eq!(std_counts, fx_counts);
+        assert!(std_counts.equals_fx(&std_counts.rebuilt_fx()));
+        assert!(matches!(fx_counts, OwnerCountMap::Fx(_)));
+        let mut sorted_std = std_counts.entries();
+        let mut sorted_fx = fx_counts.entries();
+        sorted_std.sort_unstable();
+        sorted_fx.sort_unstable();
+        assert_eq!(sorted_std, sorted_fx);
+    }
+
+    /// The switch override and the default: off unless `1` / `true`.
+    #[test]
+    fn splice_owner_fxhash_mode_override() {
+        use crate::incremental_layout::{
+            OwnerCountMap, SPLICE_OWNER_FXHASH_OVERRIDE, splice_owner_fxhash_mode,
+        };
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _restore = Restore;
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(0)));
+        assert_eq!(splice_owner_fxhash_mode(), 0);
+        assert!(matches!(
+            OwnerCountMap::new_for_mode(),
+            OwnerCountMap::Std(_)
+        ));
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(1)));
+        assert_eq!(splice_owner_fxhash_mode(), 1);
+        assert!(matches!(
+            OwnerCountMap::new_for_mode(),
+            OwnerCountMap::Fx(_)
+        ));
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(2)));
+        assert_eq!(splice_owner_fxhash_mode(), 2);
+        assert!(matches!(
+            OwnerCountMap::new_for_mode(),
+            OwnerCountMap::Std(_)
+        ));
+        SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
+        let expected = match std::env::var("W3COS_SPLICE_OWNER_FXHASH").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        };
+        assert_eq!(splice_owner_fxhash_mode(), expected);
+    }
+
+    /// Splice mutations on a page with CSSOM fragment owners (padding
+    /// toggles, avatar height toggles, child insertions and removals) give
+    /// the full layout's rects and client rects with the switch off, on and
+    /// in verify, and splices actually run.
+    #[test]
+    fn splice_owner_fxhash_splices_match_full_layout() {
+        use crate::incremental_layout::SPLICE_OWNER_FXHASH_OVERRIDE;
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(None));
+            }
+        }
+        let _restore = Restore;
+        for mode in [0u8, 1, 2] {
+            let streams = markdown_chat_page(32);
+            SPLICE_OWNER_FXHASH_OVERRIDE.with(|m| m.set(Some(mode)));
+            crate::incremental_layout::invalidate();
+            assert!(crate::incremental_layout::flush());
+            assert_matches_full(&format!("owner fxhash mode {mode} initial"));
+            assert_client_rects_match_full(&format!("owner fxhash mode {mode} initial rects"));
+            let chat = crate::dom::children(crate::dom::body_id())[0];
+            let mut spliced = 0;
+            for step in 0..10 {
+                let msg = crate::dom::children(chat)[step % 3];
+                match step % 5 {
+                    0 | 1 => {
+                        let pad = if step % 2 == 0 { "18px" } else { "8px" };
+                        crate::dom::set_style_property(msg, "padding-top", pad);
+                    }
+                    2 => {
+                        let avatar = crate::dom::children(msg)[0];
+                        let h = if step % 2 == 0 { "48px" } else { "32px" };
+                        crate::dom::set_style_property(avatar, "height", h);
+                    }
+                    3 => {
+                        let extra = crate::dom::create_element("div");
+                        style(extra, &[("padding", "6px")]);
+                        crate::dom::append_child(chat, extra);
+                    }
+                    _ => {
+                        let kids = crate::dom::children(chat);
+                        if kids.len() > 3 {
+                            crate::dom::remove_child(chat, kids[kids.len() - 1]);
+                        }
+                    }
+                }
+                assert!(crate::incremental_layout::flush());
+                if crate::incremental_layout::last_flush_stats().kind == "splice" {
+                    spliced += 1;
+                }
+                assert_matches_full(&format!("owner fxhash mode {mode} step {step}"));
+                assert_client_rects_match_full(&format!(
+                    "owner fxhash mode {mode} step {step} rects"
+                ));
+            }
+            let _ = streams;
+            if crate::layout_ng::mode() == crate::layout_ng::Mode::On {
+                assert!(spliced > 0, "mode {mode}: no flush spliced");
+            }
+        }
     }
 
     /// Markdown chat history with inline code backgrounds and `<ol>` markers

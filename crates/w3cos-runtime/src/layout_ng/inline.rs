@@ -4106,8 +4106,27 @@ fn layout_lines(
             is_atomic_inline(flat, fragment.index) || holds_atomic(flat, &fragment.children)
         })
     }
+    let holds = if key.is_some() {
+        match holds_atomic_fast_mode() {
+            0 => holds_atomic(flat, &result.children),
+            1 => HOLDS_ATOMIC_LAST.with(std::cell::Cell::get),
+            _ => {
+                let walked = holds_atomic(flat, &result.children);
+                let fast = HOLDS_ATOMIC_LAST.with(std::cell::Cell::get);
+                w3cos_dom::verify_hit!("W3COS_HOLDS_ATOMIC_FAST");
+                if walked != fast {
+                    eprintln!(
+                        "[holds-atomic-fast-verify] mismatch index {index} walked {walked} fast {fast}"
+                    );
+                }
+                walked
+            }
+        }
+    } else {
+        true
+    };
     if let Some(key) = key
-        && !holds_atomic(flat, &result.children)
+        && !holds
     {
         let pass0_fp = if retain != 0 && !active && floats.is_none() {
             lowered_lines_key(flat, index, space, key.2)
@@ -4518,12 +4537,86 @@ fn verify_retained_lines(index: usize, hit: &(InlineResult, bool), fresh: &(Inli
     }
 }
 
+/// `W3COS_LINE_VEC_REUSE` (default on; `0`/`false` off, `verify`): the line breaker keeps
+/// the `current` buffer's capacity across lines.  `lines.push(mem::take(&mut
+/// current))` leaves `current` empty with no capacity, so every line grows
+/// its own `Vec` from scratch.  With the switch on, a finished line is copied
+/// into `lines` and `current` is cleared in place, so the next line reuses
+/// the same allocation; a split line's rest is moved down inside `current`
+/// instead of `split_off`.  The lines and their order are the same as the
+/// baseline's, and no buffer is kept between layout calls.
+fn line_vec_reuse_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_LINE_VEC_REUSE").as_deref() {
+        Ok("0" | "false") => 0,
+        Ok("verify") => 2,
+        _ => 1,
+    })
+}
+
+/// `W3COS_HOLDS_ATOMIC_FAST` (default on; `0`/`false` off, `verify`): whether
+/// an IFC's line layout holds an atomic inline is recorded while its
+/// fragments are emitted, instead of `layout_lines` walking every emitted
+/// fragment (and its descendants) afterwards to decide whether the result
+/// may enter `LINES`.  The emitted fragments are flat apart from the atomic
+/// inlines' own fragments, whose index is the atomic inline, so the recorded
+/// flag equals the walk's answer.
+fn holds_atomic_fast_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_HOLDS_ATOMIC_FAST").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+thread_local! {
+    /// One entry per active `layout_lines_uncached` call that records the
+    /// flag (nested calls, e.g. an IFC inside an atomic inline, push their
+    /// own entry); the finished call's flag.
+    static HOLDS_ATOMIC_STACK: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HOLDS_ATOMIC_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Pushes this call's flag on creation and moves it to `HOLDS_ATOMIC_LAST`
+/// when the call returns (on every path).
+struct HoldsAtomicFrame;
+
+impl HoldsAtomicFrame {
+    fn enter(track: bool) -> Option<Self> {
+        track.then(|| {
+            HOLDS_ATOMIC_STACK.with(|stack| stack.borrow_mut().push(false));
+            Self
+        })
+    }
+}
+
+impl Drop for HoldsAtomicFrame {
+    fn drop(&mut self) {
+        let seen = HOLDS_ATOMIC_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or(false));
+        HOLDS_ATOMIC_LAST.with(|last| last.set(seen));
+    }
+}
+
+#[inline(always)]
+fn holds_atomic_mark() {
+    HOLDS_ATOMIC_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            *top = true;
+        }
+    });
+}
+
 fn layout_lines_uncached(
     flat: &[FlatNodeInfo],
     index: usize,
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<InlineResult> {
+    let _holds_atomic_frame = HoldsAtomicFrame::enter(holds_atomic_fast_mode() != 0);
+    let holds_atomic_track = _holds_atomic_frame.is_some();
     // `W3COS_TEXT_RUNS`: the last text item and its run-shared values, and
     // the last single-item shaping run with its run's measure key.
     let runs = super::text_runs::mode();
@@ -5137,6 +5230,36 @@ fn layout_lines_uncached(
     );
     let mut lines: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
+    let line_reuse = line_vec_reuse_mode();
+    // Verify mode runs the reuse path and keeps a shadow of the baseline's
+    // `current` / `lines` (moved out with `mem::take`) to compare against.
+    let reuse_on = line_reuse != 0;
+    let mut base_current: Vec<usize> = Vec::new();
+    let mut base_lines: Vec<Vec<usize>> = Vec::new();
+    macro_rules! push_current {
+        ($v:expr) => {{
+            let v = $v;
+            current.push(v);
+            if line_reuse == 2 {
+                base_current.push(v);
+            }
+        }};
+    }
+    macro_rules! finish_line {
+        () => {{
+            if reuse_on {
+                // Copy the finished line out and keep `current`'s buffer.
+                lines.push(current.clone());
+                current.clear();
+                if line_reuse == 2 {
+                    w3cos_dom::verify_hit!("W3COS_LINE_VEC_REUSE");
+                    base_lines.push(std::mem::take(&mut base_current));
+                }
+            } else {
+                lines.push(std::mem::take(&mut current));
+            }
+        }};
+    }
     let mut line_sum: Option<LineSum> = None;
     let mut items_generation = 0u64;
     // NGLineLayoutOpportunity per line: (top, inline offset, inline size).
@@ -5173,8 +5296,8 @@ fn layout_lines_uncached(
         }
         if item.forced {
             // NGLineBreaker::HandleForcedLineBreak.
-            current.push(i);
-            lines.push(std::mem::take(&mut current));
+            push_current!(i);
+            finish_line!();
             i += 1;
             continue;
         }
@@ -5201,8 +5324,8 @@ fn layout_lines_uncached(
                 list[i] = a;
                 list.insert(i + 1, b);
                 items_generation += 1;
-                current.push(i);
-                lines.push(std::mem::take(&mut current));
+                push_current!(i);
+                finish_line!();
                 i += 1;
                 continue;
             }
@@ -5245,7 +5368,7 @@ fn layout_lines_uncached(
             return super::bail("break-word-overflow");
         }
         if fits || current.is_empty() || !can_wrap {
-            current.push(i);
+            push_current!(i);
             i += 1;
             continue;
         }
@@ -5311,6 +5434,34 @@ fn layout_lines_uncached(
             list[k] = a;
             list.insert(k + 1, b);
             items_generation += 1;
+            if reuse_on {
+                // Store the finished line as a copy and rebuild the rest in
+                // place, so `current` keeps its buffer.
+                if line_reuse == 2 {
+                    w3cos_dom::verify_hit!("W3COS_LINE_VEC_REUSE");
+                    base_lines.push(base_current[..p + 1].to_vec());
+                }
+                lines.push(current[..p + 1].to_vec());
+                let tail = current.len() - (p + 1);
+                for m in (0..tail).rev() {
+                    current[m + 1] = current[p + 1 + m] + 1;
+                }
+                current[0] = k + 1;
+                current.truncate(tail + 1);
+                if current
+                    .iter()
+                    .any(|&r| items[r].starts_space && !items[r].whitespace_only)
+                {
+                    return super::bail("leading-space");
+                }
+                if line_reuse == 2 {
+                    base_current = std::iter::once(k + 1)
+                        .chain(base_current[p + 1..].iter().map(|&r| r + 1))
+                        .collect();
+                }
+                i += 1;
+                continue;
+            }
             let rest: Vec<usize> = std::iter::once(k + 1)
                 .chain(current[p + 1..].iter().map(|&r| r + 1))
                 .collect();
@@ -5323,11 +5474,33 @@ fn layout_lines_uncached(
                 return super::bail("leading-space");
             }
             current = rest;
+            if line_reuse == 2 {
+                base_current = current.clone();
+            }
             i += 1;
             continue;
         }
         match break_at {
-            Some(j) if j == current.len() => lines.push(std::mem::take(&mut current)),
+            Some(j) if j == current.len() => finish_line!(),
+            Some(j) if reuse_on => {
+                // Store the finished line as a copy and move the rest down,
+                // so `current` keeps its buffer.
+                if line_reuse == 2 {
+                    w3cos_dom::verify_hit!("W3COS_LINE_VEC_REUSE");
+                    base_lines.push(base_current[..j].to_vec());
+                    base_current = base_current[j..].to_vec();
+                }
+                lines.push(current[..j].to_vec());
+                current.copy_within(j.., 0);
+                let rest_len = current.len() - j;
+                current.truncate(rest_len);
+                if current
+                    .iter()
+                    .any(|&k| items[k].starts_space && !items[k].whitespace_only)
+                {
+                    return super::bail("leading-space");
+                }
+            }
             Some(j) => {
                 let rest = current.split_off(j);
                 lines.push(std::mem::take(&mut current));
@@ -5346,13 +5519,25 @@ fn layout_lines_uncached(
                 {
                     return super::bail("break-word-overflow");
                 }
-                current.push(i);
+                push_current!(i);
                 i += 1;
             }
         }
     }
     if !current.is_empty() {
         lines.push(current);
+    }
+    if line_reuse == 2 {
+        if !base_current.is_empty() {
+            base_lines.push(base_current);
+        }
+        if base_lines != lines {
+            eprintln!(
+                "[line-vec-reuse-verify] mismatch: {} reused lines vs {} baseline lines",
+                lines.len(),
+                base_lines.len()
+            );
+        }
     }
     if lines.len() > opportunities.len() {
         opportunities.push((line_top, opportunity.0, opportunity.1));
@@ -5763,6 +5948,9 @@ fn layout_lines_uncached(
             // enclosing boxes stay on the unshifted one).
             let baseline = baseline + item.shift;
             if let Some((fragment, margin_start, margin_top)) = item.atomic.as_deref() {
+                if holds_atomic_track {
+                    holds_atomic_mark();
+                }
                 out.push((
                     offset + x + item.box_start + margin_start,
                     baseline - item.ascent + margin_top,
@@ -5831,6 +6019,9 @@ fn layout_lines_uncached(
         top += line.ascent + line.descent;
     }
     for k in dropped {
+        if holds_atomic_track && items[k].atomic.is_some() {
+            holds_atomic_mark();
+        }
         let index = items[k].index;
         if out.iter().all(|(_, _, f)| f.index != index) {
             out.push((
