@@ -123,6 +123,10 @@ struct OffscreenSkipState {
 thread_local! {
     static CHECKSUM_ONLY: Cell<bool> = const { Cell::new(false) };
     static LAST_FRAME_CHECKSUM: Cell<u64> = const { Cell::new(0) };
+    /// True when `LAST_FRAME_CHECKSUM` was computed from the pixmap/frame
+    /// that the current paint just produced. `remember_offscreen_skip_state`
+    /// reuses that value instead of hashing the framebuffer a second time.
+    static LAST_FRAME_CHECKSUM_FRESH: Cell<bool> = const { Cell::new(false) };
     static OFFSCREEN_SKIP_STATE: RefCell<Option<OffscreenSkipState>> = const { RefCell::new(None) };
     static OFFSCREEN_PAINT_SKIPS: Cell<u32> = const { Cell::new(0) };
 }
@@ -150,6 +154,27 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn offscreen_paint_skip_count() -> u32 {
     OFFSCREEN_PAINT_SKIPS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn offscreen_skip_state_present() -> bool {
+    OFFSCREEN_SKIP_STATE.with(|slot| slot.borrow().is_some())
+}
+
+/// Same eligibility gate as `try_skip_offscreen_paint`: skip-state capture
+/// and reuse are only valid at `scrollTop == 0` (window and every scroller).
+fn offscreen_skip_blocked_by_scroll(layout_results: &layout::LayoutResults) -> bool {
+    let window_scroll = crate::jsdom::window_scroll_offset();
+    if window_scroll != (0.0, 0.0) {
+        return true;
+    }
+    current_scroller_offsets(layout_results)
+        .iter()
+        .any(|(_, x, y)| *x != 0.0 || *y != 0.0)
+}
+
+fn clear_offscreen_skip_state() {
+    OFFSCREEN_SKIP_STATE.with(|slot| *slot.borrow_mut() = None);
 }
 
 fn current_scroller_offsets(layout_results: &layout::LayoutResults) -> Vec<(u32, f32, f32)> {
@@ -682,15 +707,13 @@ fn try_skip_offscreen_paint(
     if crate::webgl_draw::has_live_contexts() || crate::image_loader::has_active_animations() {
         return Ok(None);
     }
-    let window_scroll = crate::jsdom::window_scroll_offset();
-    let scrollers = current_scroller_offsets(layout_results);
-    let scrolled =
-        scrollers.iter().any(|(_, x, y)| *x != 0.0 || *y != 0.0) || window_scroll != (0.0, 0.0);
-    if scrolled {
+    if offscreen_skip_blocked_by_scroll(layout_results) {
         // Layout rects and scroll offsets are easy to mis-map; a non-zero
         // scroll must repaint so scrolled-into-view mutations stay correct.
         return Ok(None);
     }
+    let window_scroll = crate::jsdom::window_scroll_offset();
+    let scrollers = current_scroller_offsets(layout_results);
     let boxes = current_skip_boxes(root, layout_results);
     let skip = OFFSCREEN_SKIP_STATE.with(|slot| {
         let slot = slot.borrow();
@@ -754,7 +777,11 @@ fn remember_offscreen_skip_state(
     layout_results: &layout::LayoutResults,
     frame: &HeadlessFrame,
 ) {
-    if offscreen_paint_skip_mode() == 0 {
+    if offscreen_paint_skip_mode() == 0 || offscreen_skip_blocked_by_scroll(layout_results) {
+        // Scrolled frames never reuse this snapshot. Drop any previous
+        // `scroll == 0` capture so a later return to the top cannot replay
+        // pixels from before the scroll, and skip the O(N) box/checksum walk.
+        clear_offscreen_skip_state();
         return;
     }
     let rgba = if !frame.rgba.is_empty() {
@@ -774,12 +801,15 @@ fn remember_offscreen_skip_state(
             Vec::new()
         }
     };
-    let checksum = if rgba.is_empty() {
+    let checksum = if LAST_FRAME_CHECKSUM_FRESH.with(Cell::get) {
+        LAST_FRAME_CHECKSUM.with(Cell::get)
+    } else if rgba.is_empty() {
         LAST_FRAME_CHECKSUM.with(Cell::get)
     } else {
         frame_byte_checksum(&rgba)
     };
     LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
+    LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
     OFFSCREEN_SKIP_STATE.with(|slot| {
         *slot.borrow_mut() = Some(OffscreenSkipState {
             width,
@@ -883,7 +913,7 @@ thread_local! {
 
 pub(crate) fn invalidate_retained_frame() {
     RETAINED_PAINT.with(|slot| *slot.borrow_mut() = None);
-    OFFSCREEN_SKIP_STATE.with(|slot| *slot.borrow_mut() = None);
+    clear_offscreen_skip_state();
     crate::paint_artifact::clear_recycled_artifact();
     #[cfg(feature = "skia")]
     HEADLESS_SKIA_CURRENT.with(|current| current.set(false));
@@ -978,6 +1008,7 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
     }
 
     crate::mem_dump::mark("paint-enter");
+    LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(false));
     let frame = crate::incremental_layout::with_paint_layout_flat(
         width as f32,
         height as f32,
@@ -2519,6 +2550,7 @@ fn cpu_pixmap_bytes(
             &mut clips,
         );
         LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(pixmap.data())));
+        LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         Ok(())
     })?;
     if CHECKSUM_ONLY.with(Cell::get) {
@@ -6086,6 +6118,132 @@ mod offscreen_paint_skip_tests {
         assert_eq!(
             revealed.rgba, fresh.rgba,
             "scroll-into-view after an offscreen skip must match a full paint"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn nonzero_scroll_clears_skip_state_and_skips_remembering() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, _) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let _ = render_document_rgba_cpu(200, 120).expect("top frame");
+        assert!(
+            offscreen_skip_state_present(),
+            "scrollTop == 0 paint must snapshot skip state"
+        );
+
+        crate::dom::set_scroll_offset(scroller, None, Some(48.0));
+        let skips_before = offscreen_paint_skip_count();
+        let _ = render_document_rgba_cpu(200, 120).expect("scrolled frame");
+        assert!(
+            !offscreen_skip_state_present(),
+            "non-zero scroll must clear OFFSCREEN_SKIP_STATE and skip remembering"
+        );
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips_before,
+            "a scrolled frame must not take the offscreen skip path"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn scroll_away_from_zero_and_back_repaints_without_stale_pixels() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, tail_text) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let top = render_document_rgba_cpu(200, 120).expect("top frame");
+        assert!(offscreen_skip_state_present());
+
+        crate::dom::set_scroll_offset(scroller, None, Some(100000.0));
+        let _ = render_document_rgba_cpu(200, 120).expect("scrolled away");
+        assert!(
+            !offscreen_skip_state_present(),
+            "scrolling away from 0 must drop the previous snapshot"
+        );
+
+        // Mutate a row that is visible at scrollTop == 0 so a stale snapshot
+        // would keep the old pixels after returning to the top.
+        let visible = crate::dom::first_child(scroller).expect("visible row");
+        crate::dom::set_style_property(visible, "background-color", "rgb(255, 0, 0)");
+        crate::dom::set_text_content(tail_text, "tail mutated while scrolled");
+        let _ = render_document_rgba_cpu(200, 120).expect("mutated while scrolled");
+
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let back = render_document_rgba_cpu(200, 120).expect("back to top");
+        assert_ne!(
+            back.rgba, top.rgba,
+            "returning to scrollTop == 0 must repaint mutations made while scrolled"
+        );
+        assert!(
+            back.rgba
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 0, 255]),
+            "the top viewport must show the row mutated while scrolled away"
+        );
+        assert!(
+            offscreen_skip_state_present(),
+            "returning to scrollTop == 0 must re-snapshot skip state"
+        );
+
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(0)));
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let fresh = render_document_rgba_cpu(200, 120).expect("fresh top frame");
+        assert_eq!(
+            back.rgba, fresh.rgba,
+            "scroll-back paint must match a full raster with skip disabled"
+        );
+        assert_eq!(
+            frame_byte_checksum(&back.rgba),
+            frame_byte_checksum(&fresh.rgba)
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn scroll_top_zero_offscreen_mutation_skip_preserves_pixels_and_checksum() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, tail_text) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let first = render_document_rgba_cpu(200, 120).expect("first frame");
+        let first_checksum = frame_byte_checksum(&first.rgba);
+        let skips0 = offscreen_paint_skip_count();
+
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen");
+        crate::dom::set_style_property(
+            crate::dom::parent_node(tail_text).expect("tail"),
+            "background-color",
+            "rgb(255, 0, 0)",
+        );
+        let skipped = render_document_rgba_cpu(200, 120).expect("offscreen frame");
+        assert_eq!(
+            skipped.rgba, first.rgba,
+            "scrollTop == 0 offscreen mutation must keep the previous pixels"
+        );
+        assert_eq!(
+            frame_byte_checksum(&skipped.rgba),
+            first_checksum,
+            "scrollTop == 0 offscreen skip must preserve the frame checksum"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips0,
+            "scrollTop == 0 offscreen mutation should skip flatten/raster"
+        );
+        assert!(offscreen_skip_state_present());
+
+        let skips1 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen again");
+        let checksum_only = render_document_checksum(200, 120).expect("checksum-only skip");
+        assert_eq!(
+            checksum_only, first_checksum,
+            "checksum-only offscreen skip must reuse the snapshotted checksum"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips1,
+            "checksum-only scrollTop == 0 offscreen mutation must still skip"
         );
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
     }
