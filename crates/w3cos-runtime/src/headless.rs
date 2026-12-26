@@ -108,12 +108,15 @@ pub(crate) fn lazy_damage(
 
 /// Previous frame's layout boxes, used to skip flatten/raster when every
 /// dirty rect is outside the viewport (Blink paints only the cull rect).
+/// Boxes are keyed by paint-tree flat index so anonymous text nodes
+/// (`host == u32::MAX`) stay in the snapshot: a same-size text edit must
+/// still count as dirty even when ancestor element boxes do not move.
 struct OffscreenSkipState {
     width: u32,
     height: u32,
     window_scroll: (f32, f32),
     scrollers: Vec<(u32, f32, f32)>,
-    boxes: Vec<(u32, LayoutRect, u64)>,
+    boxes: Vec<(usize, LayoutRect, u64)>,
     rgba: Vec<u8>,
     checksum: u64,
 }
@@ -166,51 +169,67 @@ fn current_scroller_offsets(layout_results: &layout::LayoutResults) -> Vec<(u32,
         .collect()
 }
 
-fn host_paint_key(host: u32) -> u64 {
-    crate::dom::with_document(|document| {
-        let id = w3cos_dom::node::NodeId::from_u32(host);
-        let style = document.computed_style_for(id);
-        let mut key = 0xcbf29ce484222325u64;
-        let mix = |key: &mut u64, value: u64| {
-            *key ^= value;
-            *key = key.wrapping_mul(0x100000001b3);
-        };
-        mix(&mut key, u64::from(style.color.r));
-        mix(&mut key, u64::from(style.color.g));
-        mix(&mut key, u64::from(style.color.b));
-        mix(&mut key, u64::from(style.color.a));
-        mix(&mut key, u64::from(style.background.r));
-        mix(&mut key, u64::from(style.background.g));
-        mix(&mut key, u64::from(style.background.b));
-        mix(&mut key, u64::from(style.background.a));
-        mix(&mut key, u64::from(style.opacity.to_bits()));
-        if let Some(text) = document.get_node(id).text_content.as_deref() {
-            for byte in text.as_bytes() {
-                mix(&mut key, u64::from(*byte));
-            }
-        }
-        key
-    })
+fn mix_paint_key(key: &mut u64, value: u64) {
+    *key ^= value;
+    *key = key.wrapping_mul(0x100000001b3);
 }
 
-fn current_host_boxes(layout_results: &layout::LayoutResults) -> Vec<(u32, LayoutRect, u64)> {
-    let node_ids = crate::incremental_layout::paint_host_ids();
+fn mix_paint_bytes(key: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        mix_paint_key(key, u64::from(*byte));
+    }
+}
+
+/// Paint identity of one flattened node: used colors plus any authored text.
+/// Text lives on `ComponentKind::Text` (and a few replaced kinds), not on the
+/// element's DOM `text_content`, so hashing only host elements misses edits.
+fn node_paint_key(node: &layout::FlatNodeInfo<'_>) -> u64 {
+    let mut key = 0xcbf29ce484222325u64;
+    mix_paint_key(&mut key, u64::from(node.style.color.r));
+    mix_paint_key(&mut key, u64::from(node.style.color.g));
+    mix_paint_key(&mut key, u64::from(node.style.color.b));
+    mix_paint_key(&mut key, u64::from(node.style.color.a));
+    mix_paint_key(&mut key, u64::from(node.style.background.r));
+    mix_paint_key(&mut key, u64::from(node.style.background.g));
+    mix_paint_key(&mut key, u64::from(node.style.background.b));
+    mix_paint_key(&mut key, u64::from(node.style.background.a));
+    mix_paint_key(&mut key, u64::from(node.style.opacity.to_bits()));
+    mix_paint_key(&mut key, node.stable_id);
+    match node.kind {
+        w3cos_std::ComponentKind::Text { content } => mix_paint_bytes(&mut key, content.as_bytes()),
+        w3cos_std::ComponentKind::Button { label } => mix_paint_bytes(&mut key, label.as_bytes()),
+        w3cos_std::ComponentKind::TextInput {
+            value, placeholder, ..
+        } => {
+            mix_paint_bytes(&mut key, value.as_bytes());
+            mix_paint_bytes(&mut key, placeholder.as_bytes());
+        }
+        w3cos_std::ComponentKind::Image { src } => mix_paint_bytes(&mut key, src.as_bytes()),
+        _ => {}
+    }
+    if let Some(run) = node.text_source_run() {
+        mix_paint_bytes(&mut key, run.as_bytes());
+    }
+    key
+}
+
+fn current_paint_boxes(
+    layout_results: &layout::LayoutResults,
+    flat: &[layout::FlatNodeInfo<'_>],
+) -> Vec<(usize, LayoutRect, u64)> {
     let mut boxes = Vec::with_capacity(layout_results.layout_cache.len());
     for &(rect, index) in &layout_results.layout_cache {
-        let Some(&host) = node_ids.get(index) else {
+        let Some(node) = flat.get(index) else {
             continue;
         };
-        if host == u32::MAX {
-            continue;
-        }
-        boxes.push((host, rect, host_paint_key(host)));
+        boxes.push((index, rect, node_paint_key(node)));
     }
     boxes
 }
 
 fn visual_rect(
     rect: LayoutRect,
-    host: u32,
+    index: usize,
     layout_results: &layout::LayoutResults,
     node_ids: &[u32],
     window_scroll: (f32, f32),
@@ -218,9 +237,6 @@ fn visual_rect(
     let mut visual = rect;
     visual.x -= window_scroll.0;
     visual.y -= window_scroll.1;
-    let Some(index) = node_ids.iter().position(|id| *id == host) else {
-        return visual;
-    };
     let mut ancestor = layout_results.scroll_ancestor.get(index).copied().flatten();
     while let Some(scroll_index) = ancestor {
         if let Some(&scroll_host) = node_ids.get(scroll_index)
@@ -240,70 +256,81 @@ fn visual_rect(
 }
 
 fn rects_intersect_viewport(rect: LayoutRect, width: f32, height: f32) -> bool {
-    rect.width > 0.0
-        && rect.height > 0.0
-        && rect.x < width
-        && rect.y < height
-        && rect.x + rect.width > 0.0
-        && rect.y + rect.height > 0.0
+    // Zero-size boxes can still paint overflow (text in a width:0 block).
+    // Treat a degenerate dirty box as reaching the viewport when its origin
+    // is inside the surface, so those glyphs are not culled.
+    let width_extent = rect.width.max(1.0);
+    let height_extent = rect.height.max(1.0);
+    rect.x < width && rect.y < height && rect.x + width_extent > 0.0 && rect.y + height_extent > 0.0
 }
 
-fn dirty_boxes_reach_viewport(
-    previous: &[(u32, LayoutRect, u64)],
-    current: &[(u32, LayoutRect, u64)],
+fn paint_box_changed(previous: Option<&(LayoutRect, u64)>, rect: LayoutRect, key: u64) -> bool {
+    previous.is_none_or(|(old, old_key)| {
+        *old_key != key
+            || old.x != rect.x
+            || old.y != rect.y
+            || old.width != rect.width
+            || old.height != rect.height
+    })
+}
+
+/// `(any box changed, a dirty box reaches the viewport)`.
+/// An unchanged frame is not an offscreen skip: retained paint already
+/// reuses that raster, and dropping it would force the next edit to
+/// rebuild every layer.
+fn dirty_box_skip_state(
+    previous: &[(usize, LayoutRect, u64)],
+    current: &[(usize, LayoutRect, u64)],
     layout_results: &layout::LayoutResults,
     node_ids: &[u32],
     window_scroll: (f32, f32),
     width: f32,
     height: f32,
-) -> bool {
+) -> (bool, bool) {
     if previous.is_empty() || current.is_empty() {
-        return true;
+        return (true, true);
     }
     let mut previous_map = HashMap::with_capacity(previous.len());
-    for &(host, rect, key) in previous {
-        previous_map.insert(host, (rect, key));
+    for &(index, rect, key) in previous {
+        previous_map.insert(index, (rect, key));
     }
     let mut seen = HashMap::with_capacity(current.len());
-    for &(host, rect, key) in current {
-        seen.insert(host, ());
-        let changed = previous_map.get(&host).is_none_or(|(old, old_key)| {
-            *old_key != key
-                || old.x != rect.x
-                || old.y != rect.y
-                || old.width != rect.width
-                || old.height != rect.height
-        });
-        if !changed {
+    let mut changed_any = false;
+    for &(index, rect, key) in current {
+        seen.insert(index, ());
+        if !paint_box_changed(previous_map.get(&index), rect, key) {
             continue;
         }
-        let visual = visual_rect(rect, host, layout_results, node_ids, window_scroll);
+        changed_any = true;
+        let visual = visual_rect(rect, index, layout_results, node_ids, window_scroll);
         if rects_intersect_viewport(visual, width, height) {
-            return true;
+            return (true, true);
         }
-        if let Some((old, _)) = previous_map.get(&host) {
-            let old_visual = visual_rect(*old, host, layout_results, node_ids, window_scroll);
+        if let Some((old, _)) = previous_map.get(&index) {
+            let old_visual = visual_rect(*old, index, layout_results, node_ids, window_scroll);
             if rects_intersect_viewport(old_visual, width, height) {
-                return true;
+                return (true, true);
             }
         }
     }
-    for &(host, rect, _) in previous {
-        if seen.contains_key(&host) {
+    for &(index, rect, _) in previous {
+        if seen.contains_key(&index) {
             continue;
         }
-        let visual = visual_rect(rect, host, layout_results, node_ids, window_scroll);
+        changed_any = true;
+        let visual = visual_rect(rect, index, layout_results, node_ids, window_scroll);
         if rects_intersect_viewport(visual, width, height) {
-            return true;
+            return (true, true);
         }
     }
-    false
+    (changed_any, false)
 }
 
 fn try_skip_offscreen_paint(
     width: u32,
     height: u32,
     layout_results: &layout::LayoutResults,
+    flat: &[layout::FlatNodeInfo<'_>],
 ) -> Result<Option<HeadlessFrame>> {
     let mode = offscreen_paint_skip_mode();
     if mode == 0 {
@@ -321,7 +348,18 @@ fn try_skip_offscreen_paint(
         // scroll must repaint so scrolled-into-view mutations stay correct.
         return Ok(None);
     }
-    let boxes = current_host_boxes(layout_results);
+    // Document-level overflow below the window is already handled by the
+    // paint offscreen skip, which still flattens so damage, layer reuse and
+    // the inner skip can run. Flatten/raster skip is for nested scrollers
+    // (chat streaming): mutations clipped by the scroller stay offscreen
+    // while the window itself is unscrolled.
+    if scrollers.is_empty() {
+        return Ok(None);
+    }
+    if flat.is_empty() {
+        return Ok(None);
+    }
+    let boxes = current_paint_boxes(layout_results, flat);
     let skip = OFFSCREEN_SKIP_STATE.with(|slot| {
         let slot = slot.borrow();
         let Some(previous) = slot.as_ref() else {
@@ -336,7 +374,7 @@ fn try_skip_offscreen_paint(
             return false;
         }
         let node_ids = crate::incremental_layout::paint_host_ids();
-        !dirty_boxes_reach_viewport(
+        let (changed, reach) = dirty_box_skip_state(
             &previous.boxes,
             &boxes,
             layout_results,
@@ -344,7 +382,8 @@ fn try_skip_offscreen_paint(
             window_scroll,
             width as f32,
             height as f32,
-        )
+        );
+        changed && !reach
     });
     if !skip {
         return Ok(None);
@@ -387,6 +426,7 @@ fn remember_offscreen_skip_state(
     width: u32,
     height: u32,
     layout_results: &layout::LayoutResults,
+    flat: &[layout::FlatNodeInfo<'_>],
     frame: &HeadlessFrame,
 ) {
     if offscreen_paint_skip_mode() == 0 {
@@ -421,7 +461,7 @@ fn remember_offscreen_skip_state(
             height,
             window_scroll: crate::jsdom::window_scroll_offset(),
             scrollers: current_scroller_offsets(layout_results),
-            boxes: current_host_boxes(layout_results),
+            boxes: current_paint_boxes(layout_results, flat),
             rgba,
             checksum,
         });
@@ -628,12 +668,20 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
                     crate::mem_dump::unique_component_styles(root),
                 );
             }
-            if let Some(frame) = try_skip_offscreen_paint(width, height, layout_results)? {
+            let flattened;
+            let flat: &[layout::FlatNodeInfo<'_>] = match known_flat {
+                Some(known) => known,
+                None => {
+                    flattened = layout::pre_flatten(root);
+                    &flattened
+                }
+            };
+            if let Some(frame) = try_skip_offscreen_paint(width, height, layout_results, flat)? {
                 return Ok(frame);
             }
             let frame =
                 finish_headless_frame(width, height, force_cpu, root, layout_results, known_flat)?;
-            remember_offscreen_skip_state(width, height, layout_results, &frame);
+            remember_offscreen_skip_state(width, height, layout_results, flat, &frame);
             Ok(frame)
         },
     )?;
