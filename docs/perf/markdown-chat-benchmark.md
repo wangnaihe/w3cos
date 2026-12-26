@@ -43,10 +43,13 @@ Chrome's custom-font use on the reply. W3COS registers the TTF as
 Run this as an ordinary user; do not turn off the Chrome sandbox to make the
 command work.
 
-Chrome is launched with `--hide-scrollbars`. W3COS overflow scrollers do not
-reserve a classic scrollbar gutter, so a visible Linux scrollbar would narrow
-Chrome's content box and change wrap opportunities. Hidden scrollbars keep the
-used width comparable to the engine.
+Chrome is launched with `--hide-scrollbars`. On this fixture, headless Linux
+Chrome otherwise reports `#chat` `clientWidth` 705 because it reserves a 15px
+classic scrollbar. W3COS `overflow: auto` keeps `clientWidth` 720: scrollbars
+take no layout space, matching the overlay model documented by LayoutNG.
+Hiding Chrome's scrollbars makes the compared content width 720. It does not
+decide the wrap result: with the flag set, default LayoutNG still differed from
+Chrome by 20px on six steps until layout height used CSS word breaks.
 
 The JSON includes public follower Y and scrollTop at every step in Chromium,
 default W3COS and forced Legacy, with separate absolute viewport, scroll and

@@ -33089,6 +33089,24 @@ try {
     }
 
     #[test]
+    fn overflow_auto_client_width_does_not_reserve_a_classic_scrollbar() {
+        setup();
+        set_viewport(800.0, 600.0);
+        let scroller = create_in_body("div");
+        let style = scroller.get_property("style");
+        style.set_property("width", Value::string("720px"));
+        style.set_property("height", Value::string("480px"));
+        style.set_property("overflow", Value::string("auto"));
+        let child = document_value().call_method("createElement", vec![Value::string("div")]);
+        child
+            .get_property("style")
+            .set_property("height", Value::string("2000px"));
+        scroller.call_method("appendChild", vec![child]);
+        assert_eq!(scroller.get_property("clientWidth").to_number(), 720.0);
+        assert!(scroller.get_property("scrollHeight").to_number() > 480.0);
+    }
+
+    #[test]
     fn bounding_client_rect_is_viewport_relative_after_ancestor_scroll() {
         setup();
         set_viewport(500.0, 500.0);

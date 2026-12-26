@@ -1463,7 +1463,13 @@ pub fn text_intrinsic_size_estimate(content: &str, style: &Style, wrap_width: f3
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
-    let max_line_w = lines
+    // Paint boxes keep the historical character-wrap max-line width. Word
+    // wrap can leave a shorter longest line, which would narrow the paint
+    // box and change scroll-paint pixels.
+    let width_lines = wrap_text_with_char_width(content, inner_w, style.white_space(), |ch| {
+        estimated_char_width(ch, style.font_size)
+    });
+    let max_line_w = width_lines
         .iter()
         .map(|line| measure_text_width_estimate(line, style.font_size))
         .fold(0.0f32, f32::max);
@@ -1502,7 +1508,10 @@ fn text_intrinsic_size_font_slow(
     } else {
         used_line_count as f32 * line_h
     };
-    let max_line_w = lines
+    let width_lines = wrap_text_with_char_width(content, inner_w, style.white_space(), |ch| {
+        char_advance(ch, style.font_size, font)
+    });
+    let max_line_w = width_lines
         .iter()
         .map(|line| measure_text_width_font(line, style.font_size, font))
         .fold(0.0f32, f32::max);
@@ -1957,9 +1966,9 @@ pub fn wrap_text_font(
     })
 }
 
-/// Layout height uses CSS break opportunities. Paint keeps the historical
-/// `wrap_text_with_char_width` path so existing scroll-paint checksums stay
-/// tied to the same glyph placement.
+/// Layout height uses CSS break opportunities. Intrinsic width and CPU paint
+/// keep the historical `wrap_text_with_char_width` path so a shorter
+/// word-wrapped line cannot narrow the paint box or move scroll-paint pixels.
 pub fn wrap_text_for_layout(
     text: &str,
     max_width: f32,
@@ -3054,6 +3063,22 @@ mod tests {
             lines
                 .iter()
                 .all(|line| line.chars().count() <= 50 || !line.contains(' '))
+        );
+        let historical = wrap_text_with_char_width(text, 360.0, WhiteSpace::Normal, |_| 14.0);
+        let word = wrap_text_for_layout(text, 360.0, WhiteSpace::Normal, |_| 14.0);
+        let historical_width = historical
+            .iter()
+            .map(|line| line.chars().count())
+            .max()
+            .unwrap();
+        let word_width = word.iter().map(|line| line.chars().count()).max().unwrap();
+        assert!(
+            word.len() >= historical.len(),
+            "word wrap should not use fewer lines: word {word:?} historical {historical:?}"
+        );
+        assert!(
+            historical_width >= word_width,
+            "character wrap fills a wider line: historical {historical:?} word {word:?}"
         );
     }
 
