@@ -4770,12 +4770,10 @@ fn cascade_text_intrinsic_size(
         );
     }
     let inner_width = (wrap_width - padding.left - padding.right).max(1.0);
-    let lines = text_layout::wrap_text_with_char_width(
-        content,
-        inner_width,
-        style.white_space(),
-        |character| cascade_char_advance(character, style),
-    );
+    let lines =
+        text_layout::wrap_text_for_layout(content, inner_width, style.white_space(), |character| {
+            cascade_char_advance(character, style)
+        });
     let width = lines
         .iter()
         .map(|line| cascade_measure_width(line, style))

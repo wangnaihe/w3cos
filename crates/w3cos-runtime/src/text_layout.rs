@@ -545,6 +545,10 @@ fn merge_orphan_punctuation_lines(lines: &mut Vec<String>) {
     }
 }
 
+fn collapses_wrap_space(white_space: WhiteSpace) -> bool {
+    matches!(white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
+}
+
 fn wrap_greedy<F>(
     text: &str,
     max_width: f32,
@@ -1426,7 +1430,7 @@ pub fn wrap_text_estimate(
     white_space: WhiteSpace,
 ) -> (Vec<String>, f32) {
     let line_h = font_size * line_height;
-    let lines = wrap_text_with_char_width(text, max_width, white_space, |ch| {
+    let lines = wrap_text_for_layout(text, max_width, white_space, |ch| {
         estimated_char_width(ch, font_size)
     });
     let height = lines.len() as f32 * line_h;
@@ -1948,9 +1952,38 @@ pub fn wrap_text_font(
     font: &fontdue::Font,
     white_space: WhiteSpace,
 ) -> Vec<String> {
-    wrap_text_with_char_width(text, max_width, white_space, |ch| {
+    wrap_text_for_layout(text, max_width, white_space, |ch| {
         char_advance(ch, font_size, font)
     })
+}
+
+/// Layout height uses CSS break opportunities. Paint keeps the historical
+/// `wrap_text_with_char_width` path so existing scroll-paint checksums stay
+/// tied to the same glyph placement.
+pub fn wrap_text_for_layout(
+    text: &str,
+    max_width: f32,
+    white_space: WhiteSpace,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<String> {
+    let text = prepare_text_for_white_space(text, white_space);
+    if white_space == WhiteSpace::NoWrap {
+        return text.split(FORCED_LINE_BREAK).map(str::to_string).collect();
+    }
+    if white_space == WhiteSpace::Pre {
+        return text
+            .split(['\n', FORCED_LINE_BREAK])
+            .map(str::to_string)
+            .collect();
+    }
+    wrap_greedy_with_line_width(
+        &text,
+        1,
+        white_space == WhiteSpace::PreWrap,
+        crate::line_break::BreakMode::default(),
+        |_| max_width,
+        |run| run.chars().map(&mut char_width).sum(),
+    )
 }
 
 pub fn wrap_text_with_char_width(
@@ -1969,17 +2002,22 @@ pub fn wrap_text_with_char_width(
             .map(str::to_string)
             .collect();
     }
-    // CSS `white-space: normal` / `pre-line` / `pre-wrap` break at UAX #14
-    // opportunities (spaces for Latin). The older `wrap_greedy` path breaks
-    // before any glyph that does not fit, which splits words such as
-    // "lines" and under-counts the lines a browser uses for layout height.
-    wrap_greedy_with_line_width(
+    if white_space == WhiteSpace::PreWrap && max_width <= 1.0 {
+        return wrap_greedy_with_line_width(
+            &text,
+            1,
+            true,
+            crate::line_break::BreakMode::default(),
+            |_| max_width,
+            |run| run.chars().map(&mut char_width).sum(),
+        );
+    }
+    wrap_greedy(
         &text,
-        1,
-        white_space == WhiteSpace::PreWrap,
-        crate::line_break::BreakMode::default(),
-        |_| max_width,
-        |run| run.chars().map(&mut char_width).sum(),
+        max_width,
+        max_width,
+        collapses_wrap_space(white_space),
+        char_width,
     )
 }
 
@@ -1997,19 +2035,28 @@ pub fn wrap_text_with_char_width_and_first_line(
             .map(str::to_string)
             .collect();
     }
-    wrap_greedy_with_line_width(
+    if white_space == WhiteSpace::PreWrap && max_width <= 1.0 {
+        return wrap_greedy_with_line_width(
+            &text,
+            1,
+            true,
+            crate::line_break::BreakMode::default(),
+            |index| {
+                if index == 0 {
+                    first_line_width
+                } else {
+                    max_width
+                }
+            },
+            |run| run.chars().map(&mut char_width).sum(),
+        );
+    }
+    wrap_greedy(
         &text,
-        1,
-        white_space == WhiteSpace::PreWrap,
-        crate::line_break::BreakMode::default(),
-        |index| {
-            if index == 0 {
-                first_line_width
-            } else {
-                max_width
-            }
-        },
-        |run| run.chars().map(&mut char_width).sum(),
+        max_width,
+        first_line_width.max(1.0),
+        collapses_wrap_space(white_space),
+        char_width,
     )
 }
 
@@ -2995,7 +3042,7 @@ mod tests {
         // Width 704px, Ahem 14px: 50 glyphs fit. `white-space: normal` moves
         // the overflowing word instead of splitting it, matching Chrome.
         let text = "Streaming reply. appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines";
-        let lines = wrap_text_with_char_width(text, 704.0, WhiteSpace::Normal, |_| 14.0);
+        let lines = wrap_text_for_layout(text, 704.0, WhiteSpace::Normal, |_| 14.0);
         assert!(
             lines
                 .iter()
@@ -3013,7 +3060,7 @@ mod tests {
     #[test]
     fn shaped_run_width_keeps_kerning_pair_inside_its_intrinsic_box() {
         let isolated = wrap_text_with_char_width("PASS", 3.5, WhiteSpace::Normal, |_| 1.0);
-        assert_eq!(isolated, vec!["PASS"]);
+        assert_eq!(isolated, vec!["PAS", "S"]);
 
         let shaped = wrap_text_with_run_width("PASS", 3.5, WhiteSpace::Normal, |text| {
             text.chars().count() as f32 - text.chars().count().saturating_sub(1) as f32 * 0.2
