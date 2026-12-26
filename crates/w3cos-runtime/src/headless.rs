@@ -151,6 +151,44 @@ thread_local! {
     static OFFSCREEN_PAINT_SKIP_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
+/// `W3COS_OFFSCREEN_SKIP_RESIZE_BAND` (default on, `=0` restores the PR #680
+/// rule, `=verify` paints the frames the band rule would skip and compares
+/// them with the kept frame): a box whose paint key, x, y and width are
+/// unchanged and whose height changed only repaints the band between its old
+/// and new bottom edge. When that band lies outside the viewport (a
+/// container that grew because offscreen content below the fold grew), the
+/// box does not reach the viewport. The old rule treated the whole box as
+/// dirty, so every such ancestor blocked the skip and, after an earlier skip
+/// had dropped the retained paint, the frame was composited in full.
+fn offscreen_skip_resize_band_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_OFFSCREEN_SKIP_RESIZE_BAND")
+            .ok()
+            .as_deref()
+        {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+thread_local! {
+    /// Verify mode: this frame would be skipped only by the band rule.
+    static RESIZE_BAND_VERIFY_PENDING: Cell<bool> = const { Cell::new(false) };
+    static RESIZE_BAND_VERIFY_STATS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
 #[cfg(test)]
 pub(crate) fn offscreen_paint_skip_count() -> u32 {
     OFFSCREEN_PAINT_SKIPS.with(Cell::get)
@@ -619,6 +657,84 @@ fn rects_intersect_viewport(rect: LayoutRect, width: f32, height: f32) -> bool {
     rect.x < width && rect.y < height && rect.x + ink_w > 0.0 && rect.y + ink_h > 0.0
 }
 
+/// Whether the band between the old and new bottom edge of a height-only
+/// change can touch the viewport.
+/// A height-only change repaints only the band at the bottom edge unless the
+/// box paints something sized or placed by its height inside the box:
+/// a background image or gradient, a box shadow, a filter or a backdrop blur.
+///
+/// The bottom band is also not the only repaint when the physical height is
+/// not the block size, or when the box is fragmented:
+/// - in a vertical or sideways writing mode the physical height is the inline
+///   size, so changing it (for example `padding-bottom`) rewraps the lines and
+///   moves content sideways inside the box, and block-axis growth moves the
+///   left or right edge instead of the bottom edge;
+/// - a box in a multicol fragmentation context (itself or an ancestor is a
+///   multicol container) can be split across fragmentainers, and its
+///   `layout_cache` rect only describes one of them, so a height change can
+///   move content into another column that is in view.
+/// `index` is the flat layout index that identifies the skip box (PR #683);
+/// its DOM host comes from `node_ids`. A box without a DOM host (text or
+/// anonymous boxes, `u32::MAX`) is treated conservatively: it paints inside
+/// its box, so the band rule does not skip it.
+fn height_change_paints_inside_box(index: u32, node_ids: &[u32]) -> bool {
+    let Some(&host) = node_ids.get(index as usize) else {
+        return true;
+    };
+    if host == u32::MAX {
+        return true;
+    }
+    crate::dom::with_document(|document| {
+        let id = w3cos_dom::node::NodeId::from_u32(host);
+        let style = document.computed_style_for(id);
+        if style
+            .background_image()
+            .as_deref()
+            .is_some_and(|image| image != "none")
+            || style.has_box_shadow()
+            || style.filter().is_some()
+            || style.backdrop_blur().is_some_and(|blur| blur > 0.0)
+            || style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb
+        {
+            return true;
+        }
+        let is_multicol = |id: w3cos_dom::node::NodeId| {
+            let style = document.computed_style_for(id);
+            style.column_count().is_some()
+                || style.column_width() != w3cos_std::style::Dimension::Auto
+        };
+        let mut node = Some(id);
+        while let Some(current) = node {
+            if is_multicol(current) {
+                return true;
+            }
+            node = document.get_node(current).parent;
+        }
+        false
+    })
+}
+
+fn height_change_band_reaches_viewport(
+    old: LayoutRect,
+    rect: LayoutRect,
+    index: usize,
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+) -> bool {
+    let visual = visual_rect(rect, index, layout_results, node_ids, window_scroll);
+    if !(visual.width > 0.0 && visual.x < width && visual.x + visual.width > 0.0) {
+        return false;
+    }
+    let old_bottom = visual.y + old.height;
+    let new_bottom = visual.y + rect.height;
+    let top = old_bottom.min(new_bottom);
+    let bottom = old_bottom.max(new_bottom);
+    bottom > top && bottom > 0.0 && top < height
+}
+
 fn dirty_boxes_reach_viewport(
     previous: &[(u32, LayoutRect, u64)],
     current: &[(u32, LayoutRect, u64)],
@@ -628,9 +744,41 @@ fn dirty_boxes_reach_viewport(
     width: f32,
     height: f32,
 ) -> bool {
-    if previous.is_empty() || current.is_empty() {
+    let band_mode = offscreen_skip_resize_band_mode();
+    let (reaches, reaches_without_band) = dirty_boxes_reach_viewport_rules(
+        previous,
+        current,
+        layout_results,
+        node_ids,
+        window_scroll,
+        width,
+        height,
+        band_mode,
+    );
+    if band_mode == 2 && !reaches && reaches_without_band {
+        // Paint this frame and compare it with the kept frame afterwards.
+        RESIZE_BAND_VERIFY_PENDING.with(|pending| pending.set(true));
         return true;
     }
+    reaches
+}
+
+/// Returns `(reaches, reaches_under_the_PR_680_rule)`.
+#[allow(clippy::too_many_arguments)]
+fn dirty_boxes_reach_viewport_rules(
+    previous: &[(u32, LayoutRect, u64)],
+    current: &[(u32, LayoutRect, u64)],
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+    band_mode: u8,
+) -> (bool, bool) {
+    if previous.is_empty() || current.is_empty() {
+        return (true, true);
+    }
+    let mut legacy_reaches = false;
     let mut previous_map = HashMap::with_capacity(previous.len());
     for &(index, rect, key) in previous {
         previous_map.insert(index, (rect, key));
@@ -657,10 +805,9 @@ fn dirty_boxes_reach_viewport(
             node_ids,
             window_scroll,
         );
-        if rects_intersect_viewport(visual, width, height) {
-            return true;
-        }
-        if let Some((old, _)) = previous_map.get(&index) {
+        let mut whole_box = rects_intersect_viewport(visual, width, height);
+        let old = previous_map.get(&index);
+        if let Some((old, _)) = old {
             let old_visual = visual_rect(
                 *old,
                 index as usize,
@@ -668,9 +815,36 @@ fn dirty_boxes_reach_viewport(
                 node_ids,
                 window_scroll,
             );
-            if rects_intersect_viewport(old_visual, width, height) {
-                return true;
-            }
+            whole_box |= rects_intersect_viewport(old_visual, width, height);
+        }
+        if !whole_box {
+            continue;
+        }
+        legacy_reaches = true;
+        if band_mode == 0 {
+            return (true, true);
+        }
+        let height_only = old.is_some_and(|(old, old_key)| {
+            *old_key == key
+                && old.x == rect.x
+                && old.y == rect.y
+                && old.width == rect.width
+                && old.height != rect.height
+        });
+        if !height_only
+            || height_change_paints_inside_box(index, node_ids)
+            || height_change_band_reaches_viewport(
+                old.expect("height-only change has a previous box").0,
+                rect,
+                index as usize,
+                layout_results,
+                node_ids,
+                window_scroll,
+                width,
+                height,
+            )
+        {
+            return (true, true);
         }
     }
     for &(index, rect, _) in previous {
@@ -686,12 +860,15 @@ fn dirty_boxes_reach_viewport(
             window_scroll,
         );
         if rects_intersect_viewport(visual, width, height) {
-            return true;
+            return (true, true);
         }
     }
     // An unchanged document is not offscreen damage: the retained/quiet
     // paint path must keep the last artifact instead of dropping it.
-    !saw_dirty
+    if !saw_dirty {
+        return (true, true);
+    }
+    (false, legacy_reaches)
 }
 
 fn try_skip_offscreen_paint(
@@ -768,6 +945,39 @@ fn try_skip_offscreen_paint(
         height,
         rgba,
     }))
+}
+
+/// Verify mode of `W3COS_OFFSCREEN_SKIP_RESIZE_BAND`: a frame the band rule
+/// skips must equal the kept frame pixel for pixel.
+fn verify_resize_band_skip(frame: &HeadlessFrame) {
+    if !RESIZE_BAND_VERIFY_PENDING.with(|pending| pending.replace(false)) {
+        return;
+    }
+    w3cos_dom::verify_hit!("W3COS_OFFSCREEN_SKIP_RESIZE_BAND");
+    let same = OFFSCREEN_SKIP_STATE.with(|slot| {
+        slot.borrow().as_ref().and_then(|previous| {
+            (!previous.rgba.is_empty() && !frame.rgba.is_empty())
+                .then(|| previous.rgba == frame.rgba)
+        })
+    });
+    let stats = RESIZE_BAND_VERIFY_STATS.with(|cell| {
+        let mut stats = cell.get();
+        stats.0 += 1;
+        if same == Some(false) {
+            stats.1 += 1;
+        }
+        cell.set(stats);
+        stats
+    });
+    if same == Some(false) {
+        eprintln!(
+            "[offscreen-skip-resize-band-verify] mismatch: a frame skipped only by the band rule differs from the kept frame"
+        );
+    }
+    eprintln!(
+        "[offscreen-skip-resize-band-verify] checked {} mismatches {}",
+        stats.0, stats.1
+    );
 }
 
 fn remember_offscreen_skip_state(
@@ -1029,6 +1239,7 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
             }
             let frame =
                 finish_headless_frame(width, height, force_cpu, root, layout_results, known_flat)?;
+            verify_resize_band_skip(&frame);
             remember_offscreen_skip_state(width, height, root, layout_results, &frame);
             Ok(frame)
         },
@@ -6071,7 +6282,6 @@ mod offscreen_paint_skip_tests {
         );
         crate::dom::set_scroll_offset(scroller, None, Some(0.0));
         let first = render_document_rgba_cpu(200, 120).expect("back to top");
-        let _ = first;
 
         crate::dom::set_text_content(tail_text, "tail mutated offscreen");
         crate::dom::set_style_property(
@@ -6333,6 +6543,176 @@ mod offscreen_paint_skip_tests {
             revealed.rgba, fresh.rgba,
             "scroll-into-view after an offscreen text skip must match a full paint"
         );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+}
+
+#[cfg(all(test, feature = "cpu-render"))]
+mod offscreen_skip_resize_band_tests {
+    use super::*;
+
+    /// A tall page whose last block sits far below the viewport, like the
+    /// `fL` chat stream that appends to the last message.
+    fn tall_page() -> u32 {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 120.0);
+        let page = crate::dom::create_element("div");
+        crate::dom::set_style_property(page, "background-color", "rgb(230, 230, 230)");
+        crate::dom::append_child(crate::dom::body_id(), page);
+        for i in 0..30 {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "24px");
+            let text = crate::dom::create_text_node(&format!("row {i}"));
+            crate::dom::append_child(row, text);
+            crate::dom::append_child(page, row);
+        }
+        let tail = crate::dom::create_element("div");
+        crate::dom::set_style_property(tail, "height", "24px");
+        crate::dom::set_style_property(tail, "background-color", "rgb(0, 0, 255)");
+        crate::dom::append_child(page, tail);
+        tail
+    }
+
+    fn render() -> Vec<u8> {
+        render_document_rgba_cpu(200, 120).expect("frame").rgba
+    }
+
+    #[test]
+    fn offscreen_growth_of_ancestors_still_skips_after_an_earlier_skip() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        for band in [0u8, 1] {
+            OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(band)));
+            let tail = tall_page();
+            let first = render();
+            // Same-size offscreen change: skipped, and the retained paint is dropped.
+            crate::dom::set_style_property(tail, "background-color", "rgb(0, 128, 0)");
+            let skips = offscreen_paint_skip_count();
+            assert_eq!(render(), first);
+            assert!(
+                offscreen_paint_skip_count() > skips,
+                "same-size offscreen change skips"
+            );
+            // The tail grows; its ancestors grow with it, and they span the viewport.
+            crate::dom::set_style_property(tail, "height", "48px");
+            let skips = offscreen_paint_skip_count();
+            assert_eq!(
+                render(),
+                first,
+                "offscreen growth must keep the previous pixels"
+            );
+            if band == 1 {
+                assert!(
+                    offscreen_paint_skip_count() > skips,
+                    "growth below the fold only changes ancestor bottom edges offscreen"
+                );
+            } else {
+                assert_eq!(
+                    offscreen_paint_skip_count(),
+                    skips,
+                    "the PR #680 rule treats the grown ancestors as reaching the viewport"
+                );
+            }
+        }
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn growth_whose_bottom_edge_is_in_view_repaints() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(1)));
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 120.0);
+        let block = crate::dom::create_element("div");
+        crate::dom::set_style_property(block, "height", "40px");
+        crate::dom::set_style_property(block, "background-color", "rgb(255, 0, 0)");
+        crate::dom::append_child(crate::dom::body_id(), block);
+        let first = render();
+        crate::dom::set_style_property(block, "height", "80px");
+        let skips = offscreen_paint_skip_count();
+        let grown = render();
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips,
+            "a visible bottom edge moved"
+        );
+        assert_ne!(grown, first, "the grown block must paint its new area");
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    /// Builds a page with `columns` on the tall container and the given
+    /// writing mode on the tail block, then checks that a height-only change
+    /// of the tail (whose bottom edge is below the viewport) is not
+    /// skipped by the band rule: in vertical writing modes the physical
+    /// height is the inline size, and in multicol the tail can be split
+    /// across columns, so the change can move content inside the viewport.
+    fn tail_height_change_is_not_band_skipped(
+        columns: Option<&str>,
+        writing_mode: Option<&str>,
+    ) -> (bool, bool) {
+        let tail = tall_page();
+        // Drop rows so the tail starts inside the viewport and ends below it.
+        let page = crate::dom::parent_node(tail).expect("page");
+        let rows = crate::dom::children(page);
+        for row in rows.iter().take(26) {
+            crate::dom::remove_child(page, *row);
+        }
+        crate::dom::set_style_property(tail, "height", "60px");
+        crate::dom::set_style_property(tail, "width", "100px");
+        let page = crate::dom::parent_node(tail).expect("page");
+        if let Some(columns) = columns {
+            crate::dom::set_style_property(page, "columns", columns);
+        }
+        if let Some(writing_mode) = writing_mode {
+            crate::dom::set_style_property(tail, "writing-mode", writing_mode);
+        }
+        render();
+        crate::dom::set_style_property(tail, "height", "63px");
+        let skips = offscreen_paint_skip_count();
+        let _ = render();
+        let skipped = offscreen_paint_skip_count() > skips;
+        let node_ids = crate::incremental_layout::paint_host_ids();
+        let tail_index = node_ids
+            .iter()
+            .position(|&host| host == tail)
+            .expect("tail box in the flat layout") as u32;
+        let guard = height_change_paints_inside_box(tail_index, &node_ids);
+        (skipped, guard)
+    }
+
+    #[test]
+    fn vertical_writing_mode_or_multicol_height_change_is_not_band_skipped() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(1)));
+        // Plain horizontal block flow below the fold: the band rule skips.
+        let (skipped, guard) = tail_height_change_is_not_band_skipped(None, None);
+        assert!(
+            skipped,
+            "horizontal-tb block below the fold still uses the band rule"
+        );
+        assert!(!guard);
+        for mode in ["vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+            let (skipped, guard) = tail_height_change_is_not_band_skipped(None, Some(mode));
+            assert!(guard, "{mode}: physical height is the inline size");
+            assert!(
+                !skipped,
+                "{mode}: a height change must not be skipped by the band rule"
+            );
+        }
+        let (skipped, guard) = tail_height_change_is_not_band_skipped(Some("2"), None);
+        assert!(guard, "a box inside a multicol container can be fragmented");
+        assert!(
+            !skipped,
+            "multicol: a height change must not be skipped by the band rule"
+        );
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
         OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
     }
 }
