@@ -1261,8 +1261,18 @@ fn gen_style(s: &StyleDecl, depth: usize, signal_names: &[&str]) -> String {
         fields.push(format!("transform: {}", gen_transform_rust(tr)));
     }
     if let Some(ref bs) = s.box_shadow {
-        if let Some(code) = gen_box_shadow_rust(bs) {
-            fields.push(code);
+        let shadows = parse_box_shadow_list(bs);
+        if let Some(first) = shadows.first() {
+            fields.push(format!("box_shadow: Some({})", box_shadow_expr(first)));
+            if shadows.len() > 1 {
+                let rest = shadows
+                    .iter()
+                    .skip(1)
+                    .map(box_shadow_expr)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                fields.push(format!("box_shadows: vec![{rest}]"));
+            }
         }
     }
     if let Some(ref anim) = s.animation {
@@ -1280,12 +1290,81 @@ fn gen_style(s: &StyleDecl, depth: usize, signal_names: &[&str]) -> String {
         fields.push(format!("filter: Some({f:?}.to_string())"));
     }
 
+    emit_style(&fields, &indent)
+}
+
+/// Fields that remain public on [`w3cos_std::style::Style`] after the Arc
+/// subgroup split. Every other generated property is applied through
+/// `Style::set_*` so generated apps keep compiling when those values move
+/// behind accessors.
+const INLINE_STYLE_FIELDS: &[&str] = &[
+    "background",
+    "color",
+    "display",
+    "float",
+    "font_family",
+    "font_size",
+    "font_style",
+    "font_weight",
+    "height",
+    "line_height",
+    "margin",
+    "opacity",
+    "padding",
+    "position",
+    "width",
+];
+
+fn split_style_field(entry: &str) -> (&str, &str) {
+    entry
+        .split_once(": ")
+        .unwrap_or_else(|| panic!("style field assignment missing ': ': {entry}"))
+}
+
+fn emit_style(fields: &[String], indent: &str) -> String {
     if fields.is_empty() {
+        return "Style::default()".to_string();
+    }
+
+    let mut inline = Vec::new();
+    let mut setters = Vec::new();
+    for field in fields {
+        let (name, value) = split_style_field(field);
+        if INLINE_STYLE_FIELDS.contains(&name) {
+            inline.push(format!("{name}: {value}"));
+        } else {
+            setters.push(format!("style.set_{name}({value})"));
+        }
+    }
+
+    let wrap_setters = !setters.is_empty();
+    let literal_indent = if wrap_setters {
+        format!("{indent}    ")
+    } else {
+        indent.to_string()
+    };
+    let style_literal = if inline.is_empty() {
         "Style::default()".to_string()
     } else {
-        let joined = fields.join(&format!(",\n{indent}    "));
-        format!("Style {{\n{indent}    {joined},\n{indent}    ..Style::default()\n{indent}}}")
+        let joined = inline.join(&format!(",\n{literal_indent}    "));
+        format!(
+            "Style {{\n{literal_indent}    {joined},\n{literal_indent}    ..Style::default()\n{literal_indent}}}"
+        )
+    };
+
+    if !wrap_setters {
+        return style_literal;
     }
+
+    let setter_indent = format!("{indent}    ");
+    let setter_lines = setters
+        .iter()
+        .map(|call| format!("{setter_indent}{call};"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "{{\n{indent}    let mut style = {style_literal};\n{setter_lines}\n{indent}    style\n{indent}}}"
+    )
 }
 
 fn gen_color_rust(value: &str, fallback: &str) -> String {
@@ -1438,22 +1517,6 @@ fn gen_transform_rust(value: &str) -> String {
         "Transform2D {{ translate_x: {}_f32, translate_y: {}_f32, scale_x: {}_f32, scale_y: {}_f32, rotate_deg: {}_f32 }}",
         t.translate_x, t.translate_y, t.scale_x, t.scale_y, t.rotate_deg
     )
-}
-
-fn gen_box_shadow_rust(value: &str) -> Option<String> {
-    let shadows = parse_box_shadow_list(value);
-    let first = shadows.first()?;
-    let mut code = format!("box_shadow: Some({})", box_shadow_expr(first));
-    if shadows.len() > 1 {
-        let rest = shadows
-            .iter()
-            .skip(1)
-            .map(box_shadow_expr)
-            .collect::<Vec<_>>()
-            .join(", ");
-        code.push_str(&format!(", box_shadows: vec![{rest}]"));
-    }
-    Some(code)
 }
 
 fn box_shadow_expr(shadow: &crate::css_values::ParsedBoxShadow) -> String {
@@ -2084,7 +2147,9 @@ mod tests {
             font_variant: Some("small-caps".into()),
             ..StyleDecl::default()
         };
-        assert!(gen_style(&style, 0, &[]).contains("font_variant: FontVariant::SmallCaps"));
+        assert!(
+            gen_style(&style, 0, &[]).contains("style.set_font_variant(FontVariant::SmallCaps)")
+        );
         let mut calls = String::new();
         gen_dom_style_calls(&style, "node", &mut calls, "");
         assert!(
@@ -2103,12 +2168,12 @@ mod tests {
         };
         let rust = gen_style(&style, 0, &[]);
         assert!(
-            rust.contains("column_width: w3cos_std::style::Dimension::Em(2.0)"),
+            rust.contains("style.set_column_width(w3cos_std::style::Dimension::Em(2.0))"),
             "{rust}"
         );
-        assert!(rust.contains("column_count: Some(3)"), "{rust}");
+        assert!(rust.contains("style.set_column_count(Some(3))"), "{rust}");
         assert!(
-            rust.contains("column_fill: w3cos_std::style::ColumnFill::Auto"),
+            rust.contains("style.set_column_fill(w3cos_std::style::ColumnFill::Auto)"),
             "{rust}"
         );
         let mut calls = String::new();
@@ -2191,7 +2256,48 @@ mod tests {
         style.gap = Some(10.0);
         let rust = generate(&test_tree(test_node(NodeKind::Row, style)), &empty_sheet()).unwrap();
         assert!(rust.contains("Component::row"));
-        assert!(rust.contains("gap: 10_f32"));
+        assert!(rust.contains("style.set_gap(10_f32)"));
+        assert!(
+            !rust.contains("gap: 10_f32"),
+            "grouped Style fields must use setters: {rust}"
+        );
+    }
+
+    #[test]
+    fn codegen_hello_tsx_style_fields_use_accessors() {
+        let source = include_str!("../../../examples/hello-tsx/app.tsx");
+        let tree = crate::parser::parse(source).unwrap();
+        let rust = generate(&tree, &empty_sheet()).unwrap();
+        for setter in [
+            "style.set_gap(20_f32)",
+            "style.set_align_items(AlignItems::Center)",
+            "style.set_justify_content(JustifyContent::Center)",
+            "style.set_gap(16_f32)",
+            "style.set_border_radius(8_f32)",
+            "style.set_border_width(1_f32)",
+            "style.set_border_color(Color::from_hex(\"#e94560\"))",
+        ] {
+            assert!(rust.contains(setter), "missing {setter} in:\n{rust}");
+        }
+        for field in [
+            "gap:",
+            "align_items:",
+            "justify_content:",
+            "border_radius:",
+            "border_width:",
+            "border_color:",
+            "flex_shrink:",
+        ] {
+            assert!(
+                !rust.contains(field),
+                "generated Style still assigns grouped field {field}:\n{rust}"
+            );
+        }
+        assert!(rust.contains("padding: Edges::all(48_f32)"), "{rust}");
+        assert!(
+            rust.contains("background: Color::from_hex(\"#0f0f1a\")"),
+            "{rust}"
+        );
     }
 
     #[test]

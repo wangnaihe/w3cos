@@ -998,7 +998,7 @@ mod tests {
             r#"<Column style={{ scrollInitialTarget: "nearest" }}><Text>latest</Text></Column>"#,
         )
         .unwrap();
-        assert!(rust.contains("scroll_initial_target: ScrollInitialTarget::Nearest"));
+        assert!(rust.contains("style.set_scroll_initial_target(ScrollInitialTarget::Nearest)"));
     }
 
     #[test]
@@ -1007,7 +1007,7 @@ mod tests {
             r#"<Column style={{ overscrollBehavior: "none" }}><Text>feed</Text></Column>"#,
         )
         .unwrap();
-        assert!(rust.contains("overscroll_behavior: OverscrollBehavior::None"));
+        assert!(rust.contains("style.set_overscroll_behavior(OverscrollBehavior::None)"));
     }
 
     #[test]
@@ -1023,7 +1023,7 @@ mod tests {
         assert!(rust.contains("Component::column"));
         assert!(rust.contains("Component::text(\"Title\""));
         assert!(rust.contains("Component::button(\"Submit\""));
-        assert!(rust.contains("gap: 8_f32"));
+        assert!(rust.contains("style.set_gap(8_f32)"));
         assert!(rust.contains("padding: Edges::all(16_f32)"));
         assert!(rust.contains("Color::from_hex(\"#e94560\")"));
     }
@@ -1385,7 +1385,7 @@ export default
             "CSS padding not applied: {main_rs}"
         );
         assert!(
-            main_rs.contains("gap: 16_f32"),
+            main_rs.contains("style.set_gap(16_f32)"),
             "CSS gap not applied: {main_rs}"
         );
 
