@@ -36,6 +36,10 @@ function connect() {
     "--headless", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-sync", "--disable-extensions",
     "--remote-debugging-pipe", `--user-data-dir=${join(temp, "profile")}`,
+    // W3COS scroll containers do not reserve classic scrollbar gutters.
+    // Hide Chrome's scrollbars so the used content width matches that model
+    // (and the headless Chrome measurements elsewhere in this repository).
+    "--hide-scrollbars",
     "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
   const pending = new Map();
@@ -160,5 +164,5 @@ try {
     child.kill("SIGKILL");
     await exit;
   }
-  await rm(temp, { recursive: true, force: true });
+  await rm(temp, { recursive: true, force: true }).catch(() => {});
 }

@@ -545,10 +545,6 @@ fn merge_orphan_punctuation_lines(lines: &mut Vec<String>) {
     }
 }
 
-fn collapses_wrap_space(white_space: WhiteSpace) -> bool {
-    matches!(white_space, WhiteSpace::Normal | WhiteSpace::PreLine)
-}
-
 fn wrap_greedy<F>(
     text: &str,
     max_width: f32,
@@ -1973,22 +1969,17 @@ pub fn wrap_text_with_char_width(
             .map(str::to_string)
             .collect();
     }
-    if white_space == WhiteSpace::PreWrap && max_width <= 1.0 {
-        return wrap_greedy_with_line_width(
-            &text,
-            1,
-            true,
-            crate::line_break::BreakMode::default(),
-            |_| max_width,
-            |run| run.chars().map(&mut char_width).sum(),
-        );
-    }
-    wrap_greedy(
+    // CSS `white-space: normal` / `pre-line` / `pre-wrap` break at UAX #14
+    // opportunities (spaces for Latin). The older `wrap_greedy` path breaks
+    // before any glyph that does not fit, which splits words such as
+    // "lines" and under-counts the lines a browser uses for layout height.
+    wrap_greedy_with_line_width(
         &text,
-        max_width,
-        max_width,
-        collapses_wrap_space(white_space),
-        char_width,
+        1,
+        white_space == WhiteSpace::PreWrap,
+        crate::line_break::BreakMode::default(),
+        |_| max_width,
+        |run| run.chars().map(&mut char_width).sum(),
     )
 }
 
@@ -2006,28 +1997,19 @@ pub fn wrap_text_with_char_width_and_first_line(
             .map(str::to_string)
             .collect();
     }
-    if white_space == WhiteSpace::PreWrap && max_width <= 1.0 {
-        return wrap_greedy_with_line_width(
-            &text,
-            1,
-            true,
-            crate::line_break::BreakMode::default(),
-            |index| {
-                if index == 0 {
-                    first_line_width
-                } else {
-                    max_width
-                }
-            },
-            |run| run.chars().map(&mut char_width).sum(),
-        );
-    }
-    wrap_greedy(
+    wrap_greedy_with_line_width(
         &text,
-        max_width,
-        first_line_width.max(1.0),
-        collapses_wrap_space(white_space),
-        char_width,
+        1,
+        white_space == WhiteSpace::PreWrap,
+        crate::line_break::BreakMode::default(),
+        |index| {
+            if index == 0 {
+                first_line_width
+            } else {
+                max_width
+            }
+        },
+        |run| run.chars().map(&mut char_width).sum(),
     )
 }
 
@@ -3009,9 +2991,29 @@ mod tests {
     }
 
     #[test]
+    fn normal_wrap_keeps_latin_words_intact() {
+        // Width 704px, Ahem 14px: 50 glyphs fit. `white-space: normal` moves
+        // the overflowing word instead of splitting it, matching Chrome.
+        let text = "Streaming reply. appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines appended text can wrap across lines";
+        let lines = wrap_text_with_char_width(text, 704.0, WhiteSpace::Normal, |_| 14.0);
+        assert!(
+            lines
+                .iter()
+                .all(|line| !line.starts_with("es ") && !line.ends_with(" lin")),
+            "normal wrap split a Latin word: {lines:?}"
+        );
+        assert_eq!(lines.len(), 10, "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= 50 || !line.contains(' '))
+        );
+    }
+
+    #[test]
     fn shaped_run_width_keeps_kerning_pair_inside_its_intrinsic_box() {
         let isolated = wrap_text_with_char_width("PASS", 3.5, WhiteSpace::Normal, |_| 1.0);
-        assert_eq!(isolated, vec!["PAS", "S"]);
+        assert_eq!(isolated, vec!["PASS"]);
 
         let shaped = wrap_text_with_run_width("PASS", 3.5, WhiteSpace::Normal, |text| {
             text.chars().count() as f32 - text.chars().count().saturating_sub(1) as f32 * 0.2

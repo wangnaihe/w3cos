@@ -43,10 +43,16 @@ Chrome's custom-font use on the reply. W3COS registers the TTF as
 Run this as an ordinary user; do not turn off the Chrome sandbox to make the
 command work.
 
+Chrome is launched with `--hide-scrollbars`. W3COS overflow scrollers do not
+reserve a classic scrollbar gutter, so a visible Linux scrollbar would narrow
+Chrome's content box and change wrap opportunities. Hidden scrollbars keep the
+used width comparable to the engine.
+
 The JSON includes public follower Y and scrollTop at every step in Chromium,
 default W3COS and forced Legacy, with separate absolute viewport, scroll and
-relative movement errors. A default-mode mismatch exits 1 **after** writing
-the receipt; a Legacy mismatch is a diagnostic control. All comparisons allow
-at most 0.05 CSS px. This is an isolated synthetic geometry oracle, not a
-screenshot comparator, speed test, NG-selected-route proof, or full chat app
-benchmark.
+relative movement errors. Follower Y is `getBoundingClientRect().y`, which is
+viewport-relative after the chat scroller is moved to the end. A default-mode
+mismatch exits 1 **after** writing the receipt; a Legacy mismatch is a
+diagnostic control. All comparisons allow at most 0.05 CSS px. This is an
+isolated synthetic geometry oracle, not a screenshot comparator, speed test,
+NG-selected-route proof, or full chat app benchmark.
