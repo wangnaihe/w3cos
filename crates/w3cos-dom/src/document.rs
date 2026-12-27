@@ -277,8 +277,9 @@ struct MatchedPropertiesKey {
     attributes: Vec<(u32, &'static str)>,
     /// Matched rule indices (Blink MatchedPropertiesCache hashes the matched
     /// rule list). Valid within one stylesheet generation, which the cache
-    /// epoch enforces.
-    matched: Vec<u32>,
+    /// epoch enforces. Shared with the per-node match cache so a hit does
+    /// not clone the index list.
+    matched: Rc<[u32]>,
     /// The element's own inline declarations (Blink's MatchResult includes
     /// the style attribute's property set), so inline-styled elements share
     /// entries by content instead of opting out.
@@ -1060,7 +1061,7 @@ pub struct Document {
     /// stylesheet generation hold. Blink keeps matching results across
     /// inherited-only recalcs the same way (a custom property on the root
     /// does not re-run selector matching for descendants' rule sets).
-    matched_rules_cache: RefCell<Vec<Option<(u64, u64, Vec<u32>)>>>,
+    matched_rules_cache: RefCell<Vec<Option<(u64, u64, Rc<[u32]>)>>>,
     style_revisions: Vec<u64>,
     /// Scratch stack reused by `invalidate_style_subtree` (avoids a
     /// thread-local borrow and allocation on every invalidation).
@@ -4276,7 +4277,7 @@ impl Document {
 
     /// Matched rule indices for an element, memoized until selector matching
     /// can change (Blink's cached MatchResult).
-    fn cached_matched_rules(&self, id: NodeId, stylesheet_generation: u64) -> Vec<u32> {
+    fn cached_matched_rules(&self, id: NodeId, stylesheet_generation: u64) -> Rc<[u32]> {
         let index = id.0 as usize;
         let cached = self
             .matched_rules_cache
@@ -4286,16 +4287,20 @@ impl Document {
             .filter(|(clock, generation, _)| {
                 *clock == self.last_match_change && *generation == stylesheet_generation
             })
-            .map(|(_, _, rules)| rules.clone());
+            .map(|(_, _, rules)| Rc::clone(rules));
         if let Some(rules) = cached {
             return rules;
         }
-        let rules = stylesheet::matching_rule_indices_for_node(self, id);
+        let rules: Rc<[u32]> = stylesheet::matching_rule_indices_for_node(self, id).into();
         let mut cache = self.matched_rules_cache.borrow_mut();
         if cache.len() <= index {
             cache.resize(index + 1, None);
         }
-        cache[index] = Some((self.last_match_change, stylesheet_generation, rules.clone()));
+        cache[index] = Some((
+            self.last_match_change,
+            stylesheet_generation,
+            Rc::clone(&rules),
+        ));
         rules
     }
 
@@ -4350,7 +4355,7 @@ impl Document {
         let matched_rules = if stylesheet::has_rules() && node.node_type == NodeType::Element {
             self.cached_matched_rules(id, stylesheet_generation)
         } else {
-            Vec::new()
+            Rc::from([])
         };
         let mpc_key = self.matched_properties_key(id, inline, &matched_rules, inherited);
         if let Some(key) = &mpc_key
@@ -6618,7 +6623,7 @@ impl Document {
         &self,
         id: NodeId,
         inline: &Arc<CSSStyleDeclaration>,
-        matched: &[u32],
+        matched: &Rc<[u32]>,
         inherited: Option<&w3cos_std::style::Style>,
     ) -> Option<MatchedPropertiesKey> {
         let node = self.get_node(id);
@@ -6642,7 +6647,7 @@ impl Document {
             return Some(MatchedPropertiesKey {
                 tag: node.tag.as_u32(),
                 attributes: Vec::new(),
-                matched: Vec::new(),
+                matched: Rc::from([]),
                 inline: Vec::new(),
             });
         }
@@ -6718,7 +6723,7 @@ impl Document {
                 })
                 .map(|(name, value)| (name.as_u32(), value.as_str()))
                 .collect(),
-            matched: matched.to_vec(),
+            matched: Rc::clone(matched),
             inline: if Arc::ptr_eq(inline, &shared_ua_style(node.tag)) {
                 Vec::new()
             } else {
@@ -6825,14 +6830,20 @@ impl Document {
         );
         {
             let mut memo = self.style_for_memo.borrow_mut();
-            if memo.key != Some(key) || memo.styles.len() > 65_536 {
+            // Keep one computed style per live node for this epoch. A 65k
+            // cap used to drop the memo while a markdown history of ~300k
+            // nodes was still walking, so later `computed_style_for` calls
+            // rebuilt ancestor chains that the same flush had already
+            // resolved.
+            let memo_limit = self.nodes.len().max(65_536);
+            if memo.key != Some(key) || memo.styles.len() > memo_limit {
                 memo.key = Some(key);
                 memo.styles.clear();
             }
             // A layout walk reads most elements: size the table once
             // (`clear` keeps the capacity) instead of rehashing as it grows.
             if memo.styles.capacity() == 0 {
-                memo.styles.reserve(self.nodes.len().min(65_536));
+                memo.styles.reserve(memo_limit);
             }
             if let Some(style) = memo.styles.get(&id.0) {
                 #[cfg(test)]
@@ -9075,15 +9086,27 @@ impl Document {
         // DOM tree but never generate CSS boxes. Keeping placeholder Columns
         // for them breaks anonymous inline formatting and can add measurable
         // height in comment-heavy XHTML reftests.
-        let child_ids = child_ids
-            .into_iter()
-            .filter(|child_id| {
-                !matches!(
-                    self.get_node(*child_id).node_type,
-                    NodeType::Comment | NodeType::DocumentType | NodeType::ProcessingInstruction
-                )
-            })
-            .collect::<Vec<_>>();
+        let has_unrendered = child_ids.iter().any(|child_id| {
+            matches!(
+                self.get_node(*child_id).node_type,
+                NodeType::Comment | NodeType::DocumentType | NodeType::ProcessingInstruction
+            )
+        });
+        let child_ids = if has_unrendered {
+            child_ids
+                .into_iter()
+                .filter(|child_id| {
+                    !matches!(
+                        self.get_node(*child_id).node_type,
+                        NodeType::Comment
+                            | NodeType::DocumentType
+                            | NodeType::ProcessingInstruction
+                    )
+                })
+                .collect::<Vec<_>>()
+        } else {
+            child_ids
+        };
         if !matches!(
             parent_style.white_space(),
             WhiteSpace::Normal | WhiteSpace::NoWrap
@@ -14569,7 +14592,7 @@ impl Document {
         for (key, styles) in &mpc.styles {
             mpc_slots += styles.len();
             mpc_key_bytes += key.attributes.capacity() * 12
-                + key.matched.capacity() * 4
+                + key.matched.len() * 4
                 + key.inline.capacity() * std::mem::size_of::<(String, String)>();
             for (name, value) in &key.inline {
                 mpc_key_bytes += name.capacity() + value.capacity();
@@ -14587,7 +14610,7 @@ impl Document {
         let matched_rules = self.matched_rules_cache.borrow();
         let mut matched_rule_bytes = vec_bytes(&matched_rules);
         for entry in matched_rules.iter().flatten() {
-            matched_rule_bytes += entry.2.capacity() * 4;
+            matched_rule_bytes += entry.2.len() * 4;
         }
 
         let selector = self.selector_context_cache.borrow();
@@ -32708,6 +32731,61 @@ mod computed_style_cache_tests {
         assert!(after_stylesheet_mutation.1 > after_dom_mutation.1);
 
         crate::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn computed_style_memo_keeps_documents_larger_than_the_old_cap() {
+        crate::stylesheet::clear_rules();
+        let mut document = Document::new();
+        let body = document.body();
+        let mut last = body;
+        for _ in 0..70_000 {
+            let node = document.create_element("div");
+            body.append_child(&mut document, node);
+            last = node;
+        }
+        for child in document.child_ids(body.id) {
+            let _ = document.computed_style_for(child);
+        }
+        let memo_len = document.style_for_memo.borrow().styles.len();
+        assert!(
+            memo_len > 65_536,
+            "large-document memo dropped early, len={memo_len}"
+        );
+        let (_, misses) = document.computed_style_cache_stats();
+        let _ = document.computed_style_for(last.id);
+        let (_, misses_after) = document.computed_style_cache_stats();
+        assert_eq!(
+            misses_after, misses,
+            "a second walk of a >65k-node document must reuse the memo"
+        );
+        assert_eq!(document.style_for_memo.borrow().styles.len(), memo_len);
+    }
+
+    #[test]
+    fn lowering_keeps_element_children_when_comments_are_skipped() {
+        crate::stylesheet::clear_rules();
+        let mut document = Document::new();
+        let wrap = document.create_element("div");
+        document.body().append_child(&mut document, wrap);
+        let comment = document.create_comment("skip");
+        wrap.append_child(&mut document, comment);
+        let child = document.create_element("span");
+        child.set_text_content(&mut document, "kept");
+        wrap.append_child(&mut document, child);
+        let tree = document.to_component_subtree(wrap.id);
+        fn text(component: &w3cos_std::Component) -> String {
+            let mut out = String::new();
+            if let w3cos_std::ComponentKind::Text { content } = &component.kind {
+                out.push_str(content);
+            }
+            for child in &component.children {
+                out.push_str(&text(child));
+            }
+            out
+        }
+        assert_eq!(text(&tree), "kept");
+        assert_eq!(tree.children.len(), 1);
     }
 
     #[test]
