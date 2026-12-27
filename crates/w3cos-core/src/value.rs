@@ -5178,6 +5178,14 @@ impl Value {
     #[inline(never)]
     fn get_property_ic_miss(&self, key: &str, ic: &crate::ic::PropIc) -> Value {
         crate::ic::count(crate::ic::GET_MISS);
+        // DOM immediates never fill a shape IC. Answer them here so the
+        // miss path does not also run the collection probe and a failed
+        // refill after the same `dom_get`.
+        if let Some(node) = self.live_dom_node()
+            && let Some(value) = crate::intrinsics::dom_get(node, key)
+        {
+            return value;
+        }
         let value = self.get_property(key);
         if !crate::ic::generic_only_key(key) {
             self.ic_fill_get(key, ic);
