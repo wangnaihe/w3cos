@@ -280,6 +280,9 @@ fn pooled_event(type_name: JsString, prototype: impl FnOnce() -> Value) -> Value
             let id = pooled.id;
             pooled.slot = fresh_slot(type_name);
             EVENT_SLOTS.with(|slots| slots.borrow_mut().remove(&id));
+            // Script may have replaced the prototype while it held the event.
+            // A recycled instance must look like a fresh construct.
+            restore_pooled_prototype(&pooled.value, &prototype());
             pooled.value.clone()
         });
     }
@@ -352,6 +355,18 @@ fn mouse_or_pointer_reusable(value: &Value) -> bool {
     Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 && !rc.borrow().is_proxy()
 }
 
+fn restore_pooled_prototype(value: &Value, prototype: &Value) {
+    if !prototype.is_object() {
+        return;
+    }
+    // The common case keeps the constructor prototype. Only rewrite the link
+    // when script replaced it, so recycling stays off the setPrototypeOf path.
+    if w3cos_core::class::get_prototype_of(value).strict_eq(prototype) {
+        return;
+    }
+    w3cos_core::class::set_prototype_of(value, prototype);
+}
+
 fn pooled_subclass_event(
     pool: &'static std::thread::LocalKey<RefCell<Option<PooledEvent>>>,
     type_name: JsString,
@@ -379,6 +394,7 @@ fn pooled_subclass_event(
             let id = pooled.id;
             pooled.slot = fresh_slot(type_name);
             EVENT_SLOTS.with(|slots| slots.borrow_mut().remove(&id));
+            restore_pooled_prototype(&pooled.value, prototype);
             Some(pooled.value.clone())
         });
     }
@@ -2525,6 +2541,16 @@ mod tests {
         assert_eq!(
             independent.get_property("type").to_js_string(),
             "pointerdown"
+        );
+        let mutated = w3cos_core::class::construct(&class, vec![Value::string("pointermove")]);
+        let other = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&mutated, &other);
+        drop(mutated);
+        let restored = w3cos_core::class::construct(&class, vec![Value::string("pointerup")]);
+        assert!(w3cos_core::class::instance_of(&restored, &class));
+        assert_eq!(
+            w3cos_core::class::get_prototype_of(&restored),
+            class.get_property("prototype")
         );
     }
 

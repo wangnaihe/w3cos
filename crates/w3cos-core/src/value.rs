@@ -2537,6 +2537,10 @@ static FAST_DOM_LISTENER: OnceLock<fn(u32, &str, &[Value]) -> bool> = OnceLock::
 static EVENT_SURFACE_DIRTY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// Bumped whenever an event method name or prototype link may have changed.
+/// DOM fast paths cache a clean prototype walk against this stamp.
+static EVENT_SURFACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// `None` asks for `length`. `Some(index)` is a canonical numeric index.
 static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>> = OnceLock::new();
 
@@ -2560,8 +2564,19 @@ pub(crate) fn note_event_surface_key(key: &str) {
         key,
         "dispatchEvent" | "addEventListener" | "removeEventListener"
     ) {
-        EVENT_SURFACE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+        note_event_surface_prototype_change();
     }
+}
+
+/// Record that a prototype link or event-method name may have changed.
+pub fn note_event_surface_prototype_change() {
+    EVENT_SURFACE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    EVENT_SURFACE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stamp for caches that remember a node still uses the builtin event methods.
+pub fn event_surface_generation() -> u64 {
+    EVENT_SURFACE_GEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// True after any write or delete of a builtin event method.
@@ -2640,9 +2655,6 @@ fn fast_dom_dispatch(receiver: &Value, key: &str, event: Option<&Value>) -> Opti
     if key != "dispatchEvent" {
         return None;
     }
-    if event_surface_dirty() {
-        return None;
-    }
     let node = receiver.live_dom_node()?;
     let event = event?;
     let hook = FAST_DOM_DISPATCH.get()?;
@@ -2651,9 +2663,6 @@ fn fast_dom_dispatch(receiver: &Value, key: &str, event: Option<&Value>) -> Opti
 
 fn fast_dom_listener(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
     if key != "addEventListener" && key != "removeEventListener" {
-        return None;
-    }
-    if event_surface_dirty() {
         return None;
     }
     let node = receiver.live_dom_node()?;

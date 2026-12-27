@@ -563,12 +563,51 @@ pub fn define_field(this: &Value, key: &str, value: Value) {
 /// Set `obj`'s prototype link from generated code (`obj` must be an object).
 pub fn set_prototype_of(obj: &Value, proto: &Value) {
     crate::intrinsics::bump_dom_shape();
+    // A DOM node's own prototype change, or a new prototype that can supply
+    // event methods or a get trap, invalidates cached builtin lookups.
+    // Unrelated setPrototypeOf calls, such as element.style setup, do not.
+    let dom_node = crate::intrinsics::dom_node_id(obj).is_some();
+    if dom_node || prototype_may_override_event_method(proto) {
+        crate::value::note_event_surface_prototype_change();
+    }
     if let Some(object) = obj.as_object() {
         object.borrow_mut().set_prototype_of(proto);
         if let Some(node) = crate::intrinsics::dom_node_id(obj) {
             crate::intrinsics::pin_dom(node);
         }
     }
+}
+
+fn prototype_may_override_event_method(proto: &Value) -> bool {
+    let mut current = proto.clone();
+    for _ in 0..64 {
+        let Some(object) = current.object_ref_raw() else {
+            return false;
+        };
+        let object = object.borrow();
+        if object.has_get_trap() {
+            return true;
+        }
+        for key in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+            if object.own_getter(key).is_some() {
+                return true;
+            }
+            if let Some(data) = object.own_data(key) {
+                if !data.is_undefined() {
+                    return true;
+                }
+            } else if object.has_own_property(key) {
+                return true;
+            }
+        }
+        let next = object.get_prototype_of();
+        drop(object);
+        if next.is_nullish() {
+            return false;
+        }
+        current = next;
+    }
+    true
 }
 
 /// `Object.getPrototypeOf(obj)`: the object's prototype link, or `Null`

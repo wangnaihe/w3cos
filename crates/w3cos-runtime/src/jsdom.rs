@@ -1548,6 +1548,8 @@ fn pin_dom_wrapper(node: u32) {
     let proto = w3cos_core::class::get_prototype_of(&value);
     if proto.is_object() {
         set_expando(node, "__w3cos_custom_prototype", proto);
+        ANY_CUSTOM_EVENT_PROTO.with(|flag| flag.set(true));
+        REALM_EVENT_CLEAN.with(|stamp| stamp.set(0));
     }
     ELEMENT_VALUES.with(|cache| {
         cache.borrow_mut().insert(node, ElementMemo::Pinned(value));
@@ -1595,7 +1597,7 @@ fn dispatch_unbubbled_slotted(node: u32, event: &Value) -> Option<bool> {
 }
 
 fn try_fast_dom_listener(node: u32, key: &str, args: &[Value]) -> bool {
-    if LISTENER_OVERRIDE.with(Cell::get) || w3cos_core::event_surface_dirty() {
+    if event_method_overridden(node, key) {
         return false;
     }
     match key {
@@ -1630,7 +1632,7 @@ fn try_fast_dom_listener(node: u32, key: &str, args: &[Value]) -> bool {
 }
 
 fn try_fast_dom_dispatch(node: u32, event: &Value) -> Option<bool> {
-    if DISPATCH_OVERRIDE.with(Cell::get) || w3cos_core::event_surface_dirty() {
+    if event_method_overridden(node, "dispatchEvent") {
         return None;
     }
     if let Some(result) = dispatch_unbubbled_slotted(node, event) {
@@ -4795,36 +4797,154 @@ thread_local! {
     static ADD_LISTENER_METHOD: RefCell<Option<Value>> = const { RefCell::new(None) };
     static REMOVE_LISTENER_METHOD: RefCell<Option<Value>> = const { RefCell::new(None) };
     static LISTENER_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+    static REALM_EVENT_CLEAN: Cell<u64> = const { Cell::new(0) };
+    static ANY_CUSTOM_EVENT_PROTO: Cell<bool> = const { Cell::new(false) };
 }
 
 fn note_dispatch_override() {
     DISPATCH_OVERRIDE.with(|flag| flag.set(true));
+    w3cos_core::note_event_surface_prototype_change();
 }
 
 fn note_listener_override() {
     LISTENER_OVERRIDE.with(|flag| flag.set(true));
+    w3cos_core::note_event_surface_prototype_change();
+}
+
+fn node_event_prototype(node: u32) -> Value {
+    if let Some(wrapper) = memoized_element(node) {
+        return w3cos_core::class::get_prototype_of(&wrapper);
+    }
+    if let Some(proto) = get_expando(node, "__w3cos_custom_prototype") {
+        return proto;
+    }
+    cached_node_prototype(node)
+}
+
+/// Silent scan: own data, accessors, and prototype links only. Getters and
+/// Proxy get traps are detected but not invoked, so a later ordinary lookup
+/// still runs them once.
+fn prototype_chain_overrides_event_method(prototype: &Value, key: &str) -> bool {
+    let mut current = prototype.clone();
+    for _ in 0..64 {
+        let Some(object) = current.object_ref_raw() else {
+            return false;
+        };
+        let object = object.borrow();
+        if object.has_get_trap() {
+            return true;
+        }
+        if object.own_getter(key).is_some() {
+            return true;
+        }
+        if let Some(data) = object.own_data(key) {
+            // Builtin prototypes store undefined placeholders. Those are not
+            // overrides; a defined value or a setter-only slot is.
+            if !data.is_undefined() {
+                return true;
+            }
+        } else if object.has_own_property(key) {
+            return true;
+        }
+        let next = object.get_prototype_of();
+        drop(object);
+        if next.is_nullish() {
+            return false;
+        }
+        current = next;
+    }
+    true
+}
+
+fn event_method_slot(key: &str) -> u8 {
+    match key {
+        "addEventListener" => 0,
+        "removeEventListener" => 1,
+        _ => 2,
+    }
+}
+
+fn event_method_overridden(node: u32, key: &str) -> bool {
+    thread_local! {
+        static CLEAN: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), u64>> =
+            RefCell::new(w3cos_std::fxhash::FxHashMap::default());
+    }
+    let generation = w3cos_core::event_surface_generation();
+    if REALM_EVENT_CLEAN.with(Cell::get) == generation {
+        return false;
+    }
+    let slot = (node, event_method_slot(key));
+    if CLEAN.with(|cache| cache.borrow().get(&slot).copied()) == Some(generation) {
+        return false;
+    }
+    let overridden = event_method_overridden_uncached(node, key);
+    if !overridden {
+        CLEAN.with(|cache| {
+            cache.borrow_mut().insert(slot, generation);
+        });
+        // No script has changed a prototype or event method since the last
+        // stamp, and this node still uses the builtin chain. Other untouched
+        // nodes can skip the walk until the next invalidation.
+        if !ANY_CUSTOM_EVENT_PROTO.with(Cell::get) {
+            REALM_EVENT_CLEAN.with(|stamp| stamp.set(generation));
+        }
+    }
+    overridden
+}
+
+fn event_method_overridden_uncached(node: u32, key: &str) -> bool {
+    if get_expando(node, key).is_some() {
+        return true;
+    }
+    if let Some(wrapper) = memoized_element(node)
+        && let Some(object) = wrapper.object_ref_raw()
+    {
+        let object = object.borrow();
+        // The element wrapper is itself a bridge proxy. Its get trap is not an
+        // author override; only own accessors and data on that wrapper are.
+        if object.own_getter(key).is_some() || object.has_own_property(key) {
+            return true;
+        }
+    }
+    prototype_chain_overrides_event_method(&node_event_prototype(node), key)
+}
+
+fn ordinary_event_method(node: u32, key: &str) -> Value {
+    let receiver = dom_handle(node);
+    // Read own state directly. Going back through the element proxy would
+    // re-enter this lookup and overflow the stack.
+    if let Some(wrapper) = memoized_element(node)
+        && let Some(object) = wrapper.object_ref_raw()
+    {
+        let (getter, data) = {
+            let object = object.borrow();
+            (object.own_getter(key), object.own_data(key))
+        };
+        if let Some(getter) = getter {
+            return getter.call(receiver, vec![]);
+        }
+        if let Some(data) = data {
+            return data;
+        }
+    }
+    if let Some(expando) = get_expando(node, key) {
+        return expando;
+    }
+    if let Some(inherited) = lookup_dom_prototype(&node_event_prototype(node), key, &receiver)
+        && (inherited.is_callable() || key == "dispatchEvent")
+    {
+        return inherited;
+    }
+    if key == "dispatchEvent" {
+        shared_dispatch_event()
+    } else {
+        shared_listener_method(key)
+    }
 }
 
 fn element_listener_method(node: u32, key: &str) -> Value {
-    if LISTENER_OVERRIDE.with(Cell::get) || w3cos_core::event_surface_dirty() {
-        if get_expando(node, key).is_some() {
-            return element_value(node).get_property(key);
-        }
-        if let Some(wrapper) = memoized_element(node) {
-            let own_override = wrapper.as_object().is_some_and(|object| {
-                let object = object.borrow();
-                object.own_getter(key).is_some() || object.has_own_property(key)
-            });
-            if own_override {
-                return wrapper.get_property(key);
-            }
-        }
-        let receiver = dom_handle(node);
-        if let Some(inherited) = inherited_prototype_value(node, key, &receiver)
-            && inherited.is_callable()
-        {
-            return inherited;
-        }
+    if event_method_overridden(node, key) {
+        return ordinary_event_method(node, key);
     }
     shared_listener_method(key)
 }
@@ -4869,26 +4989,8 @@ fn shared_listener_method(key: &str) -> Value {
 /// One `dispatchEvent` function for every element. The receiver carries the
 /// node, so a property get does not allocate a closure per lookup.
 fn element_dispatch_method(node: u32) -> Value {
-    if DISPATCH_OVERRIDE.with(Cell::get) || w3cos_core::event_surface_dirty() {
-        if get_expando(node, "dispatchEvent").is_some() {
-            return element_value(node).get_property("dispatchEvent");
-        }
-        if let Some(wrapper) = memoized_element(node) {
-            let own_override = wrapper.as_object().is_some_and(|object| {
-                let object = object.borrow();
-                object.own_getter("dispatchEvent").is_some()
-                    || object.has_own_property("dispatchEvent")
-            });
-            if own_override {
-                return wrapper.get_property("dispatchEvent");
-            }
-        }
-        let receiver = dom_handle(node);
-        if let Some(inherited) = inherited_prototype_value(node, "dispatchEvent", &receiver)
-            && inherited.is_callable()
-        {
-            return inherited;
-        }
+    if event_method_overridden(node, "dispatchEvent") {
+        return ordinary_event_method(node, "dispatchEvent");
     }
     shared_dispatch_event()
 }
@@ -4938,19 +5040,13 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             if !bridge_realm_is_current(generation) {
                 return Value::Undefined;
             }
-            if key == "dispatchEvent"
-                && own_getter.is_none()
-                && stored.is_none()
-                && !own_accessor
-                && !DISPATCH_OVERRIDE.with(Cell::get)
-            {
+            if key == "dispatchEvent" && own_getter.is_none() && stored.is_none() && !own_accessor {
                 return element_dispatch_method(node);
             }
             if matches!(key, "addEventListener" | "removeEventListener")
                 && own_getter.is_none()
                 && stored.is_none()
                 && !own_accessor
-                && !LISTENER_OVERRIDE.with(Cell::get)
             {
                 return element_listener_method(node, key);
             }
@@ -23442,6 +23538,9 @@ pub fn reset_bridge() {
     ADD_LISTENER_METHOD.with(|slot| slot.borrow_mut().take());
     REMOVE_LISTENER_METHOD.with(|slot| slot.borrow_mut().take());
     LISTENER_OVERRIDE.with(|flag| flag.set(false));
+    ANY_CUSTOM_EVENT_PROTO.with(|flag| flag.set(false));
+    REALM_EVENT_CLEAN.with(|stamp| stamp.set(0));
+    w3cos_core::note_event_surface_prototype_change();
     w3cos_core::clear_event_surface_dirty();
     CHILD_INDEX.with(|cache| cache.borrow_mut().take());
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
@@ -31332,6 +31431,170 @@ try {
             vec![Value::string("ping"), func(|_, _| Value::Undefined)],
         );
         assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn prototype_swaps_and_proxy_traps_override_event_methods() {
+        setup();
+        let el = create_in_body("div");
+        let hits = Rc::new(Cell::new(0));
+        let hits_add = hits.clone();
+        let proto = Value::object(HashMap::from([(
+            "addEventListener".to_string(),
+            func(move |_, _| {
+                hits_add.set(hits_add.get() + 10);
+                Value::Undefined
+            }),
+        )]));
+        w3cos_core::class::set_prototype_of(&el, &proto);
+        assert!(el.get_property("addEventListener").is_function());
+        el.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(hits.get(), 10);
+
+        let wrapped = create_in_body("span");
+        let _ = wrapped.get_property("tagName");
+        let wrapped_hits = Rc::new(Cell::new(0));
+        let wrapped_hits2 = wrapped_hits.clone();
+        let remove_proto = Value::object(HashMap::from([(
+            "removeEventListener".to_string(),
+            func(move |_, _| {
+                wrapped_hits2.set(wrapped_hits2.get() + 1);
+                Value::Undefined
+            }),
+        )]));
+        w3cos_core::class::set_prototype_of(&wrapped, &remove_proto);
+        wrapped.call_method(
+            "removeEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(wrapped_hits.get(), 1);
+
+        let dispatched = create_in_body("div");
+        let dispatch_hits = Rc::new(Cell::new(0));
+        let dispatch_hits2 = dispatch_hits.clone();
+        let dispatch_proto = Value::object(HashMap::from([(
+            "dispatchEvent".to_string(),
+            func(move |_, _| {
+                dispatch_hits2.set(dispatch_hits2.get() + 1);
+                Value::Bool(true)
+            }),
+        )]));
+        w3cos_core::class::set_prototype_of(&dispatched, &dispatch_proto);
+        dispatched.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(dispatch_hits.get(), 1);
+
+        let traps = Rc::new(Cell::new(0));
+        let traps2 = traps.clone();
+        let handler = w3cos_core::ProxyBuilder::new()
+            .get(move |_, key, _| {
+                if key == "addEventListener" {
+                    traps2.set(traps2.get() + 1);
+                    func(|_, _| Value::Undefined)
+                } else {
+                    Value::Undefined
+                }
+            })
+            .build();
+        let proxy_proto = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(
+            HashMap::new(),
+            handler,
+        ))));
+        let proxied = create_in_body("div");
+        w3cos_core::class::set_prototype_of(&proxied, &proxy_proto);
+        proxied.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(traps.get(), 1);
+    }
+
+    #[test]
+    fn listener_methods_use_the_call_receiver() {
+        setup();
+        let el = create_in_body("div");
+        let add = el.get_property("addEventListener");
+        let hits = Rc::new(Cell::new(0));
+        let hits2 = hits.clone();
+        let handler = func(move |_, _| {
+            hits2.set(hits2.get() + 1);
+            Value::Undefined
+        });
+        add.call(
+            Value::Undefined,
+            vec![Value::string("ping"), handler.clone()],
+        );
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 0);
+
+        add.call(el.clone(), vec![Value::string("ping"), handler.clone()]);
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 1);
+
+        let call_handler = {
+            let hits = hits.clone();
+            func(move |_, _| {
+                hits.set(hits.get() + 1);
+                Value::Undefined
+            })
+        };
+        add.call_method(
+            "call",
+            vec![el.clone(), Value::string("ping"), call_handler],
+        );
+        hits.set(0);
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 2);
+
+        hits.set(0);
+        let apply_handler = {
+            let hits = hits.clone();
+            func(move |_, _| {
+                hits.set(hits.get() + 1);
+                Value::Undefined
+            })
+        };
+        add.call_method(
+            "apply",
+            vec![
+                el.clone(),
+                Value::array(vec![Value::string("ping"), apply_handler]),
+            ],
+        );
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 3);
     }
 
     #[test]
