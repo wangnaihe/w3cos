@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-dependency_tree="$(cargo tree -p w3cos-runtime --no-default-features -e normal)"
+dependency_tree="$(cargo tree --locked -p w3cos-runtime --no-default-features -e normal)"
 for forbidden in w3cos-compiler w3cos-vm w3cos-ir swc_ ravif rav1e; do
     if grep -q "$forbidden" <<<"$dependency_tree"; then
         echo "ordinary AOT runtime unexpectedly contains $forbidden" >&2
