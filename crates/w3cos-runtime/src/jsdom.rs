@@ -10025,6 +10025,33 @@ fn forced_client_rects(node: u32) -> Vec<w3cos_dom::DOMRect> {
         .collect()
 }
 
+/// CSSOM View: `getBoundingClientRect` / `getClientRects` are relative to
+/// the viewport. Layout rects stay in document coordinates, so ancestor
+/// scroll offsets (and the window scroll) are subtracted here. Internal
+/// callers of [`forced_bounding_rect`] keep the document-coordinate box.
+fn cssom_viewport_rect(node: u32, mut rect: w3cos_dom::DOMRect) -> w3cos_dom::DOMRect {
+    let mut ancestor = dom::parent_node(node);
+    let fixed = matches!(element_position(node), w3cos_std::style::Position::Fixed);
+    if !fixed {
+        while let Some(candidate) = ancestor {
+            let (scroll_x, scroll_y) = dom::get_scroll_offset(candidate);
+            rect.x -= scroll_x;
+            rect.y -= scroll_y;
+            if matches!(
+                element_position(candidate),
+                w3cos_std::style::Position::Fixed
+            ) {
+                break;
+            }
+            ancestor = dom::parent_node(candidate);
+        }
+        let (window_x, window_y) = window_scroll_offset();
+        rect.x -= window_x;
+        rect.y -= window_y;
+    }
+    rect
+}
+
 fn forced_bounding_rect(node: u32) -> w3cos_dom::DOMRect {
     let live = dom::bounding_rect(node);
     if !dom::is_document_dirty() {
@@ -11569,12 +11596,14 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }),
 
         // ── Layout (zeros until the layout engine runs) ──
-        "getBoundingClientRect" => func(move |_, _| rect_value(forced_bounding_rect(node))),
+        "getBoundingClientRect" => {
+            func(move |_, _| rect_value(cssom_viewport_rect(node, forced_bounding_rect(node))))
+        }
         "getClientRects" => func(move |_, _| {
             crate::geometry_web::rect_list(
                 forced_client_rects(node)
                     .into_iter()
-                    .map(rect_value)
+                    .map(|rect| rect_value(cssom_viewport_rect(node, rect)))
                     .collect(),
             )
         }),
@@ -33057,6 +33086,37 @@ try {
 
     fn win_selection() -> Value {
         window_value().call_method("getSelection", vec![])
+    }
+
+    #[test]
+    fn bounding_client_rect_is_viewport_relative_after_ancestor_scroll() {
+        setup();
+        set_viewport(500.0, 500.0);
+        let scroller = create_in_body("div");
+        let style = scroller.get_property("style");
+        style.set_property("width", Value::string("100px"));
+        style.set_property("height", Value::string("100px"));
+        style.set_property("overflow", Value::string("auto"));
+        let child = document_value().call_method("createElement", vec![Value::string("div")]);
+        let child_style = child.get_property("style");
+        child_style.set_property("width", Value::string("80px"));
+        child_style.set_property("height", Value::string("40px"));
+        child_style.set_property("marginTop", Value::string("200px"));
+        scroller.call_method("appendChild", vec![child.clone()]);
+        let before = child
+            .call_method("getBoundingClientRect", vec![])
+            .get_property("y")
+            .to_number();
+        scroller.set_property("scrollTop", Value::Number(80.0));
+        let after = child
+            .call_method("getBoundingClientRect", vec![])
+            .get_property("y")
+            .to_number();
+        assert_eq!(scroller.get_property("scrollTop").to_number(), 80.0);
+        assert!(
+            (before - after - 80.0).abs() < 0.05,
+            "viewport Y should follow scrollTop: before {before} after {after}"
+        );
     }
 
     #[test]
