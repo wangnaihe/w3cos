@@ -990,9 +990,21 @@ fn block_text_leaf_reason(content: &str, style: &Style) -> Option<&'static str> 
 /// [`block_text_reason`] without the box edges: the text of a block text
 /// leaf, or the label of a button leaf whose edges are its own box's.
 pub(super) fn block_text_content_reason(content: &str, style: &Style) -> Option<&'static str> {
-    if let Some(reason) =
-        text_content_reason(content, false, preserved_tabs_ok(content, style, style))
-    {
+    // A block text leaf is its own paragraph. `paragraph_height` already
+    // breaks preserved newlines (`white-space: pre` / `pre-wrap` /
+    // `pre-line`); refusing them sent a highlighted markdown code line
+    // that kept an embedded `\n` back to legacy, and every later splice
+    // then rebuilt the chat. A leaf of newlines only stays on legacy:
+    // its empty lines under a line-clamp ancestor differ (line-clamp-026).
+    let newline_ok = matches!(
+        style.white_space(),
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && content.contains(|c| c != '\n');
+    if let Some(reason) = text_content_reason(
+        content,
+        newline_ok,
+        preserved_tabs_ok(content, style, style),
+    ) {
         return Some(reason);
     }
     // (A visual-order fragment from the cascade's bidi pass: paint draws
@@ -1130,27 +1142,30 @@ fn inline_text_reason(
     }
     // Preserved newlines (CSS Text 3 4.1.1) in a sole leaf: paint breaks
     // the lines; a trailing one only through the paragraph wrapper.
-    let newline_ok = sole
-        && match style.white_space() {
-            WhiteSpace::PreLine => line_width,
-            // (line-height: normal mixes the strut's computed line height
-            // with the font's line spacing differently in legacy.)
-            // A trailing newline ends the last line (no empty line after
-            // it; see the preserved-newline split in layout_lines). `line-height:
-            // normal` is allowed: the sole-leaf path uses the same strut
-            // + face metrics as a specified unit line-height of 1em on
-            // Ahem, which is Blink's used line box for these pre leaves.
-            // (A leaf of newlines only stays on legacy: its empty lines
-            // under a line-clamp ancestor differ, line-clamp-026.)
-            WhiteSpace::Pre | WhiteSpace::PreWrap => {
-                line_width || !content.ends_with('\n') || content.contains(|c| c != '\n')
-            }
-            // Collapsed (not preserved) newlines are wrap spaces, CSS Text 3
-            // 4.1.2. Only take this on a line-clamp container: a general
-            // paragraph with source newlines still uses the legacy path
-            // until IFC collapse is proven gate-safe.
-            WhiteSpace::Normal | WhiteSpace::NoWrap => clamp_lines(container).is_some(),
-        };
+    // A mixed `pre` IFC (highlight spans beside the text) keeps the same
+    // preserved newline: item building splits it into a forced break.
+    let preserved_newline =
+        line_width || !content.ends_with('\n') || content.contains(|c| c != '\n');
+    let newline_ok = match style.white_space() {
+        WhiteSpace::PreLine => sole && line_width,
+        // (line-height: normal mixes the strut's computed line height
+        // with the font's line spacing differently in legacy.)
+        // A trailing newline ends the last line (no empty line after
+        // it; see the preserved-newline split in layout_lines). `line-height:
+        // normal` is allowed: the sole-leaf path uses the same strut
+        // + face metrics as a specified unit line-height of 1em on
+        // Ahem, which is Blink's used line box for these pre leaves.
+        // (A leaf of newlines only stays on legacy: its empty lines
+        // under a line-clamp ancestor differ, line-clamp-026.)
+        WhiteSpace::Pre => preserved_newline,
+        WhiteSpace::PreWrap => sole && preserved_newline,
+        // Collapsed (not preserved) newlines are wrap spaces, CSS Text 3
+        // 4.1.2. Only take this on a line-clamp container: a general
+        // paragraph with source newlines still uses the legacy path
+        // until IFC collapse is proven gate-safe.
+        WhiteSpace::Normal | WhiteSpace::NoWrap => sole && clamp_lines(container).is_some(),
+        _ => false,
+    };
     // (`first_line`: the item's line offset is known when items are built;
     // see `tab_item_advance`.)
     let tabs_ok = (sole || first_line) && preserved_tabs_ok(content, style, container);
@@ -2074,7 +2089,7 @@ fn push_virtual_group(
             font_height: bits.font_height,
             may_fallback: item_may_fallback(content, style, runs),
         });
-        if content != FORCED_BREAK && content.contains('\u{2028}') {
+        if needs_forced_break_split(content, style) {
             let whole = items.pop().expect("just pushed");
             split_forced_breaks(content, whole, style, hang_preserved, items)?;
         }
@@ -3113,6 +3128,14 @@ fn split_text_item(
 /// leaf (`range` selects each piece).  Leading collapsible spaces after a
 /// break get their own item so the breaker drops them at the line start;
 /// the enclosing boxes' edges stay on the first and last piece.
+/// A `<br>` folded into a leaf (`U+2028`), or a preserved newline in a
+/// mixed `white-space: pre` IFC, becomes its own forced-break item.
+fn needs_forced_break_split(content: &str, style: &Style) -> bool {
+    content != FORCED_BREAK
+        && (content.contains('\u{2028}')
+            || (style.white_space() == WhiteSpace::Pre && content.contains('\n')))
+}
+
 fn split_forced_breaks(
     content: &str,
     whole: InlineItem,
@@ -3120,13 +3143,17 @@ fn split_forced_breaks(
     hang_preserved: bool,
     items: &mut Vec<InlineItem>,
 ) -> Option<()> {
+    let split_newlines = style.white_space() == WhiteSpace::Pre;
     let mut pieces: Vec<(usize, usize, bool)> = Vec::new();
     let mut at = 0;
-    for (offset, _) in content.match_indices('\u{2028}') {
+    for (offset, ch) in content.char_indices() {
+        if ch != '\u{2028}' && !(split_newlines && ch == '\n') {
+            continue;
+        }
         if offset > at {
             pieces.push((at, offset, false));
         }
-        let end = offset + '\u{2028}'.len_utf8();
+        let end = offset + ch.len_utf8();
         pieces.push((offset, end, true));
         at = end;
     }
@@ -3161,7 +3188,11 @@ fn split_forced_breaks(
     // Metrics come from the pieces' own text (NGInlineItem shape results):
     // the U+2028 itself is a control item, never shaped, so it must not
     // pull in a fallback font.  A break takes the leaf's text metrics.
-    let unbroken = content.replace('\u{2028}', "");
+    let unbroken = if split_newlines {
+        content.replace(['\u{2028}', '\n'], "")
+    } else {
+        content.replace('\u{2028}', "")
+    };
     let metrics = |text: &str| -> (f32, f32) {
         let source = if text.is_empty() {
             unbroken.as_str()
@@ -3558,7 +3589,65 @@ fn paragraph_height(
     if !forced && fits {
         return (single_height, true, ascent);
     }
-    let wrapped = wrapped_text_height(content, width, style);
+    // `white-space: pre` never soft-wraps: each preserved newline or
+    // coalesced `<br>` (`U+2028`) is a line break. The shared wrap
+    // measurer still reports a single line when a cascade face is
+    // registered, which would leave a markdown code line that kept an
+    // embedded break one line tall. A trailing break ends the last line
+    // and opens no empty line after it, matching Chrome. `line-height:
+    // normal` sizes each line from the face that shapes that line.
+    if forced && style.white_space() == WhiteSpace::Pre {
+        let lines = pre_forced_lines(content);
+        if lines.len() <= 1 {
+            return (single_height, true, ascent);
+        }
+        let height = if style.line_height_is_normal() {
+            preserved_line_stack_height(&lines, width, style)
+        } else {
+            single_height * lines.len() as f32
+        };
+        return (height, false, 0.0);
+    }
+    // `pre-wrap` / `pre-line` with `line-height: normal` likewise take each
+    // unwrapped line's own fallback metrics. A line that must soft-wrap
+    // stays on the wrap measurer below.
+    if forced
+        && matches!(
+            style.white_space(),
+            WhiteSpace::PreWrap | WhiteSpace::PreLine
+        )
+        && style.line_height_is_normal()
+    {
+        let lines = pre_forced_lines(content);
+        let soft_wrap = lines
+            .iter()
+            .any(|line| !line.is_empty() && max_content_width(line, style) > width + EPSILON);
+        if !soft_wrap && lines.len() > 1 {
+            let height = preserved_line_stack_height(&lines, width, style);
+            return (height, false, 0.0);
+        }
+    }
+    let mut wrapped = wrapped_text_height(content, width, style);
+    // Block `pre-wrap` / `pre-line` leaves keep the empty fragment after a
+    // trailing preserved break in the wrap measurer. Chrome ends the last
+    // line there and does not add another (`a\n` is one line, `a\n\n` is two).
+    if matches!(
+        style.white_space(),
+        WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && content.ends_with(['\n', '\u{2028}'])
+    {
+        let trimmed = content
+            .strip_suffix(['\n', '\u{2028}'])
+            .expect("trailing preserved break");
+        let trimmed_height = if trimmed.is_empty() {
+            single_height
+        } else {
+            wrapped_text_height(trimmed, width, style)
+        };
+        if wrapped > trimmed_height + EPSILON {
+            wrapped = trimmed_height;
+        }
+    }
     if !forced && wrapped < 1.5 * line.max(1.0) {
         // An unbreakable overflowing line.
         (single_height, true, ascent)
@@ -3738,6 +3827,27 @@ fn has_forced_break(content: &str, style: &Style) -> bool {
                 style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
             ))
+}
+
+/// Lines of a `white-space: pre` leaf. `<br>` is stored as `U+2028`.
+/// `U+2029` is not a CSS line break. One trailing break is dropped: it
+/// ends the last line and does not open another (`a\n`, `a<br>`).
+fn preserved_line_stack_height(lines: &[&str], width: f32, style: &Style) -> f32 {
+    lines
+        .iter()
+        .map(|line| paragraph_height(line, width, style, style, false).0)
+        .sum()
+}
+
+fn pre_forced_lines(content: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = content.split(['\n', '\u{2028}']).collect();
+    if lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        lines.push("");
+    }
+    lines
 }
 
 /// The style a block text leaf's lines are measured with. The legacy text
@@ -5287,7 +5397,7 @@ fn layout_lines_uncached(
                     font_height: bits.font_height,
                     may_fallback: item_may_fallback(content, style, runs),
                 });
-                if content != FORCED_BREAK && content.contains('\u{2028}') {
+                if needs_forced_break_split(content, style) {
                     let whole = items.pop().expect("just pushed");
                     split_forced_breaks(content, whole, style, hang_preserved, &mut items)?;
                 }
