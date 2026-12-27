@@ -9880,6 +9880,115 @@ mod tests {
         );
     }
 
+    /// `md-stream-rerender` rebuilds the open block every chunk. A token that
+    /// carries two newlines can freeze two source lines into one
+    /// `white-space: pre` code line. That leaf must stay on LayoutNG and the
+    /// reply tail must keep splicing.
+    #[test]
+    fn markdown_chat_rerender_preserved_newline_splices_on_layout_ng() {
+        crate::dom::reset_document();
+        crate::incremental_layout::invalidate();
+        crate::jsdom::set_viewport(1024.0, 768.0);
+        let chat = crate::dom::create_element("div");
+        style(
+            chat,
+            &[
+                ("width", "760px"),
+                ("height", "700px"),
+                ("overflow", "auto"),
+                ("font-size", "14px"),
+                ("line-height", "20px"),
+            ],
+        );
+        crate::dom::append_child(crate::dom::body_id(), chat);
+        for index in 0..8 {
+            crate::dom::append_child(chat, markdown_history_message(index));
+        }
+        let reply = crate::dom::create_element("div");
+        style(reply, &[("padding", "8px 12px"), ("margin", "0 0 8px 0")]);
+        crate::dom::append_child(chat, reply);
+        let open = crate::dom::create_element("div");
+        style(
+            open,
+            &[
+                ("white-space", "pre"),
+                ("font-family", "monospace"),
+                ("line-height", "18px"),
+                ("height", "18px"),
+            ],
+        );
+        crate::dom::append_child(open, crate::dom::create_text_node("}"));
+        crate::dom::append_child(reply, open);
+        assert!(crate::incremental_layout::flush());
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(false),
+            "history plus the open code line must stay on LayoutNG"
+        );
+
+        crate::dom::remove_child(reply, open);
+        let frozen = crate::dom::create_element("div");
+        style(
+            frozen,
+            &[
+                ("white-space", "pre"),
+                ("font-family", "monospace"),
+                ("line-height", "18px"),
+                ("height", "18px"),
+            ],
+        );
+        let keyword = crate::dom::create_element("span");
+        crate::dom::append_child(keyword, crate::dom::create_text_node("}"));
+        crate::dom::append_child(frozen, keyword);
+        crate::dom::append_child(frozen, crate::dom::create_text_node("\n```"));
+        crate::dom::append_child(reply, frozen);
+        let next = crate::dom::create_element("div");
+        style(
+            next,
+            &[
+                ("white-space", "pre"),
+                ("font-family", "monospace"),
+                ("line-height", "18px"),
+                ("height", "18px"),
+            ],
+        );
+        crate::dom::append_child(next, crate::dom::create_text_node("c"));
+        crate::dom::append_child(reply, next);
+        assert!(crate::incremental_layout::flush());
+        assert_eq!(
+            crate::incremental_layout::last_flush_stats().kind,
+            "splice",
+            "rerender that freezes a preserved newline must splice"
+        );
+        assert_matches_full("preserved newline rerender");
+        assert_eq!(
+            crate::incremental_layout::retained_legacy_tree_valid(),
+            Some(false),
+            "preserved newline splice must stay on LayoutNG"
+        );
+
+        crate::dom::remove_child(reply, next);
+        let grown = crate::dom::create_element("div");
+        style(
+            grown,
+            &[
+                ("white-space", "pre"),
+                ("font-family", "monospace"),
+                ("line-height", "18px"),
+                ("height", "18px"),
+            ],
+        );
+        crate::dom::append_child(grown, crate::dom::create_text_node("co"));
+        crate::dom::append_child(reply, grown);
+        assert!(crate::incremental_layout::flush());
+        assert_eq!(
+            crate::incremental_layout::last_flush_stats().kind,
+            "splice",
+            "later rerender chunks must keep splicing"
+        );
+        assert_matches_full("after preserved newline");
+    }
+
     fn markdown_history_message(index: usize) -> u32 {
         let msg = crate::dom::create_element("div");
         style(

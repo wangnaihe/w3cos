@@ -786,6 +786,81 @@ fn preserved_newlines_make_lines() {
     }
 }
 
+/// A `white-space: pre` block whose only content is text is lowered to one
+/// block text leaf. An embedded preserved newline (a markdown rerender that
+/// froze two source lines into one `.code-line`) must stay on LayoutNG and
+/// take two line boxes. A mixed IFC with a highlight span does the same.
+#[test]
+fn preserved_newline_in_pre_block_and_mixed_ifc_stays_on_layout_ng() {
+    let _ahem = AhemGuard::new();
+    let pre_block = |children: Vec<Component>| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        Component::boxed(style, children)
+    };
+    let pre_text = |text: &str| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        Component::text(text, style)
+    };
+    let mut block_leaf_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(300.0);
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
+    };
+    font(&mut block_leaf_style, 20.0, LineHeight::Px(20.0));
+    let block_leaf = Component::text("}\n```", block_leaf_style);
+    let mut span_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
+    };
+    font(&mut span_style, 20.0, LineHeight::Px(20.0));
+    let mixed = pre_block(vec![
+        Component::boxed(span_style, vec![pre_text("}")]),
+        pre_text("\n```"),
+    ]);
+    let root = Component::boxed(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
+        },
+        vec![block_leaf, mixed],
+    );
+    let flat = pre_flatten(&root);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "preserved newlines in pre text must stay on LayoutNG"
+    );
+    let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
+    let leaf = ng.iter().find(|(_, i)| *i == 1).expect("block leaf").0;
+    assert_eq!(
+        leaf.height, 40.0,
+        "block pre leaf with one newline is two lines"
+    );
+    let mixed_box = ng.iter().find(|(_, i)| *i == 2).expect("mixed ifc").0;
+    assert_eq!(
+        mixed_box.height, 40.0,
+        "mixed pre IFC with a preserved newline is two lines"
+    );
+}
+
 /// NGInlineBoxState edges: a decorated inline box's word items carry its
 /// inline-start (first) and inline-end (last) margin/border/padding as
 /// advance and the block-axis padding/border around the painted box; they
