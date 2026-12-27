@@ -861,6 +861,179 @@ fn preserved_newline_in_pre_block_and_mixed_ifc_stays_on_layout_ng() {
     );
 }
 
+/// Block `pre` / `pre-wrap` / `pre-line` text leaves. Heights are Chrome
+/// 157, Ahem 20px / 20px: a coalesced `<br>` (`U+2028`) breaks a `pre`
+/// line, a trailing break does not add another line, and a blank line
+/// between breaks keeps its line box.
+#[test]
+fn pre_block_leaves_count_preserved_breaks_like_chrome() {
+    let _ahem = AhemGuard::new();
+    let leaf = |white_space: WhiteSpace, text: &str, normal: bool| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(white_space);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        if normal {
+            style.set_line_height_is_normal(true);
+            style.set_line_height_computed_px(None);
+        }
+        Component::text(text, style)
+    };
+    let cases = [
+        (WhiteSpace::Pre, "a\u{2028}b", false, 40.0),
+        (WhiteSpace::Pre, "a\u{2028}", false, 20.0),
+        (WhiteSpace::Pre, "\u{2028}", false, 20.0),
+        (WhiteSpace::Pre, "a\u{2028}\u{2028}b", false, 60.0),
+        (WhiteSpace::Pre, "a\nb\u{2028}c", false, 60.0),
+        (WhiteSpace::Pre, "a\u{2028}\nb", false, 60.0),
+        (WhiteSpace::Pre, "a\n\u{2028}", false, 40.0),
+        (WhiteSpace::Pre, "a\u{2028}\n", false, 40.0),
+        (WhiteSpace::Pre, "a\n", false, 20.0),
+        (WhiteSpace::Pre, "a\n\nb", false, 60.0),
+        (WhiteSpace::Pre, "a\n\n", false, 40.0),
+        (WhiteSpace::PreWrap, "a\n", false, 20.0),
+        (WhiteSpace::PreWrap, "a\n\n", false, 40.0),
+        (WhiteSpace::PreWrap, "a\n\nb", false, 60.0),
+        (WhiteSpace::PreWrap, "a\u{2028}b", false, 40.0),
+        (WhiteSpace::PreWrap, "a\u{2028}", false, 20.0),
+        (WhiteSpace::PreLine, "a\n", false, 20.0),
+        (WhiteSpace::PreLine, "a\n\n", false, 40.0),
+        (WhiteSpace::PreLine, "a\n\nb", false, 60.0),
+        (WhiteSpace::PreLine, "a\u{2028}", false, 20.0),
+        (WhiteSpace::Pre, "a\nb", true, 40.0),
+        (WhiteSpace::Pre, "a\u{2029}b", false, 20.0),
+    ];
+    let root = Component::boxed(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
+        },
+        cases
+            .iter()
+            .map(|(ws, text, normal, _)| leaf(*ws, text, *normal))
+            .collect(),
+    );
+    let flat = pre_flatten(&root);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "preserved breaks in pre block leaves must stay on LayoutNG"
+    );
+    let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
+    let mut mismatches = Vec::new();
+    for (index, (ws, text, normal, expect)) in cases.iter().enumerate() {
+        let rect = ng
+            .iter()
+            .find(|(_, i)| *i == index + 1)
+            .unwrap_or_else(|| panic!("missing leaf {text:?}"))
+            .0;
+        if rect.height != *expect {
+            mismatches.push(format!(
+                "{ws:?} {text:?} normal={normal}: NG {} vs Chrome {expect}",
+                rect.height
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("; "));
+
+    // Fallback face, `line-height: normal`. Each preserved line keeps its
+    // own line box. Chrome's Noto `Ж` line is taller than this engine's
+    // `normal` metric (27 vs 20); the stack must still be one box per line.
+    let fallback = |white_space: WhiteSpace, text: &str| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(white_space);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        style.font_family = Some("Ahem, Noto Sans".into());
+        style.set_line_height_is_normal(true);
+        style.set_line_height_computed_px(None);
+        Component::text(text, style)
+    };
+    let fallback_cases = [
+        (WhiteSpace::Pre, "A\nЖ", 47.0),
+        (WhiteSpace::PreWrap, "A\nЖ", 47.0),
+        (WhiteSpace::PreLine, "A\nЖ\n", 47.0),
+        (WhiteSpace::Pre, "A\n\nЖ", 67.0),
+        (WhiteSpace::PreWrap, "A\n\nЖ", 67.0),
+    ];
+    let fallback_root = Component::boxed(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
+        },
+        fallback_cases
+            .iter()
+            .map(|(ws, text, _)| fallback(*ws, text))
+            .collect(),
+    );
+    let fallback_flat = pre_flatten(&fallback_root);
+    assert_eq!(
+        block::unsupported_reasons(&fallback_flat),
+        Vec::<String>::new(),
+        "fallback pre block leaves must stay on LayoutNG"
+    );
+    let fallback_ng = layout_tree(&fallback_root, &fallback_flat, 800.0, 600.0).expect("ng");
+    let line = |text: &str| {
+        let root = Component::boxed(
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
+            },
+            vec![fallback(WhiteSpace::Pre, text)],
+        );
+        let flat = pre_flatten(&root);
+        layout_tree(&root, &flat, 800.0, 600.0)
+            .expect("fallback line")
+            .into_iter()
+            .find(|(_, i)| *i == 1)
+            .expect("fallback line")
+            .0
+            .height
+    };
+    let ahem_line = line("A");
+    let fallback_line = line("Ж");
+    let mut fallback_mismatches = Vec::new();
+    for (index, (ws, text, chrome)) in fallback_cases.iter().enumerate() {
+        let rect = fallback_ng
+            .iter()
+            .find(|(_, i)| *i == index + 1)
+            .expect("fallback leaf")
+            .0;
+        // Skia uses the fallback face's line spacing, which matches Chrome.
+        // The cpu-render measurer keeps `font-size * line-height` for
+        // `line-height: normal`, so compare against that stack there.
+        let stacked = if *chrome == 47.0 {
+            ahem_line + fallback_line
+        } else {
+            ahem_line + ahem_line + fallback_line
+        };
+        let expect = if (fallback_line - 27.0).abs() < 0.5 {
+            *chrome
+        } else {
+            stacked
+        };
+        if (rect.height - expect).abs() > 0.5 {
+            fallback_mismatches.push(format!("{ws:?} {text:?}: NG {} vs {expect}", rect.height));
+        }
+    }
+    assert!(
+        fallback_mismatches.is_empty(),
+        "{}",
+        fallback_mismatches.join("; ")
+    );
+}
+
 /// NGInlineBoxState edges: a decorated inline box's word items carry its
 /// inline-start (first) and inline-end (last) margin/border/padding as
 /// advance and the block-axis padding/border around the painted box; they

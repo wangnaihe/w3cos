@@ -3589,19 +3589,65 @@ fn paragraph_height(
     if !forced && fits {
         return (single_height, true, ascent);
     }
-    // `white-space: pre` never soft-wraps: each preserved newline is one
-    // more line box. The shared wrap measurer still reports a single line
-    // when a cascade face is registered, which would leave a markdown
-    // code line that kept an embedded `\n` one line tall.
+    // `white-space: pre` never soft-wraps: each preserved newline or
+    // coalesced `<br>` (`U+2028`) is a line break. The shared wrap
+    // measurer still reports a single line when a cascade face is
+    // registered, which would leave a markdown code line that kept an
+    // embedded break one line tall. A trailing break ends the last line
+    // and opens no empty line after it, matching Chrome. `line-height:
+    // normal` sizes each line from the face that shapes that line.
     if forced && style.white_space() == WhiteSpace::Pre {
-        let body = content.strip_suffix('\n').unwrap_or(content);
-        let lines = body.split('\n').count().max(1);
-        if lines == 1 {
+        let lines = pre_forced_lines(content);
+        if lines.len() <= 1 {
             return (single_height, true, ascent);
         }
-        return (single_height * lines as f32, false, 0.0);
+        let height = if style.line_height_is_normal() {
+            preserved_line_stack_height(&lines, width, style)
+        } else {
+            single_height * lines.len() as f32
+        };
+        return (height, false, 0.0);
     }
-    let wrapped = wrapped_text_height(content, width, style);
+    // `pre-wrap` / `pre-line` with `line-height: normal` likewise take each
+    // unwrapped line's own fallback metrics. A line that must soft-wrap
+    // stays on the wrap measurer below.
+    if forced
+        && matches!(
+            style.white_space(),
+            WhiteSpace::PreWrap | WhiteSpace::PreLine
+        )
+        && style.line_height_is_normal()
+    {
+        let lines = pre_forced_lines(content);
+        let soft_wrap = lines
+            .iter()
+            .any(|line| !line.is_empty() && max_content_width(line, style) > width + EPSILON);
+        if !soft_wrap && lines.len() > 1 {
+            let height = preserved_line_stack_height(&lines, width, style);
+            return (height, false, 0.0);
+        }
+    }
+    let mut wrapped = wrapped_text_height(content, width, style);
+    // Block `pre-wrap` / `pre-line` leaves keep the empty fragment after a
+    // trailing preserved break in the wrap measurer. Chrome ends the last
+    // line there and does not add another (`a\n` is one line, `a\n\n` is two).
+    if matches!(
+        style.white_space(),
+        WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && content.ends_with(['\n', '\u{2028}'])
+    {
+        let trimmed = content
+            .strip_suffix(['\n', '\u{2028}'])
+            .expect("trailing preserved break");
+        let trimmed_height = if trimmed.is_empty() {
+            single_height
+        } else {
+            wrapped_text_height(trimmed, width, style)
+        };
+        if wrapped > trimmed_height + EPSILON {
+            wrapped = trimmed_height;
+        }
+    }
     if !forced && wrapped < 1.5 * line.max(1.0) {
         // An unbreakable overflowing line.
         (single_height, true, ascent)
@@ -3781,6 +3827,27 @@ fn has_forced_break(content: &str, style: &Style) -> bool {
                 style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
             ))
+}
+
+/// Lines of a `white-space: pre` leaf. `<br>` is stored as `U+2028`.
+/// `U+2029` is not a CSS line break. One trailing break is dropped: it
+/// ends the last line and does not open another (`a\n`, `a<br>`).
+fn preserved_line_stack_height(lines: &[&str], width: f32, style: &Style) -> f32 {
+    lines
+        .iter()
+        .map(|line| paragraph_height(line, width, style, style, false).0)
+        .sum()
+}
+
+fn pre_forced_lines(content: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = content.split(['\n', '\u{2028}']).collect();
+    if lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        lines.push("");
+    }
+    lines
 }
 
 /// The style a block text leaf's lines are measured with. The legacy text
