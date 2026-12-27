@@ -4930,9 +4930,10 @@ fn ordinary_event_method(node: u32, key: &str) -> Value {
     if let Some(expando) = get_expando(node, key) {
         return expando;
     }
-    if let Some(inherited) = lookup_dom_prototype(&node_event_prototype(node), key, &receiver)
-        && (inherited.is_callable() || key == "dispatchEvent")
-    {
+    // A found inherited value is authoritative even when it is undefined or
+    // not callable. The builtin is used only when the prototype chain has no
+    // such property. lookup_dom_prototype invokes a getter or Proxy trap once.
+    if let Some(inherited) = lookup_dom_prototype(&node_event_prototype(node), key, &receiver) {
         return inherited;
     }
     if key == "dispatchEvent" {
@@ -31595,6 +31596,137 @@ try {
             )],
         );
         assert_eq!(hits.get(), 3);
+    }
+
+    fn warm_builtin_listener(el: &Value) {
+        el.call_method(
+            "addEventListener",
+            vec![Value::string("warm"), func(|_, _| Value::Undefined)],
+        );
+    }
+
+    #[test]
+    fn warmed_event_method_cache_sees_later_prototype_definitions() {
+        setup();
+        let el = create_in_body("div");
+        warm_builtin_listener(&el);
+        let proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&el, &proto);
+        warm_builtin_listener(&el);
+
+        let hits = Rc::new(Cell::new(0));
+        let hits_add = hits.clone();
+        w3cos_core::class::define_field(
+            &proto,
+            "addEventListener",
+            func(move |_, _| {
+                hits_add.set(hits_add.get() + 1);
+                Value::Undefined
+            }),
+        );
+        el.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(hits.get(), 1);
+
+        let assigned = create_in_body("span");
+        warm_builtin_listener(&assigned);
+        let assign_proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&assigned, &assign_proto);
+        warm_builtin_listener(&assigned);
+        let assign_hits = Rc::new(Cell::new(0));
+        let assign_hits2 = assign_hits.clone();
+        let source = Value::object(HashMap::from([(
+            "removeEventListener".to_string(),
+            func(move |_, _| {
+                assign_hits2.set(assign_hits2.get() + 1);
+                Value::Undefined
+            }),
+        )]));
+        w3cos_core::object_value().call_method("assign", vec![assign_proto, source]);
+        assigned.call_method(
+            "removeEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(assign_hits.get(), 1);
+
+        let accessor = create_in_body("div");
+        warm_builtin_listener(&accessor);
+        let accessor_proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&accessor, &accessor_proto);
+        warm_builtin_listener(&accessor);
+        let getter_hits = Rc::new(Cell::new(0));
+        let getter_hits2 = getter_hits.clone();
+        w3cos_core::class::define_field(
+            &accessor_proto,
+            "__w3cos_getter_dispatchEvent",
+            func(move |_, _| {
+                getter_hits2.set(getter_hits2.get() + 1);
+                func(|_, _| Value::Bool(false))
+            }),
+        );
+        assert!(accessor.get_property("dispatchEvent").is_callable());
+        assert_eq!(getter_hits.get(), 1);
+        accessor.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(getter_hits.get(), 2);
+    }
+
+    #[test]
+    fn inherited_non_callable_event_methods_are_returned_as_found() {
+        setup();
+        let el = create_in_body("div");
+        warm_builtin_listener(&el);
+        let proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&el, &proto);
+        warm_builtin_listener(&el);
+        proto.set_property("addEventListener", Value::Number(5.0));
+        assert_eq!(el.get_property("addEventListener"), Value::Number(5.0));
+        proto.set_property("removeEventListener", Value::Number(7.0));
+        assert_eq!(el.get_property("removeEventListener"), Value::Number(7.0));
+        proto.set_property("dispatchEvent", Value::Bool(false));
+        assert_eq!(el.get_property("dispatchEvent"), Value::Bool(false));
+
+        let setter_el = create_in_body("div");
+        warm_builtin_listener(&setter_el);
+        let setter_proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&setter_el, &setter_proto);
+        warm_builtin_listener(&setter_el);
+        w3cos_core::class::define_property(
+            &setter_proto,
+            "addEventListener",
+            &Value::object(HashMap::from([(
+                "set".to_string(),
+                func(|_, _| Value::Undefined),
+            )])),
+        );
+        assert!(setter_el.get_property("addEventListener").is_undefined());
+
+        let traps = Rc::new(Cell::new(0));
+        let traps2 = traps.clone();
+        let handler = ProxyBuilder::new()
+            .get(move |_, key, _| {
+                if key == "addEventListener" {
+                    traps2.set(traps2.get() + 1);
+                }
+                Value::Undefined
+            })
+            .build();
+        let proxy_proto = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(
+            HashMap::new(),
+            handler,
+        ))));
+        let proxied = create_in_body("div");
+        warm_builtin_listener(&proxied);
+        w3cos_core::class::set_prototype_of(&proxied, &proxy_proto);
+        assert!(proxied.get_property("addEventListener").is_undefined());
+        assert_eq!(traps.get(), 1);
     }
 
     #[test]

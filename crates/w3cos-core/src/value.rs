@@ -2560,8 +2560,12 @@ pub fn install_fast_dom_listener(hook: fn(u32, &str, &[Value]) -> bool) {
 }
 
 pub(crate) fn note_event_surface_key(key: &str) {
+    let name = key
+        .strip_prefix("__w3cos_getter_")
+        .or_else(|| key.strip_prefix("__w3cos_setter_"))
+        .unwrap_or(key);
     if matches!(
-        key,
+        name,
         "dispatchEvent" | "addEventListener" | "removeEventListener"
     ) {
         note_event_surface_prototype_change();
@@ -3176,6 +3180,7 @@ impl FunctionData {
     }
 
     pub fn set_property(&self, key: &str, value: Value) {
+        note_event_surface_key(key);
         if self.meta_property(key).is_some() {
             // [[Writable]]: false. Module code is strict, so OrdinarySet's
             // false result throws (ECMA-262 PutValue step 6.d).
@@ -3197,6 +3202,7 @@ impl FunctionData {
     }
 
     pub fn delete_property(&self, key: &str) {
+        note_event_surface_key(key);
         if key == "prototype" {
             self.clear_prototype_pending();
         }

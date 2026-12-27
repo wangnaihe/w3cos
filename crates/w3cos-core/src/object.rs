@@ -865,6 +865,10 @@ impl JsObject {
     }
 
     pub fn set_direct(&mut self, key: &str, value: Value) {
+        // define_field, Object.assign, and JSON revival write here without
+        // going through [[Set]]. An event-method name still has to drop the
+        // builtin lookup cache.
+        crate::value::note_event_surface_key(key);
         if key.starts_with("__w3cos_getter_") {
             self.set_has_getter_properties(true);
         } else if key == crate::bigint::VALUE {
@@ -955,6 +959,7 @@ impl JsObject {
                 return trap(&target, key);
             }
         }
+        crate::value::note_event_surface_key(key);
         let removed = self.properties.remove(key).is_some();
         if removed {
             if let Some(rare) = self.rare.as_mut() {
@@ -1050,6 +1055,7 @@ impl JsObject {
     }
 
     pub(crate) fn define_property_direct(&mut self, key: &str, descriptor: &Value) -> bool {
+        crate::value::note_event_surface_key(key);
         if let Some(desc) = descriptor.as_object() {
             let desc = desc.borrow();
             if let Some(val) = desc.properties.get("value") {
