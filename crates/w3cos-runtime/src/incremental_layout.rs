@@ -1269,6 +1269,7 @@ thread_local! {
 
 /// Test override of `W3COS_SCROLL_KEEP_PAINT_CACHE` (`None`: the env value).
 #[cfg(test)]
+#[cfg(feature = "cpu-render")]
 fn force_scroll_keep_paint_cache(forced: Option<bool>) {
     SCROLL_KEEP_PAINT_CACHE_OVERRIDE.with(|slot| slot.set(forced));
 }
@@ -7511,10 +7512,12 @@ mod paint_layout_tests {
 
     // --- W3COS_SCROLL_KEEP_PAINT_CACHE guards -------------------------------
 
+    #[cfg(feature = "cpu-render")]
     fn paint_cache_present() -> bool {
         PAINT.with(|slot| slot.borrow().is_some())
     }
 
+    #[cfg(feature = "cpu-render")]
     fn count_color(frame: &crate::headless::HeadlessFrame, rgb: [u8; 3]) -> usize {
         frame
             .rgba
@@ -7524,6 +7527,7 @@ mod paint_layout_tests {
     }
 
     /// Rows (top, bottom) containing `rgb`, as contiguous spans.
+    #[cfg(feature = "cpu-render")]
     fn color_row_spans(frame: &crate::headless::HeadlessFrame, rgb: [u8; 3]) -> Vec<(u32, u32)> {
         let mut spans: Vec<(u32, u32)> = Vec::new();
         for y in 0..frame.height {
@@ -7542,6 +7546,7 @@ mod paint_layout_tests {
         spans
     }
 
+    #[cfg(feature = "cpu-render")]
     fn zero_margins() {
         let body = crate::dom::body_id();
         crate::dom::set_style_property(body, "margin", "0");
@@ -7550,6 +7555,7 @@ mod paint_layout_tests {
         }
     }
 
+    #[cfg(feature = "cpu-render")]
     fn styled_scroll_rules(background: &str) {
         crate::stylesheet::clear_rules();
         crate::stylesheet::register_rule(
@@ -7574,6 +7580,7 @@ mod paint_layout_tests {
 
     /// styled-scroll-like page: html/body margin 0 and a definite overflow
     /// scroller, so `definite_layout::try_apply` owns the flush.
+    #[cfg(feature = "cpu-render")]
     fn styled_scroll_page() -> u32 {
         crate::dom::reset_document();
         crate::jsdom::set_viewport(800.0, 600.0);
@@ -7593,11 +7600,13 @@ mod paint_layout_tests {
         scroller
     }
 
+    #[cfg(feature = "cpu-render")]
     fn scroll_and_paint(scroller: u32, top: f32) -> crate::headless::HeadlessFrame {
         crate::dom::set_scroll_offset(scroller, None, Some(top));
         crate::headless::render_document_rgba_cpu(800, 600).expect("CPU frame")
     }
 
+    #[cfg(feature = "cpu-render")]
     #[test]
     fn scroll_keep_paint_cache_keeps_plain_scroll_frames_warm() {
         force_scroll_keep_paint_cache(Some(true));
@@ -7614,6 +7623,7 @@ mod paint_layout_tests {
         crate::stylesheet::clear_rules();
     }
 
+    #[cfg(feature = "cpu-render")]
     #[test]
     fn scroll_keep_paint_cache_drops_paint_after_stylesheet_change() {
         force_scroll_keep_paint_cache(Some(true));
@@ -7641,6 +7651,7 @@ mod paint_layout_tests {
         crate::stylesheet::clear_rules();
     }
 
+    #[cfg(feature = "cpu-render")]
     #[test]
     fn scroll_keep_paint_cache_falls_back_for_scroll_target_group() {
         force_scroll_keep_paint_cache(Some(true));
