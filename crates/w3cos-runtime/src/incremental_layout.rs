@@ -1238,6 +1238,210 @@ fn phase_log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("W3COS_LAYOUT_PHASES").is_some())
 }
 
+/// `W3COS_SCROLL_KEEP_PAINT_CACHE` (default on, `=0`/`false`/`no` off): when
+/// `definite_layout::try_apply` succeeds without changing layout or paint
+/// content, keep the paint tree and retained framebuffer, and refill the
+/// retained layout [`Cache`] from that paint tree (generation / results /
+/// component) so later scroll-only frames skip flush entirely. Scroll
+/// offsets still update at paint time (`PaintReuse::Scroll`); this does
+/// not reuse a stale scroll position.
+fn scroll_keep_paint_cache_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = SCROLL_KEEP_PAINT_CACHE_OVERRIDE.with(Cell::get) {
+        return forced;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        match std::env::var("W3COS_SCROLL_KEEP_PAINT_CACHE")
+            .ok()
+            .as_deref()
+        {
+            Some("0") | Some("false") | Some("FALSE") | Some("no") => false,
+            _ => true,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCROLL_KEEP_PAINT_CACHE_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// Test override of `W3COS_SCROLL_KEEP_PAINT_CACHE` (`None`: the env value).
+#[cfg(test)]
+#[cfg(feature = "cpu-render")]
+fn force_scroll_keep_paint_cache(forced: Option<bool>) {
+    SCROLL_KEEP_PAINT_CACHE_OVERRIDE.with(|slot| slot.set(forced));
+}
+
+/// True when the retained paint tree matches the document's structure,
+/// cascade, stylesheet, and viewport (layout geometry may have been
+/// republished by definite layout without changing those keys).
+///
+/// A stylesheet change bumps only `stylesheet::generation()`: it leaves the
+/// structure and cascade generations alone and does not drop `PAINT`, so the
+/// sheet generation recorded when the paint tree was built or spliced is the
+/// only way to see it here.
+fn paint_cache_matches_document(viewport_w: f32, viewport_h: f32) -> bool {
+    let (structure, cascade) = crate::dom::with_document(|document| {
+        (
+            document.structure_generation(),
+            document.cascade_generation(),
+        )
+    });
+    let sheet_generation = w3cos_dom::stylesheet::generation();
+    PAINT.with(|slot| {
+        slot.borrow().as_ref().is_some_and(|cache| {
+            cache.structure == structure
+                && cache.cascade == cascade
+                && cache.sheet_generation == sheet_generation
+                && cache.viewport_w_bits == viewport_w.to_bits()
+                && cache.viewport_h_bits == viewport_h.to_bits()
+        })
+    })
+}
+
+/// Whether a scroll offset change anywhere in the document can restyle or
+/// rebuild layout: some element has `scroll-marker-group`, some element is
+/// `:target-current`, or some element has `scroll-target-group`. This is the
+/// document-wide form of `Document::scroll_invalidates_layout`, which is
+/// checked on the scrolled node and its ancestors. Such a scroll records
+/// precise dirty nodes without bumping any generation, and `flush` drains
+/// them before the keep decision, so the kept paint tree would otherwise
+/// skip the layout-time `:target-current` refresh.
+///
+/// The tree walk runs only when the keep path is otherwise taken, and its
+/// result is memoized per structure / cascade / stylesheet generation
+/// (scroll offsets change none of them).
+fn document_scroll_invalidates_layout() -> bool {
+    if crate::dom::with_document(|document| document.has_target_current()) {
+        return true;
+    }
+    let key = crate::dom::with_document(|document| {
+        (
+            document.structure_generation(),
+            document.cascade_generation(),
+            w3cos_dom::stylesheet::generation(),
+        )
+    });
+    if let Some((cached_key, value)) = SCROLL_INVALIDATES_LAYOUT_MEMO.with(Cell::get)
+        && cached_key == key
+    {
+        return value;
+    }
+    let value = crate::dom::with_document(|document| {
+        let mut stack = vec![w3cos_dom::NodeId::ROOT];
+        while let Some(id) = stack.pop() {
+            let node = document.get_node(id);
+            if node.node_type == w3cos_dom::node::NodeType::Element {
+                let style = document.computed_style_shared_for(id);
+                if style.scroll_marker_group() != ScrollMarkerGroup::None
+                    || style
+                        .custom_properties()
+                        .as_ref()
+                        .is_some_and(|properties| {
+                            properties
+                                .contains_key(w3cos_dom::css_style::SCROLL_TARGET_GROUP_PROPERTY)
+                        })
+                {
+                    return true;
+                }
+            }
+            let mut child = node.first_child;
+            while let Some(cid) = child {
+                stack.push(cid);
+                child = w3cos_dom::node::sib(document.get_node(cid).next_sibling);
+            }
+        }
+        false
+    });
+    SCROLL_INVALIDATES_LAYOUT_MEMO.with(|memo| memo.set(Some((key, value))));
+    value
+}
+
+/// Install a retained layout [`Cache`] from the kept paint tree so the next
+/// scroll frame sees [`paint_needs_flush`] as false and skips
+/// `definite_layout::try_apply` entirely. Uses the paint component and
+/// layout results (definite rects already published) the way a Taffy
+/// rebuild stores generation / layout_cache / component.
+fn refill_layout_cache_from_paint(viewport_w: f32, viewport_h: f32) -> bool {
+    let (layout_gen, text_gen, cascade, drain_epoch, relational) =
+        crate::dom::with_document(|document| {
+            (
+                document.layout_generation(),
+                document.repaint_text_generation(),
+                document.cascade_generation(),
+                document.precise_drain_epoch(),
+                document.relational_fallback_count(),
+            )
+        });
+    let sheet_generation = w3cos_dom::stylesheet::generation();
+    let snapshot = PAINT.with(|slot| {
+        let slot = slot.borrow();
+        let cache = slot.as_ref()?;
+        // Only a paint tree built under the current stylesheet may seed the
+        // layout cache: the refilled `Cache` records the current generation.
+        if cache.sheet_generation != sheet_generation {
+            return None;
+        }
+        Some((
+            cache.component.clone(),
+            cache.results.clone(),
+            cache.node_ids.clone(),
+        ))
+    });
+    let Some((component, results, node_ids)) = snapshot else {
+        return false;
+    };
+    let (splice_ok, has_positioned) = splice::tree_splice_flags(&component);
+    let splice_owners_ok = splice_ok || splice::tree_splice_flags_with_owners(&component).0;
+    let skip_projections = can_skip_projections(&component);
+    let measure_text = needs_text_metric(&component);
+    let mut engine = LayoutEngine::new();
+    engine.set_skip_projections(skip_projections);
+    engine.set_measure_text(true);
+    CACHE.with(|slot| {
+        *slot.borrow_mut() = Some(Cache {
+            drain_epoch,
+            sheet_generation,
+            relational_fallbacks: relational,
+            splice_ok,
+            splice_owners_ok,
+            has_positioned,
+            legacy_fallback: false,
+            skip_projections,
+            measure_text,
+            node_ids_stale: false,
+            owner_counts: None,
+            paint_results: Some(std::rc::Rc::new(results)),
+            component: RetainedTree::new(component),
+            engine,
+            structure: layout_gen,
+            source_structure: text_gen,
+            cascade,
+            node_ids: node_ids.into(),
+            width_memos: Vec::new(),
+            engine_pending: Vec::new(),
+            viewport_w_bits: viewport_w.to_bits(),
+            viewport_h_bits: viewport_h.to_bits(),
+        });
+    });
+    true
+}
+
+/// Keep the paint tree / retained framebuffer, and refill the layout
+/// [`Cache`] from that paint tree so later scroll-only frames stay warm.
+fn invalidate_keeping_paint_cache(viewport_w: f32, viewport_h: f32) {
+    splice::clear_paint_journal();
+    PAINT_STALE_AFTER_FLUSH.with(|flag| flag.set(false));
+    drop_pending_client_rects();
+    CLIENT_RECTS.with(|rects| rects.borrow_mut().clear());
+    PAINT_REUSE.with(|kind| kind.set(PaintReuse::None));
+    if !refill_layout_cache_from_paint(viewport_w, viewport_h) {
+        CACHE.with(|cache| *cache.borrow_mut() = None);
+    }
+}
+
 pub fn invalidate() {
     CACHE.with(|cache| *cache.borrow_mut() = None);
     splice::clear_paint_journal();
@@ -1334,7 +1538,19 @@ pub fn flush() -> bool {
     if crate::definite_layout::try_apply() {
         let _ = crate::dom::with_document_mut(|document| document.take_precise_dirty());
         crate::dom::clear_document_dirty();
-        invalidate();
+        // Authored definite layout republishes the same border boxes and
+        // normally drops every retained cache. On a scroll-only frame the
+        // paint tree is still valid: keep it under
+        // `W3COS_SCROLL_KEEP_PAINT_CACHE` so paint can reuse via
+        // `PaintReuse::Scroll` instead of lowering the DOM again.
+        if scroll_keep_paint_cache_enabled()
+            && paint_cache_matches_document(viewport_w, viewport_h)
+            && !document_scroll_invalidates_layout()
+        {
+            invalidate_keeping_paint_cache(viewport_w, viewport_h);
+        } else {
+            invalidate();
+        }
         return true;
     }
     let (drain_before, dirty, drain_after) = match taken {
@@ -4087,6 +4303,9 @@ struct PaintCache {
     engine: LayoutEngine,
     structure: u64,
     cascade: u64,
+    /// `stylesheet::generation()` when this paint tree was built, adopted,
+    /// or spliced up to date.
+    sheet_generation: u64,
     viewport_w_bits: u32,
     viewport_h_bits: u32,
     node_ids: Vec<u32>,
@@ -4125,6 +4344,10 @@ pub(crate) enum PaintReuse {
 
 thread_local! {
     static PAINT: RefCell<Option<PaintCache>> = const { RefCell::new(None) };
+    /// (`structure`, `cascade`, stylesheet generation) and whether a scroll
+    /// can invalidate layout, for [`document_scroll_invalidates_layout`].
+    static SCROLL_INVALIDATES_LAYOUT_MEMO: Cell<Option<((u64, u64, u64), bool)>> =
+        const { Cell::new(None) };
     static PAINT_REUSE: Cell<PaintReuse> = const { Cell::new(PaintReuse::None) };
 }
 
@@ -4722,6 +4945,9 @@ where
     cache.engine = engine;
     cache.structure = structure;
     cache.cascade = cascade;
+    // A committed paint splice replays the flush cache, which records the
+    // stylesheet generation it is current for.
+    cache.sheet_generation = w3cos_dom::stylesheet::generation();
     // The paint tree now matches the journal's end, and it is the journal's
     // only reader: drop the replayed entries (`W3COS_PAINT_JOURNAL_TRIM`), so
     // the journal's size caps never force a full paint rebuild.
@@ -4878,6 +5104,7 @@ fn try_adopt_layout_cache(
             engine,
             structure,
             cascade,
+            sheet_generation: sheet_gen,
             viewport_w_bits: vw_bits,
             viewport_h_bits: vh_bits,
             node_ids,
@@ -5018,6 +5245,7 @@ fn rebuild_paint_cache(
         engine,
         structure,
         cascade,
+        sheet_generation: w3cos_dom::stylesheet::generation(),
         viewport_w_bits: viewport_w.to_bits(),
         viewport_h_bits: viewport_h.to_bits(),
         node_ids,
@@ -7280,6 +7508,210 @@ mod paint_layout_tests {
             assert_stored_matches_fresh(tables[0]);
             assert_stored_matches_fresh(tables[1]);
         }
+    }
+
+    // --- W3COS_SCROLL_KEEP_PAINT_CACHE guards -------------------------------
+
+    #[cfg(feature = "cpu-render")]
+    fn paint_cache_present() -> bool {
+        PAINT.with(|slot| slot.borrow().is_some())
+    }
+
+    #[cfg(feature = "cpu-render")]
+    fn count_color(frame: &crate::headless::HeadlessFrame, rgb: [u8; 3]) -> usize {
+        frame
+            .rgba
+            .chunks_exact(4)
+            .filter(|p| p[0] == rgb[0] && p[1] == rgb[1] && p[2] == rgb[2])
+            .count()
+    }
+
+    /// Rows (top, bottom) containing `rgb`, as contiguous spans.
+    #[cfg(feature = "cpu-render")]
+    fn color_row_spans(frame: &crate::headless::HeadlessFrame, rgb: [u8; 3]) -> Vec<(u32, u32)> {
+        let mut spans: Vec<(u32, u32)> = Vec::new();
+        for y in 0..frame.height {
+            let row = (y * frame.width * 4) as usize;
+            let hit = (0..frame.width as usize).any(|x| {
+                let p = &frame.rgba[row + x * 4..row + x * 4 + 3];
+                p == rgb
+            });
+            if hit {
+                match spans.last_mut() {
+                    Some(last) if last.1 + 1 == y => last.1 = y,
+                    _ => spans.push((y, y)),
+                }
+            }
+        }
+        spans
+    }
+
+    #[cfg(feature = "cpu-render")]
+    fn zero_margins() {
+        let body = crate::dom::body_id();
+        crate::dom::set_style_property(body, "margin", "0");
+        if let Some(html) = crate::dom::parent_node(body) {
+            crate::dom::set_style_property(html, "margin", "0");
+        }
+    }
+
+    #[cfg(feature = "cpu-render")]
+    fn styled_scroll_rules(background: &str) {
+        crate::stylesheet::clear_rules();
+        crate::stylesheet::register_rule(
+            "#styled-scroll",
+            &[
+                ("width", "420px"),
+                ("height", "360px"),
+                ("overflow", "auto"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "#styled-scroll div",
+            &[
+                ("height", "24px"),
+                ("font-size", "14px"),
+                ("line-height", "24px"),
+                ("background", background),
+                ("margin", "0 0 2px 0"),
+            ],
+        );
+    }
+
+    /// styled-scroll-like page: html/body margin 0 and a definite overflow
+    /// scroller, so `definite_layout::try_apply` owns the flush.
+    #[cfg(feature = "cpu-render")]
+    fn styled_scroll_page() -> u32 {
+        crate::dom::reset_document();
+        crate::jsdom::set_viewport(800.0, 600.0);
+        zero_margins();
+        styled_scroll_rules("#eef3ff");
+        let scroller = crate::dom::create_element("div");
+        crate::dom::set_attribute(scroller, "id", "styled-scroll");
+        crate::dom::append_child(crate::dom::body_id(), scroller);
+        for i in 0..300 {
+            let row = crate::dom::create_element("div");
+            crate::dom::append_child(
+                row,
+                crate::dom::create_text_node(&format!("styled {}", i % 50)),
+            );
+            crate::dom::append_child(scroller, row);
+        }
+        scroller
+    }
+
+    #[cfg(feature = "cpu-render")]
+    fn scroll_and_paint(scroller: u32, top: f32) -> crate::headless::HeadlessFrame {
+        crate::dom::set_scroll_offset(scroller, None, Some(top));
+        crate::headless::render_document_rgba_cpu(800, 600).expect("CPU frame")
+    }
+
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn scroll_keep_paint_cache_keeps_plain_scroll_frames_warm() {
+        force_scroll_keep_paint_cache(Some(true));
+        let scroller = styled_scroll_page();
+        let _ = crate::headless::render_document_rgba_cpu(800, 600).expect("first frame");
+        let _ = scroll_and_paint(scroller, 200.0);
+        assert!(paint_cache_present());
+        assert!(flush());
+        // The keep path refills CACHE and leaves PAINT in place.
+        let _ = scroll_and_paint(scroller, 400.0);
+        assert!(paint_cache_present());
+        assert!(!document_scroll_invalidates_layout());
+        force_scroll_keep_paint_cache(None);
+        crate::stylesheet::clear_rules();
+    }
+
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn scroll_keep_paint_cache_drops_paint_after_stylesheet_change() {
+        force_scroll_keep_paint_cache(Some(true));
+        let scroller = styled_scroll_page();
+        let first = crate::headless::render_document_rgba_cpu(800, 600).expect("first frame");
+        assert!(count_color(&first, [0xee, 0xf3, 0xff]) > 1000);
+        let _ = scroll_and_paint(scroller, 200.0);
+        let before = scroll_and_paint(scroller, 400.0);
+        assert!(count_color(&before, [0xee, 0xf3, 0xff]) > 1000);
+
+        // A stylesheet change with no DOM mutation: structure and cascade
+        // generations stay put, only `stylesheet::generation()` moves.
+        styled_scroll_rules("#ff3020");
+        let after = crate::headless::render_document_rgba_cpu(800, 600).expect("frame after sheet");
+        assert_eq!(
+            count_color(&after, [0xee, 0xf3, 0xff]),
+            0,
+            "stale paint tree kept after a stylesheet change"
+        );
+        assert!(count_color(&after, [0xff, 0x30, 0x20]) > 1000);
+        let scrolled = scroll_and_paint(scroller, 600.0);
+        assert_eq!(count_color(&scrolled, [0xee, 0xf3, 0xff]), 0);
+        assert!(count_color(&scrolled, [0xff, 0x30, 0x20]) > 1000);
+        force_scroll_keep_paint_cache(None);
+        crate::stylesheet::clear_rules();
+    }
+
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn scroll_keep_paint_cache_falls_back_for_scroll_target_group() {
+        force_scroll_keep_paint_cache(Some(true));
+        crate::dom::reset_document();
+        crate::stylesheet::clear_rules();
+        crate::jsdom::set_viewport(800.0, 600.0);
+        zero_margins();
+        crate::stylesheet::register_rule(".group", &[("scroll-target-group", "auto")]);
+        crate::stylesheet::register_rule(
+            ".scroller",
+            &[
+                ("overflow", "auto"),
+                ("height", "130px"),
+                ("width", "300px"),
+            ],
+        );
+        crate::stylesheet::register_rule(
+            "a",
+            &[
+                ("display", "block"),
+                ("height", "20px"),
+                ("background", "#dddddd"),
+                ("color", "#000000"),
+            ],
+        );
+        crate::stylesheet::register_rule("a:target-current", &[("background", "#00c000")]);
+        crate::stylesheet::register_rule(".scroller div", &[("height", "100px")]);
+        let group = crate::dom::create_element("div");
+        crate::dom::set_class_name(group, "group");
+        crate::dom::append_child(crate::dom::body_id(), group);
+        let scroller = crate::dom::create_element("div");
+        crate::dom::set_class_name(scroller, "scroller");
+        crate::dom::append_child(crate::dom::body_id(), scroller);
+        for i in 1..=6 {
+            let link = crate::dom::create_element("a");
+            crate::dom::set_attribute(link, "href", &format!("#target{i}"));
+            crate::dom::append_child(link, crate::dom::create_text_node(&format!("link {i}")));
+            crate::dom::append_child(group, link);
+            let target = crate::dom::create_element("div");
+            crate::dom::set_attribute(target, "id", &format!("target{i}"));
+            crate::dom::append_child(target, crate::dom::create_text_node(&format!("target {i}")));
+            crate::dom::append_child(scroller, target);
+        }
+        let first = crate::headless::render_document_rgba_cpu(800, 600).expect("first frame");
+        assert!(document_scroll_invalidates_layout());
+        let mut spans = vec![color_row_spans(&first, [0x00, 0xc0, 0x00])];
+        for top in [110.0, 220.0, 330.0, 440.0] {
+            let frame = scroll_and_paint(scroller, top);
+            spans.push(color_row_spans(&frame, [0x00, 0xc0, 0x00]));
+        }
+        force_scroll_keep_paint_cache(None);
+        crate::stylesheet::clear_rules();
+        assert_eq!(spans[0], vec![(0, 19)], "initial :target-current");
+        for pair in spans.windows(2) {
+            assert_ne!(
+                pair[0], pair[1],
+                ":target-current highlight did not follow the scroll: {spans:?}"
+            );
+        }
+        assert_eq!(spans[4], vec![(100, 119)], "{spans:?}");
     }
 }
 
