@@ -590,6 +590,12 @@ pub fn get_own_property_descriptor(obj: &Value, key: &str) -> Value {
 /// `Object.defineProperty(obj, key, descriptor)`: define `key` from a
 /// `{value}`/`{get}`/`{set}` descriptor (best-effort), returning `obj`.
 pub fn define_property(obj: &Value, key: &str, descriptor: &Value) -> Value {
+    if matches!(
+        key,
+        "dispatchEvent" | "addEventListener" | "removeEventListener"
+    ) {
+        crate::value::note_event_surface_key(key);
+    }
     crate::intrinsics::bump_dom_shape();
     if let Some(object) = obj.as_object() {
         let proxy_define = {

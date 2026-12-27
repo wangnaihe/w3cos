@@ -888,6 +888,17 @@ impl JsObject {
         if !self.properties.is_empty() || self.proxy_handler().is_some() {
             return false;
         }
+        self.replace_properties_from(template)
+    }
+
+    /// Reset an ordinary object to a template's own properties. Used when a
+    /// pooled MouseEvent / PointerEvent is reconstructed: the previous
+    /// instance's dictionary members are discarded and the boilerplate is
+    /// cloned again. Proxies stay on the ordinary path.
+    pub fn replace_properties_from(&mut self, template: &JsObject) -> bool {
+        if self.proxy_handler().is_some() || template.proxy_handler().is_some() {
+            return false;
+        }
         self.properties = template.properties.clone();
         if template.has_getter_properties() {
             self.set_has_getter_properties(true);

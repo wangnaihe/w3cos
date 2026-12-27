@@ -2527,6 +2527,16 @@ impl Extend<(u32, AotCapture)> for AotCaptureMap {
 
 static FAST_DOM_DISPATCH: OnceLock<fn(u32, &Value) -> Option<bool>> = OnceLock::new();
 
+/// Runtime hook for `node.addEventListener` / `removeEventListener` on a DOM
+/// immediate. `false` keeps the ordinary property lookup.
+static FAST_DOM_LISTENER: OnceLock<fn(u32, &str, &[Value]) -> bool> = OnceLock::new();
+
+/// Set when script writes `dispatchEvent`, `addEventListener`, or
+/// `removeEventListener` on any object, including a DOM prototype. Fast
+/// method calls then fall back so the override is observed.
+static EVENT_SURFACE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// `None` asks for `length`. `Some(index)` is a canonical numeric index.
 static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>> = OnceLock::new();
 
@@ -2536,6 +2546,32 @@ static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>>
 /// The first registration wins.
 pub fn install_fast_dom_dispatch(hook: fn(u32, &Value) -> Option<bool>) {
     let _ = FAST_DOM_DISPATCH.set(hook);
+}
+
+/// Runtime hook for builtin `addEventListener` / `removeEventListener`.
+///
+/// The first registration wins. Returning `false` keeps ordinary lookup.
+pub fn install_fast_dom_listener(hook: fn(u32, &str, &[Value]) -> bool) {
+    let _ = FAST_DOM_LISTENER.set(hook);
+}
+
+pub(crate) fn note_event_surface_key(key: &str) {
+    if matches!(
+        key,
+        "dispatchEvent" | "addEventListener" | "removeEventListener"
+    ) {
+        EVENT_SURFACE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// True after any write or delete of a builtin event method.
+pub fn event_surface_dirty() -> bool {
+    EVENT_SURFACE_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tests and realm reset restore the builtin event surface.
+pub fn clear_event_surface_dirty() {
+    EVENT_SURFACE_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Runtime hook for `childNodes.length` and `childNodes[n]`.
@@ -2604,10 +2640,25 @@ fn fast_dom_dispatch(receiver: &Value, key: &str, event: Option<&Value>) -> Opti
     if key != "dispatchEvent" {
         return None;
     }
+    if event_surface_dirty() {
+        return None;
+    }
     let node = receiver.live_dom_node()?;
     let event = event?;
     let hook = FAST_DOM_DISPATCH.get()?;
     hook(node, event).map(Value::Bool)
+}
+
+fn fast_dom_listener(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if key != "addEventListener" && key != "removeEventListener" {
+        return None;
+    }
+    if event_surface_dirty() {
+        return None;
+    }
+    let node = receiver.live_dom_node()?;
+    let hook = FAST_DOM_LISTENER.get()?;
+    hook(node, key, args).then_some(Value::Undefined)
 }
 
 /// Native AOT factory entrypoint. Captures are borrowed so a call does not
@@ -3833,6 +3884,7 @@ impl Value {
     /// function is reachable through the prototype chain, the setter is
     /// invoked with the object as receiver instead of storing directly.
     pub fn try_set_property(&self, key: &str, value: Value) -> bool {
+        note_event_surface_key(key);
         if dom_shape_method_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
@@ -3956,6 +4008,7 @@ impl Value {
 
     /// Delete an own property and return the JavaScript-style success value.
     pub fn delete_property(&self, key: &str) -> Value {
+        note_event_surface_key(key);
         if dom_shape_method_key(key) || dom_shape_data_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
@@ -4271,6 +4324,9 @@ impl Value {
     /// Invoke a property as a method while preserving the JavaScript receiver.
     pub fn call_method(&self, key: &str, args: Vec<Value>) -> Value {
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_listener(self, key, &args) {
             return value;
         }
         if key == "__w3cos_symbol_iterator" {
@@ -4850,6 +4906,9 @@ impl Value {
             return string_char_code_at(&string, args.first());
         }
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_listener(self, key, args) {
             return value;
         }
         if matches!(

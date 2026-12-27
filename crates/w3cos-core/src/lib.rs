@@ -39,7 +39,8 @@ pub use reactive::{Computed, Effect, Signal, batch, watch};
 pub use value::{
     AotCapture, AotCaptureMap, AotFactory, ArrayStorage, Completion, FunctionData, Immediate,
     JsArrayRef, JsFunction, JsObjectRef, PanicValue, Value, WeakJsObject, catch_js,
-    catch_js_result, fast_collection_get, install_fast_collection_get, install_fast_dom_dispatch,
+    catch_js_result, clear_event_surface_dirty, event_surface_dirty, fast_collection_get,
+    install_fast_collection_get, install_fast_dom_dispatch, install_fast_dom_listener,
     install_length_write_hook, js_string_from_utf16_units, js_string_utf16_units, throw_value,
     type_of, unwrap_or_throw,
 };
