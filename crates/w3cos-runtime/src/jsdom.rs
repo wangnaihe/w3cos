@@ -553,16 +553,6 @@ thread_local! {
     /// facade captures this value so an externally retained facade cannot
     /// address a recycled node id after navigation.
     static BRIDGE_REALM_GENERATION: Cell<u32> = const { Cell::new(1) };
-    /// node id → memoized element Value (identity: `a === b` via Rc::ptr_eq).
-    static ELEMENT_VALUES: RefCell<w3cos_std::fxhash::FxHashMap<u32, ElementMemo>> =
-        RefCell::new(Default::default());
-    /// (node, key) → JS expando properties assigned through the set trap
-    /// (plus bridge-cached "style"/"classList"/"__ctx2d" values).
-    /// Fx-hashed: probed per node by removal lifecycle walks.
-    static ELEMENT_PROPS: RefCell<w3cos_std::fxhash::FxHashMap<(u32, String), Value>> =
-        RefCell::new(Default::default());
-    static KNOWN_EXPANDS: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), Value>> =
-        RefCell::new(Default::default());
     // Navigation-owned origin decision, never a writable JS document URL.
     static OBJECT_DOCUMENT_READABLE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
     /// Processing-instruction attributes are projected from `data`, but values
@@ -709,6 +699,25 @@ thread_local! {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64() * 1000.0;
+}
+
+type NodeExpandoMap = w3cos_std::fxhash::FxHashMap<String, Value>;
+
+thread_local! {
+    /// node id → memoized element Value (identity: `a === b` via Rc::ptr_eq).
+    static ELEMENT_VALUES: RefCell<w3cos_std::fxhash::FxHashMap<u32, ElementMemo>> =
+        RefCell::new(Default::default());
+    /// node → (key → JS expando). Nested so a property get can probe with
+    /// the borrowed `&str` instead of allocating `key.to_string()` on every
+    /// DOM lookup, including the namespace/localName checks that choose a
+    /// prototype.
+    static ELEMENT_PROPS: RefCell<w3cos_std::fxhash::FxHashMap<u32, NodeExpandoMap>> =
+        RefCell::new(Default::default());
+    static KNOWN_EXPANDS: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), Value>> =
+        RefCell::new(Default::default());
+    /// True after any node stores `namespaceURI` or `localName`. HTML-only
+    /// documents skip those probes when choosing a cached prototype.
+    static CUSTOM_DOM_NAME: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -1095,11 +1104,20 @@ fn is_default_document(value: &Value) -> bool {
     })
 }
 
+fn element_prop_count() -> usize {
+    ELEMENT_PROPS.with(|props| props.borrow().values().map(|entries| entries.len()).sum())
+}
+
 fn get_expando(node: u32, key: &str) -> Option<Value> {
     if let Some(id) = known_expando(key) {
         return KNOWN_EXPANDS.with(|props| props.borrow().get(&(node, id)).cloned());
     }
-    ELEMENT_PROPS.with(|p| p.borrow().get(&(node, key.to_string())).cloned())
+    ELEMENT_PROPS.with(|props| {
+        props
+            .borrow()
+            .get(&node)
+            .and_then(|entries| entries.get(key).cloned())
+    })
 }
 
 fn set_expando(node: u32, key: &str, value: Value) {
@@ -1115,11 +1133,20 @@ fn set_expando(node: u32, key: &str, value: Value) {
     ) {
         LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(true));
     }
+    if matches!(key, "namespaceURI" | "localName") {
+        CUSTOM_DOM_NAME.with(|flag| flag.set(true));
+    }
     if let Some(id) = known_expando(key) {
         KNOWN_EXPANDS.with(|props| props.borrow_mut().insert((node, id), value));
         return;
     }
-    ELEMENT_PROPS.with(|p| p.borrow_mut().insert((node, key.to_string()), value));
+    ELEMENT_PROPS.with(|props| {
+        props
+            .borrow_mut()
+            .entry(node)
+            .or_default()
+            .insert(key.to_string(), value);
+    });
 }
 
 fn shadow_host_for_root(root: u32) -> Option<u32> {
@@ -1457,7 +1484,9 @@ fn cached_node_prototype(node: u32) -> Value {
     }
     // Namespaces/local names choose a different prototype even for identical
     // tag bytes. Keep those nodes on the ordinary selection path.
-    if get_expando(node, "namespaceURI").is_some() || get_expando(node, "localName").is_some() {
+    if CUSTOM_DOM_NAME.with(Cell::get)
+        && (get_expando(node, "namespaceURI").is_some() || get_expando(node, "localName").is_some())
+    {
         return element_prototype(node);
     }
     let generation = realm_generation();
@@ -3904,7 +3933,9 @@ fn release_element_wrapper(node: u32) {
 }
 
 fn purge_detached_node_js(node: u32) {
-    ELEMENT_PROPS.with(|props| props.borrow_mut().retain(|(id, _), _| *id != node));
+    ELEMENT_PROPS.with(|props| {
+        props.borrow_mut().remove(&node);
+    });
     KNOWN_EXPANDS.with(|props| props.borrow_mut().retain(|(id, _), _| *id != node));
     STYLE_CACHE.with(|cache| cache.borrow_mut().retain_other_nodes(node));
     LISTENERS.with(|listeners| {
@@ -4597,7 +4628,8 @@ thread_local! {
     /// Builtin tree methods keyed by node, filled only after own properties,
     /// expandos, and the prototype chain have already missed. A later
     /// prototype override is observed on the next get and wins over this cache.
-    static TREE_METHOD_CACHE: RefCell<HashMap<(u32, u8), Value>> = RefCell::new(HashMap::new());
+    static TREE_METHOD_CACHE: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), Value>> =
+        RefCell::new(Default::default());
 }
 
 fn tree_method_slot(key: &str) -> Option<u8> {
@@ -4803,13 +4835,11 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             {
                 return element_dispatch_method(node);
             }
-            if dom::tag_name(node) == "object" {
+            if (key == "contentDocument" || key == "contentWindow") && dom::tag_is(node, "object") {
                 if key == "contentDocument" {
                     return object_content_document(node);
                 }
-                if key == "contentWindow" {
-                    return Value::Undefined;
-                }
+                return Value::Undefined;
             }
             // Authored own descriptors win over bridge caches and prototype
             // properties. An undefined accessor/data result is authoritative.
@@ -5153,19 +5183,17 @@ fn subtree_has_authored_lifecycle_state(root: u32) -> bool {
     let inspect_expandos = LIFECYCLE_EXPANDO_AUTHORED.with(Cell::get);
     let generation = realm_generation();
     let epoch = w3cos_core::intrinsics::dom_shape_epoch();
-    // Reuse the probe keys instead of allocating two Strings per node.
-    let mut upgraded = (0u32, "__w3cos_custom_element_upgraded".to_string());
-    let mut disconnected = (0u32, "disconnectedCallback".to_string());
     walk_subtree(root, &mut |node| {
         if found {
             return;
         }
-        upgraded.0 = node;
-        disconnected.0 = node;
         let direct = inspect_expandos
             && ELEMENT_PROPS.with(|props| {
                 let props = props.borrow();
-                props.contains_key(&upgraded) || props.contains_key(&disconnected)
+                props.get(&node).is_some_and(|entries| {
+                    entries.contains_key("__w3cos_custom_element_upgraded")
+                        || entries.contains_key("disconnectedCallback")
+                })
             });
         if direct {
             found = true;
@@ -23024,7 +23052,7 @@ pub(crate) fn dump_js_dom_memory(phase: &str) {
         return;
     }
     let wrappers = ELEMENT_VALUES.with(|map| map.borrow().len());
-    let props = ELEMENT_PROPS.with(|map| map.borrow().len());
+    let props = element_prop_count();
     let expands = KNOWN_EXPANDS.with(|map| map.borrow().len());
     let style_objects = STYLE_OBJECT_NODES.with(|map| map.borrow().len());
     eprintln!(
@@ -23241,6 +23269,7 @@ pub fn reset_bridge() {
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
+    CUSTOM_DOM_NAME.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
     LIFECYCLE_PROTOTYPE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -23825,6 +23854,33 @@ mod tests {
             let element = document_value().call_method("createElement", vec![Value::string(tag)]);
             assert!(element.get_property("realmProbe").is_undefined());
         }
+    }
+
+    #[test]
+    fn expando_roundtrip_and_namespaced_prototype_stay_observable() {
+        setup();
+        let html = document_value().call_method("createElement", vec![Value::string("span")]);
+        html.set_property("expandoProbe", Value::Number(4.0));
+        assert_eq!(html.get_property("expandoProbe"), Value::Number(4.0));
+        assert_eq!(html.get_property("tagName").to_js_string(), "SPAN");
+
+        let svg = document_value().call_method(
+            "createElementNS",
+            vec![
+                Value::string("http://www.w3.org/2000/svg"),
+                Value::string("svg"),
+            ],
+        );
+        assert_eq!(
+            svg.get_property("namespaceURI").to_js_string(),
+            "http://www.w3.org/2000/svg"
+        );
+        // A later HTML element must still see HTMLElement, not the SVG
+        // prototype selected for the namespaced node.
+        let later = document_value().call_method("createElement", vec![Value::string("span")]);
+        assert_eq!(later.get_property("tagName").to_js_string(), "SPAN");
+        later.set_property("expandoProbe", Value::string("html"));
+        assert_eq!(later.get_property("expandoProbe").to_js_string(), "html");
     }
 
     #[test]
@@ -35290,6 +35346,61 @@ try {
             hits.get()
         );
         assert_eq!(hits.get(), 400);
+    }
+
+    /// Release microbench for the DOM property-get hotspot.
+    /// Ignored in ordinary `cargo test`; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_dom_property_get_hot_path() {
+        setup();
+        let doc = document_value();
+        let body = doc.get_property("body");
+        let tags = ["div", "span", "button", "input", "a"];
+        let mut nodes = Vec::with_capacity(256);
+        for index in 0..256 {
+            let element = doc.call_method(
+                "createElement",
+                vec![Value::string(tags[index % tags.len()])],
+            );
+            body.call_method("appendChild", vec![element.clone()]);
+            nodes.push(element);
+        }
+        let keys = [
+            "nodeType",
+            "tagName",
+            "className",
+            "parentNode",
+            "id",
+            "textContent",
+            "childNodes",
+            "firstChild",
+            "style",
+            "appendChild",
+        ];
+        let mut checksum = 0u64;
+        for element in &nodes {
+            for key in keys {
+                checksum = checksum.wrapping_add(element.get_property(key).identity_hash());
+            }
+        }
+        const ROUNDS: usize = 400;
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            for element in &nodes {
+                for key in keys {
+                    checksum = checksum.wrapping_add(element.get_property(key).identity_hash());
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        let gets = (ROUNDS * nodes.len() * keys.len()) as f64;
+        let ns = elapsed.as_nanos() as f64 / gets;
+        eprintln!(
+            "bench_dom_property_get_hot_path gets={gets:.0} elapsed_ms={:.2} ns_per_get={ns:.1} checksum={checksum}",
+            elapsed.as_secs_f64() * 1e3
+        );
+        std::hint::black_box(checksum);
     }
 }
 
