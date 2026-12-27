@@ -1477,6 +1477,14 @@ mod tests {
             .append_fixed_text_block(root.id, "div", 4, "m 1", "height", "18px")
             .expect("repeated block");
         assert_eq!(doc.children_ids(root.id).len(), 2);
+        assert_eq!(
+            doc.child_ids(root.id).collect::<Vec<_>>(),
+            doc.children_ids(root.id)
+        );
+        assert_eq!(
+            doc.child_ids(root.id).rev().collect::<Vec<_>>(),
+            vec![second, first]
+        );
         assert_eq!(doc.descendant_text_content(first), "m 1");
         assert_eq!(doc.get_style(first).get_property("height"), "18px");
         assert_eq!(doc.get_style(second).get_property("height"), "18px");

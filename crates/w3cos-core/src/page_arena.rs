@@ -215,6 +215,9 @@ struct PageArena {
     hash_mask: usize,
     hash_len: usize,
     allocated: usize,
+    /// One intern handle per ASCII byte. `charAt` and single-character
+    /// concatenation hit this instead of hashing the intern table.
+    ascii_one: [Option<PageString>; 128],
     objects: SizeClassSlab<RefCell<crate::JsObject>>,
     arrays: SizeClassSlab<RefCell<crate::value::ArrayStorage>>,
     functions: SizeClassSlab<crate::value::FunctionData>,
@@ -231,6 +234,7 @@ impl PageArena {
             hash_mask: 0,
             hash_len: 0,
             allocated: 0,
+            ascii_one: [None; 128],
             objects: SizeClassSlab::new(),
             arrays: SizeClassSlab::new(),
             functions: SizeClassSlab::new(),
@@ -245,8 +249,23 @@ impl PageArena {
     }
 
     fn intern(&mut self, s: &str) -> PageString {
+        if s.len() == 1 {
+            let byte = s.as_bytes()[0];
+            if byte < 128
+                && let Some(existing) = self.ascii_one[byte as usize]
+                && existing.epoch == self.epoch
+            {
+                return existing;
+            }
+        }
         let hash = hash_str(s);
         if let Some(existing) = self.hash_find(hash, s) {
+            if s.len() == 1 {
+                let byte = s.as_bytes()[0];
+                if byte < 128 {
+                    self.ascii_one[byte as usize] = Some(existing);
+                }
+            }
             return existing;
         }
         if self.hash_slots.is_empty() || (self.hash_len + 1) * 10 >= self.hash_slots.len() * 8 {
@@ -262,6 +281,35 @@ impl PageArena {
         }
         self.slots.push(slot);
         self.hash_insert(hash, handle);
+        let interned = PageString {
+            handle,
+            epoch: self.epoch,
+            ptr,
+            len,
+            _thread: PhantomData,
+        };
+        if s.len() == 1 {
+            let byte = s.as_bytes()[0];
+            if byte < 128 {
+                self.ascii_one[byte as usize] = Some(interned);
+            }
+        }
+        interned
+    }
+
+    /// Fresh page-local sequential string. Concatenation results use this
+    /// instead of the intern table: `s = s + ch` would otherwise hash and
+    /// retain every intermediate prefix until reset.
+    fn alloc_seq(&mut self, s: &str) -> PageString {
+        let (slot, ptr) = self.alloc_bytes(s.as_bytes());
+        let handle = self.slots.len() as u32;
+        let len = s.len() as u32;
+        if self.slots.len() == self.slots.capacity() {
+            let cap = self.slots.capacity();
+            let extra = if cap < 64 { 64 } else { cap >> 1 };
+            self.slots.reserve_exact(extra);
+        }
+        self.slots.push(slot);
         PageString {
             handle,
             epoch: self.epoch,
@@ -389,6 +437,7 @@ impl PageArena {
         self.hash_mask = 0;
         self.hash_len = 0;
         self.allocated = 0;
+        self.ascii_one = [None; 128];
         self.objects.clear();
         self.arrays.clear();
         self.functions.clear();
@@ -509,6 +558,15 @@ pub(crate) fn intern(s: &str) -> PageString {
         let interned = arena.borrow_mut().intern(s);
         sync_epoch(interned.epoch);
         interned
+    })
+}
+
+/// Page-local sequential string that is not entered in the intern table.
+pub(crate) fn alloc_seq(s: &str) -> PageString {
+    ARENA.with(|arena| {
+        let allocated = arena.borrow_mut().alloc_seq(s);
+        sync_epoch(allocated.epoch);
+        allocated
     })
 }
 
@@ -698,12 +756,34 @@ mod tests {
         intern("page-arena-other-key");
         assert_eq!(live_handles(), 2);
 
+        let first_a = intern("a");
+        let second_a = intern("a");
+        assert_eq!(first_a.handle, second_a.handle);
+        assert_eq!(first_a.as_str(), "a");
+        intern("b");
+        assert_eq!(intern("a").handle, first_a.handle);
+
         reset();
         assert_empty_page();
 
         let again = intern("page-arena-unique-key");
         assert_eq!(again.as_str(), "page-arena-unique-key");
         assert_ne!(again.epoch, a.epoch);
+
+        let reset_a = intern("a");
+        assert_eq!(reset_a.as_str(), "a");
+        assert_ne!(reset_a.epoch, first_a.epoch);
+        assert_eq!(intern("a").handle, reset_a.handle);
+        intern("é");
+        assert_eq!(intern("é").as_str(), "é");
+
+        let seq = alloc_seq("ab");
+        assert_eq!(seq.as_str(), "ab");
+        let interned = intern("ab");
+        assert_eq!(interned.as_str(), "ab");
+        assert_ne!(seq.handle, interned.handle);
+        reset();
+        assert_empty_page();
     }
 
     #[test]
