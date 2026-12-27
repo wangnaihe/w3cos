@@ -1617,10 +1617,10 @@ fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Va
         return None;
     }
     let node = node_id_of(receiver)?;
-    // Silent lookup walks the receiver's actual wrapper prototype and never
-    // invokes getters or Proxy traps. Accessors, proxies, and authored data
-    // all fall back to ordinary method lookup.
-    if !matches!(silent_lookup(receiver, key), SilentLookup::Missing) {
+    // Walk the receiver's actual wrapper prototype without invoking getters
+    // or Proxy traps. Accessors, proxies, and authored data fall back to
+    // ordinary method lookup.
+    if dom_method_shadowed(node, receiver, key) {
         return None;
     }
     Some(match key {
@@ -1628,6 +1628,128 @@ fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Va
         "removeChild" => remove_child_on(node, args),
         _ => matches_on(node, args),
     })
+}
+
+fn dom_method_shadowed(node: u32, receiver: &Value, key: &str) -> bool {
+    if get_expando(node, key).is_some() {
+        return true;
+    }
+    let mut getter_buf = [0u8; 96];
+    let mut setter_buf = [0u8; 96];
+    let getter = dom_accessor_key(&mut getter_buf, "__w3cos_getter_", key);
+    let setter = dom_accessor_key(&mut setter_buf, "__w3cos_setter_", key);
+    if get_expando(node, &getter).is_some() || get_expando(node, &setter).is_some() {
+        return true;
+    }
+    let prototype = if let Some(wrapper) = memoized_element(node) {
+        let Some(object) = wrapper.object_ref_raw() else {
+            return true;
+        };
+        let object = object.borrow();
+        if object.own_getter(key).is_some()
+            || object.own_setter(key).is_some()
+            || object
+                .own_data(key)
+                .is_some_and(|data| !data.is_undefined())
+        {
+            return true;
+        }
+        match object.untrapped_prototype() {
+            Some(prototype) => prototype,
+            None => return true,
+        }
+    } else if let Some(object) = receiver.object_ref_raw() {
+        let object = object.borrow();
+        if object.has_get_trap()
+            || object.own_getter(key).is_some()
+            || object.own_setter(key).is_some()
+            || object
+                .own_data(key)
+                .is_some_and(|data| !data.is_undefined())
+        {
+            return true;
+        }
+        match object.untrapped_prototype() {
+            Some(prototype) => prototype,
+            None => return true,
+        }
+    } else {
+        cached_node_prototype(node)
+    };
+
+    let slot = match key {
+        "appendChild" => "appendChild",
+        "removeChild" => "removeChild",
+        "matches" => "matches",
+        _ => "webkitMatchesSelector",
+    };
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    let proto_bits = prototype.object_identity_bits().unwrap_or(0);
+    thread_local! {
+        static CACHE: RefCell<(u32, u64, w3cos_std::fxhash::FxHashMap<(u64, &'static str), bool>)> =
+            RefCell::new((0, 0, w3cos_std::fxhash::FxHashMap::default()));
+    }
+    if proto_bits != 0
+        && let Some(shadowed) = CACHE.with(|cache| {
+            let cache = cache.borrow();
+            (cache.0 == generation && cache.1 == epoch)
+                .then(|| cache.2.get(&(proto_bits, slot)).copied())
+                .flatten()
+        })
+    {
+        return shadowed;
+    }
+    let shadowed = prototype_chain_shadows_method(&prototype, key);
+    if proto_bits != 0 && !shadowed {
+        // Cache only the clean proof. A shadowed chain still falls back, and
+        // accessors/proxies must be rechecked without being treated as a
+        // stable negative result across identity reuse.
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 != generation || cache.1 != epoch {
+                cache.2.clear();
+                cache.0 = generation;
+                cache.1 = epoch;
+            }
+            cache.2.insert((proto_bits, slot), false);
+        });
+    }
+    shadowed
+}
+
+fn prototype_chain_shadows_method(prototype: &Value, key: &str) -> bool {
+    let mut current = prototype.clone();
+    let mut depth = 0u32;
+    while let Some(object) = current.object_ref_raw() {
+        depth += 1;
+        if depth > 64 {
+            return true;
+        }
+        let next = {
+            let object = object.borrow();
+            if object.has_get_trap()
+                || object.own_getter(key).is_some()
+                || object.own_setter(key).is_some()
+            {
+                return true;
+            }
+            if let Some(data) = object.own_data(key)
+                && !data.is_undefined()
+            {
+                return true;
+            }
+            match object.untrapped_prototype() {
+                Some(prototype) => prototype,
+                None => return true,
+            }
+        };
+        if next.is_nullish() {
+            return false;
+        }
+        current = next;
+    }
+    false
 }
 
 fn append_child_on(node: u32, args: &[Value]) -> Value {
