@@ -10026,6 +10026,32 @@ fn block_in_inline_fragment_bounds(
     bounds
 }
 
+/// CSSOM `getBoundingClientRect` for a block-level principal box is the
+/// layout border box. Publishing every fragment in the document is only
+/// required for `display: inline` / `contents` unions (and for
+/// `getClientRects`). Floats and absolute/fixed boxes are blockified, so
+/// they keep the principal box as well.
+fn cssom_bounds_are_layout_border_box(node: u32) -> bool {
+    if dom::node_type(node) != 1 {
+        return false;
+    }
+    let (display, float, position) = dom::with_document(|document| {
+        let style = document.computed_style_shared_for(NodeId::from_u32(node));
+        (style.display, style.float, style.position)
+    });
+    if matches!(
+        position,
+        w3cos_std::style::Position::Absolute | w3cos_std::style::Position::Fixed
+    ) || float != w3cos_std::style::Float::None
+    {
+        return true;
+    }
+    !matches!(
+        display,
+        w3cos_std::style::Display::Inline | w3cos_std::style::Display::Contents
+    )
+}
+
 fn published_fragment_bounds(node: u32) -> Option<w3cos_dom::DOMRect> {
     let rects = crate::incremental_layout::client_rects(node)?;
     let mut bounds: Option<w3cos_dom::DOMRect> = None;
@@ -10083,6 +10109,11 @@ fn cssom_viewport_rect(node: u32, mut rect: w3cos_dom::DOMRect) -> w3cos_dom::DO
 fn forced_bounding_rect(node: u32) -> w3cos_dom::DOMRect {
     let live = dom::bounding_rect(node);
     if !dom::is_document_dirty() {
+        if cssom_bounds_are_layout_border_box(node)
+            && (live.width != 0.0 || live.height != 0.0 || live.x != 0.0 || live.y != 0.0)
+        {
+            return apply_css_motion_to_rect(node, live);
+        }
         if let Some(rect) = published_fragment_bounds(node) {
             return apply_css_motion_to_rect(node, rect);
         }
@@ -10110,6 +10141,11 @@ fn forced_bounding_rect(node: u32) -> w3cos_dom::DOMRect {
         return live;
     }
     let stored = dom::bounding_rect(node);
+    if cssom_bounds_are_layout_border_box(node)
+        && (stored.width != 0.0 || stored.height != 0.0 || stored.x != 0.0 || stored.y != 0.0)
+    {
+        return apply_css_motion_to_rect(node, stored);
+    }
     if let Some(rect) = published_fragment_bounds(node) {
         return apply_css_motion_to_rect(node, rect);
     }
@@ -33188,6 +33224,36 @@ try {
             .set_property("width", Value::string("200px"));
         let rect = div.call_method("getBoundingClientRect", vec![]);
         assert_eq!(rect.get_property("width").to_number(), 200.0);
+    }
+
+    #[test]
+    fn inline_span_bounding_rect_covers_wrapped_lines() {
+        setup();
+        set_viewport(400.0, 300.0);
+        let wrap = create_in_body("div");
+        let wrap_style = wrap.get_property("style");
+        wrap_style.set_property("width", Value::string("80px"));
+        wrap_style.set_property("font-size", Value::string("16px"));
+        wrap_style.set_property("line-height", Value::string("20px"));
+        let span = document_value().call_method("createElement", vec![Value::string("span")]);
+        span.set_property(
+            "textContent",
+            Value::string("one two three four five six seven eight nine"),
+        );
+        wrap.call_method("appendChild", vec![span.clone()]);
+        let rect = span.call_method("getBoundingClientRect", vec![]);
+        let height = rect.get_property("height").to_number();
+        let width = rect.get_property("width").to_number();
+        assert!(width > 0.0, "inline span must publish a used width");
+        assert!(
+            height > 20.0,
+            "wrapped inline span must union its line fragments, got {height}"
+        );
+        let rects = span.call_method("getClientRects", vec![]);
+        assert!(
+            rects.get_property("length").to_number() >= 2.0,
+            "wrapped inline span must expose more than one client rect"
+        );
     }
 
     #[test]
