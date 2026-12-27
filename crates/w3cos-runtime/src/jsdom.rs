@@ -27862,6 +27862,101 @@ mod tests {
     }
 
     #[test]
+    fn fast_dom_method_cache_invalidates_assign_define_field_and_accessors() {
+        setup();
+        let document = document_value();
+        let div = document.call_method("createElement", vec![Value::string("div")]);
+        let proto = window_value()
+            .get_property("HTMLDivElement")
+            .get_property("prototype");
+
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true),
+            "warm the clean prototype cache before mutating the prototype"
+        );
+        w3cos_core::object_value().call_method(
+            "assign",
+            vec![
+                proto.clone(),
+                Value::object(HashMap::from([(
+                    "matches".into(),
+                    Value::function(|_, _| Value::string("assign-override")),
+                )])),
+            ],
+        );
+        assert!(
+            proto.get_property("matches").is_function(),
+            "Object.assign must install the override on the prototype"
+        );
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::string("assign-override"),
+            "Object.assign onto a warmed prototype must invalidate the clean cache"
+        );
+        proto.delete_property("matches");
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+
+        // Warm appendChild with a real insertion, then override through define_field.
+        let child = document.call_method("createElement", vec![Value::string("span")]);
+        assert!(
+            div.call_method_slice("appendChild", std::slice::from_ref(&child))
+                .strict_eq(&child)
+        );
+        w3cos_core::class::define_field(
+            &proto,
+            "appendChild",
+            Value::function(|_, _| Value::string("field-override")),
+        );
+        assert_eq!(
+            div.call_method_slice(
+                "appendChild",
+                &[document.call_method("createElement", vec![Value::string("b")])]
+            ),
+            Value::string("field-override")
+        );
+        proto.delete_property("appendChild");
+
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+        proto.set_property(
+            "__w3cos_getter_webkitMatchesSelector",
+            Value::function(|_, _| Value::function(|_, _| Value::Bool(false))),
+        );
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(false),
+            "an accessor installed after a clean cache warm-up must win"
+        );
+        proto.delete_property("__w3cos_getter_webkitMatchesSelector");
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+
+        assert_eq!(
+            div.call_method_slice("removeChild", std::slice::from_ref(&child))
+                .strict_eq(&child),
+            true
+        );
+        w3cos_core::intrinsics::define_field(
+            &proto,
+            &Value::string("removeChild"),
+            Value::function(|_, _| Value::string("intrinsic-override")),
+        );
+        assert_eq!(
+            div.call_method_slice("removeChild", std::slice::from_ref(&child)),
+            Value::string("intrinsic-override")
+        );
+        proto.delete_property("removeChild");
+    }
+
+    #[test]
     fn fast_dom_method_dispatch_honors_custom_element_prototype() {
         setup();
         let hits = Rc::new(Cell::new(0u32));

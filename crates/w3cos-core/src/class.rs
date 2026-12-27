@@ -546,7 +546,10 @@ fn set_with_receiver(target: &Value, receiver: &Value, name: &str, value: Value)
 /// in JS semantics use `[[Define]]` rather than `[[Set]]`.
 pub fn define_field(this: &Value, key: &str, value: Value) {
     let dom_node = crate::intrinsics::dom_node_id(this);
-    if dom_node.is_some() {
+    // Prototype objects are not DOM nodes. Object.assign, object spread, class
+    // fields, and object-literal accessors all land here, so a watched method
+    // or accessor must still move the shape epoch.
+    if dom_node.is_some() || crate::value::dom_shape_observes_key(key) {
         crate::intrinsics::bump_dom_shape();
     }
     if let Some(object) = this.as_object() {
