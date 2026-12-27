@@ -71,6 +71,20 @@ impl JsString {
         }))
     }
 
+    /// Page-local sequential string for concatenation results. Clone is a
+    /// handle copy and the bytes drop on [`page_arena::reset`], matching
+    /// interned strings, but equal texts do not share a handle.
+    pub fn page_seq(s: &str) -> Self {
+        if s.len() > u32::MAX as usize {
+            return Self::heap(s);
+        }
+        let page = page_arena::alloc_seq(s);
+        Self(Repr::Interned(InternedHandle {
+            handle: page.handle,
+            epoch: page.epoch,
+        }))
+    }
+
     /// Host / outliving string: thin `Rc<String>`, not page-local. Survives
     /// `page_arena::reset` (unlike [`Self::intern`]).
     pub fn heap(s: impl AsRef<str>) -> Self {

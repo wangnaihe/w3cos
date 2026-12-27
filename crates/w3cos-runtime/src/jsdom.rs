@@ -1657,6 +1657,9 @@ fn try_fast_dom_dispatch(node: u32, event: &Value) -> Option<bool> {
 }
 
 fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if matches!(key, "createElement" | "createTextNode") {
+        return try_fast_document_create(receiver, key, args);
+    }
     if !matches!(
         key,
         "appendChild" | "removeChild" | "matches" | "webkitMatchesSelector"
@@ -1797,6 +1800,33 @@ fn prototype_chain_shadows_method(prototype: &Value, key: &str) -> bool {
         current = next;
     }
     false
+}
+
+/// Unshadowed `document.createElement` / `createTextNode`.
+///
+/// The sealed snapshot is the builtin method identity. An authored own
+/// property, prototype override, getter, or Proxy falls back so the ordinary
+/// lookup still runs getters and traps once.
+fn try_fast_document_create(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if !is_document_value(receiver) {
+        return None;
+    }
+    let snapshot = FUSION_SNAPSHOT.with(|slot| slot.borrow().clone())?;
+    let builtin = if key == "createElement" {
+        snapshot.create_element
+    } else {
+        snapshot.create_text_node
+    };
+    match silent_lookup(receiver, key) {
+        SilentLookup::Data(method) if method.strict_eq(&builtin) => {}
+        _ => return None,
+    }
+    if key == "createElement" {
+        let tag = arg(args, 0);
+        return Some(fast_create_element(receiver, &tag.to_js_string()));
+    }
+    let text = arg(args, 0);
+    Some(fast_create_text(receiver, &text.to_js_string()))
 }
 
 fn append_child_on(node: u32, args: &[Value]) -> Value {
@@ -23218,6 +23248,7 @@ fn raster_checksum(width: u32, height: u32) -> Result<(u64, f64), String> {
 #[derive(Clone)]
 struct FusionSnapshot {
     create_element: Value,
+    create_text_node: Value,
     array_proto: Value,
     array_push: Value,
 }
@@ -23448,6 +23479,7 @@ pub fn seal_dom_shape_baseline() {
     ensure_dom_fast();
     let document = document_value();
     let _ = document.get_property("createElement");
+    let _ = document.get_property("createTextNode");
     let element = document.call_method("createElement", vec![Value::string("div")]);
     let _ = element.get_property("appendChild");
     let _ = window_value()
@@ -23459,6 +23491,10 @@ pub fn seal_dom_shape_baseline() {
         SilentLookup::Data(method) => method,
         _ => Value::Undefined,
     };
+    let create_text_node = match silent_lookup(&document, "createTextNode") {
+        SilentLookup::Data(method) => method,
+        _ => Value::Undefined,
+    };
     let array_proto = match silent_lookup(&w3cos_core::array_value(), "prototype") {
         SilentLookup::Data(prototype) => prototype,
         _ => Value::Undefined,
@@ -23466,6 +23502,7 @@ pub fn seal_dom_shape_baseline() {
     FUSION_SNAPSHOT.with(|slot| {
         *slot.borrow_mut() = Some(FusionSnapshot {
             create_element,
+            create_text_node,
             array_proto,
             array_push,
         });
@@ -28074,6 +28111,49 @@ mod tests {
             ),
             Value::string("replaced-proto")
         );
+    }
+
+    #[test]
+    fn fast_document_create_honors_overrides_and_builds_nodes() {
+        setup();
+        seal_dom_shape_baseline();
+        let document = document_value();
+        let builtin_create = document.get_property("createElement");
+        let builtin_text = document.get_property("createTextNode");
+        let div = document.call_method_slice("createElement", &[Value::string("div")]);
+        assert_eq!(div.get_property("tagName").to_js_string(), "DIV");
+        let text = document.call_method_slice("createTextNode", &[Value::string("hi")]);
+        assert_eq!(text.get_property("data").to_js_string(), "hi");
+
+        document.set_property(
+            "createElement",
+            Value::function(|_, _| Value::string("own-create")),
+        );
+        assert_eq!(
+            document
+                .call_method_slice("createElement", &[Value::string("span")])
+                .to_js_string(),
+            "own-create",
+            "an own createElement override must win over the builtin fast path"
+        );
+        document.set_property("createElement", builtin_create);
+        let span = document.call_method_slice("createElement", &[Value::string("span")]);
+        assert_eq!(span.get_property("tagName").to_js_string(), "SPAN");
+
+        document.set_property(
+            "createTextNode",
+            Value::function(|_, _| Value::string("own-text")),
+        );
+        assert_eq!(
+            document
+                .call_method_slice("createTextNode", &[Value::string("x")])
+                .to_js_string(),
+            "own-text",
+            "an own createTextNode override must win over the builtin fast path"
+        );
+        document.set_property("createTextNode", builtin_text);
+        let restored = document.call_method_slice("createTextNode", &[Value::string("ok")]);
+        assert_eq!(restored.get_property("data").to_js_string(), "ok");
     }
 
     #[test]

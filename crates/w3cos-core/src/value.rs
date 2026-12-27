@@ -369,6 +369,12 @@ impl PartialEq for Immediate {
     fn eq(&self, other: &Self) -> bool {
         match (self.as_number(), other.as_number()) {
             (Some(a), Some(b)) => a == b,
+            (None, None) if self.is_interned_string() && other.is_interned_string() => {
+                match (self.as_js_string(), other.as_js_string()) {
+                    (Some(left), Some(right)) => left == right,
+                    _ => false,
+                }
+            }
             (None, None) => self.0 == other.0,
             _ => false,
         }
@@ -4109,6 +4115,157 @@ fn string_char_code_at(string: &crate::JsString, index: Option<&Value>) -> Value
     )
 }
 
+/// `String.prototype.charAt`. ASCII one-byte results reuse the intern table's
+/// per-byte handle, so a scanner does not hash a new string on every step.
+fn string_char_at(string: &crate::JsString, index: Option<&Value>) -> Value {
+    let index = index.map(Value::to_number).unwrap_or(0.0);
+    if !index.is_finite() || index < 0.0 {
+        return Value::from(String::new());
+    }
+    let index = index as usize;
+    let value = string.as_str();
+    if is_ascii_js_string(string) {
+        return Value::from(value.get(index..index + 1).unwrap_or(""));
+    }
+    if index < value.len() && value.as_bytes()[..=index].is_ascii() {
+        return Value::from(&value[index..=index]);
+    }
+    Value::from(
+        value
+            .chars()
+            .nth(index)
+            .map(|character| character.to_string())
+            .unwrap_or_default(),
+    )
+}
+
+fn string_slice(string: &crate::JsString, args: &[Value]) -> Value {
+    let value = string.as_str();
+    // ASCII: UTF-16 units are bytes, so slice the text directly
+    // instead of re-encoding it on every call.
+    let ascii = is_ascii_js_string(string);
+    let units = if ascii {
+        Vec::new()
+    } else {
+        value.encode_utf16().collect::<Vec<_>>()
+    };
+    let length = if ascii { value.len() } else { units.len() } as i64;
+    let normalize = |argument: Option<&Value>, fallback: i64| {
+        let raw = argument
+            .map(Value::to_number)
+            .filter(|number| number.is_finite())
+            .map(|number| number.trunc() as i64)
+            .unwrap_or(fallback);
+        if raw < 0 {
+            (length + raw).max(0) as usize
+        } else {
+            raw.min(length) as usize
+        }
+    };
+    let start = normalize(args.first(), 0);
+    let end = normalize(args.get(1), length).max(start);
+    if ascii {
+        return Value::from(&value[start..end]);
+    }
+    Value::from(String::from_utf16_lossy(&units[start..end]))
+}
+
+fn string_substring(string: &crate::JsString, args: &[Value]) -> Value {
+    let value = string.as_str();
+    let ascii = is_ascii_js_string(string);
+    let len = if ascii {
+        value.len()
+    } else {
+        value.chars().count()
+    };
+    let mut start = args.first().map(Value::to_number).unwrap_or(0.0).max(0.0) as usize;
+    let mut end = args
+        .get(1)
+        .map(Value::to_number)
+        .unwrap_or(len as f64)
+        .max(0.0) as usize;
+    start = start.min(len);
+    end = end.min(len);
+    if start > end {
+        std::mem::swap(&mut start, &mut end);
+    }
+    if ascii {
+        return Value::from(&value[start..end]);
+    }
+    let start = string_index_to_byte(value, start);
+    let end = string_index_to_byte(value, end);
+    Value::from(value[start..end].to_string())
+}
+
+fn string_index_of(string: &crate::JsString, args: &[Value]) -> Value {
+    let value = string.as_str();
+    let needle = args.first().cloned().unwrap_or_default().to_js_string();
+    let start = args.get(1).map(Value::to_number).unwrap_or(0.0).max(0.0) as usize;
+    let ascii = is_ascii_js_string(string);
+    let start_byte = if ascii {
+        start.min(value.len())
+    } else {
+        string_index_to_byte(value, start)
+    };
+    let index = value
+        .get(start_byte..)
+        .and_then(|tail| tail.find(&needle).map(|offset| start_byte + offset))
+        .map(|byte| {
+            if ascii || value.as_bytes()[..byte].is_ascii() {
+                byte as f64
+            } else {
+                value[..byte].chars().count() as f64
+            }
+        })
+        .unwrap_or(-1.0);
+    Value::Number(index)
+}
+
+fn string_split(string: &crate::JsString, args: &[Value]) -> Value {
+    let Some(separator) = args.first() else {
+        return Value::array(vec![Value::from(string.clone())]);
+    };
+    if separator.is_undefined() {
+        return Value::array(vec![Value::from(string.clone())]);
+    }
+    let limit = args
+        .get(1)
+        .map(|value| value.to_number().max(0.0) as usize)
+        .unwrap_or(usize::MAX);
+    if let Some(result) = crate::regexp::string_split(string, separator, limit) {
+        return result;
+    }
+    let separator = separator.to_js_string();
+    let value = string.as_str();
+    let parts: Vec<Value> = if separator.is_empty() {
+        value
+            .chars()
+            .take(limit)
+            .map(|ch| Value::from(ch.to_string()))
+            .collect()
+    } else {
+        value
+            .split(&separator)
+            .take(limit)
+            .map(Value::from)
+            .collect()
+    };
+    Value::array(parts)
+}
+
+fn string_method_slice(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    let string = receiver.as_js_string()?;
+    Some(match key {
+        "charCodeAt" => string_char_code_at(&string, args.first()),
+        "charAt" => string_char_at(&string, args.first()),
+        "slice" => string_slice(&string, args),
+        "substring" => string_substring(&string, args),
+        "indexOf" => string_index_of(&string, args),
+        "split" => string_split(&string, args),
+        _ => return None,
+    })
+}
+
 /// Strings shorter than this are indexed by re-encoding from the start.
 const UTF16_CURSOR_MIN_LEN: usize = 256;
 
@@ -4569,33 +4726,7 @@ impl Value {
             }
             (this, "slice") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
-                // ASCII: UTF-16 units are bytes, so slice the text directly
-                // instead of re-encoding it on every call.
-                let ascii = is_ascii_js_string(&value);
-                let units = if ascii {
-                    Vec::new()
-                } else {
-                    value.encode_utf16().collect::<Vec<_>>()
-                };
-                let length = if ascii { value.len() } else { units.len() } as i64;
-                let normalize = |argument: Option<&Value>, fallback: i64| {
-                    let raw = argument
-                        .map(Value::to_number)
-                        .filter(|number| number.is_finite())
-                        .map(|number| number.trunc() as i64)
-                        .unwrap_or(fallback);
-                    if raw < 0 {
-                        (length + raw).max(0) as usize
-                    } else {
-                        raw.min(length) as usize
-                    }
-                };
-                let start = normalize(args.first(), 0);
-                let end = normalize(args.get(1), length).max(start);
-                if ascii {
-                    return Value::from(&value[start..end]);
-                }
-                return Value::from(String::from_utf16_lossy(&units[start..end]));
+                return string_slice(&value, &args);
             }
             (this, "substr") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
@@ -4645,26 +4776,7 @@ impl Value {
             }
             (this, "indexOf") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
-                let needle = args.first().cloned().unwrap_or_default().to_js_string();
-                let start = args.get(1).map(Value::to_number).unwrap_or(0.0).max(0.0) as usize;
-                let ascii = is_ascii_js_string(&value);
-                let start_byte = if ascii {
-                    start.min(value.len())
-                } else {
-                    string_index_to_byte(&value, start)
-                };
-                let index = value
-                    .get(start_byte..)
-                    .and_then(|tail| tail.find(&needle).map(|offset| start_byte + offset))
-                    .map(|byte| {
-                        if ascii || value.as_bytes()[..byte].is_ascii() {
-                            byte as f64
-                        } else {
-                            value[..byte].chars().count() as f64
-                        }
-                    })
-                    .unwrap_or(-1.0);
-                return Value::Number(index);
+                return string_index_of(&value, &args);
             }
             (this, "lastIndexOf") if this.is_string() => {
                 // ECMA-262 String.prototype.lastIndexOf: a NaN position means
@@ -4711,50 +4823,11 @@ impl Value {
             }
             (this, "charAt") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
-                let index = args.first().map(Value::to_number).unwrap_or(0.0);
-                if !index.is_finite() || index < 0.0 {
-                    return Value::from(String::new());
-                }
-                let index = index as usize;
-                if is_ascii_js_string(&value) {
-                    return Value::from(value.get(index..index + 1).unwrap_or(""));
-                }
-                if index < value.len() && value.as_bytes()[..=index].is_ascii() {
-                    return Value::from(&value[index..=index]);
-                }
-                return Value::from(
-                    value
-                        .chars()
-                        .nth(index)
-                        .map(|character| character.to_string())
-                        .unwrap_or_default(),
-                );
+                return string_char_at(&value, args.first());
             }
             (this, "substring") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
-                let ascii = is_ascii_js_string(&value);
-                let len = if ascii {
-                    value.len()
-                } else {
-                    value.chars().count()
-                };
-                let mut start = args.first().map(Value::to_number).unwrap_or(0.0).max(0.0) as usize;
-                let mut end = args
-                    .get(1)
-                    .map(Value::to_number)
-                    .unwrap_or(len as f64)
-                    .max(0.0) as usize;
-                start = start.min(len);
-                end = end.min(len);
-                if start > end {
-                    std::mem::swap(&mut start, &mut end);
-                }
-                if ascii {
-                    return Value::from(&value[start..end]);
-                }
-                let start = string_index_to_byte(&value, start);
-                let end = string_index_to_byte(&value, end);
-                return Value::from(value[start..end].to_string());
+                return string_substring(&value, &args);
             }
             (this, "toUpperCase") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
@@ -4779,34 +4852,7 @@ impl Value {
             }
             (this, "split") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
-                let Some(separator) = args.first() else {
-                    return Value::array(vec![Value::from(value.clone())]);
-                };
-                if separator.is_undefined() {
-                    return Value::array(vec![Value::from(value.clone())]);
-                }
-                let limit = args
-                    .get(1)
-                    .map(|value| value.to_number().max(0.0) as usize)
-                    .unwrap_or(usize::MAX);
-                if let Some(result) = crate::regexp::string_split(&value, separator, limit) {
-                    return result;
-                }
-                let separator = separator.to_js_string();
-                let parts: Vec<Value> = if separator.is_empty() {
-                    value
-                        .chars()
-                        .take(limit)
-                        .map(|ch| Value::from(ch.to_string()))
-                        .collect()
-                } else {
-                    value
-                        .split(&separator)
-                        .take(limit)
-                        .map(|part| Value::from(part.to_string()))
-                        .collect()
-                };
-                return Value::array(parts);
+                return string_split(&value, &args);
             }
             (this, "match") if this.is_string() => {
                 let value = this.as_js_string().expect("string");
@@ -4944,13 +4990,11 @@ impl Value {
     /// Other methods still collect a `Vec`. `dispatchEvent` on a live DOM node
     /// does not.
     pub fn call_method_slice(&self, key: &str, args: &[Value]) -> Value {
-        // String.prototype.charCodeAt has no override hook in call_method
-        // either; answer it without the method-dispatch chain and the
-        // argument Vec (V8 inlines it as a StringCharCodeAt node).
-        if key == "charCodeAt"
-            && let Some(string) = self.as_js_string()
-        {
-            return string_char_code_at(&string, args.first());
+        // String methods already ignore prototype overrides in call_method.
+        // Answer the scanner set without the method-dispatch chain and the
+        // argument Vec (V8 inlines charCodeAt as a StringCharCodeAt node).
+        if let Some(value) = string_method_slice(self, key, args) {
+            return value;
         }
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
             return value;
@@ -4963,7 +5007,12 @@ impl Value {
         }
         if matches!(
             key,
-            "createElement" | "appendChild" | "removeChild" | "matches" | "webkitMatchesSelector"
+            "createElement"
+                | "createTextNode"
+                | "appendChild"
+                | "removeChild"
+                | "matches"
+                | "webkitMatchesSelector"
         ) {
             return self.get_property(key).call_slice(self.clone(), args);
         }
@@ -5259,13 +5308,25 @@ fn array_index(value: Option<&Value>, len: usize, default: usize) -> usize {
 }
 
 thread_local! {
-    /// The last long string whose UTF-16 length was measured. `s.length`
-    /// in a scanner loop (`while (i < s.length)`) reads it once per step;
-    /// re-encoding the whole text each time makes the loop quadratic.
-    /// Holding a clone keeps the `Rc` shared, so the text cannot be
-    /// mutated in place while cached.
-    static UTF16_LEN: RefCell<Option<(crate::JsString, usize)>> =
-        const { RefCell::new(None) };
+    /// Recently measured UTF-16 lengths. `s.length` in a scanner loop
+    /// (`while (i < s.length)`) reads it once per step; re-encoding the
+    /// whole text each time makes the loop quadratic. Short markdown
+    /// lines never reached the old 256-byte threshold, so they paid that
+    /// scan on every iteration. Holding a clone keeps the intern handle
+    /// or `Rc` alive, so `ptr_eq` cannot see a reused allocation.
+    static UTF16_LEN: RefCell<[(Option<crate::JsString>, usize); 8]> = const {
+        RefCell::new([
+            (None, 0),
+            (None, 0),
+            (None, 0),
+            (None, 0),
+            (None, 0),
+            (None, 0),
+            (None, 0),
+            (None, 0),
+        ])
+    };
+    static UTF16_LEN_NEXT: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Whether every character is ASCII (UTF-16 units, chars and bytes then
@@ -5276,26 +5337,34 @@ pub(crate) fn is_ascii_js_string(value: &crate::JsString) -> bool {
 }
 
 /// `String.prototype.length`: the UTF-16 length, amortized O(1) for
-/// repeated reads of the same long string.
+/// repeated reads of the same string.
 pub(crate) fn utf16_len(value: &crate::JsString) -> usize {
     let text = value.as_str();
-    if text.len() < UTF16_CURSOR_MIN_LEN {
-        return text.encode_utf16().count();
-    }
-    if let Some(len) = UTF16_LEN.with(|cache| match &*cache.borrow() {
-        Some((cached, len)) if cached.ptr_eq(value) && cached.as_str().len() == text.len() => {
-            Some(*len)
-        }
-        _ => None,
+    if let Some(len) = UTF16_LEN.with(|cache| {
+        cache.borrow().iter().find_map(|(cached, len)| {
+            cached.as_ref().and_then(|cached| {
+                (cached.ptr_eq(value) && cached.as_str().len() == text.len()).then_some(*len)
+            })
+        })
     }) {
         return len;
     }
+    // ASCII UTF-16 length is the byte length. Non-ASCII still walks units
+    // once, then the cache answers the rest of a scanner loop.
     let len = if text.is_ascii() {
         text.len()
     } else {
         text.encode_utf16().count()
     };
-    UTF16_LEN.with(|cache| *cache.borrow_mut() = Some((value.clone(), len)));
+    UTF16_LEN.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let slot = UTF16_LEN_NEXT.with(|next| {
+            let index = next.get();
+            next.set((index + 1) % cache.len());
+            index
+        });
+        cache[slot] = (Some(value.clone()), len);
+    });
     len
 }
 
@@ -5846,24 +5915,42 @@ fn concat_js_values(left: &Value, right: &Value) -> Value {
         bytes[..left_text.len()].copy_from_slice(left_text.as_bytes());
         bytes[left_text.len()..total].copy_from_slice(right_text.as_bytes());
         let joined = std::str::from_utf8(&bytes[..total]).unwrap_or("");
-        return Value::from_js_string(JsString::intern(joined));
+        return concat_result(joined);
     }
     let mut owned = String::with_capacity(total);
     owned.push_str(left_text);
     owned.push_str(right_text);
-    // V8 only internalizes strings used as keys; a concatenation result is a
-    // fresh sequential string. Interning every large result hashed and copied
-    // it into the never-freed page arena, so `s = s + token` was quadratic in
-    // time and memory. Large results stay heap strings (freed on last use).
-    if total > CONCAT_INTERN_LIMIT {
-        return Value::String(JsString::heap_owned(owned));
-    }
-    Value::from_js_string(JsString::intern(&owned))
+    concat_owned(owned)
 }
 
-/// Concatenations up to this many bytes are interned (cheap equality and
-/// property-key reuse); longer ones are plain heap strings.
-const CONCAT_INTERN_LIMIT: usize = 256;
+/// Concatenations up to this many bytes stay page-local sequential strings
+/// (dropped on reset). Longer results are heap strings, matching the previous
+/// large-concat path.
+const CONCAT_PAGE_LIMIT: usize = 256;
+
+fn concat_result(joined: &str) -> Value {
+    // Single ASCII bytes reuse the intern table so `"" + ch` stays cheap.
+    if joined.len() <= 1 {
+        return Value::from_js_string(JsString::intern(joined));
+    }
+    if joined.len() > CONCAT_PAGE_LIMIT {
+        return Value::String(JsString::heap(joined));
+    }
+    Value::from_js_string(JsString::page_seq(joined))
+}
+
+fn concat_owned(owned: String) -> Value {
+    if owned.len() <= 1 {
+        return Value::from_js_string(JsString::intern(&owned));
+    }
+    // V8 only internalizes strings used as keys; a concatenation result is a
+    // fresh sequential string. Interning every result hashed and copied it
+    // into the never-freed page arena, so `s = s + token` was quadratic.
+    if owned.len() > CONCAT_PAGE_LIMIT {
+        return Value::String(JsString::heap_owned(owned));
+    }
+    Value::from_js_string(JsString::page_seq(&owned))
+}
 
 /// Owned `String` values (file contents, decoded buffers, JSON text) at least
 /// this long are heap (`Rc`) strings rather than page-interned ones:
@@ -6010,6 +6097,8 @@ impl Value {
             (Value::Imm(a), Value::Imm(b)) => {
                 match (a.as_number(), b.as_number()) {
                     (Some(x), Some(y)) => x == y, // NaN !== NaN
+                    // Page-local sequential strings may hold equal text in
+                    // different handles; `===` compares contents.
                     (None, None) => a == b,
                     _ => false,
                 }
@@ -6760,7 +6849,22 @@ mod tests {
     fn string_concat() {
         let a = Value::String("hello".into());
         let b = Value::Number(42.0);
-        assert_eq!(a.js_add(&b).to_js_string(), "hello42");
+        let joined = a.js_add(&b);
+        assert_eq!(joined.to_js_string(), "hello42");
+        assert!(joined.strict_eq(&Value::from("hello42")));
+        let mut grown = Value::from("");
+        for ch in ["a", "b", "c"] {
+            grown = grown.js_add(&Value::from(ch));
+        }
+        assert_eq!(grown.to_js_string(), "abc");
+        assert!(
+            joined
+                .as_js_string()
+                .expect("concatenated string")
+                .page_handle()
+                .is_some(),
+            "short concatenation results stay page-local"
+        );
     }
 
     #[test]
@@ -8394,6 +8498,35 @@ mod string_last_index_of_tests {
         assert_eq!(text("héllo", "charAt", vec![Value::Number(1.0)]), "é");
         assert_eq!(text("héllo", "charAt", vec![Value::Number(2.0)]), "l");
         assert_eq!(
+            Value::from("hello")
+                .call_method_slice("charAt", &[Value::Number(1.0)])
+                .to_js_string(),
+            "e"
+        );
+        assert_eq!(
+            Value::from("hello")
+                .call_method_slice("slice", &[Value::Number(1.0), Value::Number(4.0)])
+                .to_js_string(),
+            "ell"
+        );
+        assert_eq!(
+            Value::from("a\nb\nc")
+                .call_method_slice("split", &[Value::from("\n")])
+                .get_property("length")
+                .to_number(),
+            3.0
+        );
+        assert_eq!(
+            Value::from("scan-line").get_property("length").to_number(),
+            9.0
+        );
+        assert_eq!(Value::from("other").get_property("length").to_number(), 5.0);
+        assert_eq!(
+            Value::from("scan-line").get_property("length").to_number(),
+            9.0
+        );
+        assert_eq!(Value::from("héllo").get_property("length").to_number(), 5.0);
+        assert_eq!(
             Value::from("héllo")
                 .call_method("indexOf", vec![Value::from("l"), Value::Number(3.0)])
                 .to_number(),
@@ -8404,6 +8537,28 @@ mod string_last_index_of_tests {
                 .call_method("indexOf", vec![Value::from("l"), Value::Number(3.0)])
                 .to_number(),
             3.0
+        );
+        assert_eq!(
+            Value::from("scan-line")
+                .call_method_slice("indexOf", &[Value::from("-")])
+                .to_number(),
+            4.0
+        );
+        assert_eq!(
+            Value::from("scan-line")
+                .call_method_slice("substring", &[Value::Number(5.0)])
+                .to_js_string(),
+            "line"
+        );
+        // Alternating short strings must keep independent UTF-16 lengths.
+        assert_eq!(
+            Value::from("scan-line").get_property("length").to_number(),
+            9.0
+        );
+        assert_eq!(Value::from("héllo").get_property("length").to_number(), 5.0);
+        assert_eq!(
+            Value::from("scan-line").get_property("length").to_number(),
+            9.0
         );
     }
 

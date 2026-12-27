@@ -1228,6 +1228,51 @@ fn layout_ng_requested_defaults_on_and_matches_the_runtime_rule() {
     check(Some("1"), Some("0"), true);
 }
 
+/// Borrowed walk of a node's children. `Copy` ids stay valid while the
+/// document is only read.
+pub struct ChildIds<'a> {
+    document: &'a Document,
+    next: Option<NodeId>,
+    back: Option<NodeId>,
+    done: bool,
+}
+
+impl Iterator for ChildIds<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<NodeId> {
+        if self.done {
+            return None;
+        }
+        let id = self.next?;
+        if self.back == Some(id) {
+            self.done = true;
+            self.next = None;
+            self.back = None;
+            return Some(id);
+        }
+        self.next = crate::node::sib(self.document.get_node(id).next_sibling);
+        Some(id)
+    }
+}
+
+impl DoubleEndedIterator for ChildIds<'_> {
+    fn next_back(&mut self) -> Option<NodeId> {
+        if self.done {
+            return None;
+        }
+        let id = self.back?;
+        if self.next == Some(id) {
+            self.done = true;
+            self.next = None;
+            self.back = None;
+            return Some(id);
+        }
+        self.back = crate::node::sib(self.document.get_node(id).prev_sibling);
+        Some(id)
+    }
+}
+
 impl Document {
     /// The element's own inline style sets a transition.
     pub fn inline_declares_transition(&self, id: NodeId) -> bool {
@@ -3717,7 +3762,7 @@ impl Document {
     /// descendants with a valid `dir` attribute of their own.
     fn auto_directionality(&self, id: NodeId) -> Option<&'static str> {
         use unicode_bidi::BidiClass;
-        for child in self.children_ids(id) {
+        for child in self.child_ids(id) {
             let node = self.get_node(child);
             match node.node_type {
                 NodeType::Text => {
@@ -3756,13 +3801,20 @@ impl Document {
     }
 
     pub fn children_ids(&self, parent: NodeId) -> Vec<NodeId> {
-        let mut result = Vec::new();
-        let mut current = self.get_node(parent).first_child;
-        while let Some(id) = current {
-            result.push(id);
-            current = crate::node::sib(self.get_node(id).next_sibling);
+        self.child_ids(parent).collect()
+    }
+
+    /// Child node ids in tree order, without allocating a temporary `Vec`.
+    /// Layout lowering walks this once per node; collecting first made the
+    /// 300k-node markdown history pay a heap allocation per parent.
+    pub fn child_ids(&self, parent: NodeId) -> ChildIds<'_> {
+        let node = self.get_node(parent);
+        ChildIds {
+            document: self,
+            next: node.first_child,
+            back: node.last_child,
+            done: node.first_child.is_none(),
         }
-        result
     }
 
     // -----------------------------------------------------------------------
@@ -3980,7 +4032,7 @@ impl Document {
     pub fn descendant_text_content(&self, id: NodeId) -> String {
         let node = self.get_node(id);
         let mut text = node.text_content.as_deref().unwrap_or("").to_string();
-        for child in self.children_ids(id) {
+        for child in self.child_ids(id) {
             text.push_str(&self.descendant_text_content(child));
         }
         text
@@ -7160,7 +7212,7 @@ impl Document {
                 children.push(marker);
             }
         }
-        for child_id in self.children_ids(id) {
+        for child_id in self.child_ids(id) {
             let child = self.get_node(child_id);
             if child.node_type != NodeType::Element {
                 continue;
@@ -8147,7 +8199,7 @@ impl Document {
                 adjust_quote_depth(&content, depth);
             }
         }
-        for child in self.children_ids(id) {
+        for child in self.child_ids(id) {
             if let Some(depth) = self.visit_quote_tree(child, target, target_pseudo, depth) {
                 return Some(depth);
             }
@@ -8165,7 +8217,7 @@ impl Document {
 
     fn quote_depth_at(&self, target: NodeId, target_pseudo: &str) -> usize {
         let mut depth = 0usize;
-        for child in self.children_ids(NodeId(0)) {
+        for child in self.child_ids(NodeId(0)) {
             if let Some(depth) = self.visit_quote_tree(child, target, target_pseudo, &mut depth) {
                 return depth;
             }
@@ -8313,7 +8365,7 @@ impl Document {
             return Some(snapshot);
         }
         let child_scope_base = scopes.len();
-        for child in self.children_ids(id) {
+        for child in self.child_ids(id) {
             for name in self.element_counter_reset_names(child) {
                 // A reset on a following sibling creates a new same-name
                 // scope before any descendant content is evaluated. Mask a
@@ -8480,7 +8532,7 @@ impl Document {
                     });
                     // A target that never matches: walk the whole document once.
                     let mut scopes = vec![HashMap::new()];
-                    for child in self.children_ids(NodeId(0)) {
+                    for child in self.child_ids(NodeId(0)) {
                         let _ = self.visit_counter_tree(
                             child,
                             NodeId(u32::MAX),
@@ -8508,7 +8560,7 @@ impl Document {
 
     fn counter_snapshot_uncached(&self, target: NodeId, pseudo_element: &str) -> CounterSnapshot {
         let mut scopes = vec![HashMap::new()];
-        for child in self.children_ids(NodeId(0)) {
+        for child in self.child_ids(NodeId(0)) {
             if let Some(snapshot) =
                 self.visit_counter_tree(child, target, pseudo_element, &mut scopes, false)
             {
@@ -9119,8 +9171,8 @@ impl Document {
                                     .text_content
                                     .as_deref()
                                     .is_none_or(is_only_css_whitespace)
-                                && self.children_ids(*child_id).iter().all(|grandchild_id| {
-                                    let grandchild = self.get_node(*grandchild_id);
+                                && self.child_ids(*child_id).all(|grandchild_id| {
+                                    let grandchild = self.get_node(grandchild_id);
                                     grandchild.node_type == NodeType::Text
                                         && grandchild
                                             .text_content
@@ -9142,13 +9194,13 @@ impl Document {
                             let mut grandchild_ancestors = child_ancestors.clone();
                             grandchild_ancestors.push(stylesheet::SelectorContext::default());
                             let contains_in_flow_block =
-                                self.children_ids(*child_id).iter().any(|grandchild_id| {
-                                    let grandchild = self.get_node(*grandchild_id);
+                                self.child_ids(*child_id).any(|grandchild_id| {
+                                    let grandchild = self.get_node(grandchild_id);
                                     if grandchild.node_type != NodeType::Element {
                                         return false;
                                     }
                                     let style = self
-                                        .computed_style_shared(*grandchild_id, Some(&child_style));
+                                        .computed_style_shared(grandchild_id, Some(&child_style));
                                     matches!(
                                         style.display,
                                         Display::Block | Display::Flex | Display::Grid
@@ -9336,8 +9388,8 @@ impl Document {
             style.display == w3cos_std::style::Display::Inline
                 && style.white_space == w3cos_std::style::WhiteSpace::Normal
                 && node.first_child.is_some()
-                && document.children_ids(id).iter().all(|child_id| {
-                    let child = document.get_node(*child_id);
+                && document.child_ids(id).all(|child_id| {
+                    let child = document.get_node(child_id);
                     child.node_type == NodeType::Comment
                         || (child.node_type == NodeType::Text
                             && child
@@ -9910,8 +9962,7 @@ impl Document {
         {
             return false;
         }
-        self.children_ids(id)
-            .into_iter()
+        self.child_ids(id)
             .filter(|child| {
                 !matches!(
                     self.get_node(*child).node_type,
@@ -9959,8 +10010,7 @@ impl Document {
         {
             return false;
         }
-        self.children_ids(id)
-            .into_iter()
+        self.child_ids(id)
             .filter(|child| {
                 !matches!(
                     self.get_node(*child).node_type,
@@ -10199,8 +10249,8 @@ impl Document {
                     .any(|(name, value)| name.as_str() == "src" && !value.trim().is_empty())
             };
             let source_pending = has_source(node)
-                || self.children_ids(id).iter().any(|child| {
-                    let source = self.get_node(*child);
+                || self.child_ids(id).any(|child| {
+                    let source = self.get_node(child);
                     source.tag.as_static() == "source" && has_source(source)
                 });
             style
@@ -10948,8 +10998,7 @@ impl Document {
                     w3cos_std::style::WhiteSpace::Normal | w3cos_std::style::WhiteSpace::NoWrap
                 ) {
                     let rendered_source_child = |from_start: bool| {
-                        let children = self.children_ids(id);
-                        let mut children = children.into_iter();
+                        let mut children = self.child_ids(id);
                         if from_start {
                             children.find(|child| {
                                 !matches!(
@@ -10971,8 +11020,8 @@ impl Document {
                         }
                     };
                     if rendered_child_ids.is_empty()
-                        && self.children_ids(id).iter().any(|child_id| {
-                            let child = self.get_node(*child_id);
+                        && self.child_ids(id).any(|child_id| {
+                            let child = self.get_node(child_id);
                             child.node_type == NodeType::Text
                                 && child
                                     .text_content
