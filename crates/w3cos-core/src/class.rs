@@ -585,7 +585,10 @@ fn prototype_may_override_event_method(proto: &Value) -> bool {
             return false;
         };
         let object = object.borrow();
-        if object.has_get_trap() {
+        // Any Proxy can answer get or getPrototypeOf with a trap. Walking it
+        // would run authored code, including during lifecycle guards that must
+        // stay trap-free. Treat the proxy as a possible override and stop.
+        if object.is_proxy() || object.has_get_trap() {
             return true;
         }
         for key in ["addEventListener", "removeEventListener", "dispatchEvent"] {

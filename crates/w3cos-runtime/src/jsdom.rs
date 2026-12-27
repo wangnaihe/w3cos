@@ -4831,7 +4831,9 @@ fn prototype_chain_overrides_event_method(prototype: &Value, key: &str) -> bool 
             return false;
         };
         let object = object.borrow();
-        if object.has_get_trap() {
+        // A Proxy prototype may trap get or getPrototypeOf. Do not invoke
+        // either trap here; ordinary lookup runs the get trap once later.
+        if object.is_proxy() || object.has_get_trap() {
             return true;
         }
         if object.own_getter(key).is_some() {
