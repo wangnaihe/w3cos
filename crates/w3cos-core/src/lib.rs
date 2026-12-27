@@ -41,7 +41,7 @@ pub use value::{
     JsArrayRef, JsFunction, JsObjectRef, PanicValue, Value, WeakJsObject, catch_js,
     catch_js_result, clear_event_surface_dirty, event_surface_dirty, event_surface_generation,
     fast_collection_get, install_fast_collection_get, install_fast_dom_dispatch,
-    install_fast_dom_listener, install_length_write_hook, js_string_from_utf16_units,
-    js_string_utf16_units, note_event_surface_prototype_change, throw_value, type_of,
-    unwrap_or_throw,
+    install_fast_dom_listener, install_fast_dom_method, install_length_write_hook,
+    js_string_from_utf16_units, js_string_utf16_units, note_event_surface_prototype_change,
+    throw_value, type_of, unwrap_or_throw,
 };

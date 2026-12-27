@@ -10,11 +10,11 @@
       "features": [],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 11060544,
-          "text_bytes": 7138600,
-          "data_bytes": 3270798,
-          "readonly_data_bytes": 2694949,
-          "gzip_bytes": 4943532,
+          "total_bytes": 11066088,
+          "text_bytes": 7143144,
+          "data_bytes": 3270350,
+          "readonly_data_bytes": 2695709,
+          "gzip_bytes": 4946550,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -31,7 +31,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after qualified merges (Zhipeng Jia): main head ebd3f6bf (through #689). Measured by CI run 52053753247 (artifact 17957546825 size-audit-linkage-probes, zip SHA-256 e54a001a488972c1b725cc79c32f3e9340db20bd2798069d94098017e58b6603) on ebd3f6bf, x86_64-unknown-linux-gnu, release-size. Stripped AOT probe 11060544 bytes (-11592 vs previous baseline 11072136). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after qualified merges (Zhipeng Jia): main head ebe0b6a4 (through #695). Measured by CI run 52090723328 (artifact 17971547050 size-audit-linkage-probes, zip SHA-256 75a81733e5f7dbb00e5328f89eab7c0d96a09f4027a22eca9cc1c4044ba4de25) on ebe0b6a4, x86_64-unknown-linux-gnu, release-size. Stripped AOT probe 11066088 bytes (+5544 vs previous baseline 11060544). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     },
@@ -42,11 +42,11 @@
       ],
       "targets": {
         "x86_64-unknown-linux-gnu": {
-          "total_bytes": 14535160,
-          "text_bytes": 9349720,
-          "data_bytes": 4335730,
-          "readonly_data_bytes": 3582485,
-          "gzip_bytes": 6523516,
+          "total_bytes": 14540704,
+          "text_bytes": 9354328,
+          "data_bytes": 4335274,
+          "readonly_data_bytes": 3583237,
+          "gzip_bytes": 6526886,
           "embedded_bytes": 0,
           "feature_symbol_bytes": {
             "cpu-render": 0,
@@ -63,7 +63,7 @@
             "web-media-advanced": 0,
             "web-serial": 0
           },
-          "note": "Owner-approved baseline refresh after qualified merges (Zhipeng Jia): main head ebd3f6bf (through #689). Measured by CI run 52053753247 (artifact 17957546825 size-audit-linkage-probes, zip SHA-256 e54a001a488972c1b725cc79c32f3e9340db20bd2798069d94098017e58b6603) on ebd3f6bf, x86_64-unknown-linux-gnu, release-size. Stripped dynamic-browser probe 14535160 bytes (-9936 vs previous baseline 14545096). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
+          "note": "Owner-approved baseline refresh after qualified merges (Zhipeng Jia): main head ebe0b6a4 (through #695). Measured by CI run 52090723328 (artifact 17971547050 size-audit-linkage-probes, zip SHA-256 75a81733e5f7dbb00e5328f89eab7c0d96a09f4027a22eca9cc1c4044ba4de25) on ebe0b6a4, x86_64-unknown-linux-gnu, release-size. Stripped dynamic-browser probe 14540704 bytes (+5544 vs previous baseline 14535160). Each PR still must stay within 204800 bytes and 3% of its pre-merge base."
         }
       }
     }
