@@ -571,12 +571,6 @@ thread_local! {
     /// facade captures this value so an externally retained facade cannot
     /// address a recycled node id after navigation.
     static BRIDGE_REALM_GENERATION: Cell<u32> = const { Cell::new(1) };
-    /// node id → memoized element Value (identity: `a === b` via Rc::ptr_eq).
-    static ELEMENT_VALUES: RefCell<HashMap<u32, ElementMemo>> = RefCell::new(HashMap::new());
-    /// (node, key) → JS expando properties assigned through the set trap
-    /// (plus bridge-cached "style"/"classList"/"__ctx2d" values).
-    static ELEMENT_PROPS: RefCell<HashMap<(u32, String), Value>> = RefCell::new(HashMap::new());
-    static KNOWN_EXPANDS: RefCell<HashMap<(u32, u8), Value>> = RefCell::new(HashMap::new());
     // Navigation-owned origin decision, never a writable JS document URL.
     static OBJECT_DOCUMENT_READABLE: RefCell<HashMap<u32, bool>> = RefCell::new(HashMap::new());
     /// Processing-instruction attributes are projected from `data`, but values
@@ -732,6 +726,25 @@ thread_local! {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64() * 1000.0;
+}
+
+type NodeExpandoMap = w3cos_std::fxhash::FxHashMap<String, Value>;
+
+thread_local! {
+    /// node id → memoized element Value (identity: `a === b` via Rc::ptr_eq).
+    static ELEMENT_VALUES: RefCell<w3cos_std::fxhash::FxHashMap<u32, ElementMemo>> =
+        RefCell::new(w3cos_std::fxhash::FxHashMap::default());
+    /// node → (key → JS expando). Nested so a property get can probe with
+    /// the borrowed `&str` instead of allocating `key.to_string()` on every
+    /// DOM lookup, including the namespace/localName checks that choose a
+    /// prototype.
+    static ELEMENT_PROPS: RefCell<w3cos_std::fxhash::FxHashMap<u32, NodeExpandoMap>> =
+        RefCell::new(w3cos_std::fxhash::FxHashMap::default());
+    static KNOWN_EXPANDS: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), Value>> =
+        RefCell::new(w3cos_std::fxhash::FxHashMap::default());
+    /// True after any node stores `namespaceURI` or `localName`. HTML-only
+    /// documents skip those probes when choosing a cached prototype.
+    static CUSTOM_DOM_NAME: Cell<bool> = const { Cell::new(false) };
 }
 
 thread_local! {
@@ -1158,11 +1171,20 @@ fn is_default_document(value: &Value) -> bool {
     })
 }
 
+fn element_prop_count() -> usize {
+    ELEMENT_PROPS.with(|props| props.borrow().values().map(|entries| entries.len()).sum())
+}
+
 pub(crate) fn get_expando(node: u32, key: &str) -> Option<Value> {
     if let Some(id) = known_expando(key) {
         return KNOWN_EXPANDS.with(|props| props.borrow().get(&(node, id)).cloned());
     }
-    ELEMENT_PROPS.with(|p| p.borrow().get(&(node, key.to_string())).cloned())
+    ELEMENT_PROPS.with(|props| {
+        props
+            .borrow()
+            .get(&node)
+            .and_then(|entries| entries.get(key).cloned())
+    })
 }
 
 pub(crate) fn set_expando(node: u32, key: &str, value: Value) {
@@ -1178,11 +1200,20 @@ pub(crate) fn set_expando(node: u32, key: &str, value: Value) {
     ) {
         LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(true));
     }
+    if matches!(key, "namespaceURI" | "localName") {
+        CUSTOM_DOM_NAME.with(|flag| flag.set(true));
+    }
     if let Some(id) = known_expando(key) {
         KNOWN_EXPANDS.with(|props| props.borrow_mut().insert((node, id), value));
         return;
     }
-    ELEMENT_PROPS.with(|p| p.borrow_mut().insert((node, key.to_string()), value));
+    ELEMENT_PROPS.with(|props| {
+        props
+            .borrow_mut()
+            .entry(node)
+            .or_default()
+            .insert(key.to_string(), value);
+    });
 }
 
 fn shadow_host_for_root(root: u32) -> Option<u32> {
@@ -1538,18 +1569,34 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
 // object borrows before user code so it can redefine the receiver/prototype.
 fn lookup_dom_prototype(prototype: &Value, key: &str, receiver: &Value) -> Option<Value> {
     let mut current = prototype.clone();
-    let mut seen = std::collections::HashSet::new();
+    // A cycle can only come from a proxy-free chain mutated behind
+    // setPrototypeOf's back; bound the walk instead of hashing identities
+    // per level (the old HashSet allocated on every DOM property miss).
+    let mut depth = 0u32;
     while let Some(object) = current.as_object() {
-        if !seen.insert(object.identity()) {
+        depth += 1;
+        if depth > 4096 {
             return None;
         }
-        let (proxy, getter, data, accessor, next) = {
+        let (proxy, getter, data, setter, next) = {
             let object = object.borrow();
+            // Read the descriptor components directly. The previous boolean
+            // probe checked data/getter/setter and then repeated the getter
+            // and data lookups on a hit. Getter still wins if authored state
+            // contains both representations; setter-only remains an
+            // authoritative undefined result.
+            let getter = object.own_getter(key);
+            let data = object.own_data(key);
+            let setter = if getter.is_none() && data.is_none() {
+                object.own_setter(key)
+            } else {
+                None
+            };
             (
                 object.has_get_trap(),
-                object.own_getter(key),
-                object.own_data(key),
-                object.has_own_property(key),
+                getter,
+                data,
+                setter,
                 object.get_prototype_of(),
             )
         };
@@ -1562,9 +1609,11 @@ fn lookup_dom_prototype(prototype: &Value, key: &str, receiver: &Value) -> Optio
         if let Some(data) = data {
             // Builtin DOM prototypes have undefined data placeholders; the
             // bridge computes those properties after a descriptor miss.
+            // Prototype forwarders stand in for per-node methods and miss
+            // the same way so the bridge can answer.
             return (!data.is_undefined() && !is_prototype_forwarder(&data)).then_some(data);
         }
-        if accessor {
+        if setter.is_some() {
             return Some(Value::Undefined); // setter-only descriptor
         }
         current = next;
@@ -1579,12 +1628,14 @@ fn inherited_prototype_value(node: u32, key: &str, receiver: &Value) -> Option<V
 fn cached_node_prototype(node: u32) -> Value {
     thread_local! {
         static DIV_PROTO: RefCell<Option<(u32, Value)>> = const { RefCell::new(None) };
-        static OTHER: RefCell<(u32, HashMap<(u16, String), Value>)> =
-            RefCell::new((0, HashMap::new()));
+        static OTHER: RefCell<(u32, w3cos_std::fxhash::FxHashMap<(u16, &'static str), Value>)> =
+            RefCell::new((0, w3cos_std::fxhash::FxHashMap::default()));
     }
     // Namespaces/local names choose a different prototype even for identical
     // tag bytes. Keep those nodes on the ordinary selection path.
-    if get_expando(node, "namespaceURI").is_some() || get_expando(node, "localName").is_some() {
+    if CUSTOM_DOM_NAME.with(Cell::get)
+        && (get_expando(node, "namespaceURI").is_some() || get_expando(node, "localName").is_some())
+    {
         return element_prototype(node);
     }
     let generation = realm_generation();
@@ -1602,9 +1653,9 @@ fn cached_node_prototype(node: u32) -> Value {
         });
     }
     let tag = if node_type == 1 {
-        dom::tag_name(node)
+        dom::tag_static(node)
     } else {
-        String::new()
+        ""
     };
     let key = (node_type, tag);
     OTHER.with(|cache| {
@@ -3978,7 +4029,9 @@ fn release_element_wrapper(node: u32) {
 }
 
 fn purge_detached_node_js(node: u32) {
-    ELEMENT_PROPS.with(|props| props.borrow_mut().retain(|(id, _), _| *id != node));
+    ELEMENT_PROPS.with(|props| {
+        props.borrow_mut().remove(&node);
+    });
     KNOWN_EXPANDS.with(|props| props.borrow_mut().retain(|(id, _), _| *id != node));
     STYLE_CACHE.with(|cache| cache.borrow_mut().retain_other_nodes(node));
     LISTENERS.with(|listeners| {
@@ -4666,7 +4719,8 @@ thread_local! {
     /// Builtin tree methods keyed by node, filled only after own properties,
     /// expandos, and the prototype chain have already missed. A later
     /// prototype override is observed on the next get and wins over this cache.
-    static TREE_METHOD_CACHE: RefCell<HashMap<(u32, u8), Value>> = RefCell::new(HashMap::new());
+    static TREE_METHOD_CACHE: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), Value>> =
+        RefCell::new(w3cos_std::fxhash::FxHashMap::default());
 }
 
 fn tree_method_slot(key: &str) -> Option<u8> {
@@ -4798,13 +4852,11 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             {
                 return element_dispatch_method(node);
             }
-            if dom::tag_name(node) == "object" {
+            if (key == "contentDocument" || key == "contentWindow") && dom::tag_is(node, "object") {
                 if key == "contentDocument" {
                     return object_content_document(node);
                 }
-                if key == "contentWindow" {
-                    return Value::Undefined;
-                }
+                return Value::Undefined;
             }
             // Authored own descriptors win over bridge caches and prototype
             // properties. An undefined accessor/data result is authoritative.
@@ -5148,19 +5200,17 @@ fn subtree_has_authored_lifecycle_state(root: u32) -> bool {
     let inspect_expandos = LIFECYCLE_EXPANDO_AUTHORED.with(Cell::get);
     let generation = realm_generation();
     let epoch = w3cos_core::intrinsics::dom_shape_epoch();
-    // Reuse the probe keys instead of allocating two Strings per node.
-    let mut upgraded = (0u32, "__w3cos_custom_element_upgraded".to_string());
-    let mut disconnected = (0u32, "disconnectedCallback".to_string());
     walk_subtree(root, &mut |node| {
         if found {
             return;
         }
-        upgraded.0 = node;
-        disconnected.0 = node;
         let direct = inspect_expandos
             && ELEMENT_PROPS.with(|props| {
                 let props = props.borrow();
-                props.contains_key(&upgraded) || props.contains_key(&disconnected)
+                props.get(&node).is_some_and(|entries| {
+                    entries.contains_key("__w3cos_custom_element_upgraded")
+                        || entries.contains_key("disconnectedCallback")
+                })
             });
         if direct {
             found = true;
@@ -23322,7 +23372,7 @@ pub fn binding_table_stats() -> Vec<(&'static str, u64)> {
     }
     vec![
         ("element_values", len(&ELEMENT_VALUES, |t| t.len())),
-        ("element_props", len(&ELEMENT_PROPS, |t| t.len())),
+        ("element_props", element_prop_count() as u64),
         ("known_expands", len(&KNOWN_EXPANDS, |t| t.len())),
         ("attribute_values", len(&ATTRIBUTE_VALUES, |t| t.len())),
         ("style_object_nodes", len(&STYLE_OBJECT_NODES, |t| t.len())),
@@ -23899,7 +23949,7 @@ pub(crate) fn dump_js_dom_memory(phase: &str) {
         return;
     }
     let wrappers = ELEMENT_VALUES.with(|map| map.borrow().len());
-    let props = ELEMENT_PROPS.with(|map| map.borrow().len());
+    let props = element_prop_count();
     let expands = KNOWN_EXPANDS.with(|map| map.borrow().len());
     let style_objects = STYLE_OBJECT_NODES.with(|map| map.borrow().len());
     eprintln!(
@@ -24138,6 +24188,7 @@ pub fn reset_bridge() {
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
+    CUSTOM_DOM_NAME.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
     LIFECYCLE_PROTOTYPE_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
@@ -25008,6 +25059,66 @@ mod tests {
             let element = document_value().call_method("createElement", vec![Value::string(tag)]);
             assert!(element.get_property("realmProbe").is_undefined());
         }
+    }
+
+    #[test]
+    fn expando_roundtrip_and_namespaced_prototype_stay_observable() {
+        setup();
+        let html = document_value().call_method("createElement", vec![Value::string("span")]);
+        html.set_property("expandoProbe", Value::Number(4.0));
+        assert_eq!(html.get_property("expandoProbe"), Value::Number(4.0));
+        assert_eq!(html.get_property("tagName").to_js_string(), "SPAN");
+
+        let svg = document_value().call_method(
+            "createElementNS",
+            vec![
+                Value::string("http://www.w3.org/2000/svg"),
+                Value::string("svg"),
+            ],
+        );
+        assert_eq!(
+            svg.get_property("namespaceURI").to_js_string(),
+            "http://www.w3.org/2000/svg"
+        );
+        // A later HTML element must still see HTMLElement, not the SVG
+        // prototype selected for the namespaced node.
+        let later = document_value().call_method("createElement", vec![Value::string("span")]);
+        assert_eq!(later.get_property("tagName").to_js_string(), "SPAN");
+        later.set_property("expandoProbe", Value::string("html"));
+        assert_eq!(later.get_property("expandoProbe").to_js_string(), "html");
+    }
+
+    #[test]
+    fn immediate_prototype_descriptor_probe_preserves_setter_and_getter_precedence() {
+        setup();
+        let element = document_value().call_method("createElement", vec![Value::string("div")]);
+        let prototype = window_value()
+            .get_property("Element")
+            .get_property("prototype");
+
+        w3cos_core::class::define_property(
+            &prototype,
+            "nodeType",
+            &Value::object(HashMap::from([(
+                "set".into(),
+                Value::function(|_, _| Value::Undefined),
+            )])),
+        );
+        assert!(
+            element.get_property("nodeType").is_undefined(),
+            "a setter-only descriptor must shadow the computed DOM property"
+        );
+
+        prototype.set_property(
+            "__w3cos_getter_nodeType",
+            Value::function(|_, _| Value::Number(17.0)),
+        );
+        prototype.set_property("nodeType", Value::Number(23.0));
+        assert_eq!(
+            element.get_property("nodeType"),
+            Value::Number(17.0),
+            "the existing getter-before-data precedence must be preserved"
+        );
     }
 
     #[test]
@@ -36762,6 +36873,93 @@ try {
             hits.get()
         );
         assert_eq!(hits.get(), 400);
+    }
+
+    /// Release microbench for the Code-OSS DOM property-get hotspot.
+    /// Ignored in ordinary `cargo test`; run with `--ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_dom_property_get_hot_path() {
+        setup();
+        let doc = document_value();
+        let body = doc.get_property("body");
+        let tags = ["div", "span", "button", "input", "a"];
+        let mut nodes = Vec::with_capacity(256);
+        for index in 0..256 {
+            let element = doc.call_method(
+                "createElement",
+                vec![Value::string(tags[index % tags.len()])],
+            );
+            body.call_method("appendChild", vec![element.clone()]);
+            nodes.push(element);
+        }
+        // Mix computed data, tree walks, and methods. `style` is a known
+        // expando after the first read; the others miss ELEMENT_PROPS.
+        let keys = [
+            "nodeType",
+            "tagName",
+            "className",
+            "parentNode",
+            "id",
+            "textContent",
+            "childNodes",
+            "firstChild",
+            "style",
+            "appendChild",
+        ];
+        let mut checksum = 0u64;
+        for element in &nodes {
+            for key in keys {
+                checksum = checksum.wrapping_add(element.get_property(key).identity_hash());
+            }
+        }
+        const ROUNDS: usize = 400;
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            for element in &nodes {
+                for key in keys {
+                    checksum = checksum.wrapping_add(element.get_property(key).identity_hash());
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        let gets = (ROUNDS * nodes.len() * keys.len()) as f64;
+        let ns = elapsed.as_nanos() as f64 / gets;
+        eprintln!(
+            "bench_dom_property_get_hot_path gets={gets:.0} elapsed_ms={:.2} ns_per_get={ns:.1} checksum={checksum}",
+            elapsed.as_secs_f64() * 1e3
+        );
+
+        // Same keys through the AOT inline-cache miss path. DOM receivers
+        // never fill a PropIc, so every access is a miss.
+        static ICS: [w3cos_core::PropIc; 10] = [
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+            w3cos_core::PropIc::new(),
+        ];
+        let started = Instant::now();
+        for _ in 0..ROUNDS {
+            for element in &nodes {
+                for (index, key) in keys.iter().enumerate() {
+                    checksum = checksum
+                        .wrapping_add(element.get_property_ic(key, &ICS[index]).identity_hash());
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        let ns = elapsed.as_nanos() as f64 / gets;
+        eprintln!(
+            "bench_dom_property_get_ic_miss gets={gets:.0} elapsed_ms={:.2} ns_per_get={ns:.1} checksum={checksum}",
+            elapsed.as_secs_f64() * 1e3
+        );
+        std::hint::black_box(checksum);
     }
 }
 
