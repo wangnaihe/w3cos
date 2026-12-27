@@ -1407,7 +1407,8 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         wrapper.set_property(key, value);
         return true;
     }
-    let setter_key = format!("__w3cos_setter_{key}");
+    let mut setter_buf = [0u8; 96];
+    let setter_key = dom_accessor_key(&mut setter_buf, "__w3cos_setter_", key);
     let receiver = Value::dom_node(node, realm_generation());
     if let Some(setter) = inherited_prototype_value(node, &setter_key, &receiver)
         && setter.is_callable()
@@ -1416,6 +1417,20 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         return true;
     }
     element_computed_set(node, key, value)
+}
+
+fn dom_accessor_key<'a>(
+    buf: &'a mut [u8; 96],
+    prefix: &str,
+    key: &str,
+) -> std::borrow::Cow<'a, str> {
+    let total = prefix.len() + key.len();
+    if total > buf.len() {
+        return std::borrow::Cow::Owned(format!("{prefix}{key}"));
+    }
+    buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+    buf[prefix.len()..total].copy_from_slice(key.as_bytes());
+    std::borrow::Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&buf[..total]) })
 }
 
 // Some(undefined) is an observed accessor/trap result, not a miss. Release
@@ -1594,6 +1609,141 @@ fn try_fast_dom_dispatch(node: u32, event: &Value) -> Option<bool> {
     Some(js_dispatch_event(node, event.clone()))
 }
 
+fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if !matches!(
+        key,
+        "appendChild" | "removeChild" | "matches" | "webkitMatchesSelector"
+    ) {
+        return None;
+    }
+    let node = node_id_of(receiver)?;
+    if dom_method_shadowed(node, key) {
+        return None;
+    }
+    Some(match key {
+        "appendChild" => append_child_on(node, args),
+        "removeChild" => remove_child_on(node, args),
+        _ => matches_on(node, args),
+    })
+}
+
+fn dom_method_shadowed(node: u32, key: &str) -> bool {
+    if get_expando(node, key).is_some() {
+        return true;
+    }
+    if let Some(wrapper) = memoized_element(node)
+        && let Some(object) = wrapper.object_ref_raw()
+    {
+        let object = object.borrow();
+        if object.own_getter(key).is_some()
+            || object.own_data(key).is_some()
+            || object.has_own_property(key)
+        {
+            return true;
+        }
+    }
+    thread_local! {
+        static CACHE: RefCell<(u32, u64, w3cos_std::fxhash::FxHashMap<&'static str, bool>)> =
+            RefCell::new((0, 0, w3cos_std::fxhash::FxHashMap::default()));
+    }
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    let slot = match key {
+        "appendChild" => "appendChild",
+        "removeChild" => "removeChild",
+        "matches" => "matches",
+        _ => "webkitMatchesSelector",
+    };
+    if let Some(shadowed) = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        (cache.0 == generation && cache.1 == epoch)
+            .then(|| cache.2.get(slot).copied())
+            .flatten()
+    }) {
+        return shadowed;
+    }
+    let receiver = dom_handle(node);
+    let shadowed = inherited_prototype_value(node, key, &receiver).is_some();
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation || cache.1 != epoch {
+            cache.2.clear();
+            cache.0 = generation;
+            cache.1 = epoch;
+        }
+        cache.2.insert(slot, shadowed);
+    });
+    shadowed
+}
+
+fn append_child_on(node: u32, args: &[Value]) -> Value {
+    let child = arg(args, 0);
+    let Some(cid) = node_id_of(&child) else {
+        if child.get_property("nodeType").to_u32() == 9 {
+            dom_exception("Documents cannot be inserted", "HierarchyRequestError");
+        }
+        type_error("appendChild requires a Node");
+    };
+    insert_child_or_fragment(node, cid, None);
+    child
+}
+
+fn remove_child_on(node: u32, args: &[Value]) -> Value {
+    let child = arg(args, 0);
+    let Some(cid) = node_id_of(&child) else {
+        if child.get_property("nodeType").to_u32() == 9 {
+            dom_exception("The node is not a child of this parent", "NotFoundError");
+        }
+        type_error("removeChild requires a Node");
+    };
+    if dom::parent_node(cid) != Some(node) {
+        dom_exception("The node is not a child of this parent", "NotFoundError");
+    }
+    let was_connected = dom::is_connected(cid);
+    let notify_disconnected = was_connected && disconnected_lifecycle_may_be_observable(cid);
+    dom::remove_child(node, cid);
+    release_element_subtree(cid);
+    if notify_disconnected {
+        crate::custom_elements_web::disconnected_subtree(&child);
+    }
+    child
+}
+
+fn matches_on(node: u32, args: &[Value]) -> Value {
+    if args.is_empty() {
+        type_error("matches requires one argument");
+    }
+    let sel = arg(args, 0).to_js_string();
+    let owner_document = get_expando(node, "ownerDocument").unwrap_or_else(document_value);
+    let hash = owner_document
+        .get_property("location")
+        .get_property("hash")
+        .to_js_string();
+    let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
+    if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
+        let parts = selector_chain_parts(&sel);
+        if parts.is_empty() {
+            dom_exception("Invalid selector", "SyntaxError");
+        }
+        return Value::Bool(matches_selector_chain_in_scope(node, &parts, Some(node)));
+    }
+    match dom::matches_selector_with_target(node, &sel, target_id) {
+        Ok(true) => Value::Bool(true),
+        Ok(false) => {
+            let relative_match = args
+                .get(1)
+                .and_then(node_id_of)
+                .filter(|scope| dom::node_type(*scope) == 1)
+                .is_some_and(|scope| {
+                    dom::matches_selector_relative_to_scope(node, &sel, scope, target_id)
+                        .is_ok_and(|matched| matched)
+                });
+            Value::Bool(relative_match)
+        }
+        Err(()) => dom_exception("Invalid selector", "SyntaxError"),
+    }
+}
+
 fn note_collection_length_write(value: &Value) {
     let Some(bits) = value.object_identity_bits() else {
         return;
@@ -1692,6 +1842,7 @@ fn ensure_dom_fast() {
     let _ = w3cos_core::install_fast_collection_get(try_fast_collection);
     let _ = w3cos_core::install_length_write_hook(note_collection_length_write);
     let _ = w3cos_core::install_fast_dom_dispatch(try_fast_dom_dispatch);
+    let _ = w3cos_core::install_fast_dom_method(try_fast_dom_method);
     w3cos_core::intrinsics::install_dom_fast(w3cos_core::intrinsics::DomFast {
         create_element: fast_create_element,
         create_text: fast_create_text,
@@ -2476,6 +2627,7 @@ fn collection_value(
     static_items: Option<Rc<Vec<Value>>>,
     class_name: &'static str,
     child_nodes_root: Option<u32>,
+    count: Option<Rc<dyn Fn() -> usize>>,
 ) -> Value {
     let generation = realm_generation();
     let snapshot_provider = provider.clone();
@@ -2522,6 +2674,7 @@ fn collection_value(
         ),
     ]);
     let get_provider = provider.clone();
+    let get_count = count.clone();
     let get_static_items = static_items.clone();
     let descriptor_provider = provider.clone();
     let descriptor_static_items = static_items.clone();
@@ -2574,6 +2727,8 @@ fn collection_value(
                         items.len()
                     } else if let Some(node) = child_nodes_root {
                         child_node_count(node)
+                    } else if let Some(count) = get_count.as_ref() {
+                        count()
                     } else {
                         get_provider().len()
                     };
@@ -2686,20 +2841,49 @@ pub(crate) fn node_list(items: Vec<Value>) -> Value {
         Some(items),
         "NodeList",
         None,
+        None,
     )
 }
 
 fn live_node_list(provider: impl Fn() -> Vec<Value> + 'static) -> Value {
-    collection_value(Rc::new(provider), None, "NodeList", None)
+    collection_value(Rc::new(provider), None, "NodeList", None, None)
 }
 
 fn html_collection(provider: impl Fn() -> Vec<Value> + 'static) -> Value {
-    collection_value(Rc::new(provider), None, "HTMLCollection", None)
+    collection_value(Rc::new(provider), None, "HTMLCollection", None, None)
+}
+
+/// Live element collections count matching nodes without wrapping each one.
+/// `length` is the common DOM query; wrapping stays on indexed access.
+fn html_collection_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
+    let ids = Rc::new(ids);
+    let count_ids = ids.clone();
+    let item_ids = ids;
+    collection_value(
+        Rc::new(move || item_ids().into_iter().map(dom_handle).collect()),
+        None,
+        "HTMLCollection",
+        None,
+        Some(Rc::new(move || count_ids().len())),
+    )
+}
+
+fn live_node_list_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
+    let ids = Rc::new(ids);
+    let count_ids = ids.clone();
+    let item_ids = ids;
+    collection_value(
+        Rc::new(move || item_ids().into_iter().map(dom_handle).collect()),
+        None,
+        "NodeList",
+        None,
+        Some(Rc::new(move || count_ids().len())),
+    )
 }
 
 fn element_or_null(node: Option<u32>) -> Value {
     match node {
-        Some(id) => element_value(id),
+        Some(id) => dom_handle(id),
         None => Value::Null,
     }
 }
@@ -2710,6 +2894,8 @@ thread_local! {
     static CHILD_INDEX: RefCell<Option<(u32, u64, Vec<u32>, u64)>> = const { RefCell::new(None) };
     static COLLECTION_ROOTS: RefCell<HashMap<u64, (u32, Value)>> = RefCell::new(HashMap::new());
     static LENGTH_SHADOWS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
+    static CLASS_LIST_NODES: RefCell<w3cos_std::fxhash::FxHashMap<u64, u32>> =
+        RefCell::new(w3cos_std::fxhash::FxHashMap::default());
 }
 
 fn ensure_child_index(parent: u32) {
@@ -2845,10 +3031,11 @@ fn child_nodes_value(node: u32) -> Value {
     // live lists (including global/virtual Document children) retain their
     // providers, as do this list's snapshot and reflection operations.
     let list = collection_value(
-        Rc::new(move || dom::children(node).into_iter().map(element_value).collect()),
+        Rc::new(move || dom::children(node).into_iter().map(dom_handle).collect()),
         None,
         "NodeList",
         Some(node),
+        None,
     );
     set_expando(node, "childNodes", list.clone());
     list
@@ -3730,6 +3917,26 @@ fn query_selector_argument(args: &[Value], validation_node: u32) -> String {
         type_error("querySelector requires a selector");
     }
     let selector = arg(args, 0).to_js_string();
+    if !query_selector_is_valid(&selector, validation_node) {
+        dom_exception("Invalid selector", "SyntaxError");
+    }
+    selector
+}
+
+fn query_selector_is_valid(selector: &str, validation_node: u32) -> bool {
+    thread_local! {
+        static CACHE: RefCell<(u32, w3cos_std::fxhash::FxHashMap<String, bool>)> =
+            RefCell::new((0, w3cos_std::fxhash::FxHashMap::default()));
+    }
+    let generation = realm_generation();
+    if let Some(valid) = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        (cache.0 == generation)
+            .then(|| cache.1.get(selector).copied())
+            .flatten()
+    }) {
+        return valid;
+    }
     let selector_for_validation = [
         ":focus-within",
         ":popover-open",
@@ -3740,16 +3947,24 @@ fn query_selector_argument(args: &[Value], validation_node: u32) -> String {
         ":scope",
     ]
     .into_iter()
-    .fold(selector.clone(), |selector, pseudo| {
+    .fold(selector.to_string(), |selector, pseudo| {
         selector.replace(pseudo, ":root")
     });
     let selector_for_validation = selector_for_static_validation(&selector_for_validation);
-    if dom::matches_selector(validation_node, &selector_for_validation).is_err()
-        && !w3cos_dom::stylesheet::selector_list_is_valid(&selector_for_validation)
-    {
-        dom_exception("Invalid selector", "SyntaxError");
-    }
-    selector
+    let valid = dom::matches_selector(validation_node, &selector_for_validation).is_ok()
+        || w3cos_dom::stylesheet::selector_list_is_valid(&selector_for_validation);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            cache.1.clear();
+            cache.0 = generation;
+        }
+        if cache.1.len() >= 256 {
+            cache.1.clear();
+        }
+        cache.1.insert(selector.to_string(), valid);
+    });
+    valid
 }
 
 fn query_live_document_all(selector: &str) -> Vec<u32> {
@@ -5525,9 +5740,11 @@ fn append_html_fragment_mode(parent: u32, html: &str, sanitize: bool) {
         parent, html, sanitize,
     ) {
         Ok(()) => {
-            for child in dom::children(parent) {
-                if !existing_children.contains(&child) {
-                    crate::custom_elements_web::upgrade_subtree(&element_value(child));
+            if crate::custom_elements_web::has_definitions() {
+                for child in dom::children(parent) {
+                    if !existing_children.contains(&child) {
+                        crate::custom_elements_web::upgrade_subtree(&dom_handle(child));
+                    }
                 }
             }
         }
@@ -5867,7 +6084,7 @@ fn parsed_document_value(
         func(move |_, args| {
             let selector = query_selector_argument(&args, root);
             if query_selector_matches(root, &selector, Some(root)) {
-                return element_value(root);
+                return dom_handle(root);
             }
             element_or_null(query_selector_first_scoped(Some(root), &selector))
         }),
@@ -5881,7 +6098,7 @@ fn parsed_document_value(
                 matches.push(root);
             }
             matches.extend(query_selector_all_scoped(Some(root), &selector));
-            node_list(matches.into_iter().map(element_value).collect())
+            node_list(matches.into_iter().map(dom_handle).collect())
         }),
     );
     props.insert(
@@ -5898,11 +6115,10 @@ fn parsed_document_value(
         "getElementsByTagName".to_string(),
         func(move |_, args| {
             let tag = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(root)
                     .into_iter()
                     .filter(|node| element_matches_tag_name(*node, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -5912,11 +6128,10 @@ fn parsed_document_value(
         func(move |_, args| {
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(root)
                     .into_iter()
                     .filter(|node| element_matches_namespace(*node, &namespace, &local_name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -5925,11 +6140,10 @@ fn parsed_document_value(
         "getElementsByClassName".to_string(),
         func(move |_, args| {
             let class_names = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(root)
                     .into_iter()
                     .filter(|node| element_matches_class_names(*node, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -6585,11 +6799,10 @@ pub(crate) fn empty_document_value(content_type: &str, prototype_name: &str) -> 
         func(move |document, args| {
             let tag = arg(&args, 0).to_js_string();
             let provider_document = document.clone();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 virtual_document_elements(&provider_document)
                     .into_iter()
                     .filter(|node| element_matches_tag_name(*node, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -6600,11 +6813,10 @@ pub(crate) fn empty_document_value(content_type: &str, prototype_name: &str) -> 
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
             let provider_document = document.clone();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 virtual_document_elements(&provider_document)
                     .into_iter()
                     .filter(|node| element_matches_namespace(*node, &namespace, &local_name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -6614,11 +6826,10 @@ pub(crate) fn empty_document_value(content_type: &str, prototype_name: &str) -> 
         func(|document, args| {
             let class_names = arg(&args, 0).to_js_string();
             let provider_document = document.clone();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 virtual_document_elements(&provider_document)
                     .into_iter()
                     .filter(|node| element_matches_class_names(*node, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -10506,38 +10717,20 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }
         "parentElement" => match dom::parent_node(node) {
             Some(0) => Value::Null,
-            Some(p) if dom::node_type(p) == 1 => element_value(p),
+            Some(p) if dom::node_type(p) == 1 => dom_handle(p),
             _ => Value::Null,
         },
-        "children" => html_collection(move || {
-            child_elements(node)
-                .into_iter()
-                .map(element_value)
-                .collect()
-        }),
-        "tBodies" if dom::tag_name(node) == "table" => html_collection(move || {
-            child_elements_with_tags(node, &["tbody"])
-                .into_iter()
-                .map(element_value)
-                .collect()
-        }),
-        "rows" if dom::tag_name(node) == "table" => {
-            html_collection(move || table_rows(node).into_iter().map(element_value).collect())
+        "children" => html_collection_nodes(move || child_elements(node)),
+        "tBodies" if dom::tag_name(node) == "table" => {
+            html_collection_nodes(move || child_elements_with_tags(node, &["tbody"]))
         }
+        "rows" if dom::tag_name(node) == "table" => html_collection_nodes(move || table_rows(node)),
         "rows" if matches!(dom::tag_name(node).as_str(), "thead" | "tbody" | "tfoot") => {
-            html_collection(move || {
-                child_elements_with_tags(node, &["tr"])
-                    .into_iter()
-                    .map(element_value)
-                    .collect()
-            })
+            html_collection_nodes(move || child_elements_with_tags(node, &["tr"]))
         }
-        "cells" if dom::tag_name(node) == "tr" => html_collection(move || {
-            child_elements_with_tags(node, &["td", "th"])
-                .into_iter()
-                .map(element_value)
-                .collect()
-        }),
+        "cells" if dom::tag_name(node) == "tr" => {
+            html_collection_nodes(move || child_elements_with_tags(node, &["td", "th"]))
+        }
         "deleteRow" if dom::tag_name(node) == "table" => func(move |_, args| {
             remove_indexed_table_row(table_rows(node), arg(&args, 0));
             Value::Undefined
@@ -11064,38 +11257,8 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }
 
         // ── Tree mutation ──
-        "appendChild" => func_slice(move |_, args| {
-            let child = arg(&args, 0);
-            let Some(cid) = node_id_of(&child) else {
-                if child.get_property("nodeType").to_u32() == 9 {
-                    dom_exception("Documents cannot be inserted", "HierarchyRequestError");
-                }
-                type_error("appendChild requires a Node");
-            };
-            insert_child_or_fragment(node, cid, None);
-            child
-        }),
-        "removeChild" => func_slice(move |_, args| {
-            let child = arg(&args, 0);
-            let Some(cid) = node_id_of(&child) else {
-                if child.get_property("nodeType").to_u32() == 9 {
-                    dom_exception("The node is not a child of this parent", "NotFoundError");
-                }
-                type_error("removeChild requires a Node");
-            };
-            if dom::parent_node(cid) != Some(node) {
-                dom_exception("The node is not a child of this parent", "NotFoundError");
-            }
-            let was_connected = dom::is_connected(cid);
-            let notify_disconnected =
-                was_connected && disconnected_lifecycle_may_be_observable(cid);
-            dom::remove_child(node, cid);
-            release_element_subtree(cid);
-            if notify_disconnected {
-                crate::custom_elements_web::disconnected_subtree(&child);
-            }
-            child
-        }),
+        "appendChild" => func_slice(move |_, args| append_child_on(node, args)),
+        "removeChild" => func_slice(move |_, args| remove_child_on(node, args)),
         "insertBefore" => func(move |_, args| {
             if args.len() < 2 {
                 type_error("insertBefore requires 2 arguments");
@@ -11279,7 +11442,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             let deep = arg(&args, 0).to_bool();
             let clone = dom::clone_node(node, deep);
             copy_cloned_node_identity(node, clone);
-            element_value(clone)
+            dom_handle(clone)
         }),
         "remove" => func(move |_, _| {
             if let Some(parent) = dom::parent_node(node) {
@@ -11510,40 +11673,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }),
 
         // ── Selectors ──
-        "matches" | "webkitMatchesSelector" => func_slice(move |_, args| {
-            if args.is_empty() {
-                type_error("matches requires one argument");
-            }
-            let sel = arg(&args, 0).to_js_string();
-            let owner_document = get_expando(node, "ownerDocument").unwrap_or_else(document_value);
-            let hash = owner_document
-                .get_property("location")
-                .get_property("hash")
-                .to_js_string();
-            let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
-            if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
-                let parts = selector_chain_parts(&sel);
-                if parts.is_empty() {
-                    dom_exception("Invalid selector", "SyntaxError");
-                }
-                return Value::Bool(matches_selector_chain_in_scope(node, &parts, Some(node)));
-            }
-            match dom::matches_selector_with_target(node, &sel, target_id) {
-                Ok(true) => Value::Bool(true),
-                Ok(false) => {
-                    let relative_match = args
-                        .get(1)
-                        .and_then(node_id_of)
-                        .filter(|scope| dom::node_type(*scope) == 1)
-                        .is_some_and(|scope| {
-                            dom::matches_selector_relative_to_scope(node, &sel, scope, target_id)
-                                .is_ok_and(|matched| matched)
-                        });
-                    Value::Bool(relative_match)
-                }
-                Err(()) => dom_exception("Invalid selector", "SyntaxError"),
-            }
-        }),
+        "matches" | "webkitMatchesSelector" => func_slice(move |_, args| matches_on(node, args)),
         "closest" => func(move |_, args| {
             let sel = arg(&args, 0).to_js_string();
             let parts = selector_chain_parts(&sel);
@@ -11552,7 +11682,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 if dom::node_type(id) == 1
                     && matches_selector_chain_in_scope(id, &parts, Some(node))
                 {
-                    return element_value(id);
+                    return dom_handle(id);
                 }
                 cur = dom::parent_node(id);
             }
@@ -11567,7 +11697,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             node_list(
                 query_selector_all_scoped(Some(node), &sel)
                     .into_iter()
-                    .map(element_value)
+                    .map(dom_handle)
                     .collect(),
             )
         }),
@@ -11581,7 +11711,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 .find(|candidate| {
                     dom::get_attribute(*candidate, "id").as_deref() == Some(id.as_str())
                 })
-                .map(element_value)
+                .map(dom_handle)
                 .unwrap_or(Value::Null)
         }),
         "getElementsByTagName" => func(move |_, args| {
@@ -11591,34 +11721,31 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 .get_property("contentType")
                 .to_js_string()
                 == "text/html";
-            html_collection(move || {
+            html_collection_nodes(move || {
                 descendant_elements(node)
                     .into_iter()
                     .filter(|candidate| element_matches_tag_name(*candidate, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
         "getElementsByTagNameNS" => func(move |_, args| {
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 descendant_elements(node)
                     .into_iter()
                     .filter(|candidate| {
                         element_matches_namespace(*candidate, &namespace, &local_name)
                     })
-                    .map(element_value)
                     .collect()
             })
         }),
         "getElementsByClassName" => func(move |_, args| {
             let class_names = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 descendant_elements(node)
                     .into_iter()
                     .filter(|candidate| element_matches_class_names(*candidate, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -13476,147 +13603,172 @@ fn write_class_value(node: u32, value: &str) {
     start_changed_transitions(node, &before, &after);
 }
 
+fn class_list_receiver(this: &Value) -> u32 {
+    let Some(bits) = this.object_identity_bits() else {
+        type_error("Illegal invocation");
+    };
+    CLASS_LIST_NODES.with(|nodes| {
+        nodes.borrow().get(&bits).copied().unwrap_or_else(|| {
+            type_error("Illegal invocation");
+        })
+    })
+}
+
+fn shared_class_list_method(slot: u8) -> Value {
+    thread_local! {
+        static METHODS: RefCell<(u32, [Option<Value>; 12])> =
+            const { RefCell::new((u32::MAX, [const { None }; 12])) };
+    }
+    let generation = realm_generation();
+    METHODS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            *cache = (generation, [const { None }; 12]);
+        }
+        if let Some(method) = cache.1[slot as usize].clone() {
+            return method;
+        }
+        let method = match slot {
+            0 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let additions = validated_class_tokens(&args);
+                let mut tokens = class_token_strings(node);
+                for addition in additions {
+                    if !tokens.contains(&addition) {
+                        tokens.push(addition);
+                    }
+                }
+                if dom::get_attribute(node, "class").is_some() || !tokens.is_empty() {
+                    write_class_tokens(node, &tokens);
+                }
+                Value::Undefined
+            }),
+            1 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let removals = validated_class_tokens(&args);
+                if dom::get_attribute(node, "class").is_some() {
+                    let mut tokens = class_token_strings(node);
+                    tokens.retain(|token| !removals.contains(token));
+                    write_class_tokens(node, &tokens);
+                }
+                Value::Undefined
+            }),
+            2 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let token = arg(&args, 0).to_js_string();
+                validate_class_token(&token);
+                let force = arg(&args, 1);
+                let mut tokens = class_token_strings(node);
+                let contains = tokens.contains(&token);
+                if !force.is_undefined() && force.to_bool() == contains {
+                    return Value::Bool(contains);
+                }
+                if contains {
+                    tokens.retain(|candidate| candidate != &token);
+                } else {
+                    tokens.push(token);
+                }
+                write_class_tokens(node, &tokens);
+                Value::Bool(!contains)
+            }),
+            3 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                Value::Bool(dom::class_list_contains(
+                    node,
+                    &arg(&args, 0).to_js_string(),
+                ))
+            }),
+            4 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let old = arg(&args, 0).to_js_string();
+                let new = arg(&args, 1).to_js_string();
+                validate_class_token_sequence(&[&old, &new]);
+                let mut tokens = class_token_strings(node);
+                let Some(old_index) = tokens.iter().position(|token| token == &old) else {
+                    return Value::Bool(false);
+                };
+                if old != new {
+                    tokens[old_index] = new;
+                    let mut seen = HashSet::new();
+                    tokens.retain(|token| seen.insert(token.clone()));
+                }
+                write_class_tokens(node, &tokens);
+                Value::Bool(true)
+            }),
+            5 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let idx = arg(&args, 0).to_u32() as usize;
+                dom::with_document(|doc| {
+                    doc.get_node(NodeId::from_u32(node))
+                        .class_list
+                        .get(idx)
+                        .map(|a| Value::string(&a.as_str()))
+                        .unwrap_or(Value::Null)
+                })
+            }),
+            6 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::string(&dom::get_attribute(node, "class").unwrap_or_default())
+            }),
+            7 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::array(class_token_values(node))
+            }),
+            8 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::array(
+                    (0..class_token_values(node).len())
+                        .map(|index| Value::Number(index as f64))
+                        .collect(),
+                )
+            }),
+            9 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::array(
+                    class_token_values(node)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, token)| {
+                            Value::array(vec![Value::Number(index as f64), token])
+                        })
+                        .collect(),
+                )
+            }),
+            10 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let callback = arg(&args, 0);
+                for (index, token) in class_token_values(node).into_iter().enumerate() {
+                    callback.call(
+                        Value::Undefined,
+                        vec![token.clone(), Value::Number(index as f64), this.clone()],
+                    );
+                }
+                Value::Undefined
+            }),
+            _ => func(|_, _| type_error("DOMTokenList.supports is not supported for classList.")),
+        };
+        cache.1[slot as usize] = Some(method.clone());
+        method
+    })
+}
+
 fn class_list_value(node: u32) -> Value {
     if let Some(v) = get_expando(node, "classList") {
         return v;
     }
     let mut props: HashMap<String, Value> = HashMap::new();
-    props.insert(
-        "add".to_string(),
-        func(move |_, args| {
-            let additions = validated_class_tokens(&args);
-            let mut tokens = class_token_strings(node);
-            for addition in additions {
-                if !tokens.contains(&addition) {
-                    tokens.push(addition);
-                }
-            }
-            if dom::get_attribute(node, "class").is_some() || !tokens.is_empty() {
-                write_class_tokens(node, &tokens);
-            }
-            Value::Undefined
-        }),
-    );
-    props.insert(
-        "remove".to_string(),
-        func(move |_, args| {
-            let removals = validated_class_tokens(&args);
-            if dom::get_attribute(node, "class").is_some() {
-                let mut tokens = class_token_strings(node);
-                tokens.retain(|token| !removals.contains(token));
-                write_class_tokens(node, &tokens);
-            }
-            Value::Undefined
-        }),
-    );
-    props.insert(
-        "toggle".to_string(),
-        func(move |_, args| {
-            let token = arg(&args, 0).to_js_string();
-            validate_class_token(&token);
-            let force = arg(&args, 1);
-            let mut tokens = class_token_strings(node);
-            let contains = tokens.contains(&token);
-            if !force.is_undefined() && force.to_bool() == contains {
-                return Value::Bool(contains);
-            }
-            if contains {
-                tokens.retain(|candidate| candidate != &token);
-            } else {
-                tokens.push(token);
-            }
-            write_class_tokens(node, &tokens);
-            Value::Bool(!contains)
-        }),
-    );
-    props.insert(
-        "contains".to_string(),
-        func(move |_, args| {
-            Value::Bool(dom::class_list_contains(
-                node,
-                &arg(&args, 0).to_js_string(),
-            ))
-        }),
-    );
-    props.insert(
-        "replace".to_string(),
-        func(move |_, args| {
-            let old = arg(&args, 0).to_js_string();
-            let new = arg(&args, 1).to_js_string();
-            validate_class_token_sequence(&[&old, &new]);
-            let mut tokens = class_token_strings(node);
-            let Some(old_index) = tokens.iter().position(|token| token == &old) else {
-                return Value::Bool(false);
-            };
-            if old != new {
-                tokens[old_index] = new;
-                let mut seen = HashSet::new();
-                tokens.retain(|token| seen.insert(token.clone()));
-            }
-            write_class_tokens(node, &tokens);
-            Value::Bool(true)
-        }),
-    );
-    props.insert(
-        "item".to_string(),
-        func(move |_, args| {
-            let idx = arg(&args, 0).to_u32() as usize;
-            dom::with_document(|doc| {
-                doc.get_node(NodeId::from_u32(node))
-                    .class_list
-                    .get(idx)
-                    .map(|a| Value::string(&a.as_str()))
-                    .unwrap_or(Value::Null)
-            })
-        }),
-    );
-    props.insert(
-        "toString".to_string(),
-        func(move |_, _| Value::string(&dom::get_attribute(node, "class").unwrap_or_default())),
-    );
-    props.insert(
-        "values".to_string(),
-        func(move |_, _| Value::array(class_token_values(node))),
-    );
-    props.insert(
-        "keys".to_string(),
-        func(move |_, _| {
-            Value::array(
-                (0..class_token_values(node).len())
-                    .map(|index| Value::Number(index as f64))
-                    .collect(),
-            )
-        }),
-    );
-    props.insert(
-        "entries".to_string(),
-        func(move |_, _| {
-            Value::array(
-                class_token_values(node)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, token)| Value::array(vec![Value::Number(index as f64), token]))
-                    .collect(),
-            )
-        }),
-    );
-    props.insert(
-        "forEach".to_string(),
-        func(move |this, args| {
-            let callback = arg(&args, 0);
-            for (index, token) in class_token_values(node).into_iter().enumerate() {
-                callback.call(
-                    Value::Undefined,
-                    vec![token.clone(), Value::Number(index as f64), this.clone()],
-                );
-            }
-            Value::Undefined
-        }),
-    );
-    props.insert(
-        "supports".to_string(),
-        func(|_, _| type_error("DOMTokenList.supports is not supported for classList.")),
-    );
+    props.insert("add".to_string(), shared_class_list_method(0));
+    props.insert("remove".to_string(), shared_class_list_method(1));
+    props.insert("toggle".to_string(), shared_class_list_method(2));
+    props.insert("contains".to_string(), shared_class_list_method(3));
+    props.insert("replace".to_string(), shared_class_list_method(4));
+    props.insert("item".to_string(), shared_class_list_method(5));
+    props.insert("toString".to_string(), shared_class_list_method(6));
+    props.insert("values".to_string(), shared_class_list_method(7));
+    props.insert("keys".to_string(), shared_class_list_method(8));
+    props.insert("entries".to_string(), shared_class_list_method(9));
+    props.insert("forEach".to_string(), shared_class_list_method(10));
+    props.insert("supports".to_string(), shared_class_list_method(11));
     // Live getters via the value.rs getter convention (plain object).
     props.insert(
         "__w3cos_getter_length".to_string(),
@@ -13655,6 +13807,11 @@ fn class_list_value(node: u32) -> Value {
         &value,
         &crate::dom_constructors::prototype("DOMTokenList"),
     );
+    if let Some(bits) = value.object_identity_bits() {
+        CLASS_LIST_NODES.with(|nodes| {
+            nodes.borrow_mut().insert(bits, node);
+        });
+    }
     set_expando(node, "classList", value.clone());
     value
 }
@@ -19092,7 +19249,7 @@ fn build_document_value() -> Value {
             node_list(
                 query_live_document_all(&sel)
                     .into_iter()
-                    .map(element_value)
+                    .map(dom_handle)
                     .collect(),
             )
         }),
@@ -19136,11 +19293,10 @@ fn build_document_value() -> Value {
             let tag = arg(&args, 0).to_js_string();
             let html_document =
                 document_value().get_property("contentType").to_js_string() == "text/html";
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| element_matches_tag_name(*node, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -19150,11 +19306,10 @@ fn build_document_value() -> Value {
         func(|_, args| {
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| element_matches_namespace(*node, &namespace, &local_name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -19163,11 +19318,10 @@ fn build_document_value() -> Value {
         "getElementsByClassName".to_string(),
         func(|_, args| {
             let class_names = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| element_matches_class_names(*node, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -19176,11 +19330,10 @@ fn build_document_value() -> Value {
         "getElementsByName".to_string(),
         func(|_, args| {
             let name = arg(&args, 0).to_js_string();
-            live_node_list(move || {
+            live_node_list_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| dom::get_attribute(*node, "name").as_deref() == Some(&name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -23297,6 +23450,7 @@ pub fn reset_bridge() {
     CHILD_INDEX.with(|cache| cache.borrow_mut().take());
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
+    CLASS_LIST_NODES.with(|nodes| nodes.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
     CUSTOM_DOM_NAME.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
@@ -28056,7 +28210,9 @@ mod tests {
         assert_eq!(all.get_property("length").to_number(), 1.0);
         let missing = doc.call_method("querySelector", vec![Value::string("#nope")]);
         assert!(missing.is_null());
-
+        let tagged = doc.call_method("getElementsByTagName", vec![Value::string("div")]);
+        assert!(tagged.get_property("length").to_number() >= 1.0);
+        assert!(tagged.get_property("0") == div);
         let empty = create_in_body("div");
         empty.set_property("id", Value::string(""));
         assert!(

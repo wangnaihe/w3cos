@@ -2527,6 +2527,11 @@ impl Extend<(u32, AotCapture)> for AotCaptureMap {
 
 static FAST_DOM_DISPATCH: OnceLock<fn(u32, &Value) -> Option<bool>> = OnceLock::new();
 
+/// Runtime hook for builtin DOM methods on a live node.
+///
+/// `None` keeps ordinary lookup, so an own or prototype override still runs.
+static FAST_DOM_METHOD: OnceLock<fn(&Value, &str, &[Value]) -> Option<Value>> = OnceLock::new();
+
 /// `None` asks for `length`. `Some(index)` is a canonical numeric index.
 static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>> = OnceLock::new();
 
@@ -2536,6 +2541,17 @@ static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>>
 /// The first registration wins.
 pub fn install_fast_dom_dispatch(hook: fn(u32, &Value) -> Option<bool>) {
     let _ = FAST_DOM_DISPATCH.set(hook);
+}
+
+/// Runtime hook for unshadowed `appendChild` / `removeChild` / `matches`.
+///
+/// The first registration wins.
+pub fn install_fast_dom_method(hook: fn(&Value, &str, &[Value]) -> Option<Value>) {
+    let _ = FAST_DOM_METHOD.set(hook);
+}
+
+fn fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    FAST_DOM_METHOD.get()?(receiver, key, args)
 }
 
 /// Runtime hook for `childNodes.length` and `childNodes[n]`.
@@ -4273,6 +4289,9 @@ impl Value {
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
             return value;
         }
+        if let Some(value) = fast_dom_method(self, key, &args) {
+            return value;
+        }
         if key == "__w3cos_symbol_iterator" {
             if let Some(iterator) = acquire_custom_iterator(self, "__w3cos_symbol_iterator", args) {
                 return iterator;
@@ -4850,6 +4869,9 @@ impl Value {
             return string_char_code_at(&string, args.first());
         }
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_method(self, key, args) {
             return value;
         }
         if matches!(
