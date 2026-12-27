@@ -1617,7 +1617,10 @@ fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Va
         return None;
     }
     let node = node_id_of(receiver)?;
-    if dom_method_shadowed(node, key) {
+    // Silent lookup walks the receiver's actual wrapper prototype and never
+    // invokes getters or Proxy traps. Accessors, proxies, and authored data
+    // all fall back to ordinary method lookup.
+    if !matches!(silent_lookup(receiver, key), SilentLookup::Missing) {
         return None;
     }
     Some(match key {
@@ -1625,55 +1628,6 @@ fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Va
         "removeChild" => remove_child_on(node, args),
         _ => matches_on(node, args),
     })
-}
-
-fn dom_method_shadowed(node: u32, key: &str) -> bool {
-    if get_expando(node, key).is_some() {
-        return true;
-    }
-    if let Some(wrapper) = memoized_element(node)
-        && let Some(object) = wrapper.object_ref_raw()
-    {
-        let object = object.borrow();
-        if object.own_getter(key).is_some()
-            || object.own_data(key).is_some()
-            || object.has_own_property(key)
-        {
-            return true;
-        }
-    }
-    thread_local! {
-        static CACHE: RefCell<(u32, u64, w3cos_std::fxhash::FxHashMap<&'static str, bool>)> =
-            RefCell::new((0, 0, w3cos_std::fxhash::FxHashMap::default()));
-    }
-    let generation = realm_generation();
-    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
-    let slot = match key {
-        "appendChild" => "appendChild",
-        "removeChild" => "removeChild",
-        "matches" => "matches",
-        _ => "webkitMatchesSelector",
-    };
-    if let Some(shadowed) = CACHE.with(|cache| {
-        let cache = cache.borrow();
-        (cache.0 == generation && cache.1 == epoch)
-            .then(|| cache.2.get(slot).copied())
-            .flatten()
-    }) {
-        return shadowed;
-    }
-    let receiver = dom_handle(node);
-    let shadowed = inherited_prototype_value(node, key, &receiver).is_some();
-    CACHE.with(|cache| {
-        let mut cache = cache.borrow_mut();
-        if cache.0 != generation || cache.1 != epoch {
-            cache.2.clear();
-            cache.0 = generation;
-            cache.1 = epoch;
-        }
-        cache.2.insert(slot, shadowed);
-    });
-    shadowed
 }
 
 fn append_child_on(node: u32, args: &[Value]) -> Value {
@@ -2894,8 +2848,6 @@ thread_local! {
     static CHILD_INDEX: RefCell<Option<(u32, u64, Vec<u32>, u64)>> = const { RefCell::new(None) };
     static COLLECTION_ROOTS: RefCell<HashMap<u64, (u32, Value)>> = RefCell::new(HashMap::new());
     static LENGTH_SHADOWS: RefCell<HashSet<u64>> = RefCell::new(HashSet::new());
-    static CLASS_LIST_NODES: RefCell<w3cos_std::fxhash::FxHashMap<u64, u32>> =
-        RefCell::new(w3cos_std::fxhash::FxHashMap::default());
 }
 
 fn ensure_child_index(parent: u32) {
@@ -13640,14 +13592,26 @@ fn write_class_value(node: u32, value: &str) {
 }
 
 fn class_list_receiver(this: &Value) -> u32 {
-    let Some(bits) = this.object_identity_bits() else {
+    let Some(object) = this.object_ref_raw() else {
         type_error("Illegal invocation");
     };
-    CLASS_LIST_NODES.with(|nodes| {
-        nodes.borrow().get(&bits).copied().unwrap_or_else(|| {
+    let stored = {
+        let object = object.borrow();
+        if !object.has_own_property("__w3cos_class_list_node") {
             type_error("Illegal invocation");
-        })
-    })
+        }
+        object.get_direct("__w3cos_class_list_node")
+    };
+    if !stored.is_number() {
+        type_error("Illegal invocation");
+    }
+    let node = stored.to_u32();
+    if let Some(live) = get_expando(node, "classList")
+        && live.object_identity_bits() != this.object_identity_bits()
+    {
+        type_error("Illegal invocation");
+    }
+    node
 }
 
 fn shared_class_list_method(slot: u8) -> Value {
@@ -13793,6 +13757,10 @@ fn class_list_value(node: u32) -> Value {
         return v;
     }
     let mut props: HashMap<String, Value> = HashMap::new();
+    props.insert(
+        "__w3cos_class_list_node".to_string(),
+        Value::Number(node as f64),
+    );
     props.insert("add".to_string(), shared_class_list_method(0));
     props.insert("remove".to_string(), shared_class_list_method(1));
     props.insert("toggle".to_string(), shared_class_list_method(2));
@@ -13827,6 +13795,9 @@ fn class_list_value(node: u32) -> Value {
     );
     let handler = ProxyBuilder::new()
         .get(move |target, key, _receiver| {
+            if key == "__w3cos_class_list_node" {
+                return Value::Undefined;
+            }
             if let Ok(index) = key.parse::<u32>() {
                 if index.to_string() == key {
                     return class_token_strings(node)
@@ -13837,17 +13808,25 @@ fn class_list_value(node: u32) -> Value {
             }
             target.get_property(key)
         })
+        .own_keys(move |target| {
+            let mut keys = (0..class_token_strings(node).len())
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>();
+            if let Some(target) = target.as_object() {
+                for key in target.borrow().keys() {
+                    if !key.starts_with("__w3cos") && !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            Value::array(keys.into_iter().map(Value::from).collect())
+        })
         .build();
     let value = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(props, handler))));
     w3cos_core::class::set_prototype_of(
         &value,
         &crate::dom_constructors::prototype("DOMTokenList"),
     );
-    if let Some(bits) = value.object_identity_bits() {
-        CLASS_LIST_NODES.with(|nodes| {
-            nodes.borrow_mut().insert(bits, node);
-        });
-    }
     set_expando(node, "classList", value.clone());
     value
 }
@@ -23486,7 +23465,6 @@ pub fn reset_bridge() {
     CHILD_INDEX.with(|cache| cache.borrow_mut().take());
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
-    CLASS_LIST_NODES.with(|nodes| nodes.borrow_mut().clear());
     ELEMENT_PROPS.with(|c| c.borrow_mut().clear());
     CUSTOM_DOM_NAME.with(|flag| flag.set(false));
     LIFECYCLE_EXPANDO_AUTHORED.with(|authored| authored.set(false));
@@ -27657,6 +27635,175 @@ mod tests {
     }
 
     #[test]
+    fn fast_dom_method_dispatch_respects_per_prototype_overrides() {
+        setup();
+        let document = document_value();
+        let div = document.call_method("createElement", vec![Value::string("div")]);
+        let span = document.call_method("createElement", vec![Value::string("span")]);
+        let text = document.call_method("createTextNode", vec![Value::string("t")]);
+        let fragment = document.call_method("createDocumentFragment", vec![]);
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![div.clone()]);
+        div.call_method("appendChild", vec![span.clone()]);
+
+        // A clean div must not poison later probes of other node kinds.
+        assert_eq!(
+            span.call_method_slice("matches", &[Value::string("span")]),
+            Value::Bool(true)
+        );
+        assert!(
+            fragment
+                .call_method_slice(
+                    "appendChild",
+                    &[document.call_method("createElement", vec![Value::string("i")])]
+                )
+                .get_property("nodeType")
+                .to_number()
+                == 1.0
+        );
+        let _ = text;
+
+        let span_proto = window_value()
+            .get_property("HTMLSpanElement")
+            .get_property("prototype");
+        span_proto.set_property(
+            "matches",
+            Value::function(|_, _| Value::string("span-override")),
+        );
+        assert_eq!(
+            span.call_method_slice("matches", &[Value::string("span")]),
+            Value::string("span-override"),
+            "a span prototype override must not reuse a negative div probe"
+        );
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true),
+            "div must keep the builtin matcher after a span override"
+        );
+        span_proto.delete_property("matches");
+        assert_eq!(
+            span.call_method_slice("matches", &[Value::string("span")]),
+            Value::Bool(true)
+        );
+
+        let html_proto = window_value()
+            .get_property("HTMLElement")
+            .get_property("prototype");
+        w3cos_core::class::define_property(
+            &html_proto,
+            "matches",
+            &Value::object(HashMap::from([(
+                "value".into(),
+                Value::function(|_, _| Value::string("defined-override")),
+            )])),
+        );
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::string("defined-override")
+        );
+        html_proto.delete_property("matches");
+
+        let getter_hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&getter_hits);
+        html_proto.set_property(
+            "__w3cos_getter_webkitMatchesSelector",
+            Value::function(move |_, _| {
+                observed.set(observed.get() + 1);
+                Value::function(|_, _| Value::Bool(false))
+            }),
+        );
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            getter_hits.get(),
+            1,
+            "the fast path must not invoke a prototype getter before ordinary lookup"
+        );
+        html_proto.delete_property("__w3cos_getter_webkitMatchesSelector");
+
+        let replacement = Value::object(HashMap::new());
+        replacement.set_property(
+            "appendChild",
+            Value::function(|_, _| Value::string("replaced-proto")),
+        );
+        w3cos_core::class::set_prototype_of(&div, &replacement);
+        assert_eq!(
+            div.call_method_slice(
+                "appendChild",
+                &[document.call_method("createElement", vec![Value::string("b")])]
+            ),
+            Value::string("replaced-proto")
+        );
+    }
+
+    #[test]
+    fn fast_dom_method_dispatch_honors_custom_element_prototype() {
+        setup();
+        let hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hits);
+        let prototype = Value::object(HashMap::from([(
+            "matches".into(),
+            Value::function(move |_, _| {
+                observed.set(observed.get() + 1);
+                Value::Bool(false)
+            }),
+        )]));
+        let constructor = Value::function(|_, _| Value::Undefined);
+        constructor.set_property("prototype", prototype);
+        crate::custom_elements_web::custom_elements_value()
+            .call_method("define", vec![Value::string("x-fast-matches"), constructor]);
+        let element =
+            document_value().call_method("createElement", vec![Value::string("x-fast-matches")]);
+        assert_eq!(
+            element.call_method_slice("matches", &[Value::string("x-fast-matches")]),
+            Value::Bool(false)
+        );
+        assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn fast_dom_method_dispatch_does_not_invoke_prototype_proxy_traps() {
+        setup();
+        let document = document_value();
+        let div = document.call_method("createElement", vec![Value::string("div")]);
+        let hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hits);
+        let target = window_value()
+            .get_property("HTMLDivElement")
+            .get_property("prototype");
+        let forwarded = target.clone();
+        let builtin_matches = document
+            .call_method("createElement", vec![Value::string("div")])
+            .get_property("matches");
+        let handler = ProxyBuilder::new()
+            .get(move |_target, key, receiver| {
+                if key == "matches" {
+                    observed.set(observed.get() + 1);
+                    return builtin_matches.clone();
+                }
+                forwarded.get_property_with_receiver(key, receiver)
+            })
+            .build();
+        let proxy = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(
+            HashMap::new(),
+            handler,
+        ))));
+        w3cos_core::class::set_prototype_of(&div, &proxy);
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            hits.get(),
+            1,
+            "the silent probe must not invoke a prototype get trap before ordinary lookup"
+        );
+    }
+
+    #[test]
     fn element_identity_is_memoized() {
         setup();
         let doc = document_value();
@@ -28021,6 +28168,54 @@ mod tests {
             })],
         );
         assert_eq!(visited.borrow().as_slice(), ["bar"]);
+    }
+
+    #[test]
+    fn class_list_methods_use_receiver_and_illegal_invocation() {
+        setup();
+        let first = create_in_body("div");
+        let second = create_in_body("div");
+        let first_list = first.get_property("classList");
+        let second_list = second.get_property("classList");
+        let add = first_list.get_property("add");
+
+        add.call(first_list.clone(), vec![Value::string("one")]);
+        add.call_method("call", vec![first_list.clone(), Value::string("two")]);
+        add.call_method(
+            "apply",
+            vec![
+                first_list.clone(),
+                Value::array(vec![Value::string("three")]),
+            ],
+        );
+        assert_eq!(
+            first.get_property("className").to_js_string(),
+            "one two three"
+        );
+
+        add.call(second_list.clone(), vec![Value::string("other")]);
+        assert_eq!(second.get_property("className").to_js_string(), "other");
+        assert_eq!(
+            first.get_property("className").to_js_string(),
+            "one two three"
+        );
+
+        let wrong = w3cos_core::catch_js(|| {
+            add.call(Value::object(HashMap::new()), vec![Value::string("")])
+        })
+        .expect_err("a non-DOMTokenList receiver must throw");
+        assert_eq!(wrong.get_property("name").to_js_string(), "TypeError");
+        assert_eq!(
+            wrong.get_property("message").to_js_string(),
+            "Illegal invocation"
+        );
+
+        let null_this =
+            w3cos_core::catch_js(|| add.call(Value::Null, vec![Value::string("x")])).unwrap_err();
+        assert_eq!(
+            null_this.get_property("message").to_js_string(),
+            "Illegal invocation"
+        );
     }
 
     #[test]

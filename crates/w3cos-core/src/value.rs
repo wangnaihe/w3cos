@@ -3391,6 +3391,8 @@ fn dom_shape_method_key(key: &str) -> bool {
             | "insertBefore"
             | "removeChild"
             | "replaceChild"
+            | "matches"
+            | "webkitMatchesSelector"
             | "createElement"
             | "createElementNS"
             | "createTextNode"
