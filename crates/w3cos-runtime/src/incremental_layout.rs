@@ -1238,7 +1238,7 @@ fn phase_log_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("W3COS_LAYOUT_PHASES").is_some())
 }
 
-/// `W3COS_SCROLL_KEEP_PAINT_CACHE` (default off, `=1`/`true` on): when
+/// `W3COS_SCROLL_KEEP_PAINT_CACHE` (default on, `=0`/`false`/`no` off): when
 /// `definite_layout::try_apply` succeeds without changing layout or paint
 /// content, keep the paint tree and retained framebuffer, and refill the
 /// retained layout [`Cache`] from that paint tree (generation / results /
@@ -1256,8 +1256,8 @@ fn scroll_keep_paint_cache_enabled() -> bool {
             .ok()
             .as_deref()
         {
-            Some("1") | Some("true") | Some("TRUE") | Some("yes") => true,
-            _ => false,
+            Some("0") | Some("false") | Some("FALSE") | Some("no") => false,
+            _ => true,
         }
     })
 }
