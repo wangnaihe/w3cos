@@ -81,8 +81,8 @@ softbuffer = "0.4"
 
 # HTTP client for Fetch API
 # Pinned below 3.6: ureq 3.6.0 switched its default `rustls` feature from ring to
-# aws-lc-rs, which links ~850 KB more into the AOT size probe (the checked-in
-# Cargo.lock is ignored, so CI resolves the newest release on every run).
+# aws-lc-rs, which links ~850 KB more into the AOT size probe. Keep this pin
+# even with a committed Cargo.lock so a later `cargo update` cannot pick 3.6.
 # Move past 3.6 only together with an explicit rustls-no-provider + ring setup.
 ureq = { version = "~3.5", features = ["json"] }
 
