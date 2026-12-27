@@ -2527,6 +2527,11 @@ impl Extend<(u32, AotCapture)> for AotCaptureMap {
 
 static FAST_DOM_DISPATCH: OnceLock<fn(u32, &Value) -> Option<bool>> = OnceLock::new();
 
+/// Runtime hook for builtin DOM methods on a live node.
+///
+/// `None` keeps ordinary lookup, so an own or prototype override still runs.
+static FAST_DOM_METHOD: OnceLock<fn(&Value, &str, &[Value]) -> Option<Value>> = OnceLock::new();
+
 /// `None` asks for `length`. `Some(index)` is a canonical numeric index.
 static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>> = OnceLock::new();
 
@@ -2536,6 +2541,17 @@ static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>>
 /// The first registration wins.
 pub fn install_fast_dom_dispatch(hook: fn(u32, &Value) -> Option<bool>) {
     let _ = FAST_DOM_DISPATCH.set(hook);
+}
+
+/// Runtime hook for unshadowed `appendChild` / `removeChild` / `matches`.
+///
+/// The first registration wins.
+pub fn install_fast_dom_method(hook: fn(&Value, &str, &[Value]) -> Option<Value>) {
+    let _ = FAST_DOM_METHOD.set(hook);
+}
+
+fn fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    FAST_DOM_METHOD.get()?(receiver, key, args)
 }
 
 /// Runtime hook for `childNodes.length` and `childNodes[n]`.
@@ -3375,6 +3391,8 @@ fn dom_shape_method_key(key: &str) -> bool {
             | "insertBefore"
             | "removeChild"
             | "replaceChild"
+            | "matches"
+            | "webkitMatchesSelector"
             | "createElement"
             | "createElementNS"
             | "createTextNode"
@@ -3390,6 +3408,17 @@ fn dom_shape_method_key(key: &str) -> bool {
 
 fn dom_shape_data_key(key: &str) -> bool {
     matches!(key, "id" | "className" | "textContent")
+}
+
+fn dom_shape_accessor_key(key: &str) -> bool {
+    key.strip_prefix("__w3cos_getter_")
+        .or_else(|| key.strip_prefix("__w3cos_setter_"))
+        .is_some_and(|name| dom_shape_method_key(name) || dom_shape_data_key(name))
+}
+
+/// True when writing or deleting `key` can change a cached DOM shape proof.
+pub(crate) fn dom_shape_observes_key(key: &str) -> bool {
+    dom_shape_method_key(key) || dom_shape_data_key(key) || dom_shape_accessor_key(key)
 }
 
 impl Value {
@@ -3833,7 +3862,7 @@ impl Value {
     /// function is reachable through the prototype chain, the setter is
     /// invoked with the object as receiver instead of storing directly.
     pub fn try_set_property(&self, key: &str, value: Value) -> bool {
-        if dom_shape_method_key(key) {
+        if dom_shape_method_key(key) || dom_shape_accessor_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
         if let Some(node) = self.live_dom_node()
@@ -3956,7 +3985,7 @@ impl Value {
 
     /// Delete an own property and return the JavaScript-style success value.
     pub fn delete_property(&self, key: &str) -> Value {
-        if dom_shape_method_key(key) || dom_shape_data_key(key) {
+        if dom_shape_observes_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
         let deleted = match self {
@@ -4271,6 +4300,9 @@ impl Value {
     /// Invoke a property as a method while preserving the JavaScript receiver.
     pub fn call_method(&self, key: &str, args: Vec<Value>) -> Value {
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_method(self, key, &args) {
             return value;
         }
         if key == "__w3cos_symbol_iterator" {
@@ -4850,6 +4882,9 @@ impl Value {
             return string_char_code_at(&string, args.first());
         }
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_method(self, key, args) {
             return value;
         }
         if matches!(
