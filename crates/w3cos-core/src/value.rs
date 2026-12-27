@@ -2527,10 +2527,24 @@ impl Extend<(u32, AotCapture)> for AotCaptureMap {
 
 static FAST_DOM_DISPATCH: OnceLock<fn(u32, &Value) -> Option<bool>> = OnceLock::new();
 
+/// Runtime hook for `node.addEventListener` / `removeEventListener` on a DOM
+/// immediate. `false` keeps the ordinary property lookup.
+static FAST_DOM_LISTENER: OnceLock<fn(u32, &str, &[Value]) -> bool> = OnceLock::new();
+
 /// Runtime hook for builtin DOM methods on a live node.
 ///
 /// `None` keeps ordinary lookup, so an own or prototype override still runs.
 static FAST_DOM_METHOD: OnceLock<fn(&Value, &str, &[Value]) -> Option<Value>> = OnceLock::new();
+
+/// Set when script writes `dispatchEvent`, `addEventListener`, or
+/// `removeEventListener` on any object, including a DOM prototype. Fast
+/// method calls then fall back so the override is observed.
+static EVENT_SURFACE_DIRTY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Bumped whenever an event method name or prototype link may have changed.
+/// DOM fast paths cache a clean prototype walk against this stamp.
+static EVENT_SURFACE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// `None` asks for `length`. `Some(index)` is a canonical numeric index.
 static FAST_COLLECTION_GET: OnceLock<fn(&Value, Option<usize>) -> Option<Value>> = OnceLock::new();
@@ -2543,6 +2557,13 @@ pub fn install_fast_dom_dispatch(hook: fn(u32, &Value) -> Option<bool>) {
     let _ = FAST_DOM_DISPATCH.set(hook);
 }
 
+/// Runtime hook for builtin `addEventListener` / `removeEventListener`.
+///
+/// The first registration wins. Returning `false` keeps ordinary lookup.
+pub fn install_fast_dom_listener(hook: fn(u32, &str, &[Value]) -> bool) {
+    let _ = FAST_DOM_LISTENER.set(hook);
+}
+
 /// Runtime hook for unshadowed `appendChild` / `removeChild` / `matches`.
 ///
 /// The first registration wins.
@@ -2552,6 +2573,40 @@ pub fn install_fast_dom_method(hook: fn(&Value, &str, &[Value]) -> Option<Value>
 
 fn fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
     FAST_DOM_METHOD.get()?(receiver, key, args)
+}
+
+pub(crate) fn note_event_surface_key(key: &str) {
+    let name = key
+        .strip_prefix("__w3cos_getter_")
+        .or_else(|| key.strip_prefix("__w3cos_setter_"))
+        .unwrap_or(key);
+    if matches!(
+        name,
+        "dispatchEvent" | "addEventListener" | "removeEventListener"
+    ) {
+        note_event_surface_prototype_change();
+    }
+}
+
+/// Record that a prototype link or event-method name may have changed.
+pub fn note_event_surface_prototype_change() {
+    EVENT_SURFACE_DIRTY.store(true, std::sync::atomic::Ordering::Relaxed);
+    EVENT_SURFACE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Stamp for caches that remember a node still uses the builtin event methods.
+pub fn event_surface_generation() -> u64 {
+    EVENT_SURFACE_GEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True after any write or delete of a builtin event method.
+pub fn event_surface_dirty() -> bool {
+    EVENT_SURFACE_DIRTY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tests and realm reset restore the builtin event surface.
+pub fn clear_event_surface_dirty() {
+    EVENT_SURFACE_DIRTY.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Runtime hook for `childNodes.length` and `childNodes[n]`.
@@ -2624,6 +2679,15 @@ fn fast_dom_dispatch(receiver: &Value, key: &str, event: Option<&Value>) -> Opti
     let event = event?;
     let hook = FAST_DOM_DISPATCH.get()?;
     hook(node, event).map(Value::Bool)
+}
+
+fn fast_dom_listener(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if key != "addEventListener" && key != "removeEventListener" {
+        return None;
+    }
+    let node = receiver.live_dom_node()?;
+    let hook = FAST_DOM_LISTENER.get()?;
+    hook(node, key, args).then_some(Value::Undefined)
 }
 
 /// Native AOT factory entrypoint. Captures are borrowed so a call does not
@@ -3132,6 +3196,7 @@ impl FunctionData {
     }
 
     pub fn set_property(&self, key: &str, value: Value) {
+        note_event_surface_key(key);
         if self.meta_property(key).is_some() {
             // [[Writable]]: false. Module code is strict, so OrdinarySet's
             // false result throws (ECMA-262 PutValue step 6.d).
@@ -3153,6 +3218,7 @@ impl FunctionData {
     }
 
     pub fn delete_property(&self, key: &str) {
+        note_event_surface_key(key);
         if key == "prototype" {
             self.clear_prototype_pending();
         }
@@ -3862,6 +3928,7 @@ impl Value {
     /// function is reachable through the prototype chain, the setter is
     /// invoked with the object as receiver instead of storing directly.
     pub fn try_set_property(&self, key: &str, value: Value) -> bool {
+        note_event_surface_key(key);
         if dom_shape_method_key(key) || dom_shape_accessor_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
@@ -3985,6 +4052,7 @@ impl Value {
 
     /// Delete an own property and return the JavaScript-style success value.
     pub fn delete_property(&self, key: &str) -> Value {
+        note_event_surface_key(key);
         if dom_shape_observes_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
@@ -4300,6 +4368,9 @@ impl Value {
     /// Invoke a property as a method while preserving the JavaScript receiver.
     pub fn call_method(&self, key: &str, args: Vec<Value>) -> Value {
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_listener(self, key, &args) {
             return value;
         }
         if let Some(value) = fast_dom_method(self, key, &args) {
@@ -4882,6 +4953,9 @@ impl Value {
             return string_char_code_at(&string, args.first());
         }
         if let Some(value) = fast_dom_dispatch(self, key, args.first()) {
+            return value;
+        }
+        if let Some(value) = fast_dom_listener(self, key, args) {
             return value;
         }
         if let Some(value) = fast_dom_method(self, key, args) {
