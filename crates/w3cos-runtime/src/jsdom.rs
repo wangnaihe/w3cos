@@ -257,7 +257,7 @@ enum OneListener {
 struct ListenerStore {
     items: Vec<JsListener>,
     /// Built on the first mutation. `None` keeps the thread-local initializer const.
-    index: Option<HashMap<(u32, EventType), Vec<u32>>>,
+    index: Option<w3cos_std::fxhash::FxHashMap<(u32, EventType), Vec<u32>>>,
     /// Node id to a single non-capture listener. Misses fall back to `index`.
     ones: Vec<Option<OneListener>>,
     capture_count: u32,
@@ -280,7 +280,7 @@ impl ListenerStore {
         let key = (listener.node, listener.event_type);
         let idx = self.items.len() as u32;
         self.index
-            .get_or_insert_with(HashMap::new)
+            .get_or_insert_with(w3cos_std::fxhash::FxHashMap::default)
             .entry(key)
             .or_default()
             .push(idx);
@@ -459,7 +459,8 @@ impl ListenerStore {
     }
 
     fn reindex(&mut self) {
-        let mut index: HashMap<(u32, EventType), Vec<u32>> = HashMap::new();
+        let mut index: w3cos_std::fxhash::FxHashMap<(u32, EventType), Vec<u32>> =
+            w3cos_std::fxhash::FxHashMap::default();
         self.capture_count = 0;
         for (idx, listener) in self.items.iter().enumerate() {
             if listener.capture {
@@ -1191,6 +1192,9 @@ pub(crate) fn set_expando(node: u32, key: &str, value: Value) {
     if key == "dispatchEvent" {
         note_dispatch_override();
     }
+    if matches!(key, "addEventListener" | "removeEventListener") {
+        note_listener_override();
+    }
     if key == "ownerDocument" && is_default_document(&value) {
         return;
     }
@@ -1516,6 +1520,9 @@ fn dom_imm_get(node: u32, key: &str) -> Value {
     if key == "dispatchEvent" {
         return element_dispatch_method(node);
     }
+    if key == "addEventListener" || key == "removeEventListener" {
+        return element_listener_method(node, key);
+    }
     if matches!(key, "__proto__" | "constructor") {
         return dom_imm_materialize(node).get_property(key);
     }
@@ -1547,6 +1554,9 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
     if key == "dispatchEvent" {
         note_dispatch_override();
     }
+    if matches!(key, "addEventListener" | "removeEventListener") {
+        note_listener_override();
+    }
     if key == "__proto__" {
         return dom_imm_materialize(node).try_set_property(key, value);
     }
@@ -1554,7 +1564,8 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         wrapper.set_property(key, value);
         return true;
     }
-    let setter_key = format!("__w3cos_setter_{key}");
+    let mut setter_buf = [0u8; 96];
+    let setter_key = dom_accessor_key(&mut setter_buf, "__w3cos_setter_", key);
     let receiver = Value::dom_node(node, realm_generation());
     if let Some(setter) = inherited_prototype_value(node, &setter_key, &receiver)
         && setter.is_callable()
@@ -1563,6 +1574,20 @@ fn dom_imm_set(node: u32, key: &str, value: Value) -> bool {
         return true;
     }
     element_computed_set(node, key, value)
+}
+
+fn dom_accessor_key<'a>(
+    buf: &'a mut [u8; 96],
+    prefix: &str,
+    key: &str,
+) -> std::borrow::Cow<'a, str> {
+    let total = prefix.len() + key.len();
+    if total > buf.len() {
+        return std::borrow::Cow::Owned(format!("{prefix}{key}"));
+    }
+    buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+    buf[prefix.len()..total].copy_from_slice(key.as_bytes());
+    std::borrow::Cow::Borrowed(unsafe { std::str::from_utf8_unchecked(&buf[..total]) })
 }
 
 // Some(undefined) is an observed accessor/trap result, not a miss. Release
@@ -1687,6 +1712,8 @@ fn pin_dom_wrapper(node: u32) {
     let proto = w3cos_core::class::get_prototype_of(&value);
     if proto.is_object() {
         set_expando(node, "__w3cos_custom_prototype", proto);
+        ANY_CUSTOM_EVENT_PROTO.with(|flag| flag.set(true));
+        REALM_EVENT_CLEAN.with(|stamp| stamp.set(0));
     }
     ELEMENT_VALUES.with(|cache| {
         cache.borrow_mut().insert(node, ElementMemo::Pinned(value));
@@ -1733,14 +1760,290 @@ fn dispatch_unbubbled_slotted(node: u32, event: &Value) -> Option<bool> {
     Some(!canceled)
 }
 
+fn try_fast_dom_listener(node: u32, key: &str, args: &[Value]) -> bool {
+    if event_method_overridden(node, key) {
+        return false;
+    }
+    match key {
+        "addEventListener" => {
+            js_add_event_listener(
+                node,
+                &args
+                    .first()
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                    .to_js_string(),
+                args.get(1).cloned().unwrap_or(Value::Undefined),
+                args.get(2).cloned().unwrap_or(Value::Undefined),
+            );
+            true
+        }
+        "removeEventListener" => {
+            js_remove_event_listener(
+                node,
+                &args
+                    .first()
+                    .cloned()
+                    .unwrap_or(Value::Undefined)
+                    .to_js_string(),
+                args.get(1).cloned().unwrap_or(Value::Undefined),
+                args.get(2).cloned().unwrap_or(Value::Undefined),
+            );
+            true
+        }
+        _ => false,
+    }
+}
+
 fn try_fast_dom_dispatch(node: u32, event: &Value) -> Option<bool> {
-    if DISPATCH_OVERRIDE.with(Cell::get) {
+    if event_method_overridden(node, "dispatchEvent") {
         return None;
     }
     if let Some(result) = dispatch_unbubbled_slotted(node, event) {
         return Some(result);
     }
     Some(js_dispatch_event(node, event.clone()))
+}
+
+fn try_fast_dom_method(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if matches!(key, "createElement" | "createTextNode") {
+        return try_fast_document_create(receiver, key, args);
+    }
+    if !matches!(
+        key,
+        "appendChild" | "removeChild" | "matches" | "webkitMatchesSelector"
+    ) {
+        return None;
+    }
+    let node = node_id_of(receiver)?;
+    // Walk the receiver's actual wrapper prototype without invoking getters
+    // or Proxy traps. Accessors, proxies, and authored data fall back to
+    // ordinary method lookup.
+    if dom_method_shadowed(node, receiver, key) {
+        return None;
+    }
+    Some(match key {
+        "appendChild" => append_child_on(node, args),
+        "removeChild" => remove_child_on(node, args),
+        _ => matches_on(node, args),
+    })
+}
+
+fn dom_method_shadowed(node: u32, receiver: &Value, key: &str) -> bool {
+    if get_expando(node, key).is_some() {
+        return true;
+    }
+    let mut getter_buf = [0u8; 96];
+    let mut setter_buf = [0u8; 96];
+    let getter = dom_accessor_key(&mut getter_buf, "__w3cos_getter_", key);
+    let setter = dom_accessor_key(&mut setter_buf, "__w3cos_setter_", key);
+    if get_expando(node, &getter).is_some() || get_expando(node, &setter).is_some() {
+        return true;
+    }
+    let prototype = if let Some(wrapper) = memoized_element(node) {
+        let Some(object) = wrapper.object_ref_raw() else {
+            return true;
+        };
+        let object = object.borrow();
+        if object.own_getter(key).is_some()
+            || object.own_setter(key).is_some()
+            || object
+                .own_data(key)
+                .is_some_and(|data| !data.is_undefined())
+        {
+            return true;
+        }
+        match object.untrapped_prototype() {
+            Some(prototype) => prototype,
+            None => return true,
+        }
+    } else if let Some(object) = receiver.object_ref_raw() {
+        let object = object.borrow();
+        if object.has_get_trap()
+            || object.own_getter(key).is_some()
+            || object.own_setter(key).is_some()
+            || object
+                .own_data(key)
+                .is_some_and(|data| !data.is_undefined())
+        {
+            return true;
+        }
+        match object.untrapped_prototype() {
+            Some(prototype) => prototype,
+            None => return true,
+        }
+    } else {
+        cached_node_prototype(node)
+    };
+
+    let slot = match key {
+        "appendChild" => "appendChild",
+        "removeChild" => "removeChild",
+        "matches" => "matches",
+        _ => "webkitMatchesSelector",
+    };
+    let generation = realm_generation();
+    let epoch = w3cos_core::intrinsics::dom_shape_epoch();
+    let proto_bits = prototype.object_identity_bits().unwrap_or(0);
+    thread_local! {
+        static CACHE: RefCell<(u32, u64, w3cos_std::fxhash::FxHashMap<(u64, &'static str), bool>)> =
+            RefCell::new((0, 0, w3cos_std::fxhash::FxHashMap::default()));
+    }
+    if proto_bits != 0
+        && let Some(shadowed) = CACHE.with(|cache| {
+            let cache = cache.borrow();
+            (cache.0 == generation && cache.1 == epoch)
+                .then(|| cache.2.get(&(proto_bits, slot)).copied())
+                .flatten()
+        })
+    {
+        return shadowed;
+    }
+    let shadowed = prototype_chain_shadows_method(&prototype, key);
+    if proto_bits != 0 && !shadowed {
+        // Cache only the clean proof. A shadowed chain still falls back, and
+        // accessors/proxies must be rechecked without being treated as a
+        // stable negative result across identity reuse.
+        CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 != generation || cache.1 != epoch {
+                cache.2.clear();
+                cache.0 = generation;
+                cache.1 = epoch;
+            }
+            cache.2.insert((proto_bits, slot), false);
+        });
+    }
+    shadowed
+}
+
+fn prototype_chain_shadows_method(prototype: &Value, key: &str) -> bool {
+    let mut current = prototype.clone();
+    let mut depth = 0u32;
+    while let Some(object) = current.object_ref_raw() {
+        depth += 1;
+        if depth > 64 {
+            return true;
+        }
+        let next = {
+            let object = object.borrow();
+            if object.has_get_trap()
+                || object.own_getter(key).is_some()
+                || object.own_setter(key).is_some()
+            {
+                return true;
+            }
+            if let Some(data) = object.own_data(key)
+                && !data.is_undefined()
+            {
+                return true;
+            }
+            match object.untrapped_prototype() {
+                Some(prototype) => prototype,
+                None => return true,
+            }
+        };
+        if next.is_nullish() {
+            return false;
+        }
+        current = next;
+    }
+    false
+}
+
+/// Unshadowed `document.createElement` / `createTextNode`.
+///
+/// The sealed snapshot is the builtin method identity. An authored own
+/// property, prototype override, getter, or Proxy falls back so the ordinary
+/// lookup still runs getters and traps once.
+fn try_fast_document_create(receiver: &Value, key: &str, args: &[Value]) -> Option<Value> {
+    if !is_document_value(receiver) {
+        return None;
+    }
+    let snapshot = FUSION_SNAPSHOT.with(|slot| slot.borrow().clone())?;
+    let builtin = if key == "createElement" {
+        snapshot.create_element
+    } else {
+        snapshot.create_text_node
+    };
+    match silent_lookup(receiver, key) {
+        SilentLookup::Data(method) if method.strict_eq(&builtin) => {}
+        _ => return None,
+    }
+    if key == "createElement" {
+        let tag = arg(args, 0);
+        return Some(fast_create_element(receiver, &tag.to_js_string()));
+    }
+    let text = arg(args, 0);
+    Some(fast_create_text(receiver, &text.to_js_string()))
+}
+
+fn append_child_on(node: u32, args: &[Value]) -> Value {
+    let child = arg(args, 0);
+    let Some(cid) = node_id_of(&child) else {
+        if child.get_property("nodeType").to_u32() == 9 {
+            dom_exception("Documents cannot be inserted", "HierarchyRequestError");
+        }
+        type_error("appendChild requires a Node");
+    };
+    insert_child_or_fragment(node, cid, None);
+    child
+}
+
+fn remove_child_on(node: u32, args: &[Value]) -> Value {
+    let child = arg(args, 0);
+    let Some(cid) = node_id_of(&child) else {
+        if child.get_property("nodeType").to_u32() == 9 {
+            dom_exception("The node is not a child of this parent", "NotFoundError");
+        }
+        type_error("removeChild requires a Node");
+    };
+    if dom::parent_node(cid) != Some(node) {
+        dom_exception("The node is not a child of this parent", "NotFoundError");
+    }
+    let was_connected = dom::is_connected(cid);
+    let notify_disconnected = was_connected && disconnected_lifecycle_may_be_observable(cid);
+    dom::remove_child(node, cid);
+    release_element_subtree(cid);
+    if notify_disconnected {
+        crate::custom_elements_web::disconnected_subtree(&child);
+    }
+    child
+}
+
+fn matches_on(node: u32, args: &[Value]) -> Value {
+    if args.is_empty() {
+        type_error("matches requires one argument");
+    }
+    let sel = arg(args, 0).to_js_string();
+    let owner_document = get_expando(node, "ownerDocument").unwrap_or_else(document_value);
+    let hash = owner_document
+        .get_property("location")
+        .get_property("hash")
+        .to_js_string();
+    let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
+    if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
+        let parts = selector_chain_parts(&sel);
+        if parts.is_empty() {
+            dom_exception("Invalid selector", "SyntaxError");
+        }
+        return Value::Bool(matches_selector_chain_in_scope(node, &parts, Some(node)));
+    }
+    match dom::matches_selector_with_target(node, &sel, target_id) {
+        Ok(true) => Value::Bool(true),
+        Ok(false) => {
+            let relative_match = args
+                .get(1)
+                .and_then(node_id_of)
+                .filter(|scope| dom::node_type(*scope) == 1)
+                .is_some_and(|scope| {
+                    dom::matches_selector_relative_to_scope(node, &sel, scope, target_id)
+                        .is_ok_and(|matched| matched)
+                });
+            Value::Bool(relative_match)
+        }
+        Err(()) => dom_exception("Invalid selector", "SyntaxError"),
+    }
 }
 
 fn note_collection_length_write(value: &Value) {
@@ -1841,6 +2144,8 @@ fn ensure_dom_fast() {
     let _ = w3cos_core::install_fast_collection_get(try_fast_collection);
     let _ = w3cos_core::install_length_write_hook(note_collection_length_write);
     let _ = w3cos_core::install_fast_dom_dispatch(try_fast_dom_dispatch);
+    let _ = w3cos_core::install_fast_dom_listener(try_fast_dom_listener);
+    let _ = w3cos_core::install_fast_dom_method(try_fast_dom_method);
     w3cos_core::intrinsics::install_dom_fast(w3cos_core::intrinsics::DomFast {
         create_element: fast_create_element,
         create_text: fast_create_text,
@@ -2703,6 +3008,7 @@ fn collection_value(
     static_items: Option<Rc<Vec<Value>>>,
     class_name: &'static str,
     child_nodes_root: Option<u32>,
+    count: Option<Rc<dyn Fn() -> usize>>,
 ) -> Value {
     let generation = realm_generation();
     let snapshot_provider = provider.clone();
@@ -2749,6 +3055,7 @@ fn collection_value(
         ),
     ]);
     let get_provider = provider.clone();
+    let get_count = count.clone();
     let get_static_items = static_items.clone();
     let descriptor_provider = provider.clone();
     let descriptor_static_items = static_items.clone();
@@ -2801,6 +3108,8 @@ fn collection_value(
                         items.len()
                     } else if let Some(node) = child_nodes_root {
                         child_node_count(node)
+                    } else if let Some(count) = get_count.as_ref() {
+                        count()
                     } else {
                         get_provider().len()
                     };
@@ -2913,20 +3222,49 @@ pub(crate) fn node_list(items: Vec<Value>) -> Value {
         Some(items),
         "NodeList",
         None,
+        None,
     )
 }
 
 fn live_node_list(provider: impl Fn() -> Vec<Value> + 'static) -> Value {
-    collection_value(Rc::new(provider), None, "NodeList", None)
+    collection_value(Rc::new(provider), None, "NodeList", None, None)
 }
 
 fn html_collection(provider: impl Fn() -> Vec<Value> + 'static) -> Value {
-    collection_value(Rc::new(provider), None, "HTMLCollection", None)
+    collection_value(Rc::new(provider), None, "HTMLCollection", None, None)
+}
+
+/// Live element collections count matching nodes without wrapping each one.
+/// `length` is the common DOM query; wrapping stays on indexed access.
+fn html_collection_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
+    let ids = Rc::new(ids);
+    let count_ids = ids.clone();
+    let item_ids = ids;
+    collection_value(
+        Rc::new(move || item_ids().into_iter().map(dom_handle).collect()),
+        None,
+        "HTMLCollection",
+        None,
+        Some(Rc::new(move || count_ids().len())),
+    )
+}
+
+fn live_node_list_nodes(ids: impl Fn() -> Vec<u32> + 'static) -> Value {
+    let ids = Rc::new(ids);
+    let count_ids = ids.clone();
+    let item_ids = ids;
+    collection_value(
+        Rc::new(move || item_ids().into_iter().map(dom_handle).collect()),
+        None,
+        "NodeList",
+        None,
+        Some(Rc::new(move || count_ids().len())),
+    )
 }
 
 fn element_or_null(node: Option<u32>) -> Value {
     match node {
-        Some(id) => element_value(id),
+        Some(id) => dom_handle(id),
         None => Value::Null,
     }
 }
@@ -2997,10 +3335,11 @@ fn child_nodes_value(node: u32) -> Value {
     // live lists (including global/virtual Document children) retain their
     // providers, as do this list's snapshot and reflection operations.
     let list = collection_value(
-        Rc::new(move || dom::children(node).into_iter().map(element_value).collect()),
+        Rc::new(move || dom::children(node).into_iter().map(dom_handle).collect()),
         None,
         "NodeList",
         Some(node),
+        None,
     );
     set_expando(node, "childNodes", list.clone());
     list
@@ -3149,26 +3488,23 @@ fn kebab_to_camel(s: &str) -> String {
 // ── Event type mapping (memoized for custom names) ─────────────────────────
 
 fn event_type_for(name: &str) -> EventType {
-    // Known names map deterministically; unknown names mint a fresh Custom id
-    // on every EventType::from_str call, so they must be memoized.
-    if let Some(et) = EventType::from_str(name) {
-        if !matches!(et, EventType::Custom(_)) {
-            return et;
-        }
-        CUSTOM_EVENT_TYPES.with(|m| {
-            let mut map = m.borrow_mut();
-            if let Some(&memo) = map.get(name) {
-                return memo;
-            }
-            map.insert(name.to_string(), et);
-            if let EventType::Custom(id) = et {
-                CUSTOM_EVENT_NAMES.with(|n| n.borrow_mut().insert(id, name.to_string()));
-            }
-            et
-        })
-    } else {
-        EventType::Custom(0)
+    // Known names map deterministically. Unknown names mint a Custom id once
+    // and reuse it; looking the memo up first avoids burning the counter.
+    if let Some(et) = EventType::from_known(name) {
+        return et;
     }
+    CUSTOM_EVENT_TYPES.with(|map| {
+        if let Some(&memo) = map.borrow().get(name) {
+            return memo;
+        }
+        let et = EventType::from_str(name).unwrap_or(EventType::Custom(0));
+        let mut map = map.borrow_mut();
+        map.insert(name.to_string(), et);
+        if let EventType::Custom(id) = et {
+            CUSTOM_EVENT_NAMES.with(|names| names.borrow_mut().insert(id, name.to_string()));
+        }
+        et
+    })
 }
 
 fn event_type_name(et: EventType) -> String {
@@ -3826,6 +4162,26 @@ fn query_selector_argument(args: &[Value], validation_node: u32) -> String {
         type_error("querySelector requires a selector");
     }
     let selector = arg(args, 0).to_js_string();
+    if !query_selector_is_valid(&selector, validation_node) {
+        dom_exception("Invalid selector", "SyntaxError");
+    }
+    selector
+}
+
+fn query_selector_is_valid(selector: &str, validation_node: u32) -> bool {
+    thread_local! {
+        static CACHE: RefCell<(u32, w3cos_std::fxhash::FxHashMap<String, bool>)> =
+            RefCell::new((0, w3cos_std::fxhash::FxHashMap::default()));
+    }
+    let generation = realm_generation();
+    if let Some(valid) = CACHE.with(|cache| {
+        let cache = cache.borrow();
+        (cache.0 == generation)
+            .then(|| cache.1.get(selector).copied())
+            .flatten()
+    }) {
+        return valid;
+    }
     let selector_for_validation = [
         ":focus-within",
         ":popover-open",
@@ -3836,16 +4192,24 @@ fn query_selector_argument(args: &[Value], validation_node: u32) -> String {
         ":scope",
     ]
     .into_iter()
-    .fold(selector.clone(), |selector, pseudo| {
+    .fold(selector.to_string(), |selector, pseudo| {
         selector.replace(pseudo, ":root")
     });
     let selector_for_validation = selector_for_static_validation(&selector_for_validation);
-    if dom::matches_selector(validation_node, &selector_for_validation).is_err()
-        && !w3cos_dom::stylesheet::selector_list_is_valid(&selector_for_validation)
-    {
-        dom_exception("Invalid selector", "SyntaxError");
-    }
-    selector
+    let valid = dom::matches_selector(validation_node, &selector_for_validation).is_ok()
+        || w3cos_dom::stylesheet::selector_list_is_valid(&selector_for_validation);
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            cache.1.clear();
+            cache.0 = generation;
+        }
+        if cache.1.len() >= 256 {
+            cache.1.clear();
+        }
+        cache.1.insert(selector.to_string(), valid);
+    });
+    valid
 }
 
 fn query_live_document_all(selector: &str) -> Vec<u32> {
@@ -4766,35 +5130,206 @@ fn shared_element_proxy() -> w3cos_core::ProxyHandler {
 thread_local! {
     static DISPATCH_METHOD: RefCell<Option<Value>> = const { RefCell::new(None) };
     static DISPATCH_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+    static ADD_LISTENER_METHOD: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static REMOVE_LISTENER_METHOD: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static LISTENER_OVERRIDE: Cell<bool> = const { Cell::new(false) };
+    static REALM_EVENT_CLEAN: Cell<u64> = const { Cell::new(0) };
+    static ANY_CUSTOM_EVENT_PROTO: Cell<bool> = const { Cell::new(false) };
 }
 
 fn note_dispatch_override() {
     DISPATCH_OVERRIDE.with(|flag| flag.set(true));
+    w3cos_core::note_event_surface_prototype_change();
+}
+
+fn note_listener_override() {
+    LISTENER_OVERRIDE.with(|flag| flag.set(true));
+    w3cos_core::note_event_surface_prototype_change();
+}
+
+fn node_event_prototype(node: u32) -> Value {
+    if let Some(wrapper) = memoized_element(node) {
+        return w3cos_core::class::get_prototype_of(&wrapper);
+    }
+    if let Some(proto) = get_expando(node, "__w3cos_custom_prototype") {
+        return proto;
+    }
+    cached_node_prototype(node)
+}
+
+/// Silent scan: own data, accessors, and prototype links only. Getters and
+/// Proxy get traps are detected but not invoked, so a later ordinary lookup
+/// still runs them once.
+fn prototype_chain_overrides_event_method(prototype: &Value, key: &str) -> bool {
+    let mut current = prototype.clone();
+    for _ in 0..64 {
+        let Some(object) = current.object_ref_raw() else {
+            return false;
+        };
+        let object = object.borrow();
+        // A Proxy prototype may trap get or getPrototypeOf. Do not invoke
+        // either trap here; ordinary lookup runs the get trap once later.
+        if object.is_proxy() || object.has_get_trap() {
+            return true;
+        }
+        if object.own_getter(key).is_some() {
+            return true;
+        }
+        if let Some(data) = object.own_data(key) {
+            // Builtin prototypes store undefined placeholders. Those are not
+            // overrides; a defined value or a setter-only slot is.
+            if !data.is_undefined() {
+                return true;
+            }
+        } else if object.has_own_property(key) {
+            return true;
+        }
+        let next = object.get_prototype_of();
+        drop(object);
+        if next.is_nullish() {
+            return false;
+        }
+        current = next;
+    }
+    true
+}
+
+fn event_method_slot(key: &str) -> u8 {
+    match key {
+        "addEventListener" => 0,
+        "removeEventListener" => 1,
+        _ => 2,
+    }
+}
+
+fn event_method_overridden(node: u32, key: &str) -> bool {
+    thread_local! {
+        static CLEAN: RefCell<w3cos_std::fxhash::FxHashMap<(u32, u8), u64>> =
+            RefCell::new(w3cos_std::fxhash::FxHashMap::default());
+    }
+    let generation = w3cos_core::event_surface_generation();
+    if REALM_EVENT_CLEAN.with(Cell::get) == generation {
+        return false;
+    }
+    let slot = (node, event_method_slot(key));
+    if CLEAN.with(|cache| cache.borrow().get(&slot).copied()) == Some(generation) {
+        return false;
+    }
+    let overridden = event_method_overridden_uncached(node, key);
+    if !overridden {
+        CLEAN.with(|cache| {
+            cache.borrow_mut().insert(slot, generation);
+        });
+        // No script has changed a prototype or event method since the last
+        // stamp, and this node still uses the builtin chain. Other untouched
+        // nodes can skip the walk until the next invalidation.
+        if !ANY_CUSTOM_EVENT_PROTO.with(Cell::get) {
+            REALM_EVENT_CLEAN.with(|stamp| stamp.set(generation));
+        }
+    }
+    overridden
+}
+
+fn event_method_overridden_uncached(node: u32, key: &str) -> bool {
+    if get_expando(node, key).is_some() {
+        return true;
+    }
+    if let Some(wrapper) = memoized_element(node)
+        && let Some(object) = wrapper.object_ref_raw()
+    {
+        let object = object.borrow();
+        // The element wrapper is itself a bridge proxy. Its get trap is not an
+        // author override; only own accessors and data on that wrapper are.
+        if object.own_getter(key).is_some() || object.has_own_property(key) {
+            return true;
+        }
+    }
+    prototype_chain_overrides_event_method(&node_event_prototype(node), key)
+}
+
+fn ordinary_event_method(node: u32, key: &str) -> Value {
+    let receiver = dom_handle(node);
+    // Read own state directly. Going back through the element proxy would
+    // re-enter this lookup and overflow the stack.
+    if let Some(wrapper) = memoized_element(node)
+        && let Some(object) = wrapper.object_ref_raw()
+    {
+        let (getter, data) = {
+            let object = object.borrow();
+            (object.own_getter(key), object.own_data(key))
+        };
+        if let Some(getter) = getter {
+            return getter.call(receiver, vec![]);
+        }
+        if let Some(data) = data {
+            return data;
+        }
+    }
+    if let Some(expando) = get_expando(node, key) {
+        return expando;
+    }
+    // A found inherited value is authoritative even when it is undefined or
+    // not callable. The builtin is used only when the prototype chain has no
+    // such property. lookup_dom_prototype invokes a getter or Proxy trap once.
+    if let Some(inherited) = lookup_dom_prototype(&node_event_prototype(node), key, &receiver) {
+        return inherited;
+    }
+    if key == "dispatchEvent" {
+        shared_dispatch_event()
+    } else {
+        shared_listener_method(key)
+    }
+}
+
+fn element_listener_method(node: u32, key: &str) -> Value {
+    if event_method_overridden(node, key) {
+        return ordinary_event_method(node, key);
+    }
+    shared_listener_method(key)
+}
+
+fn shared_listener_method(key: &str) -> Value {
+    let slot = if key == "removeEventListener" {
+        &REMOVE_LISTENER_METHOD
+    } else {
+        &ADD_LISTENER_METHOD
+    };
+    slot.with(|cached| {
+        if let Some(method) = cached.borrow().clone() {
+            return method;
+        }
+        let remove = key == "removeEventListener";
+        let method = func(move |this, args| {
+            let Some(node) = node_id_of(&this) else {
+                return Value::Undefined;
+            };
+            if remove {
+                js_remove_event_listener(
+                    node,
+                    &arg(&args, 0).to_js_string(),
+                    arg(&args, 1),
+                    arg(&args, 2),
+                );
+            } else {
+                js_add_event_listener(
+                    node,
+                    &arg(&args, 0).to_js_string(),
+                    arg(&args, 1),
+                    arg(&args, 2),
+                );
+            }
+            Value::Undefined
+        });
+        *cached.borrow_mut() = Some(method.clone());
+        method
+    })
 }
 
 /// One `dispatchEvent` function for every element. The receiver carries the
 /// node, so a property get does not allocate a closure per lookup.
 fn element_dispatch_method(node: u32) -> Value {
-    if DISPATCH_OVERRIDE.with(Cell::get) {
-        if get_expando(node, "dispatchEvent").is_some() {
-            return element_value(node).get_property("dispatchEvent");
-        }
-        if let Some(wrapper) = memoized_element(node) {
-            let own_override = wrapper.as_object().is_some_and(|object| {
-                let object = object.borrow();
-                object.own_getter("dispatchEvent").is_some()
-                    || object.has_own_property("dispatchEvent")
-            });
-            if own_override {
-                return wrapper.get_property("dispatchEvent");
-            }
-        }
-        let receiver = dom_handle(node);
-        if let Some(inherited) = inherited_prototype_value(node, "dispatchEvent", &receiver)
-            && inherited.is_callable()
-        {
-            return inherited;
-        }
+    if event_method_overridden(node, "dispatchEvent") {
+        return ordinary_event_method(node, "dispatchEvent");
     }
     shared_dispatch_event()
 }
@@ -4844,13 +5379,15 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             if !bridge_realm_is_current(generation) {
                 return Value::Undefined;
             }
-            if key == "dispatchEvent"
+            if key == "dispatchEvent" && own_getter.is_none() && stored.is_none() && !own_accessor {
+                return element_dispatch_method(node);
+            }
+            if matches!(key, "addEventListener" | "removeEventListener")
                 && own_getter.is_none()
                 && stored.is_none()
                 && !own_accessor
-                && !DISPATCH_OVERRIDE.with(Cell::get)
             {
-                return element_dispatch_method(node);
+                return element_listener_method(node, key);
             }
             if (key == "contentDocument" || key == "contentWindow") && dom::tag_is(node, "object") {
                 if key == "contentDocument" {
@@ -4901,6 +5438,9 @@ fn build_element_proxy() -> w3cos_core::ProxyHandler {
             if bridge_realm_is_current(generation) {
                 if key == "dispatchEvent" {
                     note_dispatch_override();
+                }
+                if matches!(key, "addEventListener" | "removeEventListener") {
+                    note_listener_override();
                 }
                 element_computed_set(node, key, value)
             } else {
@@ -5561,9 +6101,11 @@ fn append_html_fragment_mode(parent: u32, html: &str, sanitize: bool) {
         parent, html, sanitize,
     ) {
         Ok(()) => {
-            for child in dom::children(parent) {
-                if !existing_children.contains(&child) {
-                    crate::custom_elements_web::upgrade_subtree(&element_value(child));
+            if crate::custom_elements_web::has_definitions() {
+                for child in dom::children(parent) {
+                    if !existing_children.contains(&child) {
+                        crate::custom_elements_web::upgrade_subtree(&dom_handle(child));
+                    }
                 }
             }
         }
@@ -5903,7 +6445,7 @@ fn parsed_document_value(
         func(move |_, args| {
             let selector = query_selector_argument(&args, root);
             if query_selector_matches(root, &selector, Some(root)) {
-                return element_value(root);
+                return dom_handle(root);
             }
             element_or_null(
                 query_selector_all_scoped(Some(root), &selector)
@@ -5921,7 +6463,7 @@ fn parsed_document_value(
                 matches.push(root);
             }
             matches.extend(query_selector_all_scoped(Some(root), &selector));
-            node_list(matches.into_iter().map(element_value).collect())
+            node_list(matches.into_iter().map(dom_handle).collect())
         }),
     );
     props.insert(
@@ -5938,11 +6480,10 @@ fn parsed_document_value(
         "getElementsByTagName".to_string(),
         func(move |_, args| {
             let tag = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(root)
                     .into_iter()
                     .filter(|node| element_matches_tag_name(*node, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -5952,11 +6493,10 @@ fn parsed_document_value(
         func(move |_, args| {
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(root)
                     .into_iter()
                     .filter(|node| element_matches_namespace(*node, &namespace, &local_name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -5965,11 +6505,10 @@ fn parsed_document_value(
         "getElementsByClassName".to_string(),
         func(move |_, args| {
             let class_names = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(root)
                     .into_iter()
                     .filter(|node| element_matches_class_names(*node, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -6625,11 +7164,10 @@ pub(crate) fn empty_document_value(content_type: &str, prototype_name: &str) -> 
         func(move |document, args| {
             let tag = arg(&args, 0).to_js_string();
             let provider_document = document.clone();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 virtual_document_elements(&provider_document)
                     .into_iter()
                     .filter(|node| element_matches_tag_name(*node, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -6640,11 +7178,10 @@ pub(crate) fn empty_document_value(content_type: &str, prototype_name: &str) -> 
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
             let provider_document = document.clone();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 virtual_document_elements(&provider_document)
                     .into_iter()
                     .filter(|node| element_matches_namespace(*node, &namespace, &local_name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -6654,11 +7191,10 @@ pub(crate) fn empty_document_value(content_type: &str, prototype_name: &str) -> 
         func(|document, args| {
             let class_names = arg(&args, 0).to_js_string();
             let provider_document = document.clone();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 virtual_document_elements(&provider_document)
                     .into_iter()
                     .filter(|node| element_matches_class_names(*node, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -10006,8 +10542,62 @@ thread_local! {
     static SCROLL_SIZES: RefCell<Vec<ScrollSizeEntry>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Blink `PaintLayerScrollableArea` keeps the scroll clamp (`max_scroll_*`)
+/// until layout, viewport, or the scrollport box changes. Keyed by
+/// `geometry_epoch` so a dirty layout cannot reuse a stale maximum.
+struct ScrollClampEntry {
+    node: u32,
+    epoch: u64,
+    max_left: f32,
+    max_top: f32,
+}
+
+thread_local! {
+    static SCROLL_CLAMPS: RefCell<Vec<ScrollClampEntry>> = const { RefCell::new(Vec::new()) };
+}
+
 pub(crate) fn invalidate_scroll_size_cache() {
     SCROLL_SIZES.with(|cache| cache.borrow_mut().clear());
+    SCROLL_CLAMPS.with(|cache| cache.borrow_mut().clear());
+}
+
+fn cached_scroll_clamp(node: u32) -> Option<(f32, f32)> {
+    if dom::is_document_dirty() {
+        return None;
+    }
+    let epoch = dom::with_document(|document| document.geometry_epoch());
+    SCROLL_CLAMPS.with(|cache| {
+        cache
+            .borrow()
+            .iter()
+            .find(|entry| entry.node == node && entry.epoch == epoch)
+            .map(|entry| (entry.max_left, entry.max_top))
+    })
+}
+
+fn store_scroll_clamp(node: u32, max_left: f32, max_top: f32) {
+    let epoch = dom::with_document(|document| document.geometry_epoch());
+    SCROLL_CLAMPS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(entry) = cache.iter_mut().find(|entry| entry.node == node) {
+            *entry = ScrollClampEntry {
+                node,
+                epoch,
+                max_left,
+                max_top,
+            };
+        } else {
+            if cache.len() == 8 {
+                cache.remove(0);
+            }
+            cache.push(ScrollClampEntry {
+                node,
+                epoch,
+                max_left,
+                max_top,
+            });
+        }
+    });
 }
 
 fn forced_scroll_size(node: u32) -> (f64, f64) {
@@ -10065,10 +10655,18 @@ fn forced_scroll_size(node: u32) -> (f64, f64) {
 }
 
 fn set_element_scroll_offset(node: u32, left: Option<f32>, top: Option<f32>) {
-    let (scroll_width, scroll_height) = forced_scroll_size(node);
-    let client = forced_bounding_rect(node);
-    let max_left = (scroll_width as f32 - client.width).max(0.0);
-    let max_top = (scroll_height as f32 - client.height).max(0.0);
+    let (max_left, max_top) = if let Some(cached) = cached_scroll_clamp(node) {
+        cached
+    } else {
+        let (scroll_width, scroll_height) = forced_scroll_size(node);
+        let client = forced_bounding_rect(node);
+        let max_left = (scroll_width as f32 - client.width).max(0.0);
+        let max_top = (scroll_height as f32 - client.height).max(0.0);
+        if !dom::is_document_dirty() {
+            store_scroll_clamp(node, max_left, max_top);
+        }
+        (max_left, max_top)
+    };
     let clamp = |value: f32, maximum: f32| {
         if value.is_finite() {
             value.clamp(0.0, maximum)
@@ -10200,6 +10798,32 @@ fn block_in_inline_fragment_bounds(
     bounds
 }
 
+/// CSSOM `getBoundingClientRect` for a block-level principal box is the
+/// layout border box. Publishing every fragment in the document is only
+/// required for `display: inline` / `contents` unions (and for
+/// `getClientRects`). Floats and absolute/fixed boxes are blockified, so
+/// they keep the principal box as well.
+fn cssom_bounds_are_layout_border_box(node: u32) -> bool {
+    if dom::node_type(node) != 1 {
+        return false;
+    }
+    let (display, float, position) = dom::with_document(|document| {
+        let style = document.computed_style_shared_for(NodeId::from_u32(node));
+        (style.display, style.float, style.position)
+    });
+    if matches!(
+        position,
+        w3cos_std::style::Position::Absolute | w3cos_std::style::Position::Fixed
+    ) || float != w3cos_std::style::Float::None
+    {
+        return true;
+    }
+    !matches!(
+        display,
+        w3cos_std::style::Display::Inline | w3cos_std::style::Display::Contents
+    )
+}
+
 fn published_fragment_bounds(node: u32) -> Option<w3cos_dom::DOMRect> {
     let rects = crate::incremental_layout::client_rects(node)?;
     let mut bounds: Option<w3cos_dom::DOMRect> = None;
@@ -10227,9 +10851,41 @@ fn forced_client_rects(node: u32) -> Vec<w3cos_dom::DOMRect> {
         .collect()
 }
 
+/// CSSOM View: `getBoundingClientRect` / `getClientRects` are relative to
+/// the viewport. Layout rects stay in document coordinates, so ancestor
+/// scroll offsets (and the window scroll) are subtracted here. Internal
+/// callers of [`forced_bounding_rect`] keep the document-coordinate box.
+fn cssom_viewport_rect(node: u32, mut rect: w3cos_dom::DOMRect) -> w3cos_dom::DOMRect {
+    let mut ancestor = dom::parent_node(node);
+    let fixed = matches!(element_position(node), w3cos_std::style::Position::Fixed);
+    if !fixed {
+        while let Some(candidate) = ancestor {
+            let (scroll_x, scroll_y) = dom::get_scroll_offset(candidate);
+            rect.x -= scroll_x;
+            rect.y -= scroll_y;
+            if matches!(
+                element_position(candidate),
+                w3cos_std::style::Position::Fixed
+            ) {
+                break;
+            }
+            ancestor = dom::parent_node(candidate);
+        }
+        let (window_x, window_y) = window_scroll_offset();
+        rect.x -= window_x;
+        rect.y -= window_y;
+    }
+    rect
+}
+
 fn forced_bounding_rect(node: u32) -> w3cos_dom::DOMRect {
     let live = dom::bounding_rect(node);
     if !dom::is_document_dirty() {
+        if cssom_bounds_are_layout_border_box(node)
+            && (live.width != 0.0 || live.height != 0.0 || live.x != 0.0 || live.y != 0.0)
+        {
+            return apply_css_motion_to_rect(node, live);
+        }
         if let Some(rect) = published_fragment_bounds(node) {
             return apply_css_motion_to_rect(node, rect);
         }
@@ -10257,6 +10913,11 @@ fn forced_bounding_rect(node: u32) -> w3cos_dom::DOMRect {
         return live;
     }
     let stored = dom::bounding_rect(node);
+    if cssom_bounds_are_layout_border_box(node)
+        && (stored.width != 0.0 || stored.height != 0.0 || stored.x != 0.0 || stored.y != 0.0)
+    {
+        return apply_css_motion_to_rect(node, stored);
+    }
     if let Some(rect) = published_fragment_bounds(node) {
         return apply_css_motion_to_rect(node, rect);
     }
@@ -10736,38 +11397,20 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }
         "parentElement" => match dom::parent_node(node) {
             Some(0) => Value::Null,
-            Some(p) if dom::node_type(p) == 1 => element_value(p),
+            Some(p) if dom::node_type(p) == 1 => dom_handle(p),
             _ => Value::Null,
         },
-        "children" => html_collection(move || {
-            child_elements(node)
-                .into_iter()
-                .map(element_value)
-                .collect()
-        }),
-        "tBodies" if dom::tag_name(node) == "table" => html_collection(move || {
-            child_elements_with_tags(node, &["tbody"])
-                .into_iter()
-                .map(element_value)
-                .collect()
-        }),
-        "rows" if dom::tag_name(node) == "table" => {
-            html_collection(move || table_rows(node).into_iter().map(element_value).collect())
+        "children" => html_collection_nodes(move || child_elements(node)),
+        "tBodies" if dom::tag_name(node) == "table" => {
+            html_collection_nodes(move || child_elements_with_tags(node, &["tbody"]))
         }
+        "rows" if dom::tag_name(node) == "table" => html_collection_nodes(move || table_rows(node)),
         "rows" if matches!(dom::tag_name(node).as_str(), "thead" | "tbody" | "tfoot") => {
-            html_collection(move || {
-                child_elements_with_tags(node, &["tr"])
-                    .into_iter()
-                    .map(element_value)
-                    .collect()
-            })
+            html_collection_nodes(move || child_elements_with_tags(node, &["tr"]))
         }
-        "cells" if dom::tag_name(node) == "tr" => html_collection(move || {
-            child_elements_with_tags(node, &["td", "th"])
-                .into_iter()
-                .map(element_value)
-                .collect()
-        }),
+        "cells" if dom::tag_name(node) == "tr" => {
+            html_collection_nodes(move || child_elements_with_tags(node, &["td", "th"]))
+        }
         "deleteRow" if dom::tag_name(node) == "table" => func(move |_, args| {
             remove_indexed_table_row(table_rows(node), arg(&args, 0));
             Value::Undefined
@@ -11306,38 +11949,8 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }
 
         // ── Tree mutation ──
-        "appendChild" => func(move |_, args| {
-            let child = arg(&args, 0);
-            let Some(cid) = node_id_of(&child) else {
-                if child.get_property("nodeType").to_u32() == 9 {
-                    dom_exception("Documents cannot be inserted", "HierarchyRequestError");
-                }
-                type_error("appendChild requires a Node");
-            };
-            insert_child_or_fragment(node, cid, None);
-            child
-        }),
-        "removeChild" => func(move |_, args| {
-            let child = arg(&args, 0);
-            let Some(cid) = node_id_of(&child) else {
-                if child.get_property("nodeType").to_u32() == 9 {
-                    dom_exception("The node is not a child of this parent", "NotFoundError");
-                }
-                type_error("removeChild requires a Node");
-            };
-            if dom::parent_node(cid) != Some(node) {
-                dom_exception("The node is not a child of this parent", "NotFoundError");
-            }
-            let was_connected = dom::is_connected(cid);
-            let notify_disconnected =
-                was_connected && disconnected_lifecycle_may_be_observable(cid);
-            dom::remove_child(node, cid);
-            release_element_subtree(cid);
-            if notify_disconnected {
-                crate::custom_elements_web::disconnected_subtree(&child);
-            }
-            child
-        }),
+        "appendChild" => func_slice(move |_, args| append_child_on(node, args)),
+        "removeChild" => func_slice(move |_, args| remove_child_on(node, args)),
         "insertBefore" => func(move |_, args| {
             if args.len() < 2 {
                 type_error("insertBefore requires 2 arguments");
@@ -11521,7 +12134,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             let deep = arg(&args, 0).to_bool();
             let clone = dom::clone_node(node, deep);
             copy_cloned_node_identity(node, clone);
-            element_value(clone)
+            dom_handle(clone)
         }),
         "remove" => func(move |_, _| {
             if let Some(parent) = dom::parent_node(node) {
@@ -11752,12 +12365,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }),
 
         // ── Selectors ──
-        "matches" | "webkitMatchesSelector" => func(move |_, args| {
-            if args.is_empty() {
-                type_error("matches requires one argument");
-            }
-            element_matches_builtin(node, &args[0], args.get(1).and_then(node_id_of))
-        }),
+        "matches" | "webkitMatchesSelector" => func_slice(move |_, args| matches_on(node, args)),
         "closest" => func(move |_, args| {
             let sel = arg(&args, 0).to_js_string();
             let parts = selector_chain_parts(&sel);
@@ -11766,7 +12374,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 if dom::node_type(id) == 1
                     && matches_selector_chain_in_scope(id, &parts, Some(node))
                 {
-                    return element_value(id);
+                    return dom_handle(id);
                 }
                 cur = dom::parent_node(id);
             }
@@ -11785,7 +12393,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
             node_list(
                 query_selector_all_scoped(Some(node), &sel)
                     .into_iter()
-                    .map(element_value)
+                    .map(dom_handle)
                     .collect(),
             )
         }),
@@ -11799,7 +12407,7 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 .find(|candidate| {
                     dom::get_attribute(*candidate, "id").as_deref() == Some(id.as_str())
                 })
-                .map(element_value)
+                .map(dom_handle)
                 .unwrap_or(Value::Null)
         }),
         "getElementsByTagName" => func(move |_, args| {
@@ -11809,45 +12417,44 @@ fn element_computed_get(node: u32, key: &str) -> Value {
                 .get_property("contentType")
                 .to_js_string()
                 == "text/html";
-            html_collection(move || {
+            html_collection_nodes(move || {
                 descendant_elements(node)
                     .into_iter()
                     .filter(|candidate| element_matches_tag_name(*candidate, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
         "getElementsByTagNameNS" => func(move |_, args| {
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 descendant_elements(node)
                     .into_iter()
                     .filter(|candidate| {
                         element_matches_namespace(*candidate, &namespace, &local_name)
                     })
-                    .map(element_value)
                     .collect()
             })
         }),
         "getElementsByClassName" => func(move |_, args| {
             let class_names = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 descendant_elements(node)
                     .into_iter()
                     .filter(|candidate| element_matches_class_names(*candidate, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
 
         // ── Layout (zeros until the layout engine runs) ──
-        "getBoundingClientRect" => func(move |_, _| rect_value(forced_bounding_rect(node))),
+        "getBoundingClientRect" => {
+            func(move |_, _| rect_value(cssom_viewport_rect(node, forced_bounding_rect(node))))
+        }
         "getClientRects" => func(move |_, _| {
             crate::geometry_web::rect_list(
                 forced_client_rects(node)
                     .into_iter()
-                    .map(rect_value)
+                    .map(|rect| rect_value(cssom_viewport_rect(node, rect)))
                     .collect(),
             )
         }),
@@ -11956,24 +12563,8 @@ fn element_computed_get(node: u32, key: &str) -> Value {
         }),
 
         // ── Events ──
-        "addEventListener" => func(move |_, args| {
-            js_add_event_listener(
-                node,
-                &arg(&args, 0).to_js_string(),
-                arg(&args, 1),
-                arg(&args, 2),
-            );
-            Value::Undefined
-        }),
-        "removeEventListener" => func(move |_, args| {
-            js_remove_event_listener(
-                node,
-                &arg(&args, 0).to_js_string(),
-                arg(&args, 1),
-                arg(&args, 2),
-            );
-            Value::Undefined
-        }),
+        "addEventListener" => shared_listener_method("addEventListener"),
+        "removeEventListener" => shared_listener_method("removeEventListener"),
         "dispatchEvent" => func(move |_, args| Value::Bool(js_dispatch_event(node, arg(&args, 0)))),
 
         // ── Form-ish ──
@@ -13748,147 +14339,188 @@ fn write_class_value(node: u32, value: &str) {
     start_changed_transitions(node, &before, &after);
 }
 
+fn class_list_receiver(this: &Value) -> u32 {
+    let Some(object) = this.object_ref_raw() else {
+        type_error("Illegal invocation");
+    };
+    let stored = {
+        let object = object.borrow();
+        if !object.has_own_property("__w3cos_class_list_node") {
+            type_error("Illegal invocation");
+        }
+        object.get_direct("__w3cos_class_list_node")
+    };
+    if !stored.is_number() {
+        type_error("Illegal invocation");
+    }
+    let node = stored.to_u32();
+    if let Some(live) = get_expando(node, "classList")
+        && live.object_identity_bits() != this.object_identity_bits()
+    {
+        type_error("Illegal invocation");
+    }
+    node
+}
+
+fn shared_class_list_method(slot: u8) -> Value {
+    thread_local! {
+        static METHODS: RefCell<(u32, [Option<Value>; 12])> =
+            const { RefCell::new((u32::MAX, [const { None }; 12])) };
+    }
+    let generation = realm_generation();
+    METHODS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.0 != generation {
+            *cache = (generation, [const { None }; 12]);
+        }
+        if let Some(method) = cache.1[slot as usize].clone() {
+            return method;
+        }
+        let method = match slot {
+            0 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let additions = validated_class_tokens(&args);
+                let mut tokens = class_token_strings(node);
+                for addition in additions {
+                    if !tokens.contains(&addition) {
+                        tokens.push(addition);
+                    }
+                }
+                if dom::get_attribute(node, "class").is_some() || !tokens.is_empty() {
+                    write_class_tokens(node, &tokens);
+                }
+                Value::Undefined
+            }),
+            1 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let removals = validated_class_tokens(&args);
+                if dom::get_attribute(node, "class").is_some() {
+                    let mut tokens = class_token_strings(node);
+                    tokens.retain(|token| !removals.contains(token));
+                    write_class_tokens(node, &tokens);
+                }
+                Value::Undefined
+            }),
+            2 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let token = arg(&args, 0).to_js_string();
+                validate_class_token(&token);
+                let force = arg(&args, 1);
+                let mut tokens = class_token_strings(node);
+                let contains = tokens.contains(&token);
+                if !force.is_undefined() && force.to_bool() == contains {
+                    return Value::Bool(contains);
+                }
+                if contains {
+                    tokens.retain(|candidate| candidate != &token);
+                } else {
+                    tokens.push(token);
+                }
+                write_class_tokens(node, &tokens);
+                Value::Bool(!contains)
+            }),
+            3 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                Value::Bool(dom::class_list_contains(
+                    node,
+                    &arg(&args, 0).to_js_string(),
+                ))
+            }),
+            4 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let old = arg(&args, 0).to_js_string();
+                let new = arg(&args, 1).to_js_string();
+                validate_class_token_sequence(&[&old, &new]);
+                let mut tokens = class_token_strings(node);
+                let Some(old_index) = tokens.iter().position(|token| token == &old) else {
+                    return Value::Bool(false);
+                };
+                if old != new {
+                    tokens[old_index] = new;
+                    let mut seen = HashSet::new();
+                    tokens.retain(|token| seen.insert(token.clone()));
+                }
+                write_class_tokens(node, &tokens);
+                Value::Bool(true)
+            }),
+            5 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let idx = arg(&args, 0).to_u32() as usize;
+                dom::with_document(|doc| {
+                    doc.get_node(NodeId::from_u32(node))
+                        .class_list
+                        .get(idx)
+                        .map(|a| Value::string(&a.as_str()))
+                        .unwrap_or(Value::Null)
+                })
+            }),
+            6 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::string(&dom::get_attribute(node, "class").unwrap_or_default())
+            }),
+            7 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::array(class_token_values(node))
+            }),
+            8 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::array(
+                    (0..class_token_values(node).len())
+                        .map(|index| Value::Number(index as f64))
+                        .collect(),
+                )
+            }),
+            9 => func(|this, _| {
+                let node = class_list_receiver(&this);
+                Value::array(
+                    class_token_values(node)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, token)| {
+                            Value::array(vec![Value::Number(index as f64), token])
+                        })
+                        .collect(),
+                )
+            }),
+            10 => func(|this, args| {
+                let node = class_list_receiver(&this);
+                let callback = arg(&args, 0);
+                for (index, token) in class_token_values(node).into_iter().enumerate() {
+                    callback.call(
+                        Value::Undefined,
+                        vec![token.clone(), Value::Number(index as f64), this.clone()],
+                    );
+                }
+                Value::Undefined
+            }),
+            _ => func(|_, _| type_error("DOMTokenList.supports is not supported for classList.")),
+        };
+        cache.1[slot as usize] = Some(method.clone());
+        method
+    })
+}
+
 fn class_list_value(node: u32) -> Value {
     if let Some(v) = get_expando(node, "classList") {
         return v;
     }
     let mut props: HashMap<String, Value> = HashMap::new();
     props.insert(
-        "add".to_string(),
-        func(move |_, args| {
-            let additions = validated_class_tokens(&args);
-            let mut tokens = class_token_strings(node);
-            for addition in additions {
-                if !tokens.contains(&addition) {
-                    tokens.push(addition);
-                }
-            }
-            if dom::get_attribute(node, "class").is_some() || !tokens.is_empty() {
-                write_class_tokens(node, &tokens);
-            }
-            Value::Undefined
-        }),
+        "__w3cos_class_list_node".to_string(),
+        Value::Number(node as f64),
     );
-    props.insert(
-        "remove".to_string(),
-        func(move |_, args| {
-            let removals = validated_class_tokens(&args);
-            if dom::get_attribute(node, "class").is_some() {
-                let mut tokens = class_token_strings(node);
-                tokens.retain(|token| !removals.contains(token));
-                write_class_tokens(node, &tokens);
-            }
-            Value::Undefined
-        }),
-    );
-    props.insert(
-        "toggle".to_string(),
-        func(move |_, args| {
-            let token = arg(&args, 0).to_js_string();
-            validate_class_token(&token);
-            let force = arg(&args, 1);
-            let mut tokens = class_token_strings(node);
-            let contains = tokens.contains(&token);
-            if !force.is_undefined() && force.to_bool() == contains {
-                return Value::Bool(contains);
-            }
-            if contains {
-                tokens.retain(|candidate| candidate != &token);
-            } else {
-                tokens.push(token);
-            }
-            write_class_tokens(node, &tokens);
-            Value::Bool(!contains)
-        }),
-    );
-    props.insert(
-        "contains".to_string(),
-        func(move |_, args| {
-            Value::Bool(dom::class_list_contains(
-                node,
-                &arg(&args, 0).to_js_string(),
-            ))
-        }),
-    );
-    props.insert(
-        "replace".to_string(),
-        func(move |_, args| {
-            let old = arg(&args, 0).to_js_string();
-            let new = arg(&args, 1).to_js_string();
-            validate_class_token_sequence(&[&old, &new]);
-            let mut tokens = class_token_strings(node);
-            let Some(old_index) = tokens.iter().position(|token| token == &old) else {
-                return Value::Bool(false);
-            };
-            if old != new {
-                tokens[old_index] = new;
-                let mut seen = HashSet::new();
-                tokens.retain(|token| seen.insert(token.clone()));
-            }
-            write_class_tokens(node, &tokens);
-            Value::Bool(true)
-        }),
-    );
-    props.insert(
-        "item".to_string(),
-        func(move |_, args| {
-            let idx = arg(&args, 0).to_u32() as usize;
-            dom::with_document(|doc| {
-                doc.get_node(NodeId::from_u32(node))
-                    .class_list
-                    .get(idx)
-                    .map(|a| Value::string(&a.as_str()))
-                    .unwrap_or(Value::Null)
-            })
-        }),
-    );
-    props.insert(
-        "toString".to_string(),
-        func(move |_, _| Value::string(&dom::get_attribute(node, "class").unwrap_or_default())),
-    );
-    props.insert(
-        "values".to_string(),
-        func(move |_, _| Value::array(class_token_values(node))),
-    );
-    props.insert(
-        "keys".to_string(),
-        func(move |_, _| {
-            Value::array(
-                (0..class_token_values(node).len())
-                    .map(|index| Value::Number(index as f64))
-                    .collect(),
-            )
-        }),
-    );
-    props.insert(
-        "entries".to_string(),
-        func(move |_, _| {
-            Value::array(
-                class_token_values(node)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, token)| Value::array(vec![Value::Number(index as f64), token]))
-                    .collect(),
-            )
-        }),
-    );
-    props.insert(
-        "forEach".to_string(),
-        func(move |this, args| {
-            let callback = arg(&args, 0);
-            for (index, token) in class_token_values(node).into_iter().enumerate() {
-                callback.call(
-                    Value::Undefined,
-                    vec![token.clone(), Value::Number(index as f64), this.clone()],
-                );
-            }
-            Value::Undefined
-        }),
-    );
-    props.insert(
-        "supports".to_string(),
-        func(|_, _| type_error("DOMTokenList.supports is not supported for classList.")),
-    );
+    props.insert("add".to_string(), shared_class_list_method(0));
+    props.insert("remove".to_string(), shared_class_list_method(1));
+    props.insert("toggle".to_string(), shared_class_list_method(2));
+    props.insert("contains".to_string(), shared_class_list_method(3));
+    props.insert("replace".to_string(), shared_class_list_method(4));
+    props.insert("item".to_string(), shared_class_list_method(5));
+    props.insert("toString".to_string(), shared_class_list_method(6));
+    props.insert("values".to_string(), shared_class_list_method(7));
+    props.insert("keys".to_string(), shared_class_list_method(8));
+    props.insert("entries".to_string(), shared_class_list_method(9));
+    props.insert("forEach".to_string(), shared_class_list_method(10));
+    props.insert("supports".to_string(), shared_class_list_method(11));
     // Live getters via the value.rs getter convention (plain object).
     props.insert(
         "__w3cos_getter_length".to_string(),
@@ -13911,6 +14543,9 @@ fn class_list_value(node: u32) -> Value {
     );
     let handler = ProxyBuilder::new()
         .get(move |target, key, _receiver| {
+            if key == "__w3cos_class_list_node" {
+                return Value::Undefined;
+            }
             if let Ok(index) = key.parse::<u32>() {
                 if index.to_string() == key {
                     return class_token_strings(node)
@@ -13920,6 +14555,19 @@ fn class_list_value(node: u32) -> Value {
                 }
             }
             target.get_property(key)
+        })
+        .own_keys(move |target| {
+            let mut keys = (0..class_token_strings(node).len())
+                .map(|index| index.to_string())
+                .collect::<Vec<_>>();
+            if let Some(target) = target.as_object() {
+                for key in target.borrow().keys() {
+                    if !key.starts_with("__w3cos") && !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+            }
+            Value::array(keys.into_iter().map(Value::from).collect())
         })
         .build();
     let value = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(props, handler))));
@@ -19750,7 +20398,7 @@ fn build_document_value() -> Value {
             node_list(
                 query_live_document_all(&sel)
                     .into_iter()
-                    .map(element_value)
+                    .map(dom_handle)
                     .collect(),
             )
         }),
@@ -19800,11 +20448,10 @@ fn build_document_value() -> Value {
             let tag = arg(&args, 0).to_js_string();
             let html_document =
                 document_value().get_property("contentType").to_js_string() == "text/html";
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| element_matches_tag_name(*node, &tag, html_document))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -19814,11 +20461,10 @@ fn build_document_value() -> Value {
         func(|_, args| {
             let namespace = normalized_namespace(&arg(&args, 0));
             let local_name = arg(&args, 1).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| element_matches_namespace(*node, &namespace, &local_name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -19827,11 +20473,10 @@ fn build_document_value() -> Value {
         "getElementsByClassName".to_string(),
         func(|_, args| {
             let class_names = arg(&args, 0).to_js_string();
-            html_collection(move || {
+            html_collection_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| element_matches_class_names(*node, &class_names))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -19840,11 +20485,10 @@ fn build_document_value() -> Value {
         "getElementsByName".to_string(),
         func(|_, args| {
             let name = arg(&args, 0).to_js_string();
-            live_node_list(move || {
+            live_node_list_nodes(move || {
                 inclusive_descendant_elements(document_element_id())
                     .into_iter()
                     .filter(|node| dom::get_attribute(*node, "name").as_deref() == Some(&name))
-                    .map(element_value)
                     .collect()
             })
         }),
@@ -23592,6 +24236,7 @@ fn raster_checksum(width: u32, height: u32) -> Result<(u64, f64), String> {
 #[derive(Clone)]
 struct FusionSnapshot {
     create_element: Value,
+    create_text_node: Value,
     array_proto: Value,
     array_push: Value,
 }
@@ -23821,6 +24466,7 @@ pub fn seal_dom_shape_baseline() {
     ensure_dom_fast();
     let document = document_value();
     let _ = document.get_property("createElement");
+    let _ = document.get_property("createTextNode");
     let element = document.call_method("createElement", vec![Value::string("div")]);
     let _ = element.get_property("appendChild");
     let _ = window_value()
@@ -23832,6 +24478,10 @@ pub fn seal_dom_shape_baseline() {
         SilentLookup::Data(method) => method,
         _ => Value::Undefined,
     };
+    let create_text_node = match silent_lookup(&document, "createTextNode") {
+        SilentLookup::Data(method) => method,
+        _ => Value::Undefined,
+    };
     let array_proto = match silent_lookup(&w3cos_core::array_value(), "prototype") {
         SilentLookup::Data(prototype) => prototype,
         _ => Value::Undefined,
@@ -23839,11 +24489,15 @@ pub fn seal_dom_shape_baseline() {
     FUSION_SNAPSHOT.with(|slot| {
         *slot.borrow_mut() = Some(FusionSnapshot {
             create_element,
+            create_text_node,
             array_proto,
             array_push,
         });
     });
     w3cos_core::intrinsics::note_dom_shape_baseline();
+    // Builtin window/document install writes addEventListener and
+    // dispatchEvent. Those are not script overrides.
+    w3cos_core::clear_event_surface_dirty();
 }
 
 /// Install benchmark controls before the generated bundle runs.
@@ -24184,6 +24838,13 @@ pub fn reset_bridge() {
     TREE_METHOD_CACHE.with(|cache| cache.borrow_mut().clear());
     DISPATCH_METHOD.with(|slot| slot.borrow_mut().take());
     DISPATCH_OVERRIDE.with(|flag| flag.set(false));
+    ADD_LISTENER_METHOD.with(|slot| slot.borrow_mut().take());
+    REMOVE_LISTENER_METHOD.with(|slot| slot.borrow_mut().take());
+    LISTENER_OVERRIDE.with(|flag| flag.set(false));
+    ANY_CUSTOM_EVENT_PROTO.with(|flag| flag.set(false));
+    REALM_EVENT_CLEAN.with(|stamp| stamp.set(0));
+    w3cos_core::note_event_surface_prototype_change();
+    w3cos_core::clear_event_surface_dirty();
     CHILD_INDEX.with(|cache| cache.borrow_mut().take());
     COLLECTION_ROOTS.with(|roots| roots.borrow_mut().clear());
     LENGTH_SHADOWS.with(|shadows| shadows.borrow_mut().clear());
@@ -28058,6 +28719,424 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_hot_dom_methods_preserve_lookup_and_results() {
+        setup();
+        let document = document_value();
+        let parent = document.call_method_slice("createElement", &[Value::string("div")]);
+        let child = document.call_method_slice("createElement", &[Value::string("span")]);
+        child.set_property("className", Value::string("active"));
+
+        let cached_matches = child.get_property("matches");
+        assert!(
+            cached_matches.strict_eq(&child.get_property("matches")),
+            "the builtin matches function should be reused for the same node"
+        );
+        let cached_webkit = child.get_property("webkitMatchesSelector");
+        assert!(
+            cached_webkit.strict_eq(&child.get_property("webkitMatchesSelector")),
+            "the builtin webkitMatchesSelector function should be reused for the same node"
+        );
+
+        assert!(
+            parent
+                .call_method_slice("appendChild", std::slice::from_ref(&child))
+                .strict_eq(&child)
+        );
+        assert_eq!(
+            child.call_method_slice("matches", &[Value::string(".active")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            child.call_method_slice("webkitMatchesSelector", &[Value::string(".active")]),
+            Value::Bool(true)
+        );
+        assert!(
+            parent
+                .call_method_slice("removeChild", std::slice::from_ref(&child))
+                .strict_eq(&child)
+        );
+        let missing = w3cos_core::catch_js(|| child.call_method_slice("matches", &[]))
+            .expect_err("missing selector must throw");
+        assert_eq!(missing.get_property("name"), Value::string("TypeError"));
+        let invalid =
+            w3cos_core::catch_js(|| child.call_method_slice("matches", &[Value::string("[")]))
+                .expect_err("invalid selector must throw");
+        assert_eq!(invalid.get_property("name"), Value::string("SyntaxError"));
+        let not_child = document.call_method_slice("createElement", &[Value::string("i")]);
+        let not_found = w3cos_core::catch_js(|| {
+            parent.call_method_slice("removeChild", std::slice::from_ref(&not_child))
+        })
+        .expect_err("removing a non-child must throw");
+        assert_eq!(
+            not_found.get_property("name"),
+            Value::string("NotFoundError")
+        );
+        let hierarchy = w3cos_core::catch_js(|| {
+            parent.call_method_slice("appendChild", std::slice::from_ref(&document))
+        })
+        .expect_err("inserting a document must throw");
+        assert_eq!(
+            hierarchy.get_property("name"),
+            Value::string("HierarchyRequestError")
+        );
+
+        let empty = empty_document_value("application/xml", "XMLDocument");
+        assert_eq!(
+            empty
+                .call_method_slice("createElement", &[Value::string("EmptyNode")])
+                .get_property("localName"),
+            Value::string("EmptyNode")
+        );
+        let parsed_root = dom::create_element("parsed-root");
+        let parsed = parsed_document_value(parsed_root, "application/xml", None, None);
+        assert_eq!(
+            parsed
+                .call_method_slice("createElement", &[Value::string("ParsedNode")])
+                .get_property("localName"),
+            Value::string("ParsedNode")
+        );
+
+        document.set_property(
+            "createElement",
+            Value::function(|_, args| args.first().cloned().unwrap_or(Value::Undefined)),
+        );
+        assert_eq!(
+            document.call_method_slice("createElement", &[Value::string("override")]),
+            Value::string("override"),
+            "the borrowed route must retain an authored own override"
+        );
+
+        for key in ["appendChild", "removeChild", "matches"] {
+            parent.set_property(
+                key,
+                Value::function(|_, args| args.first().cloned().unwrap_or(Value::Undefined)),
+            );
+            assert_eq!(
+                parent.call_method_slice(key, &[Value::string(key)]),
+                Value::string(key),
+                "the borrowed route must retain an authored element method override"
+            );
+        }
+
+        child.set_property(
+            "matches",
+            Value::function(|_, args| args.first().cloned().unwrap_or(Value::Undefined)),
+        );
+        assert_eq!(
+            child.call_method_slice("matches", &[Value::string("cached-override")]),
+            Value::string("cached-override"),
+            "an own override must still win after the builtin method was cached"
+        );
+    }
+
+    #[test]
+    fn fast_dom_method_dispatch_respects_per_prototype_overrides() {
+        setup();
+        let document = document_value();
+        let div = document.call_method("createElement", vec![Value::string("div")]);
+        let span = document.call_method("createElement", vec![Value::string("span")]);
+        let text = document.call_method("createTextNode", vec![Value::string("t")]);
+        let fragment = document.call_method("createDocumentFragment", vec![]);
+        document
+            .get_property("body")
+            .call_method("appendChild", vec![div.clone()]);
+        div.call_method("appendChild", vec![span.clone()]);
+
+        // A clean div must not poison later probes of other node kinds.
+        assert_eq!(
+            span.call_method_slice("matches", &[Value::string("span")]),
+            Value::Bool(true)
+        );
+        assert!(
+            fragment
+                .call_method_slice(
+                    "appendChild",
+                    &[document.call_method("createElement", vec![Value::string("i")])]
+                )
+                .get_property("nodeType")
+                .to_number()
+                == 1.0
+        );
+        let _ = text;
+
+        let span_proto = window_value()
+            .get_property("HTMLSpanElement")
+            .get_property("prototype");
+        span_proto.set_property(
+            "matches",
+            Value::function(|_, _| Value::string("span-override")),
+        );
+        assert_eq!(
+            span.call_method_slice("matches", &[Value::string("span")]),
+            Value::string("span-override"),
+            "a span prototype override must not reuse a negative div probe"
+        );
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true),
+            "div must keep the builtin matcher after a span override"
+        );
+        span_proto.delete_property("matches");
+        assert_eq!(
+            span.call_method_slice("matches", &[Value::string("span")]),
+            Value::Bool(true)
+        );
+
+        let html_proto = window_value()
+            .get_property("HTMLElement")
+            .get_property("prototype");
+        w3cos_core::class::define_property(
+            &html_proto,
+            "matches",
+            &Value::object(HashMap::from([(
+                "value".into(),
+                Value::function(|_, _| Value::string("defined-override")),
+            )])),
+        );
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::string("defined-override")
+        );
+        html_proto.delete_property("matches");
+
+        let getter_hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&getter_hits);
+        html_proto.set_property(
+            "__w3cos_getter_webkitMatchesSelector",
+            Value::function(move |_, _| {
+                observed.set(observed.get() + 1);
+                Value::function(|_, _| Value::Bool(false))
+            }),
+        );
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            getter_hits.get(),
+            1,
+            "the fast path must not invoke a prototype getter before ordinary lookup"
+        );
+        html_proto.delete_property("__w3cos_getter_webkitMatchesSelector");
+
+        let replacement = Value::object(HashMap::new());
+        replacement.set_property(
+            "appendChild",
+            Value::function(|_, _| Value::string("replaced-proto")),
+        );
+        w3cos_core::class::set_prototype_of(&div, &replacement);
+        assert_eq!(
+            div.call_method_slice(
+                "appendChild",
+                &[document.call_method("createElement", vec![Value::string("b")])]
+            ),
+            Value::string("replaced-proto")
+        );
+    }
+
+    #[test]
+    fn fast_document_create_honors_overrides_and_builds_nodes() {
+        setup();
+        seal_dom_shape_baseline();
+        let document = document_value();
+        let builtin_create = document.get_property("createElement");
+        let builtin_text = document.get_property("createTextNode");
+        let div = document.call_method_slice("createElement", &[Value::string("div")]);
+        assert_eq!(div.get_property("tagName").to_js_string(), "DIV");
+        let text = document.call_method_slice("createTextNode", &[Value::string("hi")]);
+        assert_eq!(text.get_property("data").to_js_string(), "hi");
+
+        document.set_property(
+            "createElement",
+            Value::function(|_, _| Value::string("own-create")),
+        );
+        assert_eq!(
+            document
+                .call_method_slice("createElement", &[Value::string("span")])
+                .to_js_string(),
+            "own-create",
+            "an own createElement override must win over the builtin fast path"
+        );
+        document.set_property("createElement", builtin_create);
+        let span = document.call_method_slice("createElement", &[Value::string("span")]);
+        assert_eq!(span.get_property("tagName").to_js_string(), "SPAN");
+
+        document.set_property(
+            "createTextNode",
+            Value::function(|_, _| Value::string("own-text")),
+        );
+        assert_eq!(
+            document
+                .call_method_slice("createTextNode", &[Value::string("x")])
+                .to_js_string(),
+            "own-text",
+            "an own createTextNode override must win over the builtin fast path"
+        );
+        document.set_property("createTextNode", builtin_text);
+        let restored = document.call_method_slice("createTextNode", &[Value::string("ok")]);
+        assert_eq!(restored.get_property("data").to_js_string(), "ok");
+    }
+
+    #[test]
+    fn fast_dom_method_cache_invalidates_assign_define_field_and_accessors() {
+        setup();
+        let document = document_value();
+        let div = document.call_method("createElement", vec![Value::string("div")]);
+        let proto = window_value()
+            .get_property("HTMLDivElement")
+            .get_property("prototype");
+
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true),
+            "warm the clean prototype cache before mutating the prototype"
+        );
+        w3cos_core::object_value().call_method(
+            "assign",
+            vec![
+                proto.clone(),
+                Value::object(HashMap::from([(
+                    "matches".into(),
+                    Value::function(|_, _| Value::string("assign-override")),
+                )])),
+            ],
+        );
+        assert!(
+            proto.get_property("matches").is_function(),
+            "Object.assign must install the override on the prototype"
+        );
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::string("assign-override"),
+            "Object.assign onto a warmed prototype must invalidate the clean cache"
+        );
+        proto.delete_property("matches");
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+
+        // Warm appendChild with a real insertion, then override through define_field.
+        let child = document.call_method("createElement", vec![Value::string("span")]);
+        assert!(
+            div.call_method_slice("appendChild", std::slice::from_ref(&child))
+                .strict_eq(&child)
+        );
+        w3cos_core::class::define_field(
+            &proto,
+            "appendChild",
+            Value::function(|_, _| Value::string("field-override")),
+        );
+        assert_eq!(
+            div.call_method_slice(
+                "appendChild",
+                &[document.call_method("createElement", vec![Value::string("b")])]
+            ),
+            Value::string("field-override")
+        );
+        proto.delete_property("appendChild");
+
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+        proto.set_property(
+            "__w3cos_getter_webkitMatchesSelector",
+            Value::function(|_, _| Value::function(|_, _| Value::Bool(false))),
+        );
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(false),
+            "an accessor installed after a clean cache warm-up must win"
+        );
+        proto.delete_property("__w3cos_getter_webkitMatchesSelector");
+        assert_eq!(
+            div.call_method_slice("webkitMatchesSelector", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+
+        assert_eq!(
+            div.call_method_slice("removeChild", std::slice::from_ref(&child))
+                .strict_eq(&child),
+            true
+        );
+        w3cos_core::intrinsics::define_field(
+            &proto,
+            &Value::string("removeChild"),
+            Value::function(|_, _| Value::string("intrinsic-override")),
+        );
+        assert_eq!(
+            div.call_method_slice("removeChild", std::slice::from_ref(&child)),
+            Value::string("intrinsic-override")
+        );
+        proto.delete_property("removeChild");
+    }
+
+    #[test]
+    fn fast_dom_method_dispatch_honors_custom_element_prototype() {
+        setup();
+        let hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hits);
+        let prototype = Value::object(HashMap::from([(
+            "matches".into(),
+            Value::function(move |_, _| {
+                observed.set(observed.get() + 1);
+                Value::Bool(false)
+            }),
+        )]));
+        let constructor = Value::function(|_, _| Value::Undefined);
+        constructor.set_property("prototype", prototype);
+        crate::custom_elements_web::custom_elements_value()
+            .call_method("define", vec![Value::string("x-fast-matches"), constructor]);
+        let element =
+            document_value().call_method("createElement", vec![Value::string("x-fast-matches")]);
+        assert_eq!(
+            element.call_method_slice("matches", &[Value::string("x-fast-matches")]),
+            Value::Bool(false)
+        );
+        assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn fast_dom_method_dispatch_does_not_invoke_prototype_proxy_traps() {
+        setup();
+        let document = document_value();
+        let div = document.call_method("createElement", vec![Value::string("div")]);
+        let hits = Rc::new(Cell::new(0u32));
+        let observed = Rc::clone(&hits);
+        let target = window_value()
+            .get_property("HTMLDivElement")
+            .get_property("prototype");
+        let forwarded = target.clone();
+        let builtin_matches = document
+            .call_method("createElement", vec![Value::string("div")])
+            .get_property("matches");
+        let handler = ProxyBuilder::new()
+            .get(move |_target, key, receiver| {
+                if key == "matches" {
+                    observed.set(observed.get() + 1);
+                    return builtin_matches.clone();
+                }
+                forwarded.get_property_with_receiver(key, receiver)
+            })
+            .build();
+        let proxy = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(
+            HashMap::new(),
+            handler,
+        ))));
+        w3cos_core::class::set_prototype_of(&div, &proxy);
+        assert_eq!(
+            div.call_method_slice("matches", &[Value::string("div")]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            hits.get(),
+            1,
+            "the silent probe must not invoke a prototype get trap before ordinary lookup"
+        );
+    }
+
+    #[test]
     fn element_identity_is_memoized() {
         setup();
         let doc = document_value();
@@ -28504,6 +29583,54 @@ mod tests {
     }
 
     #[test]
+    fn class_list_methods_use_receiver_and_illegal_invocation() {
+        setup();
+        let first = create_in_body("div");
+        let second = create_in_body("div");
+        let first_list = first.get_property("classList");
+        let second_list = second.get_property("classList");
+        let add = first_list.get_property("add");
+
+        add.call(first_list.clone(), vec![Value::string("one")]);
+        add.call_method("call", vec![first_list.clone(), Value::string("two")]);
+        add.call_method(
+            "apply",
+            vec![
+                first_list.clone(),
+                Value::array(vec![Value::string("three")]),
+            ],
+        );
+        assert_eq!(
+            first.get_property("className").to_js_string(),
+            "one two three"
+        );
+
+        add.call(second_list.clone(), vec![Value::string("other")]);
+        assert_eq!(second.get_property("className").to_js_string(), "other");
+        assert_eq!(
+            first.get_property("className").to_js_string(),
+            "one two three"
+        );
+
+        let wrong = w3cos_core::catch_js(|| {
+            add.call(Value::object(HashMap::new()), vec![Value::string("")])
+        })
+        .expect_err("a non-DOMTokenList receiver must throw");
+        assert_eq!(wrong.get_property("name").to_js_string(), "TypeError");
+        assert_eq!(
+            wrong.get_property("message").to_js_string(),
+            "Illegal invocation"
+        );
+
+        let null_this =
+            w3cos_core::catch_js(|| add.call(Value::Null, vec![Value::string("x")])).unwrap_err();
+        assert_eq!(
+            null_this.get_property("message").to_js_string(),
+            "Illegal invocation"
+        );
+    }
+
+    #[test]
     fn class_list_reflects_raw_attribute_and_validates_atomic_mutations() {
         setup();
         let div = create_in_body("div");
@@ -28726,7 +29853,9 @@ mod tests {
         assert_eq!(all.get_property("length").to_number(), 1.0);
         let missing = doc.call_method("querySelector", vec![Value::string("#nope")]);
         assert!(missing.is_null());
-
+        let tagged = doc.call_method("getElementsByTagName", vec![Value::string("div")]);
+        assert!(tagged.get_property("length").to_number() >= 1.0);
+        assert!(tagged.get_property("0") == div);
         let empty = create_in_body("div");
         empty.set_property("id", Value::string(""));
         assert!(
@@ -32133,6 +33262,377 @@ try {
     }
 
     #[test]
+    fn shared_listener_methods_keep_capture_bubble_and_overrides() {
+        setup();
+        let parent = create_in_body("div");
+        let child = document_value().call_method("createElement", vec![Value::string("span")]);
+        parent.call_method("appendChild", vec![child.clone()]);
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let capture_log = log.clone();
+        parent.call_method(
+            "addEventListener",
+            vec![
+                Value::string("ping"),
+                func(move |_, _| {
+                    capture_log.borrow_mut().push("capture");
+                    Value::Undefined
+                }),
+                Value::Bool(true),
+            ],
+        );
+        let bubble_log = log.clone();
+        parent.call_method(
+            "addEventListener",
+            vec![
+                Value::string("ping"),
+                func(move |_, args| {
+                    bubble_log.borrow_mut().push("bubble");
+                    arg(&args, 0).call_method("stopPropagation", vec![]);
+                    Value::Undefined
+                }),
+            ],
+        );
+        let child_log = log.clone();
+        child.call_method(
+            "addEventListener",
+            vec![
+                Value::string("ping"),
+                func(move |_, args| {
+                    let event = arg(&args, 0);
+                    child_log.borrow_mut().push(
+                        if event.get_property("eventPhase").to_number() == 2.0 {
+                            "target"
+                        } else {
+                            "other"
+                        },
+                    );
+                    Value::Undefined
+                }),
+            ],
+        );
+        let event = w3cos_core::class::construct(
+            &crate::web_events::event_class(),
+            vec![
+                Value::string("ping"),
+                Value::object(HashMap::from([("bubbles".to_string(), Value::Bool(true))])),
+            ],
+        );
+        assert!(event.get_property("bubbles").to_bool());
+        child.call_method("dispatchEvent", vec![event]);
+        assert_eq!(log.borrow().as_slice(), &["capture", "target", "bubble"]);
+
+        let hits = Rc::new(Cell::new(0));
+        let hits2 = hits.clone();
+        child.set_property(
+            "addEventListener",
+            func(move |_, _| {
+                hits2.set(hits2.get() + 1);
+                Value::Undefined
+            }),
+        );
+        child.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(hits.get(), 1);
+    }
+
+    #[test]
+    fn prototype_swaps_and_proxy_traps_override_event_methods() {
+        setup();
+        let el = create_in_body("div");
+        let hits = Rc::new(Cell::new(0));
+        let hits_add = hits.clone();
+        let proto = Value::object(HashMap::from([(
+            "addEventListener".to_string(),
+            func(move |_, _| {
+                hits_add.set(hits_add.get() + 10);
+                Value::Undefined
+            }),
+        )]));
+        w3cos_core::class::set_prototype_of(&el, &proto);
+        assert!(el.get_property("addEventListener").is_function());
+        el.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(hits.get(), 10);
+
+        let wrapped = create_in_body("span");
+        let _ = wrapped.get_property("tagName");
+        let wrapped_hits = Rc::new(Cell::new(0));
+        let wrapped_hits2 = wrapped_hits.clone();
+        let remove_proto = Value::object(HashMap::from([(
+            "removeEventListener".to_string(),
+            func(move |_, _| {
+                wrapped_hits2.set(wrapped_hits2.get() + 1);
+                Value::Undefined
+            }),
+        )]));
+        w3cos_core::class::set_prototype_of(&wrapped, &remove_proto);
+        wrapped.call_method(
+            "removeEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(wrapped_hits.get(), 1);
+
+        let dispatched = create_in_body("div");
+        let dispatch_hits = Rc::new(Cell::new(0));
+        let dispatch_hits2 = dispatch_hits.clone();
+        let dispatch_proto = Value::object(HashMap::from([(
+            "dispatchEvent".to_string(),
+            func(move |_, _| {
+                dispatch_hits2.set(dispatch_hits2.get() + 1);
+                Value::Bool(true)
+            }),
+        )]));
+        w3cos_core::class::set_prototype_of(&dispatched, &dispatch_proto);
+        dispatched.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(dispatch_hits.get(), 1);
+
+        let traps = Rc::new(Cell::new(0));
+        let traps2 = traps.clone();
+        let handler = w3cos_core::ProxyBuilder::new()
+            .get(move |_, key, _| {
+                if key == "addEventListener" {
+                    traps2.set(traps2.get() + 1);
+                    func(|_, _| Value::Undefined)
+                } else {
+                    Value::Undefined
+                }
+            })
+            .build();
+        let proxy_proto = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(
+            HashMap::new(),
+            handler,
+        ))));
+        let proxied = create_in_body("div");
+        w3cos_core::class::set_prototype_of(&proxied, &proxy_proto);
+        proxied.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(traps.get(), 1);
+    }
+
+    #[test]
+    fn listener_methods_use_the_call_receiver() {
+        setup();
+        let el = create_in_body("div");
+        let add = el.get_property("addEventListener");
+        let hits = Rc::new(Cell::new(0));
+        let hits2 = hits.clone();
+        let handler = func(move |_, _| {
+            hits2.set(hits2.get() + 1);
+            Value::Undefined
+        });
+        add.call(
+            Value::Undefined,
+            vec![Value::string("ping"), handler.clone()],
+        );
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 0);
+
+        add.call(el.clone(), vec![Value::string("ping"), handler.clone()]);
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 1);
+
+        let call_handler = {
+            let hits = hits.clone();
+            func(move |_, _| {
+                hits.set(hits.get() + 1);
+                Value::Undefined
+            })
+        };
+        add.call_method(
+            "call",
+            vec![el.clone(), Value::string("ping"), call_handler],
+        );
+        hits.set(0);
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 2);
+
+        hits.set(0);
+        let apply_handler = {
+            let hits = hits.clone();
+            func(move |_, _| {
+                hits.set(hits.get() + 1);
+                Value::Undefined
+            })
+        };
+        add.call_method(
+            "apply",
+            vec![
+                el.clone(),
+                Value::array(vec![Value::string("ping"), apply_handler]),
+            ],
+        );
+        el.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(hits.get(), 3);
+    }
+
+    fn warm_builtin_listener(el: &Value) {
+        el.call_method(
+            "addEventListener",
+            vec![Value::string("warm"), func(|_, _| Value::Undefined)],
+        );
+    }
+
+    #[test]
+    fn warmed_event_method_cache_sees_later_prototype_definitions() {
+        setup();
+        let el = create_in_body("div");
+        warm_builtin_listener(&el);
+        let proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&el, &proto);
+        warm_builtin_listener(&el);
+
+        let hits = Rc::new(Cell::new(0));
+        let hits_add = hits.clone();
+        w3cos_core::class::define_field(
+            &proto,
+            "addEventListener",
+            func(move |_, _| {
+                hits_add.set(hits_add.get() + 1);
+                Value::Undefined
+            }),
+        );
+        el.call_method(
+            "addEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(hits.get(), 1);
+
+        let assigned = create_in_body("span");
+        warm_builtin_listener(&assigned);
+        let assign_proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&assigned, &assign_proto);
+        warm_builtin_listener(&assigned);
+        let assign_hits = Rc::new(Cell::new(0));
+        let assign_hits2 = assign_hits.clone();
+        let source = Value::object(HashMap::from([(
+            "removeEventListener".to_string(),
+            func(move |_, _| {
+                assign_hits2.set(assign_hits2.get() + 1);
+                Value::Undefined
+            }),
+        )]));
+        w3cos_core::object_value().call_method("assign", vec![assign_proto, source]);
+        assigned.call_method(
+            "removeEventListener",
+            vec![Value::string("ping"), func(|_, _| Value::Undefined)],
+        );
+        assert_eq!(assign_hits.get(), 1);
+
+        let accessor = create_in_body("div");
+        warm_builtin_listener(&accessor);
+        let accessor_proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&accessor, &accessor_proto);
+        warm_builtin_listener(&accessor);
+        let getter_hits = Rc::new(Cell::new(0));
+        let getter_hits2 = getter_hits.clone();
+        w3cos_core::class::define_field(
+            &accessor_proto,
+            "__w3cos_getter_dispatchEvent",
+            func(move |_, _| {
+                getter_hits2.set(getter_hits2.get() + 1);
+                func(|_, _| Value::Bool(false))
+            }),
+        );
+        assert!(accessor.get_property("dispatchEvent").is_callable());
+        assert_eq!(getter_hits.get(), 1);
+        accessor.call_method(
+            "dispatchEvent",
+            vec![w3cos_core::class::construct(
+                &crate::web_events::event_class(),
+                vec![Value::string("ping")],
+            )],
+        );
+        assert_eq!(getter_hits.get(), 2);
+    }
+
+    #[test]
+    fn inherited_non_callable_event_methods_are_returned_as_found() {
+        setup();
+        let el = create_in_body("div");
+        warm_builtin_listener(&el);
+        let proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&el, &proto);
+        warm_builtin_listener(&el);
+        proto.set_property("addEventListener", Value::Number(5.0));
+        assert_eq!(el.get_property("addEventListener"), Value::Number(5.0));
+        proto.set_property("removeEventListener", Value::Number(7.0));
+        assert_eq!(el.get_property("removeEventListener"), Value::Number(7.0));
+        proto.set_property("dispatchEvent", Value::Bool(false));
+        assert_eq!(el.get_property("dispatchEvent"), Value::Bool(false));
+
+        let setter_el = create_in_body("div");
+        warm_builtin_listener(&setter_el);
+        let setter_proto = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&setter_el, &setter_proto);
+        warm_builtin_listener(&setter_el);
+        w3cos_core::class::define_property(
+            &setter_proto,
+            "addEventListener",
+            &Value::object(HashMap::from([(
+                "set".to_string(),
+                func(|_, _| Value::Undefined),
+            )])),
+        );
+        assert!(setter_el.get_property("addEventListener").is_undefined());
+
+        let traps = Rc::new(Cell::new(0));
+        let traps2 = traps.clone();
+        let handler = ProxyBuilder::new()
+            .get(move |_, key, _| {
+                if key == "addEventListener" {
+                    traps2.set(traps2.get() + 1);
+                }
+                Value::Undefined
+            })
+            .build();
+        let proxy_proto = Value::Object(Rc::new(RefCell::new(JsObject::with_proxy(
+            HashMap::new(),
+            handler,
+        ))));
+        let proxied = create_in_body("div");
+        warm_builtin_listener(&proxied);
+        w3cos_core::class::set_prototype_of(&proxied, &proxy_proto);
+        assert!(proxied.get_property("addEventListener").is_undefined());
+        assert_eq!(traps.get(), 1);
+    }
+
+    #[test]
     fn set_timeout_via_window() {
         setup();
         let win = window_value();
@@ -34245,6 +35745,37 @@ try {
     }
 
     #[test]
+    fn bounding_client_rect_is_viewport_relative_after_ancestor_scroll() {
+        setup();
+        set_viewport(500.0, 500.0);
+        let scroller = create_in_body("div");
+        let style = scroller.get_property("style");
+        style.set_property("width", Value::string("100px"));
+        style.set_property("height", Value::string("100px"));
+        style.set_property("overflow", Value::string("auto"));
+        let child = document_value().call_method("createElement", vec![Value::string("div")]);
+        let child_style = child.get_property("style");
+        child_style.set_property("width", Value::string("80px"));
+        child_style.set_property("height", Value::string("40px"));
+        child_style.set_property("marginTop", Value::string("200px"));
+        scroller.call_method("appendChild", vec![child.clone()]);
+        let before = child
+            .call_method("getBoundingClientRect", vec![])
+            .get_property("y")
+            .to_number();
+        scroller.set_property("scrollTop", Value::Number(80.0));
+        let after = child
+            .call_method("getBoundingClientRect", vec![])
+            .get_property("y")
+            .to_number();
+        assert_eq!(scroller.get_property("scrollTop").to_number(), 80.0);
+        assert!(
+            (before - after - 80.0).abs() < 0.05,
+            "viewport Y should follow scrollTop: before {before} after {after}"
+        );
+    }
+
+    #[test]
     fn bounding_client_rect_flushes_pending_style_and_layout() {
         setup();
         let div = create_in_body("div");
@@ -34257,6 +35788,145 @@ try {
             .set_property("width", Value::string("200px"));
         let rect = div.call_method("getBoundingClientRect", vec![]);
         assert_eq!(rect.get_property("width").to_number(), 200.0);
+    }
+
+    #[test]
+    fn inline_span_bounding_rect_covers_wrapped_lines() {
+        setup();
+        set_viewport(400.0, 300.0);
+        let wrap = create_in_body("div");
+        let wrap_style = wrap.get_property("style");
+        wrap_style.set_property("width", Value::string("80px"));
+        wrap_style.set_property("font-size", Value::string("16px"));
+        wrap_style.set_property("line-height", Value::string("20px"));
+        let span = document_value().call_method("createElement", vec![Value::string("span")]);
+        span.set_property(
+            "textContent",
+            Value::string("one two three four five six seven eight nine"),
+        );
+        wrap.call_method("appendChild", vec![span.clone()]);
+        let rect = span.call_method("getBoundingClientRect", vec![]);
+        let height = rect.get_property("height").to_number();
+        let width = rect.get_property("width").to_number();
+        assert!(width > 0.0, "inline span must publish a used width");
+        assert!(
+            height > 20.0,
+            "wrapped inline span must union its line fragments, got {height}"
+        );
+        let rects = span.call_method("getClientRects", vec![]);
+        assert!(
+            rects.get_property("length").to_number() >= 2.0,
+            "wrapped inline span must expose more than one client rect"
+        );
+    }
+
+    #[test]
+    fn leaf_fragment_probe_counts_parent_style_queries() {
+        setup();
+        let document = document_value();
+        let root = create_in_body("div");
+        let mut nodes = Vec::with_capacity(4_000);
+        for _ in 0..4_000 {
+            let node = document.call_method("createElement", vec![Value::string("div")]);
+            let id = node_id_of(&node).expect("element node id");
+            root.call_method("appendChild", vec![node]);
+            nodes.push(id);
+        }
+        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
+        for _ in 0..2 {
+            for node in &nodes {
+                assert!(block_in_inline_fragment_bounds(*node, |_| None).is_none());
+            }
+        }
+        assert_eq!(
+            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
+            0
+        );
+    }
+
+    #[test]
+    fn fragment_probe_preserves_dynamic_element_child_path() {
+        setup();
+        let document = document_value();
+        let target = create_in_body("span");
+        let target_id = node_id_of(&target).expect("target node id");
+        target.call_method(
+            "appendChild",
+            vec![document.call_method("createTextNode", vec![Value::string("text")])],
+        );
+
+        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
+        assert!(block_in_inline_fragment_bounds(target_id, |_| None).is_none());
+        assert_eq!(
+            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
+            0,
+            "text-only children cannot form block-in-inline fragments"
+        );
+
+        let block = document.call_method("createElement", vec![Value::string("div")]);
+        block
+            .get_property("style")
+            .set_property("display", Value::string("block"));
+        target.call_method("appendChild", vec![block.clone()]);
+        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
+        let bounds = block_in_inline_fragment_bounds(target_id, |_| {
+            Some(w3cos_dom::DOMRect::new(3.0, 4.0, 20.0, 10.0))
+        })
+        .expect("the real element-child path must still be evaluated");
+        assert_eq!(bounds, w3cos_dom::DOMRect::new(3.0, 4.0, 20.0, 10.0));
+        assert_eq!(
+            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
+            2,
+            "the positive path still checks both existing style gates"
+        );
+
+        target.call_method("removeChild", vec![block]);
+        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
+        assert!(block_in_inline_fragment_bounds(target_id, |_| None).is_none());
+        assert_eq!(
+            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
+            0,
+            "removing the last element child must restore the early exit"
+        );
+    }
+
+    #[test]
+    fn display_contents_rect_stays_empty_while_dynamic_child_layout_flushes() {
+        setup();
+        let document = document_value();
+        let contents = create_in_body("div");
+        contents
+            .get_property("style")
+            .set_property("display", Value::string("contents"));
+
+        let assert_empty = |value: &Value| {
+            let rect = value.call_method("getBoundingClientRect", vec![]);
+            assert_eq!(rect.get_property("x").to_number(), 0.0);
+            assert_eq!(rect.get_property("y").to_number(), 0.0);
+            assert_eq!(rect.get_property("width").to_number(), 0.0);
+            assert_eq!(rect.get_property("height").to_number(), 0.0);
+        };
+        assert_empty(&contents);
+
+        contents.call_method(
+            "appendChild",
+            vec![document.call_method("createTextNode", vec![Value::string("text")])],
+        );
+        assert_empty(&contents);
+
+        let block = document.call_method("createElement", vec![Value::string("div")]);
+        let block_style = block.get_property("style");
+        block_style.set_property("display", Value::string("block"));
+        block_style.set_property("width", Value::string("30px"));
+        block_style.set_property("height", Value::string("12px"));
+        contents.call_method("appendChild", vec![block.clone()]);
+        assert_empty(&contents);
+        let child_rect = block.call_method("getBoundingClientRect", vec![]);
+        assert_eq!(child_rect.get_property("width").to_number(), 30.0);
+        assert_eq!(child_rect.get_property("height").to_number(), 12.0);
+
+        contents.call_method("removeChild", vec![block]);
+        assert_empty(&contents);
     }
 
     #[test]
@@ -35433,115 +37103,6 @@ try {
     }
 
     #[test]
-    fn leaf_fragment_probe_counts_parent_style_queries() {
-        setup();
-        let document = document_value();
-        let root = create_in_body("div");
-        let mut nodes = Vec::with_capacity(4_000);
-        for _ in 0..4_000 {
-            let node = document.call_method("createElement", vec![Value::string("div")]);
-            let id = node_id_of(&node).expect("element node id");
-            root.call_method("appendChild", vec![node]);
-            nodes.push(id);
-        }
-        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
-        for _ in 0..2 {
-            for node in &nodes {
-                assert!(block_in_inline_fragment_bounds(*node, |_| None).is_none());
-            }
-        }
-        assert_eq!(
-            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
-            0
-        );
-    }
-
-    #[test]
-    fn fragment_probe_preserves_dynamic_element_child_path() {
-        setup();
-        let document = document_value();
-        let target = create_in_body("span");
-        let target_id = node_id_of(&target).expect("target node id");
-        target.call_method(
-            "appendChild",
-            vec![document.call_method("createTextNode", vec![Value::string("text")])],
-        );
-
-        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
-        assert!(block_in_inline_fragment_bounds(target_id, |_| None).is_none());
-        assert_eq!(
-            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
-            0,
-            "text-only children cannot form block-in-inline fragments"
-        );
-
-        let block = document.call_method("createElement", vec![Value::string("div")]);
-        block
-            .get_property("style")
-            .set_property("display", Value::string("block"));
-        target.call_method("appendChild", vec![block.clone()]);
-        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
-        let bounds = block_in_inline_fragment_bounds(target_id, |_| {
-            Some(w3cos_dom::DOMRect::new(3.0, 4.0, 20.0, 10.0))
-        })
-        .expect("the real element-child path must still be evaluated");
-        assert_eq!(bounds, w3cos_dom::DOMRect::new(3.0, 4.0, 20.0, 10.0));
-        assert_eq!(
-            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
-            2,
-            "the positive path still checks both existing style gates"
-        );
-
-        target.call_method("removeChild", vec![block]);
-        BLOCK_INLINE_PARENT_STYLE_QUERIES.with(|count| count.set(0));
-        assert!(block_in_inline_fragment_bounds(target_id, |_| None).is_none());
-        assert_eq!(
-            BLOCK_INLINE_PARENT_STYLE_QUERIES.with(std::cell::Cell::get),
-            0,
-            "removing the last element child must restore the early exit"
-        );
-    }
-
-    #[test]
-    fn display_contents_rect_stays_empty_while_dynamic_child_layout_flushes() {
-        setup();
-        let document = document_value();
-        let contents = create_in_body("div");
-        contents
-            .get_property("style")
-            .set_property("display", Value::string("contents"));
-
-        let assert_empty = |value: &Value| {
-            let rect = value.call_method("getBoundingClientRect", vec![]);
-            assert_eq!(rect.get_property("x").to_number(), 0.0);
-            assert_eq!(rect.get_property("y").to_number(), 0.0);
-            assert_eq!(rect.get_property("width").to_number(), 0.0);
-            assert_eq!(rect.get_property("height").to_number(), 0.0);
-        };
-        assert_empty(&contents);
-
-        contents.call_method(
-            "appendChild",
-            vec![document.call_method("createTextNode", vec![Value::string("text")])],
-        );
-        assert_empty(&contents);
-
-        let block = document.call_method("createElement", vec![Value::string("div")]);
-        let block_style = block.get_property("style");
-        block_style.set_property("display", Value::string("block"));
-        block_style.set_property("width", Value::string("30px"));
-        block_style.set_property("height", Value::string("12px"));
-        contents.call_method("appendChild", vec![block.clone()]);
-        assert_empty(&contents);
-        let child_rect = block.call_method("getBoundingClientRect", vec![]);
-        assert_eq!(child_rect.get_property("width").to_number(), 30.0);
-        assert_eq!(child_rect.get_property("height").to_number(), 12.0);
-
-        contents.call_method("removeChild", vec![block]);
-        assert_empty(&contents);
-    }
-
-    #[test]
     fn edit_context_ime_composition_fires_textupdate_formats_and_end() {
         setup();
         let context = w3cos_core::class::construct(
@@ -36635,6 +38196,37 @@ try {
             "a scroll-only frame must reuse the previous layout"
         );
         assert_eq!(after.solved_nodes, before.solved_nodes);
+    }
+
+    #[test]
+    fn cached_scroll_top_clamp_invalidates_when_layout_dirties() {
+        setup();
+        set_viewport(500.0, 500.0);
+        invalidate_scroll_size_cache();
+        let div = create_in_body("div");
+        let style = div.get_property("style");
+        style.set_property("width", Value::string("100px"));
+        style.set_property("height", Value::string("100px"));
+        style.set_property("overflow", Value::string("auto"));
+        let child = document_value().call_method("createElement", vec![Value::string("div")]);
+        let child_style = child.get_property("style");
+        child_style.set_property("width", Value::string("100px"));
+        child_style.set_property("height", Value::string("250px"));
+        div.call_method("appendChild", vec![child.clone()]);
+
+        div.set_property("scrollTop", Value::Number(10_000.0));
+        assert_eq!(div.get_property("scrollTop").to_number(), 150.0);
+        // Clean layout: a second write reuses the cached clamp.
+        div.set_property("scrollTop", Value::Number(10_000.0));
+        assert_eq!(div.get_property("scrollTop").to_number(), 150.0);
+
+        child_style.set_property("height", Value::string("400px"));
+        div.set_property("scrollTop", Value::Number(10_000.0));
+        assert_eq!(
+            div.get_property("scrollTop").to_number(),
+            300.0,
+            "a dirty layout must drop the cached scroll clamp"
+        );
     }
 
     #[test]

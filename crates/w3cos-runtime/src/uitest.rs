@@ -103,7 +103,7 @@ pub struct UiTextTarget {
     pub height: f32,
 }
 
-fn hook_enabled() -> bool {
+pub(crate) fn hook_enabled() -> bool {
     std::env::var("W3COS_UITEST").ok().as_deref() == Some("1") || crate::perf::enabled()
 }
 
@@ -765,5 +765,12 @@ mod tests {
         assert!(take_bench_repaint());
         assert!(!take_bench_repaint());
         assert_eq!(scenario_evidence_json()["consumed_repaints"], 2);
+    }
+
+    #[test]
+    fn hook_enabled_is_visible_to_window_target_builders() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        crate::perf::force_enable();
+        assert!(hook_enabled());
     }
 }

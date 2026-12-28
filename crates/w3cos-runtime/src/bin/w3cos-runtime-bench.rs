@@ -12,6 +12,9 @@
 //! The process prints one JSON object. It exits non-zero when a scenario does
 //! not actually change the DOM or layout it claims to measure.
 
+#[path = "support/markdown_bench.rs"]
+mod markdown_bench;
+
 use std::env;
 use std::process::Command;
 use std::time::Instant;
@@ -40,12 +43,19 @@ fn main() {
     let mut args = env::args().skip(1);
     let mut output = None;
     let mut samples = 3usize;
+    let mut markdown_phase = None;
+    let mut markdown_fixture = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--child" => {
                 let scenario = args.next().unwrap_or_else(|| "startup".to_string());
                 if scenario == "startup" {
                     run_startup_child();
+                } else if let Some(phase) = scenario
+                    .strip_prefix("markdown-")
+                    .and_then(markdown_bench::Phase::parse)
+                {
+                    println!("{}", markdown_bench::smoke_child(phase));
                 } else {
                     eprintln!("unknown child scenario {scenario}");
                     std::process::exit(2);
@@ -58,6 +68,18 @@ fn main() {
                     std::process::exit(2);
                 }));
             }
+            "--markdown-phase" => {
+                markdown_phase = Some(
+                    args.next()
+                        .as_deref()
+                        .and_then(markdown_bench::Phase::parse)
+                        .unwrap_or_else(|| {
+                            eprintln!("--markdown-phase needs geometry, paint, or scroll");
+                            std::process::exit(2);
+                        }),
+                );
+            }
+            "--markdown-fixture" => markdown_fixture = true,
             "--samples" => {
                 samples = args
                     .next()
@@ -70,7 +92,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 eprintln!(
-                    "usage: w3cos-runtime-bench [--output file] [--samples N]\n       w3cos-runtime-bench --child startup"
+                    "usage: w3cos-runtime-bench [--output file] [--samples N]\n       w3cos-runtime-bench --markdown-phase geometry|paint|scroll [--output file]\n       w3cos-runtime-bench --markdown-fixture [--output file]\n       w3cos-runtime-bench --child startup"
                 );
                 return;
             }
@@ -81,13 +103,28 @@ fn main() {
         }
     }
 
+    if markdown_fixture && markdown_phase.is_some() {
+        eprintln!("--markdown-fixture and --markdown-phase are mutually exclusive");
+        std::process::exit(2);
+    }
+    if markdown_fixture {
+        emit(&markdown_bench::browser_fixture(), output);
+        return;
+    }
+    if let Some(phase) = markdown_phase {
+        emit(&markdown_bench::full(phase), output);
+        return;
+    }
+
     let startup = measure_startup();
     let style = measure_style_and_incremental(samples);
     let paint = measure_scroll_paint(samples);
     let host = measure_host_calls(samples);
+    let markdown = markdown_bench::smoke();
+    let markdown_full = markdown_bench::full_geometry_receipt();
     let layout_ng = w3cos_runtime::layout::layout_ng_mode_name();
     let report = format!(
-        "{{\n  \"harness\": \"w3cos-runtime-bench\",\n  \"profile\": \"runtime-bench\",\n  \"layout_ng\": \"{layout_ng}\",\n  \"viewport\": [{VIEW_W}, {VIEW_H}],\n  \"startup\": {startup},\n  \"style_layout\": {},\n  \"incremental_width\": {},\n  \"incremental_background\": {},\n  \"incremental_text\": {},\n  \"incremental_class\": {},\n  \"incremental_insert\": {},\n  \"incremental_remove\": {},\n  \"paint_scroll\": {paint},\n  \"host_calls\": {host}\n}}\n",
+        "{{\n  \"harness\": \"w3cos-runtime-bench\",\n  \"profile\": \"runtime-bench\",\n  \"layout_ng\": \"{layout_ng}\",\n  \"viewport\": [{VIEW_W}, {VIEW_H}],\n  \"startup\": {startup},\n  \"style_layout\": {},\n  \"incremental_width\": {},\n  \"incremental_background\": {},\n  \"incremental_text\": {},\n  \"incremental_class\": {},\n  \"incremental_insert\": {},\n  \"incremental_remove\": {},\n  \"paint_scroll\": {paint},\n  \"host_calls\": {host},\n  \"markdown_chat_smoke\": {markdown},\n  \"markdown_chat_full_geometry\": {markdown_full}\n}}\n",
         style.style,
         style.width,
         style.background,
@@ -96,9 +133,13 @@ fn main() {
         style.insert,
         style.remove,
     );
+    emit(&report, output);
+}
+
+fn emit(report: &str, output: Option<String>) {
     print!("{report}");
     if let Some(path) = output {
-        std::fs::write(&path, &report).unwrap_or_else(|error| {
+        std::fs::write(&path, report).unwrap_or_else(|error| {
             eprintln!("failed to write {path}: {error}");
             std::process::exit(1);
         });

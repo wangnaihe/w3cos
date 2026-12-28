@@ -618,7 +618,10 @@ fn set_with_receiver(target: &Value, receiver: &Value, name: &str, value: Value)
 pub fn define_field(this: &Value, key: &str, value: Value) {
     crate::intrinsics::bump_matches_shape_for_key(key);
     let dom_node = crate::intrinsics::dom_node_id(this);
-    if dom_node.is_some() {
+    // Prototype objects are not DOM nodes. Object.assign, object spread, class
+    // fields, and object-literal accessors all land here, so a watched method
+    // or accessor must still move the shape epoch.
+    if dom_node.is_some() || crate::value::dom_shape_observes_key(key) {
         crate::intrinsics::bump_dom_shape();
     }
     if let Some(object) = this.as_object() {
@@ -639,12 +642,54 @@ pub fn set_prototype_of(obj: &Value, proto: &Value) {
     }
     crate::intrinsics::bump_dom_shape();
     crate::intrinsics::bump_matches_shape();
+    // A DOM node's own prototype change, or a new prototype that can supply
+    // event methods or a get trap, invalidates cached builtin lookups.
+    // Unrelated setPrototypeOf calls, such as element.style setup, do not.
+    let dom_node = crate::intrinsics::dom_node_id(obj).is_some();
+    if dom_node || prototype_may_override_event_method(proto) {
+        crate::value::note_event_surface_prototype_change();
+    }
     if let Some(object) = obj.as_object() {
         object.borrow_mut().set_prototype_of(proto);
         if let Some(node) = crate::intrinsics::dom_node_id(obj) {
             crate::intrinsics::pin_dom(node);
         }
     }
+}
+
+fn prototype_may_override_event_method(proto: &Value) -> bool {
+    let mut current = proto.clone();
+    for _ in 0..64 {
+        let Some(object) = current.object_ref_raw() else {
+            return false;
+        };
+        let object = object.borrow();
+        // Any Proxy can answer get or getPrototypeOf with a trap. Walking it
+        // would run authored code, including during lifecycle guards that must
+        // stay trap-free. Treat the proxy as a possible override and stop.
+        if object.is_proxy() || object.has_get_trap() {
+            return true;
+        }
+        for key in ["addEventListener", "removeEventListener", "dispatchEvent"] {
+            if object.own_getter(key).is_some() {
+                return true;
+            }
+            if let Some(data) = object.own_data(key) {
+                if !data.is_undefined() {
+                    return true;
+                }
+            } else if object.has_own_property(key) {
+                return true;
+            }
+        }
+        let next = object.get_prototype_of();
+        drop(object);
+        if next.is_nullish() {
+            return false;
+        }
+        current = next;
+    }
+    true
 }
 
 /// `Object.getPrototypeOf(obj)`: the object's prototype link, or `Null`
@@ -671,6 +716,12 @@ pub fn get_own_property_descriptor(obj: &Value, key: &str) -> Value {
 /// `Object.defineProperty(obj, key, descriptor)`: define `key` from a
 /// `{value}`/`{get}`/`{set}` descriptor (best-effort), returning `obj`.
 pub fn define_property(obj: &Value, key: &str, descriptor: &Value) -> Value {
+    if matches!(
+        key,
+        "dispatchEvent" | "addEventListener" | "removeEventListener"
+    ) {
+        crate::value::note_event_surface_key(key);
+    }
     crate::intrinsics::bump_dom_shape();
     crate::intrinsics::bump_matches_shape_for_key(key);
     if let Some(object) = obj.as_object() {

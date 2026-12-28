@@ -3201,6 +3201,24 @@ impl CSSStyleDeclaration {
 
     pub fn to_style(&self) -> Style {
         let mut style = self.inner.clone();
+        // Most cascaded elements have no inline declarations. Side-width
+        // lookup and the loops below only re-read those declarations, then
+        // apply already-computed border styles, so an empty list can finish
+        // without scanning.
+        if self.inline_declarations.is_empty() {
+            style.set_computed_border_widths([None; 4]);
+            for edge in 0..4 {
+                if style.border_styles()[edge].is_some_and(|line_style| !line_style.is_visible()) {
+                    match edge {
+                        0 => style.set_border_top_width(Some(0.0)),
+                        1 => style.set_border_right_width(Some(0.0)),
+                        2 => style.set_border_bottom_width(Some(0.0)),
+                        _ => style.set_border_left_width(Some(0.0)),
+                    }
+                }
+            }
+            return style;
+        }
         style.set_computed_border_widths(std::array::from_fn(|edge| {
             self.declared_side_border_width(edge)
         }));
@@ -9922,6 +9940,44 @@ mod css_property_name_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn to_style_without_inline_declarations_zeros_invisible_borders() {
+        let mut style = CSSStyleDeclaration::from_style(w3cos_std::style::Style::default());
+        style
+            .inner
+            .set_border_styles([Some(w3cos_std::style::BorderLineStyle::None); 4]);
+        style.inner.set_border_width(4.0);
+        style.inner.set_border_top_width(Some(4.0));
+        style.inner.set_border_right_width(Some(4.0));
+        style.inner.set_border_bottom_width(Some(4.0));
+        style.inner.set_border_left_width(Some(4.0));
+        assert!(style.inline_declarations.is_empty());
+        let used = style.to_style();
+        assert_eq!(used.border_top_width(), Some(0.0));
+        assert_eq!(used.border_right_width(), Some(0.0));
+        assert_eq!(used.border_bottom_width(), Some(0.0));
+        assert_eq!(used.border_left_width(), Some(0.0));
+        assert_eq!(used.computed_border_widths(), [None; 4]);
+    }
+
+    #[test]
+    fn to_style_without_inline_declarations_keeps_visible_border_widths() {
+        let mut style = CSSStyleDeclaration::from_style(w3cos_std::style::Style::default());
+        style
+            .inner
+            .set_border_styles([Some(w3cos_std::style::BorderLineStyle::Solid); 4]);
+        style.inner.set_border_top_width(Some(3.0));
+        style.inner.set_border_right_width(Some(3.0));
+        style.inner.set_border_bottom_width(Some(3.0));
+        style.inner.set_border_left_width(Some(3.0));
+        assert!(style.inline_declarations.is_empty());
+        let used = style.to_style();
+        assert_eq!(used.border_top_width(), Some(3.0));
+        assert_eq!(used.border_right_width(), Some(3.0));
+        assert_eq!(used.border_bottom_width(), Some(3.0));
+        assert_eq!(used.border_left_width(), Some(3.0));
     }
 
     #[test]

@@ -57,6 +57,16 @@ static CUSTOM_COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 impl EventType {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &str) -> Option<Self> {
+        if let Some(known) = Self::from_known(s) {
+            return Some(known);
+        }
+        let id = CUSTOM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Self::Custom(id))
+    }
+
+    /// Builtin event names only. Unknown names return `None` and do not mint a
+    /// `Custom` id, so hot dispatch can intern them without burning the counter.
+    pub fn from_known(s: &str) -> Option<Self> {
         match s {
             "click" => Some(Self::Click),
             "dblclick" => Some(Self::DblClick),
@@ -99,10 +109,7 @@ impl EventType {
             "selectionchange" => Some(Self::SelectionChange),
             "popstate" => Some(Self::PopState),
             "hashchange" => Some(Self::HashChange),
-            _ => {
-                let id = CUSTOM_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Some(Self::Custom(id))
-            }
+            _ => None,
         }
     }
 

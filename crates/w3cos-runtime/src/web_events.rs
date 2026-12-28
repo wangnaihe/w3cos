@@ -28,6 +28,14 @@ thread_local! {
     static EVENT_POOL: RefCell<Option<PooledEvent>> = const { RefCell::new(None) };
     static FAST_EVENT_HANDLE: Cell<u32> = const { Cell::new(u32::MAX) };
     static FAST_EVENT_PROTO: RefCell<Option<Value>> = const { RefCell::new(None) };
+    /// Recycled `new MouseEvent` / `new PointerEvent` objects. Dictionary
+    /// members live on the object, so reuse recopies the boilerplate.
+    static MOUSE_POOL: RefCell<Option<PooledEvent>> = const { RefCell::new(None) };
+    static POINTER_POOL: RefCell<Option<PooledEvent>> = const { RefCell::new(None) };
+    static FAST_MOUSE_HANDLE: Cell<u32> = const { Cell::new(u32::MAX) };
+    static FAST_POINTER_HANDLE: Cell<u32> = const { Cell::new(u32::MAX) };
+    static FAST_MOUSE_PROTO: RefCell<Option<Value>> = const { RefCell::new(None) };
+    static FAST_POINTER_PROTO: RefCell<Option<Value>> = const { RefCell::new(None) };
 }
 
 /// `u32::MAX` means the event has no node target yet.
@@ -88,11 +96,7 @@ fn write_event_slot(value: &Value, slot: EventSlot) {
         return;
     };
     if pool_has(id) {
-        EVENT_POOL.with(|pool| {
-            if let Some(pooled) = pool.borrow_mut().as_mut() {
-                pooled.slot = slot;
-            }
-        });
+        with_pool_mut(id, |pooled| pooled.slot = slot);
         EVENT_SLOTS.with(|slots| slots.borrow_mut().remove(&id));
         return;
     }
@@ -123,13 +127,51 @@ pub(crate) fn event_slot_head(value: &Value) -> Option<EventSlotHead> {
 }
 
 fn pool_has(id: u64) -> bool {
-    EVENT_POOL.with(|pool| pool.borrow().as_ref().is_some_and(|pooled| pooled.id == id))
+    if EVENT_POOL.with(|pool| pool.borrow().as_ref().is_some_and(|pooled| pooled.id == id)) {
+        return true;
+    }
+    [&MOUSE_POOL, &POINTER_POOL]
+        .into_iter()
+        .any(|pool| pool.with(|pool| pool.borrow().as_ref().is_some_and(|pooled| pooled.id == id)))
+}
+
+fn with_pool_slot<R>(id: u64, read: impl FnOnce(&EventSlot) -> R) -> Option<R> {
+    let mut read = Some(read);
+    for pool in [&EVENT_POOL, &MOUSE_POOL, &POINTER_POOL] {
+        let matched =
+            pool.with(|slot| slot.borrow().as_ref().is_some_and(|pooled| pooled.id == id));
+        if matched {
+            let read = read.take().expect("pool read used once");
+            return pool.with(|slot| slot.borrow().as_ref().map(|pooled| read(&pooled.slot)));
+        }
+    }
+    None
+}
+
+fn with_pool_mut(id: u64, update: impl FnOnce(&mut PooledEvent)) -> bool {
+    let mut update = Some(update);
+    for pool in [&EVENT_POOL, &MOUSE_POOL, &POINTER_POOL] {
+        let matched =
+            pool.with(|slot| slot.borrow().as_ref().is_some_and(|pooled| pooled.id == id));
+        if matched {
+            let update = update.take().expect("pool update used once");
+            return pool.with(|slot| {
+                if let Some(pooled) = slot.borrow_mut().as_mut() {
+                    update(pooled);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+    false
 }
 
 fn with_event_slot<R>(value: &Value, read: impl FnOnce(&EventSlot) -> R) -> Option<R> {
     let id = event_identity(value)?;
     if pool_has(id) {
-        return EVENT_POOL.with(|pool| pool.borrow().as_ref().map(|pooled| read(&pooled.slot)));
+        return with_pool_slot(id, read);
     }
     EVENT_SLOTS.with(|slots| slots.borrow().get(&id).map(read))
 }
@@ -137,11 +179,9 @@ fn with_event_slot<R>(value: &Value, read: impl FnOnce(&EventSlot) -> R) -> Opti
 fn with_event_slot_mut<R>(value: &Value, update: impl FnOnce(&mut EventSlot) -> R) -> Option<R> {
     let id = event_identity(value)?;
     if pool_has(id) {
-        return EVENT_POOL.with(|pool| {
-            pool.borrow_mut()
-                .as_mut()
-                .map(|pooled| update(&mut pooled.slot))
-        });
+        let mut result = None;
+        with_pool_mut(id, |pooled| result = Some(update(&mut pooled.slot)));
+        return result;
     }
     EVENT_SLOTS.with(|slots| slots.borrow_mut().get_mut(&id).map(update))
 }
@@ -240,6 +280,9 @@ fn pooled_event(type_name: JsString, prototype: impl FnOnce() -> Value) -> Value
             let id = pooled.id;
             pooled.slot = fresh_slot(type_name);
             EVENT_SLOTS.with(|slots| slots.borrow_mut().remove(&id));
+            // Script may have replaced the prototype while it held the event.
+            // A recycled instance must look like a fresh construct.
+            restore_pooled_prototype(&pooled.value, &prototype());
             pooled.value.clone()
         });
     }
@@ -260,26 +303,264 @@ fn pooled_event(type_name: JsString, prototype: impl FnOnce() -> Value) -> Value
     value
 }
 
-fn try_fast_event_construct(class_value: &Value, args: &[Value]) -> Option<Value> {
-    if args.len() != 1 || !args[0].is_string() {
+fn plain_event_init(init: &Value) -> Option<(bool, bool, bool)> {
+    if init.is_undefined() || init.is_null() {
+        return Some((false, false, false));
+    }
+    if !init.is_object() {
+        return Some((false, false, false));
+    }
+    let members = HashSet::from([
+        "bubbles".to_string(),
+        "cancelable".to_string(),
+        "composed".to_string(),
+    ]);
+    let entries = plain_init_entries(init, &members)?;
+    let mut bubbles = false;
+    let mut cancelable = false;
+    let mut composed = false;
+    for (name, value) in entries {
+        if value.is_undefined() {
+            continue;
+        }
+        match name.as_str() {
+            "bubbles" => bubbles = value.to_bool(),
+            "cancelable" => cancelable = value.to_bool(),
+            "composed" => composed = value.to_bool(),
+            _ => {}
+        }
+    }
+    Some((bubbles, cancelable, composed))
+}
+
+fn apply_event_init(value: &Value, type_name: JsString, init: Option<&Value>) -> Option<()> {
+    let (bubbles, cancelable, composed) = match init {
+        None => (false, false, false),
+        Some(init) => plain_event_init(init)?,
+    };
+    let mut slot = fresh_slot(type_name);
+    slot.bubbles = bubbles;
+    slot.cancelable = cancelable;
+    slot.composed = composed;
+    write_event_slot(value, slot);
+    Some(())
+}
+
+fn mouse_or_pointer_reusable(value: &Value) -> bool {
+    let Value::Object(rc) = value else {
+        return false;
+    };
+    // Script no longer holds the instance, so leftover dictionary members
+    // are discarded when the boilerplate is recopied.
+    Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 && !rc.borrow().is_proxy()
+}
+
+fn restore_pooled_prototype(value: &Value, prototype: &Value) {
+    if !prototype.is_object() {
+        return;
+    }
+    // The common case keeps the constructor prototype. Only rewrite the link
+    // when script replaced it, so recycling stays off the setPrototypeOf path.
+    if w3cos_core::class::get_prototype_of(value).strict_eq(prototype) {
+        return;
+    }
+    w3cos_core::class::set_prototype_of(value, prototype);
+}
+
+fn pooled_subclass_event(
+    pool: &'static std::thread::LocalKey<RefCell<Option<PooledEvent>>>,
+    type_name: JsString,
+    prototype: &Value,
+    template: &Value,
+) -> Option<Value> {
+    let reusable = pool.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|pooled| mouse_or_pointer_reusable(&pooled.value))
+    });
+    if reusable {
+        return pool.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let pooled = slot.as_mut()?;
+            let template_object = template.as_object()?;
+            if !pooled
+                .value
+                .as_object()?
+                .borrow_mut()
+                .replace_properties_from(&template_object.borrow())
+            {
+                return None;
+            }
+            let id = pooled.id;
+            pooled.slot = fresh_slot(type_name);
+            EVENT_SLOTS.with(|slots| slots.borrow_mut().remove(&id));
+            restore_pooled_prototype(&pooled.value, prototype);
+            Some(pooled.value.clone())
+        });
+    }
+    if let Some(old) = pool.with(|slot| slot.borrow_mut().take()) {
+        EVENT_SLOTS.with(|slots| slots.borrow_mut().insert(old.id, old.slot));
+    }
+    let value = fresh_event_object(prototype);
+    let template_object = template.as_object()?;
+    if !value
+        .as_object()?
+        .borrow_mut()
+        .copy_properties_from(&template_object.borrow())
+    {
+        return None;
+    }
+    let id = event_identity(&value)?;
+    pool.with(|slot| {
+        *slot.borrow_mut() = Some(PooledEvent {
+            value: value.clone(),
+            id,
+            slot: fresh_slot(type_name),
+        });
+    });
+    Some(value)
+}
+
+fn event_template(kind: usize) -> Option<(Value, Rc<HashSet<String>>)> {
+    EVENT_TEMPLATES.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let entry = slot[kind].get_or_insert_with(|| {
+            let template = Value::object(HashMap::new());
+            install_mouse_fields(&template, &Value::Undefined);
+            if kind == 1 {
+                install_pointer_fields(&template, &Value::Undefined);
+            }
+            let members = template
+                .as_object()
+                .map(|object| object.borrow().keys())
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|name| {
+                    !matches!(
+                        name.as_str(),
+                        "sourceCapabilities"
+                            | "getModifierState"
+                            | "getCoalescedEvents"
+                            | "getPredictedEvents"
+                    )
+                })
+                .collect::<Vec<_>>();
+            let member_set = members.iter().cloned().collect::<HashSet<_>>();
+            (template, Rc::from(members), Rc::new(member_set))
+        });
+        Some((entry.0.clone(), entry.2.clone()))
+    })
+}
+
+fn overlay_plain_init(this: &Value, init: &Value, members: &HashSet<String>) -> Option<()> {
+    if init.is_undefined() || init.is_null() || !init.is_object() {
+        return Some(());
+    }
+    let entries = plain_init_entries(init, members)?;
+    for (name, value) in entries {
+        if value.is_undefined() {
+            continue;
+        }
+        if name == "sourceCapabilities" {
+            let source = if value.is_object()
+                && !w3cos_core::class::instance_of(&value, &input_device_capabilities_class())
+            {
+                w3cos_core::class::construct(&input_device_capabilities_class(), vec![value])
+            } else {
+                value
+            };
+            put_field(this, "sourceCapabilities", source);
+        } else {
+            put_field(this, &name, value);
+        }
+    }
+    Some(())
+}
+
+fn try_fast_subclass_construct(class_value: &Value, args: &[Value], kind: usize) -> Option<Value> {
+    if args.is_empty() || !args[0].is_string() || args.len() > 2 {
         return None;
     }
     let handle = class_value.function_handle()?;
-    if FAST_EVENT_HANDLE.with(Cell::get) != handle {
-        let class = event_class();
+    let (handle_cell, proto_cell, pool, name) = if kind == 0 {
+        (
+            &FAST_MOUSE_HANDLE,
+            &FAST_MOUSE_PROTO,
+            &MOUSE_POOL,
+            "MouseEvent",
+        )
+    } else {
+        (
+            &FAST_POINTER_HANDLE,
+            &FAST_POINTER_PROTO,
+            &POINTER_POOL,
+            "PointerEvent",
+        )
+    };
+    if handle_cell.with(Cell::get) != handle {
+        let class = event_subclass_class(name);
         if class.function_handle() != Some(handle) {
             return None;
         }
-        let prototype = class.get_property("prototype");
-        FAST_EVENT_HANDLE.with(|cell| cell.set(handle));
-        FAST_EVENT_PROTO.with(|slot| *slot.borrow_mut() = Some(prototype));
+        handle_cell.with(|cell| cell.set(handle));
+        proto_cell.with(|slot| *slot.borrow_mut() = Some(class.get_property("prototype")));
     }
+    let init = args.get(1);
     let type_name = args[0].as_js_string()?;
-    Some(pooled_event(type_name, || {
-        FAST_EVENT_PROTO
-            .with(|slot| slot.borrow().clone())
-            .unwrap_or_else(|| event_class().get_property("prototype"))
-    }))
+    let prototype = proto_cell
+        .with(|slot| slot.borrow().clone())
+        .unwrap_or_else(|| event_subclass_class(name).get_property("prototype"));
+    let (template, members) = event_template(kind)?;
+    if let Some(init) = init
+        && init.is_object()
+    {
+        plain_init_entries(init, &members)?;
+    }
+    let value = pooled_subclass_event(pool, type_name.clone(), &prototype, &template)?;
+    apply_event_init(&value, type_name, init)?;
+    if let Some(init) = init {
+        overlay_plain_init(&value, init, &members)?;
+    }
+    Some(value)
+}
+
+fn try_fast_event_construct(class_value: &Value, args: &[Value]) -> Option<Value> {
+    if args.is_empty() || !args[0].is_string() || args.len() > 2 {
+        return None;
+    }
+    let handle = class_value.function_handle()?;
+    let event_handle = FAST_EVENT_HANDLE.with(Cell::get);
+    let is_event = if event_handle == handle {
+        true
+    } else if event_handle == u32::MAX {
+        let class = event_class();
+        if class.function_handle() == Some(handle) {
+            let prototype = class.get_property("prototype");
+            FAST_EVENT_HANDLE.with(|cell| cell.set(handle));
+            FAST_EVENT_PROTO.with(|slot| *slot.borrow_mut() = Some(prototype));
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if is_event {
+        let type_name = args[0].as_js_string()?;
+        let value = pooled_event(type_name.clone(), || {
+            FAST_EVENT_PROTO
+                .with(|slot| slot.borrow().clone())
+                .unwrap_or_else(|| event_class().get_property("prototype"))
+        });
+        if args.len() == 2 {
+            apply_event_init(&value, type_name, args.get(1))?;
+        }
+        return Some(value);
+    }
+    if let Some(value) = try_fast_subclass_construct(class_value, args, 1) {
+        return Some(value);
+    }
+    try_fast_subclass_construct(class_value, args, 0)
 }
 
 /// Non-bubbling slotted dispatch. Sets the target id before listeners run.
@@ -2120,8 +2401,14 @@ pub(crate) fn reset_realm() {
     EVENT_TEMPLATES.with(|slot| *slot.borrow_mut() = [None, None]);
     EVENT_SLOTS.with(|slots| slots.borrow_mut().clear());
     EVENT_POOL.with(|pool| *pool.borrow_mut() = None);
+    MOUSE_POOL.with(|pool| *pool.borrow_mut() = None);
+    POINTER_POOL.with(|pool| *pool.borrow_mut() = None);
     FAST_EVENT_HANDLE.with(|cell| cell.set(u32::MAX));
     FAST_EVENT_PROTO.with(|slot| *slot.borrow_mut() = None);
+    FAST_MOUSE_HANDLE.with(|cell| cell.set(u32::MAX));
+    FAST_POINTER_HANDLE.with(|cell| cell.set(u32::MAX));
+    FAST_MOUSE_PROTO.with(|slot| *slot.borrow_mut() = None);
+    FAST_POINTER_PROTO.with(|slot| *slot.borrow_mut() = None);
     let bindings =
         EVENT_TARGET_INSTANCES.with(|instances| std::mem::take(&mut *instances.borrow_mut()));
     for binding in bindings {
@@ -2302,6 +2589,42 @@ mod tests {
         );
         assert_eq!(inherited.get_property("clientY"), Value::Number(5.0));
         assert_eq!(inherited.get_property("clientX"), Value::Number(11.0));
+
+        // A discarded instance can be reconstructed without leaking members
+        // from the previous dictionary.
+        let recycled = w3cos_core::class::construct(
+            &class,
+            vec![
+                Value::string("pointermove"),
+                Value::object(HashMap::from([
+                    ("clientX".to_string(), Value::Number(3.0)),
+                    ("bubbles".to_string(), Value::Bool(true)),
+                ])),
+            ],
+        );
+        assert_eq!(recycled.get_property("clientX"), Value::Number(3.0));
+        drop(recycled);
+        let fresh = w3cos_core::class::construct(&class, vec![Value::string("pointerdown")]);
+        assert_eq!(fresh.get_property("clientX"), Value::Number(0.0));
+        assert!(!fresh.get_property("bubbles").to_bool());
+        let held = w3cos_core::class::construct(&class, vec![Value::string("pointermove")]);
+        let independent = w3cos_core::class::construct(&class, vec![Value::string("pointerdown")]);
+        assert!(!held.strict_eq(&independent));
+        assert_eq!(held.get_property("type").to_js_string(), "pointermove");
+        assert_eq!(
+            independent.get_property("type").to_js_string(),
+            "pointerdown"
+        );
+        let mutated = w3cos_core::class::construct(&class, vec![Value::string("pointermove")]);
+        let other = Value::object(HashMap::new());
+        w3cos_core::class::set_prototype_of(&mutated, &other);
+        drop(mutated);
+        let restored = w3cos_core::class::construct(&class, vec![Value::string("pointerup")]);
+        assert!(w3cos_core::class::instance_of(&restored, &class));
+        assert_eq!(
+            w3cos_core::class::get_prototype_of(&restored),
+            class.get_property("prototype")
+        );
     }
 
     #[test]

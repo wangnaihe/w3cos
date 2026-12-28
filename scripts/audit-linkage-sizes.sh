@@ -48,9 +48,9 @@ fi
 # measures the release artifact. The release-size profile itself still strips.
 export CARGO_PROFILE_RELEASE_SIZE_STRIP=none
 
-cargo build -p w3cos-size-audit --profile release-size
-cargo build -p w3cos-size-probes --bin w3cos-aot-size-probe --profile release-size
-cargo build -p w3cos-size-probes --features browser --bin w3cos-browser-size-probe --profile release-size
+cargo build --locked -p w3cos-size-audit --profile release-size
+cargo build --locked -p w3cos-size-probes --bin w3cos-aot-size-probe --profile release-size
+cargo build --locked -p w3cos-size-probes --features browser --bin w3cos-browser-size-probe --profile release-size
 
 # Leave the cargo outputs unstripped so a later run can attribute without
 # relinking. The size gate measures a stripped copy.

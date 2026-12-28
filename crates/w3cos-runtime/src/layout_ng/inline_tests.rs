@@ -786,6 +786,254 @@ fn preserved_newlines_make_lines() {
     }
 }
 
+/// A `white-space: pre` block whose only content is text is lowered to one
+/// block text leaf. An embedded preserved newline (a markdown rerender that
+/// froze two source lines into one `.code-line`) must stay on LayoutNG and
+/// take two line boxes. A mixed IFC with a highlight span does the same.
+#[test]
+fn preserved_newline_in_pre_block_and_mixed_ifc_stays_on_layout_ng() {
+    let _ahem = AhemGuard::new();
+    let pre_block = |children: Vec<Component>| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        Component::boxed(style, children)
+    };
+    let pre_text = |text: &str| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Inline;
+            __style.set_white_space(WhiteSpace::Pre);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        Component::text(text, style)
+    };
+    let mut block_leaf_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Block;
+        __style.width = Dimension::Px(300.0);
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
+    };
+    font(&mut block_leaf_style, 20.0, LineHeight::Px(20.0));
+    let block_leaf = Component::text("}\n```", block_leaf_style);
+    let mut span_style = {
+        let mut __style = Style::default();
+        __style.display = Display::Inline;
+        __style.set_white_space(WhiteSpace::Pre);
+        __style
+    };
+    font(&mut span_style, 20.0, LineHeight::Px(20.0));
+    let mixed = pre_block(vec![
+        Component::boxed(span_style, vec![pre_text("}")]),
+        pre_text("\n```"),
+    ]);
+    let root = Component::boxed(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
+        },
+        vec![block_leaf, mixed],
+    );
+    let flat = pre_flatten(&root);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "preserved newlines in pre text must stay on LayoutNG"
+    );
+    let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
+    let leaf = ng.iter().find(|(_, i)| *i == 1).expect("block leaf").0;
+    assert_eq!(
+        leaf.height, 40.0,
+        "block pre leaf with one newline is two lines"
+    );
+    let mixed_box = ng.iter().find(|(_, i)| *i == 2).expect("mixed ifc").0;
+    assert_eq!(
+        mixed_box.height, 40.0,
+        "mixed pre IFC with a preserved newline is two lines"
+    );
+}
+
+/// Block `pre` / `pre-wrap` / `pre-line` text leaves. Heights are Chrome
+/// 157, Ahem 20px / 20px: a coalesced `<br>` (`U+2028`) breaks a `pre`
+/// line, a trailing break does not add another line, and a blank line
+/// between breaks keeps its line box.
+#[test]
+fn pre_block_leaves_count_preserved_breaks_like_chrome() {
+    let _ahem = AhemGuard::new();
+    let leaf = |white_space: WhiteSpace, text: &str, normal: bool| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(white_space);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        if normal {
+            style.set_line_height_is_normal(true);
+            style.set_line_height_computed_px(None);
+        }
+        Component::text(text, style)
+    };
+    let cases = [
+        (WhiteSpace::Pre, "a\u{2028}b", false, 40.0),
+        (WhiteSpace::Pre, "a\u{2028}", false, 20.0),
+        (WhiteSpace::Pre, "\u{2028}", false, 20.0),
+        (WhiteSpace::Pre, "a\u{2028}\u{2028}b", false, 60.0),
+        (WhiteSpace::Pre, "a\nb\u{2028}c", false, 60.0),
+        (WhiteSpace::Pre, "a\u{2028}\nb", false, 60.0),
+        (WhiteSpace::Pre, "a\n\u{2028}", false, 40.0),
+        (WhiteSpace::Pre, "a\u{2028}\n", false, 40.0),
+        (WhiteSpace::Pre, "a\n", false, 20.0),
+        (WhiteSpace::Pre, "a\n\nb", false, 60.0),
+        (WhiteSpace::Pre, "a\n\n", false, 40.0),
+        (WhiteSpace::PreWrap, "a\n", false, 20.0),
+        (WhiteSpace::PreWrap, "a\n\n", false, 40.0),
+        (WhiteSpace::PreWrap, "a\n\nb", false, 60.0),
+        (WhiteSpace::PreWrap, "a\u{2028}b", false, 40.0),
+        (WhiteSpace::PreWrap, "a\u{2028}", false, 20.0),
+        (WhiteSpace::PreLine, "a\n", false, 20.0),
+        (WhiteSpace::PreLine, "a\n\n", false, 40.0),
+        (WhiteSpace::PreLine, "a\n\nb", false, 60.0),
+        (WhiteSpace::PreLine, "a\u{2028}", false, 20.0),
+        (WhiteSpace::Pre, "a\nb", true, 40.0),
+        (WhiteSpace::Pre, "a\u{2029}b", false, 20.0),
+    ];
+    let root = Component::boxed(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
+        },
+        cases
+            .iter()
+            .map(|(ws, text, normal, _)| leaf(*ws, text, *normal))
+            .collect(),
+    );
+    let flat = pre_flatten(&root);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "preserved breaks in pre block leaves must stay on LayoutNG"
+    );
+    let ng = layout_tree(&root, &flat, 800.0, 600.0).expect("ng");
+    let mut mismatches = Vec::new();
+    for (index, (ws, text, normal, expect)) in cases.iter().enumerate() {
+        let rect = ng
+            .iter()
+            .find(|(_, i)| *i == index + 1)
+            .unwrap_or_else(|| panic!("missing leaf {text:?}"))
+            .0;
+        if rect.height != *expect {
+            mismatches.push(format!(
+                "{ws:?} {text:?} normal={normal}: NG {} vs Chrome {expect}",
+                rect.height
+            ));
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("; "));
+
+    // Fallback face, `line-height: normal`. Each preserved line keeps its
+    // own line box. Chrome's Noto `Ж` line is taller than this engine's
+    // `normal` metric (27 vs 20); the stack must still be one box per line.
+    let fallback = |white_space: WhiteSpace, text: &str| {
+        let mut style = {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style.width = Dimension::Px(300.0);
+            __style.set_white_space(white_space);
+            __style
+        };
+        font(&mut style, 20.0, LineHeight::Px(20.0));
+        style.font_family = Some("Ahem, Noto Sans".into());
+        style.set_line_height_is_normal(true);
+        style.set_line_height_computed_px(None);
+        Component::text(text, style)
+    };
+    let fallback_cases = [
+        (WhiteSpace::Pre, "A\nЖ", 47.0),
+        (WhiteSpace::PreWrap, "A\nЖ", 47.0),
+        (WhiteSpace::PreLine, "A\nЖ\n", 47.0),
+        (WhiteSpace::Pre, "A\n\nЖ", 67.0),
+        (WhiteSpace::PreWrap, "A\n\nЖ", 67.0),
+    ];
+    let fallback_root = Component::boxed(
+        {
+            let mut __style = Style::default();
+            __style.display = Display::Block;
+            __style
+        },
+        fallback_cases
+            .iter()
+            .map(|(ws, text, _)| fallback(*ws, text))
+            .collect(),
+    );
+    let fallback_flat = pre_flatten(&fallback_root);
+    assert_eq!(
+        block::unsupported_reasons(&fallback_flat),
+        Vec::<String>::new(),
+        "fallback pre block leaves must stay on LayoutNG"
+    );
+    let fallback_ng = layout_tree(&fallback_root, &fallback_flat, 800.0, 600.0).expect("ng");
+    let line = |text: &str| {
+        let root = Component::boxed(
+            {
+                let mut __style = Style::default();
+                __style.display = Display::Block;
+                __style
+            },
+            vec![fallback(WhiteSpace::Pre, text)],
+        );
+        let flat = pre_flatten(&root);
+        layout_tree(&root, &flat, 800.0, 600.0)
+            .expect("fallback line")
+            .into_iter()
+            .find(|(_, i)| *i == 1)
+            .expect("fallback line")
+            .0
+            .height
+    };
+    let ahem_line = line("A");
+    let fallback_line = line("Ж");
+    let mut fallback_mismatches = Vec::new();
+    for (index, (ws, text, chrome)) in fallback_cases.iter().enumerate() {
+        let rect = fallback_ng
+            .iter()
+            .find(|(_, i)| *i == index + 1)
+            .expect("fallback leaf")
+            .0;
+        // Skia uses the fallback face's line spacing, which matches Chrome.
+        // The cpu-render measurer keeps `font-size * line-height` for
+        // `line-height: normal`, so compare against that stack there.
+        let stacked = if *chrome == 47.0 {
+            ahem_line + fallback_line
+        } else {
+            ahem_line + ahem_line + fallback_line
+        };
+        let expect = if (fallback_line - 27.0).abs() < 0.5 {
+            *chrome
+        } else {
+            stacked
+        };
+        if (rect.height - expect).abs() > 0.5 {
+            fallback_mismatches.push(format!("{ws:?} {text:?}: NG {} vs {expect}", rect.height));
+        }
+    }
+    assert!(
+        fallback_mismatches.is_empty(),
+        "{}",
+        fallback_mismatches.join("; ")
+    );
+}
+
 /// NGInlineBoxState edges: a decorated inline box's word items carry its
 /// inline-start (first) and inline-end (last) margin/border/padding as
 /// advance and the block-axis padding/border around the painted box; they
@@ -3702,4 +3950,334 @@ fn reset_document_drops_retained_layout_results() {
         0,
         "reset_document drops the previous document's retained layout results"
     );
+}
+
+// ---------------------------------------------------------------------------
+// runtime:leading-space: a text item that starts with collapsible spaces
+// (" plus ") after an inline sibling, when the line wraps at that leading
+// space.  Expected rects are from headless Chrome with the Ahem fixture
+// (20px/20px, so every character including a space is 20px wide).
+
+fn ls_inline_style(ws: WhiteSpace, pad_left: f32) -> Style {
+    let mut s = Style::default();
+    s.display = Display::Inline;
+    s.set_white_space(ws);
+    if pad_left > 0.0 {
+        s.padding.left = Spacing::Px(pad_left);
+    }
+    font(&mut s, 20.0, LineHeight::Number(1.0));
+    s
+}
+
+/// A <span>text</span> in the container's white-space.
+fn ls_span(text: &str, ws: WhiteSpace) -> Component {
+    Component::boxed(
+        ls_inline_style(ws, 0.0),
+        vec![Component::text(text, ls_inline_style(ws, 0.0))],
+    )
+}
+
+fn ls_text(text: &str, ws: WhiteSpace) -> Component {
+    Component::text(text, ls_inline_style(ws, 0.0))
+}
+
+fn ls_block(width: f32, ws: WhiteSpace, kids: Vec<Component>) -> Component {
+    let mut s = Style::default();
+    s.display = Display::Block;
+    s.width = Dimension::Px(width);
+    s.set_white_space(ws);
+    font(&mut s, 20.0, LineHeight::Number(1.0));
+    Component::boxed(s, kids)
+}
+
+fn ls_root(kids: Vec<Component>) -> Component {
+    let mut s = Style::default();
+    s.display = Display::Block;
+    Component::boxed(s, kids)
+}
+
+fn ls_rect(set: &[(LayoutRect, usize)], index: usize) -> Option<[f32; 4]> {
+    set.iter()
+        .find(|(_, i)| *i == index)
+        .map(|(r, _)| [r.x, r.y, r.width, r.height])
+}
+
+/// Lays root out with LayoutNG; panics with the runtime fallback reason
+/// when NG gives up.
+fn ls_ng(root: &Component, label: &str) -> Vec<(LayoutRect, usize)> {
+    let flat = pre_flatten(root);
+    assert_eq!(
+        block::unsupported_reasons(&flat),
+        Vec::<String>::new(),
+        "{label}: must be admitted to LayoutNG"
+    );
+    let ng = layout_tree(root, &flat, 1024.0, 768.0);
+    let reason = super::RUNTIME_REASON.with(|r| r.get());
+    assert!(
+        ng.is_some(),
+        "{label}: LayoutNG fell back at runtime ({reason})"
+    );
+    ng.unwrap()
+}
+
+fn ls_expect(ng: &[(LayoutRect, usize)], label: &str, expected: &[(usize, [f32; 4])]) {
+    for &(index, want) in expected {
+        let got = ls_rect(ng, index).unwrap_or_else(|| panic!("{label}: #{index} has no NG rect"));
+        assert_eq!(got, want, "{label}: #{index}");
+    }
+}
+
+/// <span>XXXX</span> plus <span>XX</span>: the " plus " text item follows
+/// an inline sibling and starts with a collapsible space.
+fn ls_sibling_case(width: f32) -> Component {
+    let n = WhiteSpace::Normal;
+    ls_root(vec![ls_block(
+        width,
+        n,
+        vec![ls_span("XXXX", n), ls_text(" plus ", n), ls_span("XX", n)],
+    )])
+}
+
+#[test]
+fn leading_space_after_inline_sibling_wraps_without_fallback() {
+    let _ahem = AhemGuard::new();
+    // 100px: "XXXX" fills line 1; " plus " wraps, its leading space collapses
+    // at the line start, and "XX" does not fit after "plus" so it takes
+    // line 3.  Chrome: container 100x60, plus [0,20,80,20], XX [0,40,40,20].
+    let ng = ls_ng(&ls_sibling_case(100.0), "100px");
+    ls_expect(
+        &ng,
+        "100px",
+        &[
+            (1, [0.0, 0.0, 100.0, 60.0]),
+            (3, [0.0, 0.0, 80.0, 20.0]),
+            (4, [0.0, 20.0, 80.0, 20.0]),
+            (6, [0.0, 40.0, 40.0, 20.0]),
+        ],
+    );
+    // 160px: same wrap, but "XX" fits after "plus " on line 2.
+    // Chrome: container 160x40, plus [0,20,100,20], XX [100,20,40,20].
+    let ng = ls_ng(&ls_sibling_case(160.0), "160px");
+    ls_expect(
+        &ng,
+        "160px",
+        &[
+            (1, [0.0, 0.0, 160.0, 40.0]),
+            (4, [0.0, 20.0, 100.0, 20.0]),
+            (6, [100.0, 20.0, 40.0, 20.0]),
+        ],
+    );
+    // 180px: " plus" fits after "XXXX" and the trailing space hangs, so
+    // " plus " stays on line 1 with its leading space; XX wraps.
+    // Chrome: container 180x40, plus [80,0,100,20], XX [0,20,40,20].
+    let ng = ls_ng(&ls_sibling_case(180.0), "180px");
+    ls_expect(
+        &ng,
+        "180px",
+        &[
+            (1, [0.0, 0.0, 180.0, 40.0]),
+            (4, [80.0, 0.0, 100.0, 20.0]),
+            (6, [0.0, 20.0, 40.0, 20.0]),
+        ],
+    );
+}
+
+/// The md-stream-append paragraph shape:
+/// ... <code>inline code</code> and <strong>bold 0</strong> plus <a>a link</a>.
+/// with the " plus " text node between </strong> and <a>.
+#[test]
+fn markdown_plus_link_leading_space_collapses_at_line_start() {
+    let _ahem = AhemGuard::new();
+    let n = WhiteSpace::Normal;
+    let root = ls_root(vec![ls_block(
+        440.0,
+        n,
+        vec![
+            ls_span("inline code", n),
+            ls_text(" and ", n),
+            ls_span("bold 0", n),
+            ls_text(" plus ", n),
+            ls_span("a link", n),
+            ls_text(".", n),
+        ],
+    )]);
+    // Ahem 20px, 440px wide: "inline code" (220) + " and " (100) +
+    // "bold 0" (120) fill line 1 exactly, so " plus " starts line 2.
+    let flat = pre_flatten(&root);
+    let plus = flat
+        .iter()
+        .position(|node| {
+            matches!(node.kind, w3cos_std::ComponentKind::Text { content } if content == " plus ")
+        })
+        .expect("plus text node");
+    let ng = ls_ng(&root, "md paragraph");
+    let bold = plus - 1;
+    let link = plus + 2;
+    let plus_rect = ls_rect(&ng, plus).expect("plus rect");
+    let bold_rect = ls_rect(&ng, bold).expect("bold rect");
+    let link_rect = ls_rect(&ng, link).expect("link rect");
+    assert!(
+        plus_rect[1] > bold_rect[1],
+        "the plus item wraps to the next line: plus {plus_rect:?} bold {bold_rect:?}"
+    );
+    assert_eq!(
+        plus_rect[0], 0.0,
+        "the leading space of the plus item collapses at the wrapped line start"
+    );
+    // "plus " is 5 Ahem cells; the collapsed leading space adds nothing.
+    assert_eq!(plus_rect[2], 100.0, "plus width without the leading space");
+    assert_eq!(
+        (link_rect[0], link_rect[1]),
+        (100.0, plus_rect[1]),
+        "the link follows plus: plus {plus_rect:?} link {link_rect:?}"
+    );
+}
+
+#[test]
+fn leading_whitespace_only_item_before_leading_space_item_at_line_start() {
+    let _ahem = AhemGuard::new();
+    let n = WhiteSpace::Normal;
+    let case = |width: f32| {
+        ls_root(vec![ls_block(
+            width,
+            n,
+            vec![
+                ls_span("XXXX", n),
+                ls_text(" ", n),
+                ls_text(" plus ", n),
+                ls_span("XX", n),
+            ],
+        )])
+    };
+    // Chrome 100px: container 100x60, the " " item [80,0,0,20] (collapsed at
+    // the end of line 1), plus [0,20,80,20], XX [0,40,40,20].
+    let ng = ls_ng(&case(100.0), "ws 100px");
+    assert_eq!(
+        ls_rect(&ng, 4).map(|r| r[2]).unwrap_or(0.0),
+        0.0,
+        "ws 100px: the whitespace-only item at the line edge takes no width"
+    );
+    ls_expect(
+        &ng,
+        "ws 100px",
+        &[
+            (1, [0.0, 0.0, 100.0, 60.0]),
+            (5, [0.0, 20.0, 80.0, 20.0]),
+            (7, [0.0, 40.0, 40.0, 20.0]),
+        ],
+    );
+    // Chrome 160px: container 160x40, plus [0,20,100,20], XX [100,20,40,20].
+    let ng = ls_ng(&case(160.0), "ws 160px");
+    assert_eq!(
+        ls_rect(&ng, 4).map(|r| r[2]).unwrap_or(0.0),
+        0.0,
+        "ws 160px: the whitespace-only item at the line edge takes no width"
+    );
+    ls_expect(
+        &ng,
+        "ws 160px",
+        &[
+            (1, [0.0, 0.0, 160.0, 40.0]),
+            (5, [0.0, 20.0, 100.0, 20.0]),
+            (7, [100.0, 20.0, 40.0, 20.0]),
+        ],
+    );
+}
+
+#[test]
+fn preserved_and_unsplittable_leading_spaces_stay_safe() {
+    let _ahem = AhemGuard::new();
+    let n = WhiteSpace::Normal;
+    let pw = WhiteSpace::PreWrap;
+    let pl = WhiteSpace::PreLine;
+
+    // pre-wrap keeps its leading space (Chrome pw100: the leading space of
+    // " plus " stays at the end of line 1, [80,0,20,20], and "plus " starts
+    // line 2).  LayoutNG does not model that break yet and falls back
+    // (internal-break-preserve) instead of collapsing the space.
+    for width in [80.0, 100.0, 160.0] {
+        let root = ls_root(vec![ls_block(
+            width,
+            pw,
+            vec![
+                ls_span("XXXX", pw),
+                ls_text(" plus ", pw),
+                ls_span("XX", pw),
+            ],
+        )]);
+        let flat = pre_flatten(&root);
+        assert_eq!(block::unsupported_reasons(&flat), Vec::<String>::new());
+        assert!(
+            layout_tree(&root, &flat, 1024.0, 768.0).is_none(),
+            "pre-wrap {width}px: preserved leading space must not be collapsed by the leading-space split"
+        );
+        let reason = super::RUNTIME_REASON.with(|r| r.get());
+        assert_eq!(
+            reason, "internal-break-preserve",
+            "pre-wrap {width}px reason"
+        );
+    }
+
+    // pre-wrap without a leading space on the wrapped item still lays out,
+    // and the preserved spaces keep their width.
+    let root = ls_root(vec![ls_block(
+        160.0,
+        pw,
+        vec![
+            ls_span("XXXX ", pw),
+            ls_text("plus ", pw),
+            ls_span("XX", pw),
+        ],
+    )]);
+    let ng = ls_ng(&root, "pre-wrap no leading space");
+    ls_expect(
+        &ng,
+        "pre-wrap no leading space",
+        &[
+            (1, [0.0, 0.0, 160.0, 40.0]),
+            (3, [0.0, 0.0, 100.0, 20.0]),
+            (4, [0.0, 20.0, 100.0, 20.0]),
+            (6, [100.0, 20.0, 40.0, 20.0]),
+        ],
+    );
+
+    // pre-line collapses spaces like normal.
+    let root = ls_root(vec![ls_block(
+        100.0,
+        pl,
+        vec![
+            ls_span("XXXX", pl),
+            ls_text(" plus ", pl),
+            ls_span("XX", pl),
+        ],
+    )]);
+    let ng = ls_ng(&root, "pre-line 100px");
+    ls_expect(
+        &ng,
+        "pre-line 100px",
+        &[
+            (1, [0.0, 0.0, 100.0, 60.0]),
+            (4, [0.0, 20.0, 80.0, 20.0]),
+            (6, [0.0, 40.0, 40.0, 20.0]),
+        ],
+    );
+
+    // A leading-space item with inline padding cannot be split at its
+    // spaces; it stays off LayoutNG (admission), never mis-laid-out.
+    let root = ls_root(vec![ls_block(
+        100.0,
+        n,
+        vec![
+            ls_span("XXXX", n),
+            Component::text(" plus ", ls_inline_style(n, 5.0)),
+            ls_span("XX", n),
+        ],
+    )]);
+    let flat = pre_flatten(&root);
+    let reasons = block::unsupported_reasons(&flat);
+    assert!(
+        reasons.iter().any(|r| r == "text:edges"),
+        "padded leading-space text stays off LayoutNG, got {reasons:?}"
+    );
+    assert!(layout_tree(&root, &flat, 1024.0, 768.0).is_none());
 }

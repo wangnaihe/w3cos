@@ -30,13 +30,13 @@ jobs:
         id: ci
         run: |
           set +e
-          cargo check --workspace 2>&1 | tee /tmp/check.log
+          cargo check --locked --workspace 2>&1 | tee /tmp/check.log
           CHECK_EXIT=$?
-          cargo clippy --workspace -- -D warnings 2>&1 | tee /tmp/clippy.log
+          cargo clippy --locked --workspace -- -D warnings 2>&1 | tee /tmp/clippy.log
           CLIPPY_EXIT=$?
           cargo fmt --all -- --check 2>&1 | tee /tmp/fmt.log
           FMT_EXIT=$?
-          cargo test --workspace 2>&1 | tee /tmp/test.log
+          cargo test --locked --workspace 2>&1 | tee /tmp/test.log
           TEST_EXIT=$?
 
           echo "check_exit=$CHECK_EXIT" >> "$GITHUB_OUTPUT"

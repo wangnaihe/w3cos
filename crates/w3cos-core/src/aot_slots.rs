@@ -577,6 +577,7 @@ pub fn object_from_entries(entries: &mut [(crate::Value, crate::Value)]) -> crat
     let mut map = std::collections::HashMap::with_capacity(entries.len());
     for (key, value) in entries.iter_mut() {
         let name = key.to_js_string();
+        crate::value::note_event_surface_key(&name);
         let val = std::mem::replace(value, crate::Value::Undefined);
         map.insert(name, val);
     }

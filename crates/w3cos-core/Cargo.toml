@@ -25,8 +25,8 @@ base64 = "0.22"
 rustc-hash = "2"
 # `HashTable<u32>` position index for dictionary-mode property maps.
 hashbrown = { version = "0.15", default-features = false }
-regex = "1"
-fancy-regex = "0.18"
+regex = { version = "1", default-features = false, features = ["std", "unicode", "perf-literal"] }
+fancy-regex = { version = "0.18", default-features = false, features = ["std", "unicode", "variable-lookbehinds"] }
 regex-syntax = "0.8"
 num-bigint = "0.4"
 num-traits = "0.2"

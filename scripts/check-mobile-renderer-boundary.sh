@@ -11,13 +11,13 @@ skia_features="skia,image-png,image-jpeg,image-webp"
 gpu_features="gpu,web-graphics-advanced,image-png,image-jpeg,image-webp"
 
 tree() {
-    cargo tree -p w3cos-runtime --no-default-features --features "$1" -e normal
+    cargo tree --locked -p w3cos-runtime --no-default-features --features "$1" -e normal
 }
 
 contains_package() {
     local features="$1"
     local package="$2"
-    cargo tree -p w3cos-runtime --no-default-features --features "$features" -e normal -i "$package" >/dev/null 2>&1
+    cargo tree --locked -p w3cos-runtime --no-default-features --features "$features" -e normal -i "$package" >/dev/null 2>&1
 }
 
 skia_tree="$(tree "$skia_features")"
@@ -32,7 +32,7 @@ for forbidden in softbuffer vello wgpu ravif rav1e; do
     fi
 done
 # resvg always links the gif crate. Gate the image crate's own format features.
-image_features="$(cargo tree -p w3cos-runtime --no-default-features --features "$skia_features" -e features -i image)"
+image_features="$(cargo tree --locked -p w3cos-runtime --no-default-features --features "$skia_features" -e features -i image)"
 for forbidden in gif bmp ico avif; do
     if grep -q "image feature \"$forbidden\"" <<<"$image_features"; then
         echo "mobile skia closure unexpectedly enables image/$forbidden" >&2

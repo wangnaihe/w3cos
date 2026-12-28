@@ -1,6 +1,7 @@
 //! Compile-smoke: every `examples/*` app and the LogiDesk native app must transpile.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -27,6 +28,95 @@ fn discover_apps(dir: &Path) -> Vec<PathBuf> {
     apps
 }
 
+/// Grouped `Style` properties that generated apps must assign through setters.
+const GROUPED_STYLE_FIELDS: &[&str] = &[
+    "align_content",
+    "align_items",
+    "align_self",
+    "animation",
+    "background_attachment",
+    "background_blend_mode",
+    "background_clip",
+    "background_image",
+    "background_origin",
+    "background_position",
+    "background_repeat",
+    "background_size",
+    "border_bottom_color",
+    "border_bottom_left_radius",
+    "border_bottom_right_radius",
+    "border_bottom_width",
+    "border_color",
+    "border_left_color",
+    "border_left_width",
+    "border_radius",
+    "border_right_color",
+    "border_right_width",
+    "border_spacing_x",
+    "border_spacing_y",
+    "border_top_color",
+    "border_top_left_radius",
+    "border_top_right_radius",
+    "border_top_width",
+    "border_width",
+    "bottom",
+    "box_shadow",
+    "box_shadows",
+    "box_sizing",
+    "column_count",
+    "column_fill",
+    "column_gap",
+    "column_width",
+    "contain",
+    "cursor",
+    "filter",
+    "flex_basis",
+    "flex_direction",
+    "flex_grow",
+    "flex_shrink",
+    "flex_wrap",
+    "font_variant",
+    "gap",
+    "grid_column",
+    "grid_template_columns",
+    "justify_content",
+    "justify_items",
+    "justify_self",
+    "left",
+    "letter_spacing",
+    "max_height",
+    "max_width",
+    "min_height",
+    "min_width",
+    "order",
+    "outline_color",
+    "outline_style",
+    "outline_width",
+    "overflow",
+    "overflow_x",
+    "overflow_y",
+    "overscroll_behavior",
+    "pointer_events",
+    "right",
+    "row_gap",
+    "scroll_initial_target",
+    "scroll_marker_group",
+    "text_align",
+    "text_decoration",
+    "text_indent",
+    "text_overflow",
+    "text_transform",
+    "top",
+    "transform",
+    "transition",
+    "user_select",
+    "visibility",
+    "white_space",
+    "will_change",
+    "word_break",
+    "z_index",
+];
+
 fn assert_ui_rust_output(rust: &str, app: &Path) {
     assert!(
         rust.contains("fn build_ui()"),
@@ -38,6 +128,78 @@ fn assert_ui_rust_output(rust: &str, app: &Path) {
         "{} missing run_app entry",
         app.display()
     );
+    assert_generated_style_uses_accessors(rust, app);
+}
+
+fn style_struct_literals(rust: &str) -> Vec<&str> {
+    let mut literals = Vec::new();
+    let mut rest = rust;
+    while let Some(start) = rest.find("Style {") {
+        let candidate = &rest[start..];
+        let mut depth = 0usize;
+        let mut end = None;
+        for (index, ch) in candidate.char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        end = Some(index + ch.len_utf8());
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            break;
+        };
+        literals.push(&candidate[..end]);
+        rest = &candidate[end..];
+    }
+    literals
+}
+
+fn top_level_style_fields(literal: &str) -> Vec<&str> {
+    let inner = literal
+        .strip_prefix("Style {")
+        .and_then(|body| body.strip_suffix('}'))
+        .unwrap_or(literal);
+    let mut fields = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '{' | '(' | '[' => depth += 1,
+            '}' | ')' | ']' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                fields.push(inner[start..index].trim());
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        fields.push(tail);
+    }
+    fields
+        .into_iter()
+        .filter_map(|entry| entry.split_once(':').map(|(name, _)| name.trim()))
+        .filter(|name| *name != "..Style::default" && !name.starts_with(".."))
+        .collect()
+}
+
+fn assert_generated_style_uses_accessors(rust: &str, app: &Path) {
+    for literal in style_struct_literals(rust) {
+        for name in top_level_style_fields(literal) {
+            assert!(
+                !GROUPED_STYLE_FIELDS.contains(&name),
+                "{} still assigns grouped Style field `{name}` in generated Style literal:\n{literal}",
+                app.display()
+            );
+        }
+    }
 }
 
 fn assert_general_ts_output(rust: &str, app: &Path) {
@@ -97,6 +259,73 @@ fn all_examples_compile_to_rust() {
         KNOWN_PARSE_GAPS.len(),
         "expected all known-gap examples to fail parse until JSX comment support lands"
     );
+}
+
+fn stub_runtime_for_style_check(rust: &str) -> String {
+    format!(
+        "{rust}
+
+mod w3cos_runtime {{
+    pub fn run_app(_builder: fn() -> w3cos_std::Component) -> Result<(), &'static str> {{
+        Ok(())
+    }}
+    pub mod state {{
+        pub fn register_signal_name(_name: &str) {{}}
+        pub fn ensure_signals(init: impl FnOnce()) {{
+            init();
+        }}
+        pub fn get_signal(_id: usize) -> i64 {{
+            0
+        }}
+        pub fn get_signal_text(_id: usize) -> String {{
+            String::new()
+        }}
+    }}
+}}
+"
+    )
+}
+
+fn cargo_check_generated_ui(rust: &str, label: &str) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let std_path = workspace_root().join("crates/w3cos-std");
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"w3cos-generated-style-check\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nw3cos-std = {{ path = {:?} }}\n",
+            std_path
+        ),
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(
+        dir.path().join("src/main.rs"),
+        stub_runtime_for_style_check(rust),
+    )
+    .unwrap();
+
+    let mut cmd = Command::new("cargo");
+    cmd.arg("check")
+        .current_dir(dir.path())
+        .env("CARGO_TARGET_DIR", workspace_root().join("target"));
+    let output = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("cargo check {label}: {e}"));
+    assert!(
+        output.status.success(),
+        "{label} generated Rust failed to compile against the current Style API:\n{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn hello_tsx_generated_rust_compiles_against_current_style_api() {
+    let app = workspace_root().join("examples/hello-tsx/app.tsx");
+    let source = std::fs::read_to_string(&app).unwrap();
+    let rust = w3cos_compiler::compile_to_rust(&source).expect("compile hello-tsx");
+    assert_ui_rust_output(&rust, &app);
+    cargo_check_generated_ui(&rust, "examples/hello-tsx/app.tsx");
 }
 
 #[test]
