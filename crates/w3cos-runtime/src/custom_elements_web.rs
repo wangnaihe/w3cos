@@ -641,6 +641,11 @@ fn lifecycle_subtree(root: &Value, is_connected: bool) {
 }
 
 pub(crate) fn upgrade_subtree(root: &Value) {
+    // An empty registry cannot upgrade or deliver connected callbacks. Walking
+    // the subtree would still materialize a wrapper for every parsed node.
+    if !HAS_DEFINITIONS.with(Cell::get) {
+        return;
+    }
     let Some(root_id) = value_node_id(root) else {
         return;
     };

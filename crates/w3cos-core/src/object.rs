@@ -969,6 +969,10 @@ impl JsObject {
     }
 
     pub fn set_direct(&mut self, key: &str, value: Value) {
+        // define_field, Object.assign, and JSON revival write here without
+        // going through [[Set]]. An event-method name still has to drop the
+        // builtin lookup cache.
+        crate::value::note_event_surface_key(key);
         if key.starts_with("__w3cos_getter_") {
             self.set_has_getter_properties(true);
         } else if key == crate::bigint::VALUE {
@@ -1023,6 +1027,17 @@ impl JsObject {
     /// when `self` already has own properties or is a proxy.
     pub fn copy_properties_from(&mut self, template: &JsObject) -> bool {
         if !self.properties.is_empty() || self.proxy_handler().is_some() {
+            return false;
+        }
+        self.replace_properties_from(template)
+    }
+
+    /// Reset an ordinary object to a template's own properties. Used when a
+    /// pooled MouseEvent / PointerEvent is reconstructed: the previous
+    /// instance's dictionary members are discarded and the boilerplate is
+    /// cloned again. Proxies stay on the ordinary path.
+    pub fn replace_properties_from(&mut self, template: &JsObject) -> bool {
+        if self.proxy_handler().is_some() || template.proxy_handler().is_some() {
             return false;
         }
         self.properties = template.properties.clone();
@@ -1085,6 +1100,7 @@ impl JsObject {
                 return trap(&target, key);
             }
         }
+        crate::value::note_event_surface_key(key);
         let mut removed = self.properties.remove(key).is_some();
         // Deleting an accessor property drops both of its halves. An own data
         // slot shadowing a runtime accessor (authored override) is removed
@@ -1218,6 +1234,7 @@ impl JsObject {
     }
 
     pub(crate) fn define_property_direct(&mut self, key: &str, descriptor: &Value) -> bool {
+        crate::value::note_event_surface_key(key);
         if let Some(desc) = descriptor.as_object() {
             let desc = desc.borrow();
             if let Some(val) = desc.properties.get("value") {

@@ -1136,8 +1136,14 @@ fn append_tag_candidates(
     candidates: &mut Vec<usize>,
     seen: &mut SeenBuckets,
 ) {
-    let tag = tag.to_ascii_lowercase();
-    if let Some(indices) = tag_rules.get(&tag) {
+    let lowered;
+    let tag = if tag.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        lowered = tag.to_ascii_lowercase();
+        lowered.as_str()
+    } else {
+        tag
+    };
+    if let Some(indices) = tag_rules.get(tag) {
         seen.extend_unique(candidates, indices);
     }
     if let Some((_, local_name)) = tag.rsplit_once(':')

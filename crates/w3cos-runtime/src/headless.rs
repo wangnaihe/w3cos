@@ -73,6 +73,9 @@ struct RetainedPaint {
     quiet_exit: Option<((u32, u32), Vec<(u32, (f32, f32))>)>,
     #[cfg_attr(not(feature = "skia"), allow(dead_code))]
     quiet_diff: Option<(Vec<bool>, Vec<Option<(f32, f32)>>)>,
+    /// Cached Blink-style scroll-container membership for clean-layout reuse
+    /// frames: (flat index, host id, extent). Avoids `pre_flatten` on scroll.
+    scroller_hosts: Vec<(usize, u32, layout::ScrollExtent)>,
 }
 
 /// The damage of `diff` against the retained artifact, measured in
@@ -103,9 +106,934 @@ pub(crate) fn lazy_damage(
     })
 }
 
+/// Previous frame's paint boxes, used to skip flatten/raster when every
+/// dirty rect is outside the viewport (Blink paints only the cull rect).
+/// Identity is the flat layout index so text nodes (`u32::MAX` host ids)
+/// stay visible to the skip key.
+struct OffscreenSkipState {
+    width: u32,
+    height: u32,
+    window_scroll: (f32, f32),
+    scrollers: Vec<(u32, f32, f32)>,
+    boxes: Vec<(u32, LayoutRect, u64)>,
+    rgba: Vec<u8>,
+    checksum: u64,
+}
+
 thread_local! {
     static CHECKSUM_ONLY: Cell<bool> = const { Cell::new(false) };
     static LAST_FRAME_CHECKSUM: Cell<u64> = const { Cell::new(0) };
+    /// True when `LAST_FRAME_CHECKSUM` was computed from the pixmap/frame
+    /// that the current paint just produced. `remember_offscreen_skip_state`
+    /// reuses that value instead of hashing the framebuffer a second time.
+    static LAST_FRAME_CHECKSUM_FRESH: Cell<bool> = const { Cell::new(false) };
+    static OFFSCREEN_SKIP_STATE: RefCell<Option<OffscreenSkipState>> = const { RefCell::new(None) };
+    static OFFSCREEN_PAINT_SKIPS: Cell<u32> = const { Cell::new(0) };
+}
+
+fn offscreen_paint_skip_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = OFFSCREEN_PAINT_SKIP_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_OFFSCREEN_PAINT_SKIP").ok().as_deref() {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSCREEN_PAINT_SKIP_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// `W3COS_OFFSCREEN_SKIP_RESIZE_BAND` (default on, `=0` restores the PR #680
+/// rule, `=verify` paints the frames the band rule would skip and compares
+/// them with the kept frame): a box whose paint key, x, y and width are
+/// unchanged and whose height changed only repaints the band between its old
+/// and new bottom edge. When that band lies outside the viewport (a
+/// container that grew because offscreen content below the fold grew), the
+/// box does not reach the viewport. The old rule treated the whole box as
+/// dirty, so every such ancestor blocked the skip and, after an earlier skip
+/// had dropped the retained paint, the frame was composited in full.
+fn offscreen_skip_resize_band_mode() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(Cell::get) {
+        return mode;
+    }
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        match std::env::var("W3COS_OFFSCREEN_SKIP_RESIZE_BAND")
+            .ok()
+            .as_deref()
+        {
+            Some("0" | "false") => 0,
+            Some("verify") => 2,
+            _ => 1,
+        }
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+thread_local! {
+    /// Verify mode: this frame would be skipped only by the band rule.
+    static RESIZE_BAND_VERIFY_PENDING: Cell<bool> = const { Cell::new(false) };
+    static RESIZE_BAND_VERIFY_STATS: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+pub(crate) fn offscreen_paint_skip_count() -> u32 {
+    OFFSCREEN_PAINT_SKIPS.with(Cell::get)
+}
+
+#[cfg(test)]
+fn offscreen_skip_state_present() -> bool {
+    OFFSCREEN_SKIP_STATE.with(|slot| slot.borrow().is_some())
+}
+
+/// Same eligibility gate as `try_skip_offscreen_paint`: skip-state capture
+/// and reuse are only valid at `scrollTop == 0` (window and every scroller).
+fn offscreen_skip_blocked_by_scroll(layout_results: &layout::LayoutResults) -> bool {
+    let window_scroll = crate::jsdom::window_scroll_offset();
+    if window_scroll != (0.0, 0.0) {
+        return true;
+    }
+    current_scroller_offsets(layout_results)
+        .iter()
+        .any(|(_, x, y)| *x != 0.0 || *y != 0.0)
+}
+
+fn clear_offscreen_skip_state() {
+    OFFSCREEN_SKIP_STATE.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn current_scroller_offsets(layout_results: &layout::LayoutResults) -> Vec<(u32, f32, f32)> {
+    let node_ids = crate::incremental_layout::paint_host_ids();
+    layout_results
+        .scrollable_nodes
+        .iter()
+        .filter_map(|(index, _, _)| {
+            let host = *node_ids.get(*index)?;
+            if host == u32::MAX {
+                return None;
+            }
+            let (x, y) = crate::dom::get_scroll_offset(host);
+            Some((host, x, y))
+        })
+        .collect()
+}
+
+fn mix_paint_key(key: &mut u64, value: u64) {
+    *key ^= value;
+    *key = key.wrapping_mul(0x100000001b3);
+}
+
+fn mix_paint_bytes(key: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        mix_paint_key(key, u64::from(*byte));
+    }
+}
+
+fn mix_paint_color(key: &mut u64, color: w3cos_std::Color) {
+    mix_paint_key(key, u64::from(color.r));
+    mix_paint_key(key, u64::from(color.g));
+    mix_paint_key(key, u64::from(color.b));
+    mix_paint_key(key, u64::from(color.a));
+}
+
+fn mix_paint_f32(key: &mut u64, value: f32) {
+    mix_paint_key(key, u64::from(value.to_bits()));
+}
+
+fn mix_paint_rect(key: &mut u64, rect: LayoutRect) {
+    mix_paint_f32(key, rect.x);
+    mix_paint_f32(key, rect.y);
+    mix_paint_f32(key, rect.width);
+    mix_paint_f32(key, rect.height);
+}
+
+fn mix_opt_f32(key: &mut u64, value: Option<f32>) {
+    match value {
+        Some(value) => {
+            mix_paint_key(key, 1);
+            mix_paint_f32(key, value);
+        }
+        None => mix_paint_key(key, 0),
+    }
+}
+
+fn mix_opt_color(key: &mut u64, value: Option<w3cos_std::Color>) {
+    match value {
+        Some(color) => {
+            mix_paint_key(key, 1);
+            mix_paint_color(key, color);
+        }
+        None => mix_paint_key(key, 0),
+    }
+}
+
+fn mix_opt_str(key: &mut u64, value: Option<&str>) {
+    match value {
+        Some(text) => {
+            mix_paint_key(key, 1);
+            mix_paint_bytes(key, text.as_bytes());
+        }
+        None => mix_paint_key(key, 0),
+    }
+}
+
+fn display_paint_tag(display: w3cos_std::style::Display) -> u64 {
+    match display {
+        w3cos_std::style::Display::Block => 1,
+        w3cos_std::style::Display::FlowRoot => 2,
+        w3cos_std::style::Display::Flex => 3,
+        w3cos_std::style::Display::Grid => 4,
+        w3cos_std::style::Display::Inline => 5,
+        w3cos_std::style::Display::InlineBlock => 6,
+        w3cos_std::style::Display::InlineFlex => 7,
+        w3cos_std::style::Display::Table => 8,
+        w3cos_std::style::Display::InlineTable => 9,
+        w3cos_std::style::Display::TableRowGroup => 10,
+        w3cos_std::style::Display::TableHeaderGroup => 11,
+        w3cos_std::style::Display::TableFooterGroup => 12,
+        w3cos_std::style::Display::TableRow => 13,
+        w3cos_std::style::Display::TableColumnGroup => 14,
+        w3cos_std::style::Display::TableColumn => 15,
+        w3cos_std::style::Display::TableCell => 16,
+        w3cos_std::style::Display::TableCaption => 17,
+        w3cos_std::style::Display::ListItem => 18,
+        w3cos_std::style::Display::Contents => 19,
+        w3cos_std::style::Display::None => 20,
+    }
+}
+
+fn visibility_paint_tag(visibility: w3cos_std::style::Visibility) -> u64 {
+    match visibility {
+        w3cos_std::style::Visibility::Visible => 1,
+        w3cos_std::style::Visibility::Hidden => 2,
+        w3cos_std::style::Visibility::Collapse => 3,
+    }
+}
+
+fn decoration_paint_tag(decoration: w3cos_std::style::TextDecoration) -> u64 {
+    match decoration {
+        w3cos_std::style::TextDecoration::None => 1,
+        w3cos_std::style::TextDecoration::Underline => 2,
+        w3cos_std::style::TextDecoration::LineThrough => 3,
+        w3cos_std::style::TextDecoration::Overline => 4,
+    }
+}
+
+fn transform_paint_tag(transform: w3cos_std::style::TextTransform) -> u64 {
+    match transform {
+        w3cos_std::style::TextTransform::None => 1,
+        w3cos_std::style::TextTransform::Capitalize => 2,
+        w3cos_std::style::TextTransform::Uppercase => 3,
+        w3cos_std::style::TextTransform::Lowercase => 4,
+    }
+}
+
+fn outline_paint_tag(style: w3cos_std::style::OutlineStyle) -> u64 {
+    match style {
+        w3cos_std::style::OutlineStyle::None => 1,
+        w3cos_std::style::OutlineStyle::Solid => 2,
+        w3cos_std::style::OutlineStyle::Dashed => 3,
+        w3cos_std::style::OutlineStyle::Dotted => 4,
+        w3cos_std::style::OutlineStyle::Double => 5,
+        w3cos_std::style::OutlineStyle::Groove => 6,
+        w3cos_std::style::OutlineStyle::Ridge => 7,
+        w3cos_std::style::OutlineStyle::Inset => 8,
+        w3cos_std::style::OutlineStyle::Outset => 9,
+    }
+}
+
+fn border_style_paint_tag(style: Option<w3cos_std::style::BorderLineStyle>) -> u64 {
+    match style {
+        None => 0,
+        Some(w3cos_std::style::BorderLineStyle::None) => 1,
+        Some(w3cos_std::style::BorderLineStyle::Hidden) => 2,
+        Some(w3cos_std::style::BorderLineStyle::Dotted) => 3,
+        Some(w3cos_std::style::BorderLineStyle::Dashed) => 4,
+        Some(w3cos_std::style::BorderLineStyle::Solid) => 5,
+        Some(w3cos_std::style::BorderLineStyle::Double) => 6,
+        Some(w3cos_std::style::BorderLineStyle::Groove) => 7,
+        Some(w3cos_std::style::BorderLineStyle::Ridge) => 8,
+        Some(w3cos_std::style::BorderLineStyle::Inset) => 9,
+        Some(w3cos_std::style::BorderLineStyle::Outset) => 10,
+    }
+}
+
+fn mix_style_paint_key(key: &mut u64, style: &w3cos_std::style::Style) {
+    mix_paint_key(key, display_paint_tag(style.display));
+    mix_paint_color(key, style.background);
+    mix_paint_color(key, style.color);
+    mix_paint_f32(key, style.font_size);
+    mix_paint_key(key, u64::from(style.font_weight));
+    mix_opt_str(key, style.font_family.as_deref());
+    mix_paint_key(
+        key,
+        match style.font_style {
+            w3cos_std::style::FontStyle::Normal => 1,
+            w3cos_std::style::FontStyle::Italic => 2,
+            w3cos_std::style::FontStyle::Oblique => 3,
+        },
+    );
+    mix_paint_f32(key, style.line_height);
+    mix_paint_f32(key, style.opacity);
+    mix_paint_key(key, visibility_paint_tag(style.visibility()));
+    mix_paint_key(key, decoration_paint_tag(style.text_decoration()));
+    mix_paint_key(key, transform_paint_tag(style.text_transform()));
+    mix_paint_f32(key, style.letter_spacing());
+    mix_paint_f32(key, style.word_spacing());
+    mix_opt_str(key, style.background_image().as_deref());
+    mix_opt_str(key, style.background_size().as_deref());
+    mix_opt_str(key, style.background_position().as_deref());
+    mix_opt_str(key, style.background_repeat().as_deref());
+    mix_paint_f32(key, style.border_radius());
+    mix_opt_f32(key, style.border_top_left_radius());
+    mix_opt_f32(key, style.border_top_right_radius());
+    mix_opt_f32(key, style.border_bottom_right_radius());
+    mix_opt_f32(key, style.border_bottom_left_radius());
+    mix_paint_f32(key, style.border_width());
+    mix_paint_color(key, style.border_color());
+    for border_style in style.border_styles() {
+        mix_paint_key(key, border_style_paint_tag(border_style));
+    }
+    mix_opt_f32(key, style.border_top_width());
+    mix_opt_f32(key, style.border_right_width());
+    mix_opt_f32(key, style.border_bottom_width());
+    mix_opt_f32(key, style.border_left_width());
+    mix_opt_color(key, style.border_top_color());
+    mix_opt_color(key, style.border_right_color());
+    mix_opt_color(key, style.border_bottom_color());
+    mix_opt_color(key, style.border_left_color());
+    mix_paint_f32(key, style.outline_width());
+    mix_paint_color(key, style.outline_color());
+    mix_paint_key(key, outline_paint_tag(style.outline_style()));
+    mix_opt_str(key, style.filter().as_deref());
+    mix_opt_f32(key, style.backdrop_blur());
+    let transform = style.transform();
+    mix_paint_f32(key, transform.translate_x);
+    mix_paint_f32(key, transform.translate_y);
+    mix_paint_f32(key, transform.scale_x);
+    mix_paint_f32(key, transform.scale_y);
+    mix_paint_f32(key, transform.rotate_deg);
+    if let Some(shadow) = style.box_shadow() {
+        mix_paint_key(key, 1);
+        mix_paint_f32(key, shadow.offset_x);
+        mix_paint_f32(key, shadow.offset_y);
+        mix_paint_f32(key, shadow.blur_radius);
+        mix_paint_f32(key, shadow.spread_radius);
+        mix_paint_color(key, shadow.color);
+        mix_paint_key(key, u64::from(shadow.inset));
+    } else {
+        mix_paint_key(key, 0);
+    }
+    mix_paint_key(key, style.box_shadows().len() as u64);
+    for shadow in style.box_shadows() {
+        mix_paint_f32(key, shadow.offset_x);
+        mix_paint_f32(key, shadow.offset_y);
+        mix_paint_f32(key, shadow.blur_radius);
+        mix_paint_f32(key, shadow.spread_radius);
+        mix_paint_color(key, shadow.color);
+        mix_paint_key(key, u64::from(shadow.inset));
+    }
+    mix_paint_key(key, style.text_shadows().len() as u64);
+    for shadow in style.text_shadows() {
+        mix_paint_f32(key, shadow.offset_x);
+        mix_paint_f32(key, shadow.offset_y);
+        mix_paint_f32(key, shadow.blur_radius);
+        mix_paint_color(key, shadow.color);
+    }
+    mix_paint_key(key, i64::from(style.z_index()) as u64);
+}
+
+fn mix_kind_paint_key(key: &mut u64, kind: &w3cos_std::ComponentKind) {
+    match kind {
+        w3cos_std::ComponentKind::Root => mix_paint_key(key, 1),
+        w3cos_std::ComponentKind::Column => mix_paint_key(key, 2),
+        w3cos_std::ComponentKind::Row => mix_paint_key(key, 3),
+        w3cos_std::ComponentKind::Text { content } => {
+            mix_paint_key(key, 4);
+            mix_paint_bytes(key, content.as_bytes());
+        }
+        w3cos_std::ComponentKind::Button { label } => {
+            mix_paint_key(key, 5);
+            mix_paint_bytes(key, label.as_bytes());
+        }
+        w3cos_std::ComponentKind::Box => mix_paint_key(key, 6),
+        w3cos_std::ComponentKind::Image { src } => {
+            mix_paint_key(key, 7);
+            mix_paint_bytes(key, src.as_bytes());
+        }
+        w3cos_std::ComponentKind::TextInput {
+            value,
+            placeholder,
+            secure,
+        } => {
+            mix_paint_key(key, 8);
+            mix_paint_bytes(key, value.as_bytes());
+            mix_paint_bytes(key, placeholder.as_bytes());
+            mix_paint_key(key, u64::from(*secure));
+        }
+        w3cos_std::ComponentKind::Canvas { width, height } => {
+            mix_paint_key(key, 9);
+            mix_paint_key(key, u64::from(*width));
+            mix_paint_key(key, u64::from(*height));
+        }
+        w3cos_std::ComponentKind::SvgPath {
+            commands,
+            fill,
+            stroke,
+            stroke_width,
+        } => {
+            mix_paint_key(key, 10);
+            mix_paint_color(key, *fill);
+            mix_opt_color(key, *stroke);
+            mix_paint_f32(key, *stroke_width);
+            mix_paint_key(key, commands.len() as u64);
+            for command in commands {
+                match command {
+                    w3cos_std::SvgPathCommand::MoveTo(x, y)
+                    | w3cos_std::SvgPathCommand::LineTo(x, y) => {
+                        mix_paint_key(key, 1);
+                        mix_paint_f32(key, *x);
+                        mix_paint_f32(key, *y);
+                    }
+                    w3cos_std::SvgPathCommand::QuadTo(x1, y1, x, y) => {
+                        mix_paint_key(key, 2);
+                        mix_paint_f32(key, *x1);
+                        mix_paint_f32(key, *y1);
+                        mix_paint_f32(key, *x);
+                        mix_paint_f32(key, *y);
+                    }
+                    w3cos_std::SvgPathCommand::CubicTo(x1, y1, x2, y2, x, y) => {
+                        mix_paint_key(key, 3);
+                        mix_paint_f32(key, *x1);
+                        mix_paint_f32(key, *y1);
+                        mix_paint_f32(key, *x2);
+                        mix_paint_f32(key, *y2);
+                        mix_paint_f32(key, *x);
+                        mix_paint_f32(key, *y);
+                    }
+                    w3cos_std::SvgPathCommand::Close => mix_paint_key(key, 4),
+                }
+            }
+        }
+        w3cos_std::ComponentKind::SvgDocument {
+            source,
+            width,
+            height,
+            ..
+        } => {
+            mix_paint_key(key, 11);
+            mix_paint_bytes(key, source.as_bytes());
+            mix_paint_key(key, u64::from(*width));
+            mix_paint_key(key, u64::from(*height));
+        }
+        w3cos_std::ComponentKind::VirtualList {
+            item_count,
+            estimated_item_height,
+            overscan,
+            total_extent,
+        } => {
+            mix_paint_key(key, 12);
+            mix_paint_key(key, *item_count as u64);
+            mix_paint_f32(key, *estimated_item_height);
+            mix_paint_f32(key, *overscan);
+            mix_paint_f32(key, *total_extent);
+        }
+    }
+}
+
+fn node_paint_key(node: &layout::FlatNodeInfo<'_>) -> u64 {
+    let mut key = 0xcbf29ce484222325u64;
+    mix_kind_paint_key(&mut key, node.kind);
+    mix_style_paint_key(&mut key, node.style);
+    if let Some(source) = node.text_source_run() {
+        mix_paint_bytes(&mut key, source.as_bytes());
+    }
+    key
+}
+
+fn union_layout_rect(a: LayoutRect, b: LayoutRect) -> LayoutRect {
+    let x = a.x.min(b.x);
+    let y = a.y.min(b.y);
+    let right = (a.x + a.width).max(b.x + b.width);
+    let bottom = (a.y + a.height).max(b.y + b.height);
+    LayoutRect {
+        x,
+        y,
+        width: right - x,
+        height: bottom - y,
+    }
+}
+
+fn current_skip_boxes(
+    root: &w3cos_std::Component,
+    layout_results: &layout::LayoutResults,
+) -> Vec<(u32, LayoutRect, u64)> {
+    let flat = layout::pre_flatten(root);
+    if layout_results
+        .layout_cache
+        .iter()
+        .any(|(_, index)| *index >= flat.len())
+        || layout_results
+            .text_fragments
+            .iter()
+            .any(|fragment| fragment.index >= flat.len())
+    {
+        return Vec::new();
+    }
+    let mut ink_by_index = vec![None; flat.len()];
+    let mut fragment_keys = vec![0xcbf29ce484222325u64; flat.len()];
+    for fragment in &layout_results.text_fragments {
+        ink_by_index[fragment.index] = Some(match ink_by_index[fragment.index] {
+            Some(rect) => union_layout_rect(rect, fragment.rect),
+            None => fragment.rect,
+        });
+        let key = &mut fragment_keys[fragment.index];
+        mix_paint_key(key, fragment.start as u64);
+        mix_paint_key(key, fragment.end as u64);
+        mix_paint_bytes(key, fragment.text.as_str().as_bytes());
+        mix_paint_rect(key, fragment.rect);
+        mix_paint_key(key, u64::from(fragment.virtual_words));
+        mix_paint_key(key, u64::from(fragment.vertical));
+    }
+    let mut boxes = Vec::with_capacity(layout_results.layout_cache.len());
+    for &(rect, index) in &layout_results.layout_cache {
+        let mut ink = rect;
+        if let Some(fragment_ink) = ink_by_index[index] {
+            ink = union_layout_rect(ink, fragment_ink);
+        }
+        let mut key = node_paint_key(&flat[index]);
+        mix_paint_key(&mut key, fragment_keys[index]);
+        boxes.push((index as u32, ink, key));
+    }
+    boxes
+}
+
+fn visual_rect(
+    rect: LayoutRect,
+    index: usize,
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+) -> LayoutRect {
+    let mut visual = rect;
+    visual.x -= window_scroll.0;
+    visual.y -= window_scroll.1;
+    let mut ancestor = layout_results.scroll_ancestor.get(index).copied().flatten();
+    while let Some(scroll_index) = ancestor {
+        if let Some(&scroll_host) = node_ids.get(scroll_index)
+            && scroll_host != u32::MAX
+        {
+            let (sx, sy) = crate::dom::get_scroll_offset(scroll_host);
+            visual.x -= sx;
+            visual.y -= sy;
+        }
+        ancestor = layout_results
+            .scroll_ancestor
+            .get(scroll_index)
+            .copied()
+            .flatten();
+    }
+    visual
+}
+
+fn rects_intersect_viewport(rect: LayoutRect, width: f32, height: f32) -> bool {
+    // Zero-area boxes can still paint overflow ink; probe a 1px origin so a
+    // dirty empty box inside the viewport is not treated as fully culled.
+    let ink_w = if rect.width > 0.0 { rect.width } else { 1.0 };
+    let ink_h = if rect.height > 0.0 { rect.height } else { 1.0 };
+    rect.x < width && rect.y < height && rect.x + ink_w > 0.0 && rect.y + ink_h > 0.0
+}
+
+/// Whether the band between the old and new bottom edge of a height-only
+/// change can touch the viewport.
+/// A height-only change repaints only the band at the bottom edge unless the
+/// box paints something sized or placed by its height inside the box:
+/// a background image or gradient, a box shadow, a filter or a backdrop blur.
+///
+/// The bottom band is also not the only repaint when the physical height is
+/// not the block size, or when the box is fragmented:
+/// - in a vertical or sideways writing mode the physical height is the inline
+///   size, so changing it (for example `padding-bottom`) rewraps the lines and
+///   moves content sideways inside the box, and block-axis growth moves the
+///   left or right edge instead of the bottom edge;
+/// - a box in a multicol fragmentation context (itself or an ancestor is a
+///   multicol container) can be split across fragmentainers, and its
+///   `layout_cache` rect only describes one of them, so a height change can
+///   move content into another column that is in view.
+/// `index` is the flat layout index that identifies the skip box (PR #683);
+/// its DOM host comes from `node_ids`. A box without a DOM host (text or
+/// anonymous boxes, `u32::MAX`) is treated conservatively: it paints inside
+/// its box, so the band rule does not skip it.
+fn height_change_paints_inside_box(index: u32, node_ids: &[u32]) -> bool {
+    let Some(&host) = node_ids.get(index as usize) else {
+        return true;
+    };
+    if host == u32::MAX {
+        return true;
+    }
+    crate::dom::with_document(|document| {
+        let id = w3cos_dom::node::NodeId::from_u32(host);
+        let style = document.computed_style_for(id);
+        if style
+            .background_image()
+            .as_deref()
+            .is_some_and(|image| image != "none")
+            || style.has_box_shadow()
+            || style.filter().is_some()
+            || style.backdrop_blur().is_some_and(|blur| blur > 0.0)
+            || style.writing_mode() != w3cos_std::style::WritingMode::HorizontalTb
+        {
+            return true;
+        }
+        let is_multicol = |id: w3cos_dom::node::NodeId| {
+            let style = document.computed_style_for(id);
+            style.column_count().is_some()
+                || style.column_width() != w3cos_std::style::Dimension::Auto
+        };
+        let mut node = Some(id);
+        while let Some(current) = node {
+            if is_multicol(current) {
+                return true;
+            }
+            node = document.get_node(current).parent;
+        }
+        false
+    })
+}
+
+fn height_change_band_reaches_viewport(
+    old: LayoutRect,
+    rect: LayoutRect,
+    index: usize,
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+) -> bool {
+    let visual = visual_rect(rect, index, layout_results, node_ids, window_scroll);
+    if !(visual.width > 0.0 && visual.x < width && visual.x + visual.width > 0.0) {
+        return false;
+    }
+    let old_bottom = visual.y + old.height;
+    let new_bottom = visual.y + rect.height;
+    let top = old_bottom.min(new_bottom);
+    let bottom = old_bottom.max(new_bottom);
+    bottom > top && bottom > 0.0 && top < height
+}
+
+fn dirty_boxes_reach_viewport(
+    previous: &[(u32, LayoutRect, u64)],
+    current: &[(u32, LayoutRect, u64)],
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+) -> bool {
+    let band_mode = offscreen_skip_resize_band_mode();
+    let (reaches, reaches_without_band) = dirty_boxes_reach_viewport_rules(
+        previous,
+        current,
+        layout_results,
+        node_ids,
+        window_scroll,
+        width,
+        height,
+        band_mode,
+    );
+    if band_mode == 2 && !reaches && reaches_without_band {
+        // Paint this frame and compare it with the kept frame afterwards.
+        RESIZE_BAND_VERIFY_PENDING.with(|pending| pending.set(true));
+        return true;
+    }
+    reaches
+}
+
+/// Returns `(reaches, reaches_under_the_PR_680_rule)`.
+#[allow(clippy::too_many_arguments)]
+fn dirty_boxes_reach_viewport_rules(
+    previous: &[(u32, LayoutRect, u64)],
+    current: &[(u32, LayoutRect, u64)],
+    layout_results: &layout::LayoutResults,
+    node_ids: &[u32],
+    window_scroll: (f32, f32),
+    width: f32,
+    height: f32,
+    band_mode: u8,
+) -> (bool, bool) {
+    if previous.is_empty() || current.is_empty() {
+        return (true, true);
+    }
+    let mut legacy_reaches = false;
+    let mut previous_map = HashMap::with_capacity(previous.len());
+    for &(index, rect, key) in previous {
+        previous_map.insert(index, (rect, key));
+    }
+    let mut seen = HashMap::with_capacity(current.len());
+    let mut saw_dirty = false;
+    for &(index, rect, key) in current {
+        seen.insert(index, ());
+        let changed = previous_map.get(&index).is_none_or(|(old, old_key)| {
+            *old_key != key
+                || old.x != rect.x
+                || old.y != rect.y
+                || old.width != rect.width
+                || old.height != rect.height
+        });
+        if !changed {
+            continue;
+        }
+        saw_dirty = true;
+        let visual = visual_rect(
+            rect,
+            index as usize,
+            layout_results,
+            node_ids,
+            window_scroll,
+        );
+        let mut whole_box = rects_intersect_viewport(visual, width, height);
+        let old = previous_map.get(&index);
+        if let Some((old, _)) = old {
+            let old_visual = visual_rect(
+                *old,
+                index as usize,
+                layout_results,
+                node_ids,
+                window_scroll,
+            );
+            whole_box |= rects_intersect_viewport(old_visual, width, height);
+        }
+        if !whole_box {
+            continue;
+        }
+        legacy_reaches = true;
+        if band_mode == 0 {
+            return (true, true);
+        }
+        let height_only = old.is_some_and(|(old, old_key)| {
+            *old_key == key
+                && old.x == rect.x
+                && old.y == rect.y
+                && old.width == rect.width
+                && old.height != rect.height
+        });
+        if !height_only
+            || height_change_paints_inside_box(index, node_ids)
+            || height_change_band_reaches_viewport(
+                old.expect("height-only change has a previous box").0,
+                rect,
+                index as usize,
+                layout_results,
+                node_ids,
+                window_scroll,
+                width,
+                height,
+            )
+        {
+            return (true, true);
+        }
+    }
+    for &(index, rect, _) in previous {
+        if seen.contains_key(&index) {
+            continue;
+        }
+        saw_dirty = true;
+        let visual = visual_rect(
+            rect,
+            index as usize,
+            layout_results,
+            node_ids,
+            window_scroll,
+        );
+        if rects_intersect_viewport(visual, width, height) {
+            return (true, true);
+        }
+    }
+    // An unchanged document is not offscreen damage: the retained/quiet
+    // paint path must keep the last artifact instead of dropping it.
+    if !saw_dirty {
+        return (true, true);
+    }
+    (false, legacy_reaches)
+}
+
+fn try_skip_offscreen_paint(
+    width: u32,
+    height: u32,
+    root: &w3cos_std::Component,
+    layout_results: &layout::LayoutResults,
+) -> Result<Option<HeadlessFrame>> {
+    let mode = offscreen_paint_skip_mode();
+    if mode == 0 {
+        return Ok(None);
+    }
+    if crate::webgl_draw::has_live_contexts() || crate::image_loader::has_active_animations() {
+        return Ok(None);
+    }
+    if offscreen_skip_blocked_by_scroll(layout_results) {
+        // Layout rects and scroll offsets are easy to mis-map; a non-zero
+        // scroll must repaint so scrolled-into-view mutations stay correct.
+        return Ok(None);
+    }
+    let window_scroll = crate::jsdom::window_scroll_offset();
+    let scrollers = current_scroller_offsets(layout_results);
+    let boxes = current_skip_boxes(root, layout_results);
+    let skip = OFFSCREEN_SKIP_STATE.with(|slot| {
+        let slot = slot.borrow();
+        let Some(previous) = slot.as_ref() else {
+            return false;
+        };
+        if previous.width != width
+            || previous.height != height
+            || previous.window_scroll != window_scroll
+            || previous.scrollers != scrollers
+            || previous.rgba.is_empty() && !CHECKSUM_ONLY.with(Cell::get)
+        {
+            return false;
+        }
+        let node_ids = crate::incremental_layout::paint_host_ids();
+        !dirty_boxes_reach_viewport(
+            &previous.boxes,
+            &boxes,
+            layout_results,
+            &node_ids,
+            window_scroll,
+            width as f32,
+            height as f32,
+        )
+    });
+    if !skip {
+        return Ok(None);
+    }
+    if mode == 2 {
+        return Ok(None);
+    }
+    OFFSCREEN_PAINT_SKIPS.with(|count| count.set(count.get().saturating_add(1)));
+    // Keep the retained artifact: it still matches the pixels we return.
+    // The next painted frame rebuilds from the mutated document and diffs
+    // against that artifact, so a later scroll into view cannot reuse
+    // culled pixels, and damage early-out still has a previous frame.
+    let (rgba, checksum) = OFFSCREEN_SKIP_STATE.with(|slot| {
+        let slot = slot.borrow();
+        let previous = slot.as_ref().expect("skip state");
+        (previous.rgba.clone(), previous.checksum)
+    });
+    LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
+    if CHECKSUM_ONLY.with(Cell::get) {
+        return Ok(Some(HeadlessFrame {
+            width,
+            height,
+            rgba: Vec::new(),
+        }));
+    }
+    Ok(Some(HeadlessFrame {
+        width,
+        height,
+        rgba,
+    }))
+}
+
+/// Verify mode of `W3COS_OFFSCREEN_SKIP_RESIZE_BAND`: a frame the band rule
+/// skips must equal the kept frame pixel for pixel.
+fn verify_resize_band_skip(frame: &HeadlessFrame) {
+    if !RESIZE_BAND_VERIFY_PENDING.with(|pending| pending.replace(false)) {
+        return;
+    }
+    w3cos_dom::verify_hit!("W3COS_OFFSCREEN_SKIP_RESIZE_BAND");
+    let same = OFFSCREEN_SKIP_STATE.with(|slot| {
+        slot.borrow().as_ref().and_then(|previous| {
+            (!previous.rgba.is_empty() && !frame.rgba.is_empty())
+                .then(|| previous.rgba == frame.rgba)
+        })
+    });
+    let stats = RESIZE_BAND_VERIFY_STATS.with(|cell| {
+        let mut stats = cell.get();
+        stats.0 += 1;
+        if same == Some(false) {
+            stats.1 += 1;
+        }
+        cell.set(stats);
+        stats
+    });
+    if same == Some(false) {
+        eprintln!(
+            "[offscreen-skip-resize-band-verify] mismatch: a frame skipped only by the band rule differs from the kept frame"
+        );
+    }
+    eprintln!(
+        "[offscreen-skip-resize-band-verify] checked {} mismatches {}",
+        stats.0, stats.1
+    );
+}
+
+fn remember_offscreen_skip_state(
+    width: u32,
+    height: u32,
+    root: &w3cos_std::Component,
+    layout_results: &layout::LayoutResults,
+    frame: &HeadlessFrame,
+) {
+    if offscreen_paint_skip_mode() == 0 || offscreen_skip_blocked_by_scroll(layout_results) {
+        // Scrolled frames never reuse this snapshot. Drop any previous
+        // `scroll == 0` capture so a later return to the top cannot replay
+        // pixels from before the scroll, and skip the O(N) box/checksum walk.
+        clear_offscreen_skip_state();
+        return;
+    }
+    let rgba = if !frame.rgba.is_empty() {
+        frame.rgba.clone()
+    } else {
+        #[cfg(feature = "cpu-render")]
+        {
+            CPU_PIXMAP.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map(|pixmap| pixmap.data().to_vec())
+                    .unwrap_or_default()
+            })
+        }
+        #[cfg(not(feature = "cpu-render"))]
+        {
+            Vec::new()
+        }
+    };
+    let checksum = if LAST_FRAME_CHECKSUM_FRESH.with(Cell::get) {
+        LAST_FRAME_CHECKSUM.with(Cell::get)
+    } else if rgba.is_empty() {
+        LAST_FRAME_CHECKSUM.with(Cell::get)
+    } else {
+        frame_byte_checksum(&rgba)
+    };
+    LAST_FRAME_CHECKSUM.with(|cell| cell.set(checksum));
+    LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
+    OFFSCREEN_SKIP_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(OffscreenSkipState {
+            width,
+            height,
+            window_scroll: crate::jsdom::window_scroll_offset(),
+            scrollers: current_scroller_offsets(layout_results),
+            boxes: current_skip_boxes(root, layout_results),
+            rgba,
+            checksum,
+        });
+    });
+}
+
+thread_local! {
     static RETAINED_PAINT: RefCell<Option<RetainedPaint>> = const { RefCell::new(None) };
     /// The node kinds of the artifact the last frame replaced, by node index.
     /// The next build copies into them (`refill_kind`), so an unchanged text
@@ -195,6 +1123,7 @@ thread_local! {
 
 pub(crate) fn invalidate_retained_frame() {
     RETAINED_PAINT.with(|slot| *slot.borrow_mut() = None);
+    clear_offscreen_skip_state();
     crate::paint_artifact::clear_recycled_artifact();
     #[cfg(feature = "skia")]
     HEADLESS_SKIA_CURRENT.with(|current| current.set(false));
@@ -289,6 +1218,7 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
     }
 
     crate::mem_dump::mark("paint-enter");
+    LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(false));
     let frame = crate::incremental_layout::with_paint_layout_flat(
         width as f32,
         height as f32,
@@ -304,7 +1234,14 @@ fn render_document_rgba_inner(width: u32, height: u32, force_cpu: bool) -> Resul
                     crate::mem_dump::unique_component_styles(root),
                 );
             }
-            finish_headless_frame(width, height, force_cpu, root, layout_results, known_flat)
+            if let Some(frame) = try_skip_offscreen_paint(width, height, root, layout_results)? {
+                return Ok(frame);
+            }
+            let frame =
+                finish_headless_frame(width, height, force_cpu, root, layout_results, known_flat)?;
+            verify_resize_band_skip(&frame);
+            remember_offscreen_skip_state(width, height, root, layout_results, &frame);
+            Ok(frame)
         },
     )?;
     crate::mem_dump::mark("paint-exit");
@@ -424,6 +1361,12 @@ fn finish_headless_frame(
         )
     });
     let viewport = Some((width as f32, height as f32));
+    crate::window::publish_scroll_tree_clips(
+        &layout_results.scroll_ancestor,
+        &layout_results.scrollable_nodes,
+        &layout_results.clip_only_nodes,
+        flat,
+    );
     // What the layout splice of this frame touched (if it replayed one).
     #[cfg_attr(not(feature = "skia"), allow(unused_variables))]
     let changes = crate::incremental_layout::take_paint_changes();
@@ -913,6 +1856,7 @@ fn finish_headless_frame(
             layout_generation: crate::incremental_layout::paint_layout_generation(),
             quiet_diff: None,
             quiet_exit: None,
+            scroller_hosts: headless_scroller_hosts(flat, layout_results),
         })
     });
     if let Some(replaced) = replaced {
@@ -1010,6 +1954,55 @@ fn headless_scroller_offsets_from_root(
     headless_scroller_offsets(&flat, layout_results)
 }
 
+fn headless_scroller_hosts(
+    flat: &[layout::FlatNodeInfo<'_>],
+    layout_results: &layout::LayoutResults,
+) -> Vec<(usize, u32, layout::ScrollExtent)> {
+    layout_results
+        .scrollable_nodes
+        .iter()
+        .filter_map(|(index, _, extent)| {
+            let w3cos_std::EventAction::NativeHost { id, .. } = flat.get(*index)?.on_click else {
+                return None;
+            };
+            u32::try_from(*id).ok().map(|node| (*index, node, *extent))
+        })
+        .collect()
+}
+
+fn headless_scroller_offsets_cached(
+    retained: &RetainedPaint,
+    layout_results: &layout::LayoutResults,
+) -> Option<Vec<(u32, f32)>> {
+    if retained.scroller_hosts.len() != layout_results.scrollable_nodes.len() {
+        return None;
+    }
+    Some(
+        retained
+            .scroller_hosts
+            .iter()
+            .map(|(index, node, extent)| {
+                let (_, y) = crate::dom::get_scroll_offset(*node);
+                (*index as u32, y.clamp(0.0, extent.max_y))
+            })
+            .collect(),
+    )
+}
+
+fn headless_cull_shift_can_reuse(force_cpu: bool) -> bool {
+    if force_cpu {
+        return true;
+    }
+    #[cfg(feature = "skia")]
+    {
+        false
+    }
+    #[cfg(not(feature = "skia"))]
+    {
+        true
+    }
+}
+
 /// `W3COS_PAINT_CULL_RECT=verify`: no box the band dropped may reach the
 /// viewport at the scroll this frame paints with.
 fn verify_paint_cull(artifact: &PaintArtifact, width: u32, height: u32) {
@@ -1042,17 +2035,27 @@ fn reuse_retained_paint(
             return Ok(None);
         }
         let scroll = crate::jsdom::window_scroll_offset();
-        // A kept artifact culled for another scroll position may lack boxes
-        // the viewport now shows: rebuild with a band around it.
-        if !retained
+        let scroller_y = headless_scroller_offsets_cached(retained, layout_results)
+            .unwrap_or_else(|| headless_scroller_offsets_from_root(root, layout_results));
+        let band_covers = retained
             .artifact
-            .cull_band_covers(scroll.1, height as f32, 0.0)
-        {
-            return Ok(None);
-        }
-        let scroller_y = headless_scroller_offsets_from_root(root, layout_results);
-        if !retained.artifact.overflow_cull_covers(&scroller_y) {
-            return Ok(None);
+            .cull_band_covers(scroll.1, height as f32, 0.0);
+        let overflow_covers = retained.artifact.overflow_cull_covers(&scroller_y);
+        // A kept artifact culled for another scroll position may lack boxes
+        // the viewport now shows. CPU raster paints from nodes and live
+        // offsets, so Blink's CullRect can move without rebuilding 75k nodes.
+        if !band_covers || !overflow_covers {
+            if headless_cull_shift_can_reuse(force_cpu) {
+                crate::window::refresh_retained_cull_state(
+                    &mut retained.artifact,
+                    &layout_results.scroll_ancestor,
+                    &scroller_y,
+                    scroll.1,
+                    height as f32,
+                );
+            } else {
+                return Ok(None);
+            }
         }
         let scroll_same = retained.artifact.viewport_scroll == scroll;
         if !scroll_same || reuse != crate::incremental_layout::PaintReuse::Scroll {
@@ -1108,6 +2111,11 @@ fn reuse_retained_paint(
             }
             other => other,
         };
+        // Clean-layout scroll frames reuse the retained artifact and cached
+        // scroller hosts. Flatten only when a Skia quiet-frame path still
+        // needs the live tree.
+        // aot-port publishes canvas pixels here, which needs the flat tree on
+        // every renderer, so keep aot-port's unconditional flatten.
         let flat = layout::pre_flatten(root);
         crate::jsdom::publish_canvas_surfaces(&flat);
         // `W3COS_PAINT_QUIET_FRAME`: nothing was invalidated since the kept
@@ -1128,7 +2136,7 @@ fn reuse_retained_paint(
             width,
             height,
             force_cpu,
-            &flat,
+            retained.scroller_hosts.as_slice(),
             layout_results,
             &retained.artifact,
         )?;
@@ -1153,7 +2161,7 @@ fn reuse_retained_paint(
                     width,
                     height,
                     force_cpu,
-                    &flat,
+                    retained.scroller_hosts.as_slice(),
                     layout_results,
                     &retained.artifact,
                 )?;
@@ -1644,7 +2652,7 @@ fn paint_retained_artifact(
     width: u32,
     height: u32,
     force_cpu: bool,
-    flat: &[layout::FlatNodeInfo<'_>],
+    scroller_hosts: &[(usize, u32, layout::ScrollExtent)],
     layout_results: &layout::LayoutResults,
     artifact: &PaintArtifact,
 ) -> Result<HeadlessFrame> {
@@ -1699,26 +2707,21 @@ fn paint_retained_artifact(
     if skip_culled.is_some() && skip_culled_paint_nodes_mode() == 2 {
         verify_skip_culled_paint_nodes(artifact, &nodes);
     }
-    let scroll_offsets = layout_results
-        .scrollable_nodes
+    let scroll_offsets = scroller_hosts
         .iter()
-        .filter_map(|(index, _, extent)| {
-            let w3cos_std::EventAction::NativeHost { id, .. } = flat[*index].on_click else {
-                return None;
-            };
-            u32::try_from(*id).ok().map(|node| {
-                let (x, y) = crate::dom::get_scroll_offset(node);
-                (*index, clamp_scroll_offset_ng(x, y, extent))
-            })
+        .map(|(index, node, extent)| {
+            let (x, y) = crate::dom::get_scroll_offset(*node);
+            (*index, clamp_scroll_offset_ng(x, y, extent))
         })
         .collect::<HashMap<_, _>>();
-    let scroll_info = crate::window::build_headless_scroll_info(
+    let scroll_info = crate::window::build_headless_scroll_info_with_prepaint(
         &layout_results.scroll_ancestor,
         &layout_results.scrollable_nodes,
         &layout_results.clip_only_nodes,
         &scroll_offsets,
         &layout_results.layout_cache,
-        flat,
+        artifact.nodes.as_slice(),
+        Some((&artifact.sticky_owner, &artifact.rect_by_index)),
         width as f32,
         height as f32,
     );
@@ -1777,6 +2780,7 @@ fn cpu_pixmap_bytes(
             &mut clips,
         );
         LAST_FRAME_CHECKSUM.with(|cell| cell.set(frame_byte_checksum(pixmap.data())));
+        LAST_FRAME_CHECKSUM_FRESH.with(|cell| cell.set(true));
         Ok(())
     })?;
     if CHECKSUM_ONLY.with(Cell::get) {
@@ -4605,12 +5609,16 @@ mod tests {
                 crate::retained_layers::PAINT_DAMAGE_SPANS_OVERRIDE.with(|value| value.set(None));
                 crate::paint_artifact::ARTIFACT_SPLICE_OVERRIDE.with(|value| value.set(None));
                 crate::incremental_layout::WARM_REBUILD_OVERRIDE.with(|value| value.set(None));
+                OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
             }
         }
         let _off = Off;
         crate::retained_layers::PAINT_DAMAGE_SPANS_OVERRIDE.with(|value| value.set(Some(true)));
         crate::paint_artifact::ARTIFACT_SPLICE_OVERRIDE.with(|value| value.set(Some(true)));
         crate::incremental_layout::WARM_REBUILD_OVERRIDE.with(|value| value.set(Some(true)));
+        // This test measures the paint-time off-surface skip. The earlier
+        // headless skip would otherwise consume the same offscreen edits.
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(0)));
         let edits: [(usize, &str); 5] = [
             (10, "card 10 is edited far below the surface"),
             (11, "card 11 too"),
@@ -4960,6 +5968,165 @@ mod tests {
     }
 }
 
+#[cfg(all(test, feature = "cpu-render"))]
+mod cpu_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn incremental_cull_band_paints_newly_revealed_rows() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::paint_artifact::PAINT_CULL_RECT_OVERRIDE.with(|value| value.set(Some(1)));
+        let body = crate::dom::body_id();
+        crate::dom::set_style_property(body, "margin", "0");
+        let scroller = crate::dom::create_element("div");
+        crate::dom::set_style_property(scroller, "width", "200px");
+        crate::dom::set_style_property(scroller, "height", "120px");
+        crate::dom::set_style_property(scroller, "overflow", "auto");
+        crate::dom::set_style_property(scroller, "background", "#ffffff");
+        for index in 0..80 {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "24px");
+            crate::dom::set_style_property(
+                row,
+                "background",
+                if index % 2 == 0 { "#eef3ff" } else { "#d0dcff" },
+            );
+            crate::dom::append_child(row, crate::dom::create_text_node(&format!("row {index}")));
+            crate::dom::append_child(scroller, row);
+        }
+        crate::dom::append_child(body, scroller);
+
+        let first = render_document_rgba_cpu(240, 160).expect("first frame");
+        crate::dom::set_scroll_offset(scroller, None, Some(600.0));
+        let reused = render_document_rgba_cpu(240, 160).expect("reused scroll frame");
+        invalidate_retained_frame();
+        crate::incremental_layout::invalidate();
+        let rebuilt = render_document_rgba_cpu(240, 160).expect("rebuilt scroll frame");
+        crate::paint_artifact::PAINT_CULL_RECT_OVERRIDE.with(|value| value.set(None));
+        assert_ne!(
+            first.rgba, reused.rgba,
+            "scrolling 600px must change the painted rows"
+        );
+        assert_eq!(
+            reused.rgba, rebuilt.rgba,
+            "incremental cull reuse must paint the same newly revealed rows as a full rebuild"
+        );
+    }
+
+    #[cfg(feature = "cpu-render")]
+    #[test]
+    fn scroll_tree_info_matches_nested_sticky_and_fixed() {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        let body = crate::dom::body_id();
+        crate::dom::set_style_property(body, "margin", "0");
+        let outer = crate::dom::create_element("div");
+        crate::dom::set_style_property(outer, "width", "180px");
+        crate::dom::set_style_property(outer, "height", "140px");
+        crate::dom::set_style_property(outer, "overflow", "auto");
+        let sticky = crate::dom::create_element("div");
+        crate::dom::set_style_property(sticky, "position", "sticky");
+        crate::dom::set_style_property(sticky, "top", "0");
+        crate::dom::set_style_property(sticky, "height", "20px");
+        crate::dom::set_style_property(sticky, "background", "#ffcc00");
+        crate::dom::append_child(outer, sticky);
+        let inner = crate::dom::create_element("div");
+        crate::dom::set_style_property(inner, "width", "160px");
+        crate::dom::set_style_property(inner, "height", "80px");
+        crate::dom::set_style_property(inner, "overflow", "auto");
+        for index in 0..12 {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "18px");
+            crate::dom::append_child(row, crate::dom::create_text_node(&format!("n{index}")));
+            crate::dom::append_child(inner, row);
+        }
+        crate::dom::append_child(outer, inner);
+        for index in 0..16 {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "18px");
+            crate::dom::append_child(outer, row);
+        }
+        crate::dom::append_child(body, outer);
+        let fixed = crate::dom::create_element("div");
+        crate::dom::set_style_property(fixed, "position", "fixed");
+        crate::dom::set_style_property(fixed, "top", "4px");
+        crate::dom::set_style_property(fixed, "left", "4px");
+        crate::dom::set_style_property(fixed, "width", "24px");
+        crate::dom::set_style_property(fixed, "height", "24px");
+        crate::dom::set_style_property(fixed, "background", "#00aa00");
+        crate::dom::append_child(body, fixed);
+
+        let _ = render_document_rgba_cpu(220, 180).expect("layout frame");
+        crate::dom::set_scroll_offset(outer, None, Some(36.0));
+        crate::dom::set_scroll_offset(inner, None, Some(18.0));
+        let _ = render_document_rgba_cpu(220, 180).expect("scrolled frame");
+
+        crate::incremental_layout::with_paint_layout_flat(220.0, 180.0, |root, layout, known| {
+            let flattened;
+            let flat = if let Some(known) = known {
+                known
+            } else {
+                flattened = layout::pre_flatten(root);
+                &flattened
+            };
+            let offsets = layout
+                .scrollable_nodes
+                .iter()
+                .filter_map(|(index, _, extent)| {
+                    let w3cos_std::EventAction::NativeHost { id, .. } = flat[*index].on_click
+                    else {
+                        return None;
+                    };
+                    u32::try_from(*id).ok().map(|node| {
+                        let (x, y) = crate::dom::get_scroll_offset(node);
+                        (*index, clamp_scroll_offset_ng(x, y, extent))
+                    })
+                })
+                .collect::<HashMap<_, _>>();
+            crate::window::SCROLL_INFO_SHARED_OVERRIDE.with(|value| value.set(Some(0)));
+            let uncached = crate::window::build_headless_scroll_info(
+                &layout.scroll_ancestor,
+                &layout.scrollable_nodes,
+                &layout.clip_only_nodes,
+                &offsets,
+                &layout.layout_cache,
+                flat,
+                220.0,
+                180.0,
+            );
+            crate::window::publish_scroll_tree_clips(
+                &layout.scroll_ancestor,
+                &layout.scrollable_nodes,
+                &layout.clip_only_nodes,
+                flat,
+            );
+            crate::window::SCROLL_INFO_SHARED_OVERRIDE.with(|value| value.set(Some(1)));
+            let cached = crate::window::build_headless_scroll_info(
+                &layout.scroll_ancestor,
+                &layout.scrollable_nodes,
+                &layout.clip_only_nodes,
+                &offsets,
+                &layout.layout_cache,
+                flat,
+                220.0,
+                180.0,
+            );
+            crate::window::SCROLL_INFO_SHARED_OVERRIDE.with(|value| value.set(None));
+            assert_eq!(
+                uncached, cached,
+                "cached ScrollTree clips must match a fresh nested/sticky/fixed scroll_info"
+            );
+            Ok(())
+        })
+        .expect("scroll info compare");
+    }
+}
+
 /// A scroll offset cannot exceed the scrollable overflow. LayoutNG computes
 /// that extent itself, so an offset script set past it (`scrollLeft = 100` on
 /// a box with no overflow) is clamped as a browser does. The legacy path keeps
@@ -5073,4 +6240,498 @@ fn verify_paint_changes(
         own.len(),
         &own[..own.len().min(8)]
     );
+}
+
+#[cfg(all(test, feature = "cpu-render"))]
+mod offscreen_paint_skip_tests {
+    use super::*;
+
+    fn tall_scroller() -> (u32, u32) {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 120.0);
+        let scroller = crate::dom::create_element("div");
+        crate::dom::set_style_property(scroller, "width", "180px");
+        crate::dom::set_style_property(scroller, "height", "100px");
+        crate::dom::set_style_property(scroller, "overflow", "auto");
+        crate::dom::append_child(crate::dom::body_id(), scroller);
+        for i in 0..12 {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "24px");
+            crate::dom::set_style_property(
+                row,
+                "background-color",
+                if i == 11 {
+                    "rgb(0, 0, 255)"
+                } else {
+                    "rgb(240, 240, 240)"
+                },
+            );
+            let text = crate::dom::create_text_node(&format!("row {i}"));
+            crate::dom::append_child(row, text);
+            crate::dom::append_child(scroller, row);
+        }
+        let tail = crate::dom::create_element("div");
+        crate::dom::set_style_property(tail, "height", "24px");
+        crate::dom::set_style_property(tail, "background-color", "rgb(0, 255, 0)");
+        let tail_text = crate::dom::create_text_node("tail");
+        crate::dom::append_child(tail, tail_text);
+        crate::dom::append_child(scroller, tail);
+        (scroller, tail_text)
+    }
+
+    #[test]
+    fn offscreen_mutation_skips_raster_and_scroll_into_view_paints() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, tail_text) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let first = render_document_rgba_cpu(200, 120).expect("first frame");
+        let skips0 = offscreen_paint_skip_count();
+
+        // In-viewport mutation must repaint even when a nested scroller exists.
+        crate::dom::set_scroll_offset(scroller, None, Some(100000.0));
+        let bottom = render_document_rgba_cpu(200, 120).expect("scrolled to bottom");
+        crate::dom::set_text_content(tail_text, "tail mutated in view");
+        let in_view = render_document_rgba_cpu(200, 120).expect("in-view mutation");
+        assert_ne!(
+            in_view.rgba, bottom.rgba,
+            "a mutation scrolled into view must change pixels"
+        );
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let first = render_document_rgba_cpu(200, 120).expect("back to top");
+
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen");
+        crate::dom::set_style_property(
+            crate::dom::parent_node(tail_text).expect("tail"),
+            "background-color",
+            "rgb(255, 0, 0)",
+        );
+        let skipped = render_document_rgba_cpu(200, 120).expect("offscreen frame");
+        assert_eq!(
+            skipped.rgba, first.rgba,
+            "offscreen mutation must keep the previous pixels"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips0,
+            "offscreen mutation should skip flatten/raster"
+        );
+
+        let max_scroll = {
+            assert!(crate::incremental_layout::flush());
+            crate::dom::with_document(|document| {
+                w3cos_dom::Element::new(w3cos_dom::node::NodeId::from_u32(scroller))
+                    .scroll_height(document)
+            })
+        };
+        crate::dom::set_scroll_offset(scroller, None, Some(max_scroll));
+        let revealed = render_document_rgba_cpu(200, 120).expect("scrolled frame");
+        assert_ne!(
+            revealed.rgba, first.rgba,
+            "scrolling the mutated tail into view must paint fresh pixels"
+        );
+        assert!(
+            revealed
+                .rgba
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 0, 255]),
+            "the revealed tail must show the mutated background"
+        );
+
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(0)));
+        crate::dom::set_scroll_offset(scroller, None, Some(max_scroll));
+        let fresh = render_document_rgba_cpu(200, 120).expect("fresh scrolled frame");
+        assert_eq!(
+            revealed.rgba, fresh.rgba,
+            "scroll-into-view after an offscreen skip must match a full paint"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn nonzero_scroll_clears_skip_state_and_skips_remembering() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, _) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let _ = render_document_rgba_cpu(200, 120).expect("top frame");
+        assert!(
+            offscreen_skip_state_present(),
+            "scrollTop == 0 paint must snapshot skip state"
+        );
+
+        crate::dom::set_scroll_offset(scroller, None, Some(48.0));
+        let skips_before = offscreen_paint_skip_count();
+        let _ = render_document_rgba_cpu(200, 120).expect("scrolled frame");
+        assert!(
+            !offscreen_skip_state_present(),
+            "non-zero scroll must clear OFFSCREEN_SKIP_STATE and skip remembering"
+        );
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips_before,
+            "a scrolled frame must not take the offscreen skip path"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn scroll_away_from_zero_and_back_repaints_without_stale_pixels() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, tail_text) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let top = render_document_rgba_cpu(200, 120).expect("top frame");
+        assert!(offscreen_skip_state_present());
+
+        crate::dom::set_scroll_offset(scroller, None, Some(100000.0));
+        let _ = render_document_rgba_cpu(200, 120).expect("scrolled away");
+        assert!(
+            !offscreen_skip_state_present(),
+            "scrolling away from 0 must drop the previous snapshot"
+        );
+
+        // Mutate a row that is visible at scrollTop == 0 so a stale snapshot
+        // would keep the old pixels after returning to the top.
+        let visible = crate::dom::first_child(scroller).expect("visible row");
+        crate::dom::set_style_property(visible, "background-color", "rgb(255, 0, 0)");
+        crate::dom::set_text_content(tail_text, "tail mutated while scrolled");
+        let _ = render_document_rgba_cpu(200, 120).expect("mutated while scrolled");
+
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let back = render_document_rgba_cpu(200, 120).expect("back to top");
+        assert_ne!(
+            back.rgba, top.rgba,
+            "returning to scrollTop == 0 must repaint mutations made while scrolled"
+        );
+        assert!(
+            back.rgba
+                .chunks_exact(4)
+                .any(|pixel| pixel == [255, 0, 0, 255]),
+            "the top viewport must show the row mutated while scrolled away"
+        );
+        assert!(
+            offscreen_skip_state_present(),
+            "returning to scrollTop == 0 must re-snapshot skip state"
+        );
+
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(0)));
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let fresh = render_document_rgba_cpu(200, 120).expect("fresh top frame");
+        assert_eq!(
+            back.rgba, fresh.rgba,
+            "scroll-back paint must match a full raster with skip disabled"
+        );
+        assert_eq!(
+            frame_byte_checksum(&back.rgba),
+            frame_byte_checksum(&fresh.rgba)
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn scroll_top_zero_offscreen_mutation_skip_preserves_pixels_and_checksum() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, tail_text) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let first = render_document_rgba_cpu(200, 120).expect("first frame");
+        let first_checksum = frame_byte_checksum(&first.rgba);
+        let skips0 = offscreen_paint_skip_count();
+
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen");
+        crate::dom::set_style_property(
+            crate::dom::parent_node(tail_text).expect("tail"),
+            "background-color",
+            "rgb(255, 0, 0)",
+        );
+        let skipped = render_document_rgba_cpu(200, 120).expect("offscreen frame");
+        assert_eq!(
+            skipped.rgba, first.rgba,
+            "scrollTop == 0 offscreen mutation must keep the previous pixels"
+        );
+        assert_eq!(
+            frame_byte_checksum(&skipped.rgba),
+            first_checksum,
+            "scrollTop == 0 offscreen skip must preserve the frame checksum"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips0,
+            "scrollTop == 0 offscreen mutation should skip flatten/raster"
+        );
+        assert!(offscreen_skip_state_present());
+
+        let skips1 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen again");
+        let checksum_only = render_document_checksum(200, 120).expect("checksum-only skip");
+        assert_eq!(
+            checksum_only, first_checksum,
+            "checksum-only offscreen skip must reuse the snapshotted checksum"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips1,
+            "checksum-only scrollTop == 0 offscreen mutation must still skip"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn visible_text_only_edit_repaints_without_changing_the_box() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 80.0);
+        let card = crate::dom::create_element("div");
+        crate::dom::set_style_property(card, "width", "160px");
+        crate::dom::set_style_property(card, "height", "40px");
+        crate::dom::set_style_property(card, "background-color", "rgb(240, 240, 240)");
+        crate::dom::set_style_property(card, "font-size", "16px");
+        crate::dom::set_style_property(card, "font-family", "monospace");
+        let text = crate::dom::create_text_node("hello");
+        crate::dom::append_child(card, text);
+        crate::dom::append_child(crate::dom::body_id(), card);
+
+        let first = render_document_rgba_cpu(200, 80).expect("first frame");
+        let skips0 = offscreen_paint_skip_count();
+        crate::dom::set_text_content(text, "world");
+        let edited = render_document_rgba_cpu(200, 80).expect("edited frame");
+        assert_ne!(
+            edited.rgba, first.rgba,
+            "a visible text-only edit must change pixels"
+        );
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips0,
+            "a visible text-only edit must not skip raster"
+        );
+
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(0)));
+        let fresh = render_document_rgba_cpu(200, 80).expect("fresh edited frame");
+        assert_eq!(
+            edited.rgba, fresh.rgba,
+            "the visible text-only edit must match a full paint"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn offscreen_text_only_mutation_skips_raster_and_scroll_into_view_paints() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        let (scroller, tail_text) = tall_scroller();
+        crate::dom::set_scroll_offset(scroller, None, Some(0.0));
+        let first = render_document_rgba_cpu(200, 120).expect("first frame");
+        let skips0 = offscreen_paint_skip_count();
+
+        crate::dom::set_text_content(tail_text, "tail mutated offscreen");
+        let skipped = render_document_rgba_cpu(200, 120).expect("offscreen text frame");
+        assert_eq!(
+            skipped.rgba, first.rgba,
+            "an offscreen text-only mutation must keep the previous pixels"
+        );
+        assert!(
+            offscreen_paint_skip_count() > skips0,
+            "an offscreen text-only mutation should skip flatten/raster"
+        );
+
+        let max_scroll = {
+            assert!(crate::incremental_layout::flush());
+            crate::dom::with_document(|document| {
+                w3cos_dom::Element::new(w3cos_dom::node::NodeId::from_u32(scroller))
+                    .scroll_height(document)
+            })
+        };
+        crate::dom::set_scroll_offset(scroller, None, Some(max_scroll));
+        let revealed = render_document_rgba_cpu(200, 120).expect("scrolled frame");
+        assert_ne!(
+            revealed.rgba, first.rgba,
+            "scrolling the mutated tail into view must paint fresh pixels"
+        );
+
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(0)));
+        crate::dom::set_scroll_offset(scroller, None, Some(max_scroll));
+        let fresh = render_document_rgba_cpu(200, 120).expect("fresh scrolled frame");
+        assert_eq!(
+            revealed.rgba, fresh.rgba,
+            "scroll-into-view after an offscreen text skip must match a full paint"
+        );
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+}
+
+#[cfg(all(test, feature = "cpu-render"))]
+mod offscreen_skip_resize_band_tests {
+    use super::*;
+
+    /// A tall page whose last block sits far below the viewport, like the
+    /// `fL` chat stream that appends to the last message.
+    fn tall_page() -> u32 {
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 120.0);
+        let page = crate::dom::create_element("div");
+        crate::dom::set_style_property(page, "background-color", "rgb(230, 230, 230)");
+        crate::dom::append_child(crate::dom::body_id(), page);
+        for i in 0..30 {
+            let row = crate::dom::create_element("div");
+            crate::dom::set_style_property(row, "height", "24px");
+            let text = crate::dom::create_text_node(&format!("row {i}"));
+            crate::dom::append_child(row, text);
+            crate::dom::append_child(page, row);
+        }
+        let tail = crate::dom::create_element("div");
+        crate::dom::set_style_property(tail, "height", "24px");
+        crate::dom::set_style_property(tail, "background-color", "rgb(0, 0, 255)");
+        crate::dom::append_child(page, tail);
+        tail
+    }
+
+    fn render() -> Vec<u8> {
+        render_document_rgba_cpu(200, 120).expect("frame").rgba
+    }
+
+    #[test]
+    fn offscreen_growth_of_ancestors_still_skips_after_an_earlier_skip() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        for band in [0u8, 1] {
+            OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(band)));
+            let tail = tall_page();
+            let first = render();
+            // Same-size offscreen change: skipped, and the retained paint is dropped.
+            crate::dom::set_style_property(tail, "background-color", "rgb(0, 128, 0)");
+            let skips = offscreen_paint_skip_count();
+            assert_eq!(render(), first);
+            assert!(
+                offscreen_paint_skip_count() > skips,
+                "same-size offscreen change skips"
+            );
+            // The tail grows; its ancestors grow with it, and they span the viewport.
+            crate::dom::set_style_property(tail, "height", "48px");
+            let skips = offscreen_paint_skip_count();
+            assert_eq!(
+                render(),
+                first,
+                "offscreen growth must keep the previous pixels"
+            );
+            if band == 1 {
+                assert!(
+                    offscreen_paint_skip_count() > skips,
+                    "growth below the fold only changes ancestor bottom edges offscreen"
+                );
+            } else {
+                assert_eq!(
+                    offscreen_paint_skip_count(),
+                    skips,
+                    "the PR #680 rule treats the grown ancestors as reaching the viewport"
+                );
+            }
+        }
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    #[test]
+    fn growth_whose_bottom_edge_is_in_view_repaints() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(1)));
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        crate::incremental_layout::invalidate();
+        invalidate_retained_frame();
+        crate::jsdom::set_viewport(200.0, 120.0);
+        let block = crate::dom::create_element("div");
+        crate::dom::set_style_property(block, "height", "40px");
+        crate::dom::set_style_property(block, "background-color", "rgb(255, 0, 0)");
+        crate::dom::append_child(crate::dom::body_id(), block);
+        let first = render();
+        crate::dom::set_style_property(block, "height", "80px");
+        let skips = offscreen_paint_skip_count();
+        let grown = render();
+        assert_eq!(
+            offscreen_paint_skip_count(),
+            skips,
+            "a visible bottom edge moved"
+        );
+        assert_ne!(grown, first, "the grown block must paint its new area");
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
+
+    /// Builds a page with `columns` on the tall container and the given
+    /// writing mode on the tail block, then checks that a height-only change
+    /// of the tail (whose bottom edge is below the viewport) is not
+    /// skipped by the band rule: in vertical writing modes the physical
+    /// height is the inline size, and in multicol the tail can be split
+    /// across columns, so the change can move content inside the viewport.
+    fn tail_height_change_is_not_band_skipped(
+        columns: Option<&str>,
+        writing_mode: Option<&str>,
+    ) -> (bool, bool) {
+        let tail = tall_page();
+        // Drop rows so the tail starts inside the viewport and ends below it.
+        let page = crate::dom::parent_node(tail).expect("page");
+        let rows = crate::dom::children(page);
+        for row in rows.iter().take(26) {
+            crate::dom::remove_child(page, *row);
+        }
+        crate::dom::set_style_property(tail, "height", "60px");
+        crate::dom::set_style_property(tail, "width", "100px");
+        let page = crate::dom::parent_node(tail).expect("page");
+        if let Some(columns) = columns {
+            crate::dom::set_style_property(page, "columns", columns);
+        }
+        if let Some(writing_mode) = writing_mode {
+            crate::dom::set_style_property(tail, "writing-mode", writing_mode);
+        }
+        render();
+        crate::dom::set_style_property(tail, "height", "63px");
+        let skips = offscreen_paint_skip_count();
+        let _ = render();
+        let skipped = offscreen_paint_skip_count() > skips;
+        let node_ids = crate::incremental_layout::paint_host_ids();
+        let tail_index = node_ids
+            .iter()
+            .position(|&host| host == tail)
+            .expect("tail box in the flat layout") as u32;
+        let guard = height_change_paints_inside_box(tail_index, &node_ids);
+        (skipped, guard)
+    }
+
+    #[test]
+    fn vertical_writing_mode_or_multicol_height_change_is_not_band_skipped() {
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(Some(1)));
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(Some(1)));
+        // Plain horizontal block flow below the fold: the band rule skips.
+        let (skipped, guard) = tail_height_change_is_not_band_skipped(None, None);
+        assert!(
+            skipped,
+            "horizontal-tb block below the fold still uses the band rule"
+        );
+        assert!(!guard);
+        for mode in ["vertical-lr", "vertical-rl", "sideways-lr", "sideways-rl"] {
+            let (skipped, guard) = tail_height_change_is_not_band_skipped(None, Some(mode));
+            assert!(guard, "{mode}: physical height is the inline size");
+            assert!(
+                !skipped,
+                "{mode}: a height change must not be skipped by the band rule"
+            );
+        }
+        let (skipped, guard) = tail_height_change_is_not_band_skipped(Some("2"), None);
+        assert!(guard, "a box inside a multicol container can be fragmented");
+        assert!(
+            !skipped,
+            "multicol: a height change must not be skipped by the band rule"
+        );
+        OFFSCREEN_SKIP_RESIZE_BAND_OVERRIDE.with(|value| value.set(None));
+        OFFSCREEN_PAINT_SKIP_OVERRIDE.with(|value| value.set(None));
+    }
 }

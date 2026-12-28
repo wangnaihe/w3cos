@@ -245,7 +245,7 @@ hidapi = { version = "2.6.7", optional = true, default-features = false, feature
 
 [dev-dependencies]
 # Pinned so the differential tests compare against the exact html-escape 0.2.15 table
-# encoded in html_entities_table.bin (Cargo.lock is not committed, so CI resolves newest versions).
+# encoded in html_entities_table.bin. Keep the exact pin even with a committed Cargo.lock.
 html-escape = "=0.2.15"
 # Pinned to the exact rule set encoded in public_suffix_table.bin.
 psl = "=2.1.281"

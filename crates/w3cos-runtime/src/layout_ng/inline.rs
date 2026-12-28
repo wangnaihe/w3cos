@@ -49,6 +49,8 @@ fn has_marker(style: &Style, key: &str) -> bool {
 }
 
 pub(super) const IFC_MARKER: &str = "--w3cos-internal-inline-formatting-context";
+/// Outside `::marker` lowered to an abspos box of its list item.
+pub(super) const OUTSIDE_LIST_MARKER: &str = "--w3cos-internal-outside-list-marker";
 /// Anonymous block box wrapping an inline run between block siblings
 /// (CSS 2.1 9.2.1.1, Blink LayoutBlockFlow::CreateAnonymousBlock): default
 /// box style with inherited text properties, no percentage containing block.
@@ -988,9 +990,21 @@ fn block_text_leaf_reason(content: &str, style: &Style) -> Option<&'static str> 
 /// [`block_text_reason`] without the box edges: the text of a block text
 /// leaf, or the label of a button leaf whose edges are its own box's.
 pub(super) fn block_text_content_reason(content: &str, style: &Style) -> Option<&'static str> {
-    if let Some(reason) =
-        text_content_reason(content, false, preserved_tabs_ok(content, style, style))
-    {
+    // A block text leaf is its own paragraph. `paragraph_height` already
+    // breaks preserved newlines (`white-space: pre` / `pre-wrap` /
+    // `pre-line`); refusing them sent a highlighted markdown code line
+    // that kept an embedded `\n` back to legacy, and every later splice
+    // then rebuilt the chat. A leaf of newlines only stays on legacy:
+    // its empty lines under a line-clamp ancestor differ (line-clamp-026).
+    let newline_ok = matches!(
+        style.white_space(),
+        WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && content.contains(|c| c != '\n');
+    if let Some(reason) = text_content_reason(
+        content,
+        newline_ok,
+        preserved_tabs_ok(content, style, style),
+    ) {
         return Some(reason);
     }
     // (A visual-order fragment from the cascade's bidi pass: paint draws
@@ -1128,27 +1142,30 @@ fn inline_text_reason(
     }
     // Preserved newlines (CSS Text 3 4.1.1) in a sole leaf: paint breaks
     // the lines; a trailing one only through the paragraph wrapper.
-    let newline_ok = sole
-        && match style.white_space() {
-            WhiteSpace::PreLine => line_width,
-            // (line-height: normal mixes the strut's computed line height
-            // with the font's line spacing differently in legacy.)
-            // A trailing newline ends the last line (no empty line after
-            // it; see the preserved-newline split in layout_lines). `line-height:
-            // normal` is allowed: the sole-leaf path uses the same strut
-            // + face metrics as a specified unit line-height of 1em on
-            // Ahem, which is Blink's used line box for these pre leaves.
-            // (A leaf of newlines only stays on legacy: its empty lines
-            // under a line-clamp ancestor differ, line-clamp-026.)
-            WhiteSpace::Pre | WhiteSpace::PreWrap => {
-                line_width || !content.ends_with('\n') || content.contains(|c| c != '\n')
-            }
-            // Collapsed (not preserved) newlines are wrap spaces, CSS Text 3
-            // 4.1.2. Only take this on a line-clamp container: a general
-            // paragraph with source newlines still uses the legacy path
-            // until IFC collapse is proven gate-safe.
-            WhiteSpace::Normal | WhiteSpace::NoWrap => clamp_lines(container).is_some(),
-        };
+    // A mixed `pre` IFC (highlight spans beside the text) keeps the same
+    // preserved newline: item building splits it into a forced break.
+    let preserved_newline =
+        line_width || !content.ends_with('\n') || content.contains(|c| c != '\n');
+    let newline_ok = match style.white_space() {
+        WhiteSpace::PreLine => sole && line_width,
+        // (line-height: normal mixes the strut's computed line height
+        // with the font's line spacing differently in legacy.)
+        // A trailing newline ends the last line (no empty line after
+        // it; see the preserved-newline split in layout_lines). `line-height:
+        // normal` is allowed: the sole-leaf path uses the same strut
+        // + face metrics as a specified unit line-height of 1em on
+        // Ahem, which is Blink's used line box for these pre leaves.
+        // (A leaf of newlines only stays on legacy: its empty lines
+        // under a line-clamp ancestor differ, line-clamp-026.)
+        WhiteSpace::Pre => preserved_newline,
+        WhiteSpace::PreWrap => sole && preserved_newline,
+        // Collapsed (not preserved) newlines are wrap spaces, CSS Text 3
+        // 4.1.2. Only take this on a line-clamp container: a general
+        // paragraph with source newlines still uses the legacy path
+        // until IFC collapse is proven gate-safe.
+        WhiteSpace::Normal | WhiteSpace::NoWrap => sole && clamp_lines(container).is_some(),
+        _ => false,
+    };
     // (`first_line`: the item's line offset is known when items are built;
     // see `tab_item_advance`.)
     let tabs_ok = (sole || first_line) && preserved_tabs_ok(content, style, container);
@@ -1272,6 +1289,16 @@ pub(super) fn is_atomic_inline(flat: &[FlatNodeInfo], index: usize) -> bool {
         && !super::block::inline_level_oof(flat, index)
 }
 
+/// An outside list marker whose used display is inline-level (`<ol>`
+/// decimal / string `::marker`). Disc / circle / square markers are
+/// `display:block` and stay on the block OOF path.
+pub(super) fn is_inline_outside_list_marker(flat: &[FlatNodeInfo], index: usize) -> bool {
+    has_marker(flat[index].style, OUTSIDE_LIST_MARKER)
+        && super::oof::is_out_of_flow(flat[index].style)
+        && (flat[index].style.display == Display::Inline
+            || super::block::inline_level_oof(flat, index))
+}
+
 fn inline_level_child(flat: &[FlatNodeInfo], child: usize) -> bool {
     // A floated inline-block is a block box (CSS 2.1 §9.7). Counting it
     // as an atomic inline would make its block parent an IFC and send
@@ -1290,11 +1317,20 @@ fn inline_level_child(flat: &[FlatNodeInfo], child: usize) -> bool {
 }
 
 /// True when the block container's rendered children are inline content.
+/// Rendered children that participate in this box's IFC. Inline-level
+/// outside list markers are out of flow and placed after layout.
+fn ifc_rendered_children<'a>(
+    flat: &'a [FlatNodeInfo<'a>],
+    index: usize,
+) -> impl Iterator<Item = usize> + 'a {
+    rendered_children(flat, index).filter(move |&child| !is_inline_outside_list_marker(flat, child))
+}
+
 pub(super) fn is_inline_container(flat: &[FlatNodeInfo], index: usize) -> bool {
     if is_inline_box(flat, index) {
         return false;
     }
-    let mut children = rendered_children(flat, index);
+    let mut children = ifc_rendered_children(flat, index);
     let Some(first) = children.next() else {
         return false;
     };
@@ -1304,7 +1340,8 @@ pub(super) fn is_inline_container(flat: &[FlatNodeInfo], index: usize) -> bool {
     // Only out-of-flow boxes: no line box is made (an empty line is not
     // laid out), so the box is a block container whose OOF children have
     // the static position of a zero-sized line.
-    if rendered_children(flat, index).all(|child| super::oof::is_out_of_flow(flat[child].style)) {
+    if ifc_rendered_children(flat, index).all(|child| super::oof::is_out_of_flow(flat[child].style))
+    {
         return false;
     }
     // A table cell whose later child is a block (or a nested table) is a
@@ -1355,6 +1392,9 @@ enum InlineEntry {
 fn collect_inlines(flat: &[FlatNodeInfo], index: usize) -> Vec<InlineEntry> {
     fn walk(flat: &[FlatNodeInfo], index: usize, out: &mut Vec<InlineEntry>) {
         for child in rendered_children(flat, index) {
+            if is_inline_outside_list_marker(flat, child) {
+                continue;
+            }
             if is_inline_box(flat, child) {
                 out.push(InlineEntry::Open(child));
                 walk(flat, child, out);
@@ -1499,7 +1539,7 @@ fn container_reason_uncached(flat: &[FlatNodeInfo], index: usize) -> Option<&'st
     // (main 7f1c12d / flexbox-baseline-multi-item-horiz-001 ref: unmarked
     // inline-block with a bigFont inline child must stay on NG.)
     if !has_marker(style, IFC_MARKER)
-        && rendered_children(flat, index).any(|child| {
+        && ifc_rendered_children(flat, index).any(|child| {
             matches!(flat[child].kind, ComponentKind::Text { .. })
                 && !same_text_font(flat[child].style, style)
         })
@@ -2049,7 +2089,7 @@ fn push_virtual_group(
             font_height: bits.font_height,
             may_fallback: item_may_fallback(content, style, runs),
         });
-        if content != FORCED_BREAK && content.contains('\u{2028}') {
+        if needs_forced_break_split(content, style) {
             let whole = items.pop().expect("just pushed");
             split_forced_breaks(content, whole, style, hang_preserved, items)?;
         }
@@ -2841,6 +2881,89 @@ fn hang_advance(content: &str, raw: f32, style: &Style) -> f32 {
     (raw - parts[1]).max(0.0)
 }
 
+/// Splits the leading collapsible spaces off a text item that starts with
+/// them and holds other text (`" plus "`): the spaces and the rest, as
+/// `split_text_item` cuts pieces. `None` when the item is not such text.
+fn split_leading_spaces(
+    flat: &[FlatNodeInfo],
+    item: &InlineItem,
+) -> Option<(InlineItem, InlineItem)> {
+    if item.atomic.is_some() || item.forced || !item.starts_space || item.whitespace_only {
+        return None;
+    }
+    let style = flat[item.index].style;
+    if !matches!(
+        style.white_space(),
+        WhiteSpace::Normal | WhiteSpace::NoWrap | WhiteSpace::PreLine
+    ) || !zero_edges(style)
+    {
+        return None;
+    }
+    let text = item_text(flat, item);
+    let lead = text.len() - text.trim_start_matches(is_collapsible_space).len();
+    if lead == 0 || lead == text.len() {
+        return None;
+    }
+    let base = item.range.map_or(0, |r| r.0);
+    let (head, tail) = text.split_at(lead);
+    let adv = run_advances(&[head, tail], style);
+    let mut a = item.clone();
+    a.range = Some((base, base + lead));
+    a.raw = adv[0] + item.box_start;
+    a.raw_hang = item.box_start;
+    a.hang_last = 0.0;
+    a.starts_space = true;
+    a.ends_space = true;
+    a.whitespace_only = true;
+    a.internal_break = false;
+    a.box_end = 0.0;
+    let mut b = item.clone();
+    b.range = Some((base + lead, base + text.len()));
+    b.raw = adv[1] + item.box_end;
+    b.raw_hang = hang_advance(tail, adv[1], style) + item.box_end;
+    b.starts_space = false;
+    b.ends_space = if collapses_whitespace(style) {
+        tail.ends_with(is_collapsible_space)
+    } else {
+        tail.ends_with(' ')
+    };
+    b.whitespace_only = false;
+    b.internal_break = internal_opportunity(tail, style);
+    b.box_start = 0.0;
+    Some((a, b))
+}
+
+/// Collapsible spaces at the start of a line are removed (CSS Text 3
+/// 4.1.2): after a soft wrap, drop whitespace-only items that open `line`
+/// and the leading spaces of its first text item. Preserved spaces
+/// (pre-wrap) stay. `false` when a leading-space item cannot be split.
+fn trim_line_start(
+    flat: &[FlatNodeInfo],
+    items: &mut std::rc::Rc<Vec<InlineItem>>,
+    line: &mut Vec<usize>,
+    generation: &mut u64,
+    preserve: bool,
+) -> bool {
+    if preserve {
+        return true;
+    }
+    while let Some(&k) = line.first() {
+        if items[k].whitespace_only && !items[k].forced {
+            line.remove(0);
+            continue;
+        }
+        if items[k].starts_space && !items[k].whitespace_only {
+            let Some((_, rest)) = split_leading_spaces(flat, &items[k]) else {
+                return false;
+            };
+            std::rc::Rc::make_mut(items)[k] = rest;
+            *generation += 1;
+        }
+        break;
+    }
+    true
+}
+
 /// The text an item covers (its leaf's text, or a split piece of it).
 fn item_text<'a>(flat: &'a [FlatNodeInfo], item: &InlineItem) -> &'a str {
     let full = match &flat[item.index].kind {
@@ -3005,6 +3128,14 @@ fn split_text_item(
 /// leaf (`range` selects each piece).  Leading collapsible spaces after a
 /// break get their own item so the breaker drops them at the line start;
 /// the enclosing boxes' edges stay on the first and last piece.
+/// A `<br>` folded into a leaf (`U+2028`), or a preserved newline in a
+/// mixed `white-space: pre` IFC, becomes its own forced-break item.
+fn needs_forced_break_split(content: &str, style: &Style) -> bool {
+    content != FORCED_BREAK
+        && (content.contains('\u{2028}')
+            || (style.white_space() == WhiteSpace::Pre && content.contains('\n')))
+}
+
 fn split_forced_breaks(
     content: &str,
     whole: InlineItem,
@@ -3012,13 +3143,17 @@ fn split_forced_breaks(
     hang_preserved: bool,
     items: &mut Vec<InlineItem>,
 ) -> Option<()> {
+    let split_newlines = style.white_space() == WhiteSpace::Pre;
     let mut pieces: Vec<(usize, usize, bool)> = Vec::new();
     let mut at = 0;
-    for (offset, _) in content.match_indices('\u{2028}') {
+    for (offset, ch) in content.char_indices() {
+        if ch != '\u{2028}' && !(split_newlines && ch == '\n') {
+            continue;
+        }
         if offset > at {
             pieces.push((at, offset, false));
         }
-        let end = offset + '\u{2028}'.len_utf8();
+        let end = offset + ch.len_utf8();
         pieces.push((offset, end, true));
         at = end;
     }
@@ -3053,7 +3188,11 @@ fn split_forced_breaks(
     // Metrics come from the pieces' own text (NGInlineItem shape results):
     // the U+2028 itself is a control item, never shaped, so it must not
     // pull in a fallback font.  A break takes the leaf's text metrics.
-    let unbroken = content.replace('\u{2028}', "");
+    let unbroken = if split_newlines {
+        content.replace(['\u{2028}', '\n'], "")
+    } else {
+        content.replace('\u{2028}', "")
+    };
     let metrics = |text: &str| -> (f32, f32) {
         let source = if text.is_empty() {
             unbroken.as_str()
@@ -3450,7 +3589,65 @@ fn paragraph_height(
     if !forced && fits {
         return (single_height, true, ascent);
     }
-    let wrapped = wrapped_text_height(content, width, style);
+    // `white-space: pre` never soft-wraps: each preserved newline or
+    // coalesced `<br>` (`U+2028`) is a line break. The shared wrap
+    // measurer still reports a single line when a cascade face is
+    // registered, which would leave a markdown code line that kept an
+    // embedded break one line tall. A trailing break ends the last line
+    // and opens no empty line after it, matching Chrome. `line-height:
+    // normal` sizes each line from the face that shapes that line.
+    if forced && style.white_space() == WhiteSpace::Pre {
+        let lines = pre_forced_lines(content);
+        if lines.len() <= 1 {
+            return (single_height, true, ascent);
+        }
+        let height = if style.line_height_is_normal() {
+            preserved_line_stack_height(&lines, width, style)
+        } else {
+            single_height * lines.len() as f32
+        };
+        return (height, false, 0.0);
+    }
+    // `pre-wrap` / `pre-line` with `line-height: normal` likewise take each
+    // unwrapped line's own fallback metrics. A line that must soft-wrap
+    // stays on the wrap measurer below.
+    if forced
+        && matches!(
+            style.white_space(),
+            WhiteSpace::PreWrap | WhiteSpace::PreLine
+        )
+        && style.line_height_is_normal()
+    {
+        let lines = pre_forced_lines(content);
+        let soft_wrap = lines
+            .iter()
+            .any(|line| !line.is_empty() && max_content_width(line, style) > width + EPSILON);
+        if !soft_wrap && lines.len() > 1 {
+            let height = preserved_line_stack_height(&lines, width, style);
+            return (height, false, 0.0);
+        }
+    }
+    let mut wrapped = wrapped_text_height(content, width, style);
+    // Block `pre-wrap` / `pre-line` leaves keep the empty fragment after a
+    // trailing preserved break in the wrap measurer. Chrome ends the last
+    // line there and does not add another (`a\n` is one line, `a\n\n` is two).
+    if matches!(
+        style.white_space(),
+        WhiteSpace::PreWrap | WhiteSpace::PreLine
+    ) && content.ends_with(['\n', '\u{2028}'])
+    {
+        let trimmed = content
+            .strip_suffix(['\n', '\u{2028}'])
+            .expect("trailing preserved break");
+        let trimmed_height = if trimmed.is_empty() {
+            single_height
+        } else {
+            wrapped_text_height(trimmed, width, style)
+        };
+        if wrapped > trimmed_height + EPSILON {
+            wrapped = trimmed_height;
+        }
+    }
     if !forced && wrapped < 1.5 * line.max(1.0) {
         // An unbreakable overflowing line.
         (single_height, true, ascent)
@@ -3630,6 +3827,27 @@ fn has_forced_break(content: &str, style: &Style) -> bool {
                 style.white_space(),
                 WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine
             ))
+}
+
+/// Lines of a `white-space: pre` leaf. `<br>` is stored as `U+2028`.
+/// `U+2029` is not a CSS line break. One trailing break is dropped: it
+/// ends the last line and does not open another (`a\n`, `a<br>`).
+fn preserved_line_stack_height(lines: &[&str], width: f32, style: &Style) -> f32 {
+    lines
+        .iter()
+        .map(|line| paragraph_height(line, width, style, style, false).0)
+        .sum()
+}
+
+fn pre_forced_lines(content: &str) -> Vec<&str> {
+    let mut lines: Vec<&str> = content.split(['\n', '\u{2028}']).collect();
+    if lines.len() > 1 && lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    if lines.is_empty() {
+        lines.push("");
+    }
+    lines
 }
 
 /// The style a block text leaf's lines are measured with. The legacy text
@@ -4081,8 +4299,27 @@ fn layout_lines(
             is_atomic_inline(flat, fragment.index) || holds_atomic(flat, &fragment.children)
         })
     }
+    let holds = if key.is_some() {
+        match holds_atomic_fast_mode() {
+            0 => holds_atomic(flat, &result.children),
+            1 => HOLDS_ATOMIC_LAST.with(std::cell::Cell::get),
+            _ => {
+                let walked = holds_atomic(flat, &result.children);
+                let fast = HOLDS_ATOMIC_LAST.with(std::cell::Cell::get);
+                w3cos_dom::verify_hit!("W3COS_HOLDS_ATOMIC_FAST");
+                if walked != fast {
+                    eprintln!(
+                        "[holds-atomic-fast-verify] mismatch index {index} walked {walked} fast {fast}"
+                    );
+                }
+                walked
+            }
+        }
+    } else {
+        true
+    };
     if let Some(key) = key
-        && !holds_atomic(flat, &result.children)
+        && !holds
     {
         let pass0_fp = if retain != 0 && !active && floats.is_none() {
             lowered_lines_key(flat, index, space, key.2)
@@ -4493,12 +4730,86 @@ fn verify_retained_lines(index: usize, hit: &(InlineResult, bool), fresh: &(Inli
     }
 }
 
+/// `W3COS_LINE_VEC_REUSE` (default on; `0`/`false` off, `verify`): the line breaker keeps
+/// the `current` buffer's capacity across lines.  `lines.push(mem::take(&mut
+/// current))` leaves `current` empty with no capacity, so every line grows
+/// its own `Vec` from scratch.  With the switch on, a finished line is copied
+/// into `lines` and `current` is cleared in place, so the next line reuses
+/// the same allocation; a split line's rest is moved down inside `current`
+/// instead of `split_off`.  The lines and their order are the same as the
+/// baseline's, and no buffer is kept between layout calls.
+fn line_vec_reuse_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("W3COS_LINE_VEC_REUSE").as_deref() {
+        Ok("0" | "false") => 0,
+        Ok("verify") => 2,
+        _ => 1,
+    })
+}
+
+/// `W3COS_HOLDS_ATOMIC_FAST` (default on; `0`/`false` off, `verify`): whether
+/// an IFC's line layout holds an atomic inline is recorded while its
+/// fragments are emitted, instead of `layout_lines` walking every emitted
+/// fragment (and its descendants) afterwards to decide whether the result
+/// may enter `LINES`.  The emitted fragments are flat apart from the atomic
+/// inlines' own fragments, whose index is the atomic inline, so the recorded
+/// flag equals the walk's answer.
+fn holds_atomic_fast_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(
+        || match std::env::var("W3COS_HOLDS_ATOMIC_FAST").as_deref() {
+            Ok("0" | "false") => 0,
+            Ok("verify") => 2,
+            _ => 1,
+        },
+    )
+}
+
+thread_local! {
+    /// One entry per active `layout_lines_uncached` call that records the
+    /// flag (nested calls, e.g. an IFC inside an atomic inline, push their
+    /// own entry); the finished call's flag.
+    static HOLDS_ATOMIC_STACK: std::cell::RefCell<Vec<bool>> = const { std::cell::RefCell::new(Vec::new()) };
+    static HOLDS_ATOMIC_LAST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Pushes this call's flag on creation and moves it to `HOLDS_ATOMIC_LAST`
+/// when the call returns (on every path).
+struct HoldsAtomicFrame;
+
+impl HoldsAtomicFrame {
+    fn enter(track: bool) -> Option<Self> {
+        track.then(|| {
+            HOLDS_ATOMIC_STACK.with(|stack| stack.borrow_mut().push(false));
+            Self
+        })
+    }
+}
+
+impl Drop for HoldsAtomicFrame {
+    fn drop(&mut self) {
+        let seen = HOLDS_ATOMIC_STACK.with(|stack| stack.borrow_mut().pop().unwrap_or(false));
+        HOLDS_ATOMIC_LAST.with(|last| last.set(seen));
+    }
+}
+
+#[inline(always)]
+fn holds_atomic_mark() {
+    HOLDS_ATOMIC_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            *top = true;
+        }
+    });
+}
+
 fn layout_lines_uncached(
     flat: &[FlatNodeInfo],
     index: usize,
     space: &ConstraintSpace,
     floats: Option<LineFloats>,
 ) -> Option<InlineResult> {
+    let _holds_atomic_frame = HoldsAtomicFrame::enter(holds_atomic_fast_mode() != 0);
+    let holds_atomic_track = _holds_atomic_frame.is_some();
     // `W3COS_TEXT_RUNS`: the last text item and its run-shared values, and
     // the last single-item shaping run with its run's measure key.
     let runs = super::text_runs::mode();
@@ -5086,7 +5397,7 @@ fn layout_lines_uncached(
                     font_height: bits.font_height,
                     may_fallback: item_may_fallback(content, style, runs),
                 });
-                if content != FORCED_BREAK && content.contains('\u{2028}') {
+                if needs_forced_break_split(content, style) {
                     let whole = items.pop().expect("just pushed");
                     split_forced_breaks(content, whole, style, hang_preserved, &mut items)?;
                 }
@@ -5112,6 +5423,36 @@ fn layout_lines_uncached(
     );
     let mut lines: Vec<Vec<usize>> = Vec::new();
     let mut current: Vec<usize> = Vec::new();
+    let line_reuse = line_vec_reuse_mode();
+    // Verify mode runs the reuse path and keeps a shadow of the baseline's
+    // `current` / `lines` (moved out with `mem::take`) to compare against.
+    let reuse_on = line_reuse != 0;
+    let mut base_current: Vec<usize> = Vec::new();
+    let mut base_lines: Vec<Vec<usize>> = Vec::new();
+    macro_rules! push_current {
+        ($v:expr) => {{
+            let v = $v;
+            current.push(v);
+            if line_reuse == 2 {
+                base_current.push(v);
+            }
+        }};
+    }
+    macro_rules! finish_line {
+        () => {{
+            if reuse_on {
+                // Copy the finished line out and keep `current`'s buffer.
+                lines.push(current.clone());
+                current.clear();
+                if line_reuse == 2 {
+                    w3cos_dom::verify_hit!("W3COS_LINE_VEC_REUSE");
+                    base_lines.push(std::mem::take(&mut base_current));
+                }
+            } else {
+                lines.push(std::mem::take(&mut current));
+            }
+        }};
+    }
     let mut line_sum: Option<LineSum> = None;
     let mut items_generation = 0u64;
     // NGLineLayoutOpportunity per line: (top, inline offset, inline size).
@@ -5148,8 +5489,8 @@ fn layout_lines_uncached(
         }
         if item.forced {
             // NGLineBreaker::HandleForcedLineBreak.
-            current.push(i);
-            lines.push(std::mem::take(&mut current));
+            push_current!(i);
+            finish_line!();
             i += 1;
             continue;
         }
@@ -5176,8 +5517,8 @@ fn layout_lines_uncached(
                 list[i] = a;
                 list.insert(i + 1, b);
                 items_generation += 1;
-                current.push(i);
-                lines.push(std::mem::take(&mut current));
+                push_current!(i);
+                finish_line!();
                 i += 1;
                 continue;
             }
@@ -5220,13 +5561,26 @@ fn layout_lines_uncached(
             return super::bail("break-word-overflow");
         }
         if fits || current.is_empty() || !can_wrap {
-            current.push(i);
+            push_current!(i);
             i += 1;
             continue;
         }
         if item.starts_space && !item.whitespace_only {
             // The opportunity lies after this item's leading space.
-            return super::bail("leading-space");
+            // Collapsible leading spaces stay on this line (they hang at
+            // its end, CSS Text 3 4.1.2/4.1.3) and the rest starts the
+            // next line.
+            let Some((spaces, rest)) = split_leading_spaces(flat, item) else {
+                return super::bail("leading-space");
+            };
+            let list = std::rc::Rc::make_mut(&mut items);
+            list[i] = spaces;
+            list.insert(i + 1, rest);
+            items_generation += 1;
+            push_current!(i);
+            finish_line!();
+            i += 1;
+            continue;
         }
         // NGLineBreaker::HandleOverflow walks the line's items backwards and
         // rewinds to the latest opportunity: the boundary before an item
@@ -5286,30 +5640,90 @@ fn layout_lines_uncached(
             list[k] = a;
             list.insert(k + 1, b);
             items_generation += 1;
+            if reuse_on {
+                // Store the finished line as a copy and rebuild the rest in
+                // place, so `current` keeps its buffer.
+                if line_reuse == 2 {
+                    w3cos_dom::verify_hit!("W3COS_LINE_VEC_REUSE");
+                    base_lines.push(base_current[..p + 1].to_vec());
+                }
+                lines.push(current[..p + 1].to_vec());
+                let tail = current.len() - (p + 1);
+                for m in (0..tail).rev() {
+                    current[m + 1] = current[p + 1 + m] + 1;
+                }
+                current[0] = k + 1;
+                current.truncate(tail + 1);
+                let before = current.len();
+                if !trim_line_start(
+                    flat,
+                    &mut items,
+                    &mut current,
+                    &mut items_generation,
+                    preserve,
+                ) {
+                    return super::bail("leading-space");
+                }
+                if line_reuse == 2 {
+                    base_current = std::iter::once(k + 1)
+                        .chain(base_current[p + 1..].iter().map(|&r| r + 1))
+                        .collect();
+                    if current.len() != before {
+                        base_current = current.clone();
+                    }
+                }
+                i += 1;
+                continue;
+            }
             let rest: Vec<usize> = std::iter::once(k + 1)
                 .chain(current[p + 1..].iter().map(|&r| r + 1))
                 .collect();
             current.truncate(p + 1);
             lines.push(std::mem::take(&mut current));
-            if rest
-                .iter()
-                .any(|&r| items[r].starts_space && !items[r].whitespace_only)
-            {
+            let mut rest = rest;
+            if !trim_line_start(flat, &mut items, &mut rest, &mut items_generation, preserve) {
                 return super::bail("leading-space");
             }
             current = rest;
+            if line_reuse == 2 {
+                base_current = current.clone();
+            }
             i += 1;
             continue;
         }
         match break_at {
-            Some(j) if j == current.len() => lines.push(std::mem::take(&mut current)),
+            Some(j) if j == current.len() => finish_line!(),
+            Some(j) if reuse_on => {
+                // Store the finished line as a copy and move the rest down,
+                // so `current` keeps its buffer.
+                if line_reuse == 2 {
+                    w3cos_dom::verify_hit!("W3COS_LINE_VEC_REUSE");
+                    base_lines.push(base_current[..j].to_vec());
+                    base_current = base_current[j..].to_vec();
+                }
+                lines.push(current[..j].to_vec());
+                current.copy_within(j.., 0);
+                let rest_len = current.len() - j;
+                current.truncate(rest_len);
+                let before = current.len();
+                if !trim_line_start(
+                    flat,
+                    &mut items,
+                    &mut current,
+                    &mut items_generation,
+                    preserve,
+                ) {
+                    return super::bail("leading-space");
+                }
+                if line_reuse == 2 && current.len() != before {
+                    base_current = current.clone();
+                }
+            }
             Some(j) => {
                 let rest = current.split_off(j);
                 lines.push(std::mem::take(&mut current));
-                if rest
-                    .iter()
-                    .any(|&k| items[k].starts_space && !items[k].whitespace_only)
-                {
+                let mut rest = rest;
+                if !trim_line_start(flat, &mut items, &mut rest, &mut items_generation, preserve) {
                     return super::bail("leading-space");
                 }
                 current = rest;
@@ -5321,13 +5735,25 @@ fn layout_lines_uncached(
                 {
                     return super::bail("break-word-overflow");
                 }
-                current.push(i);
+                push_current!(i);
                 i += 1;
             }
         }
     }
     if !current.is_empty() {
         lines.push(current);
+    }
+    if line_reuse == 2 {
+        if !base_current.is_empty() {
+            base_lines.push(base_current);
+        }
+        if base_lines != lines {
+            eprintln!(
+                "[line-vec-reuse-verify] mismatch: {} reused lines vs {} baseline lines",
+                lines.len(),
+                base_lines.len()
+            );
+        }
     }
     if lines.len() > opportunities.len() {
         opportunities.push((line_top, opportunity.0, opportunity.1));
@@ -5738,6 +6164,9 @@ fn layout_lines_uncached(
             // enclosing boxes stay on the unshifted one).
             let baseline = baseline + item.shift;
             if let Some((fragment, margin_start, margin_top)) = item.atomic.as_deref() {
+                if holds_atomic_track {
+                    holds_atomic_mark();
+                }
                 out.push((
                     offset + x + item.box_start + margin_start,
                     baseline - item.ascent + margin_top,
@@ -5806,6 +6235,9 @@ fn layout_lines_uncached(
         top += line.ascent + line.descent;
     }
     for k in dropped {
+        if holds_atomic_track && items[k].atomic.is_some() {
+            holds_atomic_mark();
+        }
         let index = items[k].index;
         if out.iter().all(|(_, _, f)| f.index != index) {
             out.push((
