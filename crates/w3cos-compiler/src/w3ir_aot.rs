@@ -49,6 +49,8 @@ fn join_class(left: RegClass, right: RegClass) -> RegClass {
 struct EscapePlan {
     number: HashSet<u32>,
     bools: HashSet<u32>,
+    /// Registers proven to hold a primitive string.
+    strings: HashSet<u32>,
     num_of: Vec<Option<u32>>,
     bool_of: Vec<Option<u32>>,
     val_of: Vec<Option<u32>>,
@@ -109,10 +111,19 @@ thread_local! {
     /// arguments.
     static ASSUMED_NUMBER_PARAMS: std::cell::RefCell<HashSet<u32>> =
         std::cell::RefCell::new(HashSet::new());
+    /// Parameter binding ids a string-specialized entry may assume hold a
+    /// String on entry. Only set while emitting `__str` entries, which
+    /// known-target call sites reach after proving those arguments are strings.
+    static ASSUMED_STRING_PARAMS: std::cell::RefCell<HashSet<u32>> =
+        std::cell::RefCell::new(HashSet::new());
 }
 
 fn assumed_number_params() -> HashSet<u32> {
     ASSUMED_NUMBER_PARAMS.with(|params| params.borrow().clone())
+}
+
+fn assumed_string_params() -> HashSet<u32> {
+    ASSUMED_STRING_PARAMS.with(|params| params.borrow().clone())
 }
 
 /// Run `f` with every parameter of `function` assumed to be a Number.
@@ -133,6 +144,151 @@ pub(crate) fn with_number_params<T>(function: &Function, f: impl FnOnce() -> T) 
         ASSUMED_NUMBER_PARAMS.with(|params| std::mem::replace(&mut *params.borrow_mut(), assumed));
     let _restore = Restore(previous);
     f()
+}
+
+/// Run `f` with the selected parameter bindings assumed to be Strings.
+pub(crate) fn with_string_params<T>(
+    function: &Function,
+    assumed: &HashSet<u32>,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Restore(HashSet<u32>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = std::mem::take(&mut self.0);
+            ASSUMED_STRING_PARAMS.with(|params| *params.borrow_mut() = previous);
+        }
+    }
+    let _ = function;
+    let previous = ASSUMED_STRING_PARAMS
+        .with(|params| std::mem::replace(&mut *params.borrow_mut(), assumed.clone()));
+    let _restore = Restore(previous);
+    f()
+}
+
+fn string_method_result(method: &str) -> Option<RegClass> {
+    match method {
+        "charCodeAt" | "indexOf" | "lastIndexOf" => Some(RegClass::Number),
+        "charAt" | "slice" | "substring" => Some(RegClass::String),
+        _ => None,
+    }
+}
+
+fn proven_literal<'a>(proven_strings: &'a HashMap<u32, String>, register: u32) -> Option<&'a str> {
+    proven_strings.get(&register).map(String::as_str)
+}
+
+/// Parameters a `__str` entry may assume are strings: ordinary sync
+/// functions whose parameter is the receiver of a proven string method or
+/// `.length`, and is never stored a non-string. Nested closures are allowed
+/// because the specialized entry still boxes those parameters as Values.
+pub(crate) fn string_specializable_params(function: &Function) -> Vec<u32> {
+    if function.is_async
+        || function.is_generator
+        || function.parameters.is_empty()
+        || function.arguments_binding.is_some()
+        || function.rest_parameter.is_some()
+    {
+        return Vec::new();
+    }
+    let param_ids = function
+        .parameters
+        .iter()
+        .map(|binding| binding.0)
+        .collect::<HashSet<_>>();
+    // Lowering copies parameters into ordinary locals before the body uses
+    // them, so a string operation on that local still belongs to the parameter.
+    let mut alias_of: HashMap<u32, u32> = param_ids.iter().map(|id| (*id, *id)).collect();
+    for block in &function.blocks {
+        let mut loaded: HashMap<u32, u32> = HashMap::new();
+        for instruction in &block.instructions {
+            match instruction {
+                Instruction::InitializeBinding { binding, value }
+                | Instruction::StoreBinding { binding, value } => {
+                    if let Some(&origin) = loaded.get(&value.0) {
+                        alias_of.insert(binding.0, origin);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(dst) = written_register(instruction) {
+                loaded.remove(&dst.0);
+            }
+            match instruction {
+                Instruction::LoadBinding { dst, binding } => {
+                    if let Some(&origin) = alias_of.get(&binding.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    if let Some(&origin) = loaded.get(&src.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut used_as_string = HashSet::new();
+    let mut disqualified = HashSet::new();
+    for block in &function.blocks {
+        let mut proven = HashMap::new();
+        let mut loaded: HashMap<u32, u32> = HashMap::new();
+        for instruction in &block.instructions {
+            match instruction {
+                Instruction::GetProperty { object, key, .. } => {
+                    if let Some(&binding) = loaded.get(&object.0) {
+                        if proven_literal(&proven, key.0) == Some("length") {
+                            used_as_string.insert(binding);
+                        } else {
+                            disqualified.insert(binding);
+                        }
+                    }
+                }
+                Instruction::CallMethod { object, key, .. }
+                | Instruction::CallMethodWithArguments { object, key, .. } => {
+                    if let Some(&binding) = loaded.get(&object.0) {
+                        if proven_literal(&proven, key.0)
+                            .is_some_and(|method| string_method_result(method).is_some())
+                        {
+                            used_as_string.insert(binding);
+                        } else {
+                            disqualified.insert(binding);
+                        }
+                    }
+                }
+                Instruction::SetProperty { object, .. } => {
+                    if let Some(&binding) = loaded.get(&object.0) {
+                        disqualified.insert(binding);
+                    }
+                }
+                _ => {}
+            }
+            if let Some(dst) = written_register(instruction) {
+                loaded.remove(&dst.0);
+            }
+            match instruction {
+                Instruction::LoadBinding { dst, binding } => {
+                    if let Some(&origin) = alias_of.get(&binding.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                Instruction::Move { dst, src } => {
+                    if let Some(&origin) = loaded.get(&src.0) {
+                        loaded.insert(dst.0, origin);
+                    }
+                }
+                _ => {}
+            }
+            advance_proven_string_keys(&mut proven, instruction);
+        }
+    }
+    function
+        .parameters
+        .iter()
+        .map(|binding| binding.0)
+        .filter(|id| used_as_string.contains(id) && !disqualified.contains(id))
+        .collect()
 }
 
 /// Whether a Number-parameter entry of `function` keeps every parameter as a
@@ -158,7 +314,7 @@ pub(crate) fn number_specializable(function: &Function) -> bool {
         return false;
     }
     with_number_params(function, || {
-        let numeric = numeric_local_bindings(function, &HashMap::new());
+        let numeric = numeric_local_bindings(function, &HashSet::new(), &HashMap::new());
         function
             .parameters
             .iter()
@@ -201,7 +357,7 @@ fn binding_is_used(function: &Function, id: u32) -> bool {
 fn binding_stores_are_numbers(function: &Function, binding: u32) -> bool {
     let mut assume = HashSet::new();
     assume.insert(binding);
-    let classes = register_classes(function, &assume, &HashMap::new());
+    let classes = register_classes(function, &assume, &HashSet::new(), &HashMap::new());
     let number_regs = classes
         .iter()
         .enumerate()
@@ -409,7 +565,8 @@ fn emit_num_cells(ids: &HashSet<u32>) -> (String, String, String) {
 
 fn analyze_function(function: &Function) -> EscapePlan {
     let constants = NUMERIC_CONSTANTS.with(|constants| constants.borrow().clone());
-    let numeric_bindings = numeric_local_bindings(function, &constants);
+    let string_bindings = string_local_bindings(function, &constants);
+    let numeric_bindings = numeric_local_bindings(function, &string_bindings, &constants);
     let len = function.registers as usize;
     let mut classes = vec![RegClass::Bottom; len];
     let mut changed = true;
@@ -417,8 +574,17 @@ fn analyze_function(function: &Function) -> EscapePlan {
         changed = false;
         let before = classes.clone();
         for block in &function.blocks {
+            let mut proven = HashMap::new();
             for instruction in &block.instructions {
-                apply_register_def(&mut classes, instruction, &numeric_bindings, &constants);
+                apply_register_def(
+                    &mut classes,
+                    instruction,
+                    &numeric_bindings,
+                    &string_bindings,
+                    &constants,
+                    &proven,
+                );
+                advance_proven_string_keys(&mut proven, instruction);
             }
         }
         if classes != before {
@@ -427,6 +593,7 @@ fn analyze_function(function: &Function) -> EscapePlan {
     }
     let mut number = HashSet::new();
     let mut bools = HashSet::new();
+    let mut strings = HashSet::new();
     let mut num_of = vec![None; len];
     let mut bool_of = vec![None; len];
     let mut val_of = vec![None; len];
@@ -445,6 +612,11 @@ fn analyze_function(function: &Function) -> EscapePlan {
                 bool_of[index] = Some(n_bool);
                 n_bool += 1;
             }
+            RegClass::String => {
+                strings.insert(index as u32);
+                val_of[index] = Some(n_val);
+                n_val += 1;
+            }
             _ => {
                 val_of[index] = Some(n_val);
                 n_val += 1;
@@ -462,6 +634,7 @@ fn analyze_function(function: &Function) -> EscapePlan {
     EscapePlan {
         number,
         bools,
+        strings,
         num_of,
         bool_of,
         val_of,
@@ -596,7 +769,11 @@ fn captured_binding_ids(function: &Function) -> HashSet<u32> {
     captured
 }
 
-fn numeric_local_bindings(function: &Function, constants: &HashMap<u32, f64>) -> HashSet<u32> {
+fn numeric_local_bindings(
+    function: &Function,
+    string_bindings: &HashSet<u32>,
+    constants: &HashMap<u32, f64>,
+) -> HashSet<u32> {
     let captured = captured_binding_ids(function);
     let assumed = if function.arguments_binding.is_none() && function.rest_parameter.is_none() {
         assumed_number_params()
@@ -631,12 +808,13 @@ fn numeric_local_bindings(function: &Function, constants: &HashMap<u32, f64>) ->
             ) || assumed.contains(&binding.id.0))
                 && !captured.contains(&binding.id.0)
                 && !reserved.contains(&binding.id.0)
+                && !string_bindings.contains(&binding.id.0)
         })
         .map(|binding| binding.id.0)
         .collect::<HashSet<_>>();
     let mut numeric = eligible.clone();
     loop {
-        let classes = register_classes(function, &numeric, constants);
+        let classes = register_classes(function, &numeric, string_bindings, constants);
         let number_regs = classes
             .iter()
             .enumerate()
@@ -664,6 +842,7 @@ fn numeric_local_bindings(function: &Function, constants: &HashMap<u32, f64>) ->
 fn register_classes(
     function: &Function,
     numeric: &HashSet<u32>,
+    strings: &HashSet<u32>,
     constants: &HashMap<u32, f64>,
 ) -> Vec<RegClass> {
     let mut classes = vec![RegClass::Bottom; function.registers as usize];
@@ -672,8 +851,17 @@ fn register_classes(
         changed = false;
         let before = classes.clone();
         for block in &function.blocks {
+            let mut proven = HashMap::new();
             for instruction in &block.instructions {
-                apply_register_def(&mut classes, instruction, numeric, constants);
+                apply_register_def(
+                    &mut classes,
+                    instruction,
+                    numeric,
+                    strings,
+                    constants,
+                    &proven,
+                );
+                advance_proven_string_keys(&mut proven, instruction);
             }
         }
         if classes != before {
@@ -681,6 +869,114 @@ fn register_classes(
         }
     }
     classes
+}
+
+fn string_local_bindings(function: &Function, constants: &HashMap<u32, f64>) -> HashSet<u32> {
+    let captured = captured_binding_ids(function);
+    let assumed = if function.arguments_binding.is_none() && function.rest_parameter.is_none() {
+        assumed_string_params()
+    } else {
+        HashSet::new()
+    };
+    let mut reserved = HashSet::new();
+    reserved.extend(
+        function
+            .parameters
+            .iter()
+            .map(|binding| binding.0)
+            .filter(|id| !assumed.contains(id)),
+    );
+    reserved.extend(function.captures.iter().map(|binding| binding.0));
+    if let Some(binding) = function.rest_parameter {
+        reserved.insert(binding.0);
+    }
+    if let Some(binding) = function.arguments_binding {
+        reserved.insert(binding.0);
+    }
+    if let Some(binding) = function.this_binding {
+        reserved.insert(binding.0);
+    }
+    let eligible = function
+        .bindings
+        .iter()
+        .filter(|binding| {
+            (matches!(
+                binding.kind,
+                BindingKind::Var | BindingKind::Let | BindingKind::Const
+            ) || assumed.contains(&binding.id.0))
+                && !captured.contains(&binding.id.0)
+                && !reserved.contains(&binding.id.0)
+        })
+        .map(|binding| binding.id.0)
+        .collect::<HashSet<_>>();
+    let mut strings = eligible.clone();
+    loop {
+        let classes = register_classes(function, &HashSet::new(), &strings, constants);
+        let string_regs = classes
+            .iter()
+            .enumerate()
+            .filter(|(_, class)| **class == RegClass::String)
+            .map(|(index, _)| index as u32)
+            .collect::<HashSet<_>>();
+        let mut next = HashSet::new();
+        for id in &eligible {
+            if stores_are_strings(function, *id, &string_regs)
+                || (assumed.contains(id) && stores_are_strings_or_none(function, *id, &string_regs))
+            {
+                next.insert(*id);
+            }
+        }
+        if next == strings {
+            return strings;
+        }
+        strings = next;
+    }
+}
+
+fn stores_are_strings(function: &Function, binding: u32, string_regs: &HashSet<u32>) -> bool {
+    let mut saw_store = false;
+    for block in &function.blocks {
+        for instruction in &block.instructions {
+            let source = match instruction {
+                Instruction::InitializeBinding { binding: id, value }
+                | Instruction::StoreBinding { binding: id, value }
+                    if id.0 == binding =>
+                {
+                    Some(value.0)
+                }
+                _ => None,
+            };
+            let Some(source) = source else {
+                continue;
+            };
+            saw_store = true;
+            if !string_regs.contains(&source) {
+                return false;
+            }
+        }
+    }
+    saw_store
+}
+
+fn stores_are_strings_or_none(
+    function: &Function,
+    binding: u32,
+    string_regs: &HashSet<u32>,
+) -> bool {
+    function.blocks.iter().all(|block| {
+        block
+            .instructions
+            .iter()
+            .all(|instruction| match instruction {
+                Instruction::InitializeBinding { binding: id, value }
+                | Instruction::StoreBinding { binding: id, value }
+                    if id.0 == binding =>
+                {
+                    string_regs.contains(&value.0)
+                }
+                _ => true,
+            })
+    })
 }
 
 fn stores_are_numbers(function: &Function, binding: u32, number_regs: &HashSet<u32>) -> bool {
@@ -1331,7 +1627,9 @@ fn apply_register_def(
     classes: &mut [RegClass],
     instruction: &Instruction,
     numeric_bindings: &HashSet<u32>,
+    string_bindings: &HashSet<u32>,
     constants: &HashMap<u32, f64>,
+    proven_strings: &HashMap<u32, String>,
 ) {
     match instruction {
         Instruction::LoadConstant { dst, value } => {
@@ -1409,10 +1707,30 @@ fn apply_register_def(
             };
             def_class(classes, *dst, class);
         }
+        Instruction::LoadBinding { dst, binding } if string_bindings.contains(&binding.0) => {
+            def_class(classes, *dst, RegClass::String);
+        }
         Instruction::LoadBinding { dst, binding }
             if numeric_bindings.contains(&binding.0) || constants.contains_key(&binding.0) =>
         {
             def_class(classes, *dst, RegClass::Number);
+        }
+        Instruction::GetProperty { dst, object, key }
+            if class_of(classes, *object) == RegClass::String
+                && proven_literal(proven_strings, key.0) == Some("length") =>
+        {
+            def_class(classes, *dst, RegClass::Number);
+        }
+        Instruction::CallMethod {
+            dst, object, key, ..
+        }
+        | Instruction::CallMethodWithArguments {
+            dst, object, key, ..
+        } if class_of(classes, *object) == RegClass::String => {
+            let class = proven_literal(proven_strings, key.0)
+                .and_then(string_method_result)
+                .unwrap_or(RegClass::Unknown);
+            def_class(classes, *dst, class);
         }
         Instruction::LoadBinding { dst, .. }
         | Instruction::GetProperty { dst, .. }
@@ -1556,6 +1874,105 @@ fn known_bool(plan: &EscapePlan, register: u32) -> bool {
     plan.bools.contains(&register)
 }
 
+fn known_string(plan: &EscapePlan, register: u32) -> bool {
+    plan.strings.contains(&register)
+}
+
+fn store_f64_or_number(plan: &EscapePlan, dst: u32, expr: &str) -> String {
+    if let Some(slot) = num_slot(plan, dst) {
+        format!("self.num_regs[{slot}] = {expr};")
+    } else {
+        format!(
+            "self.registers[{}] = w3cos_core::Value::Number({expr});",
+            val_index(plan, dst)
+        )
+    }
+}
+
+fn emit_proven_string_method(
+    plan: &EscapePlan,
+    reaching: &HashMap<u32, f64>,
+    last_uses: &HashSet<u32>,
+    dst: u32,
+    object: u32,
+    method: &str,
+    arguments: &[Register],
+) -> Option<String> {
+    if !known_string(plan, object) {
+        return None;
+    }
+    let recv = emit_boxed_use(plan, object, last_uses.contains(&object));
+    match method {
+        "charCodeAt" if arguments.len() <= 1 => {
+            let index = arguments
+                .first()
+                .map(|argument| emit_f64_or_to_number(plan, reaching, argument.0))
+                .unwrap_or_else(|| "0.0_f64".into());
+            Some(store_f64_or_number(
+                plan,
+                dst,
+                &format!("{recv}.aot_char_code_at({index})"),
+            ))
+        }
+        "charAt" if arguments.len() <= 1 => {
+            let index = arguments
+                .first()
+                .map(|argument| emit_f64_or_to_number(plan, reaching, argument.0))
+                .unwrap_or_else(|| "0.0_f64".into());
+            Some(format!(
+                "self.registers[{}] = {recv}.aot_char_at({index});",
+                val_index(plan, dst)
+            ))
+        }
+        "indexOf" if !arguments.is_empty() && arguments.len() <= 2 => {
+            let needle = emit_boxed_value(plan, arguments[0].0);
+            let start = arguments
+                .get(1)
+                .map(|argument| {
+                    format!(
+                        "Some({})",
+                        emit_f64_or_to_number(plan, reaching, argument.0)
+                    )
+                })
+                .unwrap_or_else(|| "None".into());
+            Some(store_f64_or_number(
+                plan,
+                dst,
+                &format!("{recv}.aot_index_of_from(&{needle}, {start})"),
+            ))
+        }
+        "slice" | "substring" if !arguments.is_empty() && arguments.len() <= 2 => {
+            let start = emit_f64_or_to_number(plan, reaching, arguments[0].0);
+            let helper = if method == "slice" {
+                "aot_slice"
+            } else {
+                "aot_substring"
+            };
+            let call = if let Some(end) = arguments.get(1) {
+                format!(
+                    "{recv}.{helper}({start}, Some({}))",
+                    emit_f64_or_to_number(plan, reaching, end.0)
+                )
+            } else {
+                format!("{recv}.{helper}({start}, None)")
+            };
+            Some(format!(
+                "self.registers[{}] = {call};",
+                val_index(plan, dst)
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn emit_f64_or_to_number(plan: &EscapePlan, reaching: &HashMap<u32, f64>, register: u32) -> String {
+    if known_number(plan, reaching, register) {
+        emit_f64_operand(plan, reaching, register)
+    } else {
+        format!("{}.to_number()", emit_boxed_value(plan, register))
+    }
+}
+
 fn emit_f64_operand(plan: &EscapePlan, reaching: &HashMap<u32, f64>, register: u32) -> String {
     if let Some(value) = reaching.get(&register) {
         format!("{value:?}_f64")
@@ -1629,6 +2046,14 @@ impl<'a> ValueUseEmitter<'a> {
             })
             .unwrap_or(false);
         emit_boxed_use(self.plan, register, take)
+    }
+}
+
+fn store_call_result(plan: &EscapePlan, dst: u32) -> String {
+    if let Some(slot) = num_slot(plan, dst) {
+        format!("self.num_regs[{slot}] = __w3cos_value.to_number();")
+    } else {
+        format!("self.registers[{}] = __w3cos_value;", val_index(plan, dst))
     }
 }
 
@@ -6631,13 +7056,21 @@ fn emit_instruction(
         Instruction::GetProperty { dst, object, key } => {
             if let Some(literal) = proven_strings.get(&key.0) {
                 let obj = emit_boxed_use(plan, object.0, last_uses.contains(&object.0));
-                if exception_target.is_some() {
+                if exception_target.is_none() && literal == "length" && known_string(plan, object.0)
+                {
+                    store_f64_or_number(plan, dst.0, &format!("{obj}.aot_length_number()"))
+                } else if exception_target.is_some() {
                     emit_completion_match(
                         &format!("{obj}.get_property_completion({literal:?})"),
-                        &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
+                        &store_call_result(plan, dst.0),
                         exception_target,
                         mode,
                         plan,
+                    )
+                } else if num_slot(plan, dst.0).is_some() {
+                    format!(
+                        "self.num_regs[{}] = {obj}.get_property({literal:?}).to_number();",
+                        num_index(plan, dst.0)
                     )
                 } else {
                     format!(
@@ -6933,9 +7366,18 @@ fn emit_instruction(
         } if direct_call_target(function, instruction).is_some() => {
             let target = direct_call_target(function, instruction).expect("checked");
             // `name#arity`: the target also has a Number-parameter entry.
-            let (target, number_arity) = match target.split_once('#') {
-                Some((name, arity)) => (name.to_string(), arity.parse::<usize>().ok()),
-                None => (target, None),
+            // `name#s:i,j`: the target also has a String-parameter entry for
+            // those argument indexes.
+            let (target, number_arity, string_params) = match target.split_once('#') {
+                Some((name, spec)) if spec.starts_with("s:") => {
+                    let indexes = spec[2..]
+                        .split(',')
+                        .filter_map(|part| part.parse::<usize>().ok())
+                        .collect::<Vec<_>>();
+                    (name.to_string(), None, indexes)
+                }
+                Some((name, arity)) => (name.to_string(), arity.parse::<usize>().ok(), Vec::new()),
+                None => (target, None, Vec::new()),
             };
             let entry = if number_arity == Some(arguments.len())
                 && arguments
@@ -6953,14 +7395,45 @@ fn emit_instruction(
             // function Value. `this`, the argument slice (arity and the
             // `arguments` object are built by the callee factory exactly as
             // for a dynamic call) and the exception completion are unchanged.
-            let mut reads = vec![this_value.0];
-            reads.extend(arguments.iter().map(|argument| argument.0));
-            let mut uses = ValueUseEmitter::new(plan, last_uses, reads);
-            let call = format!(
-                "{target}_{entry}({}, &[{}])",
-                uses.emit(this_value.0),
-                emit_arguments_from(&mut uses, arguments)
-            );
+            let call = if entry == "call_result"
+                && !string_params.is_empty()
+                && string_params.iter().all(|index| *index < arguments.len())
+            {
+                // Every specialized index must be present. A missing argument
+                // is `undefined`, and the String entry would treat that
+                // parameter as a proven string.
+                let checks = string_params
+                    .iter()
+                    .map(|index| format!("__w3cos_sarg_{index}.as_js_string().is_some()"))
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                let binds = arguments
+                    .iter()
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        format!(
+                            "let __w3cos_sarg_{index} = {};",
+                            emit_boxed_value(plan, argument.0)
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let packed = (0..arguments.len())
+                    .map(|index| format!("__w3cos_sarg_{index}.clone()"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let this_expr = emit_boxed_value(plan, this_value.0);
+                format!(
+                    "{{ {binds} if {checks} {{ {target}_call_str({this_expr}, &[{packed}]) }} else {{ {target}_call_result({this_expr}, &[{packed}]) }} }}"
+                )
+            } else {
+                let mut reads = vec![this_value.0];
+                reads.extend(arguments.iter().map(|argument| argument.0));
+                let mut uses = ValueUseEmitter::new(plan, last_uses, reads);
+                let this_expr = uses.emit(this_value.0);
+                let args_expr = emit_arguments_from(&mut uses, arguments);
+                format!("{target}_{entry}({this_expr}, &[{args_expr}])")
+            };
             // The callee hands a JS throw back as `Err`. Outside a try region
             // of a synchronous frame, a host exception unwinding out of the
             // callee leaves this frame exactly like one raised by this frame's
@@ -7031,6 +7504,20 @@ fn emit_instruction(
             arguments,
         } => {
             if let Some(literal) = proven_strings.get(&key.0) {
+                if exception_target.is_none()
+                    && matches!(mode, EmissionMode::Sync)
+                    && let Some(code) = emit_proven_string_method(
+                        plan,
+                        reaching_nums,
+                        last_uses,
+                        dst.0,
+                        object.0,
+                        literal,
+                        arguments,
+                    )
+                {
+                    return Ok(code);
+                }
                 let mut reads = vec![object.0];
                 reads.extend(arguments.iter().map(|argument| argument.0));
                 let mut uses = ValueUseEmitter::new(plan, last_uses, reads);
@@ -7040,12 +7527,26 @@ fn emit_instruction(
                     emit_arguments_from(&mut uses, arguments)
                 );
                 if exception_target.is_none() && matches!(mode, EmissionMode::Sync) {
-                    return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
+                    return Ok(if num_slot(plan, dst.0).is_some() {
+                        format!(
+                            "self.num_regs[{}] = {expr}.to_number();",
+                            num_index(plan, dst.0)
+                        )
+                    } else {
+                        format!("self.registers[{}] = {expr};", register(*dst))
+                    });
                 }
                 if exception_target.is_none()
                     && matches!(mode, EmissionMode::Generator | EmissionMode::AsyncGenerator)
                 {
-                    return Ok(format!("self.registers[{}] = {expr};", register(*dst)));
+                    return Ok(if num_slot(plan, dst.0).is_some() {
+                        format!(
+                            "self.num_regs[{}] = {expr}.to_number();",
+                            num_index(plan, dst.0)
+                        )
+                    } else {
+                        format!("self.registers[{}] = {expr};", register(*dst))
+                    });
                 }
                 // Same completion as catching call_method_slice, without a
                 // per-site closure and its catch_unwind glue.
@@ -7053,7 +7554,7 @@ fn emit_instruction(
                     expr.replacen(".call_method_slice(", ".call_method_slice_completion(", 1);
                 emit_completion_match(
                     &completion,
-                    &format!("self.registers[{}] = __w3cos_value;", register(*dst)),
+                    &store_call_result(plan, dst.0),
                     exception_target,
                     mode,
                     plan,

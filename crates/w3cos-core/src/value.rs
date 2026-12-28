@@ -453,6 +453,92 @@ impl Value {
         }
     }
 
+    /// UTF-16 length of a primitive string, otherwise `ToNumber(Get(length))`.
+    #[inline]
+    pub fn aot_length_number(&self) -> f64 {
+        if let Some(string) = self.as_js_string() {
+            utf16_len(&string) as f64
+        } else {
+            self.get_property("length").to_number()
+        }
+    }
+
+    /// `charCodeAt` with an unboxed index. Non-strings keep the generic method.
+    #[inline]
+    pub fn aot_char_code_at(&self, index: f64) -> f64 {
+        if let Some(string) = self.as_js_string() {
+            string_char_code_at_f64(&string, index)
+        } else {
+            self.call_method_slice("charCodeAt", &[Value::Number(index)])
+                .to_number()
+        }
+    }
+
+    /// `charAt` with an unboxed index. Non-strings keep the generic method.
+    #[inline]
+    pub fn aot_char_at(&self, index: f64) -> Value {
+        if let Some(string) = self.as_js_string() {
+            string_char_at(&string, Some(&Value::Number(index)))
+        } else {
+            self.call_method_slice("charAt", &[Value::Number(index)])
+        }
+    }
+
+    /// `indexOf` with an unboxed start index. Non-strings keep the generic method.
+    #[inline]
+    pub fn aot_index_of(&self, needle: &Value, start: f64) -> f64 {
+        if let Some(string) = self.as_js_string() {
+            string_index_of_from(&string, needle, start).to_number()
+        } else {
+            self.call_method_slice("indexOf", &[needle.clone(), Value::Number(start)])
+                .to_number()
+        }
+    }
+
+    /// Same as [`Self::aot_index_of`], preserving a missing start argument.
+    #[inline]
+    pub fn aot_index_of_from(&self, needle: &Value, start: Option<f64>) -> f64 {
+        match start {
+            Some(start) => self.aot_index_of(needle, start),
+            None if self.as_js_string().is_some() => self.aot_index_of(needle, 0.0),
+            None => self
+                .call_method_slice("indexOf", std::slice::from_ref(needle))
+                .to_number(),
+        }
+    }
+
+    /// `slice` with unboxed indices. Non-strings keep the generic method.
+    #[inline]
+    pub fn aot_slice(&self, start: f64, end: Option<f64>) -> Value {
+        if let Some(string) = self.as_js_string() {
+            let mut args = vec![Value::Number(start)];
+            if let Some(end) = end {
+                args.push(Value::Number(end));
+            }
+            string_slice(&string, &args)
+        } else if let Some(end) = end {
+            self.call_method_slice("slice", &[Value::Number(start), Value::Number(end)])
+        } else {
+            self.call_method_slice("slice", &[Value::Number(start)])
+        }
+    }
+
+    /// `substring` with unboxed indices. Non-strings keep the generic method.
+    #[inline]
+    pub fn aot_substring(&self, start: f64, end: Option<f64>) -> Value {
+        if let Some(string) = self.as_js_string() {
+            let mut args = vec![Value::Number(start)];
+            if let Some(end) = end {
+                args.push(Value::Number(end));
+            }
+            string_substring(&string, &args)
+        } else if let Some(end) = end {
+            self.call_method_slice("substring", &[Value::Number(start), Value::Number(end)])
+        } else {
+            self.call_method_slice("substring", &[Value::Number(start)])
+        }
+    }
+
     /// Pack page-interned strings into [`Immediate`]; [`JsString::heap`]
     /// thin `Rc<String>` stay on the `String` arm.
     #[inline]
@@ -4089,30 +4175,33 @@ impl Value {
 /// `String.prototype.charCodeAt` with an ASCII-prefix fast path.
 #[inline]
 fn string_char_code_at(string: &crate::JsString, index: Option<&Value>) -> Value {
-    let index = index.map(Value::to_number).unwrap_or(0.0);
+    Value::Number(string_char_code_at_f64(
+        string,
+        index.map(Value::to_number).unwrap_or(0.0),
+    ))
+}
+
+#[inline]
+fn string_char_code_at_f64(string: &crate::JsString, index: f64) -> f64 {
     if !index.is_finite() || index < 0.0 {
-        return Value::Number(f64::NAN);
+        return f64::NAN;
     }
     let index = index as usize;
     let value = string.as_str();
     let bytes = value.as_bytes();
     if index < bytes.len() && index < UTF16_CURSOR_MIN_LEN && bytes[..=index].is_ascii() {
-        return Value::Number(f64::from(bytes[index]));
+        return f64::from(bytes[index]);
     }
     if value.len() >= UTF16_CURSOR_MIN_LEN {
-        return Value::Number(
-            utf16_unit_at(string, index)
-                .map(f64::from)
-                .unwrap_or(f64::NAN),
-        );
-    }
-    Value::Number(
-        value
-            .encode_utf16()
-            .nth(index)
+        return utf16_unit_at(string, index)
             .map(f64::from)
-            .unwrap_or(f64::NAN),
-    )
+            .unwrap_or(f64::NAN);
+    }
+    value
+        .encode_utf16()
+        .nth(index)
+        .map(f64::from)
+        .unwrap_or(f64::NAN)
 }
 
 /// `String.prototype.charAt`. ASCII one-byte results reuse the intern table's
@@ -4198,9 +4287,17 @@ fn string_substring(string: &crate::JsString, args: &[Value]) -> Value {
 }
 
 fn string_index_of(string: &crate::JsString, args: &[Value]) -> Value {
+    string_index_of_from(
+        string,
+        &args.first().cloned().unwrap_or_default(),
+        args.get(1).map(Value::to_number).unwrap_or(0.0),
+    )
+}
+
+fn string_index_of_from(string: &crate::JsString, needle: &Value, start: f64) -> Value {
     let value = string.as_str();
-    let needle = args.first().cloned().unwrap_or_default().to_js_string();
-    let start = args.get(1).map(Value::to_number).unwrap_or(0.0).max(0.0) as usize;
+    let needle = needle.to_js_string();
+    let start = start.max(0.0) as usize;
     let ascii = is_ascii_js_string(string);
     let start_byte = if ascii {
         start.min(value.len())
