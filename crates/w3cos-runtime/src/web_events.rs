@@ -521,6 +521,8 @@ fn try_fast_subclass_construct(class_value: &Value, args: &[Value], kind: usize)
     if let Some(init) = init {
         overlay_plain_init(&value, init, &members)?;
     }
+    // aot-port (#319): page/offset/layer/x/y default to clientX/clientY.
+    derive_mouse_coords_from_client(&value, init.unwrap_or(&Value::Undefined));
     Some(value)
 }
 

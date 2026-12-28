@@ -5093,6 +5093,8 @@ fn tree_method_slot(key: &str) -> Option<u8> {
         "removeChild" => Some(1),
         "insertBefore" => Some(2),
         "replaceChild" => Some(3),
+        "matches" => Some(4),
+        "webkitMatchesSelector" => Some(5),
         _ => None,
     }
 }

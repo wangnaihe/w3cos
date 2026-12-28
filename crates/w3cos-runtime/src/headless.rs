@@ -2114,11 +2114,10 @@ fn reuse_retained_paint(
         // Clean-layout scroll frames reuse the retained artifact and cached
         // scroller hosts. Flatten only when a Skia quiet-frame path still
         // needs the live tree.
-        #[cfg(feature = "skia")]
+        // aot-port publishes canvas pixels here, which needs the flat tree on
+        // every renderer, so keep aot-port's unconditional flatten.
         let flat = layout::pre_flatten(root);
         crate::jsdom::publish_canvas_surfaces(&flat);
-        #[cfg(not(feature = "skia"))]
-        let _ = root;
         // `W3COS_PAINT_QUIET_FRAME`: nothing was invalidated since the kept
         // recordings were made, so the paint diff is taken against the same
         // artifact (only volatile clients repaint) and the damage path can
