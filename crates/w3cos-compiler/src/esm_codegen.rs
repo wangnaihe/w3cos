@@ -4627,6 +4627,97 @@ export function main() { return scan("a1/"); }
     }
 
     #[test]
+    fn string_entry_requires_every_specialized_argument() {
+        let root = fixture_root("w3cos_esm_codegen_string_entry_missing_args");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function pair(left, right) {
+  return typeof left.length + "," + typeof right.length + "," + left.length + "," + right.length;
+}
+function callNone() { return pair(); }
+function callLater(left) { return pair(left); }
+function callBoth(left, right) { return pair(left, right); }
+export function results() {
+  return callNone() + "|" + callLater("ab") + "|" + callBoth("ab", "cde") + "|" + callBoth(1, "cde");
+}
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+
+        let w3ir =
+            crate::w3ir_lowering::lower_module(source, "app:///string-entry-missing.js").unwrap();
+        let mut cells = HashMap::new();
+        let mut exports = HashMap::new();
+        for export in &w3ir.exports {
+            let cell = w3cos_vm::binding_cell(w3cos_core::Value::Undefined);
+            cells.insert(export.local, cell.clone());
+            exports.insert(export.exported.clone(), cell);
+        }
+        w3cos_vm::Vm::new(w3ir, w3cos_vm::Limits::default())
+            .unwrap()
+            .run_with_cells(cells)
+            .unwrap();
+        let vm_result = exports["results"]
+            .read_value()
+            .call(w3cos_core::Value::Undefined, Vec::new())
+            .to_js_string();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(
+            !code.contains("if  {"),
+            "missing specialized arguments must not emit an empty String-entry check: {code}"
+        );
+        assert!(
+            code.contains("m0_pair_call_str("),
+            "complete string calls should still have a String-parameter entry: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let core_path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/w3cos-core");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"w3cos_string_entry_missing_args\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nw3cos-core = {{ path = {core_path:?} }}\n\n[workspace]\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/main.rs"),
+            format!(
+                "#![allow(warnings)]\n{code}\nfn main() {{\n    run_entry();\n    println!(\"{{}}\", m0::m0_results(Vec::new()).to_js_string());\n}}\n"
+            ),
+        )
+        .unwrap();
+        let output = std::process::Command::new("cargo")
+            .args(["run", "--quiet", "--offline"])
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+        assert!(
+            output.status.success(),
+            "missing string-parameter calls should compile and run.\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let aot_result = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        assert_eq!(
+            aot_result, vm_result,
+            "missing specialized arguments must match the generic path, including typeof length"
+        );
+        assert_eq!(
+            aot_result,
+            "undefined,undefined,undefined,undefined|number,undefined,2,undefined|number,number,2,3|undefined,number,undefined,3",
+            "missing parameters must keep generic .length typeof"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn generated_top_level_class_runs_w3ir_fields_and_static_blocks_in_order() {
         let root = fixture_root("w3cos_esm_codegen_top_level_class_initializers");
         std::fs::create_dir_all(root.join("src")).unwrap();

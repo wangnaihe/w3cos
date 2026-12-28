@@ -7395,10 +7395,15 @@ fn emit_instruction(
             // function Value. `this`, the argument slice (arity and the
             // `arguments` object are built by the callee factory exactly as
             // for a dynamic call) and the exception completion are unchanged.
-            let call = if entry == "call_result" && !string_params.is_empty() {
+            let call = if entry == "call_result"
+                && !string_params.is_empty()
+                && string_params.iter().all(|index| *index < arguments.len())
+            {
+                // Every specialized index must be present. A missing argument
+                // is `undefined`, and the String entry would treat that
+                // parameter as a proven string.
                 let checks = string_params
                     .iter()
-                    .filter(|index| **index < arguments.len())
                     .map(|index| format!("__w3cos_sarg_{index}.as_js_string().is_some()"))
                     .collect::<Vec<_>>()
                     .join(" && ");
