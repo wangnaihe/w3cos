@@ -2554,7 +2554,7 @@ fn emit_w3ir_sync_symbol(
         let number_entry = (std::env::var_os("W3COS_NO_DIRECT_CALLS").is_none()
             && crate::w3ir_aot::number_specializable(function))
         .then(|| {
-            crate::w3ir_aot::with_direct_call_targets(targets, || {
+            crate::w3ir_aot::with_direct_call_targets(targets.clone(), || {
                 crate::w3ir_aot::with_number_params(function, || {
                     crate::w3ir_aot::generate_sync_function_from_module(
                         w3ir_module,
@@ -2571,6 +2571,31 @@ fn emit_w3ir_sync_symbol(
             Some(code) => (format!("{state_machine}\n{code}"), number_factory),
             None => (state_machine, factory.clone()),
         };
+        let string_params = crate::w3ir_aot::string_specializable_params(function);
+        let string_factory = format!("{factory}__str");
+        let string_entry = (std::env::var_os("W3COS_NO_DIRECT_CALLS").is_none()
+            && !string_params.is_empty())
+        .then(|| {
+            let assumed = string_params
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>();
+            crate::w3ir_aot::with_direct_call_targets(targets.clone(), || {
+                crate::w3ir_aot::with_string_params(function, &assumed, || {
+                    crate::w3ir_aot::generate_sync_function_from_module(
+                        w3ir_module,
+                        function,
+                        &string_factory,
+                    )
+                })
+            })
+            .ok()
+        })
+        .flatten();
+        let (state_machine, string_target) = match string_entry {
+            Some(code) => (format!("{state_machine}\n{code}"), string_factory),
+            None => (state_machine, factory.clone()),
+        };
         let captures = generator_capture_map(
             bundle,
             module,
@@ -2581,9 +2606,9 @@ fn emit_w3ir_sync_symbol(
             namespace_names,
         )
         .ok_or_else(|| "live captures cannot be represented by the native W3IR ABI".to_string())?;
-        Ok::<_, String>((state_machine, captures, number_target))
+        Ok::<_, String>((state_machine, captures, number_target, string_target))
     })();
-    let (state_machine, captures, number_target) = match emitted {
+    let (state_machine, captures, number_target, string_target) = match emitted {
         Ok(emitted) => emitted,
         Err(error) => return Some(Err(error)),
     };
@@ -2597,8 +2622,8 @@ fn emit_w3ir_sync_symbol(
     );
     output.push_str(&cap_helper);
     output.push_str(&format!(
-        "\n    /// synchronous function {} compiled from W3IR\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call_slice(w3cos_core::Value::Undefined, &__args) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call_slice(__this, &__args) }}\n    /// Known-target entry for direct calls from this module (no Value dispatch).\n    #[allow(dead_code)]\n    fn {}_call_slice(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> w3cos_core::Value {{ {factory}(__this, __args, {cap_ref}) }}\n    #[allow(dead_code)]\n    fn {}_call_result(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {factory}__result(__this, __args, {cap_ref}) }}\n    /// Known-target entry for call sites passing exactly the declared number of Number arguments.\n    #[allow(dead_code)]\n    fn {}_call_num(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {number_target}__result(__this, __args, {cap_ref}) }}\n",
-        symbol.original_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name,
+        "\n    /// synchronous function {} compiled from W3IR\n    pub fn {}(__args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call_slice(w3cos_core::Value::Undefined, &__args) }}\n    fn {}_call(__this: w3cos_core::Value, __args: Vec<w3cos_core::Value>) -> w3cos_core::Value {{ {}_call_slice(__this, &__args) }}\n    /// Known-target entry for direct calls from this module (no Value dispatch).\n    #[allow(dead_code)]\n    fn {}_call_slice(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> w3cos_core::Value {{ {factory}(__this, __args, {cap_ref}) }}\n    #[allow(dead_code)]\n    fn {}_call_result(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {factory}__result(__this, __args, {cap_ref}) }}\n    /// Known-target entry for call sites passing exactly the declared number of Number arguments.\n    #[allow(dead_code)]\n    fn {}_call_num(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {number_target}__result(__this, __args, {cap_ref}) }}\n    /// Known-target entry for call sites whose selected arguments are Strings.\n    #[allow(dead_code)]\n    fn {}_call_str(__this: w3cos_core::Value, __args: &[w3cos_core::Value]) -> Result<w3cos_core::Value, w3cos_core::Value> {{ {string_target}__result(__this, __args, {cap_ref}) }}\n",
+        symbol.original_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name, symbol.bundled_name,
     ));
     let value_body = named_function_value(items, &symbol.original_name, value_body);
     output.push_str(&format!(
@@ -2704,9 +2729,30 @@ fn direct_call_targets(
                 continue;
             }
             // `#arity` marks a Number-parameter entry (`_call_num`).
+            // `#s:i,j` marks a String-parameter entry (`_call_str`).
+            // String-scan functions win over the Number entry: a never-stored
+            // string parameter otherwise looks number-specializable.
             let target = match select_w3ir_function(w3ir_module, &binding.name, false, false) {
-                Some(function) if crate::w3ir_aot::number_specializable(function) => {
-                    format!("{bundled}#{}", function.parameters.len())
+                Some(function) => {
+                    let params = crate::w3ir_aot::string_specializable_params(function);
+                    if !params.is_empty() {
+                        let indexes = params
+                            .iter()
+                            .filter_map(|id| {
+                                function
+                                    .parameters
+                                    .iter()
+                                    .position(|binding| binding.0 == *id)
+                            })
+                            .map(|index| index.to_string())
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        format!("{bundled}#s:{indexes}")
+                    } else if crate::w3ir_aot::number_specializable(function) {
+                        format!("{bundled}#{}", function.parameters.len())
+                    } else {
+                        bundled.to_string()
+                    }
                 }
                 _ => bundled.to_string(),
             };
@@ -4458,6 +4504,126 @@ export function result() {
         assert!(code.contains("call_completion_slice("));
         assert!(code.contains("fn m0_add_call_slice(__this: w3cos_core::Value"));
         std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn string_scan_functions_use_unboxed_length_and_string_entries() {
+        let root = fixture_root("w3cos_esm_codegen_string_scan");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function scan(text) {
+  var n = 0;
+  for (var i = 0; i < text.length; i++) n = n + text.charCodeAt(i);
+  return n;
+}
+function run(value) { return scan(value); }
+export function main() { return run("abc") + scan(1); }
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(
+            code.contains("m0_scan_call_str("),
+            "known-target string scan should use the String-parameter entry: {code}"
+        );
+        assert!(
+            code.contains("__str__result("),
+            "string-parameter factory missing: {code}"
+        );
+        assert!(
+            code.contains("aot_char_code_at")
+                || (code.contains("charCodeAt") && code.contains(".to_number()")),
+            "proven string charCodeAt should unbox into a number register"
+        );
+        assert!(
+            code.contains("num_bindings"),
+            "string scan induction locals should live in num_bindings: {code}"
+        );
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn nested_closure_does_not_block_numeric_scan_locals() {
+        let root = fixture_root("w3cos_esm_codegen_nested_numeric_scan");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function scan(text) {
+  var i = 0;
+  function flush() { return text.length; }
+  while (i < text.length) i = i + 1;
+  return flush() + i;
+}
+export function main() { return scan("abc"); }
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(
+            code.contains("__str__result("),
+            "nested scanner should still get a string entry"
+        );
+        assert!(
+            code.contains("num_bindings"),
+            "nested scanner induction local should unbox: {code}"
+        );
+    }
+
+    #[test]
+    fn highlight_like_scan_unboxes_induction_locals() {
+        let root = fixture_root("w3cos_esm_codegen_highlight_like_scan");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let source = r#"
+function scan(text) {
+  var i = 0;
+  var plain = "";
+  function flush() { if (plain.length) plain = ""; }
+  while (i < text.length) {
+    var ch = text.charAt(i);
+    var code = text.charCodeAt(i);
+    if (ch === "/") {
+      var end = text.indexOf("/", i + 1);
+      if (end < 0) end = text.length - 1;
+      i = end + 1;
+      continue;
+    }
+    if (code >= 48 && code <= 57) {
+      var j = i;
+      while (j < text.length && text.charCodeAt(j) >= 48 && text.charCodeAt(j) <= 57) j++;
+      i = j;
+      continue;
+    }
+    plain = plain + ch;
+    i++;
+  }
+  flush();
+  return i;
+}
+export function main() { return scan("a1/"); }
+"#;
+        std::fs::write(root.join("src/app.js"), source).unwrap();
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.js"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.js"));
+        let code = try_generate_with_bodies(&bundle).unwrap();
+        assert!(code.contains("__str__result("));
+        assert!(
+            code.contains("num_bindings"),
+            "highlight-like scan should unbox induction locals: {code}"
+        );
+        assert!(
+            code.contains("aot_char_code_at"),
+            "highlight-like scan should call charCodeAt with an unboxed index"
+        );
     }
 
     #[test]
