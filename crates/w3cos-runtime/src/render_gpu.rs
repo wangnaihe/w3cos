@@ -1675,12 +1675,13 @@ fn draw_text_in_rect(
     }
     let line_h = style.font_size * style.line_height;
     let registry = crate::font_face::FontRegistry::global();
-    let layout = crate::text_layout::retained_text_paint_layout_with_first_line(
+    let layout = crate::text_layout::retained_text_paint_layout_with_first_line_in(
         text,
         continuation_content.width,
         first_line_content.width,
         style.font_size,
         style.white_space(),
+        crate::line_break::BreakMode::of(style),
         registry.cascade_cache_key(style, text) ^ 0x4750_5554_4558_5401,
         |character| registry.style_char_advance(style, character, style.font_size, font),
         |line| registry.measure_style_ink_bounds(style, line, style.font_size, font),
