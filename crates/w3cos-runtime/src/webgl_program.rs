@@ -33,6 +33,21 @@ const TRANSFORM_FEEDBACK_BUFFER_MODE: u32 = 0x8C7F;
 const TRANSFORM_FEEDBACK_VARYINGS: u32 = 0x8C83;
 const ACTIVE_UNIFORM_BLOCKS: u32 = 0x8A36;
 const INTERLEAVED_ATTRIBS: u32 = 0x8C8C;
+const INVALID_INDEX: u32 = 0xFFFFFFFF;
+const UNIFORM_TYPE: u32 = 0x8A37;
+const UNIFORM_SIZE: u32 = 0x8A38;
+const UNIFORM_BLOCK_INDEX: u32 = 0x8A3A;
+const UNIFORM_OFFSET: u32 = 0x8A3B;
+const UNIFORM_ARRAY_STRIDE: u32 = 0x8A3C;
+const UNIFORM_MATRIX_STRIDE: u32 = 0x8A3D;
+const UNIFORM_IS_ROW_MAJOR: u32 = 0x8A3E;
+const UNIFORM_BLOCK_BINDING: u32 = 0x8A3F;
+const UNIFORM_BLOCK_DATA_SIZE: u32 = 0x8A40;
+const UNIFORM_BLOCK_ACTIVE_UNIFORMS: u32 = 0x8A42;
+const UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES: u32 = 0x8A43;
+const UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER: u32 = 0x8A44;
+const UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER: u32 = 0x8A46;
+const MAX_UNIFORM_BUFFER_BINDINGS: u32 = 24;
 
 /// `MAX_VERTEX_ATTRIBS` reported for the native renderer.
 pub const MAX_VERTEX_ATTRIBS: u32 = 16;
@@ -125,6 +140,45 @@ fn reported_name(variable: &Variable, is_uniform: bool) -> String {
 
 /// Resolves `name`, `name[0]`, `name[i]` and struct-member names against a
 /// linked uniform list.
+struct ActiveUniform {
+    variable: Variable,
+    block_index: i32,
+    offset: u32,
+    array_stride: u32,
+    matrix_stride: u32,
+}
+
+fn flatten_uniforms(linked: &LinkedProgram) -> Vec<ActiveUniform> {
+    let mut out: Vec<ActiveUniform> = linked
+        .uniforms
+        .iter()
+        .map(|variable| ActiveUniform {
+            variable: variable.clone(),
+            block_index: -1,
+            offset: 0,
+            array_stride: 0,
+            matrix_stride: 0,
+        })
+        .collect();
+    for (block_index, block) in linked.uniform_blocks.iter().enumerate() {
+        for member in &block.members {
+            out.push(ActiveUniform {
+                variable: Variable {
+                    name: member.name.clone(),
+                    glsl_type: member.glsl_type.clone(),
+                    gl_type: member.gl_type,
+                    size: member.size,
+                },
+                block_index: block_index as i32,
+                offset: member.offset,
+                array_stride: member.array_stride,
+                matrix_stride: member.matrix_stride,
+            });
+        }
+    }
+    out
+}
+
 fn find_uniform<'a>(uniforms: &'a [Variable], query: &str) -> Option<&'a Variable> {
     let (base, index) = match query
         .strip_suffix(']')
@@ -373,6 +427,8 @@ pub fn install(
                     })
                     .collect(),
                 uniforms: linked.uniforms.clone(),
+                uniform_blocks: linked.uniform_blocks.clone(),
+                block_bindings: vec![0; linked.uniform_blocks.len()],
             };
             table.gpu.borrow_mut().insert(program_id, info);
         } else {
@@ -412,13 +468,21 @@ pub fn install(
                 ACTIVE_ATTRIBUTES => {
                     Value::Number(linked.map_or(0, |linked| linked.attributes.len()) as f64)
                 }
-                ACTIVE_UNIFORMS => {
-                    Value::Number(linked.map_or(0, |linked| linked.uniforms.len()) as f64)
-                }
+                ACTIVE_UNIFORMS => Value::Number(linked.map_or(0, |linked| {
+                    linked.uniforms.len()
+                        + linked
+                            .uniform_blocks
+                            .iter()
+                            .map(|block| block.members.len())
+                            .sum::<usize>()
+                }) as f64),
                 TRANSFORM_FEEDBACK_BUFFER_MODE if webgl2 => {
                     Value::Number(INTERLEAVED_ATTRIBS as f64)
                 }
-                TRANSFORM_FEEDBACK_VARYINGS | ACTIVE_UNIFORM_BLOCKS if webgl2 => Value::Number(0.0),
+                TRANSFORM_FEEDBACK_VARYINGS if webgl2 => Value::Number(0.0),
+                ACTIVE_UNIFORM_BLOCKS if webgl2 => {
+                    Value::Number(linked.map_or(0, |linked| linked.uniform_blocks.len()) as f64)
+                }
                 _ => {
                     table.record(INVALID_ENUM);
                     Value::Null
@@ -507,7 +571,9 @@ pub fn install(
             let linked = program.linked.as_ref().filter(|linked| linked.success);
             let variable = linked.and_then(|linked| {
                 if is_uniform {
-                    linked.uniforms.get(index).cloned()
+                    flatten_uniforms(linked)
+                        .get(index)
+                        .map(|active| active.variable.clone())
                 } else {
                     linked
                         .attributes
@@ -526,6 +592,206 @@ pub fn install(
                     Value::Null
                 }
             }
+        });
+    }
+    if webgl2 {
+        method(context, "getUniformBlockIndex", &table, |table, args| {
+            let name = arg_string(args, 1);
+            let Some(linked) = id_of(args.first())
+                .and_then(|id| table.programs.get(&id))
+                .and_then(|program| program.linked.as_ref())
+                .filter(|linked| linked.success)
+            else {
+                table.record(INVALID_OPERATION);
+                return Value::Number(INVALID_INDEX as f64);
+            };
+            Value::Number(
+                linked
+                    .uniform_blocks
+                    .iter()
+                    .position(|block| block.name == name)
+                    .map_or(INVALID_INDEX as f64, |index| index as f64),
+            )
+        });
+        method(
+            context,
+            "getActiveUniformBlockName",
+            &table,
+            |table, args| {
+                let index = arg_u32(args, 1) as usize;
+                let Some(linked) = id_of(args.first())
+                    .and_then(|id| table.programs.get(&id))
+                    .and_then(|program| program.linked.as_ref())
+                    .filter(|linked| linked.success)
+                else {
+                    table.record(INVALID_OPERATION);
+                    return Value::Null;
+                };
+                match linked.uniform_blocks.get(index) {
+                    Some(block) => Value::string(&block.name),
+                    None => {
+                        table.record(INVALID_VALUE);
+                        Value::Null
+                    }
+                }
+            },
+        );
+        method(
+            context,
+            "getActiveUniformBlockParameter",
+            &table,
+            |table, args| {
+                let index = arg_u32(args, 1) as usize;
+                let pname = arg_u32(args, 2);
+                let Some(program_id) = id_of(args.first()) else {
+                    table.record(INVALID_OPERATION);
+                    return Value::Null;
+                };
+                let Some(linked) = table
+                    .programs
+                    .get(&program_id)
+                    .and_then(|program| program.linked.as_ref())
+                    .filter(|linked| linked.success)
+                else {
+                    table.record(INVALID_OPERATION);
+                    return Value::Null;
+                };
+                let Some(block) = linked.uniform_blocks.get(index) else {
+                    table.record(INVALID_VALUE);
+                    return Value::Null;
+                };
+                let binding = table
+                    .gpu
+                    .borrow()
+                    .get(&program_id)
+                    .and_then(|gpu| gpu.block_bindings.get(index).copied())
+                    .unwrap_or(0);
+                match pname {
+                    UNIFORM_BLOCK_BINDING => Value::Number(binding as f64),
+                    UNIFORM_BLOCK_DATA_SIZE => Value::Number(block.data_size as f64),
+                    UNIFORM_BLOCK_ACTIVE_UNIFORMS => Value::Number(block.members.len() as f64),
+                    UNIFORM_BLOCK_ACTIVE_UNIFORM_INDICES => {
+                        let base = linked.uniforms.len() as u32
+                            + linked.uniform_blocks[..index]
+                                .iter()
+                                .map(|block| block.members.len() as u32)
+                                .sum::<u32>();
+                        Value::array(
+                            (0..block.members.len() as u32)
+                                .map(|slot| Value::Number((base + slot) as f64))
+                                .collect(),
+                        )
+                    }
+                    UNIFORM_BLOCK_REFERENCED_BY_VERTEX_SHADER => Value::Bool(block.vertex),
+                    UNIFORM_BLOCK_REFERENCED_BY_FRAGMENT_SHADER => Value::Bool(block.fragment),
+                    _ => {
+                        table.record(INVALID_ENUM);
+                        Value::Null
+                    }
+                }
+            },
+        );
+        method(context, "uniformBlockBinding", &table, |table, args| {
+            let Some(program_id) = id_of(args.first()) else {
+                table.record(INVALID_OPERATION);
+                return Value::Undefined;
+            };
+            let index = arg_u32(args, 1) as usize;
+            let binding = arg_u32(args, 2);
+            let Some(linked) = table
+                .programs
+                .get(&program_id)
+                .and_then(|program| program.linked.as_ref())
+                .filter(|linked| linked.success)
+            else {
+                table.record(INVALID_OPERATION);
+                return Value::Undefined;
+            };
+            if index >= linked.uniform_blocks.len() {
+                table.record(INVALID_VALUE);
+                return Value::Undefined;
+            }
+            if binding >= MAX_UNIFORM_BUFFER_BINDINGS {
+                table.record(INVALID_VALUE);
+                return Value::Undefined;
+            }
+            if let Some(gpu) = table.gpu.borrow_mut().get_mut(&program_id)
+                && let Some(slot) = gpu.block_bindings.get_mut(index)
+            {
+                *slot = binding;
+            }
+            Value::Undefined
+        });
+        method(context, "getUniformIndices", &table, |table, args| {
+            let Some(linked) = id_of(args.first())
+                .and_then(|id| table.programs.get(&id))
+                .and_then(|program| program.linked.as_ref())
+                .filter(|linked| linked.success)
+            else {
+                table.record(INVALID_OPERATION);
+                return Value::Null;
+            };
+            let names = args.get(1).cloned().unwrap_or(Value::Null);
+            let length = names.get_property("length").to_number();
+            if !names.is_object() || !length.is_finite() {
+                table.record(INVALID_VALUE);
+                return Value::Null;
+            }
+            let active = flatten_uniforms(linked);
+            let mut indices = Vec::new();
+            for slot in 0..length as usize {
+                let name = names.get_property(&slot.to_string()).to_js_string();
+                let index = active
+                    .iter()
+                    .position(|uniform| {
+                        uniform.variable.name == name
+                            || reported_name(&uniform.variable, true) == name
+                    })
+                    .map_or(INVALID_INDEX, |index| index as u32);
+                indices.push(Value::Number(index as f64));
+            }
+            Value::array(indices)
+        });
+        method(context, "getActiveUniforms", &table, |table, args| {
+            let Some(linked) = id_of(args.first())
+                .and_then(|id| table.programs.get(&id))
+                .and_then(|program| program.linked.as_ref())
+                .filter(|linked| linked.success)
+            else {
+                table.record(INVALID_OPERATION);
+                return Value::Null;
+            };
+            let indices = args.get(1).cloned().unwrap_or(Value::Null);
+            let pname = arg_u32(args, 2);
+            let length = indices.get_property("length").to_number();
+            if !indices.is_object() || !length.is_finite() {
+                table.record(INVALID_VALUE);
+                return Value::Null;
+            }
+            let active = flatten_uniforms(linked);
+            let mut values = Vec::new();
+            for slot in 0..length as usize {
+                let index = indices.get_property(&slot.to_string()).to_u32() as usize;
+                let Some(uniform) = active.get(index) else {
+                    table.record(INVALID_VALUE);
+                    return Value::Null;
+                };
+                let value = match pname {
+                    UNIFORM_TYPE => uniform.variable.gl_type as f64,
+                    UNIFORM_SIZE => uniform.variable.size.max(1) as f64,
+                    UNIFORM_BLOCK_INDEX => uniform.block_index as f64,
+                    UNIFORM_OFFSET => uniform.offset as f64,
+                    UNIFORM_ARRAY_STRIDE => uniform.array_stride as f64,
+                    UNIFORM_MATRIX_STRIDE => uniform.matrix_stride as f64,
+                    UNIFORM_IS_ROW_MAJOR => 0.0,
+                    _ => {
+                        table.record(INVALID_ENUM);
+                        return Value::Null;
+                    }
+                };
+                values.push(Value::Number(value));
+            }
+            Value::array(values)
         });
     }
     let state_for_use = state;

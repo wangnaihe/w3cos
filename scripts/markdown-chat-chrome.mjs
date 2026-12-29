@@ -36,6 +36,10 @@ function connect() {
     "--headless", "--no-first-run", "--no-default-browser-check",
     "--disable-background-networking", "--disable-sync", "--disable-extensions",
     "--remote-debugging-pipe", `--user-data-dir=${join(temp, "profile")}`,
+    // W3COS overflow:auto scrollbars take no layout space. Headless Linux
+    // Chrome otherwise reserves a 15px classic gutter, so #chat clientWidth
+    // becomes 705 and the reply wraps in a narrower content box.
+    "--hide-scrollbars",
     "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] });
   const pending = new Map();

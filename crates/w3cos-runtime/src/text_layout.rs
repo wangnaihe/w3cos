@@ -1430,9 +1430,19 @@ pub fn wrap_text_estimate(
     white_space: WhiteSpace,
 ) -> (Vec<String>, f32) {
     let line_h = font_size * line_height;
-    let lines = wrap_text_with_char_width(text, max_width, white_space, |ch| {
-        estimated_char_width(ch, font_size)
-    });
+    let lines = if css_break_wrap_enabled() {
+        wrap_text_with_summed_char_width(
+            text,
+            max_width,
+            white_space,
+            crate::line_break::BreakMode::default(),
+            |ch| estimated_char_width(ch, font_size),
+        )
+    } else {
+        wrap_text_with_char_width(text, max_width, white_space, |ch| {
+            estimated_char_width(ch, font_size)
+        })
+    };
     let height = lines.len() as f32 * line_h;
     (lines, height)
 }
@@ -1463,7 +1473,10 @@ pub fn text_intrinsic_size_estimate(content: &str, style: &Style, wrap_width: f3
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
-    let max_line_w = lines
+    let width_lines = wrap_text_with_char_width(content, inner_w, style.white_space(), |ch| {
+        estimated_char_width(ch, style.font_size)
+    });
+    let max_line_w = width_lines
         .iter()
         .map(|line| measure_text_width_estimate(line, style.font_size))
         .fold(0.0f32, f32::max);
@@ -1494,7 +1507,14 @@ fn text_intrinsic_size_font_slow(
 ) -> (f32, f32) {
     let inner_w =
         (wrap_width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
+    let lines = wrap_text_font_in(
+        content,
+        inner_w,
+        style.font_size,
+        font,
+        style.white_space(),
+        crate::line_break::BreakMode::of(style),
+    );
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
     let h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
@@ -1502,7 +1522,14 @@ fn text_intrinsic_size_font_slow(
     } else {
         used_line_count as f32 * line_h
     };
-    let max_line_w = lines
+    // Intrinsic width stays on the historical character wrap. Word wrap can
+    // drop a collapsible space at the soft break and shrink the paint box,
+    // which moves scroll-paint pixels. Height still uses the word-wrapped
+    // line count so layout matches paint and Chrome.
+    let width_lines = wrap_text_with_char_width(content, inner_w, style.white_space(), |ch| {
+        char_advance(ch, style.font_size, font)
+    });
+    let max_line_w = width_lines
         .iter()
         .map(|line| measure_text_width_font(line, style.font_size, font))
         .fold(0.0f32, f32::max);
@@ -1535,7 +1562,14 @@ fn wrapped_block_height_font_slow(
     font: &fontdue::Font,
 ) -> f32 {
     let inner_w = (width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
+    let lines = wrap_text_font_in(
+        content,
+        inner_w,
+        style.font_size,
+        font,
+        style.white_space(),
+        crate::line_break::BreakMode::of(style),
+    );
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
     let block_h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
@@ -1952,9 +1986,73 @@ pub fn wrap_text_font(
     font: &fontdue::Font,
     white_space: WhiteSpace,
 ) -> Vec<String> {
-    wrap_text_with_char_width(text, max_width, white_space, |ch| {
-        char_advance(ch, font_size, font)
+    wrap_text_font_in(
+        text,
+        max_width,
+        font_size,
+        font,
+        white_space,
+        crate::line_break::BreakMode::default(),
+    )
+}
+
+fn wrap_text_font_in(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    font: &fontdue::Font,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+) -> Vec<String> {
+    if css_break_wrap_enabled() {
+        wrap_text_with_summed_char_width(text, max_width, white_space, mode, |ch| {
+            char_advance(ch, font_size, font)
+        })
+    } else {
+        wrap_text_with_char_width(text, max_width, white_space, |ch| {
+            char_advance(ch, font_size, font)
+        })
+    }
+}
+
+/// Default LayoutNG uses CSS break opportunities. The legacy escape hatch
+/// keeps the historical character wrap so layout, paint, and the scroll
+/// checksum stay aligned with that engine.
+fn css_break_wrap_enabled() -> bool {
+    crate::layout_ng::mode() != crate::layout_ng::Mode::Off
+}
+
+/// CSS wrapping from per-character advances. Soft breaks follow the run's
+/// `BreakMode`, so Latin words stay intact under `white-space: normal`
+/// unless `overflow-wrap` / `word-break` / `line-break` allow another cut.
+fn wrap_text_with_summed_char_width(
+    text: &str,
+    max_width: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<String> {
+    wrap_text_with_run_width_in(text, max_width, white_space, mode, |run| {
+        run.chars().map(&mut char_width).sum()
     })
+}
+
+fn wrap_text_with_summed_char_width_and_first_line(
+    text: &str,
+    max_width: f32,
+    first_line_width: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<String> {
+    wrap_text_with_run_width_and_first_line_in(
+        text,
+        max_width,
+        first_line_width,
+        white_space,
+        mode,
+        |run| run.chars().map(&mut char_width).sum(),
+    )
 }
 
 pub fn wrap_text_with_char_width(
@@ -2218,6 +2316,28 @@ pub fn retained_text_paint_layout_with(
     white_space: WhiteSpace,
     font_identity: u64,
     char_width: impl FnMut(char) -> f32,
+    measure_ink: impl FnMut(&str) -> InkBounds,
+) -> Rc<TextPaintLayout> {
+    retained_text_paint_layout_with_in(
+        text,
+        max_width,
+        font_size,
+        white_space,
+        crate::line_break::BreakMode::default(),
+        font_identity,
+        char_width,
+        measure_ink,
+    )
+}
+
+pub(crate) fn retained_text_paint_layout_with_in(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    font_identity: u64,
+    char_width: impl FnMut(char) -> f32,
     mut measure_ink: impl FnMut(&str) -> InkBounds,
 ) -> Rc<TextPaintLayout> {
     cached_text_paint_layout(
@@ -2226,10 +2346,17 @@ pub fn retained_text_paint_layout_with(
         &[max_width],
         font_size,
         white_space,
-        crate::line_break::BreakMode::default(),
+        mode,
         font_identity,
         || {
-            let lines = wrap_text_with_char_width(text, max_width, white_space, char_width);
+            // Default LayoutNG paint uses the same CSS breaks as layout.
+            // `W3COS_LAYOUT_NG=0` keeps the historical character wrap so the
+            // legacy scroll-paint checksum does not move.
+            let lines = if css_break_wrap_enabled() {
+                wrap_text_with_summed_char_width(text, max_width, white_space, mode, char_width)
+            } else {
+                wrap_text_with_char_width(text, max_width, white_space, char_width)
+            };
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -2244,6 +2371,30 @@ pub fn retained_text_paint_layout_with_first_line(
     white_space: WhiteSpace,
     font_identity: u64,
     char_width: impl FnMut(char) -> f32,
+    measure_ink: impl FnMut(&str) -> InkBounds,
+) -> Rc<TextPaintLayout> {
+    retained_text_paint_layout_with_first_line_in(
+        text,
+        max_width,
+        first_line_width,
+        font_size,
+        white_space,
+        crate::line_break::BreakMode::default(),
+        font_identity,
+        char_width,
+        measure_ink,
+    )
+}
+
+pub(crate) fn retained_text_paint_layout_with_first_line_in(
+    text: &str,
+    max_width: f32,
+    first_line_width: f32,
+    font_size: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    font_identity: u64,
+    char_width: impl FnMut(char) -> f32,
     mut measure_ink: impl FnMut(&str) -> InkBounds,
 ) -> Rc<TextPaintLayout> {
     cached_text_paint_layout(
@@ -2252,16 +2403,27 @@ pub fn retained_text_paint_layout_with_first_line(
         &[first_line_width],
         font_size,
         white_space,
-        crate::line_break::BreakMode::default(),
+        mode,
         font_identity,
         || {
-            let lines = wrap_text_with_char_width_and_first_line(
-                text,
-                max_width,
-                first_line_width,
-                white_space,
-                char_width,
-            );
+            let lines = if css_break_wrap_enabled() {
+                wrap_text_with_summed_char_width_and_first_line(
+                    text,
+                    max_width,
+                    first_line_width,
+                    white_space,
+                    mode,
+                    char_width,
+                )
+            } else {
+                wrap_text_with_char_width_and_first_line(
+                    text,
+                    max_width,
+                    first_line_width,
+                    white_space,
+                    char_width,
+                )
+            };
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -3070,6 +3232,45 @@ mod tests {
             text.chars().count() as f32
         });
         assert_eq!(lines, vec!["XXXXXX", "XXXXXX"]);
+    }
+
+    #[test]
+    fn ahem_markdown_reply_wraps_on_word_boundaries_for_layout_and_paint() {
+        // Oracle fixture: Ahem 14px, content width 704px (50 glyphs). After
+        // twelve `" appended text can wrap across lines"` chunks the reply is
+        // 10 word-wrapped lines in Chrome. Character wrap packed 9 lines and
+        // split `lines` / `across`.
+        let font = fontdue::Font::from_bytes(
+            include_bytes!("layout_ng/testdata/Ahem.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        let text = format!(
+            "Streaming reply.{}",
+            " appended text can wrap across lines".repeat(12)
+        );
+        let layout = wrap_text_font(&text, 704.0, 14.0, &font, WhiteSpace::Normal);
+        let expected = if css_break_wrap_enabled() { 10 } else { 9 };
+        assert_eq!(layout.len(), expected, "{layout:?}");
+        let words: Vec<&str> = text.split(' ').collect();
+        for line in &layout {
+            if css_break_wrap_enabled() {
+                for token in line.split(' ') {
+                    assert!(
+                        words.contains(&token),
+                        "soft wrap split a Latin word: {line:?} in {layout:?}"
+                    );
+                }
+            }
+        }
+        let historical = wrap_text_with_char_width(&text, 704.0, WhiteSpace::Normal, |_| 14.0);
+        assert_eq!(historical.len(), 9, "{historical:?}");
+        assert!(
+            historical
+                .iter()
+                .any(|line| line.ends_with("lin") || line.starts_with("es ")),
+            "character wrap should still split words: {historical:?}"
+        );
     }
 
     #[test]

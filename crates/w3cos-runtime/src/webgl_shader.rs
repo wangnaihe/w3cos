@@ -43,6 +43,32 @@ pub struct Variable {
     pub size: u32,
 }
 
+/// One member of a named `uniform` block, with std140 offset/stride.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockMember {
+    pub name: String,
+    pub glsl_type: String,
+    pub gl_type: u32,
+    pub size: u32,
+    pub offset: u32,
+    pub array_stride: u32,
+    pub matrix_stride: u32,
+}
+
+/// A named GLSL ES 3.00 uniform block lowered to a wgpu uniform buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UniformBlock {
+    pub name: String,
+    /// Instance name, empty when members are in global scope.
+    pub instance: String,
+    pub members: Vec<BlockMember>,
+    pub data_size: u32,
+    /// Group-0 binding assigned at link time.
+    pub wgpu_binding: u32,
+    pub vertex: bool,
+    pub fragment: bool,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
     /// Vertex attributes (vertex stage only).
@@ -51,8 +77,10 @@ pub struct Interface {
     pub varyings: Vec<Variable>,
     /// Fragment-shader varyings that the shader body actually reads.
     pub used_varyings: Vec<String>,
-    /// Non-opaque and sampler uniforms.
+    /// Non-opaque and sampler uniforms in the default block.
     pub uniforms: Vec<Variable>,
+    /// Named uniform blocks (`layout(std140) uniform Name { … }`).
+    pub blocks: Vec<UniformBlock>,
 }
 
 #[derive(Clone, Debug)]
@@ -72,6 +100,7 @@ pub struct LinkedProgram {
     /// Attributes with their assigned locations.
     pub attributes: Vec<(Variable, u32)>,
     pub uniforms: Vec<Variable>,
+    pub uniform_blocks: Vec<UniformBlock>,
     /// Vertex/fragment GLSL 450 with link-time attribute locations, shared
     /// varying locations and uniform bindings. Empty when linking failed.
     pub vertex_glsl: String,
@@ -86,6 +115,9 @@ pub struct LinkedGpu {
     pub fragment_glsl: String,
     pub attributes: Vec<(String, u32, String)>,
     pub uniforms: Vec<Variable>,
+    pub uniform_blocks: Vec<UniformBlock>,
+    /// WebGL binding point for each entry in `uniform_blocks` (default 0).
+    pub block_bindings: Vec<u32>,
 }
 
 /// GL enum for a GLSL type name, 0 if unknown.
@@ -412,6 +444,151 @@ fn declarator_text(name: &str, size: u32, is_array: bool) -> String {
     }
 }
 
+struct ParsedUniformBlock {
+    name: String,
+    instance: String,
+    members: Vec<BlockMember>,
+    members_text: String,
+}
+
+fn parse_uniform_block(text: &str) -> Option<ParsedUniformBlock> {
+    let body = text.trim().strip_suffix(';')?.trim();
+    let mut rest = body;
+    if let Some(after) = rest.strip_prefix("layout") {
+        let open = after.find('(')?;
+        let close = after.find(')')?;
+        rest = after[close + 1..].trim_start();
+        let _ = open;
+    }
+    rest = rest.strip_prefix("uniform")?.trim_start();
+    while rest.starts_with("highp") || rest.starts_with("mediump") || rest.starts_with("lowp") {
+        rest = rest
+            .split_once(|ch: char| ch.is_ascii_whitespace())?
+            .1
+            .trim_start();
+    }
+    let brace = rest.find('{')?;
+    let name = rest[..brace].trim();
+    if name.is_empty() || !name.bytes().all(is_ident_byte) {
+        return None;
+    }
+    let close = rest.rfind('}')?;
+    if close < brace {
+        return None;
+    }
+    let members_text = rest[brace + 1..close].to_string();
+    let instance = rest[close + 1..].trim();
+    let instance = instance.split('[').next().unwrap_or(instance).trim();
+    if !instance.is_empty() && !instance.bytes().all(is_ident_byte) {
+        return None;
+    }
+    let mut members = Vec::new();
+    for decl in members_text.split(';') {
+        let decl = decl.trim();
+        if decl.is_empty() {
+            continue;
+        }
+        let words: Vec<&str> = decl.split_whitespace().collect();
+        let mut index = 0;
+        while words
+            .get(index)
+            .is_some_and(|word| matches!(*word, "highp" | "mediump" | "lowp"))
+        {
+            index += 1;
+        }
+        let glsl_type = words.get(index)?.to_string();
+        if !glsl_type.bytes().all(is_ident_byte) {
+            return None;
+        }
+        index += 1;
+        let declarators = words.get(index..)?.join(" ");
+        for declarator in declarators.split(',') {
+            let declarator = declarator.trim();
+            let (member_name, size) = match declarator.find('[') {
+                Some(open) => {
+                    let size = declarator[open + 1..]
+                        .trim_end_matches(']')
+                        .trim()
+                        .parse()
+                        .unwrap_or(1);
+                    (declarator[..open].trim(), size)
+                }
+                None => (declarator, 1),
+            };
+            if member_name.is_empty() || !member_name.bytes().all(is_ident_byte) {
+                return None;
+            }
+            members.push(BlockMember {
+                name: member_name.to_string(),
+                glsl_type: glsl_type.clone(),
+                gl_type: gl_type(&glsl_type),
+                size,
+                offset: 0,
+                array_stride: 0,
+                matrix_stride: 0,
+            });
+        }
+    }
+    Some(ParsedUniformBlock {
+        name: name.to_string(),
+        instance: instance.to_string(),
+        members,
+        members_text,
+    })
+}
+
+fn std140_base_align(ty: &str) -> usize {
+    if matrix_shape(ty).is_some() {
+        return 16;
+    }
+    match ty {
+        "float" | "int" | "uint" | "bool" => 4,
+        "vec2" | "ivec2" | "uvec2" | "bvec2" => 8,
+        _ => 16,
+    }
+}
+
+fn std140_raw_size(ty: &str) -> usize {
+    if let Some((cols, _)) = matrix_shape(ty) {
+        return cols as usize * 16;
+    }
+    match ty {
+        "float" | "int" | "uint" | "bool" => 4,
+        "vec2" | "ivec2" | "uvec2" | "bvec2" => 8,
+        "vec3" | "ivec3" | "uvec3" | "bvec3" => 12,
+        "vec4" | "ivec4" | "uvec4" | "bvec4" => 16,
+        _ => 16,
+    }
+}
+
+fn layout_std140(members: &mut [BlockMember]) -> u32 {
+    let mut offset = 0usize;
+    for member in members {
+        let array = member.size > 1;
+        let align = if array {
+            16
+        } else {
+            std140_base_align(&member.glsl_type)
+        };
+        offset = offset.next_multiple_of(align);
+        member.offset = offset as u32;
+        let column = 16;
+        member.matrix_stride = if matrix_shape(&member.glsl_type).is_some() {
+            column as u32
+        } else {
+            0
+        };
+        let elem = if array {
+            std140_raw_size(&member.glsl_type).next_multiple_of(16)
+        } else {
+            std140_raw_size(&member.glsl_type)
+        };
+        member.array_stride = if array { elem as u32 } else { 0 };
+        offset += elem * member.size.max(1) as usize;
+    }
+    offset.next_multiple_of(16) as u32
+}
+
 struct Translation {
     source: String,
     /// Lines prepended before the user's first line.
@@ -475,13 +652,34 @@ fn translate(source: &str, stage: Stage, webgl2: bool) -> Result<Translation, St
             continue;
         }
         let Some(declaration) = parse_declaration(segment) else {
-            if trimmed.starts_with("uniform") && segment.contains('{') {
-                // Uniform block: give it a binding, keep members.
+            if segment.contains('{')
+                && let Some(block) = parse_uniform_block(segment)
+            {
                 let lead = segment.len() - trimmed.len();
                 rewritten.push_str(&segment[..lead]);
-                rewritten.push_str(&format!("layout(set=0,binding={binding}) "));
+                rewritten.push_str(&format!(
+                    "layout(std140,set=0,binding={binding}) uniform {} {{ {} }}{}; ",
+                    block.name,
+                    block.members_text.trim(),
+                    if block.instance.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" {}", block.instance)
+                    }
+                ));
+                let mut members = block.members;
+                let data_size = layout_std140(&mut members);
+                interface.blocks.push(UniformBlock {
+                    name: block.name,
+                    instance: block.instance,
+                    members,
+                    data_size,
+                    wgpu_binding: binding,
+                    vertex: stage == Stage::Vertex,
+                    fragment: stage == Stage::Fragment,
+                });
                 binding += 1;
-                rewritten.push_str(trimmed);
+                rewritten.push_str(&"\n".repeat(segment.matches('\n').count()));
             } else {
                 rewritten.push_str(segment);
                 bodies.push_str(segment);
@@ -1014,6 +1212,18 @@ fn rewrite_uniform_bindings(source: &str, uniforms: &[Variable]) -> String {
     apply_number_rewrites(source, spans)
 }
 
+fn rewrite_uniform_block_bindings(source: &str, blocks: &[UniformBlock]) -> String {
+    let mut spans = Vec::new();
+    for block in blocks {
+        if let Some(marker) = first_ident(source, &block.name)
+            && let Some((start, end)) = binding_digits_before(source, marker)
+        {
+            spans.push((start, end, block.wgpu_binding));
+        }
+    }
+    apply_number_rewrites(source, spans)
+}
+
 /// Patches compiled GLSL so both stages agree on attribute locations,
 /// varying locations and uniform bindings.
 pub fn linked_glsl(
@@ -1021,14 +1231,17 @@ pub fn linked_glsl(
     fragment: &CompiledShader,
     attributes: &[(Variable, u32)],
     uniforms: &[Variable],
+    blocks: &[UniformBlock],
 ) -> (String, String) {
     let vertex_glsl = rewrite_attribute_locations(&vertex.glsl, attributes);
     let locations = varying_locations(&vertex_glsl, &fragment.glsl);
     let vertex_glsl = rewrite_varying_locations(&vertex_glsl, "out", &locations);
     let fragment_glsl = rewrite_varying_locations(&fragment.glsl, "in", &locations);
+    let vertex_glsl = rewrite_uniform_bindings(&vertex_glsl, uniforms);
+    let fragment_glsl = rewrite_uniform_bindings(&fragment_glsl, uniforms);
     (
-        rewrite_uniform_bindings(&vertex_glsl, uniforms),
-        rewrite_uniform_bindings(&fragment_glsl, uniforms),
+        rewrite_uniform_block_bindings(&vertex_glsl, blocks),
+        rewrite_uniform_block_bindings(&fragment_glsl, blocks),
     )
 }
 
@@ -1083,6 +1296,7 @@ pub fn link(
         info_log: log,
         attributes: Vec::new(),
         uniforms: Vec::new(),
+        uniform_blocks: Vec::new(),
         vertex_glsl: String::new(),
         fragment_glsl: String::new(),
     };
@@ -1140,6 +1354,33 @@ pub fn link(
             None => uniforms.push(uniform.clone()),
         }
     }
+    let mut uniform_blocks = vertex.interface.blocks.clone();
+    for block in &fragment.interface.blocks {
+        match uniform_blocks
+            .iter_mut()
+            .find(|existing| existing.name == block.name)
+        {
+            Some(existing) => {
+                if existing.members != block.members {
+                    log.push_str(&format!(
+                        "ERROR: Uniform block '{}' is declared with different members in the vertex and fragment shaders\n",
+                        block.name
+                    ));
+                }
+                existing.fragment = true;
+            }
+            None => {
+                let mut block = block.clone();
+                block.vertex = false;
+                block.fragment = true;
+                uniform_blocks.push(block);
+            }
+        }
+    }
+    let block_base = uniforms.len() as u32;
+    for (index, block) in uniform_blocks.iter_mut().enumerate() {
+        block.wgpu_binding = block_base + index as u32;
+    }
     let mut attributes = Vec::new();
     let mut used: Vec<u32> = Vec::new();
     for attribute in &vertex.interface.attributes {
@@ -1170,12 +1411,14 @@ pub fn link(
         return fail(log);
     }
     attributes.sort_by_key(|(_, location)| *location);
-    let (vertex_glsl, fragment_glsl) = linked_glsl(vertex, fragment, &attributes, &uniforms);
+    let (vertex_glsl, fragment_glsl) =
+        linked_glsl(vertex, fragment, &attributes, &uniforms, &uniform_blocks);
     LinkedProgram {
         success: true,
         info_log: String::new(),
         attributes,
         uniforms,
+        uniform_blocks,
         vertex_glsl,
         fragment_glsl,
     }
@@ -1431,5 +1674,34 @@ mod tests {
             fragment.contains("@group(0)") && fragment.contains("fn main"),
             "{fragment}"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "web-graphics-advanced")]
+    fn webgl2_uniform_blocks_compile_link_and_lower() {
+        let vs = "#version 300 es\nin vec2 a_position;\nvoid main(){ gl_Position = vec4(a_position, 0.0, 1.0); }\n";
+        let fs = "#version 300 es\nprecision mediump float;\nlayout(std140) uniform Colors {\n  vec4 u_color;\n  float u_scale;\n};\nout vec4 fragColor;\nvoid main(){ fragColor = u_color * u_scale; }\n";
+        let compiled_vs = compile(Stage::Vertex, vs, true);
+        let compiled_fs = compile(Stage::Fragment, fs, true);
+        assert!(compiled_vs.success, "{}", compiled_vs.info_log);
+        assert!(compiled_fs.success, "{}", compiled_fs.info_log);
+        assert_eq!(compiled_fs.interface.blocks.len(), 1);
+        assert_eq!(compiled_fs.interface.blocks[0].name, "Colors");
+        assert_eq!(compiled_fs.interface.blocks[0].members[0].name, "u_color");
+        assert_eq!(compiled_fs.interface.blocks[0].members[0].offset, 0);
+        assert_eq!(compiled_fs.interface.blocks[0].members[1].name, "u_scale");
+        assert_eq!(compiled_fs.interface.blocks[0].members[1].offset, 16);
+        assert_eq!(compiled_fs.interface.blocks[0].data_size, 32);
+        let linked = link(Some(&compiled_vs), Some(&compiled_fs), &HashMap::new(), 16);
+        assert!(linked.success, "{}", linked.info_log);
+        assert_eq!(linked.uniform_blocks.len(), 1);
+        assert!(
+            linked.fragment_glsl.contains("binding=0"),
+            "{}",
+            linked.fragment_glsl
+        );
+        let fragment = glsl_to_wgsl(Stage::Fragment, &linked.fragment_glsl).expect("fragment wgsl");
+        assert!(fragment.contains("@group(0)"), "{fragment}");
+        assert!(fragment.contains("u_color"), "{fragment}");
     }
 }

@@ -346,10 +346,15 @@ suite is red.
   Linked GLSL 450 is lowered to WGSL with naga. Pipelines are cached by
   program generation and draw state. With no adapter, draw and
   `readPixels` return `INVALID_OPERATION` and leave the destination
-  untouched. Transform feedback, uniform blocks, queries, sync, 3D and
-  compressed textures, and non-`sampler2D` samplers are rejected.
-- [ ] WebGL uniform-block introspection, unused-uniform elimination,
-  mipmap generation, `copyTexImage2D`, and extension objects.
+  untouched. Uniform buffer objects (`getUniformBlockIndex` /
+  `uniformBlockBinding` / `bindBufferBase`/`Range`, std140), `generateMipmap`,
+  cube/3D/2D-array textures, `WebGLSampler`, and `fenceSync`/`clientWaitSync`
+  execute on wgpu when an adapter is available. Transform feedback, queries,
+  and compressed textures are rejected.
+- [x] WebGL uniform-block introspection, `generateMipmap`, cube/3D/2D-array
+  textures, `WebGLSampler`, and sync objects on the wgpu compositor.
+- [ ] WebGL unused-uniform elimination, `copyTexImage2D`, compressed
+  textures, queries, transform feedback, and extension objects.
 - [x] Brand the host-backed Web Bluetooth device/GATT server/service/
   characteristic graph with all Chrome identities, capability records,
   descriptor and notification facades, plus standard `BluetoothUUID`
@@ -997,9 +1002,11 @@ APIs. Work is ordered by common npm usage, not by number of Rust modules.
 - [x] Back SubtleCrypto with `ring` for SHA digests, HMAC, AES-GCM (raw/JWK
   import/export, encrypt/decrypt, wrap/unwrap) and HKDF/PBKDF2 derivation,
   with WebCrypto error semantics and published test vectors.
-- [ ] Add asymmetric WebCrypto (ECDSA/ECDH P-256/P-384, Ed25519/X25519,
-  RSA-PSS/OAEP) with `spki`/`pkcs8`/JWK formats, AES-CBC/CTR/KW and
-  `CryptoKey` structured cloning.
+- [x] Complete remaining SubtleCrypto algorithms: AES-CBC/CTR/KW, AES-192,
+  AES-GCM variable IV/tag lengths, RSASSA-PKCS1-v1_5/RSA-PSS/RSA-OAEP,
+  ECDSA/ECDH P-256/P-384/P-521, Ed25519/X25519, and `spki`/`pkcs8`/JWK
+  formats. Unrecognized combinations still reject `NotSupportedError`.
+- [ ] Add `CryptoKey` structured cloning.
 - [x] Add the `DOMStringList` identity and list methods used by
   `Location.ancestorOrigins`.
 - [x] Add the read-only maplike `EventCounts` identity with Chromium's 36

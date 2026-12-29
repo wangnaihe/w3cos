@@ -14817,12 +14817,34 @@ fn scan_css_animations() {
     if CSS_ANIMATION_SCAN_STAMP.with(|last| last.get()) == Some(stamp) {
         return;
     }
+    // No stylesheet rule and no inline style can give any element an
+    // animation, and no CSS animation is tracked: nothing to start. The
+    // stamp still advances so repeated frames stay O(1) until style,
+    // structure or the stylesheet changes again.
+    if !w3cos_dom::stylesheet::has_animation_rules()
+        && !dom::with_document(|document| document.any_inline_animation())
+        && !CSS_MOTIONS.with(|motions| {
+            motions
+                .borrow()
+                .iter()
+                .any(|motion| motion.kind == CssMotionKind::Animation)
+        })
+    {
+        CSS_ANIMATION_SCAN_STAMP.with(|last| last.set(Some(stamp)));
+        return;
+    }
     for node in 0..dom::node_count() as u32 {
         if dom::node_type(node) != 1 || !dom::is_connected(node) {
             continue;
         }
-        let style = motion_style(node, None);
-        let Some(animation) = style.animation().clone() else {
+        // Borrow the shared computed style; only the animation is cloned.
+        let animation = dom::with_document(|document| {
+            document
+                .computed_style_shared_for(NodeId::from_u32(node))
+                .animation()
+                .clone()
+        });
+        let Some(animation) = animation else {
             continue;
         };
         if animation.name.is_empty() || animation.name == "none" || animation.duration_ms == 0 {
@@ -27175,6 +27197,1197 @@ mod tests {
         );
     }
 
+    fn crypto_bytes(bytes: &[u8]) -> Value {
+        w3cos_core::binary::typed_array_value(
+            bytes
+                .iter()
+                .map(|byte| Value::Number(*byte as f64))
+                .collect(),
+        )
+    }
+
+    fn crypto_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    fn crypto_dict(entries: Vec<(&str, Value)>) -> Value {
+        Value::object(
+            entries
+                .into_iter()
+                .map(|(key, value)| (key.to_string(), value))
+                .collect(),
+        )
+    }
+
+    fn crypto_usages(usages: &[&str]) -> Value {
+        Value::array(usages.iter().map(|usage| Value::string(usage)).collect())
+    }
+
+    fn crypto_fulfilled(promise: Value) -> Value {
+        match w3cos_core::promise::status(&promise) {
+            Some(w3cos_core::promise::PromiseStatus::Fulfilled(value)) => value,
+            Some(w3cos_core::promise::PromiseStatus::Rejected(error)) => panic!(
+                "promise rejected: {} {}",
+                error.get_property("name").to_js_string(),
+                error.get_property("message").to_js_string()
+            ),
+            _ => panic!("promise is pending"),
+        }
+    }
+
+    fn crypto_rejection(promise: Value) -> String {
+        match w3cos_core::promise::status(&promise) {
+            Some(w3cos_core::promise::PromiseStatus::Rejected(error)) => {
+                error.get_property("name").to_js_string()
+            }
+            _ => panic!("promise did not reject"),
+        }
+    }
+
+    fn subtle() -> Value {
+        window_value().get_property("crypto").get_property("subtle")
+    }
+
+    #[test]
+    fn subtle_crypto_digest_covers_the_sha_family_and_rejects_unknown_hashes() {
+        setup();
+        let cases = [
+            ("SHA-1", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (
+                "sha-384",
+                "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7",
+            ),
+            (
+                "SHA-512",
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f",
+            ),
+        ];
+        for (name, expected) in cases {
+            let digest = crypto_fulfilled(
+                subtle().call_method("digest", vec![Value::string(name), crypto_bytes(b"abc")]),
+            );
+            assert_eq!(
+                w3cos_core::binary::bytes_of(&digest).unwrap(),
+                crypto_hex(expected),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            crypto_rejection(
+                subtle().call_method("digest", vec![Value::string("MD5"), crypto_bytes(b"abc")])
+            ),
+            "NotSupportedError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "digest",
+                vec![Value::string("SHA-256"), Value::string("abc")]
+            )),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn subtle_crypto_hmac_matches_rfc4231_and_enforces_key_usages() {
+        setup();
+        let algorithm = crypto_dict(vec![
+            ("name", Value::string("HMAC")),
+            ("hash", Value::string("SHA-256")),
+        ]);
+        let key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(b"Jefe"),
+                algorithm.clone(),
+                Value::Bool(true),
+                crypto_usages(&["verify", "sign", "sign"]),
+            ],
+        ));
+        assert!(w3cos_core::class::instance_of(
+            &key,
+            &window_value().get_property("CryptoKey")
+        ));
+        assert_eq!(key.get_property("type").to_js_string(), "secret");
+        assert_eq!(
+            key.get_property("usages")
+                .get_property("length")
+                .to_number(),
+            2.0
+        );
+        assert_eq!(
+            key.get_property("usages").get_property("0").to_js_string(),
+            "sign"
+        );
+        assert_eq!(
+            key.get_property("algorithm")
+                .get_property("hash")
+                .get_property("name")
+                .to_js_string(),
+            "SHA-256"
+        );
+        assert_eq!(
+            key.get_property("algorithm")
+                .get_property("length")
+                .to_number(),
+            32.0
+        );
+        let data = crypto_bytes(b"what do ya want for nothing?");
+        let mac = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![Value::string("HMAC"), key.clone(), data.clone()],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&mac).unwrap(),
+            crypto_hex("5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+        );
+        let ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("HMAC"),
+                key.clone(),
+                mac.clone(),
+                data.clone(),
+            ],
+        ));
+        assert!(ok.to_bool());
+        let tampered = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("HMAC"),
+                key.clone(),
+                mac,
+                crypto_bytes(b"what do ya want for nothing!"),
+            ],
+        ));
+        assert!(!tampered.to_bool());
+
+        let jwk = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("jwk"), key.clone()]),
+        );
+        assert_eq!(jwk.get_property("kty").to_js_string(), "oct");
+        assert_eq!(jwk.get_property("k").to_js_string(), "SmVmZQ");
+        assert_eq!(jwk.get_property("alg").to_js_string(), "HS256");
+        let reimported = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("jwk"),
+                jwk,
+                algorithm.clone(),
+                Value::Bool(false),
+                crypto_usages(&["verify"]),
+            ],
+        ));
+        assert_eq!(
+            crypto_rejection(
+                subtle().call_method("exportKey", vec![Value::string("raw"), reimported.clone()])
+            ),
+            "InvalidAccessError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "sign",
+                vec![Value::string("HMAC"), reimported, data.clone()],
+            )),
+            "InvalidAccessError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("raw"),
+                    crypto_bytes(b"Jefe"),
+                    algorithm.clone(),
+                    Value::Bool(true),
+                    crypto_usages(&["encrypt"]),
+                ],
+            )),
+            "SyntaxError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("raw"),
+                    crypto_bytes(b"Jefe"),
+                    algorithm,
+                    Value::Bool(true),
+                    crypto_usages(&[]),
+                ],
+            )),
+            "SyntaxError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "sign",
+                vec![Value::string("HMAC"), crypto_dict(vec![]), data],
+            )),
+            "TypeError"
+        );
+
+        let generated = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("hmac")),
+                    (
+                        "hash",
+                        crypto_dict(vec![("name", Value::string("SHA-512"))]),
+                    ),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        assert_eq!(
+            generated
+                .get_property("algorithm")
+                .get_property("length")
+                .to_number(),
+            1024.0
+        );
+        let raw = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), generated]),
+        );
+        assert_eq!(w3cos_core::binary::bytes_of(&raw).unwrap().len(), 128);
+    }
+
+    #[test]
+    fn subtle_crypto_aes_gcm_matches_nist_vector_and_detects_tampering() {
+        setup();
+        let key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("feffe9928665731c6d6a8f9467308308")),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt", "wrapKey", "unwrapKey"]),
+            ],
+        ));
+        assert_eq!(
+            key.get_property("algorithm")
+                .get_property("length")
+                .to_number(),
+            128.0
+        );
+        let params = crypto_dict(vec![
+            ("name", Value::string("AES-GCM")),
+            ("iv", crypto_bytes(&crypto_hex("cafebabefacedbaddecaf888"))),
+        ]);
+        let plaintext = crypto_hex(
+            "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255",
+        );
+        let ciphertext = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![params.clone(), key.clone(), crypto_bytes(&plaintext)],
+        ));
+        let expected = crypto_hex(
+            "42831ec2217774244b7221b784d0d49ce3aa212f2c02a4e035c17e2329aca12e21d514b25466931c7d8f6a5aac84aa051ba30b396a0aac973d58e091473f59854d5c2af327cd64a62cf35abd2ba6fab4",
+        );
+        assert_eq!(w3cos_core::binary::bytes_of(&ciphertext).unwrap(), expected);
+        let decrypted = crypto_fulfilled(
+            subtle().call_method("decrypt", vec![params.clone(), key.clone(), ciphertext]),
+        );
+        assert_eq!(w3cos_core::binary::bytes_of(&decrypted).unwrap(), plaintext);
+        let mut tampered = expected.clone();
+        tampered[0] ^= 1;
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "decrypt",
+                vec![params.clone(), key.clone(), crypto_bytes(&tampered)],
+            )),
+            "OperationError"
+        );
+        let with_aad = crypto_dict(vec![
+            ("name", Value::string("AES-GCM")),
+            ("iv", crypto_bytes(&crypto_hex("cafebabefacedbaddecaf888"))),
+            ("additionalData", crypto_bytes(b"header")),
+        ]);
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "decrypt",
+                vec![with_aad, key.clone(), crypto_bytes(&expected)],
+            )),
+            "OperationError"
+        );
+        let long_iv = crypto_dict(vec![
+            ("name", Value::string("AES-GCM")),
+            ("iv", crypto_bytes(&[0x11; 16])),
+            ("tagLength", Value::Number(64.0)),
+        ]);
+        let long_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![long_iv.clone(), key.clone(), crypto_bytes(b"x")],
+        ));
+        assert_eq!(w3cos_core::binary::bytes_of(&long_ct).unwrap().len(), 1 + 8);
+        let long_pt =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![long_iv, key.clone(), long_ct]));
+        assert_eq!(w3cos_core::binary::bytes_of(&long_pt).unwrap(), b"x");
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "encrypt",
+                vec![
+                    crypto_dict(vec![
+                        ("name", Value::string("AES-CBC")),
+                        ("iv", crypto_bytes(&[0; 16]))
+                    ]),
+                    key.clone(),
+                    crypto_bytes(b"x"),
+                ],
+            )),
+            "InvalidAccessError"
+        );
+
+        let generated = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("AES-GCM")),
+                    ("length", Value::Number(256.0)),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let wrapped = crypto_fulfilled(subtle().call_method(
+            "wrapKey",
+            vec![
+                Value::string("jwk"),
+                generated.clone(),
+                key.clone(),
+                params.clone(),
+            ],
+        ));
+        let unwrapped = crypto_fulfilled(subtle().call_method(
+            "unwrapKey",
+            vec![
+                Value::string("jwk"),
+                wrapped,
+                key,
+                params.clone(),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["decrypt"]),
+            ],
+        ));
+        let original = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), generated.clone()]),
+        );
+        let restored = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), unwrapped.clone()]),
+        );
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&original).unwrap(),
+            w3cos_core::binary::bytes_of(&restored).unwrap()
+        );
+        let sealed = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![params.clone(), generated, crypto_bytes(b"hi")],
+        ));
+        let opened =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![params, unwrapped, sealed]));
+        assert_eq!(w3cos_core::binary::bytes_of(&opened).unwrap(), b"hi");
+    }
+
+    #[test]
+    fn subtle_crypto_pbkdf2_and_hkdf_match_published_vectors() {
+        setup();
+        let password = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(b"password"),
+                Value::string("PBKDF2"),
+                Value::Bool(false),
+                crypto_usages(&["deriveBits", "deriveKey"]),
+            ],
+        ));
+        let pbkdf2 = crypto_dict(vec![
+            ("name", Value::string("PBKDF2")),
+            ("hash", Value::string("SHA-256")),
+            ("salt", crypto_bytes(b"salt")),
+            ("iterations", Value::Number(1.0)),
+        ]);
+        let bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![pbkdf2.clone(), password.clone(), Value::Number(256.0)],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&bits).unwrap(),
+            crypto_hex("120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "deriveBits",
+                vec![pbkdf2.clone(), password.clone(), Value::Null],
+            )),
+            "OperationError"
+        );
+        let derived = crypto_fulfilled(subtle().call_method(
+            "deriveKey",
+            vec![
+                pbkdf2,
+                password,
+                crypto_dict(vec![
+                    ("name", Value::string("AES-GCM")),
+                    ("length", Value::Number(128.0)),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let raw = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), derived]),
+        );
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&raw).unwrap(),
+            crypto_hex("120fb6cffcf8b32c43e7225256c4f837")
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("raw"),
+                    crypto_bytes(b"password"),
+                    Value::string("PBKDF2"),
+                    Value::Bool(true),
+                    crypto_usages(&["deriveBits"]),
+                ],
+            )),
+            "SyntaxError"
+        );
+
+        let ikm = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&[0x0b; 22]),
+                Value::string("HKDF"),
+                Value::Bool(false),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let hkdf = crypto_dict(vec![
+            ("name", Value::string("HKDF")),
+            ("hash", Value::string("SHA-256")),
+            (
+                "salt",
+                crypto_bytes(&crypto_hex("000102030405060708090a0b0c")),
+            ),
+            ("info", crypto_bytes(&crypto_hex("f0f1f2f3f4f5f6f7f8f9"))),
+        ]);
+        let okm = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![hkdf.clone(), ikm.clone(), Value::Number(336.0)],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&okm).unwrap(),
+            crypto_hex(
+                "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+            )
+        );
+        assert_eq!(
+            crypto_rejection(
+                subtle().call_method("deriveBits", vec![hkdf, ikm, Value::Number(12.0)],)
+            ),
+            "OperationError"
+        );
+    }
+
+    #[test]
+    fn subtle_crypto_rejects_unknown_algorithms_explicitly() {
+        setup();
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "generateKey",
+                vec![
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string("secp256k1")),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign"]),
+                ],
+            )),
+            "NotSupportedError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "generateKey",
+                vec![
+                    crypto_dict(vec![
+                        ("name", Value::string("AES-CMAC")),
+                        ("length", Value::Number(128.0)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign"]),
+                ],
+            )),
+            "NotSupportedError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "sign",
+                vec![
+                    Value::string("RSA-PSS"),
+                    crypto_dict(vec![]),
+                    crypto_bytes(b"x"),
+                ],
+            )),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn subtle_crypto_aes_cbc_ctr_kw_and_aes192_round_trip() {
+        setup();
+        let cbc_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("2b7e151628aed2a6abf7158809cf4f3c")),
+                Value::string("AES-CBC"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let cbc_params = crypto_dict(vec![
+            ("name", Value::string("AES-CBC")),
+            (
+                "iv",
+                crypto_bytes(&crypto_hex("000102030405060708090a0b0c0d0e0f")),
+            ),
+        ]);
+        let cbc_pt = crypto_bytes(b"hello AES-CBC!!");
+        let cbc_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![cbc_params.clone(), cbc_key.clone(), cbc_pt.clone()],
+        ));
+        let cbc_opened =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![cbc_params, cbc_key, cbc_ct]));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&cbc_opened).unwrap(),
+            b"hello AES-CBC!!"
+        );
+
+        let ctr_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("2b7e151628aed2a6abf7158809cf4f3c")),
+                Value::string("AES-CTR"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let ctr_params = crypto_dict(vec![
+            ("name", Value::string("AES-CTR")),
+            (
+                "counter",
+                crypto_bytes(&crypto_hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")),
+            ),
+            ("length", Value::Number(128.0)),
+        ]);
+        let ctr_pt = crypto_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+        let ctr_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![ctr_params.clone(), ctr_key.clone(), crypto_bytes(&ctr_pt)],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&ctr_ct).unwrap(),
+            crypto_hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff")
+        );
+        let ctr_opened =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![ctr_params, ctr_key, ctr_ct]));
+        assert_eq!(w3cos_core::binary::bytes_of(&ctr_opened).unwrap(), ctr_pt);
+
+        let kw_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("000102030405060708090a0b0c0d0e0f")),
+                Value::string("AES-KW"),
+                Value::Bool(true),
+                crypto_usages(&["wrapKey", "unwrapKey"]),
+            ],
+        ));
+        let wrapped_payload = crypto_hex("00112233445566778899aabbccddeeff");
+        let payload_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&wrapped_payload),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let wrapped = crypto_fulfilled(subtle().call_method(
+            "wrapKey",
+            vec![
+                Value::string("raw"),
+                payload_key,
+                kw_key.clone(),
+                Value::string("AES-KW"),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&wrapped).unwrap(),
+            crypto_hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5")
+        );
+        let unwrapped = crypto_fulfilled(subtle().call_method(
+            "unwrapKey",
+            vec![
+                Value::string("raw"),
+                wrapped,
+                kw_key,
+                Value::string("AES-KW"),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let restored = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), unwrapped]),
+        );
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&restored).unwrap(),
+            wrapped_payload
+        );
+
+        let aes192 = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("AES-GCM")),
+                    ("length", Value::Number(192.0)),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        assert_eq!(
+            aes192
+                .get_property("algorithm")
+                .get_property("length")
+                .to_number(),
+            192.0
+        );
+        let gcm = crypto_dict(vec![
+            ("name", Value::string("AES-GCM")),
+            ("iv", crypto_bytes(&[9; 12])),
+        ]);
+        let sealed = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![gcm.clone(), aes192.clone(), crypto_bytes(b"192")],
+        ));
+        let opened = crypto_fulfilled(subtle().call_method("decrypt", vec![gcm, aes192, sealed]));
+        assert_eq!(w3cos_core::binary::bytes_of(&opened).unwrap(), b"192");
+    }
+
+    fn rsa_exponent() -> Value {
+        crypto_bytes(&[0x01, 0x00, 0x01])
+    }
+
+    #[test]
+    fn subtle_crypto_rsa_sign_encrypt_and_spki_pkcs8() {
+        setup();
+        let pkcs1 = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("RSASSA-PKCS1-v1_5")),
+                    ("modulusLength", Value::Number(2048.0)),
+                    ("publicExponent", rsa_exponent()),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let pkcs1_public = pkcs1.get_property("publicKey");
+        let pkcs1_private = pkcs1.get_property("privateKey");
+        assert_eq!(pkcs1_public.get_property("type").to_js_string(), "public");
+        assert_eq!(
+            pkcs1_private
+                .get_property("algorithm")
+                .get_property("modulusLength")
+                .to_number(),
+            2048.0
+        );
+        assert_eq!(
+            pkcs1_public
+                .get_property("algorithm")
+                .get_property("publicExponent")
+                .get_property("length")
+                .to_number(),
+            3.0
+        );
+        let data = crypto_bytes(b"rsa pkcs1 message");
+        let signature = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                pkcs1_private.clone(),
+                data.clone(),
+            ],
+        ));
+        let ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                pkcs1_public.clone(),
+                signature,
+                data.clone(),
+            ],
+        ));
+        assert!(ok.to_bool());
+        let spki = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("spki"), pkcs1_public]),
+        );
+        let pkcs8 = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("pkcs8"), pkcs1_private]),
+        );
+        let imported_public = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("spki"),
+                spki,
+                crypto_dict(vec![
+                    ("name", Value::string("RSASSA-PKCS1-v1_5")),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["verify"]),
+            ],
+        ));
+        let imported_private = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("pkcs8"),
+                pkcs8,
+                crypto_dict(vec![
+                    ("name", Value::string("RSASSA-PKCS1-v1_5")),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        let signature2 = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                imported_private,
+                data.clone(),
+            ],
+        ));
+        let ok2 = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                imported_public,
+                signature2,
+                data,
+            ],
+        ));
+        assert!(ok2.to_bool());
+
+        let pss = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("RSA-PSS")),
+                    ("modulusLength", Value::Number(2048.0)),
+                    ("publicExponent", rsa_exponent()),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let pss_params = crypto_dict(vec![
+            ("name", Value::string("RSA-PSS")),
+            ("saltLength", Value::Number(32.0)),
+        ]);
+        let pss_data = crypto_bytes(b"rsa pss message");
+        let pss_sig = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                pss_params.clone(),
+                pss.get_property("privateKey"),
+                pss_data.clone(),
+            ],
+        ));
+        let pss_ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![pss_params, pss.get_property("publicKey"), pss_sig, pss_data],
+        ));
+        assert!(pss_ok.to_bool());
+
+        let oaep = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("RSA-OAEP")),
+                    ("modulusLength", Value::Number(2048.0)),
+                    ("publicExponent", rsa_exponent()),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let oaep_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![
+                Value::string("RSA-OAEP"),
+                oaep.get_property("publicKey"),
+                crypto_bytes(b"oaep"),
+            ],
+        ));
+        let oaep_pt = crypto_fulfilled(subtle().call_method(
+            "decrypt",
+            vec![
+                Value::string("RSA-OAEP"),
+                oaep.get_property("privateKey"),
+                oaep_ct,
+            ],
+        ));
+        assert_eq!(w3cos_core::binary::bytes_of(&oaep_pt).unwrap(), b"oaep");
+    }
+
+    #[test]
+    fn subtle_crypto_ecdsa_ecdh_ed25519_and_x25519() {
+        setup();
+        for (curve, hash, field_len) in [
+            ("P-256", "SHA-256", 32usize),
+            ("P-384", "SHA-384", 48usize),
+            ("P-521", "SHA-512", 66usize),
+        ] {
+            let pair = crypto_fulfilled(subtle().call_method(
+                "generateKey",
+                vec![
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string(curve)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign", "verify"]),
+                ],
+            ));
+            let params = crypto_dict(vec![
+                ("name", Value::string("ECDSA")),
+                ("hash", Value::string(hash)),
+            ]);
+            let data = crypto_bytes(b"ecdsa");
+            let signature = crypto_fulfilled(subtle().call_method(
+                "sign",
+                vec![
+                    params.clone(),
+                    pair.get_property("privateKey"),
+                    data.clone(),
+                ],
+            ));
+            assert_eq!(
+                w3cos_core::binary::bytes_of(&signature).unwrap().len(),
+                field_len * 2
+            );
+            let ok = crypto_fulfilled(subtle().call_method(
+                "verify",
+                vec![params, pair.get_property("publicKey"), signature, data],
+            ));
+            assert!(ok.to_bool(), "{curve}");
+            let spki = crypto_fulfilled(subtle().call_method(
+                "exportKey",
+                vec![Value::string("spki"), pair.get_property("publicKey")],
+            ));
+            let pkcs8 = crypto_fulfilled(subtle().call_method(
+                "exportKey",
+                vec![Value::string("pkcs8"), pair.get_property("privateKey")],
+            ));
+            let imported_public = crypto_fulfilled(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("spki"),
+                    spki,
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string(curve)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["verify"]),
+                ],
+            ));
+            assert_eq!(
+                imported_public.get_property("type").to_js_string(),
+                "public"
+            );
+            let imported_private = crypto_fulfilled(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("pkcs8"),
+                    pkcs8,
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string(curve)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign"]),
+                ],
+            ));
+            assert_eq!(
+                imported_private.get_property("type").to_js_string(),
+                "private"
+            );
+        }
+
+        let alice = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("namedCurve", Value::string("P-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let bob = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("namedCurve", Value::string("P-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let alice_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("public", bob.get_property("publicKey")),
+                ]),
+                alice.get_property("privateKey"),
+                Value::Null,
+            ],
+        ));
+        let bob_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("public", alice.get_property("publicKey")),
+                ]),
+                bob.get_property("privateKey"),
+                Value::Number(256.0),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&alice_bits).unwrap(),
+            w3cos_core::binary::bytes_of(&bob_bits).unwrap()
+        );
+        assert_eq!(w3cos_core::binary::bytes_of(&alice_bits).unwrap().len(), 32);
+
+        let ed_jwk = crypto_dict(vec![
+            ("kty", Value::string("OKP")),
+            ("crv", Value::string("Ed25519")),
+            (
+                "d",
+                Value::string("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"),
+            ),
+            (
+                "x",
+                Value::string("11qYAYKxCrfVS_7TyWQHOg7hcvPapjMlrwIaaPcHURo"),
+            ),
+        ]);
+        let ed_private = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("jwk"),
+                ed_jwk,
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        let ed_sig = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![Value::string("Ed25519"), ed_private, crypto_bytes(b"")],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&ed_sig).unwrap(),
+            crypto_hex(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            )
+        );
+        let ed_pair = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let ed_data = crypto_bytes(b"hello ed25519");
+        let generated_sig = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                Value::string("Ed25519"),
+                ed_pair.get_property("privateKey"),
+                ed_data.clone(),
+            ],
+        ));
+        let ed_ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("Ed25519"),
+                ed_pair.get_property("publicKey"),
+                generated_sig,
+                ed_data,
+            ],
+        ));
+        assert!(ed_ok.to_bool());
+        let ed_spki = crypto_fulfilled(subtle().call_method(
+            "exportKey",
+            vec![Value::string("spki"), ed_pair.get_property("publicKey")],
+        ));
+        let ed_pkcs8 = crypto_fulfilled(subtle().call_method(
+            "exportKey",
+            vec![Value::string("pkcs8"), ed_pair.get_property("privateKey")],
+        ));
+        let ed_imported = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("spki"),
+                ed_spki,
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["verify"]),
+            ],
+        ));
+        assert_eq!(ed_imported.get_property("type").to_js_string(), "public");
+        let ed_imported_private = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("pkcs8"),
+                ed_pkcs8,
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        assert_eq!(
+            ed_imported_private.get_property("type").to_js_string(),
+            "private"
+        );
+
+        let x_alice = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("X25519"),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits", "deriveKey"]),
+            ],
+        ));
+        let x_bob = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("X25519"),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let x_alice_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("X25519")),
+                    ("public", x_bob.get_property("publicKey")),
+                ]),
+                x_alice.get_property("privateKey"),
+                Value::Null,
+            ],
+        ));
+        let x_bob_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("X25519")),
+                    ("public", x_alice.get_property("publicKey")),
+                ]),
+                x_bob.get_property("privateKey"),
+                Value::Number(256.0),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&x_alice_bits).unwrap(),
+            w3cos_core::binary::bytes_of(&x_bob_bits).unwrap()
+        );
+        let derived = crypto_fulfilled(subtle().call_method(
+            "deriveKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("X25519")),
+                    ("public", x_bob.get_property("publicKey")),
+                ]),
+                x_alice.get_property("privateKey"),
+                crypto_dict(vec![
+                    ("name", Value::string("AES-GCM")),
+                    ("length", Value::Number(256.0)),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let derived_raw = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), derived]),
+        );
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&derived_raw).unwrap(),
+            w3cos_core::binary::bytes_of(&x_alice_bits).unwrap()
+        );
+    }
+
+    #[test]
+    fn crypto_get_random_values_validates_type_and_quota() {
+        setup();
+        let crypto = window_value().get_property("crypto");
+        let array = crypto_bytes(&[0; 32]);
+        let same = crypto.call_method("getRandomValues", vec![array.clone()]);
+        assert!(same.strict_eq(&array));
+        assert!(
+            w3cos_core::binary::bytes_of(&array)
+                .unwrap()
+                .iter()
+                .any(|b| *b != 0)
+        );
+        let float = w3cos_core::class::construct(
+            &w3cos_core::binary::typed_array_class("Float32Array"),
+            vec![Value::Number(4.0)],
+        );
+        let error = w3cos_core::catch_js(|| crypto.call_method("getRandomValues", vec![float]))
+            .expect_err("Float32Array must be rejected");
+        assert_eq!(
+            error.get_property("name").to_js_string(),
+            "TypeMismatchError"
+        );
+        let huge = crypto_bytes(&vec![0; 65_537]);
+        let error = w3cos_core::catch_js(|| crypto.call_method("getRandomValues", vec![huge]))
+            .expect_err("quota must be enforced");
+        assert_eq!(
+            error.get_property("name").to_js_string(),
+            "QuotaExceededError"
+        );
+    }
+
     #[test]
     fn trusted_native_input_updates_user_activation_during_dispatch() {
         setup();
@@ -35747,6 +36960,78 @@ try {
     }
 
     #[test]
+    fn markdown_reply_layout_height_matches_cpu_paint_word_wrap() {
+        setup();
+        set_viewport(800.0, 600.0);
+        let family = "W3cosMarkdownAhem";
+        crate::font_face::FontRegistry::global()
+            .register(crate::font_face::FontFace {
+                family: family.into(),
+                src: crate::font_face::FontSource::Bytes(
+                    include_bytes!("layout_ng/testdata/Ahem.ttf").to_vec(),
+                ),
+                ..Default::default()
+            })
+            .expect("register Ahem");
+        document_value().get_property("body").call_method(
+            "setAttribute",
+            vec![Value::string("style"), Value::string("margin:0")],
+        );
+        let chat = create_in_body("div");
+        chat.set_property("style", Value::string("width:720px"));
+        let reply = document_value().call_method("createElement", vec![Value::string("p")]);
+        chat.call_method("appendChild", vec![reply.clone()]);
+        reply.set_property(
+            "style",
+            Value::string(&format!(
+                "margin:0;padding:2px 8px;white-space:normal;background:#fff2d0;color:#000;font:14px/20px {family}"
+            )),
+        );
+        let text = format!(
+            "Streaming reply.{}",
+            " appended text can wrap across lines".repeat(12)
+        );
+        reply.set_property("textContent", Value::string(&text));
+        let height = reply.get_property("offsetHeight").to_number();
+        let legacy = crate::layout_ng::mode() == crate::layout_ng::Mode::Off;
+        let (expected_height, expected_lines) = if legacy { (184.0, 9) } else { (204.0, 10) };
+        assert!(
+            (height - expected_height).abs() < 0.05,
+            "layout height should be {expected_lines} Ahem lines plus padding, got {height}"
+        );
+        #[cfg(feature = "cpu-render")]
+        {
+            let frame = crate::headless::render_document_rgba_cpu(800, 600).expect("CPU frame");
+            let mut ink_rows = Vec::new();
+            for y in 0..height as i32 {
+                let mut ink = false;
+                for x in 8..712 {
+                    let i = ((y * 800 + x) * 4) as usize;
+                    if frame.rgba[i] < 40 && frame.rgba[i + 1] < 40 && frame.rgba[i + 2] < 40 {
+                        ink = true;
+                        break;
+                    }
+                }
+                if ink {
+                    ink_rows.push(y);
+                }
+            }
+            let mut bands = 0usize;
+            let mut prev = None;
+            for y in &ink_rows {
+                if prev.is_none_or(|prev| *y > prev + 1) {
+                    bands += 1;
+                }
+                prev = Some(*y);
+            }
+            assert_eq!(
+                bands, expected_lines,
+                "CPU paint should draw {expected_lines} lines, ink rows {ink_rows:?}"
+            );
+        }
+    }
+
+    #[test]
     fn bounding_client_rect_is_viewport_relative_after_ancestor_scroll() {
         setup();
         set_viewport(500.0, 500.0);
@@ -37819,6 +39104,369 @@ try {
         let right = computed(right);
         assert_eq!(right.get_property("marginLeft"), Value::string("0px"));
         assert_eq!(right.get_property("marginRight"), Value::string("50px"));
+        w3cos_dom::stylesheet::clear_rules();
+    }
+
+    #[test]
+    fn css_animations_and_waapi_effects_reach_computed_style_and_layout() {
+        setup();
+        set_viewport(320.0, 240.0);
+        let document = document_value();
+        let style = document.call_method("createElement", vec![Value::string("style")]);
+        style.set_property(
+            "textContent",
+            Value::string(
+                "@keyframes fade{from{opacity:1}to{opacity:0}}\
+                 @keyframes grow{0%{width:10px}100%{width:110px}}\
+                 .a{position:absolute;width:10px;height:4px}\
+                 .fade{animation:fade 1000ms linear 0s 1 normal both paused}\
+                 .grow{animation:grow 1000ms linear both paused}\
+                 .imp{animation:fade 1000ms linear both paused;opacity:0.25 !important}",
+            ),
+        );
+        document
+            .get_property("head")
+            .call_method("appendChild", vec![style]);
+        let computed = |element: &Value, property: &str| {
+            window_value()
+                .call_method("getComputedStyle", vec![element.clone()])
+                .get_property(property)
+                .to_js_string()
+        };
+        let fade = create_in_body("div");
+        fade.set_property("className", Value::string("a fade"));
+        assert_eq!(computed(&fade, "opacity"), "1");
+        // A paused CSS animation holds current time 0; a negative delay
+        // seeks into the active interval.
+        fade.get_property("style")
+            .set_property("animationDelay", Value::string("-300ms"));
+        assert_eq!(computed(&fade, "opacity"), "0.7");
+        let grow = create_in_body("div");
+        grow.set_property("className", Value::string("a grow"));
+        grow.get_property("style")
+            .set_property("animationDelay", Value::string("-0.5s"));
+        assert_eq!(grow.get_property("offsetWidth").to_number(), 60.0);
+        let important = create_in_body("div");
+        important.set_property("className", Value::string("a imp"));
+        assert_eq!(computed(&important, "opacity"), "0.25");
+
+        let target = create_in_body("div");
+        let animation = target.call_method(
+            "animate",
+            vec![
+                Value::array(vec![
+                    Value::object(HashMap::from([("opacity".into(), Value::Number(1.0))])),
+                    Value::object(HashMap::from([("opacity".into(), Value::Number(0.0))])),
+                ]),
+                Value::object(HashMap::from([
+                    ("duration".into(), Value::Number(1000.0)),
+                    ("fill".into(), Value::string("both")),
+                ])),
+            ],
+        );
+        animation.call_method("pause", Vec::new());
+        assert_eq!(animation.get_property("currentTime"), Value::Number(0.0));
+        animation.set_property("currentTime", Value::Number(500.0));
+        assert_eq!(animation.get_property("currentTime"), Value::Number(500.0));
+        assert_eq!(computed(&target, "opacity"), "0.5");
+        assert_eq!(animation.get_property("playState").to_js_string(), "paused");
+        let listed = target.call_method("getAnimations", Vec::new());
+        assert!(listed.iter().any(|item| item.strict_eq(&animation)));
+        animation.call_method("cancel", Vec::new());
+        assert_eq!(computed(&target, "opacity"), "1");
+        assert_eq!(animation.get_property("currentTime"), Value::Null);
+        w3cos_dom::stylesheet::clear_rules();
+    }
+
+    /// CSS animation keyframes are resolved through the active document
+    /// loader, so tests that expect a CSS animation to start install one.
+    fn activate_document_loader() {
+        #[cfg(feature = "dynamic-js")]
+        crate::dynamic_script::ScriptLoader::new(crate::dynamic_script::ScriptPolicy::default())
+            .begin_document_parse("https://example.test/")
+            .unwrap();
+    }
+
+    fn css_animation_motion_labels() -> Vec<(u32, String)> {
+        CSS_MOTIONS.with(|motions| {
+            motions
+                .borrow()
+                .iter()
+                .filter(|motion| motion.kind == CssMotionKind::Animation)
+                .map(|motion| (motion.node, motion.label.clone()))
+                .collect()
+        })
+    }
+
+    fn add_style_text(css: &str) -> Value {
+        let document = document_value();
+        let style = document.call_method("createElement", vec![Value::string("style")]);
+        style.set_property("textContent", Value::string(css));
+        document
+            .get_property("head")
+            .call_method("appendChild", vec![style.clone()]);
+        style
+    }
+
+    fn node_of(element: &Value) -> u32 {
+        node_id_of(element).expect("element has a DOM node")
+    }
+
+    const SLIDE_KEYFRAMES: &str =
+        "@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(100px)}}";
+
+    #[test]
+    fn animation_scan_skip_stays_clean_across_text_appends_and_dom_appends() {
+        setup();
+        activate_document_loader();
+        add_style_text(".msg{color:black} p{margin:0}");
+        let chat = create_in_body("div");
+        let tail_block = document_value().call_method("createElement", vec![Value::string("p")]);
+        let tail = document_value().call_method("createTextNode", vec![Value::string("")]);
+        tail_block.call_method("appendChild", vec![tail.clone()]);
+        chat.call_method("appendChild", vec![tail_block.clone()]);
+        tick_css_motions();
+        for index in 0..20 {
+            tail.call_method("appendData", vec![Value::string("token ")]);
+            let extra = document_value().call_method("createElement", vec![Value::string("div")]);
+            extra.set_property("className", Value::string("msg"));
+            chat.call_method("appendChild", vec![extra]);
+            tick_css_motions();
+            assert!(css_animation_motion_labels().is_empty(), "step {index}");
+        }
+        assert!(!dom::with_document(
+            |document| document.any_inline_animation()
+        ));
+        assert!(!w3cos_dom::stylesheet::has_animation_rules());
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn runtime_stylesheet_and_keyframes_insertion_starts_animation() {
+        setup();
+        activate_document_loader();
+        let target = create_in_body("div");
+        target.set_property("className", Value::string("slide"));
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        // Animation rule first, keyframes only later.
+        add_style_text(".slide{animation:slide 1000ms linear}");
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        add_style_text(SLIDE_KEYFRAMES);
+        tick_css_motions();
+        assert_eq!(
+            css_animation_motion_labels(),
+            vec![(node_of(&target), "slide".to_string())]
+        );
+        // Keyframes inserted before the rule that uses them.
+        setup();
+        activate_document_loader();
+        let other = create_in_body("div");
+        add_style_text(SLIDE_KEYFRAMES);
+        tick_css_motions();
+        other
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        tick_css_motions();
+        assert_eq!(
+            css_animation_motion_labels(),
+            vec![(node_of(&other), "slide".to_string())]
+        );
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn class_and_inline_animation_changes_start_animation() {
+        setup();
+        activate_document_loader();
+        add_style_text(&format!(
+            "{SLIDE_KEYFRAMES} .slide{{animation:slide 1000ms linear}}"
+        ));
+        let by_class = create_in_body("div");
+        let by_inline = create_in_body("div");
+        let by_attribute = create_in_body("div");
+        let by_css_text = create_in_body("div");
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        by_class.set_property("className", Value::string("slide"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+        by_inline
+            .get_property("style")
+            .set_property("animationName", Value::string("slide"));
+        by_inline
+            .get_property("style")
+            .set_property("animationDuration", Value::string("1s"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 2);
+        by_attribute.call_method(
+            "setAttribute",
+            vec![
+                Value::string("style"),
+                Value::string("animation: slide 1s linear"),
+            ],
+        );
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 3);
+        by_css_text
+            .get_property("style")
+            .set_property("cssText", Value::string("animation: slide 1s linear"));
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 4, "{labels:?}");
+        for element in [&by_class, &by_inline, &by_attribute, &by_css_text] {
+            assert!(labels.iter().any(|(node, _)| *node == node_of(element)));
+        }
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn inserted_node_with_inline_animation_starts_animation() {
+        setup();
+        activate_document_loader();
+        add_style_text(SLIDE_KEYFRAMES);
+        let host = create_in_body("div");
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        assert!(!dom::with_document(
+            |document| document.any_inline_animation()
+        ));
+        host.set_property(
+            "innerHTML",
+            Value::string("<span style=\"animation: slide 1s linear\">x</span>"),
+        );
+        assert!(dom::with_document(
+            |document| document.any_inline_animation()
+        ));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+
+        // appendChild of an element whose inline animation was set while detached.
+        let detached = document_value().call_method("createElement", vec![Value::string("div")]);
+        detached
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        host.call_method("appendChild", vec![detached.clone()]);
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.iter().any(|(node, _)| *node == node_of(&detached)));
+
+        // cloneNode copies inline declarations.
+        let cloned = detached.call_method("cloneNode", vec![Value::Bool(true)]);
+        host.call_method("appendChild", vec![cloned.clone()]);
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert!(labels.iter().any(|(node, _)| *node == node_of(&cloned)));
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn structural_selectors_toggle_animations() {
+        setup();
+        activate_document_loader();
+        add_style_text(&format!(
+            "{SLIDE_KEYFRAMES} .empty:empty{{animation:slide 1000ms linear}} .has:has(.mark){{animation:slide 1000ms linear}}"
+        ));
+        let empty = create_in_body("div");
+        empty.set_property("className", Value::string("empty"));
+        let has = create_in_body("div");
+        has.set_property("className", Value::string("has"));
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels, vec![(node_of(&empty), "slide".to_string())]);
+        let mark = document_value().call_method("createElement", vec![Value::string("b")]);
+        mark.set_property("className", Value::string("mark"));
+        has.call_method("appendChild", vec![mark.clone()]);
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.iter().any(|(node, _)| *node == node_of(&has)));
+        // Filling :empty does not cancel an already started motion, matching
+        // the pre-change scan, which only starts animations.
+        empty.call_method(
+            "appendChild",
+            vec![document_value().call_method("createTextNode", vec![Value::string("x")])],
+        );
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 2);
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn removing_animation_declaration_keeps_tracked_motion_consistent() {
+        setup();
+        activate_document_loader();
+        add_style_text(SLIDE_KEYFRAMES);
+        let target = create_in_body("div");
+        target
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+        target
+            .get_property("style")
+            .call_method("removeProperty", vec![Value::string("animation")]);
+        tick_css_motions();
+        // The scan never cancelled started CSS animations before this change;
+        // with a tracked animation it still walks the document.
+        assert_eq!(css_animation_motion_labels().len(), 1);
+        target
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+    }
+
+    #[test]
+    fn transitions_and_waapi_are_unaffected_by_animation_scan_skip() {
+        setup();
+        activate_document_loader();
+        add_style_text(".tr{position:absolute;left:0px;transition:left 1000ms linear}");
+        let target = create_in_body("div");
+        target.set_property("className", Value::string("tr"));
+        tick_css_motions();
+        let _ = target.get_property("offsetWidth");
+        target
+            .get_property("style")
+            .set_property("left", Value::string("50px"));
+        let _ = target.get_property("offsetWidth");
+        tick_css_motions();
+        let transitions = CSS_MOTIONS.with(|motions| {
+            motions
+                .borrow()
+                .iter()
+                .filter(|motion| motion.kind == CssMotionKind::Transition)
+                .count()
+        });
+        assert_eq!(transitions, 1);
+        assert!(css_animation_motion_labels().is_empty());
+
+        let waapi = create_in_body("div");
+        let animation = waapi.call_method(
+            "animate",
+            vec![
+                Value::array(vec![
+                    Value::object(HashMap::from([("opacity".into(), Value::Number(1.0))])),
+                    Value::object(HashMap::from([("opacity".into(), Value::Number(0.0))])),
+                ]),
+                Value::object(HashMap::from([
+                    ("duration".into(), Value::Number(1000.0)),
+                    ("fill".into(), Value::string("both")),
+                ])),
+            ],
+        );
+        animation.call_method("pause", Vec::new());
+        animation.set_property("currentTime", Value::Number(500.0));
+        tick_css_motions();
+        let opacity = window_value()
+            .call_method("getComputedStyle", vec![waapi.clone()])
+            .get_property("opacity")
+            .to_js_string();
+        assert_eq!(opacity, "0.5");
+        assert!(css_animation_motion_labels().is_empty());
         w3cos_dom::stylesheet::clear_rules();
     }
 

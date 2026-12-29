@@ -1275,6 +1275,37 @@ pub(crate) fn matched_rules_survive_inline_style_edits() -> bool {
 }
 
 /// Whether any rules are registered — fast path for the DOM walk.
+thread_local! {
+    /// (stylesheet generation, some rule declares an animation) memo.
+    static ANIMATION_RULES_MEMO: Cell<Option<(u64, bool)>> = const { Cell::new(None) };
+}
+
+/// Some registered rule declares an animation property (the shorthand or an
+/// animation longhand) or the all shorthand, which can reset it. Without
+/// one, and without an inline animation, no element can have a CSS
+/// animation to start. Memoized per stylesheet generation.
+pub fn has_animation_rules() -> bool {
+    let generation = self::generation();
+    if let Some((memo_generation, any)) = ANIMATION_RULES_MEMO.with(Cell::get)
+        && memo_generation == generation
+    {
+        return any;
+    }
+    let any = RULES.with(|rules| {
+        rules.borrow().rules.iter().any(|rule| {
+            rule.declarations.iter().any(|(property, _)| {
+                let property = property.trim();
+                property.eq_ignore_ascii_case("all")
+                    || property
+                        .get(..9)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("animation"))
+            })
+        })
+    });
+    ANIMATION_RULES_MEMO.with(|memo| memo.set(Some((generation, any))));
+    any
+}
+
 /// Some registered rule declares `transition*`. Without one (and without an
 /// inline transition) a class or style edit cannot start a CSS transition,
 /// so callers skip the before/after style snapshots.
