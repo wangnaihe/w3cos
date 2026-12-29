@@ -441,12 +441,13 @@ mod tests {
         assert!(!persisted("app-data"));
         assert!(!persist("app-data"));
         assert!(!persisted("app-data"));
-        assert!(!dir
-            .path()
-            .join(BUCKETS_DIR)
-            .join("app-data")
-            .join(PERSIST_MARKER)
-            .exists());
+        assert!(
+            !dir.path()
+                .join(BUCKETS_DIR)
+                .join("app-data")
+                .join(PERSIST_MARKER)
+                .exists()
+        );
         reset();
     }
 
@@ -457,12 +458,13 @@ mod tests {
         crate::capability_gate::grant("persistent-storage");
         assert!(persist("app-data"));
         assert!(persisted("app-data"));
-        assert!(dir
-            .path()
-            .join(BUCKETS_DIR)
-            .join("app-data")
-            .join(PERSIST_MARKER)
-            .is_file());
+        assert!(
+            dir.path()
+                .join(BUCKETS_DIR)
+                .join("app-data")
+                .join(PERSIST_MARKER)
+                .is_file()
+        );
         crate::capability_gate::reset();
         set_durable_root(Some(dir.path().to_path_buf()));
         assert!(!crate::capability_gate::is_granted("persistent-storage"));
