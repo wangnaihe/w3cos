@@ -26086,16 +26086,19 @@ mod tests {
             )),
             "OperationError"
         );
-        let short_iv = crypto_dict(vec![
+        let long_iv = crypto_dict(vec![
             ("name", Value::string("AES-GCM")),
-            ("iv", crypto_bytes(&[0; 16])),
+            ("iv", crypto_bytes(&[0x11; 16])),
+            ("tagLength", Value::Number(64.0)),
         ]);
-        assert_eq!(
-            crypto_rejection(
-                subtle().call_method("encrypt", vec![short_iv, key.clone(), crypto_bytes(b"x")],)
-            ),
-            "NotSupportedError"
-        );
+        let long_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![long_iv.clone(), key.clone(), crypto_bytes(b"x")],
+        ));
+        assert_eq!(w3cos_core::binary::bytes_of(&long_ct).unwrap().len(), 1 + 8);
+        let long_pt =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![long_iv, key.clone(), long_ct]));
+        assert_eq!(w3cos_core::binary::bytes_of(&long_pt).unwrap(), b"x");
         assert_eq!(
             crypto_rejection(subtle().call_method(
                 "encrypt",
@@ -26108,7 +26111,7 @@ mod tests {
                     crypto_bytes(b"x"),
                 ],
             )),
-            "NotSupportedError"
+            "InvalidAccessError"
         );
 
         let generated = crypto_fulfilled(subtle().call_method(
@@ -26268,16 +26271,19 @@ mod tests {
     }
 
     #[test]
-    fn subtle_crypto_rejects_unimplemented_algorithms_explicitly() {
+    fn subtle_crypto_rejects_unknown_algorithms_explicitly() {
         setup();
-        let ecdsa = crypto_dict(vec![
-            ("name", Value::string("ECDSA")),
-            ("namedCurve", Value::string("P-256")),
-        ]);
         assert_eq!(
             crypto_rejection(subtle().call_method(
                 "generateKey",
-                vec![ecdsa, Value::Bool(true), crypto_usages(&["sign"])],
+                vec![
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string("secp256k1")),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign"]),
+                ],
             )),
             "NotSupportedError"
         );
@@ -26286,14 +26292,639 @@ mod tests {
                 "generateKey",
                 vec![
                     crypto_dict(vec![
-                        ("name", Value::string("AES-GCM")),
-                        ("length", Value::Number(192.0)),
+                        ("name", Value::string("AES-CMAC")),
+                        ("length", Value::Number(128.0)),
                     ]),
                     Value::Bool(true),
-                    crypto_usages(&["encrypt"]),
+                    crypto_usages(&["sign"]),
                 ],
             )),
             "NotSupportedError"
+        );
+        assert_eq!(
+            crypto_rejection(subtle().call_method(
+                "sign",
+                vec![
+                    Value::string("RSA-PSS"),
+                    crypto_dict(vec![]),
+                    crypto_bytes(b"x"),
+                ],
+            )),
+            "TypeError"
+        );
+    }
+
+    #[test]
+    fn subtle_crypto_aes_cbc_ctr_kw_and_aes192_round_trip() {
+        setup();
+        let cbc_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("2b7e151628aed2a6abf7158809cf4f3c")),
+                Value::string("AES-CBC"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let cbc_params = crypto_dict(vec![
+            ("name", Value::string("AES-CBC")),
+            (
+                "iv",
+                crypto_bytes(&crypto_hex("000102030405060708090a0b0c0d0e0f")),
+            ),
+        ]);
+        let cbc_pt = crypto_bytes(b"hello AES-CBC!!");
+        let cbc_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![cbc_params.clone(), cbc_key.clone(), cbc_pt.clone()],
+        ));
+        let cbc_opened =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![cbc_params, cbc_key, cbc_ct]));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&cbc_opened).unwrap(),
+            b"hello AES-CBC!!"
+        );
+
+        let ctr_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("2b7e151628aed2a6abf7158809cf4f3c")),
+                Value::string("AES-CTR"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let ctr_params = crypto_dict(vec![
+            ("name", Value::string("AES-CTR")),
+            (
+                "counter",
+                crypto_bytes(&crypto_hex("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff")),
+            ),
+            ("length", Value::Number(128.0)),
+        ]);
+        let ctr_pt = crypto_hex("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+        let ctr_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![ctr_params.clone(), ctr_key.clone(), crypto_bytes(&ctr_pt)],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&ctr_ct).unwrap(),
+            crypto_hex("874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff")
+        );
+        let ctr_opened =
+            crypto_fulfilled(subtle().call_method("decrypt", vec![ctr_params, ctr_key, ctr_ct]));
+        assert_eq!(w3cos_core::binary::bytes_of(&ctr_opened).unwrap(), ctr_pt);
+
+        let kw_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&crypto_hex("000102030405060708090a0b0c0d0e0f")),
+                Value::string("AES-KW"),
+                Value::Bool(true),
+                crypto_usages(&["wrapKey", "unwrapKey"]),
+            ],
+        ));
+        let wrapped_payload = crypto_hex("00112233445566778899aabbccddeeff");
+        let payload_key = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("raw"),
+                crypto_bytes(&wrapped_payload),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let wrapped = crypto_fulfilled(subtle().call_method(
+            "wrapKey",
+            vec![
+                Value::string("raw"),
+                payload_key,
+                kw_key.clone(),
+                Value::string("AES-KW"),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&wrapped).unwrap(),
+            crypto_hex("1fa68b0a8112b447aef34bd8fb5a7b829d3e862371d2cfe5")
+        );
+        let unwrapped = crypto_fulfilled(subtle().call_method(
+            "unwrapKey",
+            vec![
+                Value::string("raw"),
+                wrapped,
+                kw_key,
+                Value::string("AES-KW"),
+                Value::string("AES-GCM"),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let restored = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), unwrapped]),
+        );
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&restored).unwrap(),
+            wrapped_payload
+        );
+
+        let aes192 = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("AES-GCM")),
+                    ("length", Value::Number(192.0)),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        assert_eq!(
+            aes192
+                .get_property("algorithm")
+                .get_property("length")
+                .to_number(),
+            192.0
+        );
+        let gcm = crypto_dict(vec![
+            ("name", Value::string("AES-GCM")),
+            ("iv", crypto_bytes(&[9; 12])),
+        ]);
+        let sealed = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![gcm.clone(), aes192.clone(), crypto_bytes(b"192")],
+        ));
+        let opened = crypto_fulfilled(subtle().call_method("decrypt", vec![gcm, aes192, sealed]));
+        assert_eq!(w3cos_core::binary::bytes_of(&opened).unwrap(), b"192");
+    }
+
+    fn rsa_exponent() -> Value {
+        crypto_bytes(&[0x01, 0x00, 0x01])
+    }
+
+    #[test]
+    fn subtle_crypto_rsa_sign_encrypt_and_spki_pkcs8() {
+        setup();
+        let pkcs1 = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("RSASSA-PKCS1-v1_5")),
+                    ("modulusLength", Value::Number(2048.0)),
+                    ("publicExponent", rsa_exponent()),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let pkcs1_public = pkcs1.get_property("publicKey");
+        let pkcs1_private = pkcs1.get_property("privateKey");
+        assert_eq!(pkcs1_public.get_property("type").to_js_string(), "public");
+        assert_eq!(
+            pkcs1_private
+                .get_property("algorithm")
+                .get_property("modulusLength")
+                .to_number(),
+            2048.0
+        );
+        assert_eq!(
+            pkcs1_public
+                .get_property("algorithm")
+                .get_property("publicExponent")
+                .get_property("length")
+                .to_number(),
+            3.0
+        );
+        let data = crypto_bytes(b"rsa pkcs1 message");
+        let signature = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                pkcs1_private.clone(),
+                data.clone(),
+            ],
+        ));
+        let ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                pkcs1_public.clone(),
+                signature,
+                data.clone(),
+            ],
+        ));
+        assert!(ok.to_bool());
+        let spki = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("spki"), pkcs1_public]),
+        );
+        let pkcs8 = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("pkcs8"), pkcs1_private]),
+        );
+        let imported_public = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("spki"),
+                spki,
+                crypto_dict(vec![
+                    ("name", Value::string("RSASSA-PKCS1-v1_5")),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["verify"]),
+            ],
+        ));
+        let imported_private = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("pkcs8"),
+                pkcs8,
+                crypto_dict(vec![
+                    ("name", Value::string("RSASSA-PKCS1-v1_5")),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        let signature2 = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                imported_private,
+                data.clone(),
+            ],
+        ));
+        let ok2 = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("RSASSA-PKCS1-v1_5"),
+                imported_public,
+                signature2,
+                data,
+            ],
+        ));
+        assert!(ok2.to_bool());
+
+        let pss = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("RSA-PSS")),
+                    ("modulusLength", Value::Number(2048.0)),
+                    ("publicExponent", rsa_exponent()),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let pss_params = crypto_dict(vec![
+            ("name", Value::string("RSA-PSS")),
+            ("saltLength", Value::Number(32.0)),
+        ]);
+        let pss_data = crypto_bytes(b"rsa pss message");
+        let pss_sig = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                pss_params.clone(),
+                pss.get_property("privateKey"),
+                pss_data.clone(),
+            ],
+        ));
+        let pss_ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![pss_params, pss.get_property("publicKey"), pss_sig, pss_data],
+        ));
+        assert!(pss_ok.to_bool());
+
+        let oaep = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("RSA-OAEP")),
+                    ("modulusLength", Value::Number(2048.0)),
+                    ("publicExponent", rsa_exponent()),
+                    ("hash", Value::string("SHA-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt", "decrypt"]),
+            ],
+        ));
+        let oaep_ct = crypto_fulfilled(subtle().call_method(
+            "encrypt",
+            vec![
+                Value::string("RSA-OAEP"),
+                oaep.get_property("publicKey"),
+                crypto_bytes(b"oaep"),
+            ],
+        ));
+        let oaep_pt = crypto_fulfilled(subtle().call_method(
+            "decrypt",
+            vec![
+                Value::string("RSA-OAEP"),
+                oaep.get_property("privateKey"),
+                oaep_ct,
+            ],
+        ));
+        assert_eq!(w3cos_core::binary::bytes_of(&oaep_pt).unwrap(), b"oaep");
+    }
+
+    #[test]
+    fn subtle_crypto_ecdsa_ecdh_ed25519_and_x25519() {
+        setup();
+        for (curve, hash, field_len) in [
+            ("P-256", "SHA-256", 32usize),
+            ("P-384", "SHA-384", 48usize),
+            ("P-521", "SHA-512", 66usize),
+        ] {
+            let pair = crypto_fulfilled(subtle().call_method(
+                "generateKey",
+                vec![
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string(curve)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign", "verify"]),
+                ],
+            ));
+            let params = crypto_dict(vec![
+                ("name", Value::string("ECDSA")),
+                ("hash", Value::string(hash)),
+            ]);
+            let data = crypto_bytes(b"ecdsa");
+            let signature = crypto_fulfilled(subtle().call_method(
+                "sign",
+                vec![
+                    params.clone(),
+                    pair.get_property("privateKey"),
+                    data.clone(),
+                ],
+            ));
+            assert_eq!(
+                w3cos_core::binary::bytes_of(&signature).unwrap().len(),
+                field_len * 2
+            );
+            let ok = crypto_fulfilled(subtle().call_method(
+                "verify",
+                vec![params, pair.get_property("publicKey"), signature, data],
+            ));
+            assert!(ok.to_bool(), "{curve}");
+            let spki = crypto_fulfilled(subtle().call_method(
+                "exportKey",
+                vec![Value::string("spki"), pair.get_property("publicKey")],
+            ));
+            let pkcs8 = crypto_fulfilled(subtle().call_method(
+                "exportKey",
+                vec![Value::string("pkcs8"), pair.get_property("privateKey")],
+            ));
+            let imported_public = crypto_fulfilled(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("spki"),
+                    spki,
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string(curve)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["verify"]),
+                ],
+            ));
+            assert_eq!(
+                imported_public.get_property("type").to_js_string(),
+                "public"
+            );
+            let imported_private = crypto_fulfilled(subtle().call_method(
+                "importKey",
+                vec![
+                    Value::string("pkcs8"),
+                    pkcs8,
+                    crypto_dict(vec![
+                        ("name", Value::string("ECDSA")),
+                        ("namedCurve", Value::string(curve)),
+                    ]),
+                    Value::Bool(true),
+                    crypto_usages(&["sign"]),
+                ],
+            ));
+            assert_eq!(
+                imported_private.get_property("type").to_js_string(),
+                "private"
+            );
+        }
+
+        let alice = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("namedCurve", Value::string("P-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let bob = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("namedCurve", Value::string("P-256")),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let alice_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("public", bob.get_property("publicKey")),
+                ]),
+                alice.get_property("privateKey"),
+                Value::Null,
+            ],
+        ));
+        let bob_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("ECDH")),
+                    ("public", alice.get_property("publicKey")),
+                ]),
+                bob.get_property("privateKey"),
+                Value::Number(256.0),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&alice_bits).unwrap(),
+            w3cos_core::binary::bytes_of(&bob_bits).unwrap()
+        );
+        assert_eq!(w3cos_core::binary::bytes_of(&alice_bits).unwrap().len(), 32);
+
+        let ed_jwk = crypto_dict(vec![
+            ("kty", Value::string("OKP")),
+            ("crv", Value::string("Ed25519")),
+            (
+                "d",
+                Value::string("nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A"),
+            ),
+            (
+                "x",
+                Value::string("11qYAYKxCrfVS_7TyWQHOg7hcvPapjMlrwIaaPcHURo"),
+            ),
+        ]);
+        let ed_private = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("jwk"),
+                ed_jwk,
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        let ed_sig = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![Value::string("Ed25519"), ed_private, crypto_bytes(b"")],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&ed_sig).unwrap(),
+            crypto_hex(
+                "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+            )
+        );
+        let ed_pair = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign", "verify"]),
+            ],
+        ));
+        let ed_data = crypto_bytes(b"hello ed25519");
+        let generated_sig = crypto_fulfilled(subtle().call_method(
+            "sign",
+            vec![
+                Value::string("Ed25519"),
+                ed_pair.get_property("privateKey"),
+                ed_data.clone(),
+            ],
+        ));
+        let ed_ok = crypto_fulfilled(subtle().call_method(
+            "verify",
+            vec![
+                Value::string("Ed25519"),
+                ed_pair.get_property("publicKey"),
+                generated_sig,
+                ed_data,
+            ],
+        ));
+        assert!(ed_ok.to_bool());
+        let ed_spki = crypto_fulfilled(subtle().call_method(
+            "exportKey",
+            vec![Value::string("spki"), ed_pair.get_property("publicKey")],
+        ));
+        let ed_pkcs8 = crypto_fulfilled(subtle().call_method(
+            "exportKey",
+            vec![Value::string("pkcs8"), ed_pair.get_property("privateKey")],
+        ));
+        let ed_imported = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("spki"),
+                ed_spki,
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["verify"]),
+            ],
+        ));
+        assert_eq!(ed_imported.get_property("type").to_js_string(), "public");
+        let ed_imported_private = crypto_fulfilled(subtle().call_method(
+            "importKey",
+            vec![
+                Value::string("pkcs8"),
+                ed_pkcs8,
+                Value::string("Ed25519"),
+                Value::Bool(true),
+                crypto_usages(&["sign"]),
+            ],
+        ));
+        assert_eq!(
+            ed_imported_private.get_property("type").to_js_string(),
+            "private"
+        );
+
+        let x_alice = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("X25519"),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits", "deriveKey"]),
+            ],
+        ));
+        let x_bob = crypto_fulfilled(subtle().call_method(
+            "generateKey",
+            vec![
+                Value::string("X25519"),
+                Value::Bool(true),
+                crypto_usages(&["deriveBits"]),
+            ],
+        ));
+        let x_alice_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("X25519")),
+                    ("public", x_bob.get_property("publicKey")),
+                ]),
+                x_alice.get_property("privateKey"),
+                Value::Null,
+            ],
+        ));
+        let x_bob_bits = crypto_fulfilled(subtle().call_method(
+            "deriveBits",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("X25519")),
+                    ("public", x_alice.get_property("publicKey")),
+                ]),
+                x_bob.get_property("privateKey"),
+                Value::Number(256.0),
+            ],
+        ));
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&x_alice_bits).unwrap(),
+            w3cos_core::binary::bytes_of(&x_bob_bits).unwrap()
+        );
+        let derived = crypto_fulfilled(subtle().call_method(
+            "deriveKey",
+            vec![
+                crypto_dict(vec![
+                    ("name", Value::string("X25519")),
+                    ("public", x_bob.get_property("publicKey")),
+                ]),
+                x_alice.get_property("privateKey"),
+                crypto_dict(vec![
+                    ("name", Value::string("AES-GCM")),
+                    ("length", Value::Number(256.0)),
+                ]),
+                Value::Bool(true),
+                crypto_usages(&["encrypt"]),
+            ],
+        ));
+        let derived_raw = crypto_fulfilled(
+            subtle().call_method("exportKey", vec![Value::string("raw"), derived]),
+        );
+        assert_eq!(
+            w3cos_core::binary::bytes_of(&derived_raw).unwrap(),
+            w3cos_core::binary::bytes_of(&x_alice_bits).unwrap()
         );
     }
 
