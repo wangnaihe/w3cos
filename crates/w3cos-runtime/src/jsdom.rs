@@ -23837,6 +23837,7 @@ pub fn drain_microtasks() -> usize {
         ran += crate::audio_web::poll_live_outputs();
         ran += crate::gamepad_web::poll();
         ran += crate::serial_web::poll_serial_io();
+        ran += crate::midi_web::poll_midi();
         ran += crate::device_access_web::poll_device_events();
         ran += crate::sensors_web::poll_platform_samples();
         ran += crate::geolocation_web::poll_platform_events();

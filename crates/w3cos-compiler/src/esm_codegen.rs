@@ -7109,12 +7109,8 @@ export function navigatorLegacyShape() {
 }
 let midiLog = "";
 export function midiShape() {
-  navigator.requestMIDIAccess().then((access) => {
-    midiLog = (access instanceof MIDIAccess) + ":" +
-      (access.inputs instanceof MIDIInputMap) + ":" +
-      (access.outputs instanceof MIDIOutputMap) + ":" +
-      access.inputs.size + ":" + access.outputs.size + ":" +
-      access.sysexEnabled + ":" + typeof access.addEventListener;
+  navigator.requestMIDIAccess().catch((error) => {
+    midiLog = error.name;
   });
   navigator.requestMIDIAccess({ sysex: true }).catch((error) => {
     midiLog += ":" + error.name;
@@ -7126,6 +7122,54 @@ export function midiShape() {
     typeof navigator.requestMIDIAccess + ":" + midiLog;
 }
 export function getMidiLog() { return midiLog; }
+let midiGrantedLog = "";
+export function midiGrantedShape() {
+  navigator.requestMIDIAccess().then((access) => {
+    midiGrantedLog = (access instanceof MIDIAccess) + ":" +
+      (access.inputs instanceof MIDIInputMap) + ":" +
+      (access.outputs instanceof MIDIOutputMap) + ":" +
+      access.inputs.size + ":" + access.outputs.size + ":" +
+      access.sysexEnabled + ":" + typeof access.addEventListener;
+  });
+  navigator.requestMIDIAccess({ sysex: true }).catch((error) => {
+    midiGrantedLog += ":" + error.name;
+  });
+  return midiGrantedLog;
+}
+export function getMidiGrantedLog() { return midiGrantedLog; }
+let midiSysexLog = "";
+export function midiSysexShape() {
+  navigator.requestMIDIAccess({ sysex: true }).then((access) => {
+    midiSysexLog = access.sysexEnabled + ":" + access.inputs.size;
+  });
+  return midiSysexLog;
+}
+export function getMidiSysexLog() { return midiSysexLog; }
+let midiPortLog = "";
+export function midiPortShape() {
+  navigator.requestMIDIAccess().then((access) => {
+    const input = access.inputs.get("in-1");
+    const output = access.outputs.get("out-1");
+    midiPortLog = (input instanceof MIDIInput) + ":" +
+      (output instanceof MIDIOutput) + ":" +
+      input.state + ":" + output.connection;
+    output.send([0x90, 0x40, 0x40], 1);
+    try {
+      output.send([0xF0, 1, 0xF7]);
+      midiPortLog += ":sent-sysex";
+    } catch (error) {
+      midiPortLog += ":" + error.name;
+    }
+    access.addEventListener("statechange", (event) => {
+      midiPortLog += ":sc:" + event.port.id;
+    });
+    input.addEventListener("midimessage", (event) => {
+      midiPortLog += ":msg:" + event.data[1];
+    });
+  });
+  return midiPortLog;
+}
+export function getMidiPortLog() { return midiPortLog; }
 let encryptedMediaLog = "";
 export function encryptedMediaShape() {
   const message = new MediaKeyMessageEvent("message", {
@@ -9349,8 +9393,59 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getMidiLog(vec![]);
     assert!(
+        matches_js_string!(&r, s, s == "NotAllowedError:NotAllowedError"),
+        "Web MIDI denied midi and sysex request lifecycle: {r:?}"
+    );
+    w3cos_runtime::capability_gate::grant("midi");
+    let r = m0::m0_midiGrantedShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == ""),
+        "Web MIDI granted request surface: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getMidiGrantedLog(vec![]);
+    assert!(
         matches_js_string!(&r, s, s == "true:true:true:0:0:false:function:SecurityError"),
         "Web MIDI empty host registry and sysex permission lifecycle: {r:?}"
+    );
+    w3cos_runtime::capability_gate::grant("midi-sysex");
+    let _ = m0::m0_midiSysexShape(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getMidiSysexLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:0"),
+        "Web MIDI sysex grant enables MIDIAccess.sysexEnabled: {r:?}"
+    );
+    w3cos_runtime::capability_gate::reset();
+    w3cos_runtime::capability_gate::grant("midi");
+    w3cos_runtime::midi_web::reset();
+    w3cos_runtime::midi_web::update_midi_port(
+        w3cos_runtime::midi_web::MidiPortState {
+            id: "in-1".into(),
+            kind: w3cos_runtime::midi_web::MidiPortKind::Input,
+            manufacturer: Some("W3COS".into()),
+            name: Some("Virtual In".into()),
+            version: Some("1".into()),
+            connected: true,
+        },
+    );
+    w3cos_runtime::midi_web::update_midi_port(
+        w3cos_runtime::midi_web::MidiPortState {
+            id: "out-1".into(),
+            kind: w3cos_runtime::midi_web::MidiPortKind::Output,
+            manufacturer: Some("W3COS".into()),
+            name: Some("Virtual Out".into()),
+            version: Some("1".into()),
+            connected: true,
+        },
+    );
+    let _ = m0::m0_midiPortShape(vec![]);
+    w3cos_runtime::jsdom::drain_microtasks();
+    w3cos_runtime::midi_web::dispatch_midi_message("in-1", &[0x90, 0x40, 0x7f]);
+    let r = m0::m0_getMidiPortLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:connected:closed:InvalidAccessError:msg:64"),
+        "Web MIDI host port lifecycle, sysex send denial and input delivery: {r:?}"
     );
     let r = m0::m0_encryptedMediaShape(vec![]);
     assert!(

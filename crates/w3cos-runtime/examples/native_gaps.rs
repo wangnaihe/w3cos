@@ -11,13 +11,15 @@
 //! open), a system-tray adapter (or an honest `NotSupportedError` when the
 //! session has no status watcher), display capture, Web Serial (permission
 //! or adapter rejection, then `NotFoundError` for a filter that matches
-//! nothing), a TCP echo, a WebNN add, and Gamepad enumeration through the
+//! nothing), Web MIDI (`midi` grant then truthful empty or real port maps),
+//! desktop `speechSynthesis` (or empty voices / `synthesis-unavailable`),
+//! a TCP echo, a WebNN add, and Gamepad enumeration through the
 //! desktop adapter (or the host snapshot path).
 //! Rasterizes with the CPU renderer.
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -503,6 +505,9 @@ fn main() {
     let serial_before = await_value(
         w3cos_runtime::device_access_web::serial_value().call_method("requestPort", vec![]),
     );
+    let midi_before = await_value(
+        w3cos_runtime::midi_web::request_midi_access_value().call(Value::Undefined, vec![]),
+    );
 
     let denied = await_value(namespace.get_property("process").call_method(
         "exec",
@@ -523,6 +528,7 @@ fn main() {
         "webnn",
         "w3cos-keyring",
         "serial",
+        "midi",
     ] {
         capability_gate::grant(name);
     }
@@ -596,6 +602,9 @@ fn main() {
                 ]))]),
             )]))],
         ),
+    );
+    let midi_after = await_value(
+        w3cos_runtime::midi_web::request_midi_access_value().call(Value::Undefined, vec![]),
     );
     let capture = await_value(
         namespace
@@ -709,6 +718,29 @@ fn main() {
             serial_before_text.as_str(),
             "NotAllowedError" | "NotFoundError"
         ) && serial_after_text == "NotFoundError",
+    );
+    let midi_before_text = match &midi_before {
+        Ok(_) => "unexpected success".to_string(),
+        Err(err) => err.clone(),
+    };
+    let midi_after_text = match &midi_after {
+        Ok(access) => format!(
+            "in {} out {}",
+            access
+                .get_property("inputs")
+                .get_property("size")
+                .to_number(),
+            access
+                .get_property("outputs")
+                .get_property("size")
+                .to_number()
+        ),
+        Err(err) => err.clone(),
+    };
+    row(
+        "midi",
+        &format!("{midi_before_text} / {midi_after_text}"),
+        midi_before_text == "NotAllowedError" && midi_after.is_ok(),
     );
     row(
         "tcp echo",

@@ -558,9 +558,15 @@ precede ecosystem breadth or migration tooling.
 - [x] Expose Web MIDI (`navigator.requestMIDIAccess`, `MIDIAccess`, port/map
   identities and MIDI events) with Promise access, live host-injectable input
   and output maps, connection/message dispatch, port open/close lifecycle and
-  validated output recording. Physical discovery, system-exclusive permission
-  and hardware I/O remain platform-adapter work and emit compatibility
-  warnings.
+  validated output recording.
+- [x] Wire desktop Web MIDI hardware I/O through `midir` (`web-midi`): Linux
+  ALSA, macOS CoreMIDI and Windows WinMM for physical discovery, reader-thread
+  `midimessage` delivery, `MIDIOutput.send`, port `open`/`close` and polled
+  hot-plug `statechange`. `midi` is required for access; `midi-sysex` is
+  required for `sysex: true` and for `0xF0`..=`0xF7` messages. Denied requests
+  reject `NotAllowedError` / `SecurityError`. Headless hosts and missing
+  devices return empty maps. Host injection remains for tests. Ordinary AOT
+  linkage leaves the feature off. Android, iOS and OHOS keep empty maps.
 - [x] Expose the Encrypted Media Extensions base surface
   (`navigator.requestMediaKeySystemAccess`, media-key identities and
   `MediaKeyMessageEvent`) with request validation and Promise-compatible

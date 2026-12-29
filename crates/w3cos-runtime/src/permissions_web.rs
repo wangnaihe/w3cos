@@ -86,6 +86,7 @@ fn state_for(name: &str) -> Option<String> {
         | "microphone"
         | "geolocation"
         | "midi"
+        | "midi-sysex"
         | "push"
         | "persistent-storage"
         | "background-sync"
@@ -144,7 +145,10 @@ pub fn permissions_value() -> Value {
                     "permissions.query requires a permission descriptor",
                 )]);
             }
-            let name = descriptor.get_property("name").to_js_string();
+            let mut name = descriptor.get_property("name").to_js_string();
+            if name == "midi" && descriptor.get_property("sysex").to_bool() {
+                name = "midi-sysex".into();
+            }
             let Some(state) = state_for(&name) else {
                 return w3cos_core::promise::reject(vec![error(
                     "TypeError",
