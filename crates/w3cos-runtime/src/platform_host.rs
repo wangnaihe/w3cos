@@ -78,6 +78,7 @@ pub fn reset_overrides() {
     WAKE_HELD.with(|slot| *slot.borrow_mut() = false);
     crate::camera::reset_overrides();
     crate::eyedropper_host::reset();
+    crate::badging_host::reset();
 }
 
 /// Replaces host camera enumeration (`Some(vec![])` means "no cameras").

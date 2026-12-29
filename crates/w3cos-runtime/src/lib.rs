@@ -14,6 +14,7 @@ pub mod audio_param;
 pub mod audio_render;
 pub mod audio_web;
 mod background_image;
+pub mod badging_host;
 pub mod badging_web;
 pub mod barcode_detection_web;
 pub mod battery_web;
