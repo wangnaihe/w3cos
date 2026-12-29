@@ -8,7 +8,9 @@ pub mod animations_web;
 #[cfg(feature = "web-media-advanced")]
 pub mod audio_decode;
 pub mod audio_device;
+pub mod audio_dsp;
 pub mod audio_input;
+pub mod audio_param;
 pub mod audio_render;
 pub mod audio_web;
 mod background_image;

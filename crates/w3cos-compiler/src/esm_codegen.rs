@@ -8574,6 +8574,51 @@ export function webAudioSinkShape() {
   return typeof ctx.setSinkId + ":" + typeof ctx.sinkId;
 }
 export function getWebAudioSinkLog() { return sinkLog; }
+let paramNodesLog = "";
+export function webAudioParamNodesShape() {
+  let errors = "";
+  const probe = new OfflineAudioContext(1, 1, 8);
+  try { probe.createGain().gain.setValueAtTime(NaN, 0); } catch (e) { errors += e.name; }
+  try { probe.createGain().gain.setValueAtTime(1, -1); } catch (e) { errors += ":" + e.name; }
+  try { probe.createGain().gain.exponentialRampToValueAtTime(0, 1); } catch (e) { errors += ":" + e.name; }
+  const ctx = new OfflineAudioContext(1, 8, 8);
+  const src = ctx.createConstantSource();
+  const gain = ctx.createGain();
+  gain.gain.setValueAtTime(0, 0);
+  gain.gain.linearRampToValueAtTime(1, 1);
+  src.connect(gain);
+  gain.connect(ctx.destination);
+  src.start();
+  let ramp = "";
+  ctx.startRendering().then((buffer) => {
+    const data = buffer.getChannelData(0);
+    ramp = (data[0] < 0.1) + ":" + (data[4] > 0.4 && data[4] < 0.6) + ":" + (data[7] > 0.8);
+  });
+  const delayCtx = new OfflineAudioContext(1, 4, 8);
+  const tone = delayCtx.createConstantSource();
+  tone.offset.value = 0.5;
+  const delay = delayCtx.createDelay();
+  delay.delayTime.value = 0.25;
+  const analyser = delayCtx.createAnalyser();
+  analyser.fftSize = 32;
+  tone.connect(delay);
+  delay.connect(analyser);
+  analyser.connect(delayCtx.destination);
+  tone.start();
+  delayCtx.startRendering().then((buffer) => {
+    const data = buffer.getChannelData(0);
+    const time = new Float32Array(32);
+    analyser.getFloatTimeDomainData(time);
+    let saw = false;
+    for (let i = 0; i < time.length; i++) {
+      if (time[i] > 0.1) saw = true;
+    }
+    paramNodesLog = ramp + ":" + errors + ":" + (data[0] === 0) + ":" + (data[2] > 0.4) + ":" + saw;
+  });
+  probe.audioWorklet.addModule("x.js").catch((e) => { paramNodesLog += ":" + e.name; });
+  return typeof AudioParam + ":" + typeof BiquadFilterNode + ":" + typeof AnalyserNode;
+}
+export function getWebAudioParamNodesLog() { return paramNodesLog; }
 let workerLog = "";
 export function workerShape() {
   const channel = new MessageChannel();
@@ -10077,6 +10122,17 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "true:none:1:true:2:virtual-speakers:3:NotFoundError"),
         "setSinkId none/error/default/switch: {r:?}"
+    );
+    let r = m0::m0_webAudioParamNodesShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:function:function"),
+        "AudioParam/BiquadFilterNode/AnalyserNode identity: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebAudioParamNodesLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:true:true:TypeError:RangeError:RangeError:true:true:true:NotSupportedError"),
+        "AudioParam ramp, exceptions, delay and analyser data: {r:?}"
     );
     let r = m0::m0_workerShape(vec![]);
     assert!(

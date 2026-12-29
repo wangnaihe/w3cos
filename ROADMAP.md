@@ -303,9 +303,17 @@ suite is red.
   shared by `OfflineAudioContext.startRendering()` and real-time
   `AudioContext` output on the default device through cpal (macOS, Windows,
   Linux desktop).
-- [ ] Render AudioParam automation timelines and AudioParam inputs, and the
-  remaining processing nodes (biquad/IIR, delay, convolver, compressor,
-  wave shaper, panner, analyser data, channel splitter/merger).
+- [x] Render AudioParam automation timelines (`setValueAtTime`, linear and
+  exponential ramps, `setTargetAtTime`, `setValueCurveAtTime`,
+  `cancelScheduledValues`, `cancelAndHoldAtTime`) against the audio clock,
+  mix AudioParam inputs with the intrinsic value, and process biquad/IIR,
+  delay (including one-quantum feedback cycles), convolver, compressor,
+  wave shaper, analyser time/frequency data, and channel splitter/merger.
+  `PannerNode`, script processor, media-element source and media-stream
+  destination still render silence. AudioWorklet processor execution still
+  rejects.
+- [ ] Render `PannerNode` (3D) and remaining media-element / media-stream
+  destination / script-processor nodes.
 - [x] `BaseAudioContext.decodeAudioData` decodes WAV/PCM, MP3, OGG/Vorbis and
   FLAC through `symphonia` into a real `AudioBuffer` (Promise plus optional
   legacy callbacks). Corrupt or unsupported bytes reject `EncodingError`.
