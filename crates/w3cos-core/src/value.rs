@@ -2656,7 +2656,8 @@ pub fn install_fast_dom_listener(hook: fn(u32, &str, &[Value]) -> bool) {
     let _ = FAST_DOM_LISTENER.set(hook);
 }
 
-/// Runtime hook for unshadowed `appendChild` / `removeChild` / `matches`.
+/// Runtime hook for unshadowed DOM methods such as `appendChild`,
+/// `insertBefore`, `querySelector`, and `setAttribute`.
 ///
 /// The first registration wins.
 pub fn install_fast_dom_method(hook: fn(&Value, &str, &[Value]) -> Option<Value>) {
@@ -3549,8 +3550,15 @@ fn dom_shape_method_key(key: &str) -> bool {
             | "insertBefore"
             | "removeChild"
             | "replaceChild"
+            | "replaceChildren"
+            | "cloneNode"
             | "matches"
             | "webkitMatchesSelector"
+            | "querySelector"
+            | "querySelectorAll"
+            | "getAttribute"
+            | "setAttribute"
+            | "hasAttribute"
             | "createElement"
             | "createElementNS"
             | "createTextNode"
@@ -5110,8 +5118,17 @@ impl Value {
                 | "createTextNode"
                 | "appendChild"
                 | "removeChild"
+                | "insertBefore"
+                | "replaceChild"
+                | "cloneNode"
                 | "matches"
                 | "webkitMatchesSelector"
+                | "querySelector"
+                | "querySelectorAll"
+                | "replaceChildren"
+                | "getAttribute"
+                | "setAttribute"
+                | "hasAttribute"
         ) {
             return self.get_property(key).call_slice(self.clone(), args);
         }
