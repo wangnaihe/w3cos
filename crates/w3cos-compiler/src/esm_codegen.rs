@@ -7905,6 +7905,7 @@ export function pressureShape() {
       (record instanceof PressureRecord) + ":" + (sourceObserver === observer);
   });
   observer.observe("cpu").then(() => { pressureLog += "O"; });
+  observer.observe("thermals").catch((error) => { pressureLog += "U" + error.name; });
   return typeof PressureObserver + ":" + typeof PressureRecord + ":" +
     (observer instanceof PressureObserver) + ":" +
     PressureObserver.knownSources[0] + ":" +
@@ -9743,8 +9744,8 @@ fn main() {
     w3cos_runtime::jsdom::drain_microtasks();
     let r = m0::m0_getPressureLog(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "O:cpu:critical:true:true"),
-        "PressureObserver Promise and host-injected asynchronous record delivery: {r:?}"
+        matches_js_string!(&r, s, s.contains('O') && s.contains(":cpu:critical:true:true") && s.contains("UNotSupportedError")),
+        "PressureObserver Promise, host-injected delivery and unsupported-source rejection: {r:?}"
     );
     let r = m0::m0_fragmentDirectiveShape(vec![]);
     assert!(

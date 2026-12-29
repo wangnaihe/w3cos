@@ -40,6 +40,7 @@ pub mod close_watcher_web;
 pub mod compat_web;
 pub mod compositor;
 pub mod cookie_store_web;
+pub(crate) mod cpu_pressure;
 pub mod credentials_web;
 pub mod css_rules_web;
 pub mod css_typed_om_web;

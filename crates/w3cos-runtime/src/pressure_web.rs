@@ -1,9 +1,11 @@
-//! Compute Pressure API with host-injectable CPU pressure records.
+//! Compute Pressure API with live desktop CPU telemetry and host injection.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Once;
+use std::time::Duration;
 
+use crate::cpu_pressure::{self, OpenResult};
 use crate::jsdom::realm_function;
 use w3cos_core::Value;
 
@@ -135,16 +137,13 @@ pub fn pressure_observer_class() -> Value {
                         "Only the cpu pressure source is defined",
                     )]);
                 }
-                static WARNING: Once = Once::new();
-                WARNING.call_once(|| {
-                    eprintln!(
-                        "[w3cos] warning: PressureObserver is active but receives records only \
-                         when a host CPU-pressure telemetry adapter injects them"
-                    );
-                });
                 let sources = this.get_property("__w3cos_sources");
                 if !sources.iter().any(|item| item.to_js_string() == source) {
                     sources.call_method("push", vec![Value::string(&source)]);
+                }
+                match sync_sampler() {
+                    OpenResult::Missing(_) => warn_missing_adapter(),
+                    OpenResult::HostOnly | OpenResult::Live => {}
                 }
                 w3cos_core::promise::resolve(vec![Value::Undefined])
             }),
@@ -163,6 +162,7 @@ pub fn pressure_observer_class() -> Value {
                     .filter(|item| item.to_js_string() != source)
                     .collect();
                 this.set_property("__w3cos_sources", Value::array(retained));
+                let _ = sync_sampler();
                 Value::Undefined
             }),
         );
@@ -171,6 +171,7 @@ pub fn pressure_observer_class() -> Value {
             realm_function(generation, |this, _| {
                 this.set_property("__w3cos_sources", Value::array(Vec::new()));
                 this.set_property("__w3cos_records", Value::array(Vec::new()));
+                let _ = sync_sampler();
                 Value::Undefined
             }),
         );
@@ -184,6 +185,53 @@ pub fn pressure_observer_class() -> Value {
     })
 }
 
+fn warn_missing_adapter() {
+    static WARNING: Once = Once::new();
+    WARNING.call_once(|| {
+        eprintln!(
+            "[w3cos] warning: PressureObserver is active but receives records only \
+             when a host CPU-pressure telemetry adapter injects them"
+        );
+    });
+}
+
+fn observer_watches_cpu(observer: &Value) -> bool {
+    observer
+        .get_property("__w3cos_sources")
+        .iter()
+        .any(|item| item.to_js_string() == "cpu")
+}
+
+fn sync_sampler() -> OpenResult {
+    OBSERVERS.with(|observers| {
+        observers
+            .borrow_mut()
+            .retain(|observer| observer.is_object());
+    });
+    let mut interval = None::<Duration>;
+    OBSERVERS.with(|observers| {
+        for observer in observers.borrow().iter() {
+            if !observer_watches_cpu(observer) {
+                continue;
+            }
+            let requested = cpu_pressure::interval_from_ms(
+                observer.get_property("__w3cos_sample_interval").to_number(),
+            );
+            interval = Some(match interval {
+                Some(current) => current.min(requested),
+                None => requested,
+            });
+        }
+    });
+    match interval {
+        Some(interval) => cpu_pressure::ensure_sampling(interval),
+        None => {
+            cpu_pressure::stop_sampling();
+            OpenResult::HostOnly
+        }
+    }
+}
+
 pub fn reset_realm() {
     PRESSURE_OBSERVER_CLASS.with(|slot| {
         slot.borrow_mut().take();
@@ -192,6 +240,25 @@ pub fn reset_realm() {
         slot.borrow_mut().take();
     });
     OBSERVERS.with(|observers| observers.borrow_mut().clear());
+    cpu_pressure::reset();
+}
+
+pub(crate) fn poll_platform_samples() -> usize {
+    let samples = cpu_pressure::take_samples();
+    let count = samples.len();
+    for sample in samples {
+        let _ = update_pressure("cpu", sample.state.as_str(), sample.time);
+    }
+    count
+}
+
+pub(crate) fn next_sample_deadline() -> Option<std::time::Instant> {
+    cpu_pressure::next_deadline()
+}
+
+/// Name of the live CPU-pressure backend, or `"unavailable"`.
+pub fn platform_backend_name() -> &'static str {
+    cpu_pressure::backend_name()
 }
 
 /// Inject a platform pressure reading. Returns false for unknown sources or
@@ -228,6 +295,7 @@ pub fn update_pressure(source: &str, state: &str, time: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::collections::HashMap;
     use std::rc::Rc;
 
     use super::*;
@@ -310,6 +378,92 @@ mod tests {
                 .get_property("oldRealmMarker")
                 .is_undefined()
         );
+        reset_realm();
+    }
+
+    #[test]
+    fn unsupported_sources_are_rejected_and_invalid_host_records_are_dropped() {
+        reset_realm();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        let observer = w3cos_core::class::construct(
+            &pressure_observer_class(),
+            vec![Value::function(|_, _| Value::Undefined)],
+        );
+        let rejected = observer.call_method("observe", vec![Value::string("gpu")]);
+        let error = Rc::new(RefCell::new(String::new()));
+        let error_for_catch = Rc::clone(&error);
+        rejected.call_method(
+            "catch",
+            vec![Value::function(move |_, args| {
+                *error_for_catch.borrow_mut() = args[0].get_property("name").to_js_string();
+                Value::Undefined
+            })],
+        );
+        crate::jsdom::drain_microtasks();
+        assert_eq!(error.borrow().as_str(), "NotSupportedError");
+        assert!(!update_pressure("cpu", "overheating", 1.0));
+        assert!(!update_pressure("gpu", "nominal", 1.0));
+        reset_realm();
+    }
+
+    fn pump_until(mut ready: impl FnMut() -> bool) -> bool {
+        for _ in 0..40 {
+            crate::jsdom::drain_microtasks();
+            if ready() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        false
+    }
+
+    #[test]
+    fn fixture_psi_reaches_an_observing_callback() {
+        reset_realm();
+        crate::dom::reset_document();
+        crate::jsdom::reset_bridge();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("pressure")).unwrap();
+        std::fs::write(dir.path().join("stat"), "cpu  100 0 50 850 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(
+            dir.path().join("pressure").join("cpu"),
+            "some avg10=40.00 avg60=0.00 avg300=0.00 total=1\n",
+        )
+        .unwrap();
+        crate::cpu_pressure::set_proc_root(Some(dir.path().to_path_buf()));
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let log_for_callback = Rc::clone(&log);
+        let observer = w3cos_core::class::construct(
+            &pressure_observer_class(),
+            vec![
+                Value::function(move |_, args| {
+                    let record = args[0].get_property("0");
+                    log_for_callback.borrow_mut().push(format!(
+                        "{}:{}",
+                        record.get_property("source").to_js_string(),
+                        record.get_property("state").to_js_string()
+                    ));
+                    Value::Undefined
+                }),
+                Value::object(HashMap::from([(
+                    "sampleInterval".into(),
+                    Value::Number(10.0),
+                )])),
+            ],
+        );
+        observer.call_method("observe", vec![Value::string("cpu")]);
+        assert!(pump_until(|| log
+            .borrow()
+            .iter()
+            .any(|row| row == "cpu:serious")));
+        observer.call_method("unobserve", vec![Value::string("cpu")]);
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        crate::jsdom::drain_microtasks();
+        log.borrow_mut().clear();
+        std::thread::sleep(std::time::Duration::from_millis(40));
+        crate::jsdom::drain_microtasks();
+        assert!(log.borrow().is_empty());
         reset_realm();
     }
 }

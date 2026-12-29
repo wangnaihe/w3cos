@@ -13,6 +13,8 @@
 //! or adapter rejection, then `NotFoundError` for a filter that matches
 //! nothing), Web MIDI (`midi` grant then truthful empty or real port maps),
 //! desktop `speechSynthesis` (or empty voices / `synthesis-unavailable`),
+//! Compute Pressure live CPU telemetry (or the host-injection path when
+//! this platform has no `/proc` / host_statistics / GetSystemTimes source),
 //! a TCP echo, a WebNN add, and Gamepad enumeration through the
 //! desktop adapter (or the host snapshot path).
 //! Rasterizes with the CPU renderer.
@@ -112,6 +114,46 @@ fn speech_synthesis_probe() -> (String, bool) {
         ),
         true,
     )
+}
+
+fn pressure_probe() -> (String, bool) {
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let states_for_callback = Rc::clone(&states);
+    let observer = w3cos_core::class::construct(
+        &w3cos_runtime::pressure_web::pressure_observer_class(),
+        vec![
+            Value::function(move |_, args| {
+                let record = args[0].get_property("0");
+                states_for_callback
+                    .borrow_mut()
+                    .push(record.get_property("state").to_js_string());
+                Value::Undefined
+            }),
+            Value::object(HashMap::from([(
+                "sampleInterval".into(),
+                Value::Number(1_000.0),
+            )])),
+        ],
+    );
+    let _ = await_value(observer.call_method("observe", vec![Value::string("cpu")]));
+    for _ in 0..20 {
+        jsdom::drain_microtasks();
+        if !states.borrow().is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    observer.call_method("disconnect", vec![]);
+    w3cos_runtime::pressure_web::reset_realm();
+    let backend = w3cos_runtime::pressure_web::platform_backend_name();
+    match states.borrow().first() {
+        Some(state) if matches!(state.as_str(), "nominal" | "fair" | "serious" | "critical") => {
+            (format!("{backend} {state}"), true)
+        }
+        Some(state) => (format!("{backend} {state}"), false),
+        None if backend == "unavailable" => ("unavailable".into(), true),
+        None => (format!("{backend} no sample"), true),
+    }
 }
 
 fn gamepad_probe() -> (String, bool) {
@@ -615,6 +657,7 @@ fn main() {
     let webnn = webnn_add();
     let hid = device_probe("hid");
     let usb = device_probe("usb");
+    let pressure = pressure_probe();
 
     dom::set_style_property(dom::body_id(), "margin", "0");
     dom::set_style_property(dom::body_id(), "background", "#101418");
@@ -669,6 +712,7 @@ fn main() {
         Err(err) => err != "NotAllowedError",
     };
     row("battery", &battery_text, battery_ok);
+    row("cpu pressure", &pressure.0, pressure.1);
     let shortcut_text = format!("hits {}", hits.borrow());
     row("shortcut", &shortcut_text, *hits.borrow() == 1);
     let tray_text = match &tray {
