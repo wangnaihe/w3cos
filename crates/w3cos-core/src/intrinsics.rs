@@ -30,6 +30,28 @@ pub fn divide(lhs: &Value, rhs: &Value) -> Value {
     lhs.js_div(rhs)
 }
 
+/// ECMAScript `%` of two Numbers. Integral operands inside the f64 integer
+/// range use integer remainder and skip `fmod`.
+pub fn remainder_number(lhs: f64, rhs: f64) -> f64 {
+    if lhs.is_finite()
+        && rhs.is_finite()
+        && rhs != 0.0
+        && lhs.fract() == 0.0
+        && rhs.fract() == 0.0
+        && lhs.abs() < 9_007_199_254_740_992.0
+        && rhs.abs() < 9_007_199_254_740_992.0
+    {
+        let rem = ((lhs as i64) % (rhs as i64)) as f64;
+        // Integer remainder yields +0. ECMAScript keeps the dividend sign, so
+        // `-6 % 3` and `-0 % 5` are -0.
+        if rem == 0.0 && lhs.is_sign_negative() {
+            return -0.0;
+        }
+        return rem;
+    }
+    lhs % rhs
+}
+
 pub fn remainder(lhs: &Value, rhs: &Value) -> Value {
     lhs.js_rem(rhs)
 }
@@ -70,12 +92,27 @@ pub fn type_of(value: &Value) -> Value {
     Value::string(value.type_of())
 }
 
-fn to_uint32(value: &Value) -> u32 {
-    let number = value.to_number();
+/// ECMAScript `ToUint32` of an already-converted Number.
+///
+/// Values in the common `0 .. 2^32` range truncate toward zero with a cast.
+/// Larger and negative inputs still wrap with modulo `2^32`. This avoids
+/// `rem_euclid`/`fmod` on the hot `>>>` path used by scanners and checksums.
+pub fn to_uint32_number(number: f64) -> u32 {
     if !number.is_finite() || number == 0.0 {
         return 0;
     }
-    number.trunc().rem_euclid(4_294_967_296.0) as u32
+    if (0.0..4_294_967_296.0).contains(&number) {
+        return number as u32;
+    }
+    let truncated = number.trunc();
+    if (0.0..4_294_967_296.0).contains(&truncated) {
+        return truncated as u32;
+    }
+    truncated.rem_euclid(4_294_967_296.0) as u32
+}
+
+fn to_uint32(value: &Value) -> u32 {
+    to_uint32_number(value.to_number())
 }
 
 fn to_int32(value: &Value) -> i32 {
@@ -1486,6 +1523,20 @@ mod tests {
             Value::Number(2_147_483_647.0)
         );
         assert_eq!(bitwise_not(&Value::Number(0.0)), Value::Number(-1.0));
+        assert_eq!(to_uint32_number(-1.0), 4_294_967_295);
+        assert_eq!(to_uint32_number(4_294_967_296.0), 0);
+        assert_eq!(to_uint32_number(4_294_967_297.9), 1);
+        assert_eq!(remainder_number(10.0, 3.0), 1.0);
+        assert_eq!(remainder_number(-5.0, 3.0), -2.0);
+        assert_eq!(remainder_number(5.0, -3.0), 2.0);
+        assert!(remainder_number(-0.0, 5.0).is_sign_negative());
+        assert!(remainder_number(-6.0, 3.0).is_sign_negative());
+        assert!(!remainder_number(6.0, 3.0).is_sign_negative());
+        assert!(!remainder_number(0.0, -5.0).is_sign_negative());
+        assert_eq!(
+            unsigned_right_shift(&Value::Number(6_600_000_000.0), &Value::Number(0.0)),
+            Value::Number(2_305_032_704.0)
+        );
     }
 
     #[test]
