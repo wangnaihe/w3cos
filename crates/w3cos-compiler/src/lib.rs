@@ -1262,6 +1262,12 @@ console.log("Done!");
         assert!(!uses_advanced_web_media(
             r#"Value::string("SpeechRecognition")"#
         ));
+        assert!(!uses_advanced_web_media(
+            r#"Value::string("SpeechSynthesis")"#
+        ));
+        assert!(!uses_advanced_web_media(
+            r#"Value::string("speechSynthesis")"#
+        ));
     }
 
     #[test]

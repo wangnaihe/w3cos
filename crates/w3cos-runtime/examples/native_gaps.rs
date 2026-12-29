@@ -17,7 +17,7 @@
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -71,6 +71,45 @@ fn await_value(promise: Value) -> Result<Value, String> {
         return Err(error);
     }
     ok.borrow().clone().ok_or_else(|| "unresolved".into())
+}
+
+fn speech_synthesis_probe() -> (String, bool) {
+    let synthesis = w3cos_runtime::speech_synthesis_web::speech_synthesis_value();
+    let voices = synthesis.call_method("getVoices", vec![]);
+    let count = voices.get_property("length").to_u32();
+    let backend = w3cos_runtime::speech_synthesis_host::backend_name();
+    if count == 0 {
+        let utterance = w3cos_core::class::construct(
+            &w3cos_runtime::speech_synthesis_web::speech_synthesis_utterance_class(),
+            vec![Value::string("probe")],
+        );
+        let error = Rc::new(RefCell::new(String::new()));
+        let error_for_listener = Rc::clone(&error);
+        utterance.set_property(
+            "onerror",
+            Value::function(move |_, args| {
+                *error_for_listener.borrow_mut() = args
+                    .first()
+                    .map(|event| event.get_property("error").to_js_string())
+                    .unwrap_or_default();
+                Value::Undefined
+            }),
+        );
+        synthesis.call_method("speak", vec![utterance]);
+        jsdom::drain_microtasks();
+        let code = error.borrow().clone();
+        return (
+            format!("{backend} voices 0 {code}"),
+            code == "synthesis-unavailable",
+        );
+    }
+    (
+        format!(
+            "{backend} voices {count} {}",
+            voices.get_property("0").get_property("name").to_js_string()
+        ),
+        true,
+    )
 }
 
 fn gamepad_probe() -> (String, bool) {
@@ -683,6 +722,8 @@ fn main() {
     );
     let (gamepad_text, gamepad_ok) = gamepad_probe();
     row("gamepad", &gamepad_text, gamepad_ok);
+    let (tts_text, tts_ok) = speech_synthesis_probe();
+    row("speechSynthesis", &tts_text, tts_ok);
     row("hid", &hid.0, hid.1);
     row("usb", &usb.0, usb.1);
     let (sensor_text, sensor_ok) = sensor_probe();

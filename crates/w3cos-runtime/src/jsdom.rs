@@ -23747,6 +23747,7 @@ pub fn drain_microtasks() -> usize {
         ran += crate::eventsource::poll_js_events();
         ran += crate::worker_web::poll_js_events();
         ran += crate::speech_web::poll_js_events();
+        ran += crate::speech_synthesis_web::poll_js_events();
         ran += crate::audio_web::poll_live_outputs();
         ran += crate::gamepad_web::poll();
         ran += crate::serial_web::poll_serial_io();
@@ -34969,6 +34970,12 @@ try {
             assert!(window.get_property(name).is_undefined(), "{name}");
         }
         assert!(window.get_property("SpeechRecognition").is_function());
+        assert!(window.get_property("speechSynthesis").is_object());
+        assert!(
+            window
+                .get_property("SpeechSynthesisUtterance")
+                .is_function()
+        );
         let navigator = window.get_property("navigator");
         assert!(navigator.get_property("mediaDevices").is_undefined());
         assert!(navigator.get_property("mediaSession").is_undefined());
