@@ -1430,9 +1430,13 @@ pub fn wrap_text_estimate(
     white_space: WhiteSpace,
 ) -> (Vec<String>, f32) {
     let line_h = font_size * line_height;
-    let lines = wrap_text_with_char_width(text, max_width, white_space, |ch| {
-        estimated_char_width(ch, font_size)
-    });
+    let lines = wrap_text_with_summed_char_width(
+        text,
+        max_width,
+        white_space,
+        crate::line_break::BreakMode::default(),
+        |ch| estimated_char_width(ch, font_size),
+    );
     let height = lines.len() as f32 * line_h;
     (lines, height)
 }
@@ -1494,7 +1498,14 @@ fn text_intrinsic_size_font_slow(
 ) -> (f32, f32) {
     let inner_w =
         (wrap_width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
+    let lines = wrap_text_font_in(
+        content,
+        inner_w,
+        style.font_size,
+        font,
+        style.white_space(),
+        crate::line_break::BreakMode::of(style),
+    );
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
     let h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
@@ -1535,7 +1546,14 @@ fn wrapped_block_height_font_slow(
     font: &fontdue::Font,
 ) -> f32 {
     let inner_w = (width - style.padding_lengths().left - style.padding_lengths().right).max(1.0);
-    let lines = wrap_text_font(content, inner_w, style.font_size, font, style.white_space());
+    let lines = wrap_text_font_in(
+        content,
+        inner_w,
+        style.font_size,
+        font,
+        style.white_space(),
+        crate::line_break::BreakMode::of(style),
+    );
     let line_h = crate::layout::inline_style_line_height(&style);
     let used_line_count = used_text_line_count(content, style, &lines);
     let block_h = if used_line_count == 1 && style.line_height_computed_px().is_none() {
@@ -1952,9 +1970,60 @@ pub fn wrap_text_font(
     font: &fontdue::Font,
     white_space: WhiteSpace,
 ) -> Vec<String> {
-    wrap_text_with_char_width(text, max_width, white_space, |ch| {
+    wrap_text_font_in(
+        text,
+        max_width,
+        font_size,
+        font,
+        white_space,
+        crate::line_break::BreakMode::default(),
+    )
+}
+
+fn wrap_text_font_in(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    font: &fontdue::Font,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+) -> Vec<String> {
+    wrap_text_with_summed_char_width(text, max_width, white_space, mode, |ch| {
         char_advance(ch, font_size, font)
     })
+}
+
+/// CSS wrapping from per-character advances. Soft breaks follow the run's
+/// `BreakMode`, so Latin words stay intact under `white-space: normal`
+/// unless `overflow-wrap` / `word-break` / `line-break` allow another cut.
+fn wrap_text_with_summed_char_width(
+    text: &str,
+    max_width: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<String> {
+    wrap_text_with_run_width_in(text, max_width, white_space, mode, |run| {
+        run.chars().map(&mut char_width).sum()
+    })
+}
+
+fn wrap_text_with_summed_char_width_and_first_line(
+    text: &str,
+    max_width: f32,
+    first_line_width: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    mut char_width: impl FnMut(char) -> f32,
+) -> Vec<String> {
+    wrap_text_with_run_width_and_first_line_in(
+        text,
+        max_width,
+        first_line_width,
+        white_space,
+        mode,
+        |run| run.chars().map(&mut char_width).sum(),
+    )
 }
 
 pub fn wrap_text_with_char_width(
@@ -2218,6 +2287,28 @@ pub fn retained_text_paint_layout_with(
     white_space: WhiteSpace,
     font_identity: u64,
     char_width: impl FnMut(char) -> f32,
+    measure_ink: impl FnMut(&str) -> InkBounds,
+) -> Rc<TextPaintLayout> {
+    retained_text_paint_layout_with_in(
+        text,
+        max_width,
+        font_size,
+        white_space,
+        crate::line_break::BreakMode::default(),
+        font_identity,
+        char_width,
+        measure_ink,
+    )
+}
+
+pub(crate) fn retained_text_paint_layout_with_in(
+    text: &str,
+    max_width: f32,
+    font_size: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    font_identity: u64,
+    char_width: impl FnMut(char) -> f32,
     mut measure_ink: impl FnMut(&str) -> InkBounds,
 ) -> Rc<TextPaintLayout> {
     cached_text_paint_layout(
@@ -2226,10 +2317,11 @@ pub fn retained_text_paint_layout_with(
         &[max_width],
         font_size,
         white_space,
-        crate::line_break::BreakMode::default(),
+        mode,
         font_identity,
         || {
-            let lines = wrap_text_with_char_width(text, max_width, white_space, char_width);
+            let lines =
+                wrap_text_with_summed_char_width(text, max_width, white_space, mode, char_width);
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -2244,6 +2336,30 @@ pub fn retained_text_paint_layout_with_first_line(
     white_space: WhiteSpace,
     font_identity: u64,
     char_width: impl FnMut(char) -> f32,
+    measure_ink: impl FnMut(&str) -> InkBounds,
+) -> Rc<TextPaintLayout> {
+    retained_text_paint_layout_with_first_line_in(
+        text,
+        max_width,
+        first_line_width,
+        font_size,
+        white_space,
+        crate::line_break::BreakMode::default(),
+        font_identity,
+        char_width,
+        measure_ink,
+    )
+}
+
+pub(crate) fn retained_text_paint_layout_with_first_line_in(
+    text: &str,
+    max_width: f32,
+    first_line_width: f32,
+    font_size: f32,
+    white_space: WhiteSpace,
+    mode: crate::line_break::BreakMode,
+    font_identity: u64,
+    char_width: impl FnMut(char) -> f32,
     mut measure_ink: impl FnMut(&str) -> InkBounds,
 ) -> Rc<TextPaintLayout> {
     cached_text_paint_layout(
@@ -2252,14 +2368,15 @@ pub fn retained_text_paint_layout_with_first_line(
         &[first_line_width],
         font_size,
         white_space,
-        crate::line_break::BreakMode::default(),
+        mode,
         font_identity,
         || {
-            let lines = wrap_text_with_char_width_and_first_line(
+            let lines = wrap_text_with_summed_char_width_and_first_line(
                 text,
                 max_width,
                 first_line_width,
                 white_space,
+                mode,
                 char_width,
             );
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
@@ -3070,6 +3187,48 @@ mod tests {
             text.chars().count() as f32
         });
         assert_eq!(lines, vec!["XXXXXX", "XXXXXX"]);
+    }
+
+    #[test]
+    fn ahem_markdown_reply_wraps_on_word_boundaries_for_layout_and_paint() {
+        // Oracle fixture: Ahem 14px, content width 704px (50 glyphs). After
+        // twelve `" appended text can wrap across lines"` chunks the reply is
+        // 10 word-wrapped lines in Chrome. Character wrap packed 9 lines and
+        // split `lines` / `across`.
+        let font = fontdue::Font::from_bytes(
+            include_bytes!("layout_ng/testdata/Ahem.ttf") as &[u8],
+            fontdue::FontSettings::default(),
+        )
+        .unwrap();
+        let text = format!(
+            "Streaming reply.{}",
+            " appended text can wrap across lines".repeat(12)
+        );
+        let layout = wrap_text_font(&text, 704.0, 14.0, &font, WhiteSpace::Normal);
+        let paint = retained_text_paint_layout(&text, 704.0, 14.0, &font, WhiteSpace::Normal);
+        assert_eq!(
+            layout, paint.lines,
+            "layout wrap {layout:?} paint {:?}",
+            paint.lines
+        );
+        assert_eq!(layout.len(), 10, "{layout:?}");
+        let words: Vec<&str> = text.split(' ').collect();
+        for line in &layout {
+            for token in line.split(' ') {
+                assert!(
+                    words.contains(&token),
+                    "soft wrap split a Latin word: {line:?} in {layout:?}"
+                );
+            }
+        }
+        let historical = wrap_text_with_char_width(&text, 704.0, WhiteSpace::Normal, |_| 14.0);
+        assert_eq!(historical.len(), 9, "{historical:?}");
+        assert!(
+            historical
+                .iter()
+                .any(|line| line.ends_with("lin") || line.starts_with("es ")),
+            "character wrap should still split words: {historical:?}"
+        );
     }
 
     #[test]

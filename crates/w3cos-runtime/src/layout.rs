@@ -4770,11 +4770,16 @@ fn cascade_text_intrinsic_size(
         );
     }
     let inner_width = (wrap_width - padding.left - padding.right).max(1.0);
-    let lines = text_layout::wrap_text_with_char_width(
+    let lines = text_layout::wrap_text_with_run_width_in(
         content,
         inner_width,
         style.white_space(),
-        |character| cascade_char_advance(character, style),
+        crate::line_break::BreakMode::of(style),
+        |run| {
+            run.chars()
+                .map(|character| cascade_char_advance(character, style))
+                .sum()
+        },
     );
     let width = lines
         .iter()

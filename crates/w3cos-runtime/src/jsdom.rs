@@ -34415,6 +34415,76 @@ try {
     }
 
     #[test]
+    fn markdown_reply_layout_height_matches_cpu_paint_word_wrap() {
+        setup();
+        set_viewport(800.0, 600.0);
+        let family = "W3cosMarkdownAhem";
+        crate::font_face::FontRegistry::global()
+            .register(crate::font_face::FontFace {
+                family: family.into(),
+                src: crate::font_face::FontSource::Bytes(
+                    include_bytes!("layout_ng/testdata/Ahem.ttf").to_vec(),
+                ),
+                ..Default::default()
+            })
+            .expect("register Ahem");
+        document_value().get_property("body").call_method(
+            "setAttribute",
+            vec![Value::string("style"), Value::string("margin:0")],
+        );
+        let chat = create_in_body("div");
+        chat.set_property("style", Value::string("width:720px"));
+        let reply = document_value().call_method("createElement", vec![Value::string("p")]);
+        chat.call_method("appendChild", vec![reply.clone()]);
+        reply.set_property(
+            "style",
+            Value::string(&format!(
+                "margin:0;padding:2px 8px;white-space:normal;background:#fff2d0;color:#000;font:14px/20px {family}"
+            )),
+        );
+        let text = format!(
+            "Streaming reply.{}",
+            " appended text can wrap across lines".repeat(12)
+        );
+        reply.set_property("textContent", Value::string(&text));
+        let height = reply.get_property("offsetHeight").to_number();
+        assert!(
+            (height - 204.0).abs() < 0.05,
+            "layout height should be 10 Ahem lines plus padding, got {height}"
+        );
+        #[cfg(feature = "cpu-render")]
+        {
+            let frame = crate::headless::render_document_rgba_cpu(800, 600).expect("CPU frame");
+            let mut ink_rows = Vec::new();
+            for y in 0..204 {
+                let mut ink = false;
+                for x in 8..712 {
+                    let i = ((y * 800 + x) * 4) as usize;
+                    if frame.rgba[i] < 40 && frame.rgba[i + 1] < 40 && frame.rgba[i + 2] < 40 {
+                        ink = true;
+                        break;
+                    }
+                }
+                if ink {
+                    ink_rows.push(y);
+                }
+            }
+            let mut bands = 0usize;
+            let mut prev = None;
+            for y in &ink_rows {
+                if prev.is_none_or(|prev| *y > prev + 1) {
+                    bands += 1;
+                }
+                prev = Some(*y);
+            }
+            assert_eq!(
+                bands, 10,
+                "CPU paint should draw 10 word-wrapped lines, ink rows {ink_rows:?}"
+            );
+        }
+    }
+
+    #[test]
     fn bounding_client_rect_is_viewport_relative_after_ancestor_scroll() {
         setup();
         set_viewport(500.0, 500.0);
