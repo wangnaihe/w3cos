@@ -515,10 +515,14 @@ precede ecosystem breadth or migration tooling.
   inert HTML sinks accept the branded values; CSP policy-name directives and
   executable script sinks remain pending with a warning.
 - [x] Expose the Web Share API (`navigator.canShare()` / `share()`) with
-  browser-compatible payload, URL and File validation. Until a user-activation
-  and native share-sheet adapter exists, valid shares warn and reject with
-  `NotAllowedError`; invalid payloads reject with `TypeError` rather than
-  reporting false success.
+  browser-compatible payload, URL and File validation. `share()` requires
+  transient user activation (`NotAllowedError` without it). Desktop
+  `host-web-share` presents a real OS share UI (Linux XDG Desktop Portal
+  OpenURI chooser, macOS `NSSharingServicePicker`, Windows
+  `DataTransferManager`) and resolves only after the user completes the
+  share; cancel is `AbortError`. A missing adapter, display, or share
+  target is `NotSupportedError`. Invalid payloads reject `TypeError`.
+  Host injection keeps tests and headless CI off the real sheet.
 - [x] Expose the Screen Wake Lock API (`navigator.wakeLock`,
   `WakeLock`, `WakeLockSentinel`) with Promise-based screen requests,
   standards-shaped EventTarget sentinels, and idempotent release events.
@@ -1395,6 +1399,10 @@ generic JavaScript/Web-platform coverage.
 - [x] Desktop Network Information live type and `downlinkMax` (`/sys/class/net`
   on Linux, `getifaddrs` on macOS, `GetIfEntry` on Windows). Mobile keeps
   the static snapshot.
+- [x] Desktop Web Share sheet (`navigator.share`): Linux XDG Desktop Portal
+  OpenURI/OpenFile chooser, macOS `NSSharingServicePicker`, Windows
+  `DataTransferManager`. Mobile keeps the truthful `NotSupportedError`
+  path. Host injection remains for tests.
 
 ### Remaining
 

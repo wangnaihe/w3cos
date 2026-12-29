@@ -17,6 +17,8 @@
 //! never waits for a click),
 //! Badging host injection (native dock/taskbar updates are skipped so this
 //! demo never requires a desktop session),
+//! Web Share (`NotAllowedError` without activation; host injection; never a
+//! fabricated success),
 //! Compute Pressure live CPU telemetry (or the host-injection path when
 //! this platform has no `/proc` / host_statistics / GetSystemTimes source),
 //! Network Information live connection type (or the static snapshot when
@@ -27,7 +29,7 @@
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -81,6 +83,36 @@ fn await_value(promise: Value) -> Result<Value, String> {
         return Err(error);
     }
     ok.borrow().clone().ok_or_else(|| "unresolved".into())
+}
+
+fn web_share_probe() -> (String, bool) {
+    w3cos_runtime::web_share::reset();
+    let share = w3cos_runtime::web_share::share_value();
+    let payload = Value::object(HashMap::from([
+        ("title".into(), Value::string("W3COS")),
+        ("text".into(), Value::string("probe")),
+        ("url".into(), Value::string("https://example.test/share")),
+    ]));
+    let without = await_value(share.call(Value::Undefined, vec![payload.clone()]));
+    let without_text = match &without {
+        Ok(_) => "unexpected success".to_string(),
+        Err(err) => err.clone(),
+    };
+    w3cos_runtime::web_share_host::install_completed();
+    let _guard = w3cos_runtime::user_activation_web::begin_transient_activation();
+    let with_host = await_value(share.call(Value::Undefined, vec![payload]));
+    drop(_guard);
+    w3cos_runtime::web_share::reset();
+    w3cos_runtime::user_activation_web::reset();
+    let backend = w3cos_runtime::web_share_host::backend_name();
+    let with_text = match &with_host {
+        Ok(_) => "ok".to_string(),
+        Err(err) => err.clone(),
+    };
+    (
+        format!("{backend} {without_text}/{with_text}"),
+        without_text == "NotAllowedError" && with_text == "ok",
+    )
 }
 
 fn speech_synthesis_probe() -> (String, bool) {
@@ -910,6 +942,8 @@ fn main() {
     row("speechSynthesis", &tts_text, tts_ok);
     row("EyeDropper", &eyedropper.0, eyedropper.1);
     row("Badging", &badging.0, badging.1);
+    let (share_text, share_ok) = web_share_probe();
+    row("webShare", &share_text, share_ok);
     row("hid", &hid.0, hid.1);
     row("usb", &usb.0, usb.1);
     let (sensor_text, sensor_ok) = sensor_probe();

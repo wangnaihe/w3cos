@@ -12,9 +12,9 @@ thread_local! {
     static USER_ACTIVATION_CLASS: RefCell<Option<Value>> = const { RefCell::new(None) };
 }
 
-pub(crate) struct TransientActivationGuard;
+pub struct TransientActivationGuard;
 
-pub(crate) fn begin_transient_activation() -> TransientActivationGuard {
+pub fn begin_transient_activation() -> TransientActivationGuard {
     ACTIVE_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
     HAS_BEEN_ACTIVE.with(|active| active.set(true));
     TransientActivationGuard
@@ -26,7 +26,15 @@ impl Drop for TransientActivationGuard {
     }
 }
 
-pub(crate) fn reset() {
+pub(crate) fn is_transiently_active() -> bool {
+    is_active()
+}
+
+pub(crate) fn consume_transient_activation() {
+    ACTIVE_DEPTH.with(|depth| depth.set(0));
+}
+
+pub fn reset() {
     ACTIVE_DEPTH.with(|depth| depth.set(0));
     HAS_BEEN_ACTIVE.with(|active| active.set(false));
     USER_ACTIVATION_CLASS.with(|slot| {
@@ -113,6 +121,14 @@ mod tests {
         drop(first);
         assert!(!activation.get_property("isActive").to_bool());
         assert!(activation.get_property("hasBeenActive").to_bool());
+
+        let consume = begin_transient_activation();
+        assert!(is_transiently_active());
+        consume_transient_activation();
+        assert!(!is_transiently_active());
+        assert!(activation.get_property("hasBeenActive").to_bool());
+        drop(consume);
+        assert!(!is_transiently_active());
 
         reset();
         assert!(!activation.get_property("hasBeenActive").to_bool());
