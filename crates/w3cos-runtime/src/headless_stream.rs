@@ -13,9 +13,9 @@ pub(super) fn mode() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MODE.get_or_init(
         || match std::env::var("W3COS_MD_STREAM_RETAINED_REUSE").as_deref() {
-            Ok("1" | "true" | "yes") => 1,
+            Ok("0" | "false" | "no") => 0,
             Ok("verify") => 2,
-            _ => 0,
+            _ => 1,
         },
     )
 }
