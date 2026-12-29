@@ -6847,16 +6847,27 @@ export function managerIdentityShape() {
     typeof navigator.mediaDevices.setCaptureHandleConfig + ":" + errors.join(",");
 }
 export function getPermissionsLog() { return permissionsLog; }
+let networkInformationChangeLog = "";
 export function networkInformationShape() {
   const connection = navigator.connection;
+  const types = ["bluetooth", "cellular", "ethernet", "none", "wifi", "wimax", "other", "unknown"];
+  const ect = ["slow-2g", "2g", "3g", "4g"];
+  connection.addEventListener("change", () => {
+    networkInformationChangeLog = connection.type + ":" + connection.effectiveType + ":" +
+      connection.downlink + ":" + connection.rtt + ":" + connection.saveData;
+  });
   return typeof NetworkInformation + ":" +
     (connection instanceof NetworkInformation) + ":" +
     (connection === navigator.mozConnection) + ":" +
     (connection === navigator.webkitConnection) + ":" +
-    connection.type + ":" + connection.effectiveType + ":" +
-    connection.downlink + ":" + connection.rtt + ":" +
-    connection.saveData + ":" + typeof connection.addEventListener;
+    types.includes(connection.type) + ":" +
+    ect.includes(connection.effectiveType) + ":" +
+    (typeof connection.downlink === "number") + ":" +
+    (typeof connection.rtt === "number") + ":" +
+    (typeof connection.saveData === "boolean") + ":" +
+    typeof connection.addEventListener;
 }
+export function getNetworkInformationChangeLog() { return networkInformationChangeLog; }
 let storageManagerLog = "";
 export function storageManagerShape() {
   navigator.storage.estimate().then((estimate) => {
@@ -9286,8 +9297,16 @@ fn main() {
     );
     let r = m0::m0_networkInformationShape(vec![]);
     assert!(
-        matches_js_string!(&r, s, s == "function:true:true:true:unknown:4g:10:0:false:function"),
-        "Network Information identity, aliases and static snapshot: {r:?}"
+        matches_js_string!(&r, s, s == "function:true:true:true:true:true:true:true:true:function"),
+        "Network Information identity, aliases and typed snapshot: {r:?}"
+    );
+    assert!(w3cos_runtime::network_information_web::update_network_information(
+        "wifi", "3g", 0.7, 100.0, 270.0, true
+    ));
+    let r = m0::m0_getNetworkInformationChangeLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "wifi:3g:0.7:275:true"),
+        "Network Information host-injected change event: {r:?}"
     );
     let r = m0::m0_storageManagerShape(vec![]);
     assert!(

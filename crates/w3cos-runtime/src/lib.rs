@@ -154,6 +154,7 @@ pub mod midi_web;
 pub mod multi_window;
 pub mod navigation_web;
 pub mod navigator_web;
+pub(crate) mod network_information;
 pub mod network_information_web;
 #[cfg(all(
     any(target_os = "macos", target_os = "linux", target_os = "windows"),
