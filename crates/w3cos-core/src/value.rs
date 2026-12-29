@@ -4032,6 +4032,7 @@ impl Value {
         if dom_shape_data_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
+        crate::intrinsics::note_watched_prototype_write(self);
         if let Some(o) = self.as_object() {
             // Only canonical array indices can hit the indexed-set guard; test
             // the cheap shape before probing the object.
@@ -4148,6 +4149,7 @@ impl Value {
         if dom_shape_observes_key(key) {
             crate::intrinsics::bump_dom_shape();
         }
+        crate::intrinsics::note_watched_prototype_write(self);
         let deleted = match self {
             _ if self.as_object().is_some() => {
                 self.as_object().expect("object").borrow_mut().delete(key)
