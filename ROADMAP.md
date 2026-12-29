@@ -175,6 +175,12 @@ suite is red.
   live single-display metrics and a warning-backed `getScreenDetails()` facade.
 - [x] Add Compute Pressure observation with standard records, queued callback
   delivery and a host CPU-pressure injection boundary.
+- [x] Sample desktop CPU pressure for `PressureObserver` from Linux
+  `/proc/stat` and `/proc/pressure/cpu` (PSI) when present, macOS
+  `host_statistics(HOST_CPU_LOAD_INFO)`, and Windows `GetSystemTimes`.
+  Map readings to `nominal` / `fair` / `serious` / `critical`. Missing
+  sources keep the host-injection path and warning. Unit tests stay on
+  host injection unless `W3COS_PRESSURE_DEVICE_TESTS=1`.
 - [x] Expose the URL Fragment Text Directives identity and stable document
   entry point, with unsupported parsing/scroll/highlight behavior warned.
 - [x] Complete the Navigation event destination surface with the standard
@@ -639,6 +645,9 @@ precede ecosystem breadth or migration tooling.
   sampler thread. Missing hardware is `NotReadableError` or, for window
   events, silence. macOS, Windows, and mobile do not invent samples. Host
   injection still feeds unit tests unless `W3COS_SENSOR_DEVICE_TESTS=1`.
+- [x] Sample desktop Compute Pressure CPU telemetry from Linux `/proc/stat`
+  and PSI (`/proc/pressure/cpu`), macOS `host_statistics`, and Windows
+  `GetSystemTimes`. Missing sources keep host injection and the warning.
 - [x] Expose Media Capabilities (`navigator.mediaCapabilities`,
   `MediaCapabilities`) with validated decode/encode Promise queries backed by
   a host-registerable MIME codec table. Unknown formats report unsupported;
@@ -1352,6 +1361,9 @@ generic JavaScript/Web-platform coverage.
   rejection.
 - [x] Linux desktop motion and ambient-light telemetry through Industrial I/O
   (`web-sensors`). macOS, Windows, and mobile report the sensor as unavailable.
+- [x] Desktop Compute Pressure CPU telemetry (`/proc/stat` and PSI on Linux,
+  `host_statistics` on macOS, `GetSystemTimes` on Windows). Mobile keeps
+  host injection.
 
 ### Remaining
 

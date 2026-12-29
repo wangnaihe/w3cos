@@ -23840,6 +23840,7 @@ pub fn drain_microtasks() -> usize {
         ran += crate::midi_web::poll_midi();
         ran += crate::device_access_web::poll_device_events();
         ran += crate::sensors_web::poll_platform_samples();
+        ran += crate::pressure_web::poll_platform_samples();
         ran += crate::geolocation_web::poll_platform_events();
         ran += crate::bluetooth_web::poll_platform_events();
         ran += deliver_pending_events();
@@ -23928,6 +23929,7 @@ pub fn next_timer_deadline() -> Option<Instant> {
         crate::speech::next_deadline(),
         crate::device_access_web::next_device_deadline(),
         crate::sensors_web::next_sample_deadline(),
+        crate::pressure_web::next_sample_deadline(),
         crate::geolocation_web::next_deadline(),
     ]
     .into_iter()
