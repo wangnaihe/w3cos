@@ -3115,14 +3115,25 @@ fn direct_string_callees(
         }
         let indexes = params
             .iter()
-            .filter_map(|id| function.parameters.iter().position(|binding| binding.0 == *id))
+            .filter_map(|id| {
+                function
+                    .parameters
+                    .iter()
+                    .position(|binding| binding.0 == *id)
+            })
             .collect::<Vec<_>>();
         if indexes.is_empty() {
             continue;
         }
         for (binding, (target, _)) in boxed {
             if target == &format!("{}_boxed_direct", symbol.bundled_name) {
-                callees.insert(*binding, (format!("{}_str_direct", symbol.bundled_name), indexes.clone()));
+                callees.insert(
+                    *binding,
+                    (
+                        format!("{}_str_direct", symbol.bundled_name),
+                        indexes.clone(),
+                    ),
+                );
             }
         }
     }

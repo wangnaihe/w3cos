@@ -592,8 +592,8 @@ pub(crate) fn install_direct_callees(
         .with(|installed| std::mem::replace(&mut *installed.borrow_mut(), typed));
     let boxed_prev = DIRECT_BOXED_CALLEES
         .with(|installed| std::mem::replace(&mut *installed.borrow_mut(), boxed));
-    let strings_prev = DIRECT_STRING_CALLEES
-        .with(|installed| std::mem::take(&mut *installed.borrow_mut()));
+    let strings_prev =
+        DIRECT_STRING_CALLEES.with(|installed| std::mem::take(&mut *installed.borrow_mut()));
     DirectCalleeGuard {
         typed: typed_prev,
         boxed: boxed_prev,
