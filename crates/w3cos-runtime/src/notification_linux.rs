@@ -384,6 +384,15 @@ fn open_session(address: &BusAddress, deadline: Instant) -> io::Result<Option<Un
     Ok(Some(stream))
 }
 
+/// Authenticated session-bus stream after `Hello`. Used by MPRIS.
+pub(crate) fn open_authenticated(
+    address: &BusAddress,
+    deadline: Instant,
+) -> io::Result<UnixStream> {
+    open_session(address, deadline)?
+        .ok_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))
+}
+
 fn send_to(address: &BusAddress, summary: &str, body: &str, icon: &str) -> io::Result<bool> {
     let deadline = Instant::now() + TOTAL_DEADLINE;
     let Some(mut stream) = open_session(address, deadline)? else {

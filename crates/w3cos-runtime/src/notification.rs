@@ -2,6 +2,9 @@
 #[path = "notification_linux.rs"]
 mod linux;
 
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+pub(crate) use linux::{BusAddress, open_authenticated, resolve_bus_address};
+
 /// Broadcast a D-Bus signal on the session bus. Linux only; other desktops
 /// have no session-bus client in this module.
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]

@@ -3790,6 +3790,7 @@ mod tests {
         assert!(!manifest.contains("host-eyedropper"));
         assert!(!manifest.contains("host-badging"));
         assert!(!manifest.contains("host-web-share"));
+        assert!(!manifest.contains("host-media-session"));
         assert!(!manifest.contains("host-tray"));
         assert!(!manifest.contains("host-keyring"));
     }

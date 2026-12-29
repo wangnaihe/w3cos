@@ -17,6 +17,8 @@
 //! never waits for a click),
 //! Badging host injection (native dock/taskbar updates are skipped so this
 //! demo never requires a desktop session),
+//! Media Session host injection (native media-center publication is skipped
+//! so this demo never requires a desktop session),
 //! Web Share (`NotAllowedError` without activation; host injection; never a
 //! fabricated success),
 //! Compute Pressure live CPU telemetry (or the host-injection path when
@@ -29,7 +31,7 @@
 //!
 //! ```sh
 //! DISPLAY=:1 cargo +stable run -p w3cos-runtime --example native_gaps \
-//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share
+//!   --no-default-features --features cpu-render,web-sensors,web-serial,web-midi,web-geolocation,web-bluetooth,web-gamepad,web-media-advanced,web-device-access,host-speech-synthesis,host-web-share,host-media-session
 //! ```
 //!
 //! The HID and USB probes do not grant `hid` or `usb`, so `requestDevice`
@@ -192,6 +194,44 @@ fn badging_probe() -> (String, bool) {
             denied_name.unwrap_or_else(|| "no-reject".into())
         ),
         ok,
+    )
+}
+
+fn media_session_probe() -> (String, bool) {
+    w3cos_runtime::media_session_web::reset();
+    w3cos_runtime::media_session_host::install_applied();
+    let metadata = w3cos_core::class::construct(
+        &w3cos_runtime::media_session_web::media_metadata_class(),
+        vec![Value::object(HashMap::from([
+            ("title".into(), Value::string("Aligned")),
+            ("artist".into(), Value::string("W3COS")),
+        ]))],
+    );
+    let session = w3cos_runtime::media_session_web::media_session_value();
+    session.set_property("metadata", metadata);
+    session.set_property("playbackState", Value::string("playing"));
+    let published = w3cos_runtime::media_session_host::recorded()
+        .last()
+        .is_some_and(|snapshot| {
+            snapshot.title == "Aligned" && snapshot.playback_state == "playing"
+        });
+    w3cos_runtime::media_session_host::install_unavailable("host media center was not published");
+    session.set_property("playbackState", Value::string("paused"));
+    let unpublished = w3cos_runtime::media_session_host::recorded()
+        .last()
+        .is_some_and(|snapshot| snapshot.playback_state == "playing");
+    w3cos_runtime::media_session_web::reset();
+    let backend = w3cos_runtime::media_session_host::backend_name();
+    (
+        format!(
+            "{backend} {}",
+            if published && unpublished {
+                "applied"
+            } else {
+                "failed"
+            }
+        ),
+        published && unpublished,
     )
 }
 
@@ -944,6 +984,8 @@ fn main() {
     row("Badging", &badging.0, badging.1);
     let (share_text, share_ok) = web_share_probe();
     row("webShare", &share_text, share_ok);
+    let (media_session_text, media_session_ok) = media_session_probe();
+    row("mediaSession", &media_session_text, media_session_ok);
     row("hid", &hid.0, hid.1);
     row("usb", &usb.0, usb.1);
     let (sensor_text, sensor_ok) = sensor_probe();
