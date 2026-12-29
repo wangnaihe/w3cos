@@ -3,24 +3,36 @@
 //!
 //! The JavaScript thread turns the live node graph into a [`GraphSnapshot`]
 //! (plain, `Send` data). A [`Renderer`] owns per-source playback state
-//! (oscillator phase, buffer playhead) and pulls render quanta from the
-//! destination. The same renderer runs inside the offline `startRendering()`
-//! loop and inside the audio-device callback, so offline tests exercise the
-//! exact code that produces audible output.
+//! (oscillator phase, buffer playhead, filter memory) and pulls render quanta
+//! from the destination. The same renderer runs inside the offline
+//! `startRendering()` loop and inside the audio-device callback, so offline
+//! tests exercise the exact code that produces audible output.
 //!
 //! Rendered node types: `OscillatorNode` (sine/square/sawtooth/triangle and
 //! `PeriodicWave`), `AudioBufferSourceNode` (playback rate, detune, offset,
 //! duration, looping, linear resampling), `ConstantSourceNode`, `GainNode`,
 //! `StereoPannerNode`, `MediaStreamAudioSourceNode` (live PCM from a
-//! microphone queue, with linear resampling when the capture rate differs)
-//! and `AudioDestinationNode`. Every other node renders silence and is listed
-//! in [`GraphSnapshot::unsupported`] so the caller can warn. AudioParams are
-//! sampled at their current `value`; automation timelines and AudioParam
-//! inputs are not rendered yet.
+//! microphone queue, with linear resampling when the capture rate differs),
+//! `BiquadFilterNode`, `IIRFilterNode`, `DelayNode` (including one-quantum
+//! delay in feedback cycles), `DynamicsCompressorNode`, `WaveShaperNode`,
+//! `ConvolverNode`, `ChannelSplitterNode`, `ChannelMergerNode`,
+//! `AnalyserNode` and `AudioDestinationNode`. AudioParams follow their
+//! automation timelines against the audio clock; AudioParam inputs are mixed
+//! with the intrinsic value. Every other node renders silence and is listed
+//! in [`GraphSnapshot::unsupported`] so the caller can warn.
 
 use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU32;
+
+use crate::audio_dsp::{
+    AnalyserBuffer, BiquadType, Oversample, biquad_coeffs, biquad_process, compress,
+    convolve_block, convolver_scale, delay_tick, iir_process, waveshape,
+};
+use crate::audio_param::ParamTimeline;
+
+pub use crate::audio_param::Wire;
 
 /// Size of a Web Audio render quantum.
 pub const RENDER_QUANTUM: usize = 128;
@@ -38,28 +50,28 @@ pub enum Waveform {
 pub enum NodeKind {
     Destination,
     Gain {
-        gain: f32,
+        gain: ParamTimeline,
     },
     StereoPanner {
-        pan: f32,
+        pan: ParamTimeline,
     },
     Oscillator {
         waveform: Option<Waveform>,
         /// Normalised single-cycle table for `type = "custom"`.
         table: Option<Arc<Vec<f32>>>,
-        frequency: f64,
-        detune: f64,
+        frequency: ParamTimeline,
+        detune: ParamTimeline,
         schedule: Schedule,
     },
     ConstantSource {
-        offset: f32,
+        offset: ParamTimeline,
         schedule: Schedule,
     },
     BufferSource {
         channels: Arc<Vec<Vec<f32>>>,
         buffer_rate: f64,
-        playback_rate: f64,
-        detune: f64,
+        playback_rate: ParamTimeline,
+        detune: ParamTimeline,
         looping: bool,
         loop_start: f64,
         loop_end: f64,
@@ -75,8 +87,59 @@ pub enum NodeKind {
         channels: u16,
         sample_rate: u32,
     },
+    Biquad {
+        filter_type: BiquadType,
+        frequency: ParamTimeline,
+        detune: ParamTimeline,
+        q: ParamTimeline,
+        gain: ParamTimeline,
+    },
+    Iir {
+        feedforward: Arc<Vec<f64>>,
+        feedback: Arc<Vec<f64>>,
+    },
+    Delay {
+        delay_time: ParamTimeline,
+        max_delay: f64,
+    },
+    Compressor {
+        threshold: ParamTimeline,
+        knee: ParamTimeline,
+        ratio: ParamTimeline,
+        attack: ParamTimeline,
+        release: ParamTimeline,
+        reduction: Arc<AtomicU32>,
+    },
+    WaveShaper {
+        curve: Option<Arc<Vec<f32>>>,
+        oversample: Oversample,
+    },
+    Convolver {
+        ir: Option<Arc<Vec<Vec<f32>>>>,
+        ir_rate: f64,
+        normalize: bool,
+    },
+    Analyser {
+        buffer: AnalyserBuffer,
+    },
+    ChannelSplitter {
+        outputs: usize,
+    },
+    ChannelMerger {
+        inputs: usize,
+    },
     /// A node type this renderer does not process yet; renders silence.
     Silent,
+}
+
+impl NodeKind {
+    fn is_delay(&self) -> bool {
+        matches!(self, NodeKind::Delay { .. })
+    }
+
+    fn is_splitter(&self) -> bool {
+        matches!(self, NodeKind::ChannelSplitter { .. })
+    }
 }
 
 /// Context-time start/stop of a scheduled source. `start == None` means the
@@ -99,8 +162,8 @@ impl Schedule {
 #[derive(Clone, Debug)]
 pub struct NodeSnapshot {
     pub kind: NodeKind,
-    /// Upstream node ids connected to this node's input.
-    pub inputs: Vec<u64>,
+    /// Upstream wires connected to this node's audio inputs.
+    pub inputs: Vec<Wire>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -126,6 +189,25 @@ struct SourceState {
     mic_pos: Option<f64>,
 }
 
+enum DspState {
+    Biquad(Vec<[f32; 4]>),
+    Iir {
+        x: Vec<Vec<f32>>,
+        y: Vec<Vec<f32>>,
+    },
+    Delay {
+        lines: Vec<Vec<f32>>,
+        write: usize,
+        last: Bus,
+    },
+    Compressor {
+        detector: f32,
+    },
+    Convolver {
+        overlap: Vec<Vec<f32>>,
+    },
+}
+
 /// Pull-model renderer with persistent per-source state.
 pub struct Renderer {
     sample_rate: f64,
@@ -134,6 +216,7 @@ pub struct Renderer {
     time: f64,
     frames: u64,
     state: HashMap<u64, SourceState>,
+    dsp: HashMap<u64, DspState>,
 }
 
 type Bus = Vec<Vec<f32>>;
@@ -146,6 +229,7 @@ impl Renderer {
             time: start_time,
             frames: 0,
             state: HashMap::new(),
+            dsp: HashMap::new(),
         }
     }
 
@@ -208,7 +292,14 @@ impl Renderer {
         let mut memo: HashMap<u64, Bus> = HashMap::new();
         let mut visiting = Vec::new();
         let bus = if graph.nodes.contains_key(&graph.destination) {
-            self.pull(graph, graph.destination, frames, &mut memo, &mut visiting)
+            self.pull(
+                graph,
+                graph.destination,
+                0,
+                frames,
+                &mut memo,
+                &mut visiting,
+            )
         } else {
             vec![vec![0.0; frames]]
         };
@@ -221,57 +312,119 @@ impl Renderer {
         &mut self,
         graph: &GraphSnapshot,
         id: u64,
+        output: u32,
         frames: usize,
         memo: &mut HashMap<u64, Bus>,
         visiting: &mut Vec<u64>,
     ) -> Bus {
         if let Some(bus) = memo.get(&id) {
-            return bus.clone();
+            return select_output(bus, output, graph.nodes.get(&id).map(|node| &node.kind));
         }
         let Some(node) = graph.nodes.get(&id) else {
             return vec![vec![0.0; frames]];
         };
-        // Cycles are only legal through a DelayNode, which is not rendered;
-        // break them with silence instead of recursing forever.
+        // Cycles are only legal through a DelayNode. Feedback reads the
+        // previous quantum (zeros on the first visit) instead of recursing.
         if visiting.contains(&id) {
+            if node.kind.is_delay() {
+                return self.delay_feedback(id, frames);
+            }
             return vec![vec![0.0; frames]];
         }
         visiting.push(id);
-        let inputs: Vec<Bus> = node
+        let inputs: Vec<(u32, Bus)> = node
             .inputs
             .iter()
-            .map(|input| self.pull(graph, *input, frames, memo, visiting))
+            .map(|wire| {
+                (
+                    wire.input,
+                    self.pull(graph, wire.node, wire.output, frames, memo, visiting),
+                )
+            })
             .collect();
         visiting.pop();
-        let bus = self.process(id, &node.kind, inputs, frames);
+        let bus = self.process(id, graph, &node.kind, inputs, frames, memo, visiting);
         memo.insert(id, bus.clone());
-        bus
+        select_output(&bus, output, Some(&node.kind))
     }
 
-    fn process(&mut self, id: u64, kind: &NodeKind, inputs: Vec<Bus>, frames: usize) -> Bus {
+    fn delay_feedback(&self, id: u64, frames: usize) -> Bus {
+        match self.dsp.get(&id) {
+            Some(DspState::Delay { last, .. }) if !last.is_empty() => last.clone(),
+            _ => vec![vec![0.0; frames]],
+        }
+    }
+
+    fn param_samples(
+        &mut self,
+        graph: &GraphSnapshot,
+        timeline: &ParamTimeline,
+        frames: usize,
+        memo: &mut HashMap<u64, Bus>,
+        visiting: &mut Vec<u64>,
+    ) -> Vec<f32> {
+        let extra = mix_param_inputs(
+            self.collect_param_inputs(graph, timeline, frames, memo, visiting),
+            frames,
+        );
+        timeline.fill(self.time, self.sample_rate, frames, &extra)
+    }
+
+    fn collect_param_inputs(
+        &mut self,
+        graph: &GraphSnapshot,
+        timeline: &ParamTimeline,
+        frames: usize,
+        memo: &mut HashMap<u64, Bus>,
+        visiting: &mut Vec<u64>,
+    ) -> Vec<Bus> {
+        timeline
+            .inputs
+            .iter()
+            .map(|wire| self.pull(graph, wire.node, wire.output, frames, memo, visiting))
+            .collect()
+    }
+
+    fn process(
+        &mut self,
+        id: u64,
+        graph: &GraphSnapshot,
+        kind: &NodeKind,
+        inputs: Vec<(u32, Bus)>,
+        frames: usize,
+        memo: &mut HashMap<u64, Bus>,
+        visiting: &mut Vec<u64>,
+    ) -> Bus {
         let rate = self.sample_rate;
         let t0 = self.time;
+        let audio = inputs
+            .iter()
+            .map(|(_, bus)| bus.clone())
+            .collect::<Vec<_>>();
         match kind {
-            NodeKind::Destination => sum_inputs(inputs, frames),
+            NodeKind::Destination => sum_inputs(audio, frames),
             NodeKind::Silent => vec![vec![0.0; frames]],
             NodeKind::Gain { gain } => {
-                let mut bus = sum_inputs(inputs, frames);
+                let gains = self.param_samples(graph, gain, frames, memo, visiting);
+                let mut bus = sum_inputs(audio, frames);
                 for channel in &mut bus {
-                    for sample in channel.iter_mut() {
-                        *sample *= gain;
+                    for (sample, gain) in channel.iter_mut().zip(&gains) {
+                        *sample *= *gain;
                     }
                 }
                 bus
             }
             NodeKind::StereoPanner { pan } => {
-                let bus = sum_inputs(inputs, frames);
-                stereo_pan(bus, *pan, frames)
+                let pans = self.param_samples(graph, pan, frames, memo, visiting);
+                let bus = sum_inputs(audio, frames);
+                stereo_pan(bus, pans.first().copied().unwrap_or(0.0), frames)
             }
             NodeKind::ConstantSource { offset, schedule } => {
+                let offsets = self.param_samples(graph, offset, frames, memo, visiting);
                 let mut out = vec![0.0; frames];
                 for (index, sample) in out.iter_mut().enumerate() {
                     if schedule.active_at(t0 + index as f64 / rate) {
-                        *sample = *offset;
+                        *sample = offsets.get(index).copied().unwrap_or(0.0);
                     }
                 }
                 vec![out]
@@ -283,15 +436,17 @@ impl Renderer {
                 detune,
                 schedule,
             } => {
-                let hz = frequency * 2f64.powf(detune / 1200.0);
+                let freqs = self.param_samples(graph, frequency, frames, memo, visiting);
+                let detunes = self.param_samples(graph, detune, frames, memo, visiting);
                 let state = self.state.entry(id).or_default();
                 let mut out = vec![0.0; frames];
-                if !hz.is_finite() || hz.abs() >= rate / 2.0 {
-                    return vec![out];
-                }
-                let step = hz / rate;
                 for (index, sample) in out.iter_mut().enumerate() {
                     if !schedule.active_at(t0 + index as f64 / rate) {
+                        continue;
+                    }
+                    let hz = freqs.get(index).copied().unwrap_or(0.0) as f64
+                        * 2f64.powf(detunes.get(index).copied().unwrap_or(0.0) as f64 / 1200.0);
+                    if !hz.is_finite() || hz.abs() >= rate / 2.0 {
                         continue;
                     }
                     *sample = match (waveform, table) {
@@ -299,7 +454,7 @@ impl Renderer {
                         (None, Some(table)) => table_sample(table, state.phase),
                         (None, None) => 0.0,
                     };
-                    state.phase = (state.phase + step).rem_euclid(1.0);
+                    state.phase = (state.phase + hz / rate).rem_euclid(1.0);
                 }
                 vec![out]
             }
@@ -315,6 +470,8 @@ impl Renderer {
                 duration,
                 schedule,
             } => {
+                let rates = self.param_samples(graph, playback_rate, frames, memo, visiting);
+                let detunes = self.param_samples(graph, detune, frames, memo, visiting);
                 let width = channels.len().max(1);
                 let mut out = vec![vec![0.0f32; frames]; width];
                 let length = channels.first().map_or(0, Vec::len);
@@ -322,7 +479,6 @@ impl Renderer {
                 if length == 0 || state.finished {
                     return out;
                 }
-                let speed = playback_rate * 2f64.powf(detune / 1200.0) * buffer_rate / rate;
                 let len = length as f64;
                 let (ls, le) = {
                     let ls = (loop_start * buffer_rate).clamp(0.0, len);
@@ -375,6 +531,10 @@ impl Renderer {
                         let following = next.map_or(0.0, |next| data[next.min(length - 1)]);
                         out[channel][index] = current + (following - current) * fraction;
                     }
+                    let speed = rates.get(index).copied().unwrap_or(1.0) as f64
+                        * 2f64.powf(detunes.get(index).copied().unwrap_or(0.0) as f64 / 1200.0)
+                        * buffer_rate
+                        / rate;
                     state.position = Some(position + speed);
                 }
                 out
@@ -385,7 +545,267 @@ impl Renderer {
                 channels,
                 sample_rate,
             } => self.render_media(id, queue, audibility, *channels, *sample_rate, frames),
+            NodeKind::Biquad {
+                filter_type,
+                frequency,
+                detune,
+                q,
+                gain,
+            } => {
+                let freqs = self.param_samples(graph, frequency, frames, memo, visiting);
+                let detunes = self.param_samples(graph, detune, frames, memo, visiting);
+                let qs = self.param_samples(graph, q, frames, memo, visiting);
+                let gains = self.param_samples(graph, gain, frames, memo, visiting);
+                let bus = sum_inputs(audio, frames);
+                self.process_biquad(
+                    id,
+                    *filter_type,
+                    &bus,
+                    &freqs,
+                    &detunes,
+                    &qs,
+                    &gains,
+                    frames,
+                )
+            }
+            NodeKind::Iir {
+                feedforward,
+                feedback,
+            } => {
+                let bus = sum_inputs(audio, frames);
+                self.process_iir(id, &bus, feedforward, feedback, frames)
+            }
+            NodeKind::Delay {
+                delay_time,
+                max_delay,
+            } => {
+                let times = self.param_samples(graph, delay_time, frames, memo, visiting);
+                let bus = sum_inputs(audio, frames);
+                self.process_delay(id, &bus, &times, *max_delay, frames)
+            }
+            NodeKind::Compressor {
+                threshold,
+                knee,
+                ratio,
+                attack,
+                release,
+                reduction,
+            } => {
+                let thr = self.param_samples(graph, threshold, frames, memo, visiting);
+                let kn = self.param_samples(graph, knee, frames, memo, visiting);
+                let rat = self.param_samples(graph, ratio, frames, memo, visiting);
+                let atk = self.param_samples(graph, attack, frames, memo, visiting);
+                let rel = self.param_samples(graph, release, frames, memo, visiting);
+                let bus = sum_inputs(audio, frames);
+                let detector = match self.dsp.get(&id) {
+                    Some(DspState::Compressor { detector }) => *detector,
+                    _ => 0.0,
+                };
+                let mut detector = detector;
+                let (out, reduced) = compress(
+                    &bus,
+                    rate,
+                    thr.first().copied().unwrap_or(-24.0),
+                    kn.first().copied().unwrap_or(30.0),
+                    rat.first().copied().unwrap_or(12.0),
+                    atk.first().copied().unwrap_or(0.003),
+                    rel.first().copied().unwrap_or(0.25),
+                    &mut detector,
+                );
+                reduction.store(reduced.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                self.dsp.insert(id, DspState::Compressor { detector });
+                out
+            }
+            NodeKind::WaveShaper { curve, oversample } => {
+                let bus = sum_inputs(audio, frames);
+                match curve {
+                    Some(curve) if curve.len() >= 2 => bus
+                        .into_iter()
+                        .map(|channel| waveshape(&channel, curve, *oversample))
+                        .collect(),
+                    _ => bus,
+                }
+            }
+            NodeKind::Convolver {
+                ir,
+                ir_rate: _,
+                normalize,
+            } => {
+                let bus = sum_inputs(audio, frames);
+                let Some(ir) = ir else {
+                    return vec![vec![0.0; frames]; bus.len().max(1)];
+                };
+                if ir.is_empty() || ir[0].is_empty() {
+                    return vec![vec![0.0; frames]; bus.len().max(1)];
+                }
+                let scale = convolver_scale(ir, rate, *normalize);
+                let overlap = match self.dsp.remove(&id) {
+                    Some(DspState::Convolver { overlap }) => overlap,
+                    _ => Vec::new(),
+                };
+                let mut overlap = overlap;
+                let out = convolve_block(&bus, ir, scale, &mut overlap);
+                self.dsp.insert(id, DspState::Convolver { overlap });
+                out
+            }
+            NodeKind::Analyser { buffer } => {
+                let bus = sum_inputs(audio, frames);
+                let mono = mix_to(bus.clone(), 1, frames);
+                if let Some(channel) = mono.first() {
+                    buffer.write_mono(channel);
+                }
+                bus
+            }
+            NodeKind::ChannelSplitter { outputs } => {
+                let bus = sum_inputs(audio, frames);
+                let mut channels = mix_to(bus, (*outputs).max(1), frames);
+                while channels.len() < *outputs {
+                    channels.push(vec![0.0; frames]);
+                }
+                channels.truncate(*outputs);
+                channels
+            }
+            NodeKind::ChannelMerger { inputs: count } => {
+                let count = (*count).max(1);
+                let mut out = vec![vec![0.0f32; frames]; count];
+                for (input_index, bus) in inputs {
+                    let channel = input_index as usize;
+                    if channel >= count {
+                        continue;
+                    }
+                    let mono = mix_to(bus, 1, frames);
+                    if let Some(samples) = mono.first() {
+                        for (dest, sample) in out[channel].iter_mut().zip(samples) {
+                            *dest += *sample;
+                        }
+                    }
+                }
+                out
+            }
         }
+    }
+
+    fn process_biquad(
+        &mut self,
+        id: u64,
+        filter_type: BiquadType,
+        bus: &[Vec<f32>],
+        freqs: &[f32],
+        detunes: &[f32],
+        qs: &[f32],
+        gains: &[f32],
+        frames: usize,
+    ) -> Bus {
+        let channels = bus.len().max(1);
+        let mut state = match self.dsp.remove(&id) {
+            Some(DspState::Biquad(state)) => state,
+            _ => vec![[0.0; 4]; channels],
+        };
+        if state.len() < channels {
+            state.resize(channels, [0.0; 4]);
+        }
+        let mut out = vec![vec![0.0f32; frames]; channels];
+        let mut last = None;
+        let mut coeffs = biquad_coeffs(filter_type, self.sample_rate, 350.0, 1.0, 0.0);
+        for channel in 0..channels {
+            for frame in 0..frames {
+                let freq = freqs.get(frame).copied().unwrap_or(350.0) as f64
+                    * 2f64.powf(detunes.get(frame).copied().unwrap_or(0.0) as f64 / 1200.0);
+                let q = qs.get(frame).copied().unwrap_or(1.0) as f64;
+                let gain = gains.get(frame).copied().unwrap_or(0.0) as f64;
+                let key = (freq.to_bits(), q.to_bits(), gain.to_bits());
+                if last != Some(key) {
+                    coeffs = biquad_coeffs(filter_type, self.sample_rate, freq, q, gain);
+                    last = Some(key);
+                }
+                let input = bus.get(channel).map(|c| c[frame]).unwrap_or(0.0);
+                let mut sample = [0.0];
+                biquad_process(&[input], &mut sample, &coeffs, &mut state[channel]);
+                out[channel][frame] = sample[0];
+            }
+        }
+        self.dsp.insert(id, DspState::Biquad(state));
+        out
+    }
+
+    fn process_iir(
+        &mut self,
+        id: u64,
+        bus: &[Vec<f32>],
+        feedforward: &[f64],
+        feedback: &[f64],
+        frames: usize,
+    ) -> Bus {
+        let channels = bus.len().max(1);
+        let (mut x, mut y) = match self.dsp.remove(&id) {
+            Some(DspState::Iir { x, y }) => (x, y),
+            _ => (vec![Vec::new(); channels], vec![Vec::new(); channels]),
+        };
+        if x.len() < channels {
+            x.resize(channels, Vec::new());
+            y.resize(channels, Vec::new());
+        }
+        let mut out = vec![vec![0.0f32; frames]; channels];
+        for channel in 0..channels {
+            let input = bus
+                .get(channel)
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; frames]);
+            iir_process(
+                &input,
+                &mut out[channel],
+                feedforward,
+                feedback,
+                &mut x[channel],
+                &mut y[channel],
+            );
+        }
+        self.dsp.insert(id, DspState::Iir { x, y });
+        out
+    }
+
+    fn process_delay(
+        &mut self,
+        id: u64,
+        bus: &[Vec<f32>],
+        times: &[f32],
+        max_delay: f64,
+        frames: usize,
+    ) -> Bus {
+        let channels = bus.len().max(1);
+        let line_len =
+            ((max_delay.max(0.0) * self.sample_rate).ceil() as usize).max(RENDER_QUANTUM) + 1;
+        let (mut lines, mut write, _) = match self.dsp.remove(&id) {
+            Some(DspState::Delay { lines, write, last }) => (lines, write, last),
+            _ => (vec![vec![0.0; line_len]; channels], 0, Vec::new()),
+        };
+        if lines.len() < channels {
+            lines.resize(channels, vec![0.0; line_len]);
+        }
+        for line in &mut lines {
+            if line.len() < line_len {
+                line.resize(line_len, 0.0);
+            }
+        }
+        let mut out = vec![vec![0.0f32; frames]; channels];
+        for frame in 0..frames {
+            let delay_samples =
+                (times.get(frame).copied().unwrap_or(0.0) as f64 * self.sample_rate).max(0.0);
+            for channel in 0..channels {
+                let input = bus.get(channel).map(|c| c[frame]).unwrap_or(0.0);
+                out[channel][frame] = delay_tick(input, delay_samples, &mut lines[channel], write);
+            }
+            write = (write + 1) % lines.first().map(Vec::len).unwrap_or(1).max(1);
+        }
+        self.dsp.insert(
+            id,
+            DspState::Delay {
+                lines,
+                write,
+                last: out.clone(),
+            },
+        );
+        out
     }
 
     fn render_media(
@@ -517,6 +937,26 @@ pub fn periodic_wave_table(real: &[f64], imag: &[f64], normalize: bool) -> Vec<f
     table.into_iter().map(|sample| sample as f32).collect()
 }
 
+fn select_output(bus: &Bus, output: u32, kind: Option<&NodeKind>) -> Bus {
+    if kind.is_some_and(NodeKind::is_splitter) {
+        let frames = bus.first().map(Vec::len).unwrap_or(0);
+        vec![
+            bus.get(output as usize)
+                .cloned()
+                .unwrap_or_else(|| vec![0.0; frames]),
+        ]
+    } else {
+        bus.clone()
+    }
+}
+
+fn mix_param_inputs(inputs: Vec<Bus>, frames: usize) -> Vec<f32> {
+    mix_to(sum_inputs(inputs, frames), 1, frames)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| vec![0.0; frames])
+}
+
 fn sum_inputs(inputs: Vec<Bus>, frames: usize) -> Bus {
     let width = inputs.iter().map(Vec::len).max().unwrap_or(1).max(1);
     let mut out = vec![vec![0.0f32; frames]; width];
@@ -595,11 +1035,23 @@ mod tests {
         GraphSnapshot {
             nodes: nodes
                 .into_iter()
-                .map(|(id, kind, inputs)| (id, NodeSnapshot { kind, inputs }))
+                .map(|(id, kind, inputs)| {
+                    (
+                        id,
+                        NodeSnapshot {
+                            kind,
+                            inputs: inputs.into_iter().map(Wire::from_node).collect(),
+                        },
+                    )
+                })
                 .collect(),
             destination: 1,
             unsupported: Vec::new(),
         }
+    }
+
+    fn p(value: f64) -> ParamTimeline {
+        ParamTimeline::constant(value)
     }
 
     fn started(start: f64) -> Schedule {
@@ -613,8 +1065,8 @@ mod tests {
         NodeKind::Oscillator {
             waveform: Some(waveform),
             table: None,
-            frequency,
-            detune: 0.0,
+            frequency: p(frequency),
+            detune: p(0.0),
             schedule,
         }
     }
@@ -624,7 +1076,7 @@ mod tests {
         let graph = graph(vec![
             (1, NodeKind::Destination, vec![3]),
             (2, oscillator(Waveform::Sine, 440.0, started(0.0)), vec![]),
-            (3, NodeKind::Gain { gain: 0.5 }, vec![2]),
+            (3, NodeKind::Gain { gain: p(0.5) }, vec![2]),
         ]);
         let mut renderer = Renderer::new(48_000.0, 1, 0.0);
         let out = renderer.render_planar(&graph, 1000);
@@ -644,8 +1096,8 @@ mod tests {
                 NodeKind::Oscillator {
                     waveform: Some(Waveform::Square),
                     table: None,
-                    frequency: 1_000.0,
-                    detune: 1_200.0,
+                    frequency: p(1_000.0),
+                    detune: p(1_200.0),
                     schedule: started(0.0),
                 },
                 vec![],
@@ -665,7 +1117,7 @@ mod tests {
             (
                 2,
                 NodeKind::ConstantSource {
-                    offset: 0.25,
+                    offset: p(0.25),
                     schedule: Schedule {
                         start: Some(0.5),
                         stop: Some(0.75),
@@ -685,8 +1137,8 @@ mod tests {
         let source = |looping, playback_rate| NodeKind::BufferSource {
             channels: Arc::clone(&buffer),
             buffer_rate: 4.0,
-            playback_rate,
-            detune: 0.0,
+            playback_rate: p(playback_rate),
+            detune: p(0.0),
             looping,
             loop_start: 0.0,
             loop_end: 0.0,
@@ -734,7 +1186,7 @@ mod tests {
             (
                 2,
                 NodeKind::ConstantSource {
-                    offset: 0.75,
+                    offset: p(0.75),
                     schedule: started(0.0),
                 },
                 vec![],
@@ -742,7 +1194,7 @@ mod tests {
             (
                 3,
                 NodeKind::ConstantSource {
-                    offset: 0.5,
+                    offset: p(0.5),
                     schedule: started(0.0),
                 },
                 vec![],
@@ -774,13 +1226,13 @@ mod tests {
             (
                 2,
                 NodeKind::ConstantSource {
-                    offset: 1.0,
+                    offset: p(1.0),
                     schedule: started(0.0),
                 },
                 vec![],
             ),
             (3, NodeKind::Silent, vec![2, 4]),
-            (4, NodeKind::Gain { gain: 1.0 }, vec![3]),
+            (4, NodeKind::Gain { gain: p(1.0) }, vec![3]),
         ]);
         let mut renderer = Renderer::new(8.0, 1, 0.0);
         assert_eq!(renderer.render_planar(&graph, 2)[0], vec![0.0, 0.0]);
@@ -808,7 +1260,7 @@ mod tests {
                 media_stream(&[0.25, -0.5, 0.125, -0.125], 8_000, true),
                 vec![],
             ),
-            (3, NodeKind::Gain { gain: 0.5 }, vec![2]),
+            (3, NodeKind::Gain { gain: p(0.5) }, vec![2]),
         ]);
         let mut renderer = Renderer::new(8_000.0, 2, 0.0);
         let out = renderer.render_planar(&connected, 4);
@@ -848,5 +1300,327 @@ mod tests {
         let out = renderer.render_planar(&down, 2);
         assert!((out[0][0] - 1.0).abs() < 1e-5);
         assert!((out[0][1] - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gain_linear_ramp_follows_the_audio_clock() {
+        use crate::audio_param::{AutomationEvent, EventKind, insert_event};
+        let mut gain = p(0.0);
+        insert_event(
+            &mut gain.events,
+            AutomationEvent {
+                time: 0.0,
+                value: 0.0,
+                kind: EventKind::SetValue,
+            },
+        )
+        .unwrap();
+        insert_event(
+            &mut gain.events,
+            AutomationEvent {
+                time: 1.0,
+                value: 1.0,
+                kind: EventKind::LinearRamp,
+            },
+        )
+        .unwrap();
+        let graph = graph(vec![
+            (1, NodeKind::Destination, vec![3]),
+            (
+                2,
+                NodeKind::ConstantSource {
+                    offset: p(1.0),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (3, NodeKind::Gain { gain }, vec![2]),
+        ]);
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        let out = renderer.render_planar(&graph, 8);
+        for (index, sample) in out[0].iter().enumerate() {
+            let expected = index as f32 / 8.0;
+            assert!(
+                (sample - expected).abs() < 1e-5,
+                "frame {index}: {sample} != {expected}"
+            );
+        }
+    }
+
+    #[test]
+    fn delay_shifts_a_constant_by_whole_samples() {
+        let graph = graph(vec![
+            (1, NodeKind::Destination, vec![3]),
+            (
+                2,
+                NodeKind::ConstantSource {
+                    offset: p(0.5),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (
+                3,
+                NodeKind::Delay {
+                    delay_time: p(0.25),
+                    max_delay: 1.0,
+                },
+                vec![2],
+            ),
+        ]);
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        let out = renderer.render_planar(&graph, 6);
+        assert_eq!(out[0][0], 0.0);
+        assert_eq!(out[0][1], 0.0);
+        assert!((out[0][2] - 0.5).abs() < 1e-6);
+        assert!((out[0][3] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn identity_wave_shaper_and_impulse_convolver_pass_through() {
+        let graph = graph(vec![
+            (1, NodeKind::Destination, vec![4]),
+            (
+                2,
+                NodeKind::ConstantSource {
+                    offset: p(0.25),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (
+                3,
+                NodeKind::WaveShaper {
+                    curve: Some(Arc::new(vec![-1.0, 0.0, 1.0])),
+                    oversample: crate::audio_dsp::Oversample::None,
+                },
+                vec![2],
+            ),
+            (
+                4,
+                NodeKind::Convolver {
+                    ir: Some(Arc::new(vec![vec![1.0]])),
+                    ir_rate: 8.0,
+                    normalize: false,
+                },
+                vec![3],
+            ),
+        ]);
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        let out = renderer.render_planar(&graph, 2);
+        assert!((out[0][0] - 0.25).abs() < 1e-5);
+        assert!((out[0][1] - 0.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn channel_splitter_and_merger_route_individual_channels() {
+        let graph = GraphSnapshot {
+            nodes: [
+                (
+                    1,
+                    NodeSnapshot {
+                        kind: NodeKind::Destination,
+                        inputs: vec![Wire {
+                            node: 4,
+                            output: 0,
+                            input: 0,
+                        }],
+                    },
+                ),
+                (
+                    2,
+                    NodeSnapshot {
+                        kind: NodeKind::ConstantSource {
+                            offset: p(0.25),
+                            schedule: started(0.0),
+                        },
+                        inputs: vec![],
+                    },
+                ),
+                (
+                    3,
+                    NodeSnapshot {
+                        kind: NodeKind::ConstantSource {
+                            offset: p(-0.5),
+                            schedule: started(0.0),
+                        },
+                        inputs: vec![],
+                    },
+                ),
+                (
+                    4,
+                    NodeSnapshot {
+                        kind: NodeKind::ChannelMerger { inputs: 2 },
+                        inputs: vec![
+                            Wire {
+                                node: 2,
+                                output: 0,
+                                input: 0,
+                            },
+                            Wire {
+                                node: 3,
+                                output: 0,
+                                input: 1,
+                            },
+                        ],
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            destination: 1,
+            unsupported: Vec::new(),
+        };
+        let mut renderer = Renderer::new(8.0, 2, 0.0);
+        let out = renderer.render_planar(&graph, 1);
+        assert!((out[0][0] - 0.25).abs() < 1e-6);
+        assert!((out[1][0] + 0.5).abs() < 1e-6);
+
+        let split = GraphSnapshot {
+            nodes: [
+                (
+                    1,
+                    NodeSnapshot {
+                        kind: NodeKind::Destination,
+                        inputs: vec![Wire {
+                            node: 3,
+                            output: 1,
+                            input: 0,
+                        }],
+                    },
+                ),
+                (
+                    2,
+                    NodeSnapshot {
+                        kind: NodeKind::ChannelMerger { inputs: 2 },
+                        inputs: vec![
+                            Wire {
+                                node: 4,
+                                output: 0,
+                                input: 0,
+                            },
+                            Wire {
+                                node: 5,
+                                output: 0,
+                                input: 1,
+                            },
+                        ],
+                    },
+                ),
+                (
+                    3,
+                    NodeSnapshot {
+                        kind: NodeKind::ChannelSplitter { outputs: 2 },
+                        inputs: vec![Wire::from_node(2)],
+                    },
+                ),
+                (
+                    4,
+                    NodeSnapshot {
+                        kind: NodeKind::ConstantSource {
+                            offset: p(0.25),
+                            schedule: started(0.0),
+                        },
+                        inputs: vec![],
+                    },
+                ),
+                (
+                    5,
+                    NodeSnapshot {
+                        kind: NodeKind::ConstantSource {
+                            offset: p(-0.5),
+                            schedule: started(0.0),
+                        },
+                        inputs: vec![],
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            destination: 1,
+            unsupported: Vec::new(),
+        };
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        let out = renderer.render_planar(&split, 1);
+        assert!((out[0][0] + 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn param_input_adds_to_intrinsic_gain() {
+        let mut gain = p(0.5);
+        gain.inputs.push(Wire::from_node(3));
+        let graph = graph(vec![
+            (1, NodeKind::Destination, vec![4]),
+            (
+                2,
+                NodeKind::ConstantSource {
+                    offset: p(1.0),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (
+                3,
+                NodeKind::ConstantSource {
+                    offset: p(0.25),
+                    schedule: started(0.0),
+                },
+                vec![],
+            ),
+            (4, NodeKind::Gain { gain }, vec![2]),
+        ]);
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        let out = renderer.render_planar(&graph, 1);
+        assert!((out[0][0] - 0.75).abs() < 1e-6);
+    }
+
+    #[test]
+    fn delay_feedback_cycle_does_not_recurse_forever() {
+        let graph = GraphSnapshot {
+            nodes: [
+                (
+                    1,
+                    NodeSnapshot {
+                        kind: NodeKind::Destination,
+                        inputs: vec![Wire::from_node(3)],
+                    },
+                ),
+                (
+                    2,
+                    NodeSnapshot {
+                        kind: NodeKind::ConstantSource {
+                            offset: p(1.0),
+                            schedule: started(0.0),
+                        },
+                        inputs: vec![],
+                    },
+                ),
+                (
+                    3,
+                    NodeSnapshot {
+                        kind: NodeKind::Delay {
+                            delay_time: p(0.0),
+                            max_delay: 1.0,
+                        },
+                        inputs: vec![Wire::from_node(4)],
+                    },
+                ),
+                (
+                    4,
+                    NodeSnapshot {
+                        kind: NodeKind::Gain { gain: p(0.5) },
+                        inputs: vec![Wire::from_node(2), Wire::from_node(3)],
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            destination: 1,
+            unsupported: Vec::new(),
+        };
+        let mut renderer = Renderer::new(8.0, 1, 0.0);
+        let out = renderer.render_planar(&graph, 4);
+        assert!(out[0].iter().all(|sample| sample.is_finite()));
+        assert!(out[0][0].abs() > 0.0);
     }
 }

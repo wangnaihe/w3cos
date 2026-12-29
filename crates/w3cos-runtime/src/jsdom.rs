@@ -24085,7 +24085,6 @@ pub fn reset_bridge() {
     crate::text_tracks_web::reset();
     crate::file_system_web::reset();
     crate::animations_web::reset();
-    #[cfg(feature = "web-media-advanced")]
     crate::audio_web::reset();
     #[cfg(any(test, feature = "web-graphics-advanced"))]
     crate::image_decoder_web::reset();

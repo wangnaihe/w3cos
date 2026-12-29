@@ -1,20 +1,31 @@
 //! Web Audio graph, buffer and lifecycle layer.
 //!
 //! Connected graphs render through [`crate::audio_render`]: oscillator,
-//! buffer-source, constant-source, gain, stereo-panner and
-//! `MediaStreamAudioSourceNode` (live microphone PCM) produce real samples in
+//! buffer-source, constant-source, gain, stereo-panner,
+//! `MediaStreamAudioSourceNode`, biquad/IIR, delay, compressor, wave shaper,
+//! convolver, channel splitter/merger and analyser produce real samples in
 //! `OfflineAudioContext.startRendering()` and, after `AudioContext.resume()`,
-//! on the selected output device via [`crate::audio_device`] (cpal). Other
-//! processing nodes render silence with a warning. `decodeAudioData` decodes
-//! WAV/MP3/OGG/Vorbis/FLAC through [`crate::audio_decode`]. `setSinkId` selects
-//! a host speaker or `{ type: "none" }` silent output. AudioParam automation
-//! timelines and AudioWorklet processor execution remain pending.
+//! on the selected output device via [`crate::audio_device`] (cpal). AudioParam
+//! automation follows the audio clock; AudioParam inputs are mixed with the
+//! intrinsic value. `decodeAudioData` decodes WAV/MP3/OGG/Vorbis/FLAC through
+//! [`crate::audio_decode`]. `setSinkId` selects a host speaker or
+//! `{ type: "none" }` silent output. AudioWorklet processor execution remains
+//! pending.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 
+use crate::audio_dsp::{
+    AnalyserBuffer, BiquadType, Oversample, biquad_coeffs, biquad_frequency_response,
+    byte_from_float_frequency, byte_from_time_domain, iir_frequency_response,
+};
+use crate::audio_param::{
+    AutomationEvent, EventKind, ParamTimeline, Wire, cancel_and_hold, cancel_scheduled,
+    insert_event,
+};
 use crate::audio_render::{GraphSnapshot, NodeKind, NodeSnapshot, Schedule, Waveform};
 
 use w3cos_core::Value;
@@ -35,13 +46,24 @@ thread_local! {
         RefCell::new(HashMap::new());
     static LIVE_OUTPUTS: RefCell<HashMap<u64, LiveContext>> = RefCell::new(HashMap::new());
     static LAST_LIVE_POLL: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) };
+    static PARAMS: RefCell<HashMap<u64, Rc<RefCell<ParamTimeline>>>> = RefCell::new(HashMap::new());
+    static PARAM_OWNERS: RefCell<HashMap<u64, (u64, &'static str)>> = RefCell::new(HashMap::new());
+    static ANALYSERS: RefCell<HashMap<u64, AnalyserBuffer>> = RefCell::new(HashMap::new());
+    static COMPRESSORS: RefCell<HashMap<u64, Arc<AtomicU32>>> = RefCell::new(HashMap::new());
 }
 
 struct GraphEntry {
     node: Value,
     context_id: u64,
     kind: &'static str,
-    connections: Rc<RefCell<Vec<Value>>>,
+    connections: Rc<RefCell<Vec<GraphConnection>>>,
+}
+
+#[derive(Clone)]
+struct GraphConnection {
+    destination: Value,
+    output: u32,
+    input: u32,
 }
 
 struct LiveContext {
@@ -62,13 +84,54 @@ fn audio_id(value: &Value) -> Option<u64> {
     id.is_number().then(|| id.to_number() as u64)
 }
 
-fn param_number(node: &Value, name: &str, fallback: f64) -> f64 {
+fn snapshot_param(node: &Value, name: &str, fallback: f64, min: f64, max: f64) -> ParamTimeline {
     let param = node.get_property(name);
     if param.is_undefined() || param.is_null() {
-        return fallback;
+        return ParamTimeline::clamped(fallback, min, max);
     }
-    let value = param.get_property("value").to_number();
-    if value.is_finite() { value } else { fallback }
+    let mut timeline = audio_id(&param)
+        .and_then(|id| {
+            PARAMS.with(|params| params.borrow().get(&id).map(|slot| slot.borrow().clone()))
+        })
+        .unwrap_or_else(|| {
+            let value = param.get_property("value").to_number();
+            ParamTimeline::clamped(if value.is_finite() { value } else { fallback }, min, max)
+        });
+    timeline.inputs.clear();
+    timeline.k_rate = param.get_property("automationRate").to_js_string() == "k-rate";
+    timeline.min = min;
+    timeline.max = max;
+    timeline
+}
+
+fn add_param_input(kind: &mut NodeKind, name: &str, wire: Wire) {
+    let timeline = match (kind, name) {
+        (NodeKind::Gain { gain }, "gain") => gain,
+        (NodeKind::StereoPanner { pan }, "pan") => pan,
+        (NodeKind::ConstantSource { offset, .. }, "offset") => offset,
+        (NodeKind::Oscillator { frequency, .. }, "frequency") => frequency,
+        (NodeKind::Oscillator { detune, .. }, "detune") => detune,
+        (NodeKind::BufferSource { playback_rate, .. }, "playbackRate") => playback_rate,
+        (NodeKind::BufferSource { detune, .. }, "detune") => detune,
+        (NodeKind::Biquad { frequency, .. }, "frequency") => frequency,
+        (NodeKind::Biquad { detune, .. }, "detune") => detune,
+        (NodeKind::Biquad { q, .. }, "Q") => q,
+        (NodeKind::Biquad { gain, .. }, "gain") => gain,
+        (NodeKind::Delay { delay_time, .. }, "delayTime") => delay_time,
+        (NodeKind::Compressor { threshold, .. }, "threshold") => threshold,
+        (NodeKind::Compressor { knee, .. }, "knee") => knee,
+        (NodeKind::Compressor { ratio, .. }, "ratio") => ratio,
+        (NodeKind::Compressor { attack, .. }, "attack") => attack,
+        (NodeKind::Compressor { release, .. }, "release") => release,
+        _ => return,
+    };
+    if !timeline
+        .inputs
+        .iter()
+        .any(|existing| existing.node == wire.node && existing.output == wire.output)
+    {
+        timeline.inputs.push(wire);
+    }
 }
 
 fn optional_time(node: &Value, name: &str) -> Option<f64> {
@@ -119,13 +182,19 @@ fn acquire_buffer(node: &Value, id: u64) {
 fn node_kind(id: u64, node: &Value, kind: &'static str, unsupported: &mut Vec<String>) -> NodeKind {
     match kind {
         "GainNode" => NodeKind::Gain {
-            gain: param_number(node, "gain", 1.0) as f32,
+            gain: snapshot_param(node, "gain", 1.0, f64::from(-f32::MAX), f64::from(f32::MAX)),
         },
         "StereoPannerNode" => NodeKind::StereoPanner {
-            pan: param_number(node, "pan", 0.0) as f32,
+            pan: snapshot_param(node, "pan", 0.0, -1.0, 1.0),
         },
         "ConstantSourceNode" => NodeKind::ConstantSource {
-            offset: param_number(node, "offset", 1.0) as f32,
+            offset: snapshot_param(
+                node,
+                "offset",
+                1.0,
+                f64::from(-f32::MAX),
+                f64::from(f32::MAX),
+            ),
             schedule: schedule_of(node),
         },
         "OscillatorNode" => {
@@ -147,8 +216,8 @@ fn node_kind(id: u64, node: &Value, kind: &'static str, unsupported: &mut Vec<St
             NodeKind::Oscillator {
                 waveform,
                 table,
-                frequency: param_number(node, "frequency", 440.0),
-                detune: param_number(node, "detune", 0.0),
+                frequency: snapshot_param(node, "frequency", 440.0, 0.0, 24_000.0),
+                detune: snapshot_param(node, "detune", 0.0, -153_600.0, 153_600.0),
                 schedule: schedule_of(node),
             }
         }
@@ -164,8 +233,8 @@ fn node_kind(id: u64, node: &Value, kind: &'static str, unsupported: &mut Vec<St
             NodeKind::BufferSource {
                 channels,
                 buffer_rate,
-                playback_rate: param_number(node, "playbackRate", 1.0),
-                detune: param_number(node, "detune", 0.0),
+                playback_rate: snapshot_param(node, "playbackRate", 1.0, 0.0, f64::from(f32::MAX)),
+                detune: snapshot_param(node, "detune", 0.0, -153_600.0, 153_600.0),
                 looping: node.get_property("loop").to_bool(),
                 loop_start: node.get_property("loopStart").to_number().max(0.0),
                 loop_end: node.get_property("loopEnd").to_number().max(0.0),
@@ -191,6 +260,91 @@ fn node_kind(id: u64, node: &Value, kind: &'static str, unsupported: &mut Vec<St
             }
             NodeKind::Silent
         }
+        "BiquadFilterNode" => NodeKind::Biquad {
+            filter_type: BiquadType::parse(&node.get_property("type").to_js_string()),
+            frequency: snapshot_param(node, "frequency", 350.0, 0.0, 24_000.0),
+            detune: snapshot_param(node, "detune", 0.0, -153_600.0, 153_600.0),
+            q: snapshot_param(node, "Q", 1.0, f64::from(-f32::MAX), f64::from(f32::MAX)),
+            gain: snapshot_param(node, "gain", 0.0, -40.0, 40.0),
+        },
+        "IIRFilterNode" => NodeKind::Iir {
+            feedforward: Arc::new(numbers(&node.get_property("__w3cos_feedforward"))),
+            feedback: Arc::new(numbers(&node.get_property("__w3cos_feedback"))),
+        },
+        "DelayNode" => NodeKind::Delay {
+            delay_time: snapshot_param(
+                node,
+                "delayTime",
+                0.0,
+                0.0,
+                node.get_property("delayTime")
+                    .get_property("maxValue")
+                    .to_number()
+                    .max(0.0),
+            ),
+            max_delay: node
+                .get_property("delayTime")
+                .get_property("maxValue")
+                .to_number()
+                .max(0.0),
+        },
+        "DynamicsCompressorNode" => {
+            let reduction = COMPRESSORS.with(|compressors| {
+                compressors
+                    .borrow_mut()
+                    .entry(id)
+                    .or_insert_with(|| Arc::new(AtomicU32::new(0.0f32.to_bits())))
+                    .clone()
+            });
+            NodeKind::Compressor {
+                threshold: snapshot_param(node, "threshold", -24.0, -100.0, 0.0),
+                knee: snapshot_param(node, "knee", 30.0, 0.0, 40.0),
+                ratio: snapshot_param(node, "ratio", 12.0, 1.0, 20.0),
+                attack: snapshot_param(node, "attack", 0.003, 0.0, 1.0),
+                release: snapshot_param(node, "release", 0.25, 0.0, 1.0),
+                reduction,
+            }
+        }
+        "WaveShaperNode" => {
+            let curve = node.get_property("curve");
+            let samples = if curve.is_null() || curve.is_undefined() {
+                None
+            } else {
+                let values: Vec<f32> = curve.iter().map(|item| item.to_number() as f32).collect();
+                (!values.is_empty()).then(|| Arc::new(values))
+            };
+            NodeKind::WaveShaper {
+                curve: samples,
+                oversample: Oversample::parse(&node.get_property("oversample").to_js_string()),
+            }
+        }
+        "ConvolverNode" => {
+            let buffer = node.get_property("buffer");
+            let ir = buffer_channels(&buffer);
+            NodeKind::Convolver {
+                ir: ir.as_ref().map(|(channels, _)| Arc::clone(channels)),
+                ir_rate: ir.map(|(_, rate)| rate).unwrap_or(0.0),
+                normalize: node.get_property("normalize").to_bool(),
+            }
+        }
+        "AnalyserNode" => {
+            let buffer = ANALYSERS.with(|analysers| {
+                analysers
+                    .borrow_mut()
+                    .entry(id)
+                    .or_insert_with(|| {
+                        AnalyserBuffer::new(node.get_property("fftSize").to_u32() as usize)
+                    })
+                    .clone()
+            });
+            NodeKind::Analyser { buffer }
+        }
+        "ChannelSplitterNode" => NodeKind::ChannelSplitter {
+            outputs: node.get_property("numberOfOutputs").to_u32() as usize,
+        },
+        "ChannelMergerNode" => NodeKind::ChannelMerger {
+            inputs: node.get_property("numberOfInputs").to_u32() as usize,
+        },
         other => {
             if !unsupported.iter().any(|name| name == other) {
                 unsupported.push(other.to_string());
@@ -202,21 +356,22 @@ fn node_kind(id: u64, node: &Value, kind: &'static str, unsupported: &mut Vec<St
 
 /// Builds a renderable snapshot of every connected node in a context.
 fn graph_snapshot(context_id: u64, destination: u64) -> GraphSnapshot {
-    let entries: Vec<(u64, Value, &'static str, Vec<Value>)> = GRAPH_NODES.with(|nodes| {
-        nodes
-            .borrow()
-            .iter()
-            .filter(|(_, entry)| entry.context_id == context_id)
-            .map(|(id, entry)| {
-                (
-                    *id,
-                    entry.node.clone(),
-                    entry.kind,
-                    entry.connections.borrow().clone(),
-                )
-            })
-            .collect()
-    });
+    let entries: Vec<(u64, Value, &'static str, Vec<GraphConnection>)> =
+        GRAPH_NODES.with(|nodes| {
+            nodes
+                .borrow()
+                .iter()
+                .filter(|(_, entry)| entry.context_id == context_id)
+                .map(|(id, entry)| {
+                    (
+                        *id,
+                        entry.node.clone(),
+                        entry.kind,
+                        entry.connections.borrow().clone(),
+                    )
+                })
+                .collect()
+        });
     let mut snapshot = GraphSnapshot {
         destination,
         ..GraphSnapshot::empty()
@@ -239,24 +394,53 @@ fn graph_snapshot(context_id: u64, destination: u64) -> GraphSnapshot {
         );
     }
     for (id, _, _, connections) in &entries {
-        for target in connections {
-            match audio_id(target) {
-                Some(target_id) => {
+        for connection in connections {
+            if let Some(target_id) = audio_id(&connection.destination) {
+                if snapshot.nodes.contains_key(&target_id) {
                     if let Some(node) = snapshot.nodes.get_mut(&target_id) {
-                        node.inputs.push(*id);
+                        node.inputs.push(Wire {
+                            node: *id,
+                            output: connection.output,
+                            input: connection.input,
+                        });
                     }
+                    continue;
                 }
-                None => {
-                    let name = "AudioParam input".to_string();
-                    if !snapshot.unsupported.contains(&name) {
-                        snapshot.unsupported.push(name);
+                let owner = PARAM_OWNERS.with(|owners| owners.borrow().get(&target_id).copied());
+                if let Some((owner_id, name)) = owner {
+                    if let Some(node) = snapshot.nodes.get_mut(&owner_id) {
+                        add_param_input(
+                            &mut node.kind,
+                            name,
+                            Wire {
+                                node: *id,
+                                output: connection.output,
+                                input: 0,
+                            },
+                        );
+                    }
+                    continue;
+                }
+            }
+            if w3cos_core::class::instance_of(&connection.destination, &class_for("AudioParam")) {
+                let owner = audio_id(&connection.destination).and_then(|param_id| {
+                    PARAM_OWNERS.with(|owners| owners.borrow().get(&param_id).copied())
+                });
+                if let Some((owner_id, name)) = owner {
+                    if let Some(node) = snapshot.nodes.get_mut(&owner_id) {
+                        add_param_input(
+                            &mut node.kind,
+                            name,
+                            Wire {
+                                node: *id,
+                                output: connection.output,
+                                input: 0,
+                            },
+                        );
                     }
                 }
             }
         }
-    }
-    for node in snapshot.nodes.values_mut() {
-        node.inputs.sort_unstable();
     }
     if !snapshot.unsupported.is_empty() {
         static WARNING: Once = Once::new();
@@ -264,8 +448,9 @@ fn graph_snapshot(context_id: u64, destination: u64) -> GraphSnapshot {
         WARNING.call_once(|| {
             eprintln!(
                 "[w3cos] warning: Web Audio renders oscillator, buffer-source, constant-source, \
-                 gain, stereo-panner and media-stream source nodes; {names} render silence until \
-                 their DSP lands"
+                 gain, stereo-panner, media-stream source, biquad/IIR, delay, compressor, \
+                 wave shaper, convolver, channel splitter/merger and analyser nodes; {names} \
+                 render silence until their DSP lands"
             );
         });
     }
@@ -633,54 +818,300 @@ fn audio_buffer_value(options: Value) -> Value {
     value
 }
 
-fn audio_param_value(default: f64, min: f64, max: f64) -> Value {
+fn param_current_time(param: &Value) -> f64 {
+    let time = param
+        .get_property("__w3cos_context")
+        .get_property("currentTime")
+        .to_number();
+    if time.is_finite() { time } else { 0.0 }
+}
+
+fn require_finite_number(value: f64, message: &str) -> f64 {
+    if !value.is_finite() {
+        throw("TypeError", message);
+    }
+    value
+}
+
+fn require_param_time(value: f64) -> f64 {
+    if !value.is_finite() {
+        throw("TypeError", "AudioParam time must be finite");
+    }
+    if value < 0.0 {
+        throw("RangeError", "AudioParam time must not be negative");
+    }
+    value
+}
+
+fn with_param_timeline<R>(param: &Value, f: impl FnOnce(&mut ParamTimeline) -> R) -> Option<R> {
+    let id = audio_id(param)?;
+    PARAMS.with(|params| {
+        let params = params.borrow();
+        let slot = params.get(&id)?;
+        Some(f(&mut slot.borrow_mut()))
+    })
+}
+
+fn insert_param_event(param: &Value, event: AutomationEvent) {
+    let now = param_current_time(param);
+    let mut event = event;
+    if event.time < now {
+        event.time = now;
+    }
+    let overlap = with_param_timeline(param, |timeline| insert_event(&mut timeline.events, event))
+        .unwrap_or(Ok(()));
+    if overlap.is_err() {
+        throw(
+            "NotSupportedError",
+            "AudioParam setValueCurveAtTime overlaps an existing event",
+        );
+    }
+    refresh_param_context(param);
+}
+
+fn refresh_param_context(param: &Value) {
+    let context = param.get_property("__w3cos_context");
+    if let Some(context_id) = audio_id(&context) {
+        refresh_live(context_id);
+    }
+}
+
+fn audio_param_value(
+    default: f64,
+    min: f64,
+    max: f64,
+    context: Value,
+    owner: u64,
+    name: &'static str,
+) -> Value {
+    let param_id = next_audio_id();
+    let timeline = Rc::new(RefCell::new(ParamTimeline::clamped(default, min, max)));
+    PARAMS.with(|params| params.borrow_mut().insert(param_id, Rc::clone(&timeline)));
+    PARAM_OWNERS.with(|owners| owners.borrow_mut().insert(param_id, (owner, name)));
     let value = Value::object(HashMap::from([
         ("automationRate".into(), Value::string("a-rate")),
         ("defaultValue".into(), Value::Number(default)),
         ("maxValue".into(), Value::Number(max)),
         ("minValue".into(), Value::Number(min)),
-        ("value".into(), Value::Number(default)),
     ]));
-    for method in [
-        "exponentialRampToValueAtTime",
-        "linearRampToValueAtTime",
+    value.set_property("__w3cos_audio_id", Value::Number(param_id as f64));
+    value.set_property("__w3cos_context", context);
+    let get_timeline = Rc::clone(&timeline);
+    value.set_property(
+        "__w3cos_getter_value",
+        realm_audio_function(move |this, _| {
+            let time = param_current_time(&this);
+            Value::Number(get_timeline.borrow().intrinsic_at(time))
+        }),
+    );
+    let set_timeline = Rc::clone(&timeline);
+    value.set_property(
+        "__w3cos_setter_value",
+        realm_audio_function(move |this, args| {
+            let next = args.first().map(Value::to_number).unwrap_or(default);
+            if !next.is_finite() {
+                throw("TypeError", "AudioParam value must be finite");
+            }
+            let clamped = next.clamp(min, max);
+            let now = param_current_time(&this);
+            let mut timeline = set_timeline.borrow_mut();
+            timeline.explicit = clamped;
+            if timeline.events.iter().any(|event| event.time > now) {
+                let _ = insert_event(
+                    &mut timeline.events,
+                    AutomationEvent {
+                        time: now,
+                        value: clamped,
+                        kind: EventKind::SetValue,
+                    },
+                );
+            }
+            drop(timeline);
+            refresh_param_context(&this);
+            Value::Undefined
+        }),
+    );
+    value.set_property(
+        "__w3cos_setter_automationRate",
+        realm_audio_function(move |this, args| {
+            let rate = args.first().map(Value::to_js_string).unwrap_or_default();
+            if rate != "a-rate" && rate != "k-rate" {
+                throw(
+                    "TypeError",
+                    "AudioParam.automationRate must be a-rate or k-rate",
+                );
+            }
+            this.set_property("automationRate", Value::string(&rate));
+            with_param_timeline(&this, |timeline| timeline.k_rate = rate == "k-rate");
+            Value::Undefined
+        }),
+    );
+    value.set_property(
         "setValueAtTime",
+        realm_audio_function(move |this, args| {
+            let next = require_finite_number(
+                args.first().map(Value::to_number).unwrap_or_default(),
+                "AudioParam automation value must be finite",
+            );
+            let time = require_param_time(args.get(1).map(Value::to_number).unwrap_or_default());
+            let clamped = next.clamp(min, max);
+            with_param_timeline(&this, |timeline| {
+                if time <= param_current_time(&this) {
+                    timeline.explicit = clamped;
+                }
+            });
+            insert_param_event(
+                &this,
+                AutomationEvent {
+                    time,
+                    value: clamped,
+                    kind: EventKind::SetValue,
+                },
+            );
+            this.clone()
+        }),
+    );
+    value.set_property(
+        "linearRampToValueAtTime",
+        realm_audio_function(move |this, args| {
+            let next = require_finite_number(
+                args.first().map(Value::to_number).unwrap_or_default(),
+                "AudioParam automation value must be finite",
+            );
+            let time = require_param_time(args.get(1).map(Value::to_number).unwrap_or_default());
+            insert_param_event(
+                &this,
+                AutomationEvent {
+                    time,
+                    value: next.clamp(min, max),
+                    kind: EventKind::LinearRamp,
+                },
+            );
+            this.clone()
+        }),
+    );
+    value.set_property(
+        "exponentialRampToValueAtTime",
+        realm_audio_function(move |this, args| {
+            let next = require_finite_number(
+                args.first().map(Value::to_number).unwrap_or_default(),
+                "AudioParam automation value must be finite",
+            );
+            if next <= 0.0 {
+                throw(
+                    "RangeError",
+                    "exponentialRampToValueAtTime requires a positive value",
+                );
+            }
+            let time = require_param_time(args.get(1).map(Value::to_number).unwrap_or_default());
+            insert_param_event(
+                &this,
+                AutomationEvent {
+                    time,
+                    value: next.clamp(min, max),
+                    kind: EventKind::ExponentialRamp,
+                },
+            );
+            this.clone()
+        }),
+    );
+    value.set_property(
         "setTargetAtTime",
-    ] {
-        value.set_property(
-            method,
-            realm_audio_function(move |this, args| {
-                let next = args.first().map(Value::to_number).unwrap_or_default();
-                if !next.is_finite() {
-                    throw("TypeError", "AudioParam automation value must be finite");
-                }
-                if method == "exponentialRampToValueAtTime" && next <= 0.0 {
-                    throw(
-                        "RangeError",
-                        "exponentialRampToValueAtTime requires a positive value",
-                    );
-                }
-                this.set_property("value", Value::Number(next.clamp(min, max)));
-                this.clone()
-            }),
-        );
-    }
+        realm_audio_function(move |this, args| {
+            let target = require_finite_number(
+                args.first().map(Value::to_number).unwrap_or_default(),
+                "AudioParam automation value must be finite",
+            );
+            let time = require_param_time(args.get(1).map(Value::to_number).unwrap_or_default());
+            let time_constant = args.get(2).map(Value::to_number).unwrap_or_default();
+            if !time_constant.is_finite() {
+                throw("TypeError", "AudioParam timeConstant must be finite");
+            }
+            if time_constant < 0.0 {
+                throw(
+                    "RangeError",
+                    "setTargetAtTime timeConstant must not be negative",
+                );
+            }
+            insert_param_event(
+                &this,
+                AutomationEvent {
+                    time,
+                    value: target.clamp(min, max),
+                    kind: EventKind::SetTarget { time_constant },
+                },
+            );
+            this.clone()
+        }),
+    );
     value.set_property(
         "setValueCurveAtTime",
         realm_audio_function(move |this, args| {
             let curve = args.first().cloned().unwrap_or(Value::Undefined);
-            let values: Vec<Value> = curve.iter().collect();
-            if values.is_empty() {
-                throw("InvalidStateError", "AudioParam curve must not be empty");
+            let values: Vec<f32> = curve
+                .iter()
+                .map(|item| {
+                    let number = item.to_number();
+                    if !number.is_finite() {
+                        throw("TypeError", "AudioParam curve values must be finite");
+                    }
+                    number.clamp(min, max) as f32
+                })
+                .collect();
+            if values.len() < 2 {
+                throw(
+                    "InvalidStateError",
+                    "AudioParam curve must contain at least two values",
+                );
             }
-            let next = values.last().map(Value::to_number).unwrap_or(default);
-            this.set_property("value", Value::Number(next.clamp(min, max)));
+            let time = require_param_time(args.get(1).map(Value::to_number).unwrap_or_default());
+            let duration = args.get(2).map(Value::to_number).unwrap_or_default();
+            if !duration.is_finite() {
+                throw("TypeError", "AudioParam curve duration must be finite");
+            }
+            if duration <= 0.0 {
+                throw(
+                    "RangeError",
+                    "setValueCurveAtTime duration must be positive",
+                );
+            }
+            insert_param_event(
+                &this,
+                AutomationEvent {
+                    time,
+                    value: *values.last().unwrap() as f64,
+                    kind: EventKind::SetValueCurve {
+                        duration,
+                        values: Arc::new(values),
+                    },
+                },
+            );
             this.clone()
         }),
     );
-    for method in ["cancelAndHoldAtTime", "cancelScheduledValues"] {
-        value.set_property(method, realm_audio_function(|this, _| this));
-    }
+    value.set_property(
+        "cancelScheduledValues",
+        realm_audio_function(move |this, args| {
+            let time = require_param_time(args.first().map(Value::to_number).unwrap_or_default());
+            with_param_timeline(&this, |timeline| {
+                cancel_scheduled(&mut timeline.events, time)
+            });
+            refresh_param_context(&this);
+            this.clone()
+        }),
+    );
+    value.set_property(
+        "cancelAndHoldAtTime",
+        realm_audio_function(move |this, args| {
+            let time = require_param_time(args.first().map(Value::to_number).unwrap_or_default());
+            with_param_timeline(&this, |timeline| {
+                let held = cancel_and_hold(&mut timeline.events, timeline.explicit, time);
+                timeline.explicit = held;
+            });
+            refresh_param_context(&this);
+            this.clone()
+        }),
+    );
     w3cos_core::class::set_prototype_of(&value, &class_for("AudioParam").get_property("prototype"));
     value
 }
@@ -763,7 +1194,7 @@ fn audio_node_value(class_name: &'static str, context: Value, inputs: u32, outpu
     require_context(&context);
     let node_id = next_audio_id();
     let context_id = audio_id(&context).unwrap_or(0);
-    let connections = Rc::new(RefCell::new(Vec::<Value>::new()));
+    let connections = Rc::new(RefCell::new(Vec::<GraphConnection>::new()));
     let value = w3cos_core::class::construct(&crate::web_events::event_target_class(), Vec::new());
     value.set_property("__w3cos_audio_id", Value::Number(node_id as f64));
     for (name, property) in [
@@ -789,12 +1220,28 @@ fn audio_node_value(class_name: &'static str, context: Value, inputs: u32, outpu
                     "AudioNode.connect destination must be an AudioNode or AudioParam",
                 );
             }
-            if !connect_connections
-                .borrow()
-                .iter()
-                .any(|existing| existing.strict_eq(&destination))
-            {
-                connect_connections.borrow_mut().push(destination.clone());
+            let output = args.get(1).map(Value::to_u32).unwrap_or_default();
+            let input = args.get(2).map(Value::to_u32).unwrap_or_default();
+            let outputs = this.get_property("numberOfOutputs").to_u32();
+            if output >= outputs {
+                throw("IndexSizeError", "AudioNode.connect output is out of range");
+            }
+            if is_node {
+                let inputs = destination.get_property("numberOfInputs").to_u32();
+                if input >= inputs {
+                    throw("IndexSizeError", "AudioNode.connect input is out of range");
+                }
+            }
+            if !connect_connections.borrow().iter().any(|existing| {
+                existing.destination.strict_eq(&destination)
+                    && existing.output == output
+                    && existing.input == input
+            }) {
+                connect_connections.borrow_mut().push(GraphConnection {
+                    destination: destination.clone(),
+                    output,
+                    input,
+                });
             }
             GRAPH_NODES.with(|nodes| {
                 nodes
@@ -822,7 +1269,7 @@ fn audio_node_value(class_name: &'static str, context: Value, inputs: u32, outpu
             if let Some(destination) = args.first() {
                 disconnect_connections
                     .borrow_mut()
-                    .retain(|existing| !existing.strict_eq(destination));
+                    .retain(|existing| !existing.destination.strict_eq(destination));
             } else {
                 disconnect_connections.borrow_mut().clear();
             }
@@ -909,8 +1356,13 @@ fn scheduled_source_value(class_name: &'static str, context: Value) -> Value {
     value
 }
 
-fn set_param(value: &Value, name: &str, default: f64, min: f64, max: f64) {
-    value.set_property(name, audio_param_value(default, min, max));
+fn set_param(value: &Value, name: &'static str, default: f64, min: f64, max: f64) {
+    let context = value.get_property("context");
+    let owner = audio_id(value).unwrap_or(0);
+    value.set_property(
+        name,
+        audio_param_value(default, min, max, context, owner, name),
+    );
 }
 
 fn node_value(class_name: &'static str, context: Value, options: Value) -> Value {
@@ -940,9 +1392,16 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
     };
     match class_name {
         "AnalyserNode" => {
-            let fft_size = Rc::new(Cell::new(
-                option(&options, "fftSize", Value::Number(2048.0)).to_u32(),
-            ));
+            let initial_fft = option(&options, "fftSize", Value::Number(2048.0)).to_u32();
+            let fft_size = Rc::new(Cell::new(initial_fft));
+            let analyser_id = audio_id(&value).unwrap_or(0);
+            let buffer = ANALYSERS.with(|analysers| {
+                analysers
+                    .borrow_mut()
+                    .entry(analyser_id)
+                    .or_insert_with(|| AnalyserBuffer::new(initial_fft as usize))
+                    .clone()
+            });
             let get_fft = Rc::clone(&fft_size);
             value.set_property(
                 "__w3cos_getter_fftSize",
@@ -953,6 +1412,7 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
                 "__w3cos_getter_frequencyBinCount",
                 realm_audio_function(move |_, _| Value::Number((get_bins.get() / 2) as f64)),
             );
+            let setter_buffer = buffer.clone();
             value.set_property(
                 "__w3cos_setter_fftSize",
                 realm_audio_function(move |_, args| {
@@ -964,6 +1424,7 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
                         );
                     }
                     fft_size.set(size);
+                    setter_buffer.set_fft_size(size as usize);
                     Value::Undefined
                 }),
             );
@@ -979,24 +1440,52 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
                 "smoothingTimeConstant",
                 option(&options, "smoothingTimeConstant", Value::Number(0.8)),
             );
-            for (method, fill) in [
-                ("getByteFrequencyData", 0.0),
-                ("getByteTimeDomainData", 128.0),
-                ("getFloatFrequencyData", f64::NEG_INFINITY),
-                ("getFloatTimeDomainData", 0.0),
-            ] {
-                value.set_property(
-                    method,
-                    realm_audio_function(move |_, args| {
-                        let array = args.first().cloned().unwrap_or(Value::Undefined);
-                        let length = array.get_property("length").to_u32();
-                        for index in 0..length {
-                            array.set_property(&index.to_string(), Value::Number(fill));
-                        }
-                        Value::Undefined
-                    }),
-                );
-            }
+            let time_buffer = buffer.clone();
+            value.set_property(
+                "getFloatTimeDomainData",
+                realm_audio_function(move |_, args| {
+                    fill_analyser_time(
+                        &time_buffer,
+                        args.first().cloned().unwrap_or_default(),
+                        false,
+                    );
+                    Value::Undefined
+                }),
+            );
+            let byte_time = buffer.clone();
+            value.set_property(
+                "getByteTimeDomainData",
+                realm_audio_function(move |_, args| {
+                    fill_analyser_time(&byte_time, args.first().cloned().unwrap_or_default(), true);
+                    Value::Undefined
+                }),
+            );
+            let float_freq = buffer.clone();
+            value.set_property(
+                "getFloatFrequencyData",
+                realm_audio_function(move |this, args| {
+                    fill_analyser_frequency(
+                        &float_freq,
+                        &this,
+                        args.first().cloned().unwrap_or_default(),
+                        false,
+                    );
+                    Value::Undefined
+                }),
+            );
+            let byte_freq = buffer;
+            value.set_property(
+                "getByteFrequencyData",
+                realm_audio_function(move |this, args| {
+                    fill_analyser_frequency(
+                        &byte_freq,
+                        &this,
+                        args.first().cloned().unwrap_or_default(),
+                        true,
+                    );
+                    Value::Undefined
+                }),
+            );
         }
         "AudioBufferSourceNode" => {
             value.set_property("buffer", option(&options, "buffer", Value::Null));
@@ -1047,10 +1536,36 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
             ] {
                 set_param(&value, name, default, min, max);
             }
-            value.set_property("reduction", Value::Number(0.0));
+            let compressor_id = audio_id(&value).unwrap_or(0);
+            let reduction = COMPRESSORS.with(|compressors| {
+                compressors
+                    .borrow_mut()
+                    .entry(compressor_id)
+                    .or_insert_with(|| Arc::new(AtomicU32::new(0.0f32.to_bits())))
+                    .clone()
+            });
+            value.set_property(
+                "__w3cos_getter_reduction",
+                realm_audio_function(move |_, _| {
+                    Value::Number(f64::from(f32::from_bits(reduction.load(Ordering::Relaxed))))
+                }),
+            );
         }
         "GainNode" => set_param(&value, "gain", 1.0, -f32::MAX as f64, f32::MAX as f64),
-        "IIRFilterNode" => install_frequency_response(&value),
+        "IIRFilterNode" => {
+            let feedforward = numbers(&option(&options, "feedforward", Value::Undefined));
+            let feedback = numbers(&option(&options, "feedback", Value::Undefined));
+            validate_iir_coefficients(&feedforward, &feedback);
+            value.set_property(
+                "__w3cos_feedforward",
+                Value::array(feedforward.iter().copied().map(Value::Number).collect()),
+            );
+            value.set_property(
+                "__w3cos_feedback",
+                Value::array(feedback.iter().copied().map(Value::Number).collect()),
+            );
+            install_frequency_response(&value);
+        }
         "MediaElementAudioSourceNode" => {
             value.set_property("mediaElement", options.get_property("mediaElement"));
         }
@@ -1187,10 +1702,56 @@ fn node_value(class_name: &'static str, context: Value, options: Value) -> Value
     value
 }
 
+fn validate_iir_coefficients(feedforward: &[f64], feedback: &[f64]) {
+    if !(1..=20).contains(&feedforward.len()) || !(1..=20).contains(&feedback.len()) {
+        throw(
+            "NotSupportedError",
+            "IIRFilter coefficients must have length between 1 and 20",
+        );
+    }
+    if feedback.first().copied().unwrap_or(0.0).abs() < 1e-18 {
+        throw(
+            "InvalidStateError",
+            "IIRFilter feedback[0] must be non-zero",
+        );
+    }
+}
+
+fn fill_analyser_time(buffer: &AnalyserBuffer, array: Value, as_byte: bool) {
+    let time = buffer.time_domain();
+    let length = array.get_property("length").to_u32() as usize;
+    for index in 0..length {
+        let sample = time.get(index).copied().unwrap_or(0.0);
+        let value = if as_byte {
+            f64::from(byte_from_time_domain(sample))
+        } else {
+            f64::from(sample)
+        };
+        array.set_property(&index.to_string(), Value::Number(value));
+    }
+}
+
+fn fill_analyser_frequency(buffer: &AnalyserBuffer, node: &Value, array: Value, as_byte: bool) {
+    let min_db = node.get_property("minDecibels").to_number() as f32;
+    let max_db = node.get_property("maxDecibels").to_number() as f32;
+    let smoothing = node.get_property("smoothingTimeConstant").to_number() as f32;
+    let freq = buffer.float_frequency(smoothing, min_db, max_db);
+    let length = array.get_property("length").to_u32() as usize;
+    for index in 0..length {
+        let db = freq.get(index).copied().unwrap_or(f32::NEG_INFINITY);
+        let value = if as_byte {
+            f64::from(byte_from_float_frequency(db, min_db, max_db))
+        } else {
+            f64::from(db)
+        };
+        array.set_property(&index.to_string(), Value::Number(value));
+    }
+}
+
 fn install_frequency_response(value: &Value) {
     value.set_property(
         "getFrequencyResponse",
-        realm_audio_function(|_, args| {
+        realm_audio_function(|this, args| {
             let frequencies = args.first().cloned().unwrap_or(Value::Undefined);
             let magnitude = args.get(1).cloned().unwrap_or(Value::Undefined);
             let phase = args.get(2).cloned().unwrap_or(Value::Undefined);
@@ -1203,9 +1764,42 @@ fn install_frequency_response(value: &Value) {
                     "frequency response arrays are too small",
                 );
             }
+            let sample_rate = this
+                .get_property("context")
+                .get_property("sampleRate")
+                .to_number()
+                .max(1.0);
+            let is_iir = !this.get_property("__w3cos_feedforward").is_undefined();
             for index in 0..length {
-                magnitude.set_property(&index.to_string(), Value::Number(1.0));
-                phase.set_property(&index.to_string(), Value::Number(0.0));
+                let frequency = frequencies.get_property(&index.to_string()).to_number();
+                let (mag, ph) = if is_iir {
+                    iir_frequency_response(
+                        &numbers(&this.get_property("__w3cos_feedforward")),
+                        &numbers(&this.get_property("__w3cos_feedback")),
+                        sample_rate,
+                        frequency,
+                    )
+                } else {
+                    let freq =
+                        snapshot_param(&this, "frequency", 350.0, 0.0, 24_000.0).intrinsic_at(0.0);
+                    let detune = snapshot_param(&this, "detune", 0.0, -153_600.0, 153_600.0)
+                        .intrinsic_at(0.0);
+                    let q =
+                        snapshot_param(&this, "Q", 1.0, f64::from(-f32::MAX), f64::from(f32::MAX))
+                            .intrinsic_at(0.0);
+                    let gain = snapshot_param(&this, "gain", 0.0, -40.0, 40.0).intrinsic_at(0.0);
+                    let f0 = freq * 2f64.powf(detune / 1200.0);
+                    let coeffs = biquad_coeffs(
+                        BiquadType::parse(&this.get_property("type").to_js_string()),
+                        sample_rate,
+                        f0,
+                        q,
+                        gain,
+                    );
+                    biquad_frequency_response(&coeffs, sample_rate, frequency)
+                };
+                magnitude.set_property(&index.to_string(), Value::Number(f64::from(mag)));
+                phase.set_property(&index.to_string(), Value::Number(f64::from(ph)));
             }
             Value::Undefined
         }),
@@ -1257,7 +1851,14 @@ fn audio_listener_value() -> Value {
     ] {
         value.set_property(
             name,
-            audio_param_value(default, -f32::MAX as f64, f32::MAX as f64),
+            audio_param_value(
+                default,
+                f64::from(-f32::MAX),
+                f64::from(f32::MAX),
+                Value::Undefined,
+                0,
+                name,
+            ),
         );
     }
     install_position_methods(&value);
@@ -2266,6 +2867,10 @@ pub fn reset() {
     LIVE_OUTPUTS.with(|outputs| outputs.borrow_mut().clear());
     GRAPH_NODES.with(|nodes| nodes.borrow_mut().clear());
     ACQUIRED_BUFFERS.with(|buffers| buffers.borrow_mut().clear());
+    PARAMS.with(|params| params.borrow_mut().clear());
+    PARAM_OWNERS.with(|owners| owners.borrow_mut().clear());
+    ANALYSERS.with(|analysers| analysers.borrow_mut().clear());
+    COMPRESSORS.with(|compressors| compressors.borrow_mut().clear());
     LAST_LIVE_POLL.with(|last| last.set(f64::NEG_INFINITY));
     let callback_targets =
         CALLBACK_TARGETS.with(|targets| std::mem::take(&mut *targets.borrow_mut()));
@@ -2866,5 +3471,228 @@ mod tests {
         );
 
         crate::media_devices_web::reset();
+    }
+
+    #[test]
+    fn audio_param_automation_ramps_and_rejects_illegal_values() {
+        let context = offline_context(1.0, 8.0, 8.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        let gain = context.call_method("createGain", Vec::new());
+        gain.get_property("gain").call_method(
+            "setValueAtTime",
+            vec![Value::Number(0.0), Value::Number(0.0)],
+        );
+        gain.get_property("gain").call_method(
+            "linearRampToValueAtTime",
+            vec![Value::Number(1.0), Value::Number(1.0)],
+        );
+        source.call_method("connect", vec![gain.clone()]);
+        gain.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        let samples = channel(&render(&context), 0);
+        assert!(samples[0].abs() < 1e-5, "{}", samples[0]);
+        assert!((samples[4] - 0.5).abs() < 1e-4, "{}", samples[4]);
+        assert!((samples[7] - 0.875).abs() < 1e-4, "{}", samples[7]);
+
+        let param = gain.get_property("gain");
+        let nan = w3cos_core::catch_js(|| {
+            param.call_method(
+                "setValueAtTime",
+                vec![Value::Number(f64::NAN), Value::Number(0.0)],
+            )
+        })
+        .expect_err("NaN value");
+        assert_eq!(nan.get_property("name").to_js_string(), "TypeError");
+        let negative = w3cos_core::catch_js(|| {
+            param.call_method(
+                "setValueAtTime",
+                vec![Value::Number(1.0), Value::Number(-1.0)],
+            )
+        })
+        .expect_err("negative time");
+        assert_eq!(negative.get_property("name").to_js_string(), "RangeError");
+        let exp_zero = w3cos_core::catch_js(|| {
+            param.call_method(
+                "exponentialRampToValueAtTime",
+                vec![Value::Number(0.0), Value::Number(1.0)],
+            )
+        })
+        .expect_err("zero exponential");
+        assert_eq!(exp_zero.get_property("name").to_js_string(), "RangeError");
+        let short_curve = w3cos_core::catch_js(|| {
+            param.call_method(
+                "setValueCurveAtTime",
+                vec![
+                    Value::array(vec![Value::Number(1.0)]),
+                    Value::Number(0.0),
+                    Value::Number(1.0),
+                ],
+            )
+        })
+        .expect_err("short curve");
+        assert_eq!(
+            short_curve.get_property("name").to_js_string(),
+            "InvalidStateError"
+        );
+    }
+
+    #[test]
+    fn processing_nodes_render_real_samples_and_analyser_sees_them() {
+        let context = offline_context(1.0, 8.0, 8.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        source
+            .get_property("offset")
+            .set_property("value", Value::Number(0.5));
+        let delay = context.call_method("createDelay", Vec::new());
+        delay
+            .get_property("delayTime")
+            .set_property("value", Value::Number(0.25));
+        let shaper = context.call_method("createWaveShaper", Vec::new());
+        shaper.set_property(
+            "curve",
+            w3cos_core::class::construct(
+                &w3cos_core::binary::typed_array_class("Float32Array"),
+                vec![Value::array(vec![
+                    Value::Number(-1.0),
+                    Value::Number(0.0),
+                    Value::Number(1.0),
+                ])],
+            ),
+        );
+        let analyser = context.call_method("createAnalyser", Vec::new());
+        analyser.set_property("fftSize", Value::Number(32.0));
+        source.call_method("connect", vec![delay.clone()]);
+        delay.call_method("connect", vec![shaper.clone()]);
+        shaper.call_method("connect", vec![analyser.clone()]);
+        analyser.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        let samples = channel(&render(&context), 0);
+        assert_eq!(samples[0], 0.0);
+        assert_eq!(samples[1], 0.0);
+        assert!((samples[2] - 0.5).abs() < 1e-4, "{}", samples[2]);
+
+        let time = float32_array(32);
+        analyser.call_method("getFloatTimeDomainData", vec![time.clone()]);
+        assert!(
+            (0..32).any(|index| time.get_property(&index.to_string()).to_number().abs() > 0.1),
+            "analyser time-domain should see the delayed constant"
+        );
+
+        let biquad_ctx = offline_context(1.0, 64.0, 8_000.0);
+        let dc = biquad_ctx.call_method("createConstantSource", Vec::new());
+        let filter = biquad_ctx.call_method("createBiquadFilter", Vec::new());
+        filter.set_property("type", Value::string("lowpass"));
+        filter
+            .get_property("frequency")
+            .set_property("value", Value::Number(1_000.0));
+        dc.call_method("connect", vec![filter.clone()]);
+        filter.call_method("connect", vec![biquad_ctx.get_property("destination")]);
+        dc.call_method("start", Vec::new());
+        let filtered = channel(&render(&biquad_ctx), 0);
+        assert!(
+            filtered[63] > 0.8,
+            "lowpass DC gain should be near unity, got {}",
+            filtered[63]
+        );
+
+        let mag = float32_array(1);
+        let phase = float32_array(1);
+        let freqs = float32_array(1);
+        freqs.set_property("0", Value::Number(0.0));
+        filter.call_method(
+            "getFrequencyResponse",
+            vec![freqs, mag.clone(), phase.clone()],
+        );
+        assert!(
+            (mag.get_property("0").to_number() - 1.0).abs() < 1e-3,
+            "{}",
+            mag.get_property("0").to_number()
+        );
+    }
+
+    #[test]
+    fn audio_param_input_and_channel_splitter_merger_route() {
+        let context = offline_context(1.0, 4.0, 8.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        let mod_source = context.call_method("createConstantSource", Vec::new());
+        let gain = context.call_method("createGain", Vec::new());
+        gain.get_property("gain")
+            .set_property("value", Value::Number(0.5));
+        mod_source
+            .get_property("offset")
+            .set_property("value", Value::Number(0.25));
+        source.call_method("connect", vec![gain.clone()]);
+        mod_source.call_method("connect", vec![gain.get_property("gain")]);
+        gain.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        mod_source.call_method("start", Vec::new());
+        let samples = channel(&render(&context), 0);
+        assert!((samples[0] - 0.75).abs() < 1e-4, "{}", samples[0]);
+
+        let stereo = offline_context(2.0, 2.0, 8.0);
+        let left = stereo.call_method("createConstantSource", Vec::new());
+        let right = stereo.call_method("createConstantSource", Vec::new());
+        left.get_property("offset")
+            .set_property("value", Value::Number(0.25));
+        right
+            .get_property("offset")
+            .set_property("value", Value::Number(-0.5));
+        let merger = stereo.call_method("createChannelMerger", vec![Value::Number(2.0)]);
+        left.call_method(
+            "connect",
+            vec![merger.clone(), Value::Number(0.0), Value::Number(0.0)],
+        );
+        right.call_method(
+            "connect",
+            vec![merger.clone(), Value::Number(0.0), Value::Number(1.0)],
+        );
+        merger.call_method("connect", vec![stereo.get_property("destination")]);
+        left.call_method("start", Vec::new());
+        right.call_method("start", Vec::new());
+        let rendered = render(&stereo);
+        assert!((channel(&rendered, 0)[0] - 0.25).abs() < 1e-4);
+        assert!((channel(&rendered, 1)[0] + 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn iir_identity_and_impulse_convolver_and_worklet_still_rejects() {
+        let context = offline_context(1.0, 4.0, 8.0);
+        let source = context.call_method("createConstantSource", Vec::new());
+        source
+            .get_property("offset")
+            .set_property("value", Value::Number(0.25));
+        let iir = context.call_method(
+            "createIIRFilter",
+            vec![
+                Value::array(vec![Value::Number(1.0)]),
+                Value::array(vec![Value::Number(1.0)]),
+            ],
+        );
+        let convolver = context.call_method("createConvolver", Vec::new());
+        let ir = context.call_method(
+            "createBuffer",
+            vec![Value::Number(1.0), Value::Number(1.0), Value::Number(8.0)],
+        );
+        ir.call_method("getChannelData", vec![Value::Number(0.0)])
+            .set_property("0", Value::Number(1.0));
+        convolver.set_property("buffer", ir);
+        convolver.set_property("normalize", Value::Bool(false));
+        source.call_method("connect", vec![iir.clone()]);
+        iir.call_method("connect", vec![convolver.clone()]);
+        convolver.call_method("connect", vec![context.get_property("destination")]);
+        source.call_method("start", Vec::new());
+        let samples = channel(&render(&context), 0);
+        assert!((samples[0] - 0.25).abs() < 1e-4, "{}", samples[0]);
+
+        let rejected = promise_value(
+            context
+                .get_property("audioWorklet")
+                .call_method("addModule", vec![Value::string("processor.js")]),
+        )
+        .expect_err("worklet remains unavailable");
+        assert_eq!(
+            rejected.get_property("name").to_js_string(),
+            "NotSupportedError"
+        );
     }
 }
