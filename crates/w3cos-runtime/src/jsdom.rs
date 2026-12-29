@@ -1960,7 +1960,7 @@ fn matches_on_selector(node: u32, args: &[Value], sel: &str) -> Value {
 fn matches_on_selector_hash(node: u32, args: &[Value], sel: &str, hash: &str) -> Value {
     let target_id = hash.strip_prefix('#').filter(|target| !target.is_empty());
     if sel.contains(":popover-open") || sel.contains(":modal") || sel.contains(":focus") {
-        let parts = selector_chain_parts(&sel);
+        let parts = selector_chain_parts(sel);
         if parts.is_empty() {
             dom_exception("Invalid selector", "SyntaxError");
         }
