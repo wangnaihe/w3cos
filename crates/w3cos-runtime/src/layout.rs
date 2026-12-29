@@ -4770,19 +4770,30 @@ fn cascade_text_intrinsic_size(
         );
     }
     let inner_width = (wrap_width - padding.left - padding.right).max(1.0);
-    let lines = text_layout::wrap_text_with_run_width_in(
-        content,
-        inner_width,
-        style.white_space(),
-        crate::line_break::BreakMode::of(style),
-        |run| {
-            run.chars()
-                .map(|character| cascade_char_advance(character, style))
-                .sum()
-        },
-    );
-    // Keep the historical character-wrap paint-box width. Word wrap still
-    // decides the line count used for height.
+    let measure_run = |run: &str| {
+        run.chars()
+            .map(|character| cascade_char_advance(character, style))
+            .sum()
+    };
+    let lines = if crate::layout_ng::mode() == crate::layout_ng::Mode::Off {
+        text_layout::wrap_text_with_char_width(
+            content,
+            inner_width,
+            style.white_space(),
+            |character| cascade_char_advance(character, style),
+        )
+    } else {
+        text_layout::wrap_text_with_run_width_in(
+            content,
+            inner_width,
+            style.white_space(),
+            crate::line_break::BreakMode::of(style),
+            measure_run,
+        )
+    };
+    // Keep the historical character-wrap paint-box width. Default LayoutNG
+    // uses word wrap for the height line count; the legacy escape hatch keeps
+    // character wrap so layout and paint stay together.
     let width_lines = text_layout::wrap_text_with_char_width(
         content,
         inner_width,

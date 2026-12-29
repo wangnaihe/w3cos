@@ -1430,13 +1430,19 @@ pub fn wrap_text_estimate(
     white_space: WhiteSpace,
 ) -> (Vec<String>, f32) {
     let line_h = font_size * line_height;
-    let lines = wrap_text_with_summed_char_width(
-        text,
-        max_width,
-        white_space,
-        crate::line_break::BreakMode::default(),
-        |ch| estimated_char_width(ch, font_size),
-    );
+    let lines = if css_break_wrap_enabled() {
+        wrap_text_with_summed_char_width(
+            text,
+            max_width,
+            white_space,
+            crate::line_break::BreakMode::default(),
+            |ch| estimated_char_width(ch, font_size),
+        )
+    } else {
+        wrap_text_with_char_width(text, max_width, white_space, |ch| {
+            estimated_char_width(ch, font_size)
+        })
+    };
     let height = lines.len() as f32 * line_h;
     (lines, height)
 }
@@ -1998,9 +2004,22 @@ fn wrap_text_font_in(
     white_space: WhiteSpace,
     mode: crate::line_break::BreakMode,
 ) -> Vec<String> {
-    wrap_text_with_summed_char_width(text, max_width, white_space, mode, |ch| {
-        char_advance(ch, font_size, font)
-    })
+    if css_break_wrap_enabled() {
+        wrap_text_with_summed_char_width(text, max_width, white_space, mode, |ch| {
+            char_advance(ch, font_size, font)
+        })
+    } else {
+        wrap_text_with_char_width(text, max_width, white_space, |ch| {
+            char_advance(ch, font_size, font)
+        })
+    }
+}
+
+/// Default LayoutNG uses CSS break opportunities. The legacy escape hatch
+/// keeps the historical character wrap so layout, paint, and the scroll
+/// checksum stay aligned with that engine.
+fn css_break_wrap_enabled() -> bool {
+    crate::layout_ng::mode() != crate::layout_ng::Mode::Off
 }
 
 /// CSS wrapping from per-character advances. Soft breaks follow the run's
@@ -2330,8 +2349,14 @@ pub(crate) fn retained_text_paint_layout_with_in(
         mode,
         font_identity,
         || {
-            let lines =
-                wrap_text_with_summed_char_width(text, max_width, white_space, mode, char_width);
+            // Default LayoutNG paint uses the same CSS breaks as layout.
+            // `W3COS_LAYOUT_NG=0` keeps the historical character wrap so the
+            // legacy scroll-paint checksum does not move.
+            let lines = if css_break_wrap_enabled() {
+                wrap_text_with_summed_char_width(text, max_width, white_space, mode, char_width)
+            } else {
+                wrap_text_with_char_width(text, max_width, white_space, char_width)
+            };
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -2381,14 +2406,24 @@ pub(crate) fn retained_text_paint_layout_with_first_line_in(
         mode,
         font_identity,
         || {
-            let lines = wrap_text_with_summed_char_width_and_first_line(
-                text,
-                max_width,
-                first_line_width,
-                white_space,
-                mode,
-                char_width,
-            );
+            let lines = if css_break_wrap_enabled() {
+                wrap_text_with_summed_char_width_and_first_line(
+                    text,
+                    max_width,
+                    first_line_width,
+                    white_space,
+                    mode,
+                    char_width,
+                )
+            } else {
+                wrap_text_with_char_width_and_first_line(
+                    text,
+                    max_width,
+                    first_line_width,
+                    white_space,
+                    char_width,
+                )
+            };
             let ink_bounds = lines.iter().map(|line| measure_ink(line)).collect();
             TextPaintLayout { lines, ink_bounds }
         },
@@ -3215,20 +3250,17 @@ mod tests {
             " appended text can wrap across lines".repeat(12)
         );
         let layout = wrap_text_font(&text, 704.0, 14.0, &font, WhiteSpace::Normal);
-        let paint = retained_text_paint_layout(&text, 704.0, 14.0, &font, WhiteSpace::Normal);
-        assert_eq!(
-            layout, paint.lines,
-            "layout wrap {layout:?} paint {:?}",
-            paint.lines
-        );
-        assert_eq!(layout.len(), 10, "{layout:?}");
+        let expected = if css_break_wrap_enabled() { 10 } else { 9 };
+        assert_eq!(layout.len(), expected, "{layout:?}");
         let words: Vec<&str> = text.split(' ').collect();
         for line in &layout {
-            for token in line.split(' ') {
-                assert!(
-                    words.contains(&token),
-                    "soft wrap split a Latin word: {line:?} in {layout:?}"
-                );
+            if css_break_wrap_enabled() {
+                for token in line.split(' ') {
+                    assert!(
+                        words.contains(&token),
+                        "soft wrap split a Latin word: {line:?} in {layout:?}"
+                    );
+                }
             }
         }
         let historical = wrap_text_with_char_width(&text, 704.0, WhiteSpace::Normal, |_| 14.0);

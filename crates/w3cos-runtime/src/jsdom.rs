@@ -34448,15 +34448,17 @@ try {
         );
         reply.set_property("textContent", Value::string(&text));
         let height = reply.get_property("offsetHeight").to_number();
+        let legacy = crate::layout_ng::mode() == crate::layout_ng::Mode::Off;
+        let (expected_height, expected_lines) = if legacy { (184.0, 9) } else { (204.0, 10) };
         assert!(
-            (height - 204.0).abs() < 0.05,
-            "layout height should be 10 Ahem lines plus padding, got {height}"
+            (height - expected_height).abs() < 0.05,
+            "layout height should be {expected_lines} Ahem lines plus padding, got {height}"
         );
         #[cfg(feature = "cpu-render")]
         {
             let frame = crate::headless::render_document_rgba_cpu(800, 600).expect("CPU frame");
             let mut ink_rows = Vec::new();
-            for y in 0..204 {
+            for y in 0..height as i32 {
                 let mut ink = false;
                 for x in 8..712 {
                     let i = ((y * 800 + x) * 4) as usize;
@@ -34478,8 +34480,8 @@ try {
                 prev = Some(*y);
             }
             assert_eq!(
-                bands, 10,
-                "CPU paint should draw 10 word-wrapped lines, ink rows {ink_rows:?}"
+                bands, expected_lines,
+                "CPU paint should draw {expected_lines} lines, ink rows {ink_rows:?}"
             );
         }
     }
