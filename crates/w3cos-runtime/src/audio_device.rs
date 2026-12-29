@@ -14,6 +14,7 @@
 //! clock with a warning.
 
 use std::cell::RefCell;
+use std::time::Duration;
 
 /// A host speaker that `enumerateDevices()` / `setSinkId` can name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +30,19 @@ pub struct OutputDevice {
 thread_local! {
     static OVERRIDE: RefCell<Option<Vec<OutputDevice>>> =
         const { RefCell::new(None) };
+}
+
+/// Whether cpal may talk to the host. Unit tests, generated `cargo run`
+/// fixtures, size-audit probes, and GitHub Actions all hang for minutes on
+/// ALSA/Pulse enumeration or `Stream` drop unless this is opt-in.
+pub(crate) fn native_audio_io_enabled() -> bool {
+    if std::env::var_os("W3COS_AUDIO_DEVICE_TESTS").is_some() {
+        return true;
+    }
+    if cfg!(test) || std::env::var_os("CI").is_some() {
+        return false;
+    }
+    true
 }
 
 /// Output devices from the platform adapter, or the test override when one
@@ -58,11 +72,33 @@ fn native_list() -> Vec<OutputDevice> {
         )
     ))]
     {
-        if !cfg!(test) || std::env::var_os("W3COS_AUDIO_DEVICE_TESTS").is_some() {
-            return imp::list();
+        if native_audio_io_enabled() {
+            return list_native_with_timeout();
         }
     }
     Vec::new()
+}
+
+#[cfg(all(
+    feature = "web-media-advanced",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+fn list_native_with_timeout() -> Vec<OutputDevice> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("w3cos-audio-enumerate".into())
+        .spawn(move || {
+            let _ = tx.send(imp::list());
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
+    rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
 }
 
 #[cfg(all(
@@ -210,7 +246,17 @@ mod imp {
             self.shared.stop.store(true, Ordering::Release);
             if let Some(thread) = self.thread.take() {
                 thread.thread().unpark();
-                let _ = thread.join();
+                let (tx, rx) = mpsc::channel();
+                let _ = thread::spawn(move || {
+                    let _ = thread.join();
+                    let _ = tx.send(());
+                });
+                if rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                    eprintln!(
+                        "[w3cos] warning: audio output thread did not stop in time; \
+                         leaking it rather than blocking process exit"
+                    );
+                }
             }
         }
     }
@@ -535,6 +581,14 @@ mod tests {
         let paused_at = output.frames();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(output.frames(), paused_at);
+    }
+
+    #[test]
+    fn native_audio_io_stays_off_in_unit_tests() {
+        assert!(
+            !native_audio_io_enabled(),
+            "unit tests must not open ALSA/Pulse; set W3COS_AUDIO_DEVICE_TESTS=1 to opt in"
+        );
     }
 
     #[test]

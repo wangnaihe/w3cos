@@ -328,7 +328,7 @@ fn device_output_enabled() -> bool {
     if std::env::var_os("W3COS_AUDIO_OUTPUT").is_some_and(|value| value == "0") {
         return false;
     }
-    !cfg!(test) || std::env::var_os("W3COS_AUDIO_DEVICE_TESTS").is_some()
+    crate::audio_device::native_audio_io_enabled()
 }
 
 fn open_live_output(context: &Value, sample_rate: f64, start_time: f64) -> bool {
