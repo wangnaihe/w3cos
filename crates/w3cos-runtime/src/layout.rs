@@ -4781,7 +4781,15 @@ fn cascade_text_intrinsic_size(
                 .sum()
         },
     );
-    let width = lines
+    // Keep the historical character-wrap paint-box width. Word wrap still
+    // decides the line count used for height.
+    let width_lines = text_layout::wrap_text_with_char_width(
+        content,
+        inner_width,
+        style.white_space(),
+        |character| cascade_char_advance(character, style),
+    );
+    let width = width_lines
         .iter()
         .map(|line| cascade_measure_width(line, style))
         .fold(0.0_f32, f32::max);

@@ -1467,7 +1467,10 @@ pub fn text_intrinsic_size_estimate(content: &str, style: &Style, wrap_width: f3
     );
     let h = used_text_line_count(content, style, &lines) as f32
         * crate::layout::inline_style_line_height(&style);
-    let max_line_w = lines
+    let width_lines = wrap_text_with_char_width(content, inner_w, style.white_space(), |ch| {
+        estimated_char_width(ch, style.font_size)
+    });
+    let max_line_w = width_lines
         .iter()
         .map(|line| measure_text_width_estimate(line, style.font_size))
         .fold(0.0f32, f32::max);
@@ -1513,7 +1516,14 @@ fn text_intrinsic_size_font_slow(
     } else {
         used_line_count as f32 * line_h
     };
-    let max_line_w = lines
+    // Intrinsic width stays on the historical character wrap. Word wrap can
+    // drop a collapsible space at the soft break and shrink the paint box,
+    // which moves scroll-paint pixels. Height still uses the word-wrapped
+    // line count so layout matches paint and Chrome.
+    let width_lines = wrap_text_with_char_width(content, inner_w, style.white_space(), |ch| {
+        char_advance(ch, style.font_size, font)
+    });
+    let max_line_w = width_lines
         .iter()
         .map(|line| measure_text_width_font(line, style.font_size, font))
         .fold(0.0f32, f32::max);
