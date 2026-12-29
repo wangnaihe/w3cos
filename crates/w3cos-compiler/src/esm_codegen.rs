@@ -8400,6 +8400,60 @@ export function mediaDevicesHostShape() {
     supported.width + ":" + supported.echoCancellation + ":" + mediaHostLog;
 }
 export function getMediaHostLog() { return mediaHostLog; }
+let decodeLog = "";
+export function webAudioDecodeShape() {
+  const samples = [16384, -16384, 8192, -8192];
+  const dataSize = samples.length * 2;
+  const bytes = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(bytes);
+  function writeStr(offset, text) {
+    for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i));
+  }
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + dataSize, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, 8000, true);
+  view.setUint32(28, 16000, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, "data");
+  view.setUint32(40, dataSize, true);
+  for (let i = 0; i < samples.length; i++) view.setInt16(44 + i * 2, samples[i], true);
+  const ctx = new OfflineAudioContext(1, 4, 8000);
+  let callbackOk = false;
+  ctx.decodeAudioData(bytes, (buffer) => { callbackOk = buffer.numberOfChannels === 1; }).then((buffer) => {
+    const data = buffer.getChannelData(0);
+    decodeLog = buffer.sampleRate + ":" + buffer.length + ":" + buffer.numberOfChannels + ":" +
+      (data[0] > 0.4) + ":" + (data[1] < -0.4) + ":" + callbackOk;
+  });
+  ctx.decodeAudioData(new ArrayBuffer(8)).catch((error) => {
+    decodeLog += ":" + error.name;
+  });
+  return typeof ctx.decodeAudioData + ":" + (ctx instanceof OfflineAudioContext);
+}
+export function getWebAudioDecodeLog() { return decodeLog; }
+let sinkLog = "";
+export function webAudioSinkShape() {
+  const ctx = new AudioContext({ sampleRate: 8000 });
+  let changes = 0;
+  ctx.addEventListener("sinkchange", () => { changes += 1; });
+  ctx.setSinkId({ type: "none" });
+  const info = ctx.sinkId;
+  sinkLog = (info instanceof AudioSinkInfo) + ":" + info.type + ":" + changes;
+  ctx.setSinkId("missing-device").catch((error) => {
+    sinkLog += ":" + error.name;
+  });
+  ctx.setSinkId("");
+  sinkLog += ":" + ((ctx.sinkId + "").length === 0) + ":" + changes;
+  ctx.setSinkId("virtual-speakers");
+  sinkLog += ":" + (ctx.sinkId + "") + ":" + changes;
+  return typeof ctx.setSinkId + ":" + typeof ctx.sinkId;
+}
+export function getWebAudioSinkLog() { return sinkLog; }
 let workerLog = "";
 export function workerShape() {
   const channel = new MessageChannel();
@@ -9753,6 +9807,36 @@ fn main() {
     assert!(
         matches_js_string!(&r, s, s == "TypeError:NotAllowedError:NotFoundError"),
         "MediaDevices validates video, refuses display capture without a grant, and rejects a missing audio output: {r:?}"
+    );
+    let r = m0::m0_webAudioDecodeShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:true"),
+        "decodeAudioData identity: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebAudioDecodeLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "8000:4:1:true:true:true:EncodingError"),
+        "decodeAudioData WAV round-trip and corrupt rejection: {r:?}"
+    );
+    w3cos_runtime::media_devices_web::set_devices(vec![
+        w3cos_runtime::media_devices_web::MediaDevice {
+            device_id: "virtual-speakers".into(),
+            kind: "audiooutput".into(),
+            label: "Virtual Speakers".into(),
+            group_id: "virtual".into(),
+        },
+    ]);
+    let r = m0::m0_webAudioSinkShape(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "function:string"),
+        "setSinkId identity and default sinkId: {r:?}"
+    );
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getWebAudioSinkLog(vec![]);
+    assert!(
+        matches_js_string!(&r, s, s == "true:none:1:true:2:virtual-speakers:3:NotFoundError"),
+        "setSinkId none/error/default/switch: {r:?}"
     );
     let r = m0::m0_workerShape(vec![]);
     assert!(

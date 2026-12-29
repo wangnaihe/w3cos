@@ -4,10 +4,11 @@
 //! buffer-source, constant-source, gain, stereo-panner and
 //! `MediaStreamAudioSourceNode` (live microphone PCM) produce real samples in
 //! `OfflineAudioContext.startRendering()` and, after `AudioContext.resume()`,
-//! on the default output device via [`crate::audio_device`] (cpal). Other
-//! processing nodes render silence with a warning. Compressed decoding,
-//! AudioParam automation timelines, sink selection and AudioWorklet processor
-//! execution remain pending.
+//! on the selected output device via [`crate::audio_device`] (cpal). Other
+//! processing nodes render silence with a warning. `decodeAudioData` decodes
+//! WAV/MP3/OGG/Vorbis/FLAC through [`crate::audio_decode`]. `setSinkId` selects
+//! a host speaker or `{ type: "none" }` silent output. AudioParam automation
+//! timelines and AudioWorklet processor execution remain pending.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -327,7 +328,7 @@ fn device_output_enabled() -> bool {
     if std::env::var_os("W3COS_AUDIO_OUTPUT").is_some_and(|value| value == "0") {
         return false;
     }
-    !cfg!(test) || std::env::var_os("W3COS_AUDIO_DEVICE_TESTS").is_some()
+    crate::audio_device::native_audio_io_enabled()
 }
 
 fn open_live_output(context: &Value, sample_rate: f64, start_time: f64) -> bool {
@@ -351,10 +352,30 @@ fn open_live_output(context: &Value, sample_rate: f64, start_time: f64) -> bool 
         refresh_live(context_id);
         return true;
     }
+    match current_sink(context) {
+        SinkChoice::None => return false,
+        SinkChoice::Device(id) => {
+            if crate::media_devices_web::audio_output_device_key(&id).is_none() {
+                static WARNING: Once = Once::new();
+                WARNING.call_once(|| {
+                    eprintln!(
+                        "[w3cos] warning: AudioContext sink {id} has no native output adapter; \
+                         the graph clock runs silently"
+                    );
+                });
+                return false;
+            }
+        }
+        SinkChoice::Default => {}
+    }
     if !device_output_enabled() {
         return false;
     }
-    match crate::audio_device::LiveOutput::open(sample_rate, start_time) {
+    let device_key = match current_sink(context) {
+        SinkChoice::Device(id) => crate::media_devices_web::audio_output_device_key(&id),
+        _ => None,
+    };
+    match crate::audio_device::LiveOutput::open_with_sink(sample_rate, start_time, device_key) {
         Ok(output) => {
             LIVE_OUTPUTS.with(|outputs| {
                 outputs.borrow_mut().insert(
@@ -1306,6 +1327,195 @@ fn clock_time(clock: &ContextClock) -> f64 {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum SinkChoice {
+    Default,
+    None,
+    Device(String),
+}
+
+fn parse_sink_choice(value: &Value) -> SinkChoice {
+    if value.is_undefined() || value.is_null() {
+        return SinkChoice::Default;
+    }
+    if value.is_object()
+        && !value.is_function()
+        && !value.is_array()
+        && w3cos_core::binary::bytes_of(value).is_none()
+    {
+        let type_name = value.get_property("type").to_js_string();
+        if type_name != "none" {
+            throw("TypeError", "AudioSinkOptions.type must be \"none\"");
+        }
+        return SinkChoice::None;
+    }
+    let id = value.to_js_string();
+    if id.is_empty() {
+        SinkChoice::Default
+    } else {
+        SinkChoice::Device(id)
+    }
+}
+
+fn validate_sink(choice: &SinkChoice) -> Result<(), Value> {
+    match choice {
+        SinkChoice::Default | SinkChoice::None => Ok(()),
+        SinkChoice::Device(id) => {
+            if crate::media_devices_web::audio_output_id_is_known(id) {
+                Ok(())
+            } else {
+                Err(error(
+                    "NotFoundError",
+                    "The requested audio output device was not found",
+                ))
+            }
+        }
+    }
+}
+
+fn current_sink(context: &Value) -> SinkChoice {
+    match context
+        .get_property("__w3cos_sink_kind")
+        .to_js_string()
+        .as_str()
+    {
+        "none" => SinkChoice::None,
+        "device" => SinkChoice::Device(context.get_property("__w3cos_sink_id").to_js_string()),
+        _ => SinkChoice::Default,
+    }
+}
+
+fn audio_sink_info_none() -> Value {
+    let value = Value::object(HashMap::from([("type".into(), Value::string("none"))]));
+    w3cos_core::class::set_prototype_of(
+        &value,
+        &class_for("AudioSinkInfo").get_property("prototype"),
+    );
+    value
+}
+
+fn apply_sink_choice(context: &Value, choice: &SinkChoice, notify: bool) {
+    match choice {
+        SinkChoice::Default => {
+            context.set_property("__w3cos_sink_kind", Value::string("default"));
+            context.set_property("__w3cos_sink_id", Value::string(""));
+            context.set_property("sinkId", Value::string(""));
+        }
+        SinkChoice::None => {
+            context.set_property("__w3cos_sink_kind", Value::string("none"));
+            context.set_property("__w3cos_sink_id", Value::string(""));
+            context.set_property("sinkId", audio_sink_info_none());
+        }
+        SinkChoice::Device(id) => {
+            context.set_property("__w3cos_sink_kind", Value::string("device"));
+            context.set_property("__w3cos_sink_id", Value::string(id));
+            context.set_property("sinkId", Value::string(id));
+        }
+    }
+    if notify {
+        dispatch(context, "sinkchange");
+    }
+}
+
+fn sync_live_output(context: &Value) {
+    let Some(context_id) = audio_id(context) else {
+        return;
+    };
+    let live = LIVE_OUTPUTS.with(|outputs| outputs.borrow_mut().remove(&context_id));
+    drop(live);
+    if context.get_property("state").to_js_string() == "running" {
+        let sample_rate = context.get_property("sampleRate").to_number();
+        let start_time = context.get_property("currentTime").to_number();
+        open_live_output(context, sample_rate, start_time);
+    }
+}
+
+#[cfg(feature = "web-media-advanced")]
+fn audio_buffer_from_decoded(decoded: &crate::audio_decode::DecodedAudio) -> Value {
+    let buffer = audio_buffer_value(Value::object(HashMap::from([
+        (
+            "numberOfChannels".into(),
+            Value::Number(decoded.channel_count() as f64),
+        ),
+        ("length".into(), Value::Number(decoded.length() as f64)),
+        (
+            "sampleRate".into(),
+            Value::Number(f64::from(decoded.sample_rate)),
+        ),
+    ])));
+    for (index, samples) in decoded.channels.iter().enumerate() {
+        let data = buffer.call_method("getChannelData", vec![Value::Number(index as f64)]);
+        let bytes: Vec<u8> = samples
+            .iter()
+            .flat_map(|sample| sample.to_le_bytes())
+            .collect();
+        w3cos_core::binary::fill_array_buffer_view(&data, &bytes);
+    }
+    buffer
+}
+
+fn decode_audio_data(args: Vec<Value>) -> Value {
+    let data = args.first().cloned().unwrap_or(Value::Undefined);
+    if data.get_property("__w3cos_detached_array_buffer").to_bool() {
+        let err = error("DataCloneError", "decodeAudioData audio data is detached");
+        if let Some(callback) = args.get(2).filter(|value| value.is_function()) {
+            let _ = w3cos_core::catch_js(|| callback.call(Value::Undefined, vec![err.clone()]));
+        }
+        return w3cos_core::promise::reject(vec![err]);
+    }
+    let Some(bytes) = w3cos_core::binary::bytes_of(&data) else {
+        throw("TypeError", "decodeAudioData requires an ArrayBuffer");
+    };
+    let success = args.get(1).cloned().unwrap_or(Value::Undefined);
+    let failure = args.get(2).cloned().unwrap_or(Value::Undefined);
+    if !success.is_undefined() && !success.is_null() && !success.is_function() {
+        throw(
+            "TypeError",
+            "decodeAudioData success callback must be a function",
+        );
+    }
+    if !failure.is_undefined() && !failure.is_null() && !failure.is_function() {
+        throw(
+            "TypeError",
+            "decodeAudioData error callback must be a function",
+        );
+    }
+    #[cfg(feature = "web-media-advanced")]
+    {
+        return match crate::audio_decode::decode_audio_bytes(&bytes) {
+            Ok(decoded) => {
+                let buffer = audio_buffer_from_decoded(&decoded);
+                if success.is_function() {
+                    let _ = w3cos_core::catch_js(|| {
+                        success.call(Value::Undefined, vec![buffer.clone()])
+                    });
+                }
+                w3cos_core::promise::resolve(vec![buffer])
+            }
+            Err(message) => {
+                let err = error("EncodingError", &message);
+                if failure.is_function() {
+                    let _ =
+                        w3cos_core::catch_js(|| failure.call(Value::Undefined, vec![err.clone()]));
+                }
+                w3cos_core::promise::reject(vec![err])
+            }
+        };
+    }
+    #[cfg(not(feature = "web-media-advanced"))]
+    {
+        let _ = bytes;
+        let err = error(
+            "EncodingError",
+            "compressed audio decoding requires web-media-advanced",
+        );
+        if failure.is_function() {
+            let _ = w3cos_core::catch_js(|| failure.call(Value::Undefined, vec![err.clone()]));
+        }
+        w3cos_core::promise::reject(vec![err])
+    }
+}
+
 fn transition_context(target: &Value, clock: &Rc<RefCell<ContextClock>>, state: &'static str) {
     let now = crate::jsdom::performance_now();
     let mut clock = clock.borrow_mut();
@@ -1350,6 +1560,15 @@ fn context_value(class_name: &'static str, options: Value) -> Value {
             0,
         )
     };
+    let initial_sink = if class_name == "AudioContext" {
+        let choice = parse_sink_choice(&option(&options, "sinkId", Value::Undefined));
+        if let Err(error) = validate_sink(&choice) {
+            w3cos_core::throw_value(error);
+        }
+        choice
+    } else {
+        SinkChoice::Default
+    };
     let context =
         w3cos_core::class::construct(&crate::web_events::event_target_class(), Vec::new());
     w3cos_core::class::set_prototype_of(&context, &class_for(class_name).get_property("prototype"));
@@ -1393,10 +1612,10 @@ fn context_value(class_name: &'static str, options: Value) -> Value {
                 "playbackStats",
                 crate::media_devices_web::media_stats_value("AudioPlaybackStats"),
             ),
-            ("sinkId", Value::string("")),
         ] {
             context.set_property(name, property);
         }
+        apply_sink_choice(&context, &initial_sink, false);
         let resume_clock = Rc::clone(&clock);
         context.set_property(
             "resume",
@@ -1446,20 +1665,26 @@ fn context_value(class_name: &'static str, options: Value) -> Value {
                 w3cos_core::promise::resolve(vec![Value::Undefined])
             }),
         );
+        let sink_clock = Rc::clone(&clock);
         context.set_property(
             "setSinkId",
-            realm_audio_function(|_, _| {
-                static WARNING: Once = Once::new();
-                WARNING.call_once(|| {
-                    eprintln!(
-                        "[w3cos] warning: AudioContext.setSinkId requires a host audio-output \
-                         chooser and device adapter"
-                    );
-                });
-                w3cos_core::promise::reject(vec![error(
-                    "NotSupportedError",
-                    "Audio output device selection is unavailable",
-                )])
+            realm_audio_function(move |this, args| {
+                if sink_clock.borrow().state == "closed" {
+                    return w3cos_core::promise::reject(vec![error(
+                        "InvalidStateError",
+                        "Cannot change the sink of a closed AudioContext",
+                    )]);
+                }
+                let choice = parse_sink_choice(&args.first().cloned().unwrap_or(Value::Undefined));
+                if let Err(err) = validate_sink(&choice) {
+                    return w3cos_core::promise::reject(vec![err]);
+                }
+                if current_sink(&this) == choice {
+                    return w3cos_core::promise::resolve(vec![Value::Undefined]);
+                }
+                apply_sink_choice(&this, &choice, true);
+                sync_live_output(&this);
+                w3cos_core::promise::resolve(vec![Value::Undefined])
             }),
         );
         context.set_property(
@@ -1671,19 +1896,7 @@ fn install_context_factories(context: &Value) {
     );
     context.set_property(
         "decodeAudioData",
-        realm_audio_function(|_, _| {
-            static WARNING: Once = Once::new();
-            WARNING.call_once(|| {
-                eprintln!(
-                    "[w3cos] warning: BaseAudioContext.decodeAudioData requires a native \
-                     compressed-audio decoder adapter"
-                );
-            });
-            w3cos_core::promise::reject(vec![error(
-                "EncodingError",
-                "Compressed audio decoding is unavailable",
-            )])
-        }),
+        realm_audio_function(|_, args| decode_audio_data(args)),
     );
 }
 
@@ -2049,6 +2262,7 @@ pub fn class_for(name: &'static str) -> Value {
 }
 
 pub fn reset() {
+    crate::audio_device::reset_overrides();
     LIVE_OUTPUTS.with(|outputs| outputs.borrow_mut().clear());
     GRAPH_NODES.with(|nodes| nodes.borrow_mut().clear());
     ACQUIRED_BUFFERS.with(|buffers| buffers.borrow_mut().clear());
@@ -2477,6 +2691,180 @@ mod tests {
         );
 
         crate::capability_gate::reset();
+        crate::media_devices_web::reset();
+    }
+
+    #[cfg(feature = "web-media-advanced")]
+    #[test]
+    fn decode_audio_data_round_trips_wav_and_rejects_corrupt_bytes() {
+        let context = offline_context(1.0, 4.0, 8_000.0);
+        let encoded = crate::audio_decode::encode_wav_i16(8_000, 1, &[16384, -16384, 8192, -8192]);
+        let data = w3cos_core::binary::array_buffer_value(encoded);
+        let callback = Rc::new(RefCell::new(Value::Undefined));
+        let callback_slot = Rc::clone(&callback);
+        let decoded = promise_value(context.call_method(
+            "decodeAudioData",
+            vec![
+                data,
+                Value::function(move |_, args| {
+                    *callback_slot.borrow_mut() = args.first().cloned().unwrap_or_default();
+                    Value::Undefined
+                }),
+            ],
+        ))
+        .expect("decodeAudioData");
+        assert!(w3cos_core::class::instance_of(
+            &decoded,
+            &class_for("AudioBuffer")
+        ));
+        assert_eq!(decoded.get_property("sampleRate").to_number(), 8_000.0);
+        assert_eq!(decoded.get_property("numberOfChannels").to_number(), 1.0);
+        assert_eq!(decoded.get_property("length").to_number(), 4.0);
+        let samples = channel(&decoded, 0);
+        assert!(samples[0] > 0.4, "{}", samples[0]);
+        assert!(samples[1] < -0.4, "{}", samples[1]);
+        assert!(samples.iter().any(|sample| sample.abs() > 0.1));
+        assert_eq!(callback.borrow().get_property("length").to_number(), 4.0);
+
+        let failed = Rc::new(RefCell::new(Value::Undefined));
+        let failed_slot = Rc::clone(&failed);
+        let error = promise_value(context.call_method(
+            "decodeAudioData",
+            vec![
+                w3cos_core::binary::array_buffer_value(b"not-audio".to_vec()),
+                Value::Undefined,
+                Value::function(move |_, args| {
+                    *failed_slot.borrow_mut() = args.first().cloned().unwrap_or_default();
+                    Value::Undefined
+                }),
+            ],
+        ))
+        .expect_err("corrupt audio must reject");
+        assert_eq!(error.get_property("name").to_js_string(), "EncodingError");
+        assert_eq!(
+            failed.borrow().get_property("name").to_js_string(),
+            "EncodingError"
+        );
+
+        let missing = w3cos_core::catch_js(|| {
+            context.call_method("decodeAudioData", vec![Value::string("x")])
+        })
+        .expect_err("non-buffer source must throw");
+        assert_eq!(missing.get_property("name").to_js_string(), "TypeError");
+    }
+
+    #[test]
+    fn set_sink_id_updates_state_rejects_unknown_devices_and_supports_none() {
+        crate::media_devices_web::reset();
+        crate::media_devices_web::set_devices(vec![
+            crate::media_devices_web::MediaDevice {
+                device_id: "virtual-speakers".into(),
+                kind: "audiooutput".into(),
+                label: "Virtual Speakers".into(),
+                group_id: "virtual".into(),
+            },
+            crate::media_devices_web::MediaDevice {
+                device_id: "hdmi".into(),
+                kind: "audiooutput".into(),
+                label: "HDMI".into(),
+                group_id: "hdmi".into(),
+            },
+        ]);
+        let context = context_value("AudioContext", Value::Undefined);
+        assert_eq!(context.get_property("sinkId").to_js_string(), "");
+
+        let changes = Rc::new(Cell::new(0));
+        let change_count = Rc::clone(&changes);
+        context.call_method(
+            "addEventListener",
+            vec![
+                Value::string("sinkchange"),
+                Value::function(move |_, _| {
+                    change_count.set(change_count.get() + 1);
+                    Value::Undefined
+                }),
+            ],
+        );
+
+        promise_value(context.call_method(
+            "setSinkId",
+            vec![Value::object(HashMap::from([(
+                "type".into(),
+                Value::string("none"),
+            )]))],
+        ))
+        .expect("silent sink");
+        let none = context.get_property("sinkId");
+        assert!(w3cos_core::class::instance_of(
+            &none,
+            &class_for("AudioSinkInfo")
+        ));
+        assert_eq!(none.get_property("type").to_js_string(), "none");
+        assert_eq!(changes.get(), 1);
+
+        let missing =
+            promise_value(context.call_method("setSinkId", vec![Value::string("missing-device")]))
+                .expect_err("unknown device");
+        assert_eq!(missing.get_property("name").to_js_string(), "NotFoundError");
+        assert_eq!(changes.get(), 1);
+
+        promise_value(context.call_method("setSinkId", vec![Value::string("")]))
+            .expect("default sink");
+        assert_eq!(context.get_property("sinkId").to_js_string(), "");
+        assert_eq!(changes.get(), 2);
+
+        promise_value(context.call_method("setSinkId", vec![Value::string("virtual-speakers")]))
+            .expect("named sink");
+        assert_eq!(
+            context.get_property("sinkId").to_js_string(),
+            "virtual-speakers"
+        );
+        assert_eq!(changes.get(), 3);
+
+        promise_value(context.call_method("setSinkId", vec![Value::string("virtual-speakers")]))
+            .expect("same sink is a no-op");
+        assert_eq!(changes.get(), 3);
+
+        promise_value(context.call_method("setSinkId", vec![Value::string("hdmi")]))
+            .expect("switch sink");
+        assert_eq!(context.get_property("sinkId").to_js_string(), "hdmi");
+        assert_eq!(changes.get(), 4);
+
+        let constructed = context_value(
+            "AudioContext",
+            Value::object(HashMap::from([(
+                "sinkId".into(),
+                Value::object(HashMap::from([("type".into(), Value::string("none"))])),
+            )])),
+        );
+        assert_eq!(
+            constructed
+                .get_property("sinkId")
+                .get_property("type")
+                .to_js_string(),
+            "none"
+        );
+
+        let unknown = w3cos_core::catch_js(|| {
+            context_value(
+                "AudioContext",
+                Value::object(HashMap::from([(
+                    "sinkId".into(),
+                    Value::string("no-such-device"),
+                )])),
+            )
+        })
+        .expect_err("constructor must throw for an unknown sink");
+        assert_eq!(unknown.get_property("name").to_js_string(), "NotFoundError");
+
+        context.call_method("close", Vec::new());
+        let closed = promise_value(context.call_method("setSinkId", vec![Value::string("")]))
+            .expect_err("closed context");
+        assert_eq!(
+            closed.get_property("name").to_js_string(),
+            "InvalidStateError"
+        );
+
         crate::media_devices_web::reset();
     }
 }

@@ -6,9 +6,100 @@
 //! atomics. `cpal::Stream` is not `Send`, so it lives on a dedicated thread
 //! that is parked until the context closes.
 //!
-//! Hosts without a desktop audio stack (Android, iOS, OHOS) or builds without
-//! the `web-media-advanced` feature get [`LiveOutput::open`] returning an
-//! error, and the context keeps its silent clock with a warning.
+//! [`list_outputs`] enumerates host speakers so `AudioContext.setSinkId` can
+//! select a device. `{ type: "none" }` is handled in [`crate::audio_web`]:
+//! this module is not opened. Hosts without a desktop audio stack (Android,
+//! iOS, OHOS) or builds without the `web-media-advanced` feature get
+//! [`LiveOutput::open`] returning an error, and the context keeps its silent
+//! clock with a warning.
+
+use std::cell::RefCell;
+use std::time::Duration;
+
+/// A host speaker that `enumerateDevices()` / `setSinkId` can name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputDevice {
+    pub label: String,
+    /// Stable host identity; `mediaDevices` hashes it into `deviceId`.
+    pub device_key: String,
+    /// Shared physical-device identity; hashed into `groupId`.
+    pub group_key: String,
+    pub is_default: bool,
+}
+
+thread_local! {
+    static OVERRIDE: RefCell<Option<Vec<OutputDevice>>> =
+        const { RefCell::new(None) };
+}
+
+/// Whether cpal may talk to the host. Unit tests, generated `cargo run`
+/// fixtures, size-audit probes, and GitHub Actions all hang for minutes on
+/// ALSA/Pulse enumeration or `Stream` drop unless this is opt-in.
+pub(crate) fn native_audio_io_enabled() -> bool {
+    if std::env::var_os("W3COS_AUDIO_DEVICE_TESTS").is_some() {
+        return true;
+    }
+    if cfg!(test) || std::env::var_os("CI").is_some() {
+        return false;
+    }
+    true
+}
+
+/// Output devices from the platform adapter, or the test override when one
+/// is installed. `Some(vec![])` means the host has no speakers.
+pub fn list_outputs() -> Vec<OutputDevice> {
+    if let Some(devices) = OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return devices;
+    }
+    native_list()
+}
+
+pub fn set_output_override(devices: Option<Vec<OutputDevice>>) {
+    OVERRIDE.with(|slot| *slot.borrow_mut() = devices);
+}
+
+pub fn reset_overrides() {
+    OVERRIDE.with(|slot| *slot.borrow_mut() = None);
+}
+
+fn native_list() -> Vec<OutputDevice> {
+    #[cfg(all(
+        feature = "web-media-advanced",
+        any(
+            target_os = "macos",
+            target_os = "windows",
+            all(target_os = "linux", not(target_env = "ohos"))
+        )
+    ))]
+    {
+        if native_audio_io_enabled() {
+            return list_native_with_timeout();
+        }
+    }
+    Vec::new()
+}
+
+#[cfg(all(
+    feature = "web-media-advanced",
+    any(
+        target_os = "macos",
+        target_os = "windows",
+        all(target_os = "linux", not(target_env = "ohos"))
+    )
+))]
+fn list_native_with_timeout() -> Vec<OutputDevice> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if std::thread::Builder::new()
+        .name("w3cos-audio-enumerate".into())
+        .spawn(move || {
+            let _ = tx.send(imp::list());
+        })
+        .is_err()
+    {
+        return Vec::new();
+    }
+    rx.recv_timeout(Duration::from_secs(2)).unwrap_or_default()
+}
 
 #[cfg(all(
     feature = "web-media-advanced",
@@ -53,6 +144,14 @@ mod imp {
 
     impl LiveOutput {
         pub fn open(preferred_rate: f64, start_time: f64) -> Result<Self, String> {
+            Self::open_with_sink(preferred_rate, start_time, None)
+        }
+
+        pub fn open_with_sink(
+            preferred_rate: f64,
+            start_time: f64,
+            device_key: Option<String>,
+        ) -> Result<Self, String> {
             let shared = Arc::new(Shared {
                 graph: Mutex::new(Arc::new(GraphSnapshot::empty())),
                 paused: AtomicBool::new(false),
@@ -65,7 +164,12 @@ mod imp {
             let thread = thread::Builder::new()
                 .name("w3cos-audio-output".into())
                 .spawn(move || {
-                    let stream = match build_stream(&thread_shared, preferred_rate, start_time) {
+                    let stream = match build_stream(
+                        &thread_shared,
+                        preferred_rate,
+                        start_time,
+                        device_key.as_deref(),
+                    ) {
                         Ok((stream, opened)) => {
                             let _ = ready_tx.send(Ok(opened));
                             stream
@@ -142,7 +246,17 @@ mod imp {
             self.shared.stop.store(true, Ordering::Release);
             if let Some(thread) = self.thread.take() {
                 thread.thread().unpark();
-                let _ = thread.join();
+                let (tx, rx) = mpsc::channel();
+                let _ = thread::spawn(move || {
+                    let _ = thread.join();
+                    let _ = tx.send(());
+                });
+                if rx.recv_timeout(Duration::from_secs(2)).is_err() {
+                    eprintln!(
+                        "[w3cos] warning: audio output thread did not stop in time; \
+                         leaking it rather than blocking process exit"
+                    );
+                }
             }
         }
     }
@@ -188,16 +302,93 @@ mod imp {
         }
     }
 
-    fn build_stream(
-        shared: &Arc<Shared>,
-        preferred_rate: f64,
-        start_time: f64,
-    ) -> Result<(cpal::Stream, Opened), String> {
+    pub(super) fn list() -> Vec<super::OutputDevice> {
+        let host = cpal::default_host();
+        let host_name = host.id().name();
+        let default_name = host
+            .default_output_device()
+            .and_then(|device| device.name().ok());
+        let Ok(devices) = host.output_devices() else {
+            return Vec::new();
+        };
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        let mut outputs = Vec::new();
+        for device in devices {
+            let name = device.name().unwrap_or_else(|_| "Speaker".into());
+            let ordinal = *seen.get(&name).unwrap_or(&0);
+            seen.insert(name.clone(), ordinal + 1);
+            if device.default_output_config().is_err() {
+                continue;
+            }
+            let (device_key, group_key) = identity(host_name, &name, ordinal);
+            outputs.push(super::OutputDevice {
+                is_default: ordinal == 0 && default_name.as_deref() == Some(name.as_str()),
+                label: name,
+                device_key,
+                group_key,
+            });
+        }
+        if !outputs.iter().any(|device| device.is_default) {
+            if let Some(first) = outputs.first_mut() {
+                first.is_default = true;
+            }
+        }
+        outputs
+    }
+
+    fn identity(host_name: &str, device_name: &str, ordinal: usize) -> (String, String) {
+        let suffix = if ordinal == 0 {
+            String::new()
+        } else {
+            format!("#{ordinal}")
+        };
+        (
+            format!("cpal-out:{host_name}:{device_name}{suffix}"),
+            format!("cpal-out-group:{host_name}:{device_name}{suffix}"),
+        )
+    }
+
+    fn find_device(device_key: &str) -> Result<cpal::Device, String> {
+        let host = cpal::default_host();
+        let host_name = host.id().name();
+        let devices = host
+            .output_devices()
+            .map_err(|error| format!("cannot enumerate audio output devices: {error}"))?;
+        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+        for device in devices {
+            let name = device.name().unwrap_or_else(|_| "Speaker".into());
+            let ordinal = *seen.get(&name).unwrap_or(&0);
+            seen.insert(name.clone(), ordinal + 1);
+            if identity(host_name, &name, ordinal).0 == device_key {
+                return Ok(device);
+            }
+        }
+        Err(format!(
+            "audio output device {device_key} is no longer available"
+        ))
+    }
+
+    fn pick_device(device_key: Option<&str>) -> Result<(cpal::Device, String), String> {
+        if let Some(device_key) = device_key {
+            let device = find_device(device_key)?;
+            let name = device.name().unwrap_or_else(|_| "Speaker".into());
+            return Ok((device, name));
+        }
         let host = cpal::default_host();
         let device = host
             .default_output_device()
             .ok_or_else(|| "no default audio output device".to_string())?;
-        let device_name = device.name().unwrap_or_else(|_| "default".into());
+        let name = device.name().unwrap_or_else(|_| "default".into());
+        Ok((device, name))
+    }
+
+    fn build_stream(
+        shared: &Arc<Shared>,
+        preferred_rate: f64,
+        start_time: f64,
+        device_key: Option<&str>,
+    ) -> Result<(cpal::Stream, Opened), String> {
+        let (device, device_name) = pick_device(device_key)?;
         let supported = device
             .default_output_config()
             .map_err(|error| format!("cannot query the audio output configuration: {error}"))?;
@@ -291,7 +482,14 @@ mod imp {
     pub struct LiveOutput;
 
     impl LiveOutput {
-        pub fn open(_preferred_rate: f64, _start_time: f64) -> Result<Self, String> {
+        pub fn open(preferred_rate: f64, start_time: f64) -> Result<Self, String> {
+            Self::open_with_sink(preferred_rate, start_time, None)
+        }
+        pub fn open_with_sink(
+            _preferred_rate: f64,
+            _start_time: f64,
+            _device_key: Option<String>,
+        ) -> Result<Self, String> {
             Err("this build has no native audio output adapter".into())
         }
         pub fn update(&self, _graph: GraphSnapshot) {}
@@ -383,5 +581,30 @@ mod tests {
         let paused_at = output.frames();
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(output.frames(), paused_at);
+    }
+
+    #[test]
+    fn native_audio_io_stays_off_in_unit_tests() {
+        assert!(
+            !native_audio_io_enabled(),
+            "unit tests must not open ALSA/Pulse; set W3COS_AUDIO_DEVICE_TESTS=1 to opt in"
+        );
+    }
+
+    #[test]
+    fn output_override_lists_injected_speakers() {
+        reset_overrides();
+        assert!(list_outputs().is_empty());
+        set_output_override(Some(vec![OutputDevice {
+            label: "Test Speakers".into(),
+            device_key: "test:speakers".into(),
+            group_key: "test:group".into(),
+            is_default: true,
+        }]));
+        let listed = list_outputs();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].device_key, "test:speakers");
+        reset_overrides();
+        assert!(list_outputs().is_empty());
     }
 }

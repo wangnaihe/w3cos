@@ -45,6 +45,7 @@ const FEATURE_CRATES: &[(&str, &[&str])] = &[
         "web-media-advanced",
         &["cpal", "nokhwa", "nokhwa_bindings_macos"],
     ),
+    ("audio-decode", &["symphonia"]),
     ("web-gamepad", &["gilrs"]),
     ("web-device-access", &["hidapi", "nusb"]),
     ("web-serial", &["serialport"]),

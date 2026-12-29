@@ -60,8 +60,10 @@ cp -a target/release-size/w3cos-browser-size-probe target/size-stripped/w3cos-br
 strip --strip-all target/size-stripped/w3cos-aot-size-probe
 strip --strip-all target/size-stripped/w3cos-browser-size-probe
 
-test "$(target/size-stripped/w3cos-aot-size-probe)" = "ordinary-aot"
-test "$(target/size-stripped/w3cos-browser-size-probe)" = "dynamic-w3vm"
+aot_out="$(timeout 30s target/size-stripped/w3cos-aot-size-probe)"
+browser_out="$(timeout 30s target/size-stripped/w3cos-browser-size-probe)"
+test "$aot_out" = "ordinary-aot"
+test "$browser_out" = "dynamic-w3vm"
 
 baseline=(
     --target "$host"
