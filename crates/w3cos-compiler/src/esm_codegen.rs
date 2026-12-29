@@ -3785,6 +3785,9 @@ mod tests {
         assert!(!manifest.contains("\"skia\""));
         assert!(!manifest.contains("\"gpu\""));
         assert!(!manifest.contains("\"cpu-render\""));
+        assert!(!manifest.contains("host-file-picker"));
+        assert!(!manifest.contains("host-tray"));
+        assert!(!manifest.contains("host-keyring"));
     }
 
     #[test]
@@ -6027,6 +6030,175 @@ fn main() {
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("W3COS_LOGICAL_OPS_E2E_OK"),
             "logical-operator assertions should pass: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn generated_bundle_runs_file_system_access_pickers() {
+        let root = fixture_root("w3cos_esm_codegen_file_system_access");
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("src/app.ts"),
+            r#"let pickerLog = "";
+export function pickerShape() {
+  return typeof showOpenFilePicker + ":" + typeof showSaveFilePicker + ":" +
+    typeof showDirectoryPicker + ":" + typeof FileSystemFileHandle + ":" +
+    typeof FileSystemDirectoryHandle + ":" +
+    (window.showOpenFilePicker === showOpenFilePicker);
+}
+export function startPickers() {
+  pickerLog = "";
+  showOpenFilePicker({
+    multiple: true,
+    excludeAcceptAllOption: true,
+    types: [{ description: "Text", accept: { "text/plain": [".txt"] } }]
+  }).then((files) => {
+    pickerLog += files.length + ":" + files[0].name + ":" +
+      (files[0] instanceof FileSystemFileHandle);
+    return files[0].getFile();
+  }).then((file) => {
+    pickerLog += ":" + file.text();
+    return showDirectoryPicker({ mode: "readwrite" });
+  }).then((dir) => {
+    pickerLog += ":" + dir.kind + ":" + (dir instanceof FileSystemDirectoryHandle);
+    return dir.getFileHandle("from-js.txt", { create: true });
+  }).then((handle) => handle.createWritable()).then((writable) => {
+    writable.write("js-write");
+    pickerLog += ":wrote";
+    return showSaveFilePicker({ suggestedName: "saved.txt" });
+  }).then((handle) => {
+    pickerLog += ":" + handle.name;
+    return handle.createWritable();
+  }).then((writable) => {
+    writable.write("saved-js");
+    pickerLog += ":saved";
+  });
+  return "started";
+}
+export function getPickerLog() { return pickerLog; }
+let cancelLog = "";
+export function startCancel() {
+  cancelLog = "";
+  showOpenFilePicker().catch((error) => { cancelLog = error.name; });
+  showSaveFilePicker().catch((error) => { cancelLog += ":" + error.name; });
+  showDirectoryPicker().catch((error) => { cancelLog += ":" + error.name; });
+  return "started";
+}
+export function getCancelLog() { return cancelLog; }"#,
+        )
+        .unwrap();
+
+        let resolver = EsmResolver::new(&root);
+        let parsed = resolver
+            .parse_graph_from_entry(&root.join("src/app.ts"))
+            .unwrap();
+        let bundle = EsmBundle::build(&parsed, &resolver, &root.join("src/app.ts"));
+        let code = generate_with_bodies(&bundle);
+        assert!(
+            code.contains("w3cos_runtime::jsdom::window_value()"),
+            "bundle should reference the jsdom bridge: {code}"
+        );
+
+        let crate_dir = root.join("bundle_run");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let core_path = manifest_dir.join("../../crates/w3cos-core");
+        let runtime_path = manifest_dir.join("../../crates/w3cos-runtime");
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            runtime_fixture_manifest(
+                "file_system_access_run",
+                "2021",
+                &core_path,
+                &runtime_path,
+                "",
+            ),
+        )
+        .unwrap();
+        let main_rs = format!(
+            "#![allow(dead_code, unused_imports, unused_variables, unused_mut, non_upper_case_globals, unreachable_code, clippy::all)]\n{code}\n{}",
+            r#"
+fn main() {
+    let _ = run_entry();
+    let r = m0::m0_pickerShape(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "function:function:function:function:function:true",
+        "File System Access picker identities: {r:?}"
+    );
+
+    let root = std::env::temp_dir().join(format!(
+        "w3cos-esm-picker-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("note.txt"), "hello-picker").unwrap();
+    std::fs::write(root.join("skip.bin"), [1, 2, 3]).unwrap();
+    w3cos_runtime::capability_gate::grant("file-system");
+    w3cos_runtime::file_system_web::set_native_directory(Some(root.clone()));
+
+    let r = m0::m0_startPickers(vec![]);
+    assert_eq!(r.to_js_string(), "started");
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getPickerLog(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "1:note.txt:true:hello-picker:directory:true:wrote:saved.txt:saved",
+        "picker options, handles and real path I/O: {r:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("from-js.txt")).unwrap(),
+        "js-write"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("saved.txt")).unwrap(),
+        "saved-js"
+    );
+
+    w3cos_runtime::file_system_web::set_native_directory(None);
+    w3cos_runtime::file_system_web::set_picker_aborted(true);
+    let r = m0::m0_startCancel(vec![]);
+    assert_eq!(r.to_js_string(), "started");
+    w3cos_runtime::jsdom::drain_microtasks();
+    let r = m0::m0_getCancelLog(vec![]);
+    assert_eq!(
+        r.to_js_string(),
+        "AbortError:AbortError:AbortError",
+        "picker cancellation: {r:?}"
+    );
+    w3cos_runtime::file_system_web::set_picker_aborted(false);
+    w3cos_runtime::capability_gate::reset();
+    let _ = std::fs::remove_dir_all(&root);
+    println!("W3COS_FILE_SYSTEM_ACCESS_E2E_OK");
+}
+"#
+        );
+        std::fs::write(crate_dir.join("src/main.rs"), main_rs).unwrap();
+
+        let target_dir = manifest_dir.join("../../target");
+        let output = std::process::Command::new("cargo")
+            .arg("run")
+            .arg("--offline")
+            .env("CARGO_TARGET_DIR", &target_dir)
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo should be available");
+
+        assert!(
+            output.status.success(),
+            "generated File System Access bundle should build and run.\n--- code ---\n{code}\n--- stderr ---\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("W3COS_FILE_SYSTEM_ACCESS_E2E_OK"),
+            "File System Access assertions should pass: {}",
             String::from_utf8_lossy(&output.stdout)
         );
 

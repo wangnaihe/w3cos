@@ -22577,7 +22577,11 @@ fn build_window_value() -> Value {
     insert_window_prop(
         &mut props,
         "showOpenFilePicker",
-        func(|_, _| crate::file_system_web::show_open_file_picker()),
+        func(|_, args| {
+            crate::file_system_web::show_open_file_picker(
+                args.first().cloned().unwrap_or(Value::Undefined),
+            )
+        }),
     );
     insert_window_prop(
         &mut props,
@@ -22591,7 +22595,11 @@ fn build_window_value() -> Value {
     insert_window_prop(
         &mut props,
         "showDirectoryPicker",
-        func(|_, _| crate::file_system_web::show_directory_picker()),
+        func(|_, args| {
+            crate::file_system_web::show_directory_picker(
+                args.first().cloned().unwrap_or(Value::Undefined),
+            )
+        }),
     );
     insert_window_table(
         &mut props,
