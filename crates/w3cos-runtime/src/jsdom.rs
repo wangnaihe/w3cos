@@ -14424,12 +14424,34 @@ fn scan_css_animations() {
     if CSS_ANIMATION_SCAN_STAMP.with(|last| last.get()) == Some(stamp) {
         return;
     }
+    // No stylesheet rule and no inline style can give any element an
+    // animation, and no CSS animation is tracked: nothing to start. The
+    // stamp still advances so repeated frames stay O(1) until style,
+    // structure or the stylesheet changes again.
+    if !w3cos_dom::stylesheet::has_animation_rules()
+        && !dom::with_document(|document| document.any_inline_animation())
+        && !CSS_MOTIONS.with(|motions| {
+            motions
+                .borrow()
+                .iter()
+                .any(|motion| motion.kind == CssMotionKind::Animation)
+        })
+    {
+        CSS_ANIMATION_SCAN_STAMP.with(|last| last.set(Some(stamp)));
+        return;
+    }
     for node in 0..dom::node_count() as u32 {
         if dom::node_type(node) != 1 || !dom::is_connected(node) {
             continue;
         }
-        let style = motion_style(node, None);
-        let Some(animation) = style.animation().clone() else {
+        // Borrow the shared computed style; only the animation is cloned.
+        let animation = dom::with_document(|document| {
+            document
+                .computed_style_shared_for(NodeId::from_u32(node))
+                .animation()
+                .clone()
+        });
+        let Some(animation) = animation else {
             continue;
         };
         if animation.name.is_empty() || animation.name == "none" || animation.duration_ms == 0 {
@@ -36058,6 +36080,298 @@ try {
         animation.call_method("cancel", Vec::new());
         assert_eq!(computed(&target, "opacity"), "1");
         assert_eq!(animation.get_property("currentTime"), Value::Null);
+        w3cos_dom::stylesheet::clear_rules();
+    }
+
+    /// CSS animation keyframes are resolved through the active document
+    /// loader, so tests that expect a CSS animation to start install one.
+    fn activate_document_loader() {
+        #[cfg(feature = "dynamic-js")]
+        crate::dynamic_script::ScriptLoader::new(crate::dynamic_script::ScriptPolicy::default())
+            .begin_document_parse("https://example.test/")
+            .unwrap();
+    }
+
+    fn css_animation_motion_labels() -> Vec<(u32, String)> {
+        CSS_MOTIONS.with(|motions| {
+            motions
+                .borrow()
+                .iter()
+                .filter(|motion| motion.kind == CssMotionKind::Animation)
+                .map(|motion| (motion.node, motion.label.clone()))
+                .collect()
+        })
+    }
+
+    fn add_style_text(css: &str) -> Value {
+        let document = document_value();
+        let style = document.call_method("createElement", vec![Value::string("style")]);
+        style.set_property("textContent", Value::string(css));
+        document
+            .get_property("head")
+            .call_method("appendChild", vec![style.clone()]);
+        style
+    }
+
+    fn node_of(element: &Value) -> u32 {
+        node_id_of(element).expect("element has a DOM node")
+    }
+
+    const SLIDE_KEYFRAMES: &str =
+        "@keyframes slide{from{transform:translateX(0px)}to{transform:translateX(100px)}}";
+
+    #[test]
+    fn animation_scan_skip_stays_clean_across_text_appends_and_dom_appends() {
+        setup();
+        activate_document_loader();
+        add_style_text(".msg{color:black} p{margin:0}");
+        let chat = create_in_body("div");
+        let tail_block = document_value().call_method("createElement", vec![Value::string("p")]);
+        let tail = document_value().call_method("createTextNode", vec![Value::string("")]);
+        tail_block.call_method("appendChild", vec![tail.clone()]);
+        chat.call_method("appendChild", vec![tail_block.clone()]);
+        tick_css_motions();
+        for index in 0..20 {
+            tail.call_method("appendData", vec![Value::string("token ")]);
+            let extra = document_value().call_method("createElement", vec![Value::string("div")]);
+            extra.set_property("className", Value::string("msg"));
+            chat.call_method("appendChild", vec![extra]);
+            tick_css_motions();
+            assert!(css_animation_motion_labels().is_empty(), "step {index}");
+        }
+        assert!(!dom::with_document(
+            |document| document.any_inline_animation()
+        ));
+        assert!(!w3cos_dom::stylesheet::has_animation_rules());
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn runtime_stylesheet_and_keyframes_insertion_starts_animation() {
+        setup();
+        activate_document_loader();
+        let target = create_in_body("div");
+        target.set_property("className", Value::string("slide"));
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        // Animation rule first, keyframes only later.
+        add_style_text(".slide{animation:slide 1000ms linear}");
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        add_style_text(SLIDE_KEYFRAMES);
+        tick_css_motions();
+        assert_eq!(
+            css_animation_motion_labels(),
+            vec![(node_of(&target), "slide".to_string())]
+        );
+        // Keyframes inserted before the rule that uses them.
+        setup();
+        activate_document_loader();
+        let other = create_in_body("div");
+        add_style_text(SLIDE_KEYFRAMES);
+        tick_css_motions();
+        other
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        tick_css_motions();
+        assert_eq!(
+            css_animation_motion_labels(),
+            vec![(node_of(&other), "slide".to_string())]
+        );
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn class_and_inline_animation_changes_start_animation() {
+        setup();
+        activate_document_loader();
+        add_style_text(&format!(
+            "{SLIDE_KEYFRAMES} .slide{{animation:slide 1000ms linear}}"
+        ));
+        let by_class = create_in_body("div");
+        let by_inline = create_in_body("div");
+        let by_attribute = create_in_body("div");
+        let by_css_text = create_in_body("div");
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        by_class.set_property("className", Value::string("slide"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+        by_inline
+            .get_property("style")
+            .set_property("animationName", Value::string("slide"));
+        by_inline
+            .get_property("style")
+            .set_property("animationDuration", Value::string("1s"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 2);
+        by_attribute.call_method(
+            "setAttribute",
+            vec![
+                Value::string("style"),
+                Value::string("animation: slide 1s linear"),
+            ],
+        );
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 3);
+        by_css_text
+            .get_property("style")
+            .set_property("cssText", Value::string("animation: slide 1s linear"));
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 4, "{labels:?}");
+        for element in [&by_class, &by_inline, &by_attribute, &by_css_text] {
+            assert!(labels.iter().any(|(node, _)| *node == node_of(element)));
+        }
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn inserted_node_with_inline_animation_starts_animation() {
+        setup();
+        activate_document_loader();
+        add_style_text(SLIDE_KEYFRAMES);
+        let host = create_in_body("div");
+        tick_css_motions();
+        assert!(css_animation_motion_labels().is_empty());
+        assert!(!dom::with_document(
+            |document| document.any_inline_animation()
+        ));
+        host.set_property(
+            "innerHTML",
+            Value::string("<span style=\"animation: slide 1s linear\">x</span>"),
+        );
+        assert!(dom::with_document(
+            |document| document.any_inline_animation()
+        ));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+
+        // appendChild of an element whose inline animation was set while detached.
+        let detached = document_value().call_method("createElement", vec![Value::string("div")]);
+        detached
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        host.call_method("appendChild", vec![detached.clone()]);
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.iter().any(|(node, _)| *node == node_of(&detached)));
+
+        // cloneNode copies inline declarations.
+        let cloned = detached.call_method("cloneNode", vec![Value::Bool(true)]);
+        host.call_method("appendChild", vec![cloned.clone()]);
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 3, "{labels:?}");
+        assert!(labels.iter().any(|(node, _)| *node == node_of(&cloned)));
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn structural_selectors_toggle_animations() {
+        setup();
+        activate_document_loader();
+        add_style_text(&format!(
+            "{SLIDE_KEYFRAMES} .empty:empty{{animation:slide 1000ms linear}} .has:has(.mark){{animation:slide 1000ms linear}}"
+        ));
+        let empty = create_in_body("div");
+        empty.set_property("className", Value::string("empty"));
+        let has = create_in_body("div");
+        has.set_property("className", Value::string("has"));
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels, vec![(node_of(&empty), "slide".to_string())]);
+        let mark = document_value().call_method("createElement", vec![Value::string("b")]);
+        mark.set_property("className", Value::string("mark"));
+        has.call_method("appendChild", vec![mark.clone()]);
+        tick_css_motions();
+        let labels = css_animation_motion_labels();
+        assert_eq!(labels.len(), 2, "{labels:?}");
+        assert!(labels.iter().any(|(node, _)| *node == node_of(&has)));
+        // Filling :empty does not cancel an already started motion, matching
+        // the pre-change scan, which only starts animations.
+        empty.call_method(
+            "appendChild",
+            vec![document_value().call_method("createTextNode", vec![Value::string("x")])],
+        );
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 2);
+    }
+
+    #[cfg(feature = "dynamic-js")]
+    #[test]
+    fn removing_animation_declaration_keeps_tracked_motion_consistent() {
+        setup();
+        activate_document_loader();
+        add_style_text(SLIDE_KEYFRAMES);
+        let target = create_in_body("div");
+        target
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+        target
+            .get_property("style")
+            .call_method("removeProperty", vec![Value::string("animation")]);
+        tick_css_motions();
+        // The scan never cancelled started CSS animations before this change;
+        // with a tracked animation it still walks the document.
+        assert_eq!(css_animation_motion_labels().len(), 1);
+        target
+            .get_property("style")
+            .set_property("animation", Value::string("slide 1s linear"));
+        tick_css_motions();
+        assert_eq!(css_animation_motion_labels().len(), 1);
+    }
+
+    #[test]
+    fn transitions_and_waapi_are_unaffected_by_animation_scan_skip() {
+        setup();
+        activate_document_loader();
+        add_style_text(".tr{position:absolute;left:0px;transition:left 1000ms linear}");
+        let target = create_in_body("div");
+        target.set_property("className", Value::string("tr"));
+        tick_css_motions();
+        let _ = target.get_property("offsetWidth");
+        target
+            .get_property("style")
+            .set_property("left", Value::string("50px"));
+        let _ = target.get_property("offsetWidth");
+        tick_css_motions();
+        let transitions = CSS_MOTIONS.with(|motions| {
+            motions
+                .borrow()
+                .iter()
+                .filter(|motion| motion.kind == CssMotionKind::Transition)
+                .count()
+        });
+        assert_eq!(transitions, 1);
+        assert!(css_animation_motion_labels().is_empty());
+
+        let waapi = create_in_body("div");
+        let animation = waapi.call_method(
+            "animate",
+            vec![
+                Value::array(vec![
+                    Value::object(HashMap::from([("opacity".into(), Value::Number(1.0))])),
+                    Value::object(HashMap::from([("opacity".into(), Value::Number(0.0))])),
+                ]),
+                Value::object(HashMap::from([
+                    ("duration".into(), Value::Number(1000.0)),
+                    ("fill".into(), Value::string("both")),
+                ])),
+            ],
+        );
+        animation.call_method("pause", Vec::new());
+        animation.set_property("currentTime", Value::Number(500.0));
+        tick_css_motions();
+        let opacity = window_value()
+            .call_method("getComputedStyle", vec![waapi.clone()])
+            .get_property("opacity")
+            .to_js_string();
+        assert_eq!(opacity, "0.5");
+        assert!(css_animation_motion_labels().is_empty());
         w3cos_dom::stylesheet::clear_rules();
     }
 
